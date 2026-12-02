@@ -3584,9 +3584,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     fn begin_sync(&mut self) -> std::collections::HashSet<usize> {
+        #[cfg(target_os = "macos")]
+        let _begin = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBegin);
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
-        self.refresh_pool_aliases();
+        {
+            #[cfg(target_os = "macos")]
+            let _t = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncPoolAliases);
+            self.refresh_pool_aliases();
+        }
         self.upgrade_trimmed_textures();
         self.release_placed();
         for key in self.host.take_wanted() {
@@ -3594,11 +3600,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let timed = lock_traced();
         let t = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        let _budget = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBudget);
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
         self.give_up_covered();
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
+        #[cfg(target_os = "macos")]
+        drop(_budget);
         self.stale_audit();
         let dirty = watch(|w| std::mem::take(&mut w.dirty));
         #[cfg(target_os = "macos")]
@@ -3633,6 +3643,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
+        #[cfg(target_os = "macos")]
+        let _snapshot = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncSnapshot);
         let serial = self.sync_serial;
         self.hot_keys.retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };

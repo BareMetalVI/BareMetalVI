@@ -254,6 +254,10 @@ pub fn run(
     crate::native_arch::start()?;
     let image = NativeImage::map(&bytes, None)?;
     drop(bytes);
+    if execute && baremetal_loader::sse4a::enabled() {
+        let list = baremetal_core::Config::load()?.cache_subdir("sse4a")?.join(format!("{}.txt", &hash[..16]));
+        baremetal_loader::sse4a::use_list(image.base(), image.info().size_of_image as usize, &list);
+    }
     // The first image attached is the main one.
     crate::native_arch::attach(&exe.file_name().unwrap_or_default().to_string_lossy(), &image)?;
     println!(

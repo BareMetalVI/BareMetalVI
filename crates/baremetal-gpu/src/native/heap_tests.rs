@@ -1343,6 +1343,7 @@ fn a_texture_entry_never_written_or_null_has_size_0() {
 /// through the same heap entry that `buffer_store_dwordx4` writes (`#255`).
 #[test]
 fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
+    use crate::native::list::Binding;
     // Table at s4: entry 0 (dwords 0..4) is the tested UAV, entry 1 (dwords 4..8) is a raw output UAV.
     // Lane 0 stores `[v1..v4]` to element 1 of entry 0 with `buffer_store_format_xyzw ... idxen`,
     // loads element 1 back with `buffer_load_format_xyzw ... idxen` into `v[6:9]`, and writes
@@ -1393,27 +1394,23 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     img_uav[20..23].copy_from_slice(&[8, 4, 1]);
     let c_img = crate::pipeline::test_compute_container(CS_UAV_SIZE, &[uav0, img_uav], 7);
     let cs_img = shaders::translate(&c_img).unwrap();
-    assert!(
-        crate::native::list::Binding::of(&cs_fmt).typed_buffers,
-        "bufferLoad/bufferStore marks TypedBuffer use"
-    );
-    assert!(
-        !crate::native::list::Binding::of(&cs_raw).typed_buffers,
-        "rawBufferLoad/rawBufferStore does not mark TypedBuffer use"
-    );
-    assert!(
-        !crate::native::list::Binding::of(&cs_img).typed_buffers,
-        "Texture2D getDimensions does not mark TypedBuffer use"
-    );
+    let [fmt, raw, img] = [&cs_fmt, &cs_raw, &cs_img].map(Binding::of);
+    assert!(fmt.typed_buffers, "bufferLoad/bufferStore marks TypedBuffer use");
+    assert!(!raw.typed_buffers, "rawBufferLoad/rawBufferStore does not mark TypedBuffer use");
+    assert!(!img.typed_buffers, "Texture2D getDimensions does not mark TypedBuffer use");
+    assert!(raw.buffer_only);
+    assert!(!fmt.buffer_only, "typed buffers can use Metal texture views");
+    assert!(!img.buffer_only, "a texture read keeps full scope");
+    let unrecognized = HostShader { dxil: Vec::new(), ..cs_raw.clone() };
+    assert!(!Binding::of(&unrecognized).buffer_only);
     // The converter's switch for unaligned typed views (`baremetal_backend::dxil`, read by `Msc`)
     // sees the same typed buffer use as the host's binding.
-    for cs in [&cs_fmt, &cs_raw, &cs_img] {
+    for (cs, binding) in [(&cs_fmt, fmt), (&cs_raw, raw), (&cs_img, img)] {
         assert_eq!(
             baremetal_backend::dxil::dxil_uses_typed_buffers(&cs.dxil),
-            crate::native::list::Binding::of(cs).typed_buffers
+            binding.typed_buffers
         );
     }
-
     let Some(mut t) = title() else { return };
     let f = super::addr_tests::Fixture::new(&t);
     let records = vec![0u32; 8 * 20];

@@ -1281,6 +1281,35 @@ macro_rules! root_descriptor {
     };
 }
 
+#[test]
+fn compute_hazards_resolve_the_translated_root_uav_from_prepared_user_data() {
+    use crate::native::list::{Binding, StageHeapElem};
+    use baremetal_backend::backend::RootArgs;
+
+    let store = [
+        &root_descriptor!()[..],
+        &[
+            0x7E04_02F2, // v_mov_b32 v2, 1.0
+            0xE070_0000, 0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat();
+    let shader = translate_root_view(&store, ResourceType::Uav);
+    let mut access = Binding::of(&shader).heap_access;
+    assert!(!access.unbounded && !shader.memory);
+    let [StageHeapElem::RootPair { dword, writes: true }] = access.bounded.as_slice() else {
+        panic!("{:?}", access.bounded);
+    };
+    let mut root = RootArgs::default();
+    let block = root.zeroed_dwords(shader.user_data_dwords() as usize);
+    root.set_dword(block, *dword as usize, 53);
+    assert_eq!(access.bound_root_pairs(&root), Some(vec![(53, true)]));
+    assert_eq!(access.bound_root_pairs(&RootArgs::default()), None);
+    access.bounded.push(StageHeapElem::Pairs { writes: true });
+    assert_eq!(access.bound_root_pairs(&root), None);
+}
+
 /// `s_buffer_load_dwordx4` through a root view, straddling two title pages apart in the pool.
 #[test]
 fn a_scalar_buffer_load_straddling_title_pages_apart_in_the_pool_reads_each_dword_where_the_title_has_it() {

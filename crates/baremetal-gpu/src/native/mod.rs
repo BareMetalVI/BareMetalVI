@@ -35,6 +35,7 @@ pub(crate) fn pass_on() -> bool {
 mod ab;
 pub mod addr;
 pub mod console_state;
+mod command_verify;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;

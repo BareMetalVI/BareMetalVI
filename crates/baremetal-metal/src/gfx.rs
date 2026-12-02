@@ -12,6 +12,10 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 mod buffer_batch;
+mod compute_barriers;
+pub use compute_barriers::track_compute_hazards;
+pub(crate) mod compute_dependencies;
+mod compute_hazards;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -52,69 +56,6 @@ fn render_stages(bits: u8) -> MTLRenderStages {
     s
 }
 
-#[derive(Clone, Copy)]
-struct ComputeBufferAccess {
-    start: u64,
-    end: u64,
-    writes: bool,
-}
-
-impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
-        (self.writes || other.writes) && self.start < other.end && other.start < self.end
-    }
-}
-
-/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
-/// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
-            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
-            let size = u64::from(metadata as u32);
-            if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
-            }
-        }
-    }
-}
-
-/// A conflict starts a new compute wave. An explicit title barrier already
-/// orders all earlier accesses, so only the new dispatch belongs to that wave.
-fn order_compute_buffers(
-    wave: &mut Vec<ComputeBufferAccess>,
-    next: &[ComputeBufferAccess],
-    barrier_before: bool,
-) -> bool {
-    let barrier = barrier_before
-        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
-    if barrier {
-        wave.clear();
-    }
-    wave.extend_from_slice(next);
-    barrier
-}
-
-#[test]
-fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
-    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
-    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
-    let read = ComputeBufferAccess { writes: false, ..clear };
-    let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-}
-
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
 
 /// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
@@ -137,16 +78,18 @@ impl<'a> Order<'a> {
         }
     }
 
-    fn barrier(&self) {
+    fn barrier(&self) -> bool {
         if self.single.is_some() {
-            return;
+            return false;
         }
         let mut curr = self.curr_wave.borrow_mut();
-        if !curr.is_empty() {
-            let mut prev = self.prev_wave.borrow_mut();
-            prev.clear();
-            std::mem::swap(&mut *prev, &mut *curr);
+        if curr.is_empty() {
+            return false;
         }
+        let mut prev = self.prev_wave.borrow_mut();
+        prev.clear();
+        std::mem::swap(&mut *prev, &mut *curr);
+        true
     }
 
     fn reset_piece(&self) {
@@ -1650,9 +1593,10 @@ impl Metal {
         statics: Option<&StaticSamplers>,
         bound_heaps: &mut [Option<usize>; 2],
         bound_static: &mut Option<usize>,
+        held: &mut Held,
     ) {
         let root = StaticSamplers::args(statics, &root.0);
-        if !root.is_empty() {
+        if !root.is_empty() && held.args_changed(0, &root) {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
             unsafe {
                 e.setBytes_length_atIndex(
@@ -1691,7 +1635,7 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         d: &Draw<'_, Metal>,
-        bound_heaps: &mut [Option<(usize, u8)>; 2],
+        sent: &mut SentRender,
     ) {
         let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
@@ -1705,7 +1649,7 @@ impl Metal {
         );
         // SAFETY: setBytes copies the bytes before returning.
         unsafe {
-            if !root.is_empty() {
+            if !root.is_empty() && sent.held.args_changed(if mesh.is_some() { 1 } else { 0 }, &root) {
                 let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
                 if mesh.is_some() {
                     e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
@@ -1713,10 +1657,10 @@ impl Metal {
                     e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
                 }
             }
-            if mesh.is_some_and(|m| m.object) && !object.is_empty() {
+            if mesh.is_some_and(|m| m.object) && !object.is_empty() && sent.held.args_changed(2, &object) {
                 e.setObjectBytes_length_atIndex(NonNull::new(object.as_ptr().cast_mut().cast()).unwrap(), object.len(), ARGUMENT_BUFFER);
             }
-            if !fragment.is_empty() {
+            if !fragment.is_empty() && sent.held.args_changed(3, &fragment) {
                 let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
                 e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
             }
@@ -1726,7 +1670,9 @@ impl Metal {
             (os, MTLRenderStages::Object),
             (ps, MTLRenderStages::Fragment),
         ] {
-            if let Some(t) = StaticSamplers::table(t) {
+            if let Some(t) = StaticSamplers::table(t)
+                && sent.held.use_changed(t, MTLResourceUsage::Read.0, stage.0)
+            {
                 e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
             }
         }
@@ -1737,7 +1683,7 @@ impl Metal {
             (heaps.sampler, HEAP_SLOT[1]),
         ]
         .into_iter()
-        .zip(bound_heaps)
+        .zip(&mut sent.bound_heaps)
         {
             if let Some(h) = h
                 && set_if_changed(bound, (Retained::as_ptr(h.buf()) as *const u8 as usize, stages))
@@ -1843,12 +1789,19 @@ impl ResourceBackend for Metal {
         title: *const u8,
         size: u32,
     ) {
+        let words = self.buffer_words(buffer, title, size).expect("Metal buffers have entry words");
+        self.write_buffer_words(heap, index, buffer, words, size);
+    }
+
+    fn buffer_words(&self, buffer: &Buffer, title: *const u8, size: u32) -> Option<[u64; 3]> {
+        Some([self.gpu_address(buffer, title), 0, u64::from(size)])
+    }
+
+    fn write_buffer_words(&self, heap: &Heap, index: usize, buffer: &Buffer, words: [u64; 3], size: u32) {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
-        let gpu = self.gpu_address(buffer, title);
         let kind = if size == 0 { Metric::MirrorNull } else { Metric::MirrorBuffer };
         let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buffer.buf);
         let id = (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-        let words = [gpu, 0, u64::from(size)];
         if let Some(dense) = heap.dense.as_ref().filter(|_| heap.fast_buffers) {
             assert!(index < heap.count);
             let dense = dense.borrow_mut();
@@ -2529,7 +2482,7 @@ impl GraphicsBackend for Metal {
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
         let key = render_key(d);
-        let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some(), || {
+        let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some() || crate::metal::render_offlock(), || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
             Ok(move || compiler.render(&owned.desc()))
         })?;
@@ -2562,7 +2515,7 @@ impl GraphicsBackend for Metal {
         // (the title queues a signal again; the host pays the fills). Made after the queue's order
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
-        let per = self.passes_per_buffer;
+        let per = self.passes_per_buffer(work.passes.len());
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
@@ -2641,7 +2594,7 @@ impl GraphicsBackend for Metal {
                 .collect()
         }
         // A submission's passes can go in command buffers of at most `passes_per_buffer` passes
-        // (`BAREMETAL_PASSES_PER_BUFFER`; default 0: all in one). macOS stops a command buffer that
+        // (`BAREMETAL_PASSES_PER_BUFFER` or `BAREMETAL_FRAME_OVERLAP`). macOS stops a command buffer that
         // runs too long on the GPU (`kIOGPUCommandBufferCallbackErrorTimeout`): a world
         // submission of 72 to 80 passes ran 6 to 21 s with the ray-traced passes on, while none of
         // its passes alone took more than 1.4 s. The earlier pieces are committed as they fill.
@@ -2662,19 +2615,7 @@ impl GraphicsBackend for Metal {
         let mut first = 0;
         let mut wave_has_render = false;
         for (n, pass) in work.passes.iter().enumerate() {
-            // D3D12 keeps draws to the same render target in order without a barrier, so
-            // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
-            let barrier_before = match pass {
-                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
-                Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
-            };
-            if let Some(o) = order
-                && barrier_before
-            {
-                o.barrier();
-                wave_has_render = false;
-            }
+            compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -5050,7 +4991,7 @@ impl Metal {
             std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
         });
         let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
-            std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
+            baremetal_core::switches::COMPUTE_BUFFER_BARRIERS.on()
         });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
@@ -5060,26 +5001,23 @@ impl Metal {
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
-        let mut carry_barrier = false;
-        let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
-        let mut dispatch_buffers = Vec::new();
-        for d in dispatches {
-            carry_barrier |= d.barrier_before;
-            if runs(d) {
-                let mut barrier = carry_barrier;
-                if buffer_barriers {
-                    dispatch_buffers.clear();
-                    compute_buffer_accesses(d, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
-                }
-                carry_barrier = false;
-                active.push((d, barrier && !active.is_empty()));
-            }
-        }
+        let mut active = compute_hazards::plan(self, dispatches, buffer_barriers, batch_gates || concurrent);
         if active.is_empty() {
             return Ok(());
         }
+        use compute_barriers::{ComputeBarriers, Mode};
+        static NARROW_BARRIERS: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        let mode = *NARROW_BARRIERS.get_or_init(|| {
+            match baremetal_core::switches::COMPUTE_NARROW_BARRIERS.var().as_deref() {
+                Ok("1") => Mode::Narrow,
+                Ok("verify") => Mode::Verify,
+                _ => Mode::Off,
+            }
+        });
+        if batch_gates || concurrent {
+            compute_dependencies::plan(self, &mut active);
+        }
+        let barriers = ComputeBarriers::new(mode, &active, batch_gates || concurrent);
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
@@ -5117,17 +5055,17 @@ impl Metal {
         let mut bound_pso: Option<usize> = None;
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut bound_static: Option<usize> = None;
+        let mut held = Held::new(encode_dedup());
         let mut last_heaps = None;
-        for (idx, &(d, barrier_before)) in active.iter().enumerate() {
+        for (idx, &(d, before)) in active.iter().enumerate() {
+            let barrier_before = before.is_set();
+            barriers.encode(&e, barrier_before);
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
                 if idx >= wave_end {
                     let mut end = idx + 1;
-                    while end < active.len() && !active[end].1 {
+                    while end < active.len() && !active[end].1.is_set() {
                         end += 1;
-                    }
-                    if idx > 0 {
-                        e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
                     }
                     if let Some(out) = &gate_out {
                         batch_records.clear();
@@ -5153,9 +5091,6 @@ impl Metal {
                     _ => None,
                 }
             } else {
-                if concurrent && barrier_before {
-                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
-                }
                 match (d.indirect, &gate_out) {
                     (Some(record), Some(out)) => {
                         let at = gates * GATE_STRIDE;
@@ -5183,12 +5118,12 @@ impl Metal {
                     self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
                 }
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static, &mut held);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                e.useResource_usage(
-                    ProtocolObject::from_ref(&*b.buf),
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                );
+                let r = ProtocolObject::from_ref(&*b.buf);
+                if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
+                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                }
             }
             match &gated {
                 // SAFETY: the gate wrote three words there.
@@ -5201,7 +5136,7 @@ impl Metal {
                 },
                 None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
             }
-            frame_time::count(Metric::Dispatches, 1);
+            barriers.record_dispatch(barrier_before);
         }
         if let Some(o) = order {
             o.update_compute(&e);
@@ -5558,7 +5493,7 @@ impl Metal {
             },
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
-        let mut sent = SentRender::default();
+        let mut sent = SentRender { held: Held::new(encode_dedup()), ..Default::default() };
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -5695,14 +5630,13 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps);
+            self.bind_root_render(&e, d, &mut sent);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&*b.buf),
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                    producer | MTLRenderStages::Fragment,
-                );
+                let (r, stages) = (ProtocolObject::from_ref(&*b.buf), producer | MTLRenderStages::Fragment);
+                if sent.held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
+                }
             }
             if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
                 // Native DX mesh/AS grids are supplied by these Metal commands. Runtime slots
@@ -5738,16 +5672,17 @@ impl Metal {
             }
             for &(slot, b, title) in &d.vertex_buffers {
                 let off = title as usize - b.base as usize;
-                // SAFETY: the buffer is live and `off` is inside it.
-                unsafe {
-                    e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot)
-                };
+                if sent.vertex_changed(slot, (Retained::as_ptr(&b.buf) as *const u8 as usize, off)) {
+                    // SAFETY: the buffer is live and `off` is inside it.
+                    unsafe {
+                        e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot)
+                    };
+                }
                 if self.names(b, set_on_queue) {
-                    e.useResource_usage_stages(
-                        ProtocolObject::from_ref(&*b.buf),
-                        MTLResourceUsage::Read,
-                        MTLRenderStages::Vertex,
-                    );
+                    let r = ProtocolObject::from_ref(&*b.buf);
+                    if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
+                        e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
+                    }
                 }
             }
             let prim = match d.topology {
@@ -5781,12 +5716,12 @@ impl Metal {
                 match (d.call, d.index_buffer) {
                     (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
                     (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
-                        set_index_type(&e, 0);
+                        set_index_type(&e, &mut sent, 0);
                         // SAFETY: as above.
                         unsafe { e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, args, at) };
                     }
                     (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
-                        set_index_type(&e, if wide { 2 } else { 1 });
+                        set_index_type(&e, &mut sent, if wide { 2 } else { 1 });
                         if self.names(b, set_on_queue) {
                             e.useResource_usage_stages(
                                 ProtocolObject::from_ref(&*b.buf),
@@ -5831,7 +5766,7 @@ impl Metal {
                     if vertex_count == 0 { continue; }
                     dp[..4].copy_from_slice(&args);
                     ib = 0;
-                    set_draw_bytes(&e, &dp, ib);
+                    set_draw_bytes(&e, &mut sent, &dp, ib);
                     // SAFETY: arguments are plain counts.
                     unsafe {
                         e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -5870,7 +5805,7 @@ impl Metal {
                         first_instance,
                     ];
                     ib = if wide { 2 } else { 1 };
-                    set_draw_bytes(&e, &dp, ib);
+                    set_draw_bytes(&e, &mut sent, &dp, ib);
                     if self.names(b, set_on_queue) {
                         e.useResource_usage_stages(
                             ProtocolObject::from_ref(&*b.buf),
@@ -6110,9 +6045,58 @@ struct SentRender {
     scissor: Option<MTLScissorRect>,
     /// Per heap slot: the buffer and the stages it went to (`bind_root_render`).
     bound_heaps: [Option<(usize, u8)>; 2],
+    /// `BAREMETAL_ENCODE_DEDUP`: the index-type word and, per slot, the vertex buffer last set.
+    index_type: Option<u16>,
+    vertex: [Option<(usize, usize)>; 16],
+    held: Held,
 }
 
-fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, dp: &[u32; 5], index_type: u16) {
+impl SentRender {
+    fn vertex_changed(&mut self, slot: usize, buffer: (usize, usize)) -> bool {
+        !self.held.on || self.vertex.get_mut(slot).is_none_or(|last| set_if_changed(last, buffer))
+    }
+}
+
+/// `BAREMETAL_ENCODE_DEDUP`: what one encoder holds of setBytes arguments (per stage: vertex, mesh,
+/// object, fragment; compute uses 0) and `useResource` calls, which Metal keeps for the encoder.
+#[derive(Default)]
+struct Held {
+    on: bool,
+    args: [Option<Vec<u8>>; 4],
+    used: baremetal_core::fast_hash::HashSet<(usize, usize, usize)>,
+}
+
+impl Held {
+    fn new(on: bool) -> Self {
+        Self { on, ..Self::default() }
+    }
+
+    /// Whether `bytes` differ from what `stage`'s argument slot holds, recording them.
+    fn args_changed(&mut self, stage: usize, bytes: &[u8]) -> bool {
+        if !self.on {
+            return true;
+        }
+        let last = self.args[stage].get_or_insert_with(Vec::new);
+        if last == bytes {
+            return false;
+        }
+        last.clear();
+        last.extend_from_slice(bytes);
+        true
+    }
+
+    /// Whether the encoder has not yet been told to use `r` this way, recording it.
+    fn use_changed(&mut self, r: &ProtocolObject<dyn MTLResource>, usage: usize, stages: usize) -> bool {
+        !self.on || self.used.insert((std::ptr::from_ref(r) as *const u8 as usize, usage, stages))
+    }
+}
+
+/// `BAREMETAL_ENCODE_DEDUP`.
+fn encode_dedup() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::ENCODE_DEDUP)
+}
+
+fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, sent: &mut SentRender, dp: &[u32; 5], index_type: u16) {
     // SAFETY: setVertexBytes copies the bytes before returning.
     unsafe {
         e.setVertexBytes_length_atIndex(
@@ -6121,11 +6105,14 @@ fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, dp: &[u32; 5]
             DRAW_ARGUMENTS,
         );
     }
-    set_index_type(e, index_type);
+    set_index_type(e, sent, index_type);
 }
 
 /// The converter's index type word (0 = not indexed, else Metal's index type + 1).
-fn set_index_type(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, index_type: u16) {
+fn set_index_type(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, sent: &mut SentRender, index_type: u16) {
+    if sent.held.on && !set_if_changed(&mut sent.index_type, index_type) {
+        return;
+    }
     // SAFETY: setVertexBytes copies the bytes before returning.
     unsafe {
         e.setVertexBytes_length_atIndex(
@@ -6580,6 +6567,26 @@ mod render_target_tests {
         let again = Metal::new();
         REFUSE_DEPTH_STATE.with(|r| r.set(false));
         assert!(again.is_err(), "a device without a default depth state must not be made");
+    }
+
+    /// `BAREMETAL_ENCODE_DEDUP`: an identical bind is skipped, a changed one is sent, a new
+    /// encoder (a fresh `SentRender`) binds again, and with the switch off everything is sent.
+    #[test]
+    fn encode_dedup_skips_what_the_encoder_already_holds() {
+        let mut sent = SentRender { held: Held::new(true), ..Default::default() };
+        assert!(sent.held.args_changed(0, &[1, 2, 3]));
+        assert!(!sent.held.args_changed(0, &[1, 2, 3]));
+        assert!(sent.held.args_changed(3, &[1, 2, 3]), "another stage's slot is its own");
+        assert!(sent.held.args_changed(0, &[1, 2, 4]));
+        assert!(sent.vertex_changed(1, (0x10, 0)));
+        assert!(!sent.vertex_changed(1, (0x10, 0)));
+        assert!(sent.vertex_changed(1, (0x10, 64)));
+        assert!(sent.held.used.insert((1, 1, 1)) && !sent.held.used.insert((1, 1, 1)));
+        let mut fresh = SentRender { held: Held::new(true), ..Default::default() };
+        assert!(fresh.held.args_changed(0, &[1, 2, 4]) && fresh.vertex_changed(1, (0x10, 64)));
+        let mut off = SentRender::default();
+        assert!(off.held.args_changed(0, &[1]) && off.held.args_changed(0, &[1]));
+        assert!(off.vertex_changed(1, (0x10, 0)) && off.vertex_changed(1, (0x10, 0)));
     }
 
     #[test]

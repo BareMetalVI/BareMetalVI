@@ -9,6 +9,7 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
+pub mod fast_hash;
 pub mod logging;
 pub mod policy;
 pub mod switch;

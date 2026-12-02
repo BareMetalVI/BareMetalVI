@@ -99,7 +99,7 @@ pub struct NativeImage {
     len: usize,
     info: ImageInfo,
     patched: AtomicBool,
-    stubs: Mutex<Option<(usize, usize)>>,
+    stubs: Mutex<Vec<(usize, usize)>>,
 }
 
 // SAFETY: the base is just an address; the image has no interior state.
@@ -134,7 +134,7 @@ impl NativeImage {
             len,
             info,
             patched: AtomicBool::new(false),
-            stubs: Mutex::new(None),
+            stubs: Mutex::new(Vec::new()),
         };
         if let Err(err) = image.copy_sections(bytes).and_then(|()| image.relocate(bytes)) {
             // SAFETY: fresh mapping not yet exposed to unwind tables or title code.
@@ -337,7 +337,12 @@ impl NativeImage {
     pub fn finalize(&self) -> Result<()> {
         if !self.patched.swap(true, Ordering::AcqRel) {
             #[cfg(target_arch = "x86_64")]
-            self.patch_rosetta_loops();
+            {
+                self.patch_rosetta_loops();
+                if crate::sse4a::enabled() {
+                    self.patch_sse4a();
+                }
+            }
         }
         let page = mem::page_size();
         let mut pages = vec![0u32; self.len / page];
@@ -429,6 +434,65 @@ impl NativeImage {
         }
     }
 
+    /// Rewrites the SSE4a `insertq` / `extrq` sites that earlier runs trapped on (`sse4a`), while
+    /// the mapping is still `READ_WRITE`. Only a site whose bytes still match what the trap
+    /// handler recorded is touched; the byte scan is a census for the debug log.
+    #[cfg(target_arch = "x86_64")]
+    fn patch_sse4a(&self) {
+        let exec_len = |s: &baremetal_pe::SectionInfo| {
+            let len = if s.virtual_size == 0 { s.file_size } else { s.file_size.min(s.virtual_size) } as usize;
+            (s.characteristics & SCN_MEM_EXECUTE != 0).then_some(len)
+        };
+        let code_of = |at: usize, n: usize| {
+            let end = at.checked_add(n)?;
+            self.info
+                .sections
+                .iter()
+                .any(|s| exec_len(s).is_some_and(|len| at >= s.rva as usize && end <= s.rva as usize + len && end <= self.len))
+                // SAFETY: inside an executable section of our `READ_WRITE` mapping.
+                .then(|| unsafe { std::slice::from_raw_parts((self.base + at) as *const u8, n) })
+        };
+        let sites: Vec<usize> = crate::sse4a::listed(self.base)
+            .iter()
+            .filter(|(at, bytes)| {
+                bytes.len() >= crate::sse4a::JUMP_LEN
+                    && code_of(*at, bytes.len()) == Some(bytes)
+                    && crate::sse4a::decode(bytes).is_some_and(|s| s.len == bytes.len())
+            })
+            .map(|(at, _)| *at)
+            .collect();
+        let census = tracing::enabled!(tracing::Level::DEBUG).then(|| {
+            let mut found = 0;
+            for s in &self.info.sections {
+                if let Some(code) = exec_len(s).and_then(|len| code_of(s.rva as usize, len)) {
+                    let (sites, short) = crate::sse4a::scan(code);
+                    found += sites.len() + short;
+                }
+            }
+            found
+        });
+        let patched = self.install_sse4a_stubs(&sites);
+        tracing::info!(
+            base = format_args!("{:#x}", self.base),
+            sse4a_sites = patched,
+            sse4a_listed = crate::sse4a::listed(self.base).len(),
+            sse4a_census = census,
+            "rewrote the SSE4a insertq/extrq sites seen trapping (the rest still trap)"
+        );
+    }
+
+    /// Stubs for the SSE4a sites at `sites` (RVAs) and jumps to them; how many were made.
+    #[cfg(target_arch = "x86_64")]
+    fn install_sse4a_stubs(&self, sites: &[usize]) -> usize {
+        match install_sse4a(self.base, self.len, sites) {
+            Some((pool, cap, n)) => {
+                self.stubs.lock().unwrap_or_else(|e| e.into_inner()).push((pool, cap));
+                n
+            }
+            None => 0,
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn install_clzero_stubs(
         &self,
@@ -483,7 +547,7 @@ impl NativeImage {
                     );
                 }
             }
-            *self.stubs.lock().unwrap_or_else(|e| e.into_inner()) = Some((pool, stub_cap));
+            self.stubs.lock().unwrap_or_else(|e| e.into_inner()).push((pool, stub_cap));
             patches.len()
         } else {
             // SAFETY: no site jump has been written into the image, so nothing references `pool`.
@@ -501,13 +565,61 @@ impl NativeImage {
         #[cfg(target_arch = "x86_64")]
         super::run::forget_image(self.base);
         seh::unwind::remove_image(self.base);
-        if let Some((pool, size)) = self.stubs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        for (pool, size) in std::mem::take(&mut *self.stubs.lock().unwrap_or_else(|e| e.into_inner())) {
             // SAFETY: forwarded from the caller.
             unsafe { mem::release(pool as *mut u8, size) }.ok();
         }
         // SAFETY: forwarded from the caller.
         unsafe { mem::release(self.base as *mut u8, self.len) }.ok();
     }
+}
+
+/// Writes a stub for each SSE4a site (RVAs in the writable image at `base`) and the jump to it;
+/// the stub pool's address and size and the count.
+#[cfg(target_arch = "x86_64")]
+fn install_sse4a(base: usize, len: usize, sites: &[usize]) -> Option<(usize, usize, usize)> {
+    use crate::sse4a::{SLOT, decode, emit, jump};
+
+    if sites.is_empty() {
+        return None;
+    }
+    let cap = (sites.len() * SLOT).next_multiple_of(mem::page_size());
+    let Some(pool) = alloc_stubs_near(base, len, cap) else {
+        tracing::warn!(sites = sites.len(), "no free range within ±2 GiB for SSE4a stubs; traps stay active");
+        return None;
+    };
+    let mut patches = Vec::new();
+    for &rva in sites {
+        let site = base + rva;
+        // SAFETY: a verified site of up to 7 bytes inside an image section.
+        let bytes = unsafe { std::slice::from_raw_parts(site as *const u8, 7.min(len - rva)) };
+        let Some(s) = decode(bytes) else { continue };
+        let slot = pool + patches.len() * SLOT;
+        let (Some(code), Some(branch)) =
+            (emit(s, slot as u64, (site + s.len) as u64), jump(site as u64, s.len, slot as u64))
+        else {
+            continue;
+        };
+        // SAFETY: `slot..slot + SLOT` is in the writable pool.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), slot as *mut u8, code.len()) };
+        patches.push((site, branch));
+    }
+    // SAFETY: the pool is ours; its code is final before any jump to it is written.
+    let ready = !patches.is_empty() && unsafe { mem::protect(pool as *mut u8, cap, Protect::READ_EXECUTE).is_ok() };
+    if !ready {
+        // SAFETY: nothing jumps into the pool.
+        let _ = unsafe { mem::release(pool as *mut u8, cap) };
+        return None;
+    }
+    // SAFETY: as above; the image pages are still writable.
+    unsafe {
+        mem::flush_icache(pool as *mut u8, cap);
+        for (site, branch) in &patches {
+            std::ptr::copy_nonoverlapping(branch.as_ptr(), *site as *mut u8, branch.len());
+        }
+    }
+    crate::sse4a::PATCHED.fetch_add(patches.len() as u64, Ordering::Relaxed);
+    Some((pool, cap, patches.len()))
 }
 
 /// Allocates `size` writable bytes within `rel32` reach of every byte in
@@ -942,7 +1054,7 @@ mod tests {
                 limit_reg: 2,
             }];
             assert_eq!(fail_img.install_clzero_stubs(&sites, |_, _| false), 0);
-            assert!(fail_img.stubs.lock().unwrap().is_none());
+            assert!(fail_img.stubs.lock().unwrap().is_empty());
             // SAFETY: inside `fail_img`'s `.text` section.
             let untouched =
                 unsafe { std::slice::from_raw_parts((fail_img.base() + 0x1003) as *const u8, 12) };
@@ -953,7 +1065,7 @@ mod tests {
 
         let img = NativeImage::map(&build_pe(0x6100_0000_0000), None).unwrap();
         img.finalize().unwrap();
-        assert!(img.stubs.lock().unwrap().is_some(), "clzero stub pool allocated");
+        assert!(!img.stubs.lock().unwrap().is_empty(), "clzero stub pool allocated");
         let code_base = img.base() + 0x1000;
 
         // Verify only the leading 7 bytes (`clzero; add rax, 0x40`) were overwritten, leaving
@@ -1143,5 +1255,153 @@ mod tests {
         assert_eq!(worker.join(), 0);
         // SAFETY: worker has exited.
         unsafe { img.unmap() };
+    }
+}
+
+/// The rewritten SSE4a sites run under Rosetta and match `seh::signal::sse4a` (the trap handler's
+/// emulation) bit for bit: every length and index of the immediate forms, a sweep of the register
+/// forms' fields, random operands, with `rax`, `rcx`, `rdx`, `rbx`, RFLAGS and the other XMM
+/// registers unchanged.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod sse4a_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    const SENTINELS: [u64; 4] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0123];
+
+    /// `extern "C" fn(state, out, snippet)`: loads the 16 XMM registers from `state`, sets the
+    /// flags and four GPRs to known values, calls the snippet and stores everything back
+    /// (`out`: flags, rax, rcx, rdx, rbx).
+    fn harness() -> Vec<u8> {
+        let mut c = vec![0x53, 0x49, 0x89, 0xF0, 0x49, 0x89, 0xD1]; // push rbx; mov r8, rsi; mov r9, rdx
+        for x in 0..16u8 {
+            // movups xmm<x>, [rdi + 16 * x]
+            c.extend([0x40 | (x >> 3) << 2, 0x0F, 0x10, 0x87 | (x & 7) << 3]);
+            c.extend((16 * u32::from(x)).to_le_bytes());
+        }
+        for (op, v) in [0xB8u8, 0xB9, 0xBA, 0xBB].into_iter().zip(SENTINELS) {
+            c.extend([0x48, op]);
+            c.extend(v.to_le_bytes());
+        }
+        c.extend([0x45, 0x31, 0xDB, 0xF9]); // xor r11d, r11d; stc: CF, ZF and PF set
+        c.extend([0x41, 0xFF, 0xD1]); // call r9
+        c.extend([0x9C, 0x41, 0x8F, 0x00]); // pushfq; pop qword [r8]
+        c.extend([0x49, 0x89, 0x40, 0x08, 0x49, 0x89, 0x48, 0x10, 0x49, 0x89, 0x50, 0x18, 0x49, 0x89, 0x58, 0x20]);
+        for x in 0..16u8 {
+            // movups [rdi + 16 * x], xmm<x>
+            c.extend([0x40 | (x >> 3) << 2, 0x0F, 0x11, 0x87 | (x & 7) << 3]);
+            c.extend((16 * u32::from(x)).to_le_bytes());
+        }
+        c.extend([0x5B, 0xC3]); // pop rbx; ret
+        c
+    }
+
+    #[test]
+    fn rewritten_sites_match_the_trap_handlers_emulation() {
+        const SNIPPET: usize = 16;
+        // (site bytes, how to run it) for every case; the snippet is the instruction and a `ret`.
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        let mut n = 0u32;
+        for prefix in [0xF2u8, 0x66] {
+            for bits in 0..64u8 {
+                for at in 0..64u8 {
+                    // Rotate the registers, with the same one as both operands now and then.
+                    let a = (n * 5 % 16) as u8;
+                    let b = if n % 7 == 0 { a } else { (n * 3 % 16 + 1) as u8 % 16 };
+                    n += 1;
+                    let (reg, rm) = if prefix == 0xF2 { (a, b) } else { (0, a) };
+                    let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
+                    // The length byte also carries junk in its top two bits.
+                    let junk = if n % 3 == 0 { 0xC0 } else { 0 };
+                    cases.push(vec![prefix, rex, 0x0F, 0x78, 0xC0 | (reg & 7) << 3 | rm & 7, bits | junk, at | junk]);
+                }
+            }
+        }
+        // Register forms, as the 5-byte REX forms the rewrite covers.
+        let mut reg_cases = Vec::new();
+        for prefix in [0xF2u8, 0x66] {
+            for (a, b) in [(0u8, 1u8), (9, 2), (3, 14), (15, 8), (5, 5), (12, 12), (7, 0)] {
+                let rex = 0x40 | (a >> 3) << 2 | b >> 3;
+                reg_cases.push(vec![prefix, rex, 0x0F, 0x79, 0xC0 | (a & 7) << 3 | b & 7]);
+            }
+        }
+        let all: Vec<Vec<u8>> = cases.iter().chain(&reg_cases).cloned().collect();
+
+        let page = mem::page_size();
+        let harness = harness();
+        let code_len = (harness.len() + all.len() * SNIPPET).next_multiple_of(page);
+        // SAFETY: a fresh mapping of ours.
+        let base = unsafe { mem::alloc(None, code_len, Protect::READ_WRITE) }.unwrap() as usize;
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::copy_nonoverlapping(harness.as_ptr(), base as *mut u8, harness.len()) };
+        let first = harness.len().next_multiple_of(16);
+        let mut sites = Vec::new();
+        for (i, insn) in all.iter().enumerate() {
+            let at = first + i * SNIPPET;
+            let mut code = insn.clone();
+            code.push(0xC3);
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (base + at) as *mut u8, code.len()) };
+            sites.push(at);
+        }
+        assert_eq!(install_sse4a(base, code_len, &sites).unwrap().2, all.len());
+        // SAFETY: the code is final.
+        unsafe {
+            mem::protect(base as *mut u8, code_len, Protect::READ_EXECUTE).unwrap();
+            mem::flush_icache(base as *mut u8, code_len);
+        }
+        type Run = unsafe extern "C" fn(*mut [[u8; 16]; 16], *mut [u64; 5], usize);
+        // SAFETY: the harness is at the start of the mapping.
+        let run: Run = unsafe { std::mem::transmute(base) };
+
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut check = |insn: &[u8], at: usize, state: [[u8; 16]; 16]| {
+            let mut want = state;
+            assert_eq!(crate::native::seh::signal::sse4a(insn, &mut want), Some(insn.len()));
+            let mut got = state;
+            let mut out = [0u64; 5];
+            // SAFETY: the snippet is rewritten code ending in `ret`.
+            unsafe { run(&raw mut got, &raw mut out, base + at) };
+            assert_eq!(got, want, "{insn:02x?}");
+            assert_eq!(out[1..], SENTINELS, "{insn:02x?}: GPRs");
+            assert_eq!(out[0] & 0x8d5, 0x45, "{insn:02x?}: flags {:#x}", out[0]);
+        };
+        let random = |rng: &mut Rng| {
+            let mut s = [[0u8; 16]; 16];
+            for r in &mut s {
+                r[..8].copy_from_slice(&rng.next().to_le_bytes());
+                r[8..].copy_from_slice(&rng.next().to_le_bytes());
+            }
+            s
+        };
+        for (i, insn) in cases.iter().enumerate() {
+            for state in [random(&mut rng), random(&mut rng), [[0xFF; 16]; 16], [[0; 16]; 16]] {
+                check(insn, first + i * SNIPPET, state);
+            }
+        }
+        // Register forms: fields at the low or high half of the source, across every length and
+        // index byte (past 63 included), also a few full random bytes.
+        for (j, insn) in reg_cases.iter().enumerate() {
+            let at = first + (cases.len() + j) * SNIPPET;
+            let src = usize::from(insn[4] & 7 | (insn[1] & 1) << 3);
+            let half = if insn[0] == 0xF2 { 8 } else { 0 };
+            for len in (0..=70u8).chain([0x80, 0xC1, 0xFF]) {
+                for idx in (0..=70u8).chain([0x80, 0xFF]) {
+                    let mut state = random(&mut rng);
+                    state[src][half] = len;
+                    state[src][half + 1] = idx;
+                    check(insn, at, state);
+                }
+            }
+        }
     }
 }

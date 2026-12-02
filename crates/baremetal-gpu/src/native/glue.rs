@@ -65,10 +65,31 @@ struct TitleGuard {
     guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
     held: Option<frame_time::LockTiming>,
     kind: Metric,
+    /// Nanoseconds of `held` spent draining the queues, billed to their own counters, not `kind`.
+    drained: u64,
 }
 
 impl TitleGuard {
+    /// Drains the retired lists and deferred mirrors, billing the time to `DrainRetired` and
+    /// `DrainDeferred` instead of whichever kind locked.
+    fn drain(&mut self, retired: bool) {
+        let started = frame_time::start();
+        if retired {
+            super::list_local::drain_retired();
+        } else {
+            drain_deferred(self);
+        }
+        if let Some(started) = started {
+            let ns = started.elapsed().as_nanos() as u64;
+            self.drained += ns;
+            frame_time::count(if retired { Metric::DrainRetired } else { Metric::DrainDeferred }, ns);
+        }
+    }
+
     fn may_reclaim_memory(&self) -> bool {
+        if ON_SUBMIT_THREAD.with(|on| on.get()) {
+            return false;
+        }
         // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
         // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
         matches!(
@@ -76,6 +97,11 @@ impl TitleGuard {
             Metric::HoldSubmit
                 | Metric::HoldResource
                 | Metric::HoldList
+                | Metric::HoldListTargets
+                | Metric::HoldListClearRtv
+                | Metric::HoldListClearDsv
+                | Metric::HoldListCopyResource
+                | Metric::HoldListCopyRegion
                 | Metric::HoldFence
                 | Metric::HoldMirror
                 | Metric::HoldSync
@@ -99,7 +125,7 @@ impl std::ops::DerefMut for TitleGuard {
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        super::list_local::drain_retired();
+        self.drain(true);
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
         let mut wake_timer = false;
@@ -127,7 +153,7 @@ impl Drop for TitleGuard {
             }
         }
         if let Some(held) = self.held.take() {
-            frame_time::lock_released(held, self.kind);
+            frame_time::lock_released(held, self.kind, self.drained);
         }
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
@@ -143,9 +169,9 @@ fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
-    let mut guard = TitleGuard { guard: Some(guard), held, kind };
-    super::list_local::drain_retired();
-    drain_deferred(&mut guard);
+    let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
+    guard.drain(true);
+    guard.drain(false);
     guard
 }
 
@@ -324,9 +350,9 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
-    let mut guard = TitleGuard { guard: Some(guard), held, kind };
-    super::list_local::drain_retired();
-    drain_deferred(&mut guard);
+    let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
+    guard.drain(true);
+    guard.drain(false);
     Some(guard)
 }
 
@@ -582,10 +608,20 @@ pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
+    with_list_kind(Metric::HoldList, this, f)
+}
+
+/// [`with_list`], the time the lock is held counted under `kind`.
+#[track_caller]
+fn with_list_kind<R>(
+    kind: Metric,
+    this: This,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
     if this.is_null() {
         return None;
     }
-    with_title_kind(Metric::HoldList, |t| {
+    with_title_kind(kind, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         super::list_local::materialize(t, &mut list);
@@ -600,13 +636,22 @@ fn with_list_raw<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
+    with_list_raw_kind(Metric::HoldList, this, f)
+}
+
+#[track_caller]
+fn with_list_raw_kind<R>(
+    kind: Metric,
+    this: This,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
     if pass_on() || !super::list_local::enabled() {
-        return with_list(this, f);
+        return with_list_kind(kind, this, f);
     }
     if this.is_null() {
         return None;
     }
-    with_title_kind(Metric::HoldList, |t| {
+    with_title_kind(kind, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         f(t, &mut list)
@@ -643,7 +688,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
-        && !super::ambient::on()
+        && (!super::ambient::on() || super::ambient::fast())
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()
@@ -736,6 +781,243 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+/// `BAREMETAL_SUBMIT_THREAD=1`: what the "baremetal submit" thread runs, in the order the title's
+/// calls came. Submissions, queue signals and waits, queue and fence releases and presents all go
+/// through the one [`Fifo`], so a fence is signalled only after the work submitted before it and
+/// the queues keep the order the title gave them.
+enum Job {
+    /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
+    /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
+    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
+    /// The list was reset or released: its kept recording goes.
+    ForgetList(usize),
+    Signal { queue: usize, fence: usize, initial: u64, value: u64 },
+    Wait { queue: usize, fence: usize, initial: u64, value: u64 },
+    QueueReleased(usize),
+    Present { queue: usize, keys: Vec<usize> },
+    /// Answered once every job before it has run.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+impl Job {
+    fn kind(&self) -> &'static str {
+        match self {
+            Job::Submit { .. } => "submit",
+            Job::ForgetList(_) => "forget_list",
+            Job::Signal { .. } => "signal",
+            Job::Wait { .. } => "wait",
+            Job::QueueReleased(_) => "queue_released",
+            Job::Present { .. } => "present",
+            Job::Flush(_) => "flush",
+        }
+    }
+}
+
+/// The recordings the submit thread has run, by list: D3D12 lets a closed list be executed again
+/// without `Reset`. Dropped on `Reset` or release ([`Job::ForgetList`]) or when the list is
+/// recorded and submitted anew.
+struct Kept<T>(std::collections::HashMap<usize, T>);
+
+impl<T> Kept<T> {
+    /// Keeps the fresh recordings; gives back the keys in order and the recordings they replaced.
+    fn store(&mut self, lists: Vec<(usize, Option<T>)>) -> (Vec<usize>, Vec<T>) {
+        let mut replaced = Vec::new();
+        let keys = lists
+            .into_iter()
+            .map(|(key, recording)| {
+                replaced.extend(recording.and_then(|r| self.0.insert(key, r)));
+                key
+            })
+            .collect();
+        (keys, replaced)
+    }
+}
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(Default::default()));
+}
+
+struct Queued(Job);
+// SAFETY: the `Rc`s and Objective-C objects inside a queued recording are moved by value, never
+// cloned or dropped off `TITLE`: the thread that runs the job builds its segments under `TITLE`
+// and retires the recording (`retire_list`) like a `Reset` list.
+unsafe impl Send for Queued {}
+
+thread_local! {
+    /// Set on the submit thread, which is not a title thread: it must not run `XMemFree`.
+    static ON_SUBMIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A bounded queue with one consumer thread, which runs the jobs in the order they were pushed.
+struct Fifo<J: Send + 'static> {
+    tx: std::sync::mpsc::SyncSender<J>,
+    /// Jobs pushed and not yet finished.
+    depth: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<J: Send + 'static> Fifo<J> {
+    fn spawn(name: &str, capacity: usize, mut run: impl FnMut(J) + Send + 'static) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued = depth.clone();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for job in rx {
+                    run(job);
+                    queued.fetch_sub(1, Ordering::AcqRel);
+                }
+            })
+            .ok()?;
+        Some(Fifo { tx, depth })
+    }
+
+    /// Queues `job` behind the earlier ones, waiting while the queue is full; gives it back if
+    /// the consumer is gone.
+    fn push(&self, job: J) -> Result<(), J> {
+        let depth = self.depth.fetch_add(1, Ordering::AcqRel) + 1;
+        frame_time::maximum(Metric::SubmitQueueDepth, depth as u64);
+        self.tx.send(job).map_err(|e| {
+            self.depth.fetch_sub(1, Ordering::AcqRel);
+            e.0
+        })
+    }
+}
+
+/// About two frames of jobs (a world frame is some 30 submissions with their signals) before a
+/// title thread has to wait for the submit thread.
+const SUBMIT_QUEUE: usize = 96;
+
+fn submit_worker() -> Option<&'static Fifo<Queued>> {
+    static WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if cfg!(test) || !baremetal_core::env_flag("BAREMETAL_SUBMIT_THREAD", false) {
+                return None;
+            }
+            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
+                ON_SUBMIT_THREAD.with(|on| on.set(true));
+                let _busy = Timer::new(Metric::SubmitBusy);
+                let kind = job.kind();
+                // A dead thread would leave its queued fence signals unrun (the title hangs in a
+                // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
+                    tracing::error!("the submit thread panicked in a {kind} job: aborting");
+                    std::process::abort();
+                }
+            })
+        })
+        .as_ref()
+}
+
+fn enqueue(w: &Fifo<Queued>, job: Job) {
+    let timer = Timer::new(Metric::SubmitEnqueue);
+    let pushed = w.push(Queued(job));
+    drop(timer);
+    // The thread is gone: run it here.
+    if let Err(Queued(job)) = pushed {
+        run_job(job);
+    }
+}
+
+/// Runs `job` after everything queued before it, or now without the submit thread.
+fn send(job: Job) {
+    match submit_worker() {
+        Some(w) => enqueue(w, job),
+        None => run_job(job),
+    }
+}
+
+/// Returns once every job queued so far has run.
+fn flush(w: &Fifo<Queued>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if w.push(Queued(Job::Flush(tx))).is_ok() {
+        let _ = rx.recv();
+    }
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Submit { queue, lists } => KEPT.with_borrow_mut(|kept| {
+            let (keys, replaced) = kept.store(lists);
+            replaced.into_iter().for_each(super::list_local::retire_list);
+            let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
+            submit_now(queue as This, &Lists::Owned(&recordings));
+        }),
+        Job::ForgetList(list) => {
+            if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
+                super::list_local::retire_list(recording);
+            }
+        }
+        Job::Signal { queue, fence, initial, value } => {
+            with_title_kind(Metric::HoldFence, |t| {
+                let _ = t.ensure_queue(queue);
+                t.signal_queue(queue, fence, initial, value);
+            });
+        }
+        Job::Wait { queue, fence, initial, value } => {
+            with_title_kind(Metric::HoldFence, |t| {
+                let _ = t.ensure_queue(queue);
+                t.wait_queue(queue, fence, initial, value);
+            });
+        }
+        Job::QueueReleased(queue) => {
+            with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
+        }
+        Job::Present { queue, keys } => {
+            present_now(queue, &keys);
+        }
+        Job::Flush(done) => {
+            let _ = done.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_submit_queue_runs_jobs_in_order_and_counts_them() {
+    let (done, finished) = std::sync::mpsc::channel();
+    let mut ran = Vec::new();
+    let q = Fifo::spawn("test submit", 2, move |n: u32| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        ran.push(n);
+        if n == 19 {
+            done.send(std::mem::take(&mut ran)).unwrap();
+        }
+    })
+    .expect("worker thread");
+    // More jobs than the bound: pushes wait for room, and nothing is reordered or lost.
+    for n in 0..20 {
+        q.push(n).expect("consumer alive");
+    }
+    let ran = finished.recv_timeout(std::time::Duration::from_secs(10)).expect("all jobs ran");
+    assert_eq!(ran, (0..20).collect::<Vec<_>>());
+    let started = std::time::Instant::now();
+    while q.depth.load(Ordering::Acquire) != 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "depth never returned to 0");
+        std::thread::yield_now();
+    }
+}
+
+/// Where a submission's lists are: the title's, locked one at a time, or ones the submit thread owns.
+pub(super) enum Lists<'a> {
+    Live(&'a [This]),
+    Owned(&'a [&'a MetalList]),
+}
+
+impl Lists<'_> {
+    pub(super) fn each(&self, mut f: impl FnMut(&MetalList)) {
+        match self {
+            Lists::Live(lists) => {
+                for &l in lists.iter().filter(|l| !l.is_null()) {
+                    f(&crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()));
+                }
+            }
+            Lists::Owned(lists) => lists.iter().for_each(|&l| f(l)),
+        }
+    }
+}
+
 /// Submission order, also held when an A/B phase changes at a present boundary.
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
@@ -745,6 +1027,51 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    if let Some(w) = submit_worker() {
+        let live = || lists.iter().filter(|l| !l.is_null());
+        let taken = live()
+            .map(|&l| {
+                let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
+                if list.fast.taken {
+                    // Executed again without `Reset`: the thread resubmits the recording it kept.
+                    frame_time::count(Metric::SubmitReexec, 1);
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| tracing::warn!("a list executed again without Reset: resubmitting its kept recording"));
+                    return (l as usize, None);
+                }
+                let recording = std::mem::take(&mut *list);
+                list.fast.taken = true;
+                (l as usize, Some(recording))
+            })
+            .collect();
+        // What these draws wrote is the GPU's now, before a CPU write that follows (`texture_cpu_written`).
+        apply_drew();
+        enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
+        return;
+    }
+    submit_now(queue, &Lists::Live(lists));
+}
+
+/// A list's kept recording goes when the list is reset or released.
+pub(crate) fn forget_list(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let Some(w) = submit_worker() else { return };
+    if crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner()).fast.taken {
+        enqueue(w, Job::ForgetList(this as usize));
+    }
+}
+
+/// Makes the textures drawn so far the GPU's.
+fn apply_drew() {
+    let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drew.is_empty() {
+        with_title_kind(Metric::HoldSubmit, |t| drew.into_iter().for_each(|key| t.gpu_written(key)));
+    }
+}
+
+fn submit_now(queue: This, lists: &Lists) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -760,11 +1087,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let segments = |t: &MetalTitle| {
         let _segments = Timer::new(Metric::Segments);
         let mut segments = Vec::new();
-        for &l in lists.iter().filter(|l| !l.is_null()) {
-            let list = crate::list::native(l);
-            let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            segments.extend(super::list_local::build_segments(t, &list));
-        }
+        lists.each(|l| segments.extend(super::list_local::build_segments(t, l)));
         segments
     };
     let mut named = Default::default();
@@ -779,13 +1102,17 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            let _t = Timer::new(Metric::SyncJobs);
             take_dispatch_writes(t);
-            if t.names_wanted() {
-                let segs = segments(t);
-                named = t.keep_named(segs.iter().map(|(l, _)| l));
-                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
-            } else {
-                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+            {
+                let _named = Timer::new(Metric::SyncNamed);
+                if t.names_wanted() {
+                    let segs = segments(t);
+                    named = t.keep_named(segs.iter().map(|(l, _)| l));
+                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                } else {
+                    super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                }
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
@@ -830,7 +1157,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
             drop(timer);
-            let extra = with_title_kind(Metric::HoldSync, |t| t.apply_probes(results)).unwrap_or_default();
+            let extra = with_title_kind(Metric::HoldSync, |t| {
+                let _t = Timer::new(Metric::SyncApplyProbes);
+                t.apply_probes(results)
+            })
+            .unwrap_or_default();
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
@@ -839,7 +1170,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            with_title_kind(Metric::HoldSync, |t| {
+                let _t = Timer::new(Metric::SyncUpload);
+                t.sync_apply(prepared)
+            });
         }
     }
     handoff.arm();
@@ -866,7 +1200,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        let segments = segments(t);
+        let segments = {
+            let _t = Timer::new(Metric::SubmitPrepTitle);
+            segments(t)
+        };
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -883,22 +1220,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.signal_queue(queue as usize, fence as usize, initial, value);
-    });
+    send(Job::Signal { queue: queue as usize, fence: fence as usize, initial, value });
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.wait_queue(queue as usize, fence as usize, initial, value);
-    });
+    send(Job::Wait { queue: queue as usize, fence: fence as usize, initial, value });
 }
 
 pub(crate) fn queue_released(queue: This) {
-    with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
+    send(Job::QueueReleased(queue as usize));
 }
 
 /// `ID3D12Fence::Signal`.
@@ -924,6 +1255,11 @@ pub(crate) fn fence_poll(fence: This) {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
+    // The fence's state is read and written at once on this thread: a queued forget could wipe a
+    // new fence that took the address.
+    if let Some(w) = submit_worker() {
+        flush(w);
+    }
     with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
 }
 
@@ -934,15 +1270,30 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
     loop {
-        match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
-            Some(true) => return true,
+        // Nothing held to pump: block on the GPU's event, a few ms at a time so work another
+        // thread holds meanwhile still gets pumped. Held work to release: poll as before.
+        enum Step {
+            Reached,
+            Poll,
+            Block(Box<dyn FnOnce(u64) -> bool>),
+        }
+        let step = with_title_kind(Metric::HoldFence, |t| {
+            if t.try_wait(fence as usize, initial, value) {
+                Step::Reached
+            } else {
+                t.blocker(fence as usize, initial, value).map_or(Step::Poll, Step::Block)
+            }
+        });
+        let left = timeout.saturating_sub(start.elapsed());
+        match step {
             None => return false,
-            Some(false) => {}
+            Some(Step::Reached) => return true,
+            _ if left.is_zero() => return false,
+            Some(Step::Block(block)) => {
+                block((left.as_millis() as u64).clamp(1, 4));
+            }
+            Some(Step::Poll) => std::thread::sleep(std::time::Duration::from_micros(200)),
         }
-        if start.elapsed() >= timeout {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
 
@@ -2009,12 +2360,19 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
+    let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
+    send(Job::Present { queue: queue as usize, keys });
+    drop(present);
+    super::textures::maybe_log_watch_trace(false);
+    // The frame line is written by `present_now` (`ab::present`), on the submit thread when queued.
+}
+
+fn present_now(queue: usize, keys: &[usize]) {
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
-        let _ = t.ensure_queue(queue as usize);
-        let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-        t.present(queue as usize, &keys)
+        let _ = t.ensure_queue(queue);
+        t.present(queue, keys)
     });
     let presented = matches!(&shown, Some(Ok(true)));
     match shown {
@@ -2024,8 +2382,6 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         }
         _ => {}
     }
-    drop(present);
-    super::textures::maybe_log_watch_trace(false);
     super::ab::present(presented, &SUBMIT_ORDER);
 }
 
@@ -2124,7 +2480,7 @@ pub(crate) fn texture_created(res: This) {
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListTargets, this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
         let depth_view = crate::descriptor::dsv_record(depth);
         let depth_key = depth_view.map(|r| r.resource as usize);
@@ -2246,7 +2602,7 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
 pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate::list::Rect]) {
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListClearRtv, this, |t, l| {
         if let Some(record) = crate::descriptor::rtv_record(handle)
             && let Some((texture, _)) = t.target_of(record)
         {
@@ -2291,7 +2647,7 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     {
         return;
     }
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListClearDsv, this, |t, l| {
         let tex = if subresources {
             t.depth_target_of(record).map(|(texture, _)| texture)
         } else {
@@ -5456,6 +5812,9 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, record
     }
     LAST_WHY.with(|w| w.set(""));
     let r = graphics_inner(t, l, mesh, one, records);
+    if cold_pending() {
+        return None;
+    }
     let why = LAST_WHY.with(|w| w.get());
     let out = match r {
         Some(true) => "ran-rect",
@@ -5601,6 +5960,76 @@ fn skip_hashes(v: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a cold graphics pipeline lookup asks of its caller, which then records again with the
+/// title and list locks released (#202): translate the pipeline's shaders, or wait for Metal's
+/// compile thread (the same wait [`pipe_lookup`] would otherwise make under the lock).
+enum ColdWork {
+    Translate(Vec<Arc<crate::pipeline::Shader>>),
+    Compile(baremetal_metal::metal::RenderCompileWait),
+}
+
+thread_local! {
+    static COLD_WORK: std::cell::RefCell<Option<ColdWork>> = const { std::cell::RefCell::new(None) };
+    /// Set for the last round of [`with_list_cold`]: the lookup waits under the lock, as it did
+    /// before the off-lock path, so the draw is not dropped.
+    static COLD_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn cold_pending() -> bool {
+    COLD_WORK.with_borrow(|w| w.is_some())
+}
+
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): see [`ColdWork`].
+fn render_offlock() -> bool {
+    baremetal_metal::metal::render_offlock() && !COLD_INLINE.get()
+}
+
+/// Runs the off-lock step [`graphics_inner`] left, if any: `true` means record the command again.
+/// It holds neither lock. Each step either leaves the next lookup a cache hit or spends the wait
+/// the lookup would have made, so a second round is the ordinary path.
+fn finish_cold_work() -> bool {
+    let Some(work) = COLD_WORK.take() else {
+        return false;
+    };
+    let _timed = Timer::counted(Metric::PipeOfflock, Metric::PipeOfflocks);
+    match work {
+        ColdWork::Translate(shaders) => {
+            for shader in shaders {
+                let _ = shader.native();
+            }
+        }
+        ColdWork::Compile(wait) => wait.wait(),
+    }
+    true
+}
+
+/// Records `record` on list `this` until no cold-pipeline step is left to run unlocked (at most
+/// [`COLD_ROUNDS`] times: the last round's lookup is made inline).
+fn with_list_cold<R>(this: This, record: impl Fn(&mut MetalTitle, &mut MetalList) -> R) -> Option<R> {
+    for _ in 0..COLD_ROUNDS {
+        let out = with_list(this, &record);
+        if !finish_cold_work() {
+            return out;
+        }
+    }
+    COLD_INLINE.set(true);
+    let out = with_list(this, &record);
+    COLD_INLINE.set(false);
+    COLD_WORK.with_borrow_mut(|w| *w = None);
+    out
+}
+
+const COLD_ROUNDS: usize = 4;
+
+#[test]
+fn cold_work_is_taken_once_and_asks_for_one_more_round() {
+    assert!(!finish_cold_work());
+    COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Translate(Vec::new())));
+    assert!(cold_pending());
+    assert!(finish_cold_work());
+    assert!(!cold_pending() && !finish_cold_work());
+}
+
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
     if skipped_pipeline(l.pipeline) {
         dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
@@ -5622,7 +6051,27 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
     // vertex program and complete its outputs; the backend expands their draw arguments.
     let rect = l.topology == 17;
     let targets = l.targets.clone();
-    let (made, strip) = match pipe(t, l.pipeline, &targets, rect, one) {
+    // A pipeline neither cached nor a builder's: its translation and Metal compile wait run
+    // with the locks released, and the command is recorded again (callers: `with_list_cold`).
+    // `COLD_WORK` empty after a call means the lookup finished (a hit, or made inline).
+    let looked = if !rect && !mesh && render_offlock() && !t.pipelines.contains_key(&l.pipeline) && !t.console_pipes.contains_key(&(l.pipeline, targets.clone())) && !crate::pipeline::is_builder(l.pipeline as This) {
+        let cold: Vec<_> = crate::pipeline::native_stages(l.pipeline as This)
+            .map(|(stages, _)| stages.into_iter().map(|s| s.1).filter(|s| !s.native_ready()).collect())
+            .unwrap_or_default();
+        if !cold.is_empty() && !frame_left().is_zero() {
+            COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Translate(cold)));
+            return None;
+        }
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| pipe(t, l.pipeline, &targets, rect, one));
+        if let Some(wait) = wait {
+            COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Compile(wait)));
+            return None;
+        }
+        made
+    } else {
+        pipe(t, l.pipeline, &targets, rect, one)
+    };
+    let (made, strip) = match looked {
         Pipe::Guess(g) => (guess(t, l, &g, rect, one), rect),
         Pipe::Skipped => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -5710,9 +6159,12 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     if super::list_local::try_draw_instanced(this, vertices, instances, first, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    with_list_cold(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let made = graphics(t, l, false, false, 1);
+        if cold_pending() {
+            return;
+        }
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         }
@@ -5761,10 +6213,13 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     if super::list_local::try_draw_indexed(this, indices, instances, first, base, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    with_list_cold(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let one = l.topology == 17 && one_rect_indices(l);
         let made = graphics(t, l, false, one, 1);
+        if cold_pending() {
+            return;
+        }
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         }
@@ -5921,9 +6376,14 @@ pub(crate) fn execute_indirect(
             if super::list_local::try_indirect_draw(this, command == Command::DrawIndexed, stride, max, records, count) {
                 return true;
             }
-            let mut start = std::time::Instant::now();
             let one = |l: &MetalList| command == Command::DrawIndexed && l.topology == 17 && one_rect_indices(l);
-            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l), max)).1 {
+            with_list_cold(this, |t, l| {
+            let start = std::time::Instant::now();
+            let made = graphics(t, l, false, one(l), max);
+            if cold_pending() {
+                return true;
+            }
+            match made {
                 // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
                 // rectangle (`one_rect_indices`), as directly.
                 Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
@@ -5983,7 +6443,7 @@ pub(crate) fn execute_indirect(
                     true
                 }
                 None => true,
-            })
+            }})
             .unwrap_or(true)
         }
     }
@@ -6279,7 +6739,7 @@ pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
         dst_info.layout.slices.max(1) as usize
     };
     let slices = src_slices.min(dst_slices);
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListCopyResource, this, |t, l| {
         if t.texture_of(src as usize).is_none() || t.texture_of(dst as usize).is_none() {
             return false;
         }
@@ -6367,7 +6827,7 @@ pub(crate) fn copy_texture_region(
                 return true;
             }
             let title_mips = (src_mip, dst_mip);
-            with_list_raw(this, |t, l| {
+            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(src.resource as usize).is_none() || t.texture_of(dst.resource as usize).is_none() {
                     return false;
                 }
@@ -6432,7 +6892,7 @@ pub(crate) fn copy_texture_region(
             else {
                 return false;
             };
-            with_list_raw(this, |t, l| {
+            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(dst.resource as usize).is_none() {
                     return false;
                 }
@@ -6480,7 +6940,7 @@ pub(crate) fn copy_texture_region(
             else {
                 return false;
             };
-            with_list_raw(this, |t, l| {
+            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(src.resource as usize).is_none() {
                     return false;
                 }
@@ -6532,6 +6992,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
+    forget_list(this);
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
         return;
@@ -6793,4 +7254,19 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
         1,
         "RawMemory::drop must run on a title thread strictly after releasing TITLE (2 = ran under TITLE!)"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_executed_again_resubmits_its_kept_recording() {
+    let mut kept = Kept(Default::default());
+    let (keys, replaced) = kept.store(vec![(1, Some("draws")), (2, Some("more"))]);
+    assert_eq!((keys, replaced), (vec![1, 2], vec![]));
+    // Executed again: nothing new, the same recording is still there.
+    let (keys, replaced) = kept.store(vec![(1, None)]);
+    assert_eq!((keys, replaced), (vec![1], vec![]));
+    assert_eq!(kept.0.get(&1), Some(&"draws"));
+    // Recorded anew after a reset: the old recording is given back to be retired.
+    let (_, replaced) = kept.store(vec![(1, Some("again"))]);
+    assert_eq!(replaced, vec!["draws"]);
 }

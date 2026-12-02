@@ -5,7 +5,7 @@ use super::list::NativeList;
 use super::memory::{PoolInfo, PoolObserver};
 use std::cell::RefCell;
 use std::rc::Rc;
-use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
+use baremetal_backend::backend::{BarrierBefore, ComputeBackend, RootLayout, Submission};
 use baremetal_backend::resources::*;
 
 #[test]
@@ -34,7 +34,7 @@ pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
-    compute_barriers: RefCell<Vec<Vec<bool>>>,
+    compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
     render_barriers: RefCell<Vec<bool>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
@@ -352,6 +352,7 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
 #[test]
 fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect() {
     use super::list::ComputePso;
+    use BarrierBefore::{None as NoBarrier, Required, Title};
     let host = NativeHost::new(Capture::default());
     let mem = vec![0u8; 0x4000].into_boxed_slice();
     let alias = aliased_pool(&host, &mem);
@@ -387,10 +388,10 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     assert_eq!(
         *host.backend.compute_barriers.borrow(),
         vec![
-            vec![false, false, true, false, false],
-            vec![true, true],
+            vec![NoBarrier, NoBarrier, Title, NoBarrier, NoBarrier],
+            vec![Required, Required],
         ],
-        "only the first record after a barrier or list boundary has barrier_before=true"
+        "only the first record after a barrier or list boundary carries its source"
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),

@@ -163,7 +163,7 @@ pub static CACHE_HINTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// only, as the instructions have no others) at the start of `code` on the
 /// 16 XMM registers, and returns its length. The upper halves of the
 /// destination are undefined after them; they are left as they were.
-fn sse4a(code: &[u8], xmm: &mut [[u8; 16]; 16]) -> Option<usize> {
+pub(crate) fn sse4a(code: &[u8], xmm: &mut [[u8; 16]; 16]) -> Option<usize> {
     let insert = match code.first()? {
         0xF2 => true,
         0x66 => false,
@@ -351,6 +351,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
         let xmm = unsafe { &mut *mc.add(MC_FLOAT + 8 + 160).cast::<[[u8; 16]; 16]>() };
         if let Some(len) = sse4a(code, xmm) {
             EMULATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::sse4a::record(rip, &code[..len]);
             // SAFETY: the saved rip, past the instruction.
             unsafe {
                 mc.add(MC_THREAD + T_RIP * 8)

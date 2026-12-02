@@ -39,9 +39,9 @@ pub struct Metal {
     /// `BAREMETAL_TRACE_GPU_FAILS=names`, which keeps the labels and reports without changing how
     /// the GPU runs the work (the status option hid a hang that untraced runs showed).
     pub(crate) encoder_status: bool,
-    /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
-    /// default 0: no limit).
-    pub(crate) passes_per_buffer: usize,
+    /// An explicit command-buffer pass limit, including 0 for no limit.
+    passes_per_buffer: Option<usize>,
+    frame_overlap: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -79,6 +79,7 @@ pub struct Metal {
     /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
+    pub(crate) compute_pool_ranges: crate::gfx::compute_dependencies::PoolRanges,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -104,16 +105,27 @@ fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
     asked && unaligned_typed
 }
 
-/// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
-/// otherwise: no limit (0), the whole submission in one, until other Macs than the one it was
-/// measured on (an M4 Pro) have run the split. 1 is the safest value there; see
-/// docs/native-host.md.
-const PASSES_PER_BUFFER: usize = 0;
+fn pass_limit(explicit: Option<usize>, overlap: bool, passes: usize) -> usize {
+    explicit.unwrap_or_else(|| {
+        // One extra commit at most. Keep short submissions batched (#23).
+        if overlap && passes >= 16 { passes.div_ceil(2) } else { 0 }
+    })
+}
+
+#[test]
+fn frame_overlap_splits_only_long_submissions_once() {
+    assert_eq!(pass_limit(None, false, 32), 0);
+    assert_eq!(pass_limit(None, true, 15), 0);
+    assert_eq!(pass_limit(None, true, 16), 8);
+    assert_eq!(pass_limit(None, true, 17), 9);
+    assert_eq!(pass_limit(Some(0), true, 32), 0);
+    assert_eq!(pass_limit(Some(4), true, 32), 4);
+}
 
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
-    std::cell::RefCell<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
+    std::cell::RefCell<std::collections::HashMap<[u8; 32], (std::sync::mpsc::Receiver<crate::archive::Sendable<T>>, std::sync::Arc<CompileDone>)>>;
 
 /// Seconds since the first `Metal::new` (about process start), for the failure trace.
 pub(crate) fn since_start() -> f64 {
@@ -414,6 +426,8 @@ pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
     pub(crate) Option<crate::gfx::StaticSamplers>,
+    /// Whether the converter checks accesses against the buffer descriptor's length.
+    pub(crate) bool,
 );
 
 /// A wrapped range of title memory.
@@ -423,6 +437,7 @@ pub struct Buffer {
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
+    _compute_pool_range: Option<crate::gfx::compute_dependencies::PoolRange>,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
     pub(crate) gpu: std::cell::Cell<u64>,
@@ -430,7 +445,7 @@ pub struct Buffer {
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
+    pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
         (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
     >>,
 }
@@ -581,10 +596,11 @@ impl Metal {
                 std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
             },
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
-            passes_per_buffer: std::env::var("BAREMETAL_PASSES_PER_BUFFER")
+            passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER
+                .var()
                 .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(PASSES_PER_BUFFER),
+                .map(|v| v.parse().unwrap_or(0)),
+            frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: Default::default(),
@@ -601,6 +617,7 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            compute_pool_ranges: Default::default(),
             samplers: Default::default(),
             default_depth,
             texbuf_window,
@@ -638,8 +655,12 @@ impl Metal {
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
-        self.passes_per_buffer = n;
+        self.passes_per_buffer = Some(n);
         self
+    }
+
+    pub(crate) fn passes_per_buffer(&self, passes: usize) -> usize {
+        pass_limit(self.passes_per_buffer, self.frame_overlap && self.pass_timing.is_none(), passes)
     }
 
     /// Command buffers committed for submissions so far.
@@ -729,16 +750,46 @@ fn compile_later(job: Job) {
     JOBS.1.notify_one();
 }
 
+/// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
+/// wait on it, which a receiver (taken by one lookup) cannot do.
+#[derive(Default)]
+pub(crate) struct CompileDone {
+    done: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl CompileDone {
+    fn is_done(&self) -> bool {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Marks its compile done when the job drops it, by panic too.
+struct Finish(std::sync::Arc<CompileDone>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// Completion notification for a new render compile. Its result stays in the Metal cache.
 pub struct RenderCompileWait {
-    ready: std::sync::mpsc::Receiver<()>,
+    done: std::sync::Arc<CompileDone>,
     started: std::time::Instant,
     budget: std::time::Duration,
 }
 
 impl RenderCompileWait {
     pub fn wait(self) {
-        let _ = self.ready.recv_timeout(self.budget.saturating_sub(self.started.elapsed()));
+        let left = self.budget.saturating_sub(self.started.elapsed());
+        let done = self.done.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.done.ready.wait_timeout_while(done, left, |done| !*done);
     }
 }
 
@@ -771,22 +822,29 @@ pub fn defer_render_compile<R>(lookup: impl FnOnce() -> R) -> (R, Option<RenderC
     (result, wait)
 }
 
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): new vertex/pixel render pipelines, like mesh
+/// ones, hand their compile wait to the recording caller when it asks to capture it.
+pub fn render_offlock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_RENDER_COMPILE_OFFLOCK").as_deref() != Ok("0"))
+}
+
 /// A transient lookup result whose compile wait will be collected by the recording caller.
 pub fn render_compile_wait_pending() -> bool {
     RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Waiting(_)))
 }
 
-fn capture_render_wait(budget: std::time::Duration) -> Option<std::sync::mpsc::Sender<()>> {
+/// Hands the recording caller a wait for `done`, if it asked to capture one.
+fn capture_render_wait(budget: std::time::Duration, done: &std::sync::Arc<CompileDone>) -> bool {
     if budget.is_zero() {
-        return None;
+        return false;
     }
     RENDER_WAIT.with_borrow_mut(|state| {
         if !matches!(state, RenderWaitScope::Capture) {
-            return None;
+            return false;
         }
-        let (signal, ready) = std::sync::mpsc::channel();
-        *state = RenderWaitScope::Waiting(RenderCompileWait { ready, started: std::time::Instant::now(), budget });
-        Some(signal)
+        *state = RenderWaitScope::Waiting(RenderCompileWait { done: done.clone(), started: std::time::Instant::now(), budget });
+        true
     })
 }
 
@@ -802,28 +860,36 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
     let started = compiling.borrow_mut().remove(&key);
-    let (rx, wait) = match started {
-        Some(rx) => (rx, std::time::Duration::ZERO),
+    let (rx, done, wait) = match started {
+        Some((rx, done)) => {
+            // Another lookup's compile is still running: a caller that records again defers on
+            // it too, so its draw is not put off for want of a wait.
+            if mesh && !done.is_done() && capture_render_wait(wait, &done) {
+                compiling.borrow_mut().insert(key, (rx, done));
+                return Ok(None);
+            }
+            (rx, done, std::time::Duration::ZERO)
+        }
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let signal = if mesh { capture_render_wait(wait) } else { None };
-            let deferred = signal.is_some();
+            let done = std::sync::Arc::new(CompileDone::default());
+            let finish = Finish(done.clone());
             compile_later(Box::new(move || {
+                let _finish = finish;
                 let _ = tx.send(crate::archive::Sendable(job()));
-                drop(signal);
             }));
-            if deferred {
-                compiling.borrow_mut().insert(key, rx);
+            if mesh && capture_render_wait(wait, &done) {
+                compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
             }
-            (rx, wait)
+            (rx, done, wait)
         }
     };
     match rx.recv_timeout(wait) {
         Ok(made) => Ok(Some(made.0)),
         Err(RecvTimeoutError::Timeout) => {
-            compiling.borrow_mut().insert(key, rx);
+            compiling.borrow_mut().insert(key, (rx, done));
             Ok(None)
         }
         Err(RecvTimeoutError::Disconnected) => Err("the pipeline's compile thread ended without a result".into()),
@@ -854,10 +920,11 @@ fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
         within(&compiling, key, budget, true, never_start)
     });
     assert_eq!(running.unwrap(), None);
-    assert!(another_wait.is_none(), "polling a previous compile does not wait again");
+    let another_wait = another_wait.expect("a second lookup of a running compile defers on it too");
 
     release_worker.send(()).unwrap();
     wait.wait();
+    another_wait.wait();
     assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
 }
 
@@ -975,10 +1042,12 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
             buf,
             base: ptr,
             pool: true,
+            _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1016,6 +1085,7 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1052,6 +1122,7 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
+                _compute_pool_range: None,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
@@ -1079,6 +1150,7 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1095,6 +1167,7 @@ impl ComputeBackend for Metal {
             buf,
             base,
             pool: false,
+            _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1158,7 +1231,7 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?))
+        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?, false))
     }
 
     fn create_compute_pipeline_with(
@@ -1166,7 +1239,7 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?))
+        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }
 
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
@@ -1181,7 +1254,7 @@ impl ComputeBackend for Metal {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?))).transpose()
+        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {
@@ -1256,6 +1329,13 @@ impl ComputeBackend for Metal {
         };
         event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
     }
+
+    fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        let Some((event, raw)) = fence.encode_wait(value) else {
+            return Some(Box::new(|_| true));
+        };
+        Some(Box::new(move |ms| event.waitUntilSignaledValue_timeoutMS(raw, ms)))
+    }
 }
 
 #[cfg(test)]
@@ -1278,6 +1358,34 @@ mod tests {
         let apple9 = super::crash_key(dxil, Some("min-gpu-family 1009 macos 26.0.0"));
         assert_ne!(apple9, super::crash_key(dxil, None));
         assert_ne!(apple9, super::crash_key(dxil, Some("min-gpu-family 1010 macos 26.0.0")));
+    }
+
+    /// `blocker` sleeps in the kernel until another thread signals the fence's event, times
+    /// out when nothing does, and is satisfied at once for a value already reached.
+    #[test]
+    fn blocker_waits_for_the_event_without_polling() {
+        let Ok(metal) = Metal::new() else { return };
+        let fence = metal.create_fence(0).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!metal.blocker(&fence, 5).unwrap()(30), "nothing signals it");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(25));
+
+        struct SendEvent(Retained<ProtocolObject<dyn MTLSharedEvent>>);
+        // SAFETY: `MTLSharedEvent` may be signalled from any thread.
+        unsafe impl Send for SendEvent {}
+        let event = SendEvent(fence.0.clone());
+        let block = metal.blocker(&fence, 5).unwrap();
+        let t = std::time::Instant::now();
+        let signaller = std::thread::spawn(move || {
+            let event = event;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            event.0.setSignaledValue(5);
+        });
+        assert!(block(5000), "woken by the signal");
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(50) && waited < std::time::Duration::from_secs(2), "{waited:?}");
+        signaller.join().unwrap();
+        assert!(metal.blocker(&fence, 5).unwrap()(0), "already reached");
     }
 
     /// Every queue `create_queue` makes is counted (#20).
@@ -1375,11 +1483,12 @@ mod tests {
             resources: vec![&mem.buf],
             heaps: Default::default(),
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: true,
+            barrier_before: crate::backend::BarrierBefore::Required,
         }
     }
 
@@ -1547,7 +1656,7 @@ mod tests {
         let Some(m) = backend() else { return };
         let none = std::time::Duration::ZERO;
         let (tx, rx) = std::sync::mpsc::channel();
-        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), rx);
+        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), (rx, Default::default()));
         assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_none());
         // Not waited for again, whatever the frame has left.
         let asked = std::time::Instant::now();
