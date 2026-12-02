@@ -142,6 +142,11 @@ grep -qF 'lift is current' "$tmp/output"
 BAREMETAL_LIFT_NEON_HELPERS=0 run_lift
 refute grep -qF -- '-DRT_NEON_HELPERS' "$tmp/clang.log"
 cmp -s "$tmp/default.inputs" "$lift/.inputs"
+# BAREMETAL_LIFT_ABI_SPILL: a separate compiler key (the recompiler reads the switch itself); a bad value is refused.
+BAREMETAL_LIFT_ABI_SPILL=1 run_lift
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_ABI_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_ABI_SPILL was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_ABI_SPILL=0 run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
 
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.

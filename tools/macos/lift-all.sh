@@ -84,7 +84,13 @@ build_tools() {
     clang --version || exit
     printf '%s\n' "${CFLAGS[@]}"
     if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
+    # BAREMETAL_LIFT_ABI_SPILL (#745): the recompiler reads it (only the ABI's registers at calls).
+    if [[ ${BAREMETAL_LIFT_ABI_SPILL:-0} == 1 ]]; then printf 'abi-spill=1\n'; fi
   } | shasum -a 256 | awk '{print $1}')
+  case ${BAREMETAL_LIFT_ABI_SPILL:-0} in
+    0 | 1) ;;
+    *) echo "BAREMETAL_LIFT_ABI_SPILL must be 0 or 1" >&2; exit 2 ;;
+  esac
   configure_l7_options
   configure_l2_options
 }

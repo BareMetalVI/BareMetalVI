@@ -361,6 +361,9 @@ pub fn prepare(
     );
     let starts: std::collections::HashSet<u64> = spans.iter().map(|s| BASE + s.0 as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
+    // BAREMETAL_LIFT_ABI_SPILL=1 runs the suite with the ABI spill at calls (#745).
+    let code = |va: u64| blob.get(usize::try_from(va.checked_sub(BASE)?).ok()?..).filter(|b| !b.is_empty());
+    let reads = |va: u64| baremetal_recomp::saved_regs::reads_saved(&code, va);
     let fins: Vec<FuncIn> = decoded
         .iter()
         .map(|(b, e, ins, t)| FuncIn {
@@ -377,6 +380,7 @@ pub fn prepare(
         &Ctx {
             image_base: BASE,
             is_func: &is_func,
+            saved_reads: baremetal_recomp::abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
         },
         &fins,
     );
