@@ -236,7 +236,9 @@ super::switches! {
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
-        "1 batches raw descriptor writes per submission. check compares ordered sync (#537, expires 2026-12-15)";
+        "1 batches raw writes within each ordered table. check audits descriptor sync (#537, expires 2026-12-15)";
+    DESCRIPTOR_READY_SYNC: Enum = "off", Gpu, Experimental, Value,
+        "1 reuses checked raw descriptor sync within a ready piece. check compares ordered sync (#537, expires 2026-12-15)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -321,6 +323,8 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
+    PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
+        "1 prepares list payloads off the title lock. Check mode compares with the ordered path (#609, expires 2026-12-15)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
@@ -383,8 +387,12 @@ super::switches! {
         "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16)", requires TABLE_TEXTURE_INDICES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
+    TEXTURE_ALIAS_OWNER_INDEX: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Use a reverse index for placed texture aliases (Refs #627, expires 2026-12-15)";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
+    TEXTURE_BAKE_RECORD: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Record bake candidates and texture-memory write flags for submission sync (#745, expires 14 days after merge)", requires BAKE_SOURCES;
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
@@ -393,8 +401,12 @@ super::switches! {
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
+    TEXTURE_SWEEP_PER_FRAME: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Run periodic texture lifetime sweeps once per presented frame (#745, expires 14 days after merge)";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_UPLOAD_RING: String = "off", Gpu, Experimental, Value,
+        "1 stages fresh uploads. check compares bytes with replaceRegion (#745, expires 14 days after merge)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -411,6 +423,10 @@ super::switches! {
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
+    TRACE_DESCRIPTOR_STORE_PROFILE: String = "unset", Gpu, Diagnostic, Value,
+        "Reads a local six-site store signature profile for descriptor coverage or ready sync (#537)";
+    TRACE_DESCRIPTOR_WRITE_MARKS: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Checks descriptor API write coverage and ready-segment slot predictions in batch check mode (#537)", requires DESCRIPTOR_BATCH_SYNC;
     TRACE_DESCRIPTORS: Enum = "unset", Gpu, Diagnostic, Value,
         "Logs the descriptor table entries the host mirrors again; sites also logs the title's store sites";
     TRACE_DISPATCH_FLAGS: Bool = "off", Gpu, Diagnostic, Set,
@@ -562,7 +578,7 @@ super::switches! {
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
-        "Accounts native host wall time per scope and logs a frame time breakdown; 2 also splits GPU idle time by cause";
+        "Logs frame wall time and locked submit phases. 2 also splits GPU idle time by cause";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,

@@ -1794,8 +1794,20 @@ pub enum Cmd<B: GraphicsBackend> {
     },
 }
 
+type VertexBindings = Vec<(usize, u64, u32)>;
+
 impl<B: GraphicsBackend> Clone for Cmd<B> {
     fn clone(&self) -> Self {
+        self.clone_with_payload(None, None)
+    }
+}
+
+impl<B: GraphicsBackend> Cmd<B> {
+    pub(super) fn clone_with_payload(
+        &self,
+        prepared_root: Option<Vec<Option<Root<B>>>>,
+        prepared_vertex: Option<VertexBindings>,
+    ) -> Self {
         match self {
             Cmd::Dispatch {
                 pso,
@@ -1808,7 +1820,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records,
             } => Cmd::Dispatch {
                 pso: pso.clone(),
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 heaps: heaps.clone(),
                 groups: *groups,
                 threads: *threads,
@@ -1912,10 +1924,10 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 pso: pso.clone(),
                 binding: binding.clone(),
                 topology: *topology,
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 heaps: heaps.clone(),
                 targets: targets.clone(),
-                vertex: vertex.clone(),
+                vertex: prepared_vertex.unwrap_or_else(|| vertex.clone()),
                 index: *index,
                 state: *state,
                 call: *call,
@@ -1927,7 +1939,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 sky: sky.clone(),
             },
             #[cfg(target_os = "macos")]
@@ -2052,6 +2064,10 @@ pub(crate) fn capped() -> [u64; 3] {
 
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
+    #[cfg(target_os = "macos")]
+    pub(super) may_bake: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) writes_texture_memory: bool,
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
@@ -2069,6 +2085,10 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
     fn default() -> Self {
         NativeList {
             cmds: Vec::new(),
+            #[cfg(target_os = "macos")]
+            may_bake: false,
+            #[cfg(target_os = "macos")]
+            writes_texture_memory: false,
             notes: Vec::new(),
             state: State {
                 compute: None,
@@ -2221,6 +2241,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         if insertions.is_empty() {
             return;
         }
+        if super::textures::bake::record_sources() && !self.may_bake {
+            self.may_bake = insertions.iter().any(|(_, cmd)| {
+                matches!(cmd, Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. }
+                    if super::textures::bake::is_heap_draw(b))
+            });
+        }
         if self.cmds.is_empty() {
             self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
             return;
@@ -2268,6 +2294,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn cut(&mut self) -> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
+            #[cfg(target_os = "macos")]
+            may_bake: std::mem::take(&mut self.may_bake),
+            #[cfg(target_os = "macos")]
+            writes_texture_memory: std::mem::take(&mut self.writes_texture_memory),
             notes: std::mem::take(&mut self.notes),
             ..NativeList::default()
         }
@@ -2277,6 +2307,19 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn snapshot(&self) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
+            #[cfg(target_os = "macos")]
+            may_bake: self.may_bake,
+            #[cfg(target_os = "macos")]
+            writes_texture_memory: self.writes_texture_memory,
+            notes: self.notes.clone(),
+            ..NativeList::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn snapshot_using(&self, clone: impl FnMut(&Cmd<B>) -> Cmd<B>) -> NativeList<B> {
+        NativeList {
+            cmds: self.cmds.iter().map(clone).collect(),
             notes: self.notes.clone(),
             ..NativeList::default()
         }
@@ -2447,6 +2490,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `CopyBufferRegion` between title addresses. Runs on the GPU, in order with the rest.
     pub fn copy_buffer_region(&mut self, dst: u64, src: u64, len: usize) {
         if len > 0 {
+            #[cfg(target_os = "macos")]
+            {
+                self.writes_texture_memory = true;
+            }
             self.cmds.push(Cmd::Copy { dst, src, len });
         }
     }
@@ -2454,6 +2501,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// A byte fill of title memory (the console's `FillMemoryX`).
     pub fn fill(&mut self, dst: u64, len: usize, value: u8) {
         if len > 0 {
+            #[cfg(target_os = "macos")]
+            {
+                self.writes_texture_memory = true;
+            }
             self.cmds.push(Cmd::Fill { dst, len, value });
         }
     }
@@ -2534,6 +2585,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     ) {
         if len == 0 || size.contains(&0) {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.writes_texture_memory = true;
         }
         self.cmds.push(Cmd::CopyTextureToBuffer {
             src: src.clone(),
@@ -2768,6 +2823,10 @@ impl<B: GraphicsBackend> NativeList<B> {
             .ok_or("draw without a graphics pipeline")?;
         if indirect.is_none() && skip_direct_draw(&call) {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::record_sources() && self.state.heaps.0.is_some() {
+            self.may_bake |= self.state.graphics_binding.as_deref().is_some_and(super::textures::bake::is_heap_draw);
         }
         self.cmds.push(Cmd::Draw {
             pso: pso.clone(),

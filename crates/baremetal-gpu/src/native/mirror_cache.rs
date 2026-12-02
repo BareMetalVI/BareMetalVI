@@ -10,6 +10,13 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
     }
+    /// Optional allocation identity used by the descriptor batch comparison.
+    fn descriptor_allocation(&self, _heap: &Self::Heap, _index: usize) -> Option<usize> {
+        None
+    }
+    fn buffer_allocation(&self, _buffer: &Self::Buffer) -> Option<usize> {
+        None
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
@@ -19,6 +26,12 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
     fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
         Some(heap.argument_words(index))
+    }
+    fn descriptor_allocation(&self, heap: &Self::Heap, index: usize) -> Option<usize> {
+        heap.argument_allocation(index)
+    }
+    fn buffer_allocation(&self, buffer: &Self::Buffer) -> Option<usize> {
+        Some(self.buffer_allocation_identity(buffer))
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)

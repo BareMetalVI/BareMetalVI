@@ -60,6 +60,10 @@ metrics! {
     LockMaxHold => ("lock_max_hold", Ms),
     HoldSubmit => ("hold_submit", Ms),
     HoldSync => ("hold_sync", Ms),
+    HoldBakeScan => ("hold_bake_scan", Ms),
+    HoldBuildSegments => ("hold_build_segments", Ms),
+    HoldSyncApply => ("hold_sync_apply", Ms),
+    HoldRefreshDue => ("hold_refresh_due", Ms),
     HoldTimer => ("hold_timer", Ms),
     HoldList => ("hold_list", Ms),
     HoldMirror => ("hold_mirror", Ms),
@@ -74,6 +78,21 @@ metrics! {
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
+    TextureBake => ("texture_bake", Ms),
+    TextureSweep => ("texture_sweep", Ms),
+    TextureSweeps => ("texture_sweeps", Count),
+    TextureUploadBytes => ("texture_upload_bytes", Count),
+    UploadStagedBytes => ("upload_staged_bytes", Count),
+    UploadRingBytes => ("upload_ring_bytes", Count),
+    UploadRingWaits => ("upload_ring_waits", Count),
+    UploadRingDeferrals => ("upload_ring_deferrals", Count),
+    UploadRingFull => ("upload_ring_full", Count),
+    UploadRingFailures => ("upload_ring_failures", Count),
+    UploadChecked => ("upload_checked", Count),
+    UploadCheckSkipped => ("upload_check_skipped", Count),
+    UploadDifferences => ("upload_differences", Count),
+    PacketPrep => ("packet_prep", Ms),
+    PacketCommands => ("packet_commands", Count),
     Pump => ("pump", Ms),
     Pumps => ("pumps", Count),
     Execute => ("execute", Ms),
@@ -89,6 +108,8 @@ metrics! {
     TableClean => ("table_clean", Count),
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
+    DescriptorUntoldSlots => ("descriptor_untold_slots", Count),
+    DescriptorReadyReuses => ("descriptor_ready_reuses", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
@@ -216,6 +237,15 @@ impl Counters {
 
     fn add(&self, metric: Metric, value: u64) {
         self.values[metric as usize].fetch_add(value, Relaxed);
+    }
+
+    fn record_hold(&self, kind: Metric, total: u64, refresh: u64) {
+        self.add(Metric::LockHeld, total);
+        self.add(kind, total - refresh);
+        if refresh != 0 {
+            self.add(Metric::HoldRefreshDue, refresh);
+        }
+        self.max(Metric::LockMaxHold, total);
     }
 
     fn max(&self, metric: Metric, value: u64) {
@@ -359,12 +389,10 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
 
-/// Called immediately before the TITLE guard unlocks.
-pub fn lock_released(timing: LockTiming, kind: Metric) {
-    let ns = nanos(timing.held.elapsed());
-    TOTAL.add(Metric::LockHeld, ns);
-    TOTAL.add(kind, ns);
-    TOTAL.max(Metric::LockMaxHold, ns);
+/// Called immediately before TITLE unlocks. Charge the deferred refresh to its own
+/// bucket while keeping it in the total and maximum duration of this lock acquisition.
+pub fn lock_released(timing: LockTiming, kind: Metric, refresh: Duration) {
+    TOTAL.record_hold(kind, nanos(timing.held.elapsed()), nanos(refresh));
 }
 
 /// `BAREMETAL_TRACE_FRAME_TIME=2`: where the GPU's idle time
@@ -641,6 +669,19 @@ mod tests {
             assert!(submitted <= host_nanos(first));
             assert!(host_nanos(last) <= completed);
         });
+    }
+
+    #[test]
+    fn a_deferred_refresh_is_excluded_from_sync_but_kept_in_the_lock_total() {
+        let counters = Counters::new();
+        counters.record_hold(Metric::HoldSync, 7_000_000, 3_000_000);
+        counters.record_hold(Metric::HoldTimer, 2_000_000, 0);
+        let values = counters.snapshot().values;
+        assert_eq!(values[Metric::LockHeld as usize], 9_000_000);
+        assert_eq!(values[Metric::LockMaxHold as usize], 7_000_000);
+        assert_eq!(values[Metric::HoldSync as usize], 4_000_000);
+        assert_eq!(values[Metric::HoldTimer as usize], 2_000_000);
+        assert_eq!(values[Metric::HoldRefreshDue as usize], 3_000_000);
     }
 
     #[test]

@@ -416,6 +416,11 @@ pub trait ResourceBackend: ComputeBackend {
     ) -> Result<Self::Texture, String>;
     /// Alignment (bytes) of the offset and row pitch of a texture over memory.
     fn linear_alignment(&self, format: Format) -> usize;
+    /// Whether queued consumers may use the textures after pending host uploads.
+    fn texture_uploads_ready(&self) -> bool {
+        true
+    }
+
     /// The whole mip of one slice (for 3D, of the whole volume); rows `row_pitch` apart, slices `slice_pitch`.
     fn upload_texture(
         &self,

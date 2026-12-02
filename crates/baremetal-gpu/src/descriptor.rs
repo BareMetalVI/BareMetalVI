@@ -638,6 +638,7 @@ pub(crate) fn record(handle: u64, view: View) {
         record[..4].copy_from_slice(&words[0].to_ne_bytes());
         record[4..8].copy_from_slice(&words[1].to_ne_bytes());
         record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        crate::native::descriptor_marks::created(handle, record);
         crate::native::glue::mirror_created(handle, record, realize);
     }
 }
@@ -894,8 +895,12 @@ fn copy_range(count: u32, dst: u64, src: u64, kind: u32) -> Option<(u64, u32, u6
     let step = increment(kind).map(u64::from)?;
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        #[cfg(target_os = "macos")]
+        let mark = crate::native::descriptor_marks::before_copy(dst, src, count, step);
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        #[cfg(target_os = "macos")]
+        crate::native::descriptor_marks::copied(mark);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
@@ -1042,7 +1047,17 @@ pub(crate) extern "system" fn create_heap(
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = visible;
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+    let result = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
+    #[cfg(target_os = "macos")]
+    if visible && result == crate::object::S_OK {
+        let step = u64::from(increment(desc.kind).expect("valid shader-visible heap kind"));
+        crate::native::descriptor_marks::add_heap(start, step, desc.count as usize);
+        if placed && desc.kind == VIEWS_KIND {
+            // SAFETY: a successful hand_out returned a live descriptor heap in out.
+            crate::native::descriptor_stores::adopt(unsafe { *out } as usize, start as usize, desc.count as usize);
+        }
+    }
+    result
 }
 
 /// A shader-visible view (or sampler) heap of `count` descriptors the heap allocates.
@@ -1079,6 +1094,10 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed_with::<Heap>(this, |_| {
         #[cfg(target_os = "macos")]
         if let Some((start, ..)) = span(this) {
+            if heap(this).desc.flags & SHADER_VISIBLE != 0 {
+                crate::native::descriptor_stores::release(this as usize);
+                crate::native::descriptor_marks::remove_heap(start);
+            }
             crate::native::glue::heap_released(start);
         }
     })
