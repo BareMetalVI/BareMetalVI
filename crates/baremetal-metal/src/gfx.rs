@@ -15,6 +15,7 @@ pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
+mod compute_barriers;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -53,69 +54,6 @@ fn render_stages(bits: u8) -> MTLRenderStages {
         s |= MTLRenderStages::Fragment;
     }
     s
-}
-
-#[derive(Clone, Copy)]
-struct ComputeBufferAccess {
-    start: u64,
-    end: u64,
-    writes: bool,
-}
-
-impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
-        (self.writes || other.writes) && self.start < other.end && other.start < self.end
-    }
-}
-
-/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
-/// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
-            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
-            let size = u64::from(metadata as u32);
-            if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
-            }
-        }
-    }
-}
-
-/// A conflict starts a new compute wave. An explicit title barrier already
-/// orders all earlier accesses, so only the new dispatch belongs to that wave.
-fn order_compute_buffers(
-    wave: &mut Vec<ComputeBufferAccess>,
-    next: &[ComputeBufferAccess],
-    barrier_before: bool,
-) -> bool {
-    let barrier = barrier_before
-        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
-    if barrier {
-        wave.clear();
-    }
-    wave.extend_from_slice(next);
-    barrier
-}
-
-#[test]
-fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
-    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
-    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
-    let read = ComputeBufferAccess { writes: false, ..clear };
-    let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
 }
 
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
@@ -5133,26 +5071,7 @@ impl Metal {
         } else {
             MTLDispatchType::Serial
         };
-        let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
-            d.indirect.is_some() || !d.groups.contains(&0)
-        };
-        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
-        let mut carry_barrier = false;
-        let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
-        let mut dispatch_buffers = Vec::new();
-        for d in dispatches {
-            carry_barrier |= d.barrier_before;
-            if runs(d) {
-                let mut barrier = carry_barrier;
-                if buffer_barriers {
-                    dispatch_buffers.clear();
-                    compute_buffer_accesses(d, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
-                }
-                carry_barrier = false;
-                active.push((d, barrier && !active.is_empty()));
-            }
-        }
+        let active = compute_barriers::plan(dispatches, buffer_barriers);
         if active.is_empty() {
             return Ok(());
         }
@@ -5285,7 +5204,7 @@ impl Metal {
         if self.trace_fails {
             let names = self.pipe_names.borrow();
             let mut l = String::from("compute: ");
-            for d in dispatches.iter().filter(|d| runs(d)) {
+            for &(d, _) in &active {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
                 match names.get(&k) {
                     Some(n) => l.push_str(n),
