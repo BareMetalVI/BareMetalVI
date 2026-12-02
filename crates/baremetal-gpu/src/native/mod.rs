@@ -126,6 +126,7 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
             return true;
         }
         count(Metric::KernelReads, 1);
+        submit_timing::kernel_read();
         kernel_read(at, out)
     }
     #[cfg(windows)]
