@@ -37,6 +37,8 @@ super::switches! {
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    IDLE_CURSOR_HIDE: Bool = "off", App, Experimental, Number,
+        "#845, ends 14 days after merge: hides the cursor after 1.5 s at rest over the active game window (#812)";
     NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,

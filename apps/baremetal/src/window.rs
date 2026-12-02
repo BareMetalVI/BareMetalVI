@@ -1107,6 +1107,7 @@ unsafe fn event_loop(
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
+    let mut idle_cursor = crate::idle_cursor::IdleCursor::new(now);
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -1188,6 +1189,10 @@ unsafe fn event_loop(
                     set_capture(window, false);
                 } else {
                     poll_controller();
+                }
+                if let Some(cursor) = idle_cursor.as_mut() {
+                    let on = key.as_bool() && active.as_bool();
+                    cursor.update(window, now, on, CAPTURED.load(Ordering::Relaxed));
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];

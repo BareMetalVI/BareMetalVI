@@ -23,6 +23,8 @@ mod translate;
 #[cfg(not(windows))]
 mod translate_native;
 #[cfg(target_os = "macos")]
+mod idle_cursor;
+#[cfg(target_os = "macos")]
 mod warm;
 #[cfg(target_os = "macos")]
 mod window;
