@@ -566,9 +566,14 @@ thread_local! {
     static PROVE_DESCRIPTOR_RELAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// What [`Lower::dead_on_edge_from`] asks, and its answer: whether console control flow is on,
-/// then the question itself.
-type ProofAnswers = Map<(bool, (usize, usize, Reg, bool, Option<u32>)), bool>;
+/// What [`Lower::dead_on_edge_from`] asks: block, edge, register, `bits`, slot.
+type EdgeQuestion = (usize, usize, Reg, bool, Option<u32>);
+
+/// [`Lower::dead_on_edge_from`]'s answers by whether console control flow is on and question.
+type ProofAnswers = Map<(bool, EdgeQuestion), bool>;
+
+/// A shared scope's owner (program, structure, resources by address).
+type ProofOwner = (usize, usize, usize);
 
 /// [`Lower::dead_on_edge_from`]'s answers for one program, kept across the attempts that
 /// lower it (`emit_kept`'s: the fast path in its forms, the per-lane reading, and all of them
@@ -579,13 +584,13 @@ struct SharedProofs {
     /// The program, structure and resources by address. They are borrowed for the whole of
     /// [`share_proofs`], so no other value can take their place meanwhile; a lowering of
     /// anything else (an unrolled copy, say) keeps its own answers.
-    owner: (usize, usize, usize),
+    owner: ProofOwner,
     answers: ProofAnswers,
     /// The answers for programs derived from the owner's, by [`share_derived_proofs`]'s tag.
     derived: Map<u8, ProofAnswers>,
 }
 
-fn owner_of(p: &Program, st: &Structured, res: &Resources) -> (usize, usize, usize) {
+fn owner_of(p: &Program, st: &Structured, res: &Resources) -> ProofOwner {
     (std::ptr::from_ref(p) as usize, std::ptr::from_ref(st) as usize, std::ptr::from_ref(res) as usize)
 }
 
@@ -639,7 +644,7 @@ pub(super) fn share_derived_proofs<R>(
 
 /// The shared scope's owner, its answer count and its derived tags, for tests.
 #[cfg(test)]
-pub(super) fn proof_scope() -> Option<((usize, usize, usize), usize, Vec<u8>)> {
+pub(super) fn proof_scope() -> Option<(ProofOwner, usize, Vec<u8>)> {
     SHARED_PROOFS.with(|s| {
         s.borrow().as_ref().map(|sh| {
             let mut tags: Vec<u8> = sh.derived.keys().copied().collect();
@@ -660,7 +665,7 @@ pub(super) fn note_proof(n: usize) {
 }
 
 #[cfg(test)]
-pub(super) fn owner_for_test(p: &Program, st: &Structured, res: &Resources) -> (usize, usize, usize) {
+pub(super) fn owner_for_test(p: &Program, st: &Structured, res: &Resources) -> ProofOwner {
     owner_of(p, st, res)
 }
 
@@ -805,7 +810,7 @@ struct Lower<'a> {
     made_in_loop: std::cell::RefCell<Map<(Value, usize), bool>>,
     /// [`Lower::dead_on_edge_from`]'s answers by question (block, edge, register, `bits`, slot):
     /// the proofs ask the same edges again for every join, and again in the dead-lanes retry.
-    dead_on_edge: std::cell::RefCell<Map<(usize, usize, Reg, bool, Option<u32>), bool>>,
+    dead_on_edge: std::cell::RefCell<Map<EdgeQuestion, bool>>,
     /// VGPRs read by any cross-lane instruction (`DPP`, `v_readlane`, `ds_swizzle`, etc.),
     /// computed on demand for [`Lower::dead_on_edge`].
     cross_lane_vgprs: std::cell::OnceCell<Set<Reg>>,

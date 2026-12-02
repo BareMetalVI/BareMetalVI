@@ -66,6 +66,9 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// One literal of a conjunction [`Bools::meet_bounded`] is asked about: a node and its polarity.
+type Literal = (Bool, bool);
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -80,7 +83,7 @@ pub struct Bools {
     overflow: bool,
     /// [`Bools::meet_bounded`]'s answers by question: nodes are only ever added, so an answer
     /// stays true for the table. The demanded-lanes proofs ask the same facts again and again.
-    meets: std::cell::RefCell<Map<(Vec<(Bool, bool)>, usize), bool>>,
+    meets: std::cell::RefCell<Map<(Vec<Literal>, usize), bool>>,
 }
 
 /// Answers [`Bools::meets`] keeps before it starts again, so its memory stays bounded.
