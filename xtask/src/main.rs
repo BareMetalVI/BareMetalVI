@@ -2,6 +2,7 @@
 
 mod policy;
 mod switches;
+mod terms;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +25,10 @@ enum Cmd {
         /// Check only what is staged for commit (used by the pre-commit hook).
         #[arg(long)]
         staged: bool,
+        /// Print the list entry of a new banned term and exit (docs/asset-policy.md, "Banned
+        /// terms"). The term stays on your machine.
+        #[arg(long, value_name = "TERM")]
+        hash_term: Option<String>,
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
@@ -42,7 +47,11 @@ enum Cmd {
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
-        Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Policy { hash_term: Some(term), .. } => {
+            println!("    \"{}\",", terms::hash_term(&term)?);
+            Ok(())
+        }
+        Cmd::Policy { staged, .. } => policy::run(&root, staged),
         Cmd::Switches { check: false, .. } => switches::write(&root),
         Cmd::Switches { check: true, verbose } => switches::check(&root, verbose).map(|_| ()),
         Cmd::InstallHooks => {

@@ -473,6 +473,7 @@ impl PresentBackend for Metal {
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             }
+            crate::frame_completion::track(&cb);
             cb.commit();
             if counting_green() {
                 let mut g = surface.green.borrow_mut();

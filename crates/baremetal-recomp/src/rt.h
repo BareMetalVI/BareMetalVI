@@ -26,8 +26,15 @@ typedef struct {
   u64 rip;
 } Cpu;
 
+#if defined(RT_FIXED_BASE) && defined(IMAGE_BASE)
+/* Fixed image base: globals and jump-table comparisons fold to constants (no IMG reload).
+ * Checked at attach time against the unit's exported rt_fixed_base. */
+static u8 *const IMG __attribute__((unused)) = (u8 *)IMAGE_BASE;
+#define H(va) ((u8 *)(va))
+#else
 extern u8 *IMG;      /* host address of RVA 0 */
 #define H(va) ((u8 *)(IMG + ((va) - IMAGE_BASE)))
+#endif
 
 /* ---- Host runtime (rt_host.c) ---- */
 typedef void (*RtFn)(Cpu *);

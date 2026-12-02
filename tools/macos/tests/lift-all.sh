@@ -36,12 +36,18 @@ cmp -s "$fixture/header" "$header" || cp "$fixture/header" "$header"
 for file in tu_00000.c table.c rt_unit.c; do
   [[ -f "$3/$file" ]] || touch "$3/$file"
 done
+if [[ ! -s "$3/tu_00000.c" ]]; then printf 'void f_1000(Cpu *c) {}\n' > "$3/tu_00000.c"; fi
+if [[ ! -s "$3/tu_00001.c" ]]; then printf 'void f_2000(Cpu *c) {}\n' > "$3/tu_00001.c"; fi
 if [[ "${5:-}" == *.txt ]]; then cat "$5" > "$fixture/$(basename "$3").seeds"; fi
 FIXTURE
 cat > "$tmp/bin/clang" <<'FIXTURE'
 #!/bin/bash
 set -eu
 if [[ $1 == --version ]]; then echo "fixture clang"; exit; fi
+if [[ $1 == -\#\#\# ]]; then
+  printf ' "clang" "-target-cpu" "%s" "-x" "c"\n' "${fixture_cpu:-apple-m4}" >&2
+  exit
+fi
 printf '%s\n' "$*" >> "$fixture/clang.log"
 for arg in "$@"; do
   [[ "$arg" != */obsolete.o ]] || exit 9
@@ -85,17 +91,38 @@ rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
 
+# Fail the fixture when a negative cache assertion does not hold.
+refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
+
+cp "$lift/.inputs" "$tmp/default.inputs"
+cp "$lift/.compiler" "$tmp/default.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_CPU=1 run_lift
+grep -F -- '-mcpu=apple-m4' "$tmp/clang.log" >/dev/null
+refute cmp -s "$tmp/default.inputs" "$lift/.inputs"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_CPU=1 run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -e "$tmp/clang.log" ]]
+
+fixture_cpu=unknown BAREMETAL_LIFT_HOST_CPU=1 run_lift
+grep -qF 'clang did not resolve the host CPU' "$tmp/output"
+grep -F -- '-mcpu=apple-m1' "$tmp/clang.log" >/dev/null
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+BAREMETAL_LIFT_HOST_CPU=0 run_lift
+cmp -s "$tmp/default.inputs" "$lift/.inputs"
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.
 store="$tmp/lift store"
 links="$tmp/links"
 run_store() { # <repo> <link>
-  "$1/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$2" 1 > "$tmp/output" 2>&1 ||
+  BMVI_LIFT_PRUNE_GRACE=${BMVI_LIFT_PRUNE_GRACE:-0} "$1/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$2" 1 > "$tmp/output" 2>&1 ||
     { cat "$tmp/output" >&2; return 1; }
 }
 lifts() { find "$store" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort; }
 compiles() { [[ -f "$tmp/clang.log" ]] || { echo 0; return; }; grep -c -- ' -c ' "$tmp/clang.log" || true; }
-# set -e ignores a failing command negated with !, so negative checks go through this.
-refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
 
 # Usage and path checks: a store inside the input is refused before anything is made.
 if "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" 1 >/dev/null 2>&1; then
@@ -196,4 +223,73 @@ release
 grep -qE '^new lift [0-9a-f]{16}, empty$' "$tmp/output"
 sixth=$(readlink "$links/legacy checkout")
 [[ $(compiles) -gt 0 && -s "$sixth/sample/libsample.dylib" ]]
+# The selected compiler CPU also separates store directories.
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_CPU=1 run_store "$repo" "$links/host cpu"
+tuned=$(readlink "$links/host cpu")
+[[ $tuned != "$sixth" ]]
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_CPU=1 run_store "$repo" "$links/host cpu reuse"
+[[ $(readlink "$links/host cpu reuse") == "$tuned" && ! -e "$tmp/clang.log" ]]
+
+# L7: fixed image base applies to the main exe units only (not DLLs, rt_unit.c or librt) and keys the store.
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_FIXED_BASE=1 run_store "$repo" "$links/fixed"
+fixed_lift=$(readlink "$links/fixed")
+[[ $fixed_lift != "$sixth" ]]
+grep -E -- "-DRT_FIXED_BASE.*-c .*/sample/tu_00000\.c" "$tmp/clang.log" >/dev/null
+grep -E -- "-DRT_FIXED_BASE.*-c .*/sample/table\.c" "$tmp/clang.log" >/dev/null
+refute grep -E -- "-DRT_FIXED_BASE.*rt_unit\.c" "$tmp/clang.log"
+refute grep -E -- "-DRT_FIXED_BASE.*helper/" "$tmp/clang.log"
+refute grep -E -- "-DRT_FIXED_BASE.*rt_host\.c" "$tmp/clang.log"
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_FIXED_BASE=1 run_store "$repo" "$links/fixed reuse"
+[[ $(readlink "$links/fixed reuse") == "$fixed_lift" && ! -f "$tmp/clang.log" ]]
+
+# L7: PGO generate and PGO use (keyed by content hash, not path; spaces allowed; missing file refused).
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_PGO=generate run_store "$repo" "$links/pgo gen"
+pgo_gen=$(readlink "$links/pgo gen")
+[[ $pgo_gen != "$sixth" && $pgo_gen != "$fixed_lift" ]]
+grep -F -- "-fprofile-instr-generate" "$tmp/clang.log" >/dev/null
+grep -E -- "-dynamiclib.*-fprofile-instr-generate" "$tmp/clang.log" >/dev/null
+refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_PGO="$tmp/no such.profdata" "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/bad pgo" 1 >/dev/null 2>&1
+mkdir -p "$tmp/pgo dir a" "$tmp/pgo dir b"
+printf 'profdata v1\n' > "$tmp/pgo dir a/run.profdata"
+cp "$tmp/pgo dir a/run.profdata" "$tmp/pgo dir b/copy.profdata"
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_PGO="$tmp/pgo dir a/run.profdata" run_store "$repo" "$links/pgo use a"
+pgo_use_a=$(readlink "$links/pgo use a")
+[[ $pgo_use_a != "$pgo_gen" ]]
+grep -F -- "-fprofile-instr-use=$tmp/pgo dir a/run.profdata" "$tmp/clang.log" >/dev/null
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_PGO="$tmp/pgo dir b/copy.profdata" run_store "$repo" "$links/pgo use b"
+[[ $(readlink "$links/pgo use b") == "$pgo_use_a" && ! -f "$tmp/clang.log" ]]
+printf 'profdata v2\n' > "$tmp/pgo dir b/copy.profdata"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_PGO="$tmp/pgo dir b/copy.profdata" run_store "$repo" "$links/pgo use b"
+[[ $(readlink "$links/pgo use b") != "$pgo_use_a" ]]
+
+# L7: order file passes -Wl,-order_file, drops -disable-machine-sink on hot units only, and keys by content.
+printf '_f_1000\n' > "$tmp/pgo dir a/hot order.txt"
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_ORDER_FILE="$tmp/pgo dir a/hot order.txt" run_store "$repo" "$links/order"
+order_lift=$(readlink "$links/order")
+[[ $order_lift != "$sixth" ]]
+grep -F -- "-Wl,-order_file,$tmp/pgo dir a/hot order.txt" "$tmp/clang.log" >/dev/null
+refute grep -E -- "-disable-machine-sink.*-c .*/sample/tu_00000\.c" "$tmp/clang.log"
+grep -E -- "-disable-machine-sink.*-c .*/sample/tu_00001\.c" "$tmp/clang.log" >/dev/null
+refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_ORDER_FILE="$tmp/no such.order" "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/bad order" 1 >/dev/null 2>&1
+
+# A lift used within the grace period is not pruned, even beyond the 3 kept (#852): the selecting
+# checkout has touched it but not yet taken its lock. These checks use [ ], not [[ ]]: macOS's bash 3.2
+# does not stop a set -e script on a failed [[ ]].
+count() { lifts | wc -l | tr -d ' '; }
+before=$(count)
+BMVI_LIFT_PRUNE_GRACE=3600 BAREMETAL_OUTPUT=7680x4320 run_store "$repo" "$links/legacy checkout"
+[ "$(count)" -eq $((before + 1)) ]
+BMVI_LIFT_PRUNE_GRACE=3600 BAREMETAL_OUTPUT=7680x4321 run_store "$repo" "$links/legacy checkout"
+[ "$(count)" -eq $((before + 2)) ]
+# With no grace the next run prunes back to the 3 most recently used.
+BAREMETAL_OUTPUT=7680x4322 run_store "$repo" "$links/legacy checkout"
+[ "$(count)" -eq 3 ]
+
 echo 'lift-all fixture passed'

@@ -912,6 +912,13 @@ fn emit_attempts(
             return if wins { Ok(lock) } else { chain };
         }
     }
+    if options.paired_waves
+        && lower::prefer_paired_hot(native)
+        && lockstep::fits(native, st, &options)
+        && let Ok(shader) = lockstep::retry(c, native, p, io, res, options, false)
+    {
+        return Ok(shader);
+    }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
         // Only the fast translation or the paired form itself is taken here, never the rest of

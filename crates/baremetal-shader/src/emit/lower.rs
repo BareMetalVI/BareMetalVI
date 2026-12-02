@@ -41,8 +41,10 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod fast_float;
 mod shader_opt;
 pub(in crate::emit) use shader_opt::lockstep_first;
+pub(super) use shader_opt::prefer_paired_hot;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
@@ -693,6 +695,8 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// f32 values that a second denormal flush must leave unchanged.
+    flushed_floats: Set<V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1748,6 +1752,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            flushed_floats: Set::default(),
             low16: Map::default(),
             high16: Map::default(),
             block: vec![None; p.blocks.len()],
@@ -5406,6 +5411,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(result) = self.known_ftz(f) {
+            return result;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -5417,7 +5425,8 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.mark_flushed(r)
     }
 
     /// Scale a normal f32 by an integer power of two without overflowing
@@ -5468,8 +5477,12 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(result) = self.known_max_min(max, a, b) {
+            return result;
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let result = self.max_min_flushed(max, a, b);
+        self.mark_flushed(result)
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -5880,7 +5893,8 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let result = self.s.m.select(c, nan, least, median);
+        self.mark_flushed(result)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5976,6 +5990,9 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(result) = self.known_legacy_mul(a, b) {
+            return result;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -7154,11 +7171,16 @@ impl<'a> Lower<'a> {
                 let e = self.s.m.bin(c, Bin::And, x, exp);
                 let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
                 let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
+                let result = self.as_float(x);
+                f = self.mark_flushed(result);
             }
         }
         if v.clamp {
+            let known_flushed = self.flushed_floats.contains(&f);
             f = self.unary(7, f);
+            if known_flushed {
+                f = self.mark_flushed(f);
+            }
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -9107,14 +9129,27 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+            let grouped = if count > 1
+                && shader_opt::on(shader_opt::GUARDED_SCALAR_LOADS)
+                && srv
+                && tail.is_none()
+                && !self.x.native.wave64
+                && matches!(&self.x.native.io, StageIo::Cs(_))
+                && self.root_address(src).is_none()
+                && self.s.m.int_value(addr).is_none()
+            {
+                Some(self.guarded_scalar_dwords(h, addr, count))
+            } else if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                Some(self.wide_dwords(h, addr, count, tail))
+            } else {
+                None
+            };
+            if let Some(words) = grouped {
+                for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());
             }
-            let c = self.cur;
             let frame_word = frame_seconds_word(
                 self.frame_seconds_at,
                 table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
@@ -9122,6 +9157,7 @@ impl<'a> Lower<'a> {
                 base,
                 count,
             );
+            let c = self.cur;
             for k in 0..count {
                 if frame_word == Some(k) {
                     let index = self.x.native.layout.iter()
@@ -12635,7 +12671,11 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = if shader_opt::on(shader_opt::SATURATING_CASTS) {
+                    self.saturating_float_cast(op, a)
+                } else {
+                    self.s.m.cast(c, op, a, self.s.t.i32)
+                };
                 if floor {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);
@@ -26202,7 +26242,16 @@ mod tests {
     /// read, lowered with `BAREMETAL_SHADER_OPT` bit 64 = `wide`: the raw buffer loads, as their
     /// offset and mask (after 64bitMango 759c4d6b's test).
     fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(u32, u32)> {
+        let bits = if wide { super::shader_opt::WIDE_LOADS } else { 0 };
+        scalar_load_calls(count, offset, false, bits)
+            .into_iter()
+            .map(|(at, mask)| (at.unwrap(), mask))
+            .collect()
+    }
+
+    fn scalar_load_calls(count: u32, offset: i32, dynamic: bool, bits: u32) -> Vec<(Option<u32>, u32)> {
         let op = match count {
+            2 => 9,
             4 => 10,
             8 => 11,
             16 => 12,
@@ -26217,7 +26266,7 @@ mod tests {
             0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0xF400_0404 | (op << 18),
-            0xFA00_0000 | (offset as u32 & 0x1F_FFFF), // s_buffer_load_dword<x4|x8|x16> s[16:..], s[8:11], <offset>
+            (if dynamic { 0x0200_0000 } else { 0xFA00_0000 }) | (offset as u32 & 0x1F_FFFF),
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         ];
         for k in 0..count {
@@ -26238,10 +26287,14 @@ mod tests {
             user_data: 0,
             slot: 0,
         };
-        super::shader_opt::BITS.set(Some(if wide { super::shader_opt::WIDE_LOADS } else { 0 }));
+        let mut layout = vec![root(RootType::Table, 0, 0)];
+        if dynamic {
+            layout.push(root(RootType::Constants, 1, 1));
+        }
+        super::shader_opt::BITS.set(Some(bits));
         let l = lower_wave(
             &words,
-            vec![root(RootType::Table, 0, 0)],
+            layout,
             vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 4)],
             false,
         );
@@ -26249,7 +26302,7 @@ mod tests {
         l.unwrap()
             .raw_loads
             .iter()
-            .map(|(_, args)| (args[2].unwrap() as u32, args[4].unwrap() as u32))
+            .map(|(_, args)| (args[2].map(|value| value as u32), args[4].unwrap() as u32))
             .collect()
     }
 
@@ -26292,6 +26345,23 @@ mod tests {
         }
         // Its last dword at 0xffff_fffc, its bytes below 2^32: one call.
         assert_eq!(scalar_load_raw_loads(4, -16, true), [(0xffff_fff0, 0xF)]);
+    }
+
+    #[test]
+    fn a_dynamic_scalar_load_keeps_its_per_word_path_for_wrap() {
+        for count in [2, 4, 8, 16] {
+            let narrow = scalar_load_calls(count, 0, true, 0);
+            assert_eq!(narrow, vec![(None, 1); count as usize]);
+            let fast_mask = (1 << count.min(4)) - 1;
+            for bits in [super::shader_opt::GUARDED_SCALAR_LOADS,
+                         super::shader_opt::GUARDED_SCALAR_LOADS | super::shader_opt::WIDE_LOADS] {
+                let grouped = scalar_load_calls(count, 0, true, bits);
+                assert!(grouped.iter().all(|(offset, _)| offset.is_none()));
+                assert_eq!(grouped.iter().filter(|&&(_, mask)| mask == fast_mask).count(),
+                           count.div_ceil(4) as usize);
+                assert_eq!(grouped.iter().filter(|&&(_, mask)| mask == 1).count(), count as usize);
+            }
+        }
     }
 
     /// `BAREMETAL_SHADER_OPT`'s bits, decimal or hex; none when unset or unreadable.

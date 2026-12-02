@@ -434,11 +434,13 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
             Ok(metal) => {
                 let console = crate::console::current();
                 let (gpu_optimal, standard) = console.title_memory();
-                let budget =
-                    super::textures::texture_budget(std::env::var("BAREMETAL_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
                 let suggested = super::textures::suggested_texture_budget(
                     metal.recommended_working_set(),
                     (gpu_optimal + standard) as u64,
+                );
+                let budget = super::textures::texture_budget(
+                    baremetal_core::switches::METAL_TEXTURE_BUDGET_MB.var().ok().as_deref(),
+                    suggested,
                 );
                 tracing::info!(
                     console = console.name(),
@@ -740,7 +742,8 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
-pub(crate) fn submit(queue: This, lists: &[This]) {
+pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
+    let frame = baremetal_core::frame_overlap::submission_leases(token);
     frame_time::count(Metric::Submits, 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
@@ -757,13 +760,19 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let unlocked = !cfg!(test);
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
         let _segments = Timer::new(Metric::Segments);
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
             let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            segments.extend(super::list_local::build_segments(t, &list));
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, &list));
+            }
         }
         segments
     };
@@ -781,7 +790,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             take_dispatch_writes(t);
             if t.names_wanted() {
-                let segs = segments(t);
+                let segs = segments(t, None);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
                 t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
             } else {
@@ -842,6 +851,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
         }
     }
+    let mut packets = super::packet_prep::prepare(lists);
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -866,7 +876,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        let segments = segments(t);
+        let mut segments = segments(t, packets.as_deref_mut());
+        for (list, _) in &mut segments {
+            list.frame_leases.extend_from_slice(&frame);
+        }
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -1977,8 +1990,15 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
-pub(crate) fn present(queue: This, planes: &[This]) {
-    let Some(&resource) = planes.first() else { return };
+pub(crate) fn present(queue: This, planes: &[This], token: u64) {
+    let lease = baremetal_core::frame_overlap::present_lease(token);
+    crate::frame::note_present_submission(token);
+    let Some(&resource) = planes.first() else {
+        if let Some(lease) = &lease {
+            lease.seal();
+        }
+        return;
+    };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2009,13 +2029,26 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
+    let mut records = None;
     let shown = with_title(|t| {
         super::ic_trace::present(t);
-        super::rec_trace::present(t);
+        records = super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
-        let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-        t.present(queue as usize, &keys)
+        let keys = planes.iter().map(|&p| p as usize);
+        if let Some(lease) = &lease {
+            lease.with_present_keys(keys, |keys| {
+                t.present(queue as usize, keys, Some(lease.clone()))
+            })
+        } else {
+            t.present(queue as usize, &keys.collect::<Vec<_>>(), None)
+        }
     });
+    if let Some(records) = records {
+        records.log();
+    }
+    if let Some(lease) = &lease {
+        lease.seal();
+    }
     let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
@@ -2100,14 +2133,15 @@ pub(crate) fn resource_released(res: This) {
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
-    if !TITLE_READY.load(Ordering::Acquire) || !super::host::has_live_own_wraps() {
+    let hold_pool = baremetal_core::switch_on!(baremetal_core::switches::HOLD_UNTIL_FENCE);
+    if !TITLE_READY.load(Ordering::Acquire) || (!hold_pool && !super::host::has_live_own_wraps()) {
         drop(raw);
         return;
     }
     let returned = {
         let mut guard = lock(Metric::HoldResource);
         match guard.as_mut() {
-            Some(t) => t.0.host.defer_or_return_memory(raw),
+            Some(t) => t.0.host.defer_or_return_memory_for(raw, hold_pool),
             None => Some(raw),
         }
     };
@@ -3673,7 +3707,7 @@ pub struct PreparedCompute {
 /// finished. Returns how many were made, how many failed (the title's own use refuses those), and
 /// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
 pub fn prepare_compute(
-    shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
+    shaders: Vec<super::shaders::PrewarmComputeShader>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
     // A queued Metal compile owns a copy of its DXIL (#8). Bound the queue and release each
@@ -3868,6 +3902,20 @@ impl ComputeDispatch {
     }
 }
 
+fn prepared_group_dispatch(t: &mut MetalTitle, key: usize, kind: ComputeDispatch) -> Option<Pipe<Metal>> {
+    if !matches!(kind, ComputeDispatch::Groups)
+        || !baremetal_core::switch_on!(baremetal_core::switches::PREWARM_COMPUTE_REUSE)
+        || baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS)
+    {
+        return None;
+    }
+    let digest = crate::pipeline::prepared_compute_digest(key as This)?;
+    let pipe = t.prepared_compute_pipe(&digest)?;
+    super::list_local::publish_direct_pipe(t, key, &pipe);
+    t.pipelines.insert(key, pipe.clone());
+    Some(pipe)
+}
+
 /// Prepares a cold compute shader with neither lock held, then checks the list again before
 /// recording. Both ordinary and indirect dispatches use this path so neither can wait on the
 /// other's in-flight translation under TITLE. Pipeline creation and recording still hold TITLE.
@@ -3894,9 +3942,11 @@ fn with_compute_dispatch(
         let cached = match kind {
             ComputeDispatch::Groups => t.pipelines.get(&l.pipeline),
             ComputeDispatch::Threads => t.thread_pipes.get(&l.pipeline),
-        };
+        }.cloned();
         let pso = if let Some(pso) = cached {
-            pso.clone()
+            pso
+        } else if let Some(pso) = prepared_group_dispatch(t, l.pipeline, kind) {
+            pso
         } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
             .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
         {
@@ -6535,7 +6585,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
     if super::list_local::enabled() {
-        with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
+        with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;
     }
     with_list(this, |_, l| l.reset());

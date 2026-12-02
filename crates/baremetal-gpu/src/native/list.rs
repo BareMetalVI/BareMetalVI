@@ -1794,8 +1794,20 @@ pub enum Cmd<B: GraphicsBackend> {
     },
 }
 
+type VertexBindings = Vec<(usize, u64, u32)>;
+
 impl<B: GraphicsBackend> Clone for Cmd<B> {
     fn clone(&self) -> Self {
+        self.clone_with_payload(None, None)
+    }
+}
+
+impl<B: GraphicsBackend> Cmd<B> {
+    pub(super) fn clone_with_payload(
+        &self,
+        prepared_root: Option<Vec<Option<Root<B>>>>,
+        prepared_vertex: Option<VertexBindings>,
+    ) -> Self {
         match self {
             Cmd::Dispatch {
                 pso,
@@ -1808,7 +1820,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records,
             } => Cmd::Dispatch {
                 pso: pso.clone(),
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 heaps: heaps.clone(),
                 groups: *groups,
                 threads: *threads,
@@ -1912,10 +1924,10 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 pso: pso.clone(),
                 binding: binding.clone(),
                 topology: *topology,
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 heaps: heaps.clone(),
                 targets: targets.clone(),
-                vertex: vertex.clone(),
+                vertex: prepared_vertex.unwrap_or_else(|| vertex.clone()),
                 index: *index,
                 state: *state,
                 call: *call,
@@ -1927,7 +1939,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 sky: sky.clone(),
             },
             #[cfg(target_os = "macos")]
@@ -2055,6 +2067,7 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    pub(super) frame_leases: Vec<baremetal_core::frame_overlap::Lease>,
     state: State<B>,
 }
 
@@ -2070,6 +2083,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
+            frame_leases: Vec::new(),
             state: State {
                 compute: None,
                 graphics: None,
@@ -2275,8 +2289,12 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// A copy of the recorded commands (a title may reset and re-record a list it submitted).
     pub fn snapshot(&self) -> NativeList<B> {
+        self.snapshot_using(Clone::clone)
+    }
+
+    pub(super) fn snapshot_using(&self, clone: impl FnMut(&Cmd<B>) -> Cmd<B>) -> NativeList<B> {
         NativeList {
-            cmds: self.cmds.clone(),
+            cmds: self.cmds.iter().map(clone).collect(),
             notes: self.notes.clone(),
             ..NativeList::default()
         }

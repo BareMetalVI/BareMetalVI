@@ -14,6 +14,10 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+mod clear_fold;
+mod compute_barriers;
+mod sealed_heap;
+pub use sealed_heap::SealedHeap;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -52,69 +56,6 @@ fn render_stages(bits: u8) -> MTLRenderStages {
         s |= MTLRenderStages::Fragment;
     }
     s
-}
-
-#[derive(Clone, Copy)]
-struct ComputeBufferAccess {
-    start: u64,
-    end: u64,
-    writes: bool,
-}
-
-impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
-        (self.writes || other.writes) && self.start < other.end && other.start < self.end
-    }
-}
-
-/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
-/// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
-            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
-            let size = u64::from(metadata as u32);
-            if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
-            }
-        }
-    }
-}
-
-/// A conflict starts a new compute wave. An explicit title barrier already
-/// orders all earlier accesses, so only the new dispatch belongs to that wave.
-fn order_compute_buffers(
-    wave: &mut Vec<ComputeBufferAccess>,
-    next: &[ComputeBufferAccess],
-    barrier_before: bool,
-) -> bool {
-    let barrier = barrier_before
-        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
-    if barrier {
-        wave.clear();
-    }
-    wave.extend_from_slice(next);
-    barrier
-}
-
-#[test]
-fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
-    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
-    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
-    let read = ComputeBufferAccess { writes: false, ..clear };
-    let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
 }
 
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
@@ -235,6 +176,19 @@ impl<'a> Order<'a> {
 
 type Ordering<'a> = Option<&'a Order<'a>>;
 
+/// A clear or copy reaches attachments outside the dispatch's shader bindings.
+fn isolates_clear_blit_wave(pass: &Pass<'_, Metal>) -> bool {
+    match pass {
+        Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
+        Pass::Render(rp) => rp.draws.is_empty()
+            && (rp.color.iter().any(|target| target.clear.is_some())
+                || rp.depth.as_ref().is_some_and(|target| {
+                    target.clear.is_some() || target.clear_stencil.is_some()
+                })),
+        Pass::Compute(_) | Pass::Ambient(_) | Pass::Upscale(_) => false,
+    }
+}
+
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
 
@@ -278,6 +232,8 @@ pub struct Heap {
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<HashSet<usize>>,
     dirty: Cell<bool>,
+    /// A live heap that entered the legacy encoder cannot become a sealed generation.
+    published: Cell<bool>,
     /// Overwritten or cleared typed views waiting to be handed to `keep_until_done` without
     /// triggering a full residency-set reconcile when membership did not change.
     views_dirty: Cell<bool>,
@@ -320,16 +276,19 @@ pub(crate) struct RetiredHeap {
 
 impl Drop for RetiredHeap {
     fn drop(&mut self) {
-        // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `_buf` and allocations are dropped.
-        let Some(_changes) = RESIDENCY.changes() else { return };
-        if self.requested {
-            crate::metal::residency_timed("end", Some(&self.set), || self.set.endResidency());
-        }
-        self.set.removeAllAllocations();
-        let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+        retire_residency_set(&self.set, self.requested);
     }
+}
+
+/// Metal residency sets do not retain allocations. Detach them while their owners are still live.
+fn retire_residency_set(set: &ProtocolObject<dyn MTLResidencySet>, requested: bool) {
+    let Some(_changes) = RESIDENCY.changes() else { return };
+    if requested {
+        crate::metal::residency_timed("end", Some(set), || set.endResidency());
+    }
+    set.removeAllAllocations();
+    let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+    crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
 }
 
 /// Prepared Metal descriptor words and ownership, independent of any heap slot. Sampler IDs
@@ -1346,6 +1305,7 @@ impl Metal {
             set,
             in_set: RefCell::default(),
             dirty: Cell::new(false),
+            published: Cell::new(false),
             views_dirty: Cell::new(false),
             retired: RefCell::default(),
             retired_views: RefCell::default(),
@@ -1426,6 +1386,7 @@ impl Metal {
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
+        heap.published.set(true);
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
                 heap.commit_set(self);
@@ -2027,9 +1988,16 @@ impl ResourceBackend for Metal {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let id = resource_id(t.tex.gpuResourceID());
         let can_write = t.tex.usage().contains(MTLTextureUsage::ShaderWrite);
-        let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
+        // A texture over a buffer (title memory, `create_texture_over_memory`) is that buffer's
+        // memory: the buffer is what the heap keeps resident, as for a typed buffer view. The
+        // texture itself reports the whole buffer as its size, so one per target in the set
+        // counted each pool again (#500).
+        let keep = match t.tex.buffer() {
+            Some(b) => (ProtocolObject::from_retained(b), Some(t.tex.clone())),
+            None => (ProtocolObject::from_ref(&*t.tex).retain(), None),
+        };
         // IRDescriptorTableSetTexture(entry, tex, minLODClamp, metadata = 0).
-        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new((keep, None))), Metric::MirrorImage, can_write);
+        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new(keep)), Metric::MirrorImage, can_write);
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
@@ -2092,6 +2060,10 @@ impl ResourceBackend for Metal {
     }
 
     fn texture_bytes(&self, t: &Texture) -> u64 {
+        // A texture over a buffer owns no memory of its own (Metal reports the buffer's size).
+        if t.tex.buffer().is_some() {
+            return 0;
+        }
         MTLResource::allocatedSize(&*t.tex) as u64
     }
 
@@ -2335,6 +2307,9 @@ impl ResourceBackend for Metal {
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
         }
+        if d.render_target {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
         td.setUsage(usage);
         let offset = title as usize - buffer.base as usize;
         let tex = buffer
@@ -2495,23 +2470,40 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     *key.finalize().as_bytes()
 }
 
+fn alpha_to_coverage(d: &RenderPipelineDesc<'_>) -> bool {
+    d.raster.alpha_to_coverage && d.ps.is_some() && !d.color.is_empty()
+}
+
 /// What a compiler crash is remembered by: the stages' DXIL and the converter target their
 /// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
 /// before, so default runs keep what earlier runs remembered.
 fn crash_key(d: &RenderPipelineDesc<'_>, target: Option<&str>) -> String {
-    match (&d.mesh, target) {
-        (Some(m), _) => mesh_crash_key(d, m, target),
-        (None, Some(t)) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
-        (None, None) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
+    if let Some(m) = &d.mesh {
+        return mesh_crash_key(d, m, target);
+    }
+    let target = coverage_crash_target(d, target);
+    match target.as_deref() {
+        Some(t) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
+        None => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
     }
 }
 
 /// [`crash_key`] of one mesh stage: each pass of a split mesh program is compiled, and
 /// remembered, by itself.
 fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: Option<&str>) -> String {
-    match target {
+    let target = coverage_crash_target(d, target);
+    match target.as_deref() {
         Some(t) => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default(), t.as_bytes()]),
         None => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()]),
+    }
+}
+
+/// A crash compiling the coverage variant must not suppress the existing pipeline.
+fn coverage_crash_target<'a>(d: &RenderPipelineDesc<'_>, target: Option<&'a str>) -> Option<std::borrow::Cow<'a, str>> {
+    if alpha_to_coverage(d) {
+        Some(format!("alpha-to-coverage/{}", target.unwrap_or_default()).into())
+    } else {
+        target.map(Into::into)
     }
 }
 
@@ -2617,6 +2609,8 @@ impl GraphicsBackend for Metal {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
+        let isolate_clear_blit = set_on_queue && fence_on_barrier
+            && baremetal_core::switch_on!(baremetal_core::switches::FENCE_CLEAR_BLIT_WAVES);
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -2663,10 +2657,17 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
+            && order.is_none_or(|o| o.single.is_some());
+        let mut first_unfolded_pass = 0;
         for (n, pass) in work.passes.iter().enumerate() {
+            if n < first_unfolded_pass {
+                continue;
+            }
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
-            let barrier_before = match pass {
+            let isolated = isolate_clear_blit && isolates_clear_blit_wave(pass);
+            let barrier_before = isolated || match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
                 Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
@@ -2697,7 +2698,16 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    if fold_clears
+                        && rp.draws.is_empty()
+                        && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
+                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                    {
+                        first_unfolded_pass = n + offset + 1;
+                        Ok(())
+                    } else {
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                    }
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -2711,6 +2721,10 @@ impl GraphicsBackend for Metal {
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
+            }
+            if isolated && let Some(order) = order {
+                order.barrier();
+                wave_has_render = false;
             }
             if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
                 wave_has_render = false;
@@ -2970,6 +2984,7 @@ impl GraphicsBackend for Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        crate::frame_completion::track(&cb);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -3254,6 +3269,7 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        crate::frame_completion::track(cb);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -3508,6 +3524,7 @@ impl crate::metal::Compiler {
         let pd = MTLRenderPipelineDescriptor::new();
         pd.setVertexFunction(Some(vf));
         pd.setFragmentFunction(ff);
+        pd.setAlphaToCoverageEnabled(alpha_to_coverage(d));
         // The converter's stage-in function takes its inputs at attribute indices from
         // `kIRStageInAttributeStartIndex`, in input-signature order; buffers from `kIRVertexBufferBindPoint`.
         let vd = MTLVertexDescriptor::new();
@@ -5063,26 +5080,7 @@ impl Metal {
         } else {
             MTLDispatchType::Serial
         };
-        let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
-            d.indirect.is_some() || !d.groups.contains(&0)
-        };
-        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
-        let mut carry_barrier = false;
-        let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
-        let mut dispatch_buffers = Vec::new();
-        for d in dispatches {
-            carry_barrier |= d.barrier_before;
-            if runs(d) {
-                let mut barrier = carry_barrier;
-                if buffer_barriers {
-                    dispatch_buffers.clear();
-                    compute_buffer_accesses(d, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
-                }
-                carry_barrier = false;
-                active.push((d, barrier && !active.is_empty()));
-            }
-        }
+        let active = compute_barriers::plan(dispatches, buffer_barriers);
         if active.is_empty() {
             return Ok(());
         }
@@ -5215,7 +5213,7 @@ impl Metal {
         if self.trace_fails {
             let names = self.pipe_names.borrow();
             let mut l = String::from("compute: ");
-            for d in dispatches.iter().filter(|d| runs(d)) {
+            for &(d, _) in &active {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
                 match names.get(&k) {
                     Some(n) => l.push_str(n),
@@ -5302,6 +5300,7 @@ impl Metal {
             set_on_queue,
             order,
             attached_heaps,
+            None,
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5330,6 +5329,7 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        folded: Option<&clear_fold::ClearLoads>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5405,7 +5405,7 @@ impl Metal {
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match c.clear {
+            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
@@ -5477,27 +5477,41 @@ impl Metal {
             (Some(g), gf)
         };
         if let Some(dp) = &rp.depth {
+            let combined = dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+            let single_plane_clear = folded.is_none() && rp.draws.is_empty() && combined
+                && (dp.clear.is_some() != dp.clear_stencil.is_some())
+                && baremetal_core::switch_on!(baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE);
             let a = desc.depthAttachment();
-            a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear {
-                Some(v) => {
-                    a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearDepth(v as f64);
-                }
-                None => a.setLoadAction(MTLLoadAction::Load),
-            }
-            // A combined depth and stencil texture is attached as both.
-            if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
-                let a = desc.stencilAttachment();
+            if single_plane_clear && dp.clear.is_none() {
+                // Leave this plane unbound so its contents remain available to later passes.
+                a.setLoadAction(MTLLoadAction::DontCare);
+                a.setStoreAction(MTLStoreAction::DontCare);
+            } else {
                 a.setTexture(Some(&dp.texture.tex));
                 a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear_stencil {
+                match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
-                        a.setClearStencil(u32::from(v));
+                        a.setClearDepth(v as f64);
                     }
                     None => a.setLoadAction(MTLLoadAction::Load),
+                }
+            }
+            if combined {
+                let a = desc.stencilAttachment();
+                if single_plane_clear && dp.clear_stencil.is_none() {
+                    a.setLoadAction(MTLLoadAction::DontCare);
+                    a.setStoreAction(MTLStoreAction::DontCare);
+                } else {
+                    a.setTexture(Some(&dp.texture.tex));
+                    a.setStoreAction(MTLStoreAction::Store);
+                    match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
+                        Some(v) => {
+                            a.setLoadAction(MTLLoadAction::Clear);
+                            a.setClearStencil(u32::from(v));
+                        }
+                        None => a.setLoadAction(MTLLoadAction::Load),
+                    }
                 }
             }
         }
@@ -5988,6 +6002,7 @@ impl crate::metal::Compiler {
         }
         let (mf, info) = self.mesh_function(ms.mesh, ms.layout, false)?;
         let pd = MTLMeshRenderPipelineDescriptor::new();
+        pd.setAlphaToCoverageEnabled(alpha_to_coverage(d));
         // SAFETY: this is the reflected mesh entry point of a converted mesh library.
         unsafe { pd.setMeshFunction(Some(&mf)) };
         let count = |threads: [u32; 3]| -> Result<usize, String> {
@@ -6451,15 +6466,10 @@ mod render_target_tests {
         }
     }
 
-    fn triangle_pass<'a>(
-        target: &'a Texture,
-        depth: Option<DepthTarget<'a, Metal>>,
-        clear: Option<[f64; 4]>,
-        draws: &[(&'a RenderPipeline, DrawState)],
-    ) -> Pass<'a, Metal> {
-        Pass::Render(RenderPass {
+    fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
+        RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
-            depth,
+            depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
             draws: draws.iter().map(|&(pipeline, state)| Draw {
                 pipeline,
                 topology: Topology::Triangles,
@@ -6482,7 +6492,7 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
-        })
+        }
     }
 
     /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
@@ -6491,14 +6501,90 @@ mod render_target_tests {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
-        let depth = depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None });
-        let passes = [triangle_pass(target, depth, clear, draws)];
+        let passes = [Pass::Render(triangle_pass(target, depth, clear, draws))];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
             waits: &[],
             signals: &[(&fence, 1)],
         }).expect("draw green triangles");
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
+    }
+
+    #[test]
+    fn folding_consecutive_render_clears_preserves_color_and_depth() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut metal = Metal::new().expect("Metal device").with_pass_timing();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let pipeline = green_pipeline(&metal, true, Some(MTLCompareFunction::Less));
+        let texture = |format| {
+            let mut desc = TextureDesc::d2(format, 16, 16);
+            desc.render_target = true;
+            metal.create_texture(&desc).unwrap()
+        };
+        let color = texture(Format::Rgba8Unorm);
+        let depth = texture(Format::D32Float);
+        let mut seed = triangle_pass(&color, Some(&depth), Some([0.0, 0.0, 1.0, 1.0]), &[]);
+        seed.depth.as_mut().unwrap().clear = Some(0.0);
+        let first_color = triangle_pass(&color, None, Some([1.0, 1.0, 0.0, 1.0]), &[]);
+        let mut clear_color = triangle_pass(&color, None, Some([1.0, 0.0, 0.0, 1.0]), &[]);
+        clear_color.barrier_before = false;
+        let mut clear_depth = triangle_pass(&color, Some(&depth), None, &[]);
+        clear_depth.color.clear();
+        clear_depth.barrier_before = false;
+        let state = DrawState { scissor: Some([0, 0, 8, 16]), ..Default::default() };
+        let mut draw = triangle_pass(&color, Some(&depth), None, &[(&pipeline, state)]);
+        draw.depth.as_mut().unwrap().clear = None;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "honor a recorded barrier");
+        draw.barrier_before = false;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_some());
+        let heap = metal.create_heap(HeapKind::Resource, 1).unwrap();
+        metal.write_texture(&heap, 0, &color, 0.0);
+        let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true }];
+        draw.draws[0].heaps.resource = Some(&heap);
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges };
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
+        draw.draws[0].heaps.resource = None;
+        draw.draws[0].heap_access = HeapAccess::default();
+        let passes = [
+            Pass::Render(seed),
+            Pass::Render(first_color),
+            Pass::Render(clear_color),
+            Pass::Render(clear_depth),
+            Pass::Render(draw),
+        ];
+        assert!(clear_fold::next_draw(&passes).is_none(), "a barrier cuts the clear run");
+        assert_eq!(clear_fold::next_draw(&passes[1..]).map(|(next, _, _)| next), Some(3));
+        let mut images = [[0u8; 16 * 16 * 4]; 2];
+        for (i, pixels) in images.iter_mut().enumerate() {
+            metal.fold_render_clears = i > 0;
+            let value = i as u64 + 1;
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes: &passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 2000));
+            if let Some(timing) = &metal.pass_timing {
+                // The timestamp handler can run after the GPU signals the fence.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let keys = loop {
+                    let (keys, buffers) = timing.snapshot();
+                    if buffers == value {
+                        break keys;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "missing timestamps for submission {value}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+                let clears = keys.iter().find(|(key, _, _)| key == "render 0 draws").unwrap().1;
+                assert_eq!(clears, if i == 0 { 4 } else { 5 }, "folded submission must add only its seed clear");
+                assert_eq!(keys.iter().map(|(_, count, _)| *count).sum::<u64>(), if i == 0 { 5 } else { 7 });
+            }
+            metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
+        }
+        assert_eq!(images[0], images[1]);
+        for (i, pixel) in images[1].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 16 < 8 { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            assert_eq!(*pixel, expected);
+        }
     }
 
     #[test]
@@ -6523,7 +6609,6 @@ mod render_target_tests {
             let mut depth = TextureDesc::d2(Format::D32Float, 16, 16);
             depth.render_target = true;
             let depth = metal.create_texture(&depth).unwrap();
-            let depth_target = |clear| DepthTarget { texture: &depth, clear, clear_stencil: None };
             let pipeline = green_pipeline(metal, true, Some(MTLCompareFunction::Less));
             let viewport = |x| DrawState {
                 viewport: Some(Viewport {
@@ -6531,9 +6616,23 @@ mod render_target_tests {
                 }),
                 ..Default::default()
             };
+            let left_draws = [(&pipeline, viewport(0.0))];
+            let right_draws = [(&pipeline, viewport(12.0))];
+
+            let mut first = triangle_pass(
+                &target, Some(&depth),
+                Some([0.0, 0.0, 1.0, 1.0]), &left_draws
+            );
+            first.depth.as_mut().unwrap().clear = Some(0.75);
+
+            let mut second = triangle_pass(
+                &target, Some(&depth), None, &right_draws
+            );
+            second.depth.as_mut().unwrap().clear = None;
+
             let passes = [
-                triangle_pass(&target, Some(depth_target(Some(0.75))), Some([0.0, 0.0, 1.0, 1.0]), &[(&pipeline, viewport(0.0))]),
-                triangle_pass(&target, Some(depth_target(None)), None, &[(&pipeline, viewport(12.0))]),
+                Pass::Render(first),
+                Pass::Render(second),
             ];
             let queue = metal.create_queue().unwrap();
             let fence = metal.create_fence(0).unwrap();
@@ -6710,6 +6809,28 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    #[test]
+    fn isolated_clears_publish_their_fences_to_the_next_wave() {
+        let m = Metal::new().unwrap();
+        let target = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let clear = Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &target, clear: Some([0.0; 4]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+        });
+        assert!(isolates_clear_blit_wave(&clear));
+        assert!(isolates_clear_blit_wave(&Pass::Blit(vec![])));
+        assert!(!isolates_clear_blit_wave(&Pass::Compute(&[])));
+        let order = Order::new(&m.dev, true);
+        let fence = m.dev.newFence().unwrap();
+        let ptr = Retained::as_ptr(&fence);
+        order.curr_wave.borrow_mut().push(fence);
+        order.barrier();
+        assert!(order.prev_wave.borrow().iter().any(|f| Retained::as_ptr(f) == ptr));
+        assert!(order.curr_wave.borrow().is_empty());
+    }
 
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
