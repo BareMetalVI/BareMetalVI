@@ -2320,6 +2320,8 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub(super) fn snapshot_using(&self, clone: impl FnMut(&Cmd<B>) -> Cmd<B>) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.iter().map(clone).collect(),
+            may_bake: self.may_bake,
+            writes_texture_memory: self.writes_texture_memory,
             notes: self.notes.clone(),
             ..NativeList::default()
         }
