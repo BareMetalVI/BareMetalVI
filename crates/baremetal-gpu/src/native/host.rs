@@ -4677,9 +4677,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// against its `PASS` line (made when it was recorded). A `PASSSUB` line lists the entries that
     /// read differently now: the title rewrote them between recording and submitting.
     #[cfg(target_os = "macos")]
-    fn pass_at_submit(&self, exec: u64, notes: &[(usize, String)], li: usize, ci: usize, c: &Cmd<B>) {
-        // Only work that ran: a dropped draw's note reads its tables to other limits.
-        let Some((_, note)) = notes.iter().find(|(at, n)| *at == ci && n.contains("out=\"ran")) else { return };
+    fn pass_at_submit(&self, exec: u64, note: &str, li: usize, ci: usize, c: &Cmd<B>) {
         let (root, limits, binding) = match c {
             Cmd::Draw { root, binding, .. } => {
                 let mut limits: Vec<(u8, usize)> = Vec::new();
@@ -4699,9 +4697,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => return,
         };
         let (reads, writes, _, _) = self.pass_views(root, &limits, binding, usize::MAX);
-        let changed = changed_entries(note, reads.iter().chain(&writes));
+        let changed = super::pass_trace::changed_entries(note, reads.iter().chain(&writes));
         if !changed.is_empty() {
-            eprintln!("PASSSUB exec={exec} li={li} ci={ci} changed={changed:?}");
+            eprintln!("{}", super::pass_trace::passsub_line(exec, li, ci, &changed));
         }
     }
 
@@ -5440,6 +5438,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if li > 0 {
                 pending_barrier = true;
             }
+            // The pass trace's notes of this list by command, indexed once (#890): a submission
+            // does not scan the notes for every command.
+            #[cfg(target_os = "macos")]
+            let ran = noted.then(|| super::pass_trace::ran_notes(&l.notes));
             for (ci, c) in l.cmds.iter().enumerate() {
             if matches!(c, Cmd::Barrier) {
                 pending_barrier = true;
@@ -5474,9 +5476,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
             let prepared = self.prep(c, &mut heap_ranges, &mut batch_check);
+            // Only work that ran is noted at submit: a dropped draw's note reads its tables to
+            // other limits.
             #[cfg(target_os = "macos")]
-            if noted {
-                self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
+            if let Some(ran) = ran.as_ref() && let Some(note) = ran.get(&ci).copied() {
+                self.pass_at_submit(exec, note, li, ci, c);
             }
             if noted && let Err(e) = &prepared {
                 eprintln!("PASSFAIL exec={exec} li={li} ci={ci} err={e}");
@@ -6068,18 +6072,6 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
     None
 }
 
-/// The entries (`<slot>.<index>=<view>`) of `now` (at submission) that read otherwise than in
-/// `note` (at recording), and those whose mirror is still not current (`:mir=`, see [`mirror_note`]). Only the mirror note
-/// changing does not count: entries are mirrored when the work is submitted.
-#[cfg(any(test, target_os = "macos"))]
-fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
-    now.filter(|e| {
-        e.contains(":mir=")
-            || ![String::new(), ":mir=none".into(), ":mir=stale".into()].iter().any(|m| note.contains(&format!("\"{e}{m}\"")))
-    })
-    .collect()
-}
-
 /// The `BAREMETAL_SUBMIT_TIMING=1` line for one `ExecuteCommandLists` (#461): the submission's
 /// CPU time from entry to commit, split into prep (page following and per-command preparation:
 /// translation, descriptor remirror, memory syncs) and encode+commit.
@@ -6109,19 +6101,6 @@ fn submit_timing_line_splits_prep_from_encode_commit() {
         submit_timing_line(0, 0, Duration::ZERO, Duration::ZERO),
         "submit timing: lists=0 cmds=0 prep=0.0ms encode_commit=0.0ms total=0.0ms"
     );
-}
-
-#[test]
-fn an_entry_rewritten_after_recording_is_listed_at_submit() {
-    let note = r#"kind=draw rd=["1.29=0x10:f54:240x135@0xa0", "1.30=null:f34:dim4"] wr=[]"#;
-    let now = ["1.29=0x10:f54:240x135@0xa0".to_owned(), "1.30=0x20:f34:1280x720@0xb0".to_owned()];
-    assert_eq!(changed_entries(note, now.iter()), [&now[1]]);
-    // A prefix of an entry is not that entry.
-    assert_eq!(changed_entries(r#"rd=["1.3=0x2"]"#, ["1.3=0x".to_owned()].iter()).len(), 1);
-    // Mirrored at submission as recorded: not listed. Still not current after it: listed.
-    let note = r#"rd=["1.2=0x10:f28:64x64@0xa0:mir=none"]"#;
-    assert!(changed_entries(note, ["1.2=0x10:f28:64x64@0xa0".to_owned()].iter()).is_empty());
-    assert_eq!(changed_entries(note, ["1.2=0x10:f28:64x64@0xa0:mir=stale".to_owned()].iter()).len(), 1);
 }
 
 /// The pass trace's note on a table entry's mirror: `:mir=none` when the host never mirrored it,
