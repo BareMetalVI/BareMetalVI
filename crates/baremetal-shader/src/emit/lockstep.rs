@@ -97,7 +97,11 @@ pub(super) fn retry(
     if let Some((offset, what)) = split_branch(&q, &st, &res.waterfall.reads) {
         return Err(ShaderError::Unsupported { offset, what });
     }
-    emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
+    // `q` and `st` follow from `p` and `swaps` alone, so each attempt of `emit_kept` that comes
+    // here proves the same demanded-lanes facts.
+    super::lower::share_derived_proofs(p, u8::from(swaps), &q, &st, res, || {
+        emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
+    })
 }
 
 /// Whether `inst` is a uniform scalar memory load (`s_load_*` or `s_buffer_load_*`): per-wave

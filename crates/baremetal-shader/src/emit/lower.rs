@@ -430,6 +430,9 @@ thread_local! {
     /// `emit_retried` skips it.
     pub(super) static DEAD_LANES_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
+    /// The demanded-lanes answers shared by every lowering of one program in [`share_proofs`].
+    static SHARED_PROOFS: std::cell::RefCell<Option<SharedProofs>> = const { std::cell::RefCell::new(None) };
+
     /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
     /// lockstep retry refused the program: each lane keeps the value of the edge it took.
     pub(super) static PER_LANE_SCALAR_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -560,6 +563,104 @@ fn prove_descriptor_relays() -> bool {
 #[cfg(test)]
 thread_local! {
     static PROVE_DESCRIPTOR_RELAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`Lower::dead_on_edge_from`] asks, and its answer: whether console control flow is on,
+/// then the question itself.
+type ProofAnswers = Map<(bool, (usize, usize, Reg, bool, Option<u32>)), bool>;
+
+/// [`Lower::dead_on_edge_from`]'s answers for one program, kept across the attempts that
+/// lower it (`emit_kept`'s: the fast path in its forms, the per-lane reading, and all of them
+/// again in the dead-lanes retry).
+/// An answer depends only on the program, its structure, its resources (the descriptors) and
+/// whether console control flow is on, so it holds for any lowering of the same three.
+struct SharedProofs {
+    /// The program, structure and resources by address. They are borrowed for the whole of
+    /// [`share_proofs`], so no other value can take their place meanwhile; a lowering of
+    /// anything else (an unrolled copy, say) keeps its own answers.
+    owner: (usize, usize, usize),
+    answers: ProofAnswers,
+    /// The answers for programs derived from the owner's, by [`share_derived_proofs`]'s tag.
+    derived: Map<u8, ProofAnswers>,
+}
+
+fn owner_of(p: &Program, st: &Structured, res: &Resources) -> (usize, usize, usize) {
+    (std::ptr::from_ref(p) as usize, std::ptr::from_ref(st) as usize, std::ptr::from_ref(res) as usize)
+}
+
+/// Puts the enclosing scope back when a shared scope ends, also on a panic; a derived scope's
+/// answers go back to the enclosing scope under their tag.
+struct RestoreProofs {
+    outer: Option<SharedProofs>,
+    tag: Option<u8>,
+}
+
+impl Drop for RestoreProofs {
+    fn drop(&mut self) {
+        let mut outer = self.outer.take();
+        SHARED_PROOFS.with(|s| {
+            let inner = s.borrow_mut().take();
+            if let (Some(tag), Some(inner), Some(outer)) = (self.tag, inner, outer.as_mut()) {
+                outer.derived.insert(tag, inner.answers);
+            }
+            *s.borrow_mut() = outer;
+        });
+    }
+}
+
+/// Runs `f` with the demanded-lanes answers of lowerings of `p`, `st` and `res` shared between
+/// them. An enclosing scope is put back afterwards.
+pub(super) fn share_proofs<R>(p: &Program, st: &Structured, res: &Resources, f: impl FnOnce() -> R) -> R {
+    let scope = SharedProofs { owner: owner_of(p, st, res), answers: Map::default(), derived: Map::default() };
+    let _restore = RestoreProofs { outer: SHARED_PROOFS.with(|s| s.borrow_mut().replace(scope)), tag: None };
+    f()
+}
+
+/// [`share_proofs`] for `q` and `st`, made from `source` alone in the way `tag` names (lockstep's
+/// branch program and its structure, with swaps or without): every attempt in the enclosing scope
+/// of `source` builds the same pair again, so their answers are kept there under `tag`. With no
+/// enclosing scope of `source` and `res`, the answers are shared within `f` only.
+pub(super) fn share_derived_proofs<R>(
+    source: &Program, tag: u8, q: &Program, st: &Structured, res: &Resources, f: impl FnOnce() -> R,
+) -> R {
+    let mut outer = SHARED_PROOFS.with(|s| s.borrow_mut().take());
+    let source_at = (std::ptr::from_ref(source) as usize, std::ptr::from_ref(res) as usize);
+    let from_source = outer.as_ref().is_some_and(|o| (o.owner.0, o.owner.2) == source_at);
+    let answers = match outer.as_mut() {
+        Some(o) if from_source => o.derived.remove(&tag).unwrap_or_default(),
+        _ => Map::default(),
+    };
+    let scope = SharedProofs { owner: owner_of(q, st, res), answers, derived: Map::default() };
+    SHARED_PROOFS.with(|s| *s.borrow_mut() = Some(scope));
+    let _restore = RestoreProofs { outer, tag: from_source.then_some(tag) };
+    f()
+}
+
+/// The shared scope's owner, its answer count and its derived tags, for tests.
+#[cfg(test)]
+pub(super) fn proof_scope() -> Option<((usize, usize, usize), usize, Vec<u8>)> {
+    SHARED_PROOFS.with(|s| {
+        s.borrow().as_ref().map(|sh| {
+            let mut tags: Vec<u8> = sh.derived.keys().copied().collect();
+            tags.sort_unstable();
+            (sh.owner, sh.answers.len(), tags)
+        })
+    })
+}
+
+/// Notes one made-up answer in the shared scope, for tests.
+#[cfg(test)]
+pub(super) fn note_proof(n: usize) {
+    SHARED_PROOFS.with(|s| {
+        if let Some(sh) = s.borrow_mut().as_mut() {
+            sh.answers.insert((false, (0, n, Reg::S(0), true, None)), true);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn owner_for_test(p: &Program, st: &Structured, res: &Resources) -> (usize, usize, usize) {
+    owner_of(p, st, res)
 }
 
 /// Whether `why` says a value is a descriptor dword the host has no number for (the refusals of
@@ -19157,11 +19258,29 @@ impl<'a> Lower<'a> {
         // Past here the answer depends only on the question: the program, its structure and
         // `rpo` are fixed while lowering, and `DEAD_LANES` is read only above.
         let key = (b, n, reg, bits, slot);
-        if let Some(&known) = self.dead_on_edge.borrow().get(&key) {
+        let owner = owner_of(self.x.p, self.x.st, self.x.res);
+        let shared = SHARED_PROOFS.with(|s| match &*s.borrow() {
+            Some(sh) if sh.owner == owner => Some(sh.answers.get(&(self.console_cf, key)).copied()),
+            _ => None,
+        });
+        let known = match shared {
+            Some(known) => known,
+            None => self.dead_on_edge.borrow().get(&key).copied(),
+        };
+        if let Some(known) = known {
             return known;
         }
         let dead = self.dead_on_edge_search(b, n, reg, bits, slot);
-        self.dead_on_edge.borrow_mut().insert(key, dead);
+        let kept = SHARED_PROOFS.with(|s| match &mut *s.borrow_mut() {
+            Some(sh) if sh.owner == owner => {
+                sh.answers.insert((self.console_cf, key), dead);
+                true
+            }
+            _ => false,
+        });
+        if !kept {
+            self.dead_on_edge.borrow_mut().insert(key, dead);
+        }
         dead
     }
 

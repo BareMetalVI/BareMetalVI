@@ -867,6 +867,18 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    // Every attempt below lowers `p` again (and lockstep its branch program), and each would
+    // prove the same demanded-lanes facts anew: the slowest refused programs spent most of
+    // their time there once #632's retry doubled the attempts (#814).
+    lower::share_proofs(p, st, res, || emit_attempts(c, native, p, st, io, res, options, keep, fit))
+}
+
+/// [`emit_kept`]'s attempts, in order.
+#[allow(clippy::too_many_arguments)]
+fn emit_attempts(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, EmitFailure> {
     let local_atlas = options.particle_local_waves && options.wave32_host && is_particle_light_atlas(native);
     let options = Options {
         shadow_occlusion: options.bvh_no_hit
@@ -2086,6 +2098,74 @@ mod tests {
         assert_eq!(inner.get(), 1);
         assert_eq!(outer.get(), 2, "the outer attempt asked, so it is retried");
         lower::DEAD_LANES_ASKED.set(false);
+    }
+
+    /// A tiny pixel program, its structure and its resources: what a proof scope is about.
+    fn proof_parts() -> (ir::Program, structure::Structured, resource::Resources) {
+        let words = [0x7E00_02F2u32, 0xF800_180F, 0, 0xBF81_0000];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &[], HwStage::Ps, Some(&st)).unwrap();
+        (p, st, res)
+    }
+
+    #[test]
+    fn a_lockstep_program_keeps_its_proofs_for_the_next_attempt_of_the_same_program() {
+        let (p, st, res) = proof_parts();
+        let (q, qst, _) = proof_parts();
+        assert_eq!(lower::proof_scope(), None);
+        lower::share_proofs(&p, &st, &res, || {
+            let outer = lower::owner_for_test(&p, &st, &res);
+            lower::share_derived_proofs(&p, 1, &q, &qst, &res, || {
+                assert_eq!(lower::proof_scope(), Some((lower::owner_for_test(&q, &qst, &res), 0, vec![])));
+                lower::note_proof(1);
+                lower::note_proof(2);
+            });
+            assert_eq!(lower::proof_scope(), Some((outer, 0, vec![1])), "kept under its tag");
+            // The next attempt builds the same lockstep program again and finds its answers;
+            // the other form (another tag) starts afresh.
+            lower::share_derived_proofs(&p, 1, &q, &qst, &res, || assert_eq!(lower::proof_scope().unwrap().1, 2));
+            lower::share_derived_proofs(&p, 0, &q, &qst, &res, || assert_eq!(lower::proof_scope().unwrap().1, 0));
+            assert_eq!(lower::proof_scope(), Some((outer, 0, vec![0, 1])));
+        });
+        assert_eq!(lower::proof_scope(), None, "the scope ends with emit_kept");
+    }
+
+    #[test]
+    fn a_program_derived_from_another_source_shares_nothing_with_the_scope() {
+        let (p, st, res) = proof_parts();
+        let (other, _, ores) = proof_parts();
+        let (q, qst, _) = proof_parts();
+        lower::share_proofs(&p, &st, &res, || {
+            let outer = lower::owner_for_test(&p, &st, &res);
+            lower::note_proof(7);
+            for (source, r) in [(&other, &res), (&p, &ores)] {
+                lower::share_derived_proofs(source, 1, &q, &qst, r, || {
+                    assert_eq!(lower::proof_scope().unwrap().1, 0);
+                    lower::note_proof(1);
+                });
+                assert_eq!(lower::proof_scope(), Some((outer, 1, vec![])), "nothing kept for another source");
+            }
+        });
+    }
+
+    #[test]
+    fn a_panicking_attempt_puts_the_enclosing_scope_back() {
+        let (p, st, res) = proof_parts();
+        let (q, qst, _) = proof_parts();
+        lower::share_proofs(&p, &st, &res, || {
+            let outer = lower::owner_for_test(&p, &st, &res);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                lower::share_derived_proofs(&p, 1, &q, &qst, &res, || {
+                    lower::note_proof(1);
+                    panic!("an attempt panics");
+                })
+            }));
+            assert!(caught.is_err());
+            assert_eq!(lower::proof_scope(), Some((outer, 0, vec![1])));
+        });
+        assert_eq!(lower::proof_scope(), None);
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
