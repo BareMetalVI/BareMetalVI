@@ -475,6 +475,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     }
 
     #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn shows_own_at(&self, index: usize) -> bool {
         self.own_buffers.borrow().of.contains_key(&index)
     }

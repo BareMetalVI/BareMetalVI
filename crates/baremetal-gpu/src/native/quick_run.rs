@@ -29,6 +29,7 @@ impl Switch {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn differences(&self) -> u64 {
         self.differences.get()
     }

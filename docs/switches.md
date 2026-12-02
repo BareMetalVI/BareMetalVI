@@ -208,7 +208,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_NO_SHADER_CACHE` | bool | off | set, not empty, not 0 | kill switch | Turns off the on-disk cache of native shader translations and Metal libraries |
 | `BAREMETAL_NO_SHADER_PREWARM` | bool | off | set, not empty, not 0 | kill switch | Turns off translating registered shaders ahead of use on the prewarm threads |
 | `BAREMETAL_NO_SYNC_LOOPS` | bool | off | number | kill switch | Turns off the translator's synchronized-loop fallback; part of the shader cache key |
-| `BAREMETAL_NOTE_WRITTEN_MEMO` | enum | off | value | experimental | 1 decodes unordered-access keys in place and caches them for clean tables. verify compares ordered keys (#537, expires 2026-12-16) |
+| `BAREMETAL_NOTE_WRITTEN_MEMO` | enum | off | value | experimental | 1 decodes unordered-access keys in place, cached for clean tables. verify compares (#537, expires 2026-12-16) |
 | `BAREMETAL_PAIRED_WAVES` | bool | on | value | kill switch | 0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves |
 | `BAREMETAL_PASS_TIMING_BY_PROGRAM` | bool | off | set | diagnostic | Ends a compute pass where the program changes, so pass timing ranks programs, not passes |
 | `BAREMETAL_PIPELINE_LOG` | string | unset | value | deprecated | File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only) |

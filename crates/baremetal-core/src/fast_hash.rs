@@ -109,7 +109,7 @@ mod tests {
         let cache = CacheBuildHasher::Standard(state.clone());
         let buffer = (0x4000usize, 4096usize, 42usize, true);
         let record = [3u8; 12];
-        let ticket = 0x10000_0001u64;
+        let ticket = 0x1_0000_0001u64;
         assert_eq!(cache.hash_one(buffer), state.hash_one(buffer));
         assert_eq!(cache.hash_one(record), state.hash_one(record));
         assert_eq!(cache.hash_one(ticket), state.hash_one(ticket));

@@ -196,6 +196,7 @@ fn plan_waves<T: Copy>(
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)] // one-range read and write sets read clearest as literals
 mod tests {
     use super::*;
 

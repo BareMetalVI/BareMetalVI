@@ -2373,6 +2373,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         acc
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
         if index >= heap.count {
             return [0; 12];
@@ -5276,7 +5277,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_ranges: (range_start, range_start),
             heap_ranges_complete: true,
         };
-        { let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
+        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
         match cmd {
             Cmd::Dispatch {
                 root,
@@ -5289,10 +5290,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ..
             } => {
                 if let Some(a) = indirect {
-                    { let _t = Timer::new(Metric::PrepResolve); p.indirect = Some(self.resolve_or_alias(*a, 12)?); }
+                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.indirect = Some(self.resolve_or_alias(*a, 12)?); }
                 }
                 if let Some((a, index)) = count {
-                    let _t = Timer::new(Metric::PrepResolve);
+                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
@@ -5303,9 +5304,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         tracing::info!(?groups, threads = ?pso.threads, "dispatch");
                     }
                 }
-                { let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
-                { let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
-                { let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 {
                     #[cfg(target_os = "macos")]
@@ -5317,22 +5318,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match &pso.binding {
                 Some(b) => {
                     {
-                        let _t = Timer::new(Metric::PrepTranslated);
+                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
                         self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
                     }
                     if b.memory {
-                        { let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                     } else if let Some(h) = p.heap.clone() {
-                        { let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                     }
                     if b.view_addresses {
-                        { let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                     }
                     if b.atomic_locks {
-                        { let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                     }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
-                    let _t = Timer::new(Metric::PrepRanges);
+                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
                         &b.heap_access,
                         false,
@@ -5345,7 +5346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.heap_ranges = (range_start, ranges.len());
                 }
                 None => {
-                    { let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
+                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                     p.heap_all_stages = STAGE_FIRST;
                     p.heap_all_writes = true;
                 }
@@ -5370,14 +5371,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
                 }
                 if let Some((a, index)) = count {
-                    let _t = Timer::new(Metric::PrepResolve);
+                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
                 if !vertex.is_empty() {
-                    { let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
+                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
                 }
-                { let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 {
                     #[cfg(target_os = "macos")]
@@ -5391,61 +5392,61 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match binding {
                     Some(b) => {
                         {
-                            let _t = Timer::new(Metric::PrepTranslated);
+                            #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
                             self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
                         }
                         if b.memory {
-                            { let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
+                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                         }
                         if b.view_addresses {
-                            { let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
+                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                         }
                         if b.atomic_locks {
-                            { let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
                             {
-                                let _t = Timer::new(Metric::PrepTranslated);
+                                #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
                                 self.translated_args(
                                     root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
                                 )?;
                             }
                             if ps.memory {
-                                { let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
+                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                             }
                             if ps.view_addresses {
-                                { let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
+                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                             }
                             if ps.atomic_locks {
-                                { let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
                         if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
                             && let Some(h) = p.heap.clone()
                         {
-                            { let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                         }
                     }
-                    None => { let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
+                    None => { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
                     for &(slot, address, size) in vertex {
-                        let _t = Timer::new(Metric::PrepResolve);
+                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
                         let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
                         p.vertex.push((slot, buffer, ptr));
                     }
                     if matches!(call, DrawCall::Indexed { .. })
                         && let Some((a, size, _)) = index
                     {
-                        { let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span(*a, u64::from(*size))?); }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span(*a, u64::from(*size))?); }
                     }
                 }
                 match binding {
                     Some(b) => {
                         let bh = p.heap.clone().or_else(|| heaps.0.clone());
-                        let _t = Timer::new(Metric::PrepRanges);
+                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                         push_stage_heap_ranges(
                             &b.heap_access,
                             false,
@@ -5460,7 +5461,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .as_ref()
                             .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
                         {
-                            let _t = Timer::new(Metric::PrepRanges);
+                            #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                             push_stage_heap_ranges(
                                 ps_access,
                                 true,
@@ -5647,7 +5648,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
             let prepared = {
-                let _kind = Timer::counted(
+                #[cfg(target_os = "macos")] let _kind = Timer::counted(
                     match c {
                         Cmd::Dispatch { .. } => Metric::PrepDispatch,
                         Cmd::Draw { .. } => Metric::PrepDraw,
@@ -6629,6 +6630,7 @@ mod tests {
 
     /// `BAREMETAL_ARGS_MEMO`: a second command binding the same root view reuses what the first
     /// resolved; another address, or a change of the pool table, resolves again.
+    #[cfg(target_os = "macos")]
     #[test]
     fn args_memo_reuses_a_root_view_until_its_inputs_change() {
         use super::super::memory::{PoolInfo, PoolObserver};
