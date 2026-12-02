@@ -700,12 +700,12 @@ mod tests {
         }
 
         assert!(!metal.stage_texture_upload_with(&texture, uploads, Mode::Check, 64));
-        let ring = metal
-            .texture_upload_ring
-            .borrow_mut()
-            .take()
-            .expect("check staged at the cutoff");
-        assert!(ring.has_pending());
+        {
+            let mut state = metal.texture_upload_ring.borrow_mut();
+            let ring = state.as_mut().expect("check staged at the cutoff");
+            assert!(ring.has_pending());
+            ring.check_pending();
+        }
         assert!(metal.stage_texture_upload_with(&texture, uploads, Mode::On, 64));
     }
 
@@ -822,14 +822,14 @@ mod tests {
                         for (texture, bytes) in textures.iter().zip(&data) {
                             let rows = 1..updated_rows + 1;
                             if staged {
-                                let uploads = vec![TextureUpload {
+                                let uploads = std::hint::black_box(vec![TextureUpload {
                                     mip: 0,
                                     slice: 0,
                                     rows: Some(rows),
                                     bytes,
                                     row_pitch: ROW,
                                     slice_pitch: bytes.len(),
-                                }];
+                                }]);
                                 assert!(metal.stage_texture_upload(texture, &uploads));
                             } else {
                                 metal.upload_texture_rows(texture, (0, 0), rows, bytes, ROW);
