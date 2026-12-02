@@ -172,10 +172,10 @@ impl ComputeBackend for Recording {
         p as u64
     }
     fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
-        unreachable!()
+        Ok(())
     }
     fn create_compute_pipeline_with(&self, _: &[u8], _: &RootLayout) -> Result<(), String> {
-        unreachable!()
+        Ok(())
     }
     fn submit(&self, _: &(), _: &Submission<'_, Self>) -> Result<(), String> {
         unreachable!()
