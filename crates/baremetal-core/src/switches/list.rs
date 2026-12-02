@@ -145,6 +145,8 @@ super::switches! {
     // Gpu
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
+    ALPHA_TO_COVERAGE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
@@ -247,6 +249,8 @@ super::switches! {
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
+    HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: keep retired pool blocks until submitted GPU work finishes (#533, review by 2026-12-16)";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -267,6 +271,8 @@ super::switches! {
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables the bounded descriptor-content cache, so each changed slot is decoded again";
+    MIRROR_CACHE_KEEP: Bool = "off", Gpu, Experimental, Number,
+        "1: a pool-table change keeps the cached descriptor snapshots it cannot have touched (#537, until 2026-12-15)";
     MIRROR_CACHE_LIMIT: Int = "8192", Gpu, Experimental, Value,
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,

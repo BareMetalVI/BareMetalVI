@@ -646,6 +646,8 @@ pub struct StencilState {
 /// Rasterizer state beyond culling (`D3D12_RASTERIZER_DESC`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Raster {
+    /// Use fragment alpha when determining sample coverage.
+    pub alpha_to_coverage: bool,
     pub front_ccw: bool,
     pub wireframe: bool,
     pub depth_clip: bool,
@@ -656,6 +658,7 @@ pub struct Raster {
 impl Default for Raster {
     fn default() -> Self {
         Raster {
+            alpha_to_coverage: false,
             front_ccw: false,
             wireframe: false,
             depth_clip: true,

@@ -106,15 +106,17 @@ struct PendingOwnWrap {
 #[cfg(target_os = "macos")]
 struct HeldMemory {
     memory: crate::resource::RawMemory,
+    pool_mark: Option<u64>,
     waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
 }
 
 #[cfg(target_os = "macos")]
 impl HeldMemory {
     fn is_ready<B: DescriptorBackend>(&self, backend: &B) -> bool {
-        self.waits
-            .iter()
-            .all(|(rel, mark)| rel.load(Ordering::Acquire) && pool_may_go(*mark, |m| backend.work_done(m)))
+        pool_may_go(self.pool_mark, |mark| backend.work_done(mark))
+            && self.waits.iter().all(|(rel, mark)| {
+                rel.load(Ordering::Acquire) && pool_may_go(*mark, |mark| backend.work_done(mark))
+            })
     }
 }
 
@@ -128,13 +130,17 @@ struct HeldMemories(Vec<HeldMemory>);
 impl Drop for HeldMemories {
     fn drop(&mut self) {
         for entry in self.0.drain(..) {
-            if entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire)) {
+            // This is the last host field. Without the backend a still-queued pool hold
+            // cannot be proven complete, so returning that memory would permit early reuse.
+            if entry.pool_mark.is_none()
+                && entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire))
+            {
                 drop(entry.memory);
             } else {
                 tracing::warn!(
                     at = format_args!("{:#x}", entry.memory.address()),
                     len = entry.memory.len(),
-                    "native host dropped while GPU still holds a no-copy buffer wrap; keeping pages mapped"
+                    "native host dropped with an unresolved memory hold; keeping pages mapped"
                 );
                 std::mem::forget(entry.memory);
             }
@@ -222,6 +228,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
+    /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): see [`Self::drop_moved_snapshots`].
+    cache_keep: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -721,6 +729,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
+            cache_keep: mirror_cache::keep_untouched(),
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
@@ -1282,11 +1291,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return;
         }
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
-            self.note_cache_removal(*record, keep);
-            keep
-        });
+        self.drop_moved_snapshots(since, generation);
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
@@ -2624,10 +2629,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Keeps `raw` alive until every overlapping `own_buffer` wrap has been released by the
     /// backend and its submitted GPU work has finished; returns `Some(raw)` immediately if no
     /// wrap overlaps it (the caller drops `raw` outside any host lock).
-    #[cfg(target_os = "macos")]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn defer_or_return_memory(
         &self,
         raw: crate::resource::RawMemory,
+    ) -> Option<crate::resource::RawMemory> {
+        self.defer_or_return_memory_for(raw, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_or_return_memory_for(
+        &self,
+        raw: crate::resource::RawMemory,
+        hold_pool: bool,
     ) -> Option<crate::resource::RawMemory> {
         self.refresh_pending_own();
         let mem_start = raw.address();
@@ -2646,10 +2660,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 waits.push((w.released.clone(), w.mark));
             }
         }
-        if waits.is_empty() {
-            return Some(raw);
-        }
-        let entry = HeldMemory { memory: raw, waits };
+        let pool_mark = if hold_pool && self.memory.any_mapped(mem_start, raw.len()) {
+            self.backend.work_mark()
+        } else {
+            None
+        };
+        let entry = HeldMemory { memory: raw, waits, pool_mark };
         if entry.is_ready(&self.backend) {
             return Some(entry.memory);
         }
