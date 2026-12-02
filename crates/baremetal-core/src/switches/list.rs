@@ -33,12 +33,20 @@ super::switches! {
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
     IDLE_CURSOR_HIDE: Bool = "off", App, Experimental, Number,
         "1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16)";
+    LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
         "Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16)";
+    LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
+    LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
+        "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
+    LIFT_NEON_HELPERS: Bool = "off", App, Experimental, OnlyOne,
+        "1 lifts with bit-exact NEON fast paths for hot vector helpers (FMA, pshufb) (#894, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
@@ -277,6 +285,8 @@ super::switches! {
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
+    MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: adjacent draws on one texture level through two view objects share a pass (#745 C1.2, review by 2026-12-16)";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
@@ -557,8 +567,12 @@ super::switches! {
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
+    PRIVATE_TARGETS: Int = "0", Metal, Experimental, Value,
+        "N: colour render targets N+ pixels wide use private GPU-only storage (#745 C4.1, review by 2026-12-16)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    SIDE_QUEUE: List = "unset", Metal, Experimental, Value,
+        "Compute passes of these hex-hash programs run on a second queue until the next barrier (#745 C5.1, review by 2026-12-16)";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,

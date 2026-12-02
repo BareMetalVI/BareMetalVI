@@ -587,6 +587,85 @@ fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitc
     false
 }
 
+/// The direction of a CPU copy to or from a private texture ([`Metal::stage_texture`]).
+enum Stage<'a> {
+    Upload(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+impl Metal {
+    /// Whether `d` is made with private storage (`BAREMETAL_PRIVATE_TARGETS`, #745 C4.1): a 2D
+    /// colour render target at least that wide. Depth and stencil stay shared: their CPU copies
+    /// would need per-plane blit options. The CPU never maps a private texture; its uploads and
+    /// readbacks go through [`Metal::stage_texture`].
+    pub(crate) fn private_target(&self, d: &TextureDesc) -> bool {
+        self.private_targets != 0
+            && d.render_target
+            && d.width >= self.private_targets
+            && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+            && !d.format.is_depth()
+            && !is_depth(pixel_format(d.format))
+            && d.format.block().0 == 1
+    }
+
+    /// Copies `rows` rows of `row_pitch` bytes between the CPU and the `[w, h]` region at
+    /// `origin` of one mip and slice of private texture `t`, through a shared buffer and a blit on
+    /// a queue of its own, and waits for it. That keeps `replaceRegion`'s order: the copy is done
+    /// when the call returns, before work committed later reads the texture.
+    fn stage_texture(&self, t: &Texture, (mip, slice): (usize, usize), origin: [usize; 2], [w, h]: [usize; 2], row_pitch: usize, stage: Stage<'_>) {
+        let _stage = Timer::counted(Metric::PrivateStage, Metric::PrivateStages);
+        let bytes = row_pitch * h;
+        let queue = self.stage_queue.get_or_init(|| self.dev.newCommandQueue());
+        let Some(queue) = queue else {
+            tracing::warn!("private texture copy skipped: no command queue");
+            return;
+        };
+        let buf = match &stage {
+            Stage::Upload(data) => {
+                let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+                // SAFETY: `data` holds at least `bytes` bytes (`transfer_fits`); Metal copies them.
+                unsafe { self.dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), MTLResourceOptions::StorageModeShared) }
+            }
+            Stage::Read(_) => self.dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+        };
+        let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
+            tracing::warn!(bytes, "private texture copy skipped: no staging buffer or command buffer");
+            return;
+        };
+        let Some(blit) = cb.blitCommandEncoder() else {
+            tracing::warn!("private texture copy skipped: no blit encoder");
+            return;
+        };
+        let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
+        let region = MTLSize { width: w, height: h, depth: 1 };
+        // SAFETY: the buffer holds `h` rows of `row_pitch` bytes, and `transfer_fits` checked that
+        // the region lies inside the mip and that `row_pitch` covers a row of the format.
+        unsafe {
+            match stage {
+                Stage::Upload(_) => blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &buf, 0, row_pitch, bytes, region, &t.tex, slice, mip, at,
+                ),
+                Stage::Read(_) => blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &t.tex, slice, mip, at, region, &buf, 0, row_pitch, bytes,
+                ),
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != MTLCommandBufferStatus::Completed {
+            tracing::warn!(status = ?cb.status(), "private texture copy failed");
+            return;
+        }
+        if let Stage::Read(out) = stage {
+            let n = bytes.min(out.len());
+            // SAFETY: a completed shared buffer of `bytes` bytes.
+            let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
+            out[..n].copy_from_slice(src);
+        }
+    }
+}
+
 impl Texture {
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
     pub(crate) fn view_without_srgb(&self, _m: &Metal) -> Retained<ProtocolObject<dyn MTLTexture>> {
@@ -2102,7 +2181,7 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if self.private_target(d) { MTLStorageMode::Private } else { MTLStorageMode::Shared });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -2341,6 +2420,10 @@ impl ResourceBackend for Metal {
         if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
             return;
         }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Upload(data));
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: size([w, h, d]),
@@ -2378,6 +2461,10 @@ impl ResourceBackend for Metal {
         {
             return;
         }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, rows.start], [width, rows.len()], row_pitch, Stage::Upload(data));
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
             size: size([width, rows.len(), 1]),
@@ -2406,6 +2493,10 @@ impl ResourceBackend for Metal {
             (t.tex.depth() >> mip).max(1),
         );
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
+            return;
+        }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Read(out));
             return;
         }
         let region = MTLRegion {
@@ -2534,6 +2625,25 @@ impl GraphicsBackend for Metal {
         p.targetless
     }
 
+    fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
+        if a.target_layers != b.target_layers {
+            return false;
+        }
+        if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+            return true;
+        }
+        let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+            return false;
+        };
+        Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+            && a.tex.pixelFormat() == b.tex.pixelFormat()
+            && a.tex.textureType() == b.tex.textureType()
+            && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+            && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+            && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+            && a.tex.arrayLength() == b.tex.arrayLength()
+    }
+
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
@@ -2660,6 +2770,11 @@ impl GraphicsBackend for Metal {
         let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
             && order.is_none_or(|o| o.single.is_some());
         let mut first_unfolded_pass = 0;
+        // BAREMETAL_SIDE_QUEUE (#745 C5.1): not for a submission in pieces or a timed one.
+        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        // The second queue's `done` value the command buffer must wait for at the next barrier.
+        let mut side_wait: Option<u64> = None;
+        let mut side_moved = false;
         for (n, pass) in work.passes.iter().enumerate() {
             if n < first_unfolded_pass {
                 continue;
@@ -2672,13 +2787,39 @@ impl GraphicsBackend for Metal {
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
                 Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
+            if barrier_before
+                && let Some(value) = side_wait.take()
+                && let Some(done) = self.side_done(queue)
+            {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+            }
             if let Some(o) = order
                 && barrier_before
             {
                 o.barrier();
                 wave_has_render = false;
             }
+            // A compute pass that the next pass does not wait for (no barrier between them, in the
+            // title's order) may run beside it, on a second queue, until the next barrier.
+            let next_in_wave = || match work.passes.get(n + 1) {
+                Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before),
+                Some(Pass::Render(rp)) => !rp.barrier_before && !wave_has_render,
+                _ => false,
+            };
             let encoded = match pass {
+                Pass::Compute(dispatches)
+                    if side_on && next_in_wave() && self.side_program(dispatches) =>
+                {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                        Some((value, encoded)) => {
+                            side_wait = Some(value);
+                            side_moved = true;
+                            encoded
+                        }
+                        None => self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps),
+                    }
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
@@ -2822,6 +2963,12 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
+        // A pass still on the second queue ends with the submission: before its fills and signals.
+        if let Some(value) = side_wait.take()
+            && let Some(done) = self.side_done(queue)
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+        }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before the queue's order event
         // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
@@ -2914,6 +3061,10 @@ impl GraphicsBackend for Metal {
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        // A failed command buffer may not have raised its second queue's `go`: the CPU does.
+        let side_go = side_moved
+            .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
+            .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -2972,6 +3123,9 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+                if let Some((go, value)) = &side_go {
+                    raise_at_least(go, *value);
+                }
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
@@ -2981,6 +3135,9 @@ impl GraphicsBackend for Metal {
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        if commit.started().is_some() {
+            frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
+        }
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
@@ -3266,6 +3423,9 @@ impl Metal {
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        if commit.started().is_some() {
+            frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
+        }
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
@@ -3931,6 +4091,113 @@ unsafe impl Send for TrackedEvents {}
 static EVENTS: std::sync::Mutex<TrackedEvents> = std::sync::Mutex::new(TrackedEvents(Vec::new()));
 
 /// Remembers `event` for [`stop_gpu`] and returns it.
+/// The second queue of one title queue (`BAREMETAL_SIDE_QUEUE`, #745 C5.1). The first queue's
+/// command buffer raises `go` where a moved compute pass would have started; the second queue's
+/// command buffer waits for it, runs the pass, and raises `done`, which the first waits for at the
+/// next barrier. One per first queue: a second queue shared by two could hold one queue's pass
+/// behind another's `go` while that queue waits for the first, through the title's fences.
+pub(crate) struct Side {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The last value given to `go` and `done` (they rise together, one per moved pass).
+    raised: Cell<u64>,
+    /// Whether the pool's residency set is on the second queue too.
+    pool: Cell<bool>,
+}
+
+/// Raises `event` to at least `value` from the CPU: the GPU will not, because the command buffer
+/// that should have failed.
+fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    if event.signaledValue() < value {
+        event.setSignaledValue(value);
+    }
+}
+
+impl Metal {
+    /// Whether every dispatch of `dispatches` runs a program `BAREMETAL_SIDE_QUEUE` names.
+    fn side_program(&self, dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+        if self.side_programs.is_empty() || dispatches.is_empty() {
+            return false;
+        }
+        let names = self.pipe_names.borrow();
+        dispatches.iter().all(|d| {
+            let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            names.get(&key).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                self.side_programs.iter().any(|h| name.contains(h.as_str()))
+            })
+        })
+    }
+
+    /// Encodes compute pass `dispatches` on the second queue of `queue` after `cb`'s work so far,
+    /// and returns the `done` value `cb` must wait for before its next barrier; `None` (nothing
+    /// encoded or committed anywhere) when the second queue cannot take it.
+    fn encode_on_side(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+    ) -> Option<(u64, Result<(), String>)> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let mut sides = self.sides.borrow_mut();
+        let side = match sides.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Side {
+                queue: self.dev.newCommandQueue()?,
+                go: track_event(self.dev.newSharedEvent()?),
+                done: track_event(self.dev.newSharedEvent()?),
+                raised: Cell::new(0),
+                pool: Cell::new(false),
+            }),
+        };
+        // The pool's set is on the first queue (the encoders then name no title buffer): the
+        // second needs it too.
+        if set_on_queue && self.pool_sets && !side.pool.get() {
+            let pool = self.pool_set.borrow();
+            let set = pool.as_ref()?;
+            side.queue.addResidencySet(set);
+            side.pool.set(true);
+        }
+        let scb = side.queue.commandBuffer()?;
+        let value = side.raised.get() + 1;
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        let mut heaps = Vec::new();
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps);
+        // Raised even when the pass was refused: `go` is already encoded on the first queue.
+        scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
+        side.raised.set(value);
+        let done = side.done.clone();
+        let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let b = unsafe { b.as_ref() };
+            if let Some(e) = b.error() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("metal: second-queue command buffer failed: {e:?} ({})", e.localizedDescription());
+                }
+                // The first queue waits for `done` at its next barrier.
+                raise_at_least(&done, value);
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        scb.commit();
+        self.side_moves.set(self.side_moves.get() + 1);
+        frame_time::count(Metric::SidePasses, 1);
+        Some((value, encoded))
+    }
+
+    /// `queue`'s second queue's `done` event (`encode_on_side`).
+    fn side_done(&self, queue: &Queue) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        self.sides.borrow().get(&key).map(|s| s.done.clone())
+    }
+
+}
+
 pub(crate) fn track_event(
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
 ) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
@@ -6598,13 +6865,44 @@ mod render_target_tests {
 
     #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
-        let metal = Metal::new().expect("Metal device");
+        narrowed_view_preserves_neighbors(Metal::new().expect("Metal device"), MTLStorageMode::Shared);
+    }
+
+    /// `BAREMETAL_PRIVATE_TARGETS` (#745 C4.1): the same draw, uploads and readbacks give the same
+    /// bytes when the target is private and the CPU copies go through blits.
+    #[test]
+    fn a_private_render_target_keeps_cpu_copies_and_draws() {
+        narrowed_view_preserves_neighbors(Metal::new().expect("Metal device").with_private_targets(8), MTLStorageMode::Private);
+        let metal = Metal::new().expect("Metal device").with_private_targets(8);
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        assert_eq!(texture.tex.storageMode(), MTLStorageMode::Private);
+        metal.upload_texture(&texture, 0, 0, &[9, 9, 9, 9].repeat(64), 32, 0);
+        let rows: Vec<u8> = (0..4 * 8 * 4).map(|i| i as u8).collect();
+        metal.upload_texture_rows(&texture, (0, 0), 2..6, &rows, 32);
+        let mut got = vec![0; 8 * 8 * 4];
+        metal.read_texture(&texture, 0, 0, &mut got, 32, 0);
+        assert_eq!(&got[..64], &[9; 64][..], "rows above the upload keep their bytes");
+        assert_eq!(&got[64..192], &rows[..], "uploaded rows read back");
+        assert_eq!(&got[192..], &[9; 64][..], "rows below the upload keep their bytes");
+        // Narrower than the threshold, depth, and non-targets stay shared.
+        let narrow = metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::Rgba8Unorm, 4, 4) }).unwrap();
+        assert_eq!(narrow.tex.storageMode(), MTLStorageMode::Shared);
+        let plain = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+        assert_eq!(plain.tex.storageMode(), MTLStorageMode::Shared);
+        let depth = metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::D32Float, 8, 8) }).unwrap();
+        assert_eq!(depth.tex.storageMode(), MTLStorageMode::Shared);
+    }
+
+    fn narrowed_view_preserves_neighbors(metal: Metal, storage: MTLStorageMode) {
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
         desc.dim = TexDim::D2Array;
         desc.depth_or_layers = 2;
         desc.mips = 2;
         desc.render_target = true;
         let texture = metal.create_texture(&desc).unwrap();
+        assert_eq!(texture.tex.storageMode(), storage);
         let sentinel = |mip, slice| [17 + (mip * 40 + slice * 80) as u8, 31, 47, 255];
         for slice in 0..2 {
             for mip in 0..2 {
@@ -6632,6 +6930,36 @@ mod render_target_tests {
                         "mip {mip} slice {slice}: expected {expected:?}, got {:?}", &data[..4]);
             }
         }
+    }
+
+    /// #745 C1.2: two views of one target over the same level and slice are one attachment;
+    /// another level, another slice or another texture is not.
+    #[test]
+    fn views_of_the_same_level_are_the_same_attachment() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            metal.create_texture_view(t, &ViewDesc {
+                format: Format::Rgba8Unorm,
+                dim: None,
+                mips: (mip, 1),
+                slices: (slice, 1),
+                swizzle: ViewDesc::IDENTITY,
+            }).unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(metal.same_attachment(&a, &b), "one level and slice through two views");
+        assert!(metal.same_attachment(&a, &a));
+        assert!(!metal.same_attachment(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!metal.same_attachment(&a, &view(&texture, 0, 0)), "another slice");
+        assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
+        assert!(!metal.same_attachment(&texture, &other));
     }
 
     #[test]

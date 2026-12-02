@@ -2,6 +2,10 @@
 # Game-free regressions using real Cargo configuration and stock macOS Bash 3.2.
 # Run: /bin/bash tools/macos/tests/target-directory.sh
 set -euo pipefail
+# The cases below set a variable in front of a call (`VAR=1 run_script ...`) and expect
+# it to end with the call. A shell in POSIX mode keeps it instead, so the next launch
+# inherits it (POSIXLY_CORRECT=1 set, or bash invoked with --posix or as sh).
+set +o posix
 scripts=$(cd "$(dirname "$0")/.." && pwd)
 sysroot=$(rustc --print sysroot)
 real_cargo="$sysroot/bin/cargo"

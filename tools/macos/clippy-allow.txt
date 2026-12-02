@@ -5,8 +5,6 @@ dead_code
 unused_assignments
 clippy::undocumented_unsafe_blocks
 clippy::type_complexity
-clippy::not_unsafe_ptr_arg_deref
-clippy::needless_range_loop
 clippy::too_many_arguments
 clippy::never_loop
 clippy::manual_is_multiple_of

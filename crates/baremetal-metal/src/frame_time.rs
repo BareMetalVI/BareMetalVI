@@ -193,6 +193,18 @@ metrics! {
     FrameInputToPresent => ("input_to_cpu_present", Ms),
     PacketPrep => ("packet_prep", Ms),
     PacketCommands => ("packet_commands", Count),
+    // #745 C4.1: Metal's allocated memory at the frame's largest commit, and the CPU copies to
+    // and from private render targets (`BAREMETAL_PRIVATE_TARGETS`), which wait for a blit.
+    AllocMib => ("alloc_mib", Count),
+    PrivateStage => ("private_stage", Ms),
+    PrivateStages => ("private_stages", Count),
+    // #745 C5.1: compute passes encoded on a second queue (`BAREMETAL_SIDE_QUEUE`).
+    SidePasses => ("side_passes", Count),
+    // #745 C1.2: render pass boundaries between draws on the same texture levels through
+    // different view objects (one pass with `BAREMETAL_MERGE_SAME_TARGETS=1`), and render passes
+    // on the targets of the render pass before them with other passes between.
+    RpSameSubresource => ("rp_same_subresource", Count),
+    RpRepeatTargets => ("rp_repeat_targets", Count),
 }
 
 impl Metric {

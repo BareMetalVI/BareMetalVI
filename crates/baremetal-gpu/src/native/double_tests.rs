@@ -110,7 +110,7 @@ fn randoms(n: usize) -> Vec<u64> {
                 return r; // any double at all
             }
             let e = 1023 - 160 + r % 300; // from below the denormals to past the largest float
-            r & (1 << 63 | (1 << 52) - 1) | e << 52
+            r & ((1 << 63) | ((1 << 52) - 1)) | e << 52
         })
         .collect()
 }

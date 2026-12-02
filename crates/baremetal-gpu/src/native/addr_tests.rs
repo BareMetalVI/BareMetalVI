@@ -305,6 +305,81 @@ pub(super) fn halves(v: u64) -> [u32; 2] {
     [v as u32, (v >> 32) as u32]
 }
 
+#[test]
+fn ternary_float_min_max_preserves_metal_bits() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    const SOURCES: u32 = 0x102 | (0x103 << 9) | (0x104 << 18);
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xDC30_8000, 0x0200_0001, // global_load_dword v2, v1, s[0:1]
+        0xDC30_8100, 0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:256
+        0xDC30_8200, 0x0400_0001, // global_load_dword v4, v1, s[0:1] offset:512
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xD554_0005, SOURCES, // v_max3_f32 v5, v2, v3, v4
+        0xD551_0006, SOURCES, // v_min3_f32 v6, v2, v3, v4
+        0xDC70_8300, 0x0000_0501, // global_store_dword v1, v5, s[0:1] offset:768
+        0xDC70_8400, 0x0000_0601, // global_store_dword v1, v6, s[0:1] offset:1024
+        0xBF81_0000, // s_endpgm
+    ];
+    let cs = shader(&words, 2);
+    let values = [
+        f32::NEG_INFINITY.to_bits(),
+        (-3.0f32).to_bits(),
+        0x8080_0000, // negative minimum normal
+        0x8000_0001, // negative subnormal
+        (-0.0f32).to_bits(),
+        0,
+        1, // positive subnormal
+        0x0080_0000, // positive minimum normal
+        3.0f32.to_bits(),
+        f32::INFINITY.to_bits(),
+        0x7FC0_0001,
+        0xFFC0_0002,
+        0x7F80_0001, // signaling NaNs of both signs
+        0xFF80_0002,
+    ];
+    let mut cases = Vec::new();
+    for a in values {
+        for b in values {
+            for c in values {
+                cases.push([a, b, c]);
+            }
+        }
+    }
+
+    let base = 0x2_0000;
+    let mut nan_results = Vec::new();
+    for batch in cases.chunks(64) {
+        for column in 0..3 {
+            let input = batch.iter().map(|row| row[column]).collect::<Vec<_>>();
+            f.put(base + column * 256, &input);
+        }
+        dispatch(&mut t, &cs, &halves(VA_A), false);
+        let max = f.get(base + 768, batch.len());
+        let min = f.get(base + 1024, batch.len());
+        for ((&input, got_max), got_min) in batch.iter().zip(max).zip(min) {
+            let numbers = input
+                .map(|bits| {
+                    let bits = if bits & 0x7F80_0000 == 0 { bits & 0x8000_0000 } else { bits };
+                    f32::from_bits(bits)
+                })
+                .into_iter()
+                .filter(|f| !f.is_nan());
+            if let Some(want_max) = numbers.clone().max_by(f32::total_cmp) {
+                let want_min = numbers.min_by(f32::total_cmp).unwrap();
+                assert_eq!(got_max, want_max.to_bits(), "max {input:08x?}");
+                assert_eq!(got_min, want_min.to_bits(), "min {input:08x?}");
+            } else {
+                assert!(f32::from_bits(got_max).is_nan(), "max {input:08x?}");
+                assert!(f32::from_bits(got_min).is_nan(), "min {input:08x?}");
+                nan_results.push([got_max, got_min]);
+            }
+        }
+    }
+    eprintln!("ternary min/max NaN bits: {nan_results:08x?}");
+}
+
 /// Expectations of [`COMPUTED`] with `src` at pool offset `src_at`, `dst` at `dst_at`.
 fn check_computed(f: &Fixture, src_at: usize, dst_at: usize) {
     let first = f.get(dst_at, 64);

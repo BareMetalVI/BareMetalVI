@@ -259,7 +259,7 @@ impl Upscale {
 fn report(frame: u64, crops: &[RawBuffer; 4]) {
     let colour = super::metalfx_check::words::<u16>(&crops[0]);
     let non_finite = colour
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|p| p[..3].iter().any(|&h| h & 0x7c00 == 0x7c00));
     let non_finite = non_finite.count();
     let summary = |b: &RawBuffer| {

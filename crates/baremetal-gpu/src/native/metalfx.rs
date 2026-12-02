@@ -92,9 +92,11 @@ const CHAIN: [&str; 20] = [
     OUTPUT,
 ];
 
+/// The list the main pass was recorded in and the roots it read its inputs through.
+type KeptInputs = (usize, Vec<Option<Root<Metal>>>);
+
 thread_local! {
-    /// The root the main pass read its inputs through, and the list it was recorded in.
-    static INPUTS: RefCell<Option<(usize, Vec<Option<Root<Metal>>>)>> = const { RefCell::new(None) };
+    static INPUTS: RefCell<Option<KeptInputs>> = const { RefCell::new(None) };
     /// The list a FidelityFX chain began in and has not ended in.
     static OPEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }

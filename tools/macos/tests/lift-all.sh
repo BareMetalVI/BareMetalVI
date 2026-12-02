@@ -39,6 +39,7 @@ done
 if [[ ! -s "$3/tu_00000.c" ]]; then printf 'void f_1000(Cpu *c) {}\n' > "$3/tu_00000.c"; fi
 if [[ ! -s "$3/tu_00001.c" ]]; then printf 'void f_2000(Cpu *c) {}\n' > "$3/tu_00001.c"; fi
 if [[ "${5:-}" == *.txt ]]; then cat "$5" > "$fixture/$(basename "$3").seeds"; fi
+printf '%s\n' "$*" >> "$fixture/recomp.log"
 FIXTURE
 cat > "$tmp/bin/clang" <<'FIXTURE'
 #!/bin/bash
@@ -112,6 +113,40 @@ grep -F -- '-mcpu=apple-m1' "$tmp/clang.log" >/dev/null
 refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
 BAREMETAL_LIFT_HOST_CPU=0 run_lift
 cmp -s "$tmp/default.inputs" "$lift/.inputs"
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
+# BAREMETAL_LIFT_FPCR_AH: its defines reach every compile and the compiler key; a bad value is refused.
+rm -f "$tmp/clang.log"
+if [[ $(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null) == 1 ]]; then
+  BAREMETAL_LIFT_FPCR_AH=check run_lift
+  grep -F -- '-DRT_FPCR_AH -DRT_FPCR_AH_CHECK' "$tmp/clang.log" >/dev/null
+  refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+else
+  BAREMETAL_LIFT_FPCR_AH=1 run_lift
+  grep -qF 'no FEAT_AFP' "$tmp/output"
+fi
+if BAREMETAL_LIFT_FPCR_AH=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_FPCR_AH was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_FPCR_AH=off run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
+# BAREMETAL_LIFT_NEON_HELPERS=1 compiles with -DRT_NEON_HELPERS under its own key; 0 goes back to the default.
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
+grep -F -- '-DRT_NEON_HELPERS' "$tmp/clang.log" >/dev/null
+refute cmp -s "$tmp/default.inputs" "$lift/.inputs"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -e "$tmp/clang.log" ]]
+BAREMETAL_LIFT_NEON_HELPERS=0 run_lift
+refute grep -qF -- '-DRT_NEON_HELPERS' "$tmp/clang.log"
+cmp -s "$tmp/default.inputs" "$lift/.inputs"
+# BAREMETAL_LIFT_ABI_SPILL: a separate compiler key (the recompiler reads the switch itself); a bad value is refused.
+BAREMETAL_LIFT_ABI_SPILL=1 run_lift
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_ABI_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_ABI_SPILL was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_ABI_SPILL=0 run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
 
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.
@@ -291,5 +326,21 @@ BMVI_LIFT_PRUNE_GRACE=3600 BAREMETAL_OUTPUT=7680x4321 run_store "$repo" "$links/
 # With no grace the next run prunes back to the 3 most recently used.
 BAREMETAL_OUTPUT=7680x4322 run_store "$repo" "$links/legacy checkout"
 [ "$(count)" -eq 3 ]
+
+# L2: BAREMETAL_LIFT_HOST_LIB passes --host-lib to baremetal-recomp and separates store keys.
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=1 run_store "$repo" "$links/hl on"
+hl_on=$(readlink "$links/hl on")
+[[ $hl_on != "$sixth" ]]
+grep -F -- "--host-lib on" "$tmp/recomp.log" >/dev/null
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=check run_store "$repo" "$links/hl check"
+hl_check=$(readlink "$links/hl check")
+[[ $hl_check != "$hl_on" && $hl_check != "$sixth" ]]
+grep -F -- "--host-lib check" "$tmp/recomp.log" >/dev/null
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=1 run_store "$repo" "$links/hl on reuse"
+[[ $(readlink "$links/hl on reuse") == "$hl_on" && ! -f "$tmp/clang.log" ]]
+refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=bogus "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/hl bad" 1 >/dev/null 2>&1
 
 echo 'lift-all fixture passed'

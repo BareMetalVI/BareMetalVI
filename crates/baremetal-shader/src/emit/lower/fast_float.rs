@@ -20,6 +20,36 @@ fn beats_denormals(max: bool, bits: u32) -> bool {
 }
 
 impl Lower<'_> {
+    pub(super) fn min_max3(&mut self, max: bool, a: V, b: V, third: V) -> V {
+        let inputs = [a, b, third];
+        if !shader_opt::on(shader_opt::MIN_MAX3)
+            || inputs.iter().any(|&f| self.s.m.f32_bits(f).is_some())
+        {
+            let first = self.max_min(max, a, b);
+            return self.max_min(max, first, third);
+        }
+
+        let [a, b, third] = inputs.map(|f| self.ftz(f));
+        let op = if max { 35 } else { 36 };
+        let first = self.binary(op, a, b);
+        let result = self.binary(op, first, third);
+        // DXIL min/max select the number when exactly one input is NaN. Preserve
+        // the two operations' order for NaN bits, and correct zero only at the end.
+        let [a, b, third, result] = [a, b, third, result].map(|f| self.as_int(f));
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let preferred = m.i32(if max { 0 } else { SIGN });
+        let other = m.i32(if max { SIGN } else { 0 });
+        let matches = [a, b, third].map(|bits| m.cmp(c, pred::EQ, bits, preferred));
+        let either = m.bin(c, Bin::Or, matches[0], matches[1]);
+        let any = m.bin(c, Bin::Or, either, matches[2]);
+        let wrong_sign = m.cmp(c, pred::EQ, result, other);
+        let fix = m.bin(c, Bin::And, wrong_sign, any);
+        let result = m.select(c, fix, preferred, result);
+        let result = self.as_float(result);
+        self.mark_flushed(result)
+    }
+
     pub(super) fn known_ftz(&mut self, f: V) -> Option<V> {
         if !shader_opt::on(shader_opt::FAST_FLUSH) {
             return None;

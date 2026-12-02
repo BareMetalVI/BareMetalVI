@@ -43,6 +43,9 @@ final class GameRunner {
     private var firstTime: Double?
     private var environment: [String: String] = [:]
     private var checkout: URL?
+    /// The game lock held for the whole run (#771). The test hook points it at a throwaway file.
+    private var gameLock: GameLock?
+    var lockPath = GameLock.sharedPath
 
     struct Launch {
         var build: BuildInfo
@@ -58,6 +61,17 @@ final class GameRunner {
 
     func launch(_ launch: Launch, store: SettingsStore) {
         guard !isActive else { return }
+        // One game at a time, against terminal runs too: they hold the same lock while the
+        // documented lockf wrapper is around run-native.sh (#771).
+        let acquired = GameLock.acquire(path: lockPath)
+        guard let lock = acquired.lock else {
+            reset()
+            output.append(acquired.message ?? "Could not take the game lock.")
+            phase = "Not started"
+            state = .finished(-1)
+            return
+        }
+        gameLock = lock
         let shots = Shell.supportDirectory.appendingPathComponent("shots/\(Self.stamp())", isDirectory: true)
         try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
 
@@ -98,6 +112,7 @@ final class GameRunner {
         } catch {
             output.append("Could not start: \(error.localizedDescription)")
             state = .finished(-1)
+            gameLock = nil
             return
         }
         tailTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -185,6 +200,7 @@ final class GameRunner {
 
     private func finished(_ status: Int32, store: SettingsStore) {
         readLog()
+        gameLock = nil
         tailTimer?.invalidate(); tailTimer = nil
         captureTimer?.invalidate(); captureTimer = nil
         state = .finished(status)

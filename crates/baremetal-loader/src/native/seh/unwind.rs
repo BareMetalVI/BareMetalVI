@@ -35,12 +35,6 @@ fn tables() -> MutexGuard<'static, Vec<Table>> {
     TABLES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Holds the tables' lock, as a thread in the middle of a lookup does (for the dump's test).
-#[cfg(test)]
-pub(crate) fn hold_tables() -> impl Sized {
-    tables()
-}
-
 /// Registers a mapped image: `pdata` is its exception directory (RVA and
 /// size in bytes).
 pub fn add_image(base: usize, len: usize, pdata: Option<(u32, u32)>) {
@@ -76,11 +70,6 @@ pub fn delete_function_table(entries: usize) -> bool {
     let before = tables.len();
     tables.retain(|t| !(t.image_len == 0 && t.entries == entries));
     tables.len() != before
-}
-
-/// Whether any image has been mapped (so title code exists to hand things to).
-pub fn any_image() -> bool {
-    tables().iter().any(|t| t.image_len != 0)
 }
 
 /// The base of the image holding `pc`, mapped by us (what
