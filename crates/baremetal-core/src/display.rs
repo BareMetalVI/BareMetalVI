@@ -17,12 +17,23 @@ pub struct HdrLuminance {
 
 /// The fixed values the native host reported before #951: right for a Liquid Retina XDR
 /// panel. Used when no window has given a screen (headless runs).
-pub const NO_SCREEN: HdrLuminance = HdrLuminance { min: 0.0, peak: 1600.0, full_frame: 1000.0 };
+pub const NO_SCREEN: HdrLuminance = HdrLuminance {
+    min: 0.0,
+    peak: 1600.0,
+    full_frame: 1000.0,
+};
 
 /// Called by the window with its screen's `maximumPotentialExtendedDynamicRangeColorComponentValue`.
 pub fn set_edr_headroom(headroom: f64) {
     let h = headroom as f32;
-    HEADROOM.store(if h.is_finite() && h > 0.0 { h.to_bits() } else { 0 }, Ordering::Relaxed);
+    HEADROOM.store(
+        if h.is_finite() && h > 0.0 {
+            h.to_bits()
+        } else {
+            0
+        },
+        Ordering::Relaxed,
+    );
 }
 
 /// The headroom a window set, or None without one.
@@ -40,12 +51,18 @@ pub fn edr_headroom() -> Option<f32> {
 /// panel reports 16 and peaks at 1600), at most 10,000 (PQ's ceiling); full-frame is the peak up
 /// to 1000 nits (an XDR panel's sustained level).
 pub fn hdr_luminance(headroom: Option<f32>) -> Option<HdrLuminance> {
-    let Some(h) = headroom else { return Some(NO_SCREEN) };
+    let Some(h) = headroom else {
+        return Some(NO_SCREEN);
+    };
     if h <= 1.0 {
         return None;
     }
     let peak = (h * 100.0).min(10_000.0);
-    Some(HdrLuminance { min: 0.0, peak, full_frame: peak.min(1000.0) })
+    Some(HdrLuminance {
+        min: 0.0,
+        peak,
+        full_frame: peak.min(1000.0),
+    })
 }
 
 /// The luminance for the screen the window set (see [`hdr_luminance`]).
