@@ -179,6 +179,8 @@ super::switches! {
     // Gpu
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
+    AMBIENT_LIST_LOCAL: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Records warm pipelines list-locally with ambient enabled (#598; expires 2026-12-15)", requires LIST_BINDS_LOCAL;
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
@@ -239,6 +241,8 @@ super::switches! {
         "1 batches raw writes within each ordered table. check audits descriptor sync (#537, expires 2026-12-15)";
     DESCRIPTOR_READY_SYNC: Enum = "off", Gpu, Experimental, Value,
         "1 reuses checked raw descriptor sync within a ready piece. check compares ordered sync (#537, expires 2026-12-15)";
+    DESCRIPTOR_STRIPED_TWIN: Enum = "off", Gpu, Experimental, Value,
+        "1 stripes raw descriptor conversion. check compares words and allocations (#745, expires 2026-12-16)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -267,6 +271,8 @@ super::switches! {
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
+    FRAME_OVERLAP: String = "off", Gpu, Experimental, Value,
+        "1 caps live frame generations at two. check audits without waiting (#745, expires 2026-12-16)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
     GPU_TIMING: Bool = "off", Gpu, Deprecated, SetNotZero,
@@ -351,6 +357,10 @@ super::switches! {
         "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental, Number,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
+    RAW_HEAP_GENERATIONS: Enum = "off", Gpu, Experimental, Value,
+        "1 publishes sealed Tier 2 buffer slots. check compares ordered words and allocations (#745, expires 2026-12-15)";
+    RAW_HEAP_PUBLISH: Enum = "off", Gpu, Experimental, Value,
+        "1 publishes idle raw descriptors. check compares ordered Metal bindings (#537, expires 2026-12-15)";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -399,6 +409,8 @@ super::switches! {
         "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
+    TEXTURE_OVER_MEMORY: String = "off", Gpu, Experimental, Value,
+        "1 samples aligned linear textures. check compares Metal texels with the copied path (#745, expires 2026-12-16)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -553,6 +565,8 @@ super::switches! {
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
+    METAL_ENCODE_WORKER: Enum = "off", Metal, Experimental, Value,
+        "1 admits ready Metal packets; check compares ordered arguments and leases (#745, expires 2026-12-16)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,

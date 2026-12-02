@@ -7,8 +7,8 @@ use crate::metal::{Metal, Queue};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::*;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const PAGES: usize = 4;
 const PAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -160,12 +160,18 @@ pub(crate) struct Ring {
     check_queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     buffer: Retained<Buffer>,
     pending: [Option<Page>; PAGES],
-    pending_order: Vec<usize>,
+    pending_order: Vec<(u64, usize)>,
+    staged: u64,
     pages: [Option<Lease>; PAGES],
     open: Option<usize>,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     last: u64,
 }
+
+// SAFETY: the ring is accessed under its mutex. Only the consuming thread encodes or commits
+// the buffer. The producer polls a consuming buffer after its completion handler runs, or waits
+// after draining admissions. GPU and recovery reads lease disjoint pages from CPU staging writes.
+unsafe impl Send for Ring {}
 
 impl Ring {
     fn new(metal: &Metal) -> Option<Self> {
@@ -179,6 +185,7 @@ impl Ring {
             buffer,
             pending: Default::default(),
             pending_order: Vec::with_capacity(PAGES),
+            staged: 0,
             pages: Default::default(),
             open: None,
             event: crate::gfx::track_event(metal.dev.newSharedEvent()?),
@@ -225,7 +232,11 @@ impl Ring {
                 return false;
             };
             self.open = Some(i);
-            self.pending_order.push(i);
+            self.staged = self
+                .staged
+                .checked_add(1)
+                .expect("upload page sequence overflow");
+            self.pending_order.push((self.staged, i));
             (i, copies)
         };
         let page = self.pending[index].get_or_insert_with(Page::default);
@@ -258,15 +269,17 @@ impl Ring {
         true
     }
 
-    fn restore_pending(&mut self) {
-        self.open = None;
-        for index in self.pending_order.drain(..) {
+    fn restore_pending(&mut self, count: usize) {
+        for (_, index) in self.pending_order.drain(..count) {
+            if self.open == Some(index) {
+                self.open = None;
+            }
             let page = self.pending[index].take().unwrap();
             restore_page(&self.buffer, &page);
         }
     }
 
-    fn encode(&mut self, cb: &Retained<CommandBuffer>, consumer: bool) -> bool {
+    fn encode(&mut self, cb: &Retained<CommandBuffer>, consumer: bool, count: usize) -> bool {
         let Some(blit) = cb.blitCommandEncoder() else {
             return false;
         };
@@ -274,8 +287,10 @@ impl Ring {
         let mut recovery = Vec::new();
         let mut staged_bytes = 0;
         let released = consumer.then(|| Arc::new(AtomicBool::new(false)));
-        self.open = None;
-        for index in self.pending_order.drain(..) {
+        for (_, index) in self.pending_order.drain(..count) {
+            if self.open == Some(index) {
+                self.open = None;
+            }
             let page = self.pending[index].take().unwrap();
             let page = Arc::new(page);
             for copy in &page.copies {
@@ -344,11 +359,11 @@ impl Ring {
             .check_queue
             .as_ref()
             .and_then(|queue| queue.commandBuffer())
-            && self.encode(&cb, false)
+            && self.encode(&cb, false, self.pending_order.len())
         {
             cb.commit();
         } else {
-            self.restore_pending();
+            self.restore_pending(self.pending_order.len());
         }
         self.retire(true, Mode::Check);
     }
@@ -356,22 +371,18 @@ impl Ring {
     fn retire(&mut self, wait: bool, mode: Mode) {
         for page in &mut self.pages {
             let Some(lease) = page.as_ref() else { continue };
-            if wait
-                && (!terminal(&lease.cb)
-                    || lease
-                        .released
-                        .as_ref()
-                        .is_some_and(|done| !done.load(Ordering::Acquire)))
-            {
+            let ready = || {
+                lease
+                    .released
+                    .as_ref()
+                    .is_none_or(|done| done.load(Ordering::Acquire))
+                    && terminal(&lease.cb)
+            };
+            if wait && !ready() {
                 frame_time::count(Metric::UploadRingWaits, 1);
                 lease.cb.waitUntilCompleted();
             }
-            if !terminal(&lease.cb)
-                || lease
-                    .released
-                    .as_ref()
-                    .is_some_and(|done| !done.load(Ordering::Acquire))
-            {
+            if !ready() {
                 continue;
             }
             let lease = page.take().unwrap();
@@ -495,6 +506,47 @@ fn reference_texture(
     device.newTextureWithDescriptor(&desc)
 }
 
+/// The producer's ring and the last page staged when the consuming packet was admitted.
+pub(crate) struct UploadPrefix {
+    ring: Arc<Mutex<Option<Ring>>>,
+    through: u64,
+}
+
+impl UploadPrefix {
+    pub(crate) fn encode(
+        &self,
+        cb: &Retained<CommandBuffer>,
+        queue: &Queue,
+        ordered: bool,
+        has_waits: bool,
+    ) {
+        let mut state = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = state.as_mut().expect("captured a live upload ring");
+        let count = ring
+            .pending_order
+            .partition_point(|&(serial, _)| serial <= self.through);
+        let queue = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        if count == 0 {
+            ring.wait_on_prefix(cb);
+            return;
+        }
+        ring.retire(false, mode());
+        // As on ordered submit, a stage must follow earlier readers. Foreign in-flight
+        // submissions or explicit waits keep A2's synchronous fallback.
+        let safe = !has_waits && crate::gfx::can_prefix_texture_upload(ordered.then_some(queue));
+        if safe {
+            ring.wait_on_prefix(cb);
+            if ring.encode(cb, true, count) {
+                return;
+            }
+        }
+        if ring.prefix_pending() {
+            ring.retire(true, mode());
+        }
+        ring.restore_pending(count);
+    }
+}
+
 impl Metal {
     pub fn texture_upload_ring_enabled(&self) -> bool {
         mode() != Mode::Off
@@ -571,7 +623,10 @@ impl Metal {
                     return false;
                 }
             }
-            let mut ring = self.texture_upload_ring.borrow_mut();
+            let mut ring = self
+                .texture_upload_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if ring.is_none() {
                 *ring = Ring::new(self);
             }
@@ -585,45 +640,67 @@ impl Metal {
 
     pub fn commit_texture_uploads(&self) {
         if mode() == Mode::Check
-            && let Some(ring) = self.texture_upload_ring.borrow_mut().as_mut()
+            && let Some(ring) = self
+                .texture_upload_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
         {
             ring.check_pending();
         }
     }
 
-    pub(crate) fn encode_texture_upload_prefix(
+    pub(crate) fn capture_upload_prefix(&self) -> Option<UploadPrefix> {
+        if mode() != Mode::On {
+            return None;
+        }
+        let mut state = self
+            .texture_upload_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ring = state.as_mut()?;
+        // A later stage must allocate a different page. An uncommitted or rejected packet
+        // leaves its pages pending for the next consumer without changing their order.
+        ring.open = None;
+        Some(UploadPrefix {
+            ring: Arc::clone(&self.texture_upload_ring),
+            through: ring.staged,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upload_prefix_state(&self) -> (u64, usize, usize) {
+        let mut state = self
+            .texture_upload_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ring = state.as_mut().unwrap();
+        ring.retire(false, Mode::On);
+        (
+            ring.last,
+            ring.pending_order.len(),
+            ring.pages.iter().flatten().count(),
+        )
+    }
+
+    pub(crate) fn synchronize_texture_io(
         &self,
-        cb: &Retained<CommandBuffer>,
-        queue: &Queue,
-        ordered: bool,
-        has_waits: bool,
-    ) {
-        let mut state = self.texture_upload_ring.borrow_mut();
-        let Some(ring) = state.as_mut() else { return };
-        let queue = Retained::as_ptr(&queue.0) as *const u8 as usize;
-        if !ring.has_pending() {
-            ring.wait_on_prefix(cb);
-            return;
+        texture: &Texture,
+    ) -> Option<std::sync::MutexGuard<'static, ()>> {
+        if mode() != Mode::On {
+            return None;
         }
-        ring.retire(false, mode());
-        // Native held queues admit only CPU-ready fences. The prefix cannot depend on a
-        // future foreign submission. Bindless reads on earlier foreign queues cannot be
-        // identified here, and their CPU-ordered fallback must remain available.
-        let safe = !has_waits && crate::gfx::can_prefix_texture_upload(ordered.then_some(queue));
-        if safe {
-            ring.wait_on_prefix(cb);
-            if ring.encode(cb, true) {
-                return;
-            }
-        }
-        if ring.prefix_pending() {
-            ring.retire(true, mode());
-        }
-        ring.restore_pending();
+        // Direct CPU access must observe all earlier admitted prefixes, just like present.
+        let ordered = crate::gfx::encode_worker::ordered();
+        self.wait_texture_uploads(texture);
+        ordered
     }
 
     pub(crate) fn wait_texture_uploads(&self, texture: &Texture) {
-        let mut state = self.texture_upload_ring.borrow_mut();
+        let mut state = self
+            .texture_upload_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(ring) = state.as_mut() else { return };
         ring.retire(false, mode());
         if !ring.has_pending() && !ring.has_live() {
@@ -641,7 +718,7 @@ impl Metal {
             return;
         }
         ring.retire(true, mode());
-        ring.restore_pending();
+        ring.restore_pending(ring.pending_order.len());
     }
 }
 
@@ -649,6 +726,44 @@ impl Metal {
 mod tests {
     use super::*;
     use baremetal_backend::resources::{Format, ResourceBackend, TexDim, TextureDesc};
+
+    #[test]
+    fn upload_cutoff_leaves_newer_staging_for_the_next_packet() {
+        use baremetal_backend::backend::ComputeBackend;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if mode() != Mode::On {
+            return;
+        }
+        let desc = TextureDesc::d2(Format::Rgba8Unorm, 64, 1);
+        let old = metal.create_texture(&desc).unwrap();
+        let new = metal.create_texture(&desc).unwrap();
+        let upload = TextureUpload {
+            mip: 0,
+            slice: 0,
+            rows: None,
+            bytes: &[98; 256],
+            row_pitch: 256,
+            slice_pitch: 0,
+        };
+        assert!(metal.stage_texture_upload(&old, std::slice::from_ref(&upload)));
+        let first = metal.capture_upload_prefix().unwrap();
+        assert!(metal.stage_texture_upload(&new, std::slice::from_ref(&upload)));
+        let queue = metal.create_queue().unwrap();
+        let cb = queue.0.commandBuffer().unwrap();
+        first.encode(&cb, &queue, false, false);
+        let (_, pending, _) = metal.upload_prefix_state();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(pending, 1);
+        let next = metal.capture_upload_prefix().unwrap();
+        let cb = queue.0.commandBuffer().unwrap();
+        next.encode(&cb, &queue, false, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(metal.upload_prefix_state().1, 0);
+    }
 
     #[test]
     fn live_command_buffers_keep_every_page_leased() {
@@ -746,7 +861,7 @@ mod tests {
         for _ in 0..22 {
             assert!(ring.stage(&source, std::slice::from_ref(&upload), Mode::On));
         }
-        assert!(ring.encode(&cb, true));
+        assert!(ring.encode(&cb, true, ring.pending_order.len()));
         let stage_time = stage_start.elapsed();
         // Encode a read in the same command buffer. Keep the prefix lease until
         // both the consumer and the completion handler have finished.
@@ -950,7 +1065,7 @@ mod tests {
             use baremetal_backend::backend::ComputeBackend;
             let queue = metal.create_queue().unwrap();
             let cb = queue.0.commandBuffer().unwrap();
-            assert!(ring.encode(&cb, false));
+            assert!(ring.encode(&cb, false, ring.pending_order.len()));
             cb.commit();
             let lease = ring.pages[page].as_ref().expect("committed page");
             lease.cb.waitUntilCompleted();

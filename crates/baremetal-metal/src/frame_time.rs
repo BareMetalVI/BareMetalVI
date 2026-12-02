@@ -81,12 +81,14 @@ metrics! {
     TextureBake => ("texture_bake", Ms),
     TextureUploadBytes => ("texture_upload_bytes", Count),
     UploadStagedBytes => ("upload_staged_bytes", Count),
+    UploadStagedRowBytes => ("upload_staged_row_bytes", Count),
     UploadRingBytes => ("upload_ring_bytes", Count),
     UploadRingWaits => ("upload_ring_waits", Count),
     UploadRingDeferrals => ("upload_ring_deferrals", Count),
     UploadRingFull => ("upload_ring_full", Count),
     UploadRingFailures => ("upload_ring_failures", Count),
     UploadChecked => ("upload_checked", Count),
+    UploadCheckedRows => ("upload_checked_rows", Count),
     UploadCheckSkipped => ("upload_check_skipped", Count),
     UploadDifferences => ("upload_differences", Count),
     PacketPrep => ("packet_prep", Ms),
@@ -108,6 +110,9 @@ metrics! {
     TableEntriesSkipped => ("table_entries_skipped", Count),
     DescriptorUntoldSlots => ("descriptor_untold_slots", Count),
     DescriptorReadyReuses => ("descriptor_ready_reuses", Count),
+    DescriptorTwinChecked => ("descriptor_twin_checked", Count),
+    DescriptorTwinDifferences => ("descriptor_twin_differences", Count),
+    DescriptorTwinPublished => ("descriptor_twin_published", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
@@ -169,6 +174,14 @@ metrics! {
     Resident => ("resident", Ms),
     Build => ("build", Ms),
     Cbs => ("cbs", Count),
+    EncodeWorker => ("encode_worker", Ms),
+    EncodeWorkerDepth => ("encode_worker_depth", Count),
+    EncodeWorkerStall => ("encode_worker_stall", Ms),
+    EncodeWorkerStalls => ("encode_worker_stalls", Count),
+    EncodeWorkerRefused => ("encode_worker_refused", Count),
+    EncodeWorkerFramePackets => ("encode_worker_frame_packets", Count),
+    EncodePacketChecked => ("encode_packet_checked", Count),
+    EncodePacketDiff => ("encode_packet_diff", Count),
     PassesCompute => ("passes_compute", Count),
     PassesRender => ("passes_render", Count),
     PassesBlit => ("passes_blit", Count),
@@ -189,6 +202,13 @@ metrics! {
     CbLatencyMax => ("cb_latency_max", Ms),
     Present => ("present", Ms),
     Drawable => ("drawable", Ms),
+    FrameCpuLead => ("frame_cpu_lead", Count),
+    FrameAdmitted => ("frame_admitted", Count),
+    FrameRetired => ("frame_retired", Count),
+    FrameAdmissionFull => ("frame_admission_full", Count),
+    FrameAdmission => ("frame_admission", Ms),
+    FrameInputSamples => ("frame_input_samples", Count),
+    FrameInputToPresent => ("input_to_cpu_present", Ms),
     FenceWait => ("fence_wait", Ms),
     FenceWaits => ("fence_waits", Count),
     FencePolls => ("fence_polls", Count),
@@ -214,6 +234,11 @@ metrics! {
     SyncUploadApplyReads => ("sync_upload_apply_kernel_reads", Count),
     SyncBakeReads => ("sync_bake_kernel_reads", Count),
     SyncUnattributedReads => ("sync_other_kernel_reads", Count),
+    ZeroCopyTextures => ("zero_copy_textures", Count),
+    ZeroCopyBytes => ("zero_copy_bytes", Count),
+    ZeroCopyChecked => ("zero_copy_checked", Count),
+    ZeroCopyDifferences => ("zero_copy_differences", Count),
+    ZeroCopyCheckSkipped => ("zero_copy_check_skipped", Count),
 }
 
 impl Metric {
@@ -599,7 +624,8 @@ pub fn report(phase: Option<Phase>) {
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
-    tracing::warn!("{line}{idle}");
+    let encode = crate::encode_stats::take();
+    tracing::warn!("{line}{idle}{encode}");
 }
 
 #[cfg(test)]

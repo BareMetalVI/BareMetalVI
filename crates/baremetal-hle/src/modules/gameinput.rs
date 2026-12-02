@@ -1728,6 +1728,8 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            #[cfg(target_os = "macos")]
+            baremetal_gpu::frame::note_input_sample();
             true
         }
         _ => false,
@@ -1738,6 +1740,8 @@ extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bo
         Value::Mouse(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            #[cfg(target_os = "macos")]
+            baremetal_gpu::frame::note_input_sample();
             true
         }
         _ => false,

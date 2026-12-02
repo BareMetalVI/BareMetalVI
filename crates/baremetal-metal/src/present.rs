@@ -419,6 +419,7 @@ impl PresentBackend for Metal {
         };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
+            let _ordered = crate::gfx::encode_worker::ordered();
             for source in sources {
                 self.wait_texture_uploads(source);
             }
@@ -466,8 +467,8 @@ impl PresentBackend for Metal {
                 unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
             }
             cb.presentDrawable(presentable);
-            if let Some(started) = crate::frame_time::start() {
-                let timing = crate::frame_time::GpuSubmission::begin(started);
+            let timing = crate::frame_time::start().map(crate::frame_time::GpuSubmission::begin);
+            if let Some(timing) = timing {
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                     // SAFETY: Metal passes the command buffer that completed.
                     let done = unsafe { done.as_ref() };
@@ -477,6 +478,7 @@ impl PresentBackend for Metal {
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             }
             self.track_texture_present(&cb, sources);
+            crate::frame_completion::track(&cb);
             cb.commit();
             if counting_green() {
                 let mut g = surface.green.borrow_mut();

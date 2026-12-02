@@ -1062,6 +1062,88 @@ const CS_TABLE_STORE: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+#[test]
+fn native_root_snapshots_keep_table_offsets_and_metadata_after_a_cpu_edit() {
+    use baremetal_backend::backend::ComputeBackend;
+    use baremetal_metal::frame_time;
+
+    let mode = baremetal_core::switches::METAL_ENCODE_WORKER.var().unwrap_or_default();
+    if !matches!(mode.as_str(), "1" | "check") {
+        return;
+    }
+    let Some(mut title) = title() else { return };
+    let pool = super::addr_tests::Fixture::new(&title);
+    let records = [0u32; 16];
+    let start = records.as_ptr() as u64;
+    let heap = title.host.heap(HeapKind::Resource, start, 2).unwrap();
+
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let container = crate::pipeline::test_compute_container(CS_TABLE_STORE, &[uav], 7);
+    let shader = shaders::translate(&container).unwrap();
+    assert!(shader.view_addresses);
+    let Pipe::Compute(pso) = title.compute_pipe(&shader, "root snapshots") else {
+        panic!("{:?}", title.shaders);
+    };
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&pso);
+    for index in 0..2 {
+        let resource = 0x57D_0016 + index;
+        title.host.register_buffer(resource, super::addr_tests::VA_A + 4096 * index as u64, 256);
+        let mut desc = [0u32; 10];
+        (desc[1], desc[4], desc[8]) = (1, 64, 1);
+        let slot = start + 32 * index as u64;
+        crate::descriptor::create_uav(std::ptr::null(), resource as _, std::ptr::null(), &desc, slot);
+        assert!(title.host.mirror(slot).unwrap());
+        list.set_compute_root_table(0, &heap, index);
+        list.dispatch(1, 1, 1).unwrap();
+    }
+    let metal = &title.host.backend;
+    let queue = metal.create_queue().unwrap();
+    let gate = Rc::new(metal.create_fence(0).unwrap());
+    let done = metal.create_fence(0).unwrap();
+    let before = metal.command_buffers();
+    frame_time::report(None);
+    title.host.execute(&queue, &[&list], &[(&gate, 1)], &[(&done, 1)]).unwrap();
+    let local_commits = metal.command_buffers() - before;
+
+    if mode == "1" {
+        // Both dispatches are still GPU-blocked. Their size checks must see the snapshot.
+        heap.addresses.borrow().as_ref().unwrap().write_at(0, &[0; 16]);
+    }
+    metal.signal(&gate, 1);
+    assert!(metal.wait(&done, 1, 5_000));
+    for index in 0..2 {
+        assert_eq!(
+            pool.get(0x2_0000 + 4096 * index, 3),
+            [0x3F80_0000, super::addr_tests::CANARY, 0x3F80_0000]
+        );
+    }
+    let line = crate::native::host::packet_pool_tests::report_frame_line();
+    assert_eq!(local_commits, u64::from(mode == "check"), "{line}");
+    if frame_time::enabled() {
+        let count = |key| {
+            line.split_whitespace()
+                .filter_map(|field| field.split_once('='))
+                .find_map(|(name, value)| (name == key).then(|| value.parse::<u64>().unwrap()))
+                .unwrap_or_else(|| panic!("missing {key} in {line}"))
+        };
+        let checked = count("encode_packet_checked");
+        let differences = count("encode_packet_diff");
+        let worker = count("encode_worker_submissions");
+        let ordered = count("encode_ordered_submissions");
+        assert!(checked > 0);
+        assert_eq!(differences, 0);
+        assert_eq!((worker, ordered), if mode == "1" { (1, 0) } else { (0, 1) });
+        println!("native root snapshots mode={mode} checked={checked} differences={differences} worker={worker} ordered={ordered}");
+    }
+}
+
 /// #14: a null buffer UAV (no resource) written over a table entry that showed a buffer drops the
 /// program's stores, as the console's NUM_RECORDS 0 does: nothing lands in the buffer the entry
 /// showed before, nor in the host's null view.

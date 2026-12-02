@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use baremetal_backend::backend::{
-    Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
+    Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, RootTableLayout, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
 
@@ -207,6 +207,10 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[cfg(target_os = "macos")]
+mod raw_publish;
+#[cfg(target_os = "macos")]
+mod raw_generation;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "span_pruning.rs"]
@@ -1710,6 +1714,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.flushed = true;
                 }
                 if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                    #[cfg(target_os = "macos")]
+                    if !self.memory.released_backing_idle(&front.ids) {
+                        break;
+                    }
                     held.pop_front()
                 } else {
                     None
@@ -2020,9 +2028,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut buffers = self.buffers.borrow_mut();
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-            std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
-                .clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let buffer = Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?);
+                #[cfg(target_os = "macos")]
+                if self.backend.prepares_ready_packets()
+                    && let Some(pool) = self.memory.live_pool(id, base, len)
+                {
+                    let memory = Arc::downgrade(&self.memory);
+                    self.backend.register_pool_backing(&buffer, Box::new(move || {
+                        memory.upgrade()?.pin_backing(&pool)
+                    }));
+                }
+                e.insert(buffer).clone()
+            }
         })
     }
 
@@ -3969,6 +3987,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn ready_packet_roots(cmd: &Cmd<B>) -> bool {
+        let binding = match cmd {
+            Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
+            Cmd::Draw { binding, .. } => binding.as_deref(),
+            _ => return true,
+        };
+        // A page table may reach the host's reserved heap pairs. Atomic locks must stay
+        // shared with ordered work. Neither can use an independent metadata snapshot.
+        let stable = |b: &Binding| {
+            !b.memory && !b.atomic_locks
+                && (!b.root_views || b.heap_access.bounded.iter().any(|access| {
+                    matches!(access, StageHeapElem::Pairs { .. })
+                }))
+        };
+        binding.is_some_and(|b| stable(b) && b.ps.as_deref().is_none_or(stable))
+    }
+
     /// The arguments of a translated title shader: its user-data block, then its root views.
     /// `threads`: the dispatch's thread counts, for a shader that reads them.
     fn translated_args(
@@ -4086,8 +4122,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 let pages = self.view_strides(&heap)?;
                 let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                args = if self.backend.prepares_ready_packets() {
+                    args.table(gpu, p.bufs.len(), RootTableLayout::Strides {
+                        entries: heap.count,
+                        plane_words: baremetal_shader::emit::HEAP_VIEWS as usize,
+                        stride_bits: baremetal_shader::emit::VIEW_STRIDE_BITS,
+                    })
+                } else {
+                    args.address(gpu)
+                };
                 p.bufs.push(pages.buf.clone());
-                args = args.address(gpu);
                 continue;
             }
             let Root::View(a) = set(slot)? else {
@@ -4143,7 +4187,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.write_null_buffers(heap)?;
         // A stride, then image metadata, for every index a shader can compute.
-        let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
+        let pages = Rc::new(Pages::new_root_table(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         let step = Self::step(heap.kind);
         for index in 0..heap.count {
             let view = crate::descriptor::view(heap.start + index as u64 * step);
@@ -4301,8 +4345,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let table = self.view_addresses(&heap)?;
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+        let args = std::mem::take(&mut p.root);
+        p.root = if self.backend.prepares_ready_packets() {
+            args.table(gpu, p.bufs.len(), RootTableLayout::Addresses { entries: heap.count })
+        } else {
+            args.address(gpu)
+        };
         p.bufs.push(table.buf.clone());
-        p.root = std::mem::take(&mut p.root).address(gpu);
         p.heap = Some(heap);
         Ok(())
     }
@@ -4348,7 +4397,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(made) = &*heap.addresses.borrow() {
             return Ok(made.clone());
         }
-        let pages = Rc::new(Pages::new(&self.backend, heap.count.max(1) * 32)?);
+        let pages = Rc::new(Pages::new_root_table(&self.backend, heap.count.max(1) * 32)?);
         let step = Self::step(heap.kind);
         for index in 0..heap.count {
             let view = crate::descriptor::view(heap.start + index as u64 * step);
@@ -5940,14 +5989,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             Vec::new()
         };
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
+        let work = PassSubmission { waits: &gpu_waits, passes: &passes, signals };
+        #[cfg(target_os = "macos")]
+        let submitted = if !self.backend.prepares_ready_packets() {
+            self.backend.submit_passes(queue, &work)
+        } else if !cmds.iter().all(|cmd| Self::ready_packet_roots(cmd)) {
+            self.backend.submit_ordered_passes(queue, &work, OrderedSubmit::MutableRootArgs)
+        } else {
+            self.backend.submit_ready_passes(queue, &work, !texture_writes.is_empty())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let submitted = self.backend.submit_passes(queue, &work);
         #[cfg(target_os = "macos")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
             self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
@@ -6332,6 +6384,9 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
     }
     count
 }
+
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::native) mod packet_pool_tests;
 
 #[cfg(test)]
 mod tests {

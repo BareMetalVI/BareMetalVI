@@ -6,6 +6,8 @@ use super::*;
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
+    fn raw_descriptor_twin_check(&self) -> bool { false }
+    fn compare_raw_descriptor_twin(&self, _heap: &Self::Heap, _entries: &[BufferEntry<Rc<Self::Buffer>>]) {}
     /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
@@ -24,6 +26,12 @@ pub trait DescriptorBackend: GraphicsBackend {
 #[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
+    fn raw_descriptor_twin_check(&self) -> bool {
+        self.raw_descriptor_twin_check()
+    }
+    fn compare_raw_descriptor_twin(&self, heap: &Self::Heap, entries: &[BufferEntry<Rc<Self::Buffer>>]) {
+        self.compare_raw_descriptor_twin(heap, entries);
+    }
     fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
         Some(heap.argument_words(index))
     }

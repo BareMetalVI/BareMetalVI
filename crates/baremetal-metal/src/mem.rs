@@ -2,10 +2,15 @@
 
 use std::ffi::c_void;
 
-/// Apple Silicon pages are 16 KiB; `bytesNoCopy` wants this alignment and a multiple of it in length.
+/// The process VM page size. Rosetta can report 4 KiB on Apple Silicon.
 pub fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
+/// The kernel page alignment required by Metal's no-copy buffers.
+pub fn kernel_page_size() -> usize {
+    page_size().max(16 * 1024)
 }
 
 /// An anonymous mapping, zero-filled, optionally at a requested fixed address.
@@ -37,7 +42,20 @@ impl Drop for Region {
 
 unsafe extern "C" {
     fn mach_task_self() -> u32;
-    fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn mach_vm_map(
+        task: u32,
+        addr: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        object: u32,
+        offset: u64,
+        copy: u32,
+        cur: i32,
+        max: i32,
+        inherit: u32,
+    ) -> i32;
     fn mach_vm_deallocate(task: u32, addr: u64, size: u64) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn mach_vm_remap(
@@ -59,6 +77,34 @@ const VM_FLAGS_ANYWHERE: i32 = 1;
 const VM_FLAGS_FIXED: i32 = 0;
 const VM_FLAGS_OVERWRITE: i32 = 0x4000;
 const VM_INHERIT_SHARE: u32 = 0;
+const VM_INHERIT_COPY: u32 = 1;
+const VM_PROT_READ_WRITE: i32 = 3;
+
+fn kernel_page_mask() -> u64 {
+    kernel_page_size() as u64 - 1
+}
+
+fn reserve_kernel_aligned(len: usize) -> Result<u64, i32> {
+    let mut addr = 0;
+    // SAFETY: request a fresh anonymous mapping anywhere in our task. The mask aligns the
+    // address to a kernel page even if the process uses smaller VM pages.
+    let result = unsafe {
+        mach_vm_map(
+            mach_task_self(),
+            &mut addr,
+            len as u64,
+            kernel_page_mask(),
+            VM_FLAGS_ANYWHERE,
+            0,
+            0,
+            0,
+            VM_PROT_READ_WRITE,
+            VM_PROT_READ_WRITE,
+            VM_INHERIT_COPY,
+        )
+    };
+    if result == 0 { Ok(addr) } else { Err(result) }
+}
 
 /// Two virtual aliases of the same physical pages (the shape of "one mach VM object, mapped twice").
 pub struct Alias {
@@ -69,20 +115,16 @@ pub struct Alias {
 
 impl Alias {
     pub fn new(len: usize) -> Result<Alias, i32> {
-        let mut a = 0u64;
-        // SAFETY: plain Mach VM calls on our own task with local out-parameters.
+        let a = reserve_kernel_aligned(len)?;
+        // SAFETY: remap our own allocation into a fresh range with local out-parameters.
         unsafe {
             let t = mach_task_self();
-            let r = mach_vm_allocate(t, &mut a, len as u64, VM_FLAGS_ANYWHERE);
-            if r != 0 {
-                return Err(r);
-            }
             let (mut b, mut cur, mut max) = (0u64, 0i32, 0i32);
             let r = mach_vm_remap(
                 t,
                 &mut b,
                 len as u64,
-                0,
+                kernel_page_mask(),
                 VM_FLAGS_ANYWHERE,
                 t,
                 a,
@@ -127,15 +169,11 @@ impl Stitch {
     /// `src` (shared, not copied) at offset `at`. Offsets, sources and lengths are multiples of
     /// the kernel's page size (16 KiB on Apple Silicon, also for a translated process).
     pub fn new(len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<Stitch, String> {
-        let mut base = 0u64;
-        // SAFETY: plain Mach VM calls on our own task; every range written is inside the
-        // allocation made here, and a failure frees it.
+        let base = reserve_kernel_aligned(len)
+            .map_err(|err| format!("mach_vm_map of {len:#x} stitched bytes: {err}"))?;
+        // SAFETY: every range replaced is inside our new mapping. A failure frees it.
         unsafe {
             let t = mach_task_self();
-            let r = mach_vm_allocate(t, &mut base, len as u64, VM_FLAGS_ANYWHERE);
-            if r != 0 {
-                return Err(format!("mach_vm_allocate of {len:#x} bytes: {r}"));
-            }
             for &(at, src, n) in pieces {
                 if at.checked_add(n).is_none_or(|end| end > len) {
                     mach_vm_deallocate(t, base, len as u64);
@@ -161,7 +199,10 @@ impl Stitch {
                 }
             }
         }
-        Ok(Stitch { ptr: base as *mut u8, len })
+        Ok(Stitch {
+            ptr: base as *mut u8,
+            len,
+        })
     }
 
     /// Unmaps a range [`Stitch::new`] made, given up with [`Stitch::into_raw`].
@@ -185,5 +226,36 @@ impl Drop for Stitch {
     fn drop(&mut self) {
         // SAFETY: the range came from `new`.
         unsafe { mach_vm_deallocate(mach_task_self(), self.ptr as u64, self.len as u64) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_and_stitches_keep_kernel_alignment_in_fragmented_process_vm() {
+        let page = kernel_page_size();
+        let mut live = Vec::new();
+        for _ in 0..16 {
+            // Hold a process-sized mapping so later allocations cannot reuse the same address.
+            let separator = Region::new(page_size(), None).unwrap();
+            let pages = Alias::new(2 * page).unwrap();
+            assert_eq!(pages.primary as usize % page, 0, "pool backing");
+            assert_eq!(pages.alias as usize % page, 0, "pool alias");
+            // SAFETY: both pages belong to the live alias.
+            let second_page = unsafe { pages.primary.add(page) };
+            let stitched = Stitch::new(page, &[(0, second_page, page)]).unwrap();
+            assert_eq!(stitched.ptr as usize % page, 0, "Metal span");
+
+            // SAFETY: the mappings are live, in bounds and never used by other threads.
+            unsafe {
+                pages.alias.add(page).write_volatile(73);
+                assert_eq!(stitched.ptr.read_volatile(), 73);
+                stitched.ptr.write_volatile(37);
+                assert_eq!(second_page.read_volatile(), 37);
+            }
+            live.push((stitched, pages, separator));
+        }
     }
 }

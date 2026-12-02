@@ -14,6 +14,11 @@ mod residency;
 mod dense;
 pub mod disk;
 #[cfg(target_os = "macos")]
+mod encode_stats;
+#[cfg(target_os = "macos")]
+mod frame_completion;
+#[cfg(target_os = "macos")]
+mod packet_backing;
 pub mod frame_time;
 #[cfg(target_os = "macos")]
 pub mod gfx;

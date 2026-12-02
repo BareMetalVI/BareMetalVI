@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
 use baremetal_metal::metal::Metal;
 
+use super::ambient::{self, Request, Role};
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
@@ -246,6 +247,7 @@ enum PublishedPipe {
     Compute {
         pso: Arc<TitleOwned<ComputePso<Metal>>>,
         threads: [usize; 3],
+        ambient: Option<Arc<Request>>,
     },
     Render {
         pso: Arc<TitleOwned<MetalRenderPipeline>>,
@@ -253,6 +255,7 @@ enum PublishedPipe {
         is_mesh: bool,
         mesh_split: bool,
         rect_strip: bool,
+        ambient: Option<Arc<Request>>,
     },
     Guess,
     MeshRefused(MeshRefusal),
@@ -271,10 +274,11 @@ struct PublishedPipes {
 
 static PUBLISHED_PIPES: RwLock<Option<PublishedPipes>> = RwLock::new(None);
 
-fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
+fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>, role: Option<Role>) -> Option<PublishedPipe> {
     Some(match p {
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
+            ambient: ambient::request(role, Some(pso)).map(Arc::new),
             pso: TitleOwned::new(t, pso.clone(), retire_compute),
         },
         Pipe::Render(pso, binding) => {
@@ -288,6 +292,7 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
                     bake_source: super::textures::bake::is_heap_draw(b),
                 })),
                 rect_strip,
+                ambient: ambient::request(role, None).map(Arc::new),
             }
         }
         Pipe::Guess(_) => PublishedPipe::Guess,
@@ -313,8 +318,15 @@ pub(super) fn forget_pipeline(key: usize) {
     p.guessed_pipes.retain(|k, _| k.0 != key);
 }
 
-pub(super) fn publish_direct_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
-    let Some(entry) = convert_pipe(t, made) else { return };
+pub(super) fn recording_role(key: usize) -> Option<Role> {
+    if ambient::on() && ambient::list_local() {
+        return crate::pipeline::ambient_role(key as This);
+    }
+    None
+}
+
+pub(super) fn publish_direct_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>, role: Option<Role>) {
+    let Some(entry) = convert_pipe(t, made, role) else { return };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).pipes.insert(key, entry);
 }
@@ -325,7 +337,7 @@ pub(super) fn publish_console_pipe(
     targets: &TargetFormats,
     made: &Pipe<Metal>,
 ) {
-    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made)) else {
+    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made, recording_role(key))) else {
         return;
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
@@ -339,7 +351,7 @@ pub(super) fn publish_rect_pipe(
     one: bool,
     made: &Pipe<Metal>,
 ) {
-    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made)) else {
+    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made, recording_role(key))) else {
         return;
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
@@ -358,7 +370,7 @@ pub(super) fn publish_guessed_pipe(
     let (Some(ct), Some(cs), Some(entry)) = (
         CompactTargets::from_formats(targets),
         CompactStrides::from_slice(strides),
-        convert_pipe(t, made),
+        convert_pipe(t, made, recording_role(key)),
     ) else {
         return;
     };
@@ -367,7 +379,7 @@ pub(super) fn publish_guessed_pipe(
 }
 
 pub(super) fn publish_thread_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
-    let Some(entry) = convert_pipe(t, made) else { return };
+    let Some(entry) = convert_pipe(t, made, recording_role(key)) else { return };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).thread_pipes.insert(key, entry);
 }
@@ -414,6 +426,7 @@ enum FastCmd<B: GraphicsBackend> {
         indirect: Option<u64>,
         count: Option<(u64, u32)>,
         records: (u32, u32),
+        ambient: Option<Arc<Request>>,
     },
     Draw {
         pso: Arc<TitleOwned<B::RenderPipeline>>,
@@ -430,6 +443,7 @@ enum FastCmd<B: GraphicsBackend> {
         indirect: Option<u64>,
         count: Option<(u64, u32)>,
         records: (u32, u32),
+        ambient: Option<Arc<Request>>,
     },
 }
 
@@ -567,6 +581,12 @@ impl FastState<Metal> {
 }
 
 impl FastCmd<Metal> {
+    fn ambient(&self) -> Option<&Request> {
+        match self {
+            Self::Dispatch { ambient, .. } | Self::Draw { ambient, .. } => ambient.as_deref(),
+        }
+    }
+
     fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Cmd<Metal> {
         match self {
             FastCmd::Dispatch {
@@ -579,6 +599,7 @@ impl FastCmd<Metal> {
                 indirect,
                 count,
                 records,
+                ..
             } => Cmd::Dispatch {
                 pso: pso.get(t).clone(),
                 root: FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables),
@@ -604,6 +625,7 @@ impl FastCmd<Metal> {
                 indirect,
                 count,
                 records,
+                ..
             } => Cmd::Draw {
                 pso: pso.get(t).clone(),
                 binding: binding.as_ref().map(|b| b.owned.get(t).clone()),
@@ -627,6 +649,25 @@ impl FastCmd<Metal> {
     }
 }
 
+/// Inserts ambient work at the trigger's position without creating a segment. An empty direct
+/// dispatch may still trigger ambient, as on the locked path.
+fn insert_commands(
+    into: &mut Vec<(usize, Cmd<Metal>)>,
+    position: usize,
+    cmd: Cmd<Metal>,
+    ambient: Option<&Request>,
+) {
+    let Some(request) = ambient else {
+        into.push((position, cmd));
+        return;
+    };
+    let after = request.after_command(&cmd);
+    if !matches!(&cmd, Cmd::Dispatch { groups, indirect: None, .. } if groups.contains(&0)) {
+        into.push((position, cmd));
+    }
+    into.extend(after.map(|after| (position, after)));
+}
+
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
 pub(super) fn build_segments(
     t: &MetalTitle,
@@ -641,7 +682,7 @@ pub(super) fn build_segments(
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
-        by_seg[(*seg).min(done_len)].push((*pos, fcmd.to_cmd(&l.fast, t)));
+        insert_commands(&mut by_seg[(*seg).min(done_len)], *pos, fcmd.to_cmd(&l.fast, t), fcmd.ambient());
     }
     let current_ins = by_seg.pop().unwrap_or_default();
     let mut out = Vec::with_capacity(done_len + 1);
@@ -797,6 +838,13 @@ pub(super) fn sync_targets(l: &mut MetalList) {
 
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
 pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
+    materialize_state(t, l);
+    materialize_commands(t, l);
+}
+
+/// Restores current binds without merging the pending commands. Recording can append to the
+/// native stream and leave earlier commands at their existing insertion positions.
+pub(super) fn materialize_state(t: &MetalTitle, l: &mut MetalList) {
     if let Some(pair) = l.fast.bound_heaps {
         let (res, samp) = FastState::resolve_heaps(&l.fast.heaps, t, pair);
         l.list.set_heaps(res.as_ref(), samp.as_ref());
@@ -813,6 +861,9 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
             l.list.set_graphics_root_table(slot, heap.get(t), idx);
         }
     }
+}
+
+fn materialize_commands(t: &MetalTitle, l: &mut MetalList) {
     if l.fast.cmds.is_empty() {
         return;
     }
@@ -821,7 +872,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in pending {
-        let cmd = match fcmd {
+        let (cmd, ambient) = match fcmd {
             FastCmd::Dispatch {
                 pso,
                 scalars,
@@ -832,16 +883,20 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 indirect,
                 count,
                 records,
-            } => Cmd::Dispatch {
-                pso: pso.get(t).clone(),
-                root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
-                heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
-                groups,
-                threads,
-                indirect,
-                count,
-                records,
-            },
+                ambient,
+            } => (
+                Cmd::Dispatch {
+                    pso: pso.get(t).clone(),
+                    root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
+                    heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
+                    groups,
+                    threads,
+                    indirect,
+                    count,
+                    records,
+                },
+                ambient,
+            ),
             FastCmd::Draw {
                 pso,
                 binding,
@@ -857,28 +912,31 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 indirect,
                 count,
                 records,
-            } => Cmd::Draw {
-                pso: pso.get(t).clone(),
-                binding: binding.map(|b| b.owned.get(t).clone()),
-                topology,
-                root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
-                heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
-                targets: if targets == u32::MAX {
-                    Targets { color: Vec::new(), depth: None }
-                } else {
-                    l.fast.target_sets[targets as usize].clone()
+                ambient,
+            } => (
+                Cmd::Draw {
+                    pso: pso.get(t).clone(),
+                    binding: binding.map(|b| b.owned.get(t).clone()),
+                    topology,
+                    root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
+                    heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
+                    targets: if targets == u32::MAX {
+                        Targets { color: Vec::new(), depth: None }
+                    } else {
+                        l.fast.target_sets[targets as usize].clone()
+                    },
+                    vertex,
+                    index,
+                    state,
+                    call,
+                    indirect,
+                    count,
+                    records,
                 },
-                vertex,
-                index,
-                state,
-                call,
-                indirect,
-                count,
-                records,
-            },
+                ambient,
+            ),
         };
-        let target_seg = seg.min(done_len);
-        by_seg[target_seg].push((pos, cmd));
+        insert_commands(&mut by_seg[seg.min(done_len)], pos, cmd, ambient.as_deref());
     }
     let current = by_seg.pop().unwrap_or_default();
     for ((seg_list, _), ins) in l.done.iter_mut().zip(by_seg) {
@@ -1005,9 +1063,9 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, .. } => {
+            PublishedPipe::Compute { pso, ambient, .. } => {
                 let groups = [x as usize, y as usize, z as usize];
-                if !skip_direct_dispatch(groups) {
+                if !skip_direct_dispatch(groups) || (ambient.is_some() && groups.contains(&0)) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let scalars = l.list.snapshot_compute_roots();
@@ -1026,6 +1084,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                             indirect: None,
                             count: None,
                             records: (0, 1),
+                            ambient,
                         },
                     ));
                 }
@@ -1059,9 +1118,9 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, threads: per } => {
+            PublishedPipe::Compute { pso, threads: per, ambient } => {
                 let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
-                if !skip_direct_dispatch(groups) {
+                if !skip_direct_dispatch(groups) || (ambient.is_some() && groups.contains(&0)) {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let scalars = l.list.snapshot_compute_roots();
@@ -1080,6 +1139,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                             indirect: None,
                             count: None,
                             records: (0, 1),
+                            ambient,
                         },
                     ));
                 }
@@ -1144,6 +1204,7 @@ pub(super) fn try_dispatch_mesh(
                             indirect: record,
                             count: count.map(|c| (c, 0)),
                             records: (stride, n),
+                            ambient: None,
                         },
                     );
                 }
@@ -1183,6 +1244,7 @@ struct ResolvedDraw {
     binding: Option<Arc<PublishedBinding>>,
     topology: Topology,
     strip: bool,
+    ambient: Option<Arc<Request>>,
 }
 
 enum FastGraphics {
@@ -1200,9 +1262,9 @@ fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics
     let Some((hit, guessed)) = lookup_graphics(l.pipeline, &l.targets, &l.strides, rect, one) else {
         return FastGraphics::Miss;
     };
-    let (pso, binding, is_mesh, rect_strip) = match hit {
-        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, .. } => {
-            (pso, binding, is_mesh, rect_strip)
+    let (pso, binding, is_mesh, rect_strip, ambient) = match hit {
+        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, ambient, .. } => {
+            (pso, binding, is_mesh, rect_strip, ambient)
         }
         PublishedPipe::Skipped => {
             glue::warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -1238,7 +1300,7 @@ fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics
     } else {
         return FastGraphics::Miss;
     };
-    FastGraphics::Ready(ResolvedDraw { pso, binding, topology, strip })
+    FastGraphics::Ready(ResolvedDraw { pso, binding, topology, strip, ambient })
 }
 
 pub(super) fn try_draw_instanced(
@@ -1290,6 +1352,7 @@ pub(super) fn try_draw_instanced(
                         indirect: None,
                         count: None,
                         records: (0, 1),
+                        ambient: r.ambient,
                     },
                 );
             }
@@ -1349,6 +1412,7 @@ pub(super) fn try_draw_indexed(
                                 indirect: None,
                                 count: None,
                                 records: (0, 1),
+                                ambient: r.ambient,
                             },
                         );
                     }
@@ -1394,6 +1458,7 @@ pub(super) fn try_draw_indexed(
                             indirect: None,
                             count: None,
                             records: (0, 1),
+                            ambient: r.ambient,
                         },
                     );
                 }
@@ -1429,7 +1494,7 @@ pub(super) fn try_indirect_dispatch(
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, .. } => {
+            PublishedPipe::Compute { pso, ambient, .. } => {
                 if max > 0 {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
@@ -1449,6 +1514,7 @@ pub(super) fn try_indirect_dispatch(
                             indirect: Some(records),
                             count: count.map(|c| (c, 0)),
                             records: (stride, max),
+                            ambient,
                         },
                     ));
                 }
@@ -1533,6 +1599,7 @@ pub(super) fn try_indirect_draw(
                             indirect: Some(records),
                             count: count.map(|c| (c, 0)),
                             records: (stride, max),
+                            ambient: None,
                         },
                     );
                     glue::ENCODED.fetch_add(u64::from(max), Ordering::Relaxed);
@@ -1543,6 +1610,11 @@ pub(super) fn try_indirect_draw(
         }
     })
     .unwrap_or(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GUEST_SUBMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1617,6 +1689,17 @@ mod tests {
         }
     }
 
+    fn recording_render_pipeline(format: Format) -> Rc<MetalRenderPipeline> {
+        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
+        let state = crate::native::state::Graphics::guess_base()
+            .for_draw(vec![format], None, vec![], &[], false);
+        match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &state, "list_local draw")).unwrap() {
+            Pipe::Render(pso, _) => pso,
+            Pipe::Refused(reason) => panic!("render pipeline refused: {reason}"),
+            _ => panic!("expected render pipeline"),
+        }
+    }
+
     fn install_recording_pipelines() -> (usize, usize) {
         let dxil_path =
             format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
@@ -1628,18 +1711,8 @@ mod tests {
         glue::with_title(|t| publish_thread_pipe(t, pso_key, &t.pipelines[&pso_key]))
             .expect("publish thread-counted compute pipeline for recording");
 
-        let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
-        let gfx_state = crate::native::state::Graphics::guess_base()
-            .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-        let gfx_pso = match glue::with_title(|t| t.render_pipe(&vs, Some(&ps), &gfx_state, "list_local draw")).unwrap() {
-            Pipe::Render(pso, _) => pso,
-            other => panic!("expected render pipeline, got {}", match other {
-                Pipe::Refused(w) => w,
-                _ => "non-render",
-            }),
-        };
         let gfx_key = 0xDEAD_BEEF_1270usize;
-        glue::install_test_render_pipeline(gfx_key, gfx_pso);
+        glue::install_test_render_pipeline(gfx_key, recording_render_pipeline(Format::Rgba8Unorm));
 
         (pso_key, gfx_key)
     }
@@ -1690,6 +1763,298 @@ mod tests {
         assert_eq!(after[Capped::Dispatch as usize] - before[Capped::Dispatch as usize], 2);
         assert_eq!(after[Capped::Draw as usize] - before[Capped::Draw as usize], 2);
         assert_eq!(commands, ["dispatch", "thread-counted dispatch", "array draw", "indexed draw"]);
+    }
+
+    #[test]
+    fn ambient_compute_keeps_command_and_wait_order_with_title_lock_held() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (compute, graphics) = install_recording_pipelines();
+        let fallback = crate::pipeline::test_compute(b"ambient list fallback");
+        let heap = crate::descriptor::test_heap(false, 8);
+        let heap_start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+        let fast = crate::list::new_for_native_test();
+        let locked = crate::list::new_for_native_test();
+        let wait = Wait { address: 0x6000, bytes: 4, comparison: 3, reference: 1, mask: u64::MAX };
+
+        // Select a synthetic compute pass with a root-slot binding. The default pass selectors
+        // target real pipelines and the synthetic pipeline has no SGPR binding map.
+        let request = glue::with_title(|t| {
+            assert!(glue::realize_heap_for_test(t, heap_start).is_some());
+            let pipe = t.pipelines[&compute].clone();
+            publish_direct_pipe(t, compute, &pipe, Some(Role::Radiance));
+            // This pipeline forces a recording fallback without translating a new shader.
+            t.pipelines.insert(fallback as usize, pipe.clone());
+            let Pipe::Compute(pso) = pipe else { panic!("expected a compute pipeline") };
+            ambient::request(Some(Role::Radiance), Some(&pso)).unwrap()
+        }).unwrap();
+
+        ambient::TEST_ON.with(|on| on.set(true));
+        ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(false)));
+        glue::set_pipeline(locked, compute as This);
+        assert!(!try_dispatch(locked, 1, 1, 1));
+        for (groups, slot) in [(0, 1), (2, 3)] {
+            glue::root_table(locked, true, 1, heap_start + 32 * slot);
+            glue::with_list(locked, |t, l| {
+                let Pipe::Compute(pso) = &t.pipelines[&compute] else { unreachable!() };
+                l.list.set_compute_pipeline(pso);
+                let before = l.list.cmds_len();
+                l.list.dispatch(groups, 1, 1).unwrap();
+                l.list.ambient_after(request, before, groups == 0);
+            }).unwrap();
+            if groups == 0 {
+                glue::wait_value(locked, wait);
+                glue::barrier(locked);
+            }
+        }
+        glue::set_pipeline(locked, fallback);
+        glue::dispatch(locked, 3, 1, 1);
+
+        let fast_address = fast as usize;
+        run_while_title_held(move || {
+            ambient::TEST_ON.with(|on| on.set(true));
+            ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(true)));
+            let list = fast_address as This;
+            glue::set_pipeline(list, compute as This);
+            glue::root_table(list, true, 1, heap_start + 32);
+            glue::dispatch(list, 0, 1, 1);
+            glue::wait_value(list, wait);
+            glue::barrier(list);
+            glue::root_table(list, true, 1, heap_start + 32 * 3);
+            glue::dispatch(list, 2, 1, 1);
+        });
+
+        ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(true)));
+        glue::set_pipeline(fast, fallback);
+        glue::dispatch(fast, 3, 1, 1);
+        glue::with_plain_list_inner(fast, |l| {
+            assert_eq!(l.fast.cmds.len(), 2, "fallback keeps earlier commands pending");
+        }).unwrap();
+        ambient::TEST_LIST_LOCAL.with(|on| on.set(None));
+        ambient::TEST_ON.with(|on| on.set(false));
+
+        glue::with_title(|t| {
+            let describe = |segments: Vec<(super::super::list::NativeList<Metal>, Vec<Wait>)>| {
+                segments.into_iter().map(|(list, waits)| {
+                    let commands = list.cmds.iter().map(|cmd| match cmd {
+                        Cmd::Barrier => ("barrier", 0),
+                        Cmd::Dispatch { groups, .. } => ("dispatch", groups[0]),
+                        Cmd::Ambient { request, root, sky: None } => {
+                            assert!(matches!(request.stage, baremetal_backend::resources::AmbientStage::Keep));
+                            let Some(Some(Root::Table(heap, entry))) = root.get(1) else {
+                                panic!("ambient lost its triggering root table")
+                            };
+                            assert_eq!(heap.start, heap_start);
+                            ("ambient", *entry)
+                        }
+                        _ => panic!("unexpected recorded command"),
+                    }).collect::<Vec<_>>();
+                    (commands, waits)
+                }).collect::<Vec<_>>()
+            };
+            let baseline = glue::with_plain_list_inner(locked, |l| describe(l.segments(t))).unwrap();
+            assert_eq!(baseline, [
+                (vec![("ambient", 1)], vec![]),
+                (vec![("barrier", 0), ("dispatch", 2), ("ambient", 3), ("dispatch", 3)], vec![wait]),
+            ]);
+            glue::with_plain_list_inner(fast, |l| {
+                assert_eq!(describe(build_segments(t, l)), baseline);
+                materialize(t, l);
+                assert_eq!(describe(l.segments(t)), baseline);
+                dematerialize_state(t, l);
+            }).unwrap();
+        }).unwrap();
+
+        for list in [fast, locked] {
+            crate::list::free_for_native_test(list);
+        }
+        glue::pipeline_released(graphics as This);
+        for object in [compute as This, fallback, heap] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+    }
+
+    #[test]
+    fn ambient_sky_keeps_the_direct_draws_target() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (compute, graphics) = install_recording_pipelines();
+        let list = crate::list::new_for_native_test();
+        glue::with_list(list, |t, l| {
+            publish_direct_pipe(t, graphics, &t.pipelines[&graphics], Some(Role::Sky));
+            let desc = baremetal_backend::resources::TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+            let target = t.host.texture(&desc).unwrap();
+            l.list.set_render_targets(&[target], None);
+        }).unwrap();
+
+        let address = list as usize;
+        run_while_title_held(move || {
+            ambient::TEST_ON.with(|on| on.set(true));
+            ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(true)));
+            let list = address as This;
+            glue::set_pipeline(list, graphics as This);
+            glue::topology(list, 4);
+            assert!(try_draw_instanced(list, 3, 0, 0, 0));
+            assert!(try_draw_instanced(list, 3, 1, 0, 0));
+            assert!(try_indirect_draw(list, false, 16, 1, 0x1000, None));
+        });
+
+        glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let desc = baremetal_backend::resources::TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+                let replacement = t.host.texture(&desc).unwrap();
+                l.list.set_render_targets(std::slice::from_ref(&replacement), None);
+                sync_targets(l);
+                let segments = build_segments(t, l);
+                assert_eq!(segments.len(), 1);
+                let [Cmd::Draw { targets, indirect: None, .. },
+                    Cmd::Ambient { request, sky: Some(sky), .. },
+                    Cmd::Draw { indirect: Some(0x1000), .. }] = segments[0].0.cmds.as_slice()
+                else {
+                    panic!("expected ambient after the nonempty direct draw only");
+                };
+                assert!(request.stage.is_sky());
+                assert!(Rc::ptr_eq(sky, &targets.color[0]));
+                assert!(!Rc::ptr_eq(sky, &replacement));
+            }).unwrap();
+        }).unwrap();
+
+        crate::list::free_for_native_test(list);
+        glue::pipeline_released(graphics as This);
+        slot::<extern "system" fn(This) -> u32>(compute as This, 0x10)(compute as This);
+    }
+
+    #[test]
+    fn ambient_recorded_frame_keeps_submission_and_segment_counts() {
+        use baremetal_backend::resources::{AmbientConstants, AmbientStage, ResourceBackend};
+
+        if glue::with_title(|_| ()).is_none() {
+            baremetal_metal::msc::skip_or_fail("ambient recording parity requires Metal");
+            return;
+        }
+        let format = Format::Rgba16Float;
+        let pipeline = 0xDEAD_BEEF_1270usize;
+        glue::install_test_render_pipeline(pipeline, recording_render_pipeline(format));
+        glue::with_title(|t| {
+            publish_direct_pipe(t, pipeline, &t.pipelines[&pipeline], Some(Role::Sky));
+        }).unwrap();
+        let dxil = include_bytes!("../../../baremetal-metal/tests/affine.dxil");
+        let compute = crate::pipeline::test_compute(b"ambient parity resolve");
+        glue::install_compute_pipeline(compute as usize, dxil, [64, 1, 1]).unwrap();
+        let mut words = [0; 17];
+        words[..4].copy_from_slice(&[0.5f32, 1.0, 1.0, 1.0].map(f32::to_bits));
+        let resolve = Request {
+            stage: AmbientStage::Raise,
+            output: Some((1, 0)),
+            depth: None,
+            constants: AmbientConstants::Constant(words),
+        };
+        {
+            let mut published = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
+            let Some(PublishedPipe::Compute { ambient, .. }) =
+                published.as_mut().unwrap().pipes.get_mut(&(compute as usize))
+            else {
+                panic!("resolve pipeline must be available for cached recording");
+            };
+            *ambient = Some(Arc::new(resolve));
+        }
+        let heap = crate::descriptor::test_heap(false, 8);
+        let slot_start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+        let queue = crate::queue::test_queue(true);
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
+        let signal = slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x80);
+        let execute = slot::<extern "system" fn(This, u32, *const This, u64, u32)>(queue, 0x118);
+        let counters = || {
+            glue::with_title(|t| {
+                [
+                    TEST_GUEST_SUBMITS.get(),
+                    t.stats.segments,
+                    t.stats.pieces,
+                    t.host.backend.command_buffers(),
+                    t.host.passes(),
+                    t.stats.refused,
+                ]
+            }).unwrap()
+        };
+
+        let previous_ambient = ambient::TEST_ON.with(|on| on.replace(true));
+        let previous_mode = ambient::TEST_LIST_LOCAL.with(|on| on.get());
+        let results = [false, true].map(|list_local| {
+            ambient::TEST_LIST_LOCAL.with(|on| on.set(Some(list_local)));
+            let backing = [0u8; 256 * 4];
+            let light = crate::resource::test_texture_at(
+                backing.as_ptr() as u64, (4, 4), 1, 42, Swizzle::LINEAR.0, 4,
+            );
+            let uav = [42, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+            crate::descriptor::create_uav(std::ptr::null(), light, std::ptr::null(), &uav, slot_start);
+            let lists = [(); 3].map(|_| {
+                let list = crate::list::new_for_native_test();
+                glue::set_pipeline(list, pipeline as This);
+                glue::topology(list, 4);
+                glue::with_list(list, |t, l| {
+                    let desc = baremetal_backend::resources::TextureDesc::d2(format, 4, 4);
+                    let target = t.host.texture(&desc).unwrap();
+                    l.list.set_render_targets(&[target], None);
+                    if !list_local {
+                        let Pipe::Render(pso, _) = &t.pipelines[&pipeline] else { unreachable!() };
+                        l.list.set_graphics_pipeline(pso, Topology::Triangles);
+                        l.list.draw_instanced(3, 1, 0, 0).unwrap();
+                        l.list.ambient_after(ambient::request(Some(Role::Sky), None).unwrap(), 0, false);
+                    }
+                }).unwrap();
+                assert_eq!(try_draw_instanced(list, 3, 1, 0, 0), list_local);
+                list
+            });
+
+            let last = lists[2];
+            glue::set_pipeline(last, compute);
+            glue::root_table(last, true, 1, slot_start);
+            // The zero-group dispatch contributes the ambient resolve alone.
+            if list_local {
+                assert!(try_dispatch(last, 0, 1, 1));
+            } else {
+                assert!(!try_dispatch(last, 0, 1, 1));
+                glue::with_list(last, |_, l| l.list.ambient_after(resolve, l.list.cmds_len(), true)).unwrap();
+            }
+
+            let before = counters();
+            // Submit the frame's lists through the guest queue, including a two-list batch.
+            execute(queue, 2, lists.as_ptr(), 1, 0);
+            execute(queue, 1, lists[2..].as_ptr(), 1, 0);
+            let after = counters();
+            let value = if list_local { 2 } else { 1 };
+            assert_eq!(signal(queue, fence, value), 0);
+            assert!(glue::fence_wait(fence, value, Duration::from_secs(5)), "wait for Metal readback");
+            let pixels = glue::with_title(|t| {
+                let light = t.texture_of(light as usize).unwrap();
+                let mut bytes = [0u8; 4 * 4 * 4];
+                t.host.backend.read_texture(&light, 0, 0, &mut bytes, 4 * 4, 0);
+                bytes
+            }).unwrap();
+            for list in lists {
+                crate::list::free_for_native_test(list);
+            }
+            slot::<extern "system" fn(This) -> u32>(light, 0x10)(light);
+            (std::array::from_fn(|i| after[i] - before[i]), pixels)
+        });
+        ambient::TEST_ON.with(|on| on.set(previous_ambient));
+        ambient::TEST_LIST_LOCAL.with(|on| on.set(previous_mode));
+        glue::pipeline_released(pipeline as This);
+        for object in [compute, heap, fence, queue] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+
+        let [(legacy_counts, legacy_pixels), (cached_counts, cached_pixels)] = results;
+        // Two guest submits, three segments, two submitted pieces and Metal buffers,
+        // seven passes, and zero refusals.
+        assert_eq!(legacy_counts, [2, 3, 2, 2, 7, 0]);
+        assert_eq!(cached_counts, legacy_counts);
+        assert!(legacy_pixels.chunks_exact(4).all(|pixel| pixel != [0; 4]), "ambient resolve wrote every pixel");
+        assert_eq!(cached_pixels, legacy_pixels, "ambient lighting matches byte for byte");
+        println!("ambient parity per frame: guest submits 2 -> 2, Metal command buffers 2 -> 2, differing bytes 0");
     }
 
     #[test]

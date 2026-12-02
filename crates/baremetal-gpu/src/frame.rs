@@ -84,6 +84,59 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "macos")]
+fn admit_frame() -> u64 {
+    use baremetal_core::frame_overlap::{self, Mode};
+    use baremetal_metal::frame_time::{self, Metric};
+    if frame_overlap::mode() == Mode::Off {
+        return FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+    static ORIGINS: Mutex<()> = Mutex::new(());
+    let _origin = ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let token = current() + 1;
+    let _wait = frame_time::Timer::new(Metric::FrameAdmission);
+    let admission = frame_overlap::admit(token);
+    FRAME.store(token, Ordering::Relaxed);
+    frame_time::count(Metric::FrameRetired, admission.retired);
+    frame_time::count(Metric::FrameAdmissionFull, u64::from(admission.full));
+    if let Some(lead) = admission.lead {
+        frame_time::count(Metric::FrameAdmitted, 1);
+        frame_time::maximum(Metric::FrameCpuLead, lead);
+    }
+    token
+}
+
+#[cfg(target_os = "macos")]
+static INPUT: Mutex<[Option<(u64, Instant)>; 16]> = Mutex::new([None; 16]);
+
+/// A successful GameInput state read, associated with the current origin token.
+#[cfg(target_os = "macos")]
+pub fn note_input_sample() {
+    let token = current();
+    if token == 0 || !baremetal_metal::frame_time::enabled() {
+        return;
+    }
+    let mut input = INPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let index = token as usize % input.len();
+    if !input[index].is_some_and(|(sample, _)| sample == token) {
+        input[index] = Some((token, Instant::now()));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn note_present_submission(token: u64) {
+    use baremetal_metal::frame_time::{self, Metric};
+    if token == 0 || !frame_time::enabled() {
+        return;
+    }
+    let mut input = INPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let index = token as usize % input.len();
+    if let Some((_, at)) = input[index].take_if(|(sample, _)| *sample == token) {
+        frame_time::count(Metric::FrameInputSamples, 1);
+        frame_time::count(Metric::FrameInputToPresent, at.elapsed().as_nanos() as u64);
+    }
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -157,6 +210,9 @@ pub(crate) extern "system" fn wait(
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
+        #[cfg(target_os = "macos")]
+        let frame = admit_frame();
+        #[cfg(not(target_os = "macos"))]
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

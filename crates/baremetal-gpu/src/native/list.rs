@@ -2071,6 +2071,7 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    pub(super) frame_leases: Vec<baremetal_core::frame_overlap::Lease>,
     state: State<B>,
 }
 
@@ -2090,6 +2091,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             #[cfg(target_os = "macos")]
             writes_texture_memory: false,
             notes: Vec::new(),
+            frame_leases: Vec::new(),
             state: State {
                 compute: None,
                 graphics: None,
@@ -2117,18 +2119,12 @@ impl<B: GraphicsBackend> NativeList<B> {
     ) {
         let added = &self.cmds[previous_len..];
         let command = if request.stage.is_sky() {
-            let Some(Cmd::Draw { targets, .. }) = added.last() else { return };
-            let Some(sky) = targets.color.first() else { return };
-            Cmd::Ambient { request, root: Vec::new(), sky: Some(sky.clone()) }
+            added.last().and_then(|cmd| request.after_command(cmd))
         } else {
-            let root = added.iter().rev().find_map(|command| match command {
-                Cmd::Dispatch { root, .. } => Some(root),
-                _ => None,
-            }).or_else(|| empty_dispatch.then_some(&self.state.compute_root));
-            let Some(root) = root else { return };
-            Cmd::Ambient { request, root: root.clone(), sky: None }
+            added.iter().rev().find_map(|cmd| request.after_command(cmd))
+                .or_else(|| empty_dispatch.then(|| request.compute(&self.state.compute_root)))
         };
-        self.cmds.push(command);
+        self.cmds.extend(command);
     }
 
     /// The graphics root parameters and binding the next draw takes (for traces).
