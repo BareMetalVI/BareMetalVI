@@ -5152,3 +5152,59 @@ fn the_heir_of_a_gpu_written_copy_keeps_it() {
         t.texture_released(heir);
     });
 }
+
+/// `BAREMETAL_TARGETS_IN_TITLE` (#500, #8): a single-level 2D colour render target is made over its
+/// own title memory, so the host keeps no copy of it, and what lands in the host texture is in
+/// that memory, rows a linear pitch apart.
+#[test]
+fn a_render_target_is_made_over_its_title_memory() {
+    use super::super::textures::switch;
+    let Some(pool) = pool(9170, 8) else { return };
+    let _on = switch::force(switch::TARGETS_IN_TITLE);
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::SW_64KB_D.0, 1);
+    let key = res as usize;
+    let (made, in_title, copies) = with_title(|t| {
+        let before = t.copy_bytes();
+        let made = t.realize(key);
+        (made, t.in_title(key), t.copy_bytes() - before)
+    })
+    .unwrap();
+    assert!(made && in_title, "made over its title memory");
+    assert_eq!(copies, 0, "no host copy counted");
+    let texels: Vec<u8> = (0..64 * 32 * 4).map(|i| (i % 251) as u8).collect();
+    with_title(|t| {
+        let tex = t.texture_of(key).expect("a host texture");
+        t.host.backend.upload_texture(&tex, 0, 0, &texels, 64 * 4, texels.len());
+    });
+    let pitch = with_title(|t| t.title_pitch(key)).unwrap().expect("a pitch");
+    for y in [0usize, 1, 31] {
+        assert_eq!(pool.read::<u8>(y * pitch, 64 * 4), texels[y * 256..(y + 1) * 256], "row {y}");
+    }
+    with_title(|t| {
+        t.host.release_resource(key);
+        t.texture_released(key);
+    });
+}
+
+/// Without the switch, and with it for a target the host cannot show over memory (levels below
+/// the top), the render target keeps its own host texture.
+#[test]
+fn a_render_target_keeps_its_copy_without_the_switch_or_with_levels() {
+    use super::super::textures::switch;
+    let Some(pool) = pool(9171, 8) else { return };
+    let off = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::SW_64KB_D.0, 1);
+    with_title(|t| {
+        assert!(t.realize(off as usize));
+        assert!(!t.in_title(off as usize), "off by default");
+        t.host.release_resource(off as usize);
+        t.texture_released(off as usize);
+    });
+    let _on = switch::force(switch::TARGETS_IN_TITLE);
+    let mips = crate::resource::test_texture_at(pool.va(65536), (64, 32), 4, 28, Swizzle::SW_64KB_D.0, 1);
+    with_title(|t| {
+        assert!(t.realize(mips as usize));
+        assert!(!t.in_title(mips as usize), "a mip chain keeps its copy");
+        t.host.release_resource(mips as usize);
+        t.texture_released(mips as usize);
+    });
+}
