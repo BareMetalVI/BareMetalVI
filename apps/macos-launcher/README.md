@@ -41,7 +41,7 @@ The Wine route is not offered: the game no longer runs under Wine (`tools/macos/
 
 ## Where it keeps things
 
-`~/Library/Application Support/BareMetalVI Launcher/`: `settings.json`, `runs.json`, `worktrees/` (branch and pull request checkouts), `lift/` (the recompiled title for the arm64 runtime: game-derived, never share it; `lift/store/` holds the lifts keyed by their inputs, so builds with the same lifter, compiler and title inputs share one, and keeps the 3 most recently used) and `shots/`. The window mode is written to the runtime's own settings folder (`~/Library/Application Support/BareMetalVI/WindowMode`), as `run-native.sh --settings` does.
+`~/Library/Application Support/BareMetalVI Launcher/`: `settings.json`, `runs.json`, `worktrees/` (branch and pull request checkouts), `lift/` (the recompiled title for the arm64 runtime: game-derived, never share it; `lift/store/` holds the lifts keyed by their inputs, so builds with the same lifter, compiler and title inputs share one, and keeps the 3 most recently used, about 4.5 GB each; a checkout's own lift from before the store moves in as `legacy-<time>` and ages out like the others) and `shots/`. The window mode is written to the runtime's own settings folder (`~/Library/Application Support/BareMetalVI/WindowMode`), as `run-native.sh --settings` does.
 
 ## Test hooks
 

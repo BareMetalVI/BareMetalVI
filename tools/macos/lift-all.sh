@@ -11,8 +11,9 @@
 # <root>/<key>, where <key> hashes the compiler, this script, the recompiler's sources (not its binary,
 # whose bytes depend on the checkout path), the runtime sources and the input images, the patched
 # executable included, and no path. A new key starts from an APFS clone of the most recent lift in
-# <root>, so only changed units recompile. <path> becomes a symlink to the lift folder; a real lift
-# folder already at <path> moves into <root> as legacy-<time>. <root> keeps the 3 most recently used lifts.
+# <root> that no run is lifting, so only changed units recompile. <path> becomes a symlink to the lift
+# folder; a real lift folder already at <path> moves into <root> as legacy-<time>. <root> keeps the 3
+# most recently used lifts.
 # The lift dir holds game-derived code: keep it outside the repository, never share it.
 set -euo pipefail
 usage() {
@@ -114,6 +115,8 @@ IDENTITY
 
 # Store mode: under <root>/.store.lock, moves a real lift folder at <link> into <root>, then picks
 # <root>/<key>, cloning the most recently used complete lift into it when it does not exist yet.
+# A lift that a run is lifting is never cloned: it may hold half-written units with fresh times, which
+# the clone's incremental compile would keep. When every lift is being lifted, the new one starts empty.
 store_select() { # <root> <key> <link>: prints the lift folder
   python3 - "$@" <<'SELECT'
 import fcntl, os, shutil, subprocess, sys, time
@@ -124,13 +127,20 @@ store.mkdir(parents=True, exist_ok=True)
 guard = open(store / '.store.lock', 'w')
 fcntl.flock(guard, fcntl.LOCK_EX)
 
-def held(folder):  # a lift-all.sh run holds the folder's lock
-    with open(folder / '.lock', 'a') as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False
-        except BlockingIOError:
-            return True
+def lock(folder):  # the folder's lock, or None while a lift-all.sh run holds it
+    f = open(folder / '.lock', 'a')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
+
+def held(folder):
+    f = lock(folder)
+    if f:
+        f.close()
+    return f is None
 
 def used(folder):
     for name in ('.used', '.inputs'):
@@ -155,15 +165,24 @@ if not target.is_dir():
     sources = [d for d in store.iterdir()
                if d.is_dir() and not d.name.startswith('.') and (d / '.inputs').is_file()]
     sources.sort(key=used, reverse=True)
+    # Hold the source's lock through the copy, so no run starts lifting into it meanwhile.
+    source = held_source = None
+    for source in sources:
+        held_source = lock(source)
+        if held_source:
+            break
+        print(f'skipped {source.name} as a clone source: it is being lifted', file=sys.stderr)
     staging = store / f'.clone-{key}-{os.getpid()}'
     origin = None
-    if sources and subprocess.run(['cp', '-c', '-pR', str(sources[0]), str(staging)]).returncode == 0:
+    if held_source and subprocess.run(['cp', '-c', '-pR', str(source), str(staging)]).returncode == 0:
         for name in ('.lock', '.inputs', '.key', '.used'):
             (staging / name).unlink(missing_ok=True)
-        origin = sources[0].name
+        origin = source.name
     else:
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir()
+    if held_source:
+        held_source.close()
     os.rename(staging, target)
     print(f'new lift {key}, ' + (f'cloned from {origin}' if origin else 'empty'), file=sys.stderr)
 (target / '.used').touch()  # recent, so a concurrent prune keeps it
@@ -179,6 +198,10 @@ import fcntl, os, shutil, sys
 from pathlib import Path
 
 store, lift, key, link = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
+# Pruning does not look at other checkouts' links: one to a removed lift dangles until that checkout's
+# next build, which lifts again from a clone of a kept lift (only changed units recompile). A running
+# game keeps its mapped dylibs. A full lift of the title is about 4.5 GB, so the store takes up to
+# about 13 GB, less while the clones still share unchanged files on APFS.
 KEEP = 3
 guard = open(store / '.store.lock', 'w')
 fcntl.flock(guard, fcntl.LOCK_EX)

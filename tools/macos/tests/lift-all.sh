@@ -163,4 +163,37 @@ wait "$holder"
 BAREMETAL_OUTPUT=2560x1440 run_store "$repo" "$links/legacy checkout"
 grep -qF 'lift is current' "$tmp/output"
 [[ ! -e "$first" && $(lifts | wc -l) -eq 3 ]]
+
+# hold <folder>...: stands for runs lifting into those folders, until release.
+hold() {
+  : > "$tmp/hold"
+  rm -f "$tmp/held"
+  local command=(sh -c 'touch "$1/held"; while [ -e "$1/hold" ]; do sleep 0.1; done' sh "$tmp")
+  for folder in "$@"; do command=(/usr/bin/lockf -k "$folder/.lock" "${command[@]}"); done
+  "${command[@]}" &
+  holder=$!
+  while [[ ! -e "$tmp/held" ]]; do sleep 0.1; done
+}
+release() { rm -f "$tmp/hold"; wait "$holder"; }
+
+# A new key never clones a lift that a run is lifting (it may hold half-written units): it takes the
+# next most recent one instead.
+fourth=$(readlink "$links/legacy checkout")
+hold "$fourth"
+BAREMETAL_OUTPUT=3840x2160 run_store "$repo" "$links/legacy checkout"
+release
+fifth=$(readlink "$links/legacy checkout")
+[[ $fifth != "$fourth" && $fifth != "$third" ]]
+grep -qF "skipped $(basename "$fourth") as a clone source" "$tmp/output"
+grep -qF "cloned from $(basename "$third")" "$tmp/output"
+
+# When every lift is being lifted, the new one starts empty and lifts everything.
+hold "$fifth" "$fourth" "$third"
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 run_store "$repo" "$links/legacy checkout"
+release
+[[ $(grep -c 'as a clone source: it is being lifted' "$tmp/output") -eq 3 ]]
+grep -qE '^new lift [0-9a-f]{16}, empty$' "$tmp/output"
+sixth=$(readlink "$links/legacy checkout")
+[[ $(compiles) -gt 0 && -s "$sixth/sample/libsample.dylib" ]]
 echo 'lift-all fixture passed'
