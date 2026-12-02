@@ -187,13 +187,13 @@ static TITLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 enum DeferredOp {
     Created {
         handle: u64,
-        record: [u8; 16],
+        record: [u8; 12],
         realize: crate::descriptor::CreatedRealize,
         in_heap: bool,
     },
     Copied {
         handle: u64,
-        record: [u8; 16],
+        record: [u8; 12],
         in_heap: bool,
     },
 }
@@ -206,7 +206,7 @@ impl DeferredOp {
         }
     }
 
-    fn record(&self) -> [u8; 16] {
+    fn record(&self) -> [u8; 12] {
         match *self {
             Self::Created { record, .. } | Self::Copied { record, .. } => record,
         }
@@ -219,8 +219,8 @@ impl DeferredOp {
 static DEFERRED: Mutex<Vec<DeferredOp>> = Mutex::new(Vec::new());
 static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
 
-fn slot_record(handle: u64) -> Option<[u8; 16]> {
-    let mut r = [0u8; 16];
+fn slot_record(handle: u64) -> Option<[u8; 12]> {
+    let mut r = [0u8; 12];
     (handle != 0 && super::safe_read(handle as *const u8, &mut r)).then_some(r)
 }
 
@@ -1485,9 +1485,9 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     };
     with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
     let (s_vis, d0, d1) = (start, start + 32, start + 64);
-    let record = |h: u64| -> [u8; 16] {
+    let record = |h: u64| -> [u8; 12] {
         // SAFETY: inside `slots` or `cpu_staging`, alive until the end of the test.
-        unsafe { std::ptr::read_unaligned(h as *const [u8; 16]) }
+        unsafe { std::ptr::read_unaligned(h as *const [u8; 12]) }
     };
 
     let mut placed_res = [0u32; 14];
@@ -1712,7 +1712,7 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
         holder.join().unwrap();
     }
 
-    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 16]) };
+    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
         assert_eq!(t.host.mirrored_record(d), Some(old_record));
         // A fresh placement of `old` reclaims it via `texture_placed` without exempting `(cov, old)`
@@ -1845,7 +1845,7 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
         holder.join().unwrap();
     }
 
-    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 16]) };
+    let old_record = unsafe { std::ptr::read_unaligned(d as *const [u8; 12]) };
     with_title(|t| {
         assert_eq!(t.host.mirrored_record(d), Some(old_record));
         assert_eq!(t.covered_history.copied, copied_before);
@@ -2426,7 +2426,7 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 /// The title created a view at `handle` with captured `record` and `realize` (`descriptor::record`).
 pub(crate) fn mirror_created(
     handle: u64,
-    record: [u8; 16],
+    record: [u8; 12],
     realize: crate::descriptor::CreatedRealize,
 ) {
     if FAILED.load(Ordering::Relaxed) {
@@ -2538,7 +2538,7 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
                     let Some(record) = (if trusted_mapped {
                         // SAFETY: `descriptor::copy_range` just copied `count * step` bytes
                         // (`step >= 16`) into `start..` on this thread.
-                        (h != 0).then(|| unsafe { (h as *const [u8; 16]).read_unaligned() })
+                        (h != 0).then(|| unsafe { (h as *const [u8; 12]).read_unaligned() })
                     } else {
                         slot_record(h)
                     }) else {
@@ -2591,7 +2591,7 @@ fn apply_realize(
     }
 }
 
-fn mirror_slot_expected(t: &mut MetalTitle, handle: u64, expected: Option<[u8; 16]>) {
+fn mirror_slot_expected(t: &mut MetalTitle, handle: u64, expected: Option<[u8; 12]>) {
     if let Err(e) = t.host.mirror_expected(handle, expected) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 3000 {

@@ -350,7 +350,7 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
     /// Scratch of a bound table's span: its records and the buffers they name.
-    records: Vec<[u8; 16]>,
+    records: Vec<[u8; 12]>,
     found: Vec<TableSource>,
     draws: ScanPart<B>,
     /// Heap-indexing compute dispatches, kept apart so that the entries only they name are
@@ -1057,7 +1057,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             }
                         } else if log_named && is_mat {
                             let (rec, _) = self.host.entry_mirror_status(heap, idx, None);
-                            let kind = if rec == [0; 16] {
+                            let kind = if rec == [0; 12] {
                                 "zero"
                             } else if crate::descriptor::is_view_record(rec) {
                                 match crate::descriptor::view_record(rec) {

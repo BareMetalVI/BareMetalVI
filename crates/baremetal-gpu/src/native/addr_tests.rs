@@ -1890,7 +1890,7 @@ fn released_pool_leaves_metal_heap_residency_set_before_unmap() {
 
     // Zero slot 0's record bytes (so `follow_title_pages`'s `mirror` returns `Ok(false)`) and
     // release the pool.
-    records[0..4].fill(0);
+    records[0..3].fill(0);
     t.host.memory().pool_released(&f.info);
     let mut l2 = NativeList::default();
     l2.set_heaps(Some(&heap), None);

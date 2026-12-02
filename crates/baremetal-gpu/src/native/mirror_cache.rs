@@ -187,7 +187,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
     }
 
-    pub(super) fn cached_mirror(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16], memory: u64, epoch: u64) -> Result<(), Miss> {
+    pub(super) fn cached_mirror(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else {
@@ -276,7 +276,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }
 
-    fn observe_cache_record(&self, record: [u8; 16]) {
+    fn observe_cache_record(&self, record: [u8; 12]) {
         #[cfg(target_os = "macos")]
         if self.trace_mirrors {
             let frame = crate::frame::current();
@@ -288,7 +288,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _ = record;
     }
 
-    pub(super) fn note_cache_removal(&self, record: [u8; 16], keep: bool) {
+    pub(super) fn note_cache_removal(&self, record: [u8; 12], keep: bool) {
         #[cfg(target_os = "macos")]
         if !keep && self.trace_mirrors { self.mirror_misses.borrow_mut().insert(record, Miss::Stale); }
         #[cfg(not(target_os = "macos"))]
@@ -315,7 +315,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    pub(super) fn cached_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16], memory: u64, epoch: u64) -> bool {
+    pub(super) fn cached_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
         if !self.cache_mirrors { return false; }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else { return false };
@@ -328,7 +328,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         true
     }
 
-    pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 16], typed: bool) {
+    pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
         if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow_mut().get_mut(&record) {
             c.typed = Some((self.backend.capture_descriptor(&heap.heap, index), typed));
         }

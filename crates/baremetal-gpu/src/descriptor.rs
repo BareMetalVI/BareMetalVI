@@ -535,21 +535,23 @@ pub(crate) enum View {
     Placed(bool, [u32; 14], [u32; 16]),
 }
 
-pub(crate) type Record = [u8; 16];
+pub(crate) type Record = [u8; 12];
 pub(crate) type PlacedShape = (bool, [u32; 14], [u32; 16]);
 
-/// Every distinct view in use; a descriptor holds a 16-byte record (`[u32; 4]`),
-/// which fits inside both 32-byte view slots and 16-byte sampler slots so titles
-/// copying descriptors as bytes preserve it.
+/// Every distinct view in use; a descriptor holds a 12-byte record (`[u32; 3]`),
+/// which fits inside both 32-byte view slots and 16-byte sampler slots without
+/// touching dword 3, so titles copying descriptors as bytes preserve it.
 ///
-/// - `VIEW_TAG` (`[tag, index, generation, 0]`): `Shader`, `Unordered`, `Sampler`,
-///   `ConsoleSampler`. A view of a resource lives as long as the resource: when
-///   the title releases it, its entries are freed for reuse under a new generation.
-/// - `CBV_TAG` (`[tag, addr_lo, addr_hi, size]`): `View::Constant`, stored inline
-///   in the 16-byte record with no table entry and no `VIEWS` lock.
-/// - `PLACED_TAG` (`[tag, shape_index, addr_lo, addr_hi]`): `View::Placed`,
-///   interned by its immutable shape (`d[10] = d[11] = 0`) with the address kept
-///   inline in the record.
+/// - `VIEW_TAG` (`[tag, index, generation]`): `Shader`, `Unordered`, `Sampler`,
+///   `ConsoleSampler`, and >48-bit fallback views. A view of a resource lives as
+///   long as the resource: when the title releases it, its entries are freed for
+///   reuse under a new generation.
+/// - `CBV_TAG_16` (`[tag | (addr_hi16 << 16), addr_lo, size]`): 48-bit
+///   `View::Constant`, stored inline in the 12-byte record with no table entry
+///   and no `VIEWS` lock.
+/// - `PLACED_TAG_16` (`[tag | (addr_hi16 << 16), addr_lo, shape_index]`):
+///   48-bit `View::Placed`, interned by its immutable shape (`d[10] = d[11] = 0`)
+///   with the address kept inline in the record.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -571,12 +573,12 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     placed_index: std::collections::BTreeMap::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
-const CBV_TAG: u32 = u32::from_le_bytes(*b"vCBV");
-const PLACED_TAG: u32 = u32::from_le_bytes(*b"vPLC");
+const CBV_TAG_16: u16 = u16::from_le_bytes(*b"vC");
+const PLACED_TAG_16: u16 = u16::from_le_bytes(*b"vP");
 
 #[cfg(target_os = "macos")]
 pub(crate) fn is_view_record(record: Record) -> bool {
-    matches!(&record[..4], b"vVIE" | b"vCBV" | b"vPLC")
+    &record[..4] == b"vVIE" || matches!(&record[..2], b"vC" | b"vP")
 }
 
 impl View {
@@ -621,11 +623,15 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
-    let words: [u32; 4] = match view {
-        View::Constant(address, size) => {
-            [CBV_TAG, address as u32, (address >> 32) as u32, size]
+    let words: [u32; 3] = match view {
+        View::Constant(address, size) if address >> 48 == 0 => {
+            [
+                u32::from(CBV_TAG_16) | (((address >> 32) as u32) << 16),
+                address as u32,
+                size,
+            ]
         }
-        View::Placed(unordered, resource, mut desc) => {
+        View::Placed(unordered, resource, mut desc) if desc[11] >> 16 == 0 => {
             let (addr_lo, addr_hi) = (desc[10], desc[11]);
             (desc[10], desc[11]) = (0, 0);
             let shape = (unordered, resource, desc);
@@ -639,7 +645,7 @@ pub(crate) fn record(handle: u64, view: View) {
                     i
                 }
             };
-            [PLACED_TAG, shape_idx, addr_lo, addr_hi]
+            [u32::from(PLACED_TAG_16) | (addr_hi << 16), addr_lo, shape_idx]
         }
         view => {
             let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -664,16 +670,16 @@ pub(crate) fn record(handle: u64, view: View) {
                 }
             };
             let generation = views.list[i as usize].1;
-            [VIEW_TAG, i, generation, 0]
+            [VIEW_TAG, i, generation]
         }
     };
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+    // SAFETY: the handle is a descriptor slot, at least 12 bytes.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
     {
-        let mut record = [0u8; 16];
+        let mut record = [0u8; 12];
         for (n, word) in words.iter().enumerate() {
             record[n * 4..][..4].copy_from_slice(&word.to_ne_bytes());
         }
@@ -718,7 +724,7 @@ pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize, &[PlacedShape]
     f(&views.list, views.free.len(), &views.placed_shapes)
 }
 
-fn record_words(record: Record) -> [u32; 4] {
+fn record_words(record: Record) -> [u32; 3] {
     std::array::from_fn(|n| {
         u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
     })
@@ -726,40 +732,52 @@ fn record_words(record: Record) -> [u32; 4] {
 
 fn decode_inline_cbv(record: Record) -> Option<View> {
     let w = record_words(record);
-    (w[0] == CBV_TAG).then(|| View::Constant(u64::from(w[1]) | u64::from(w[2]) << 32, w[3]))
+    (w[0] as u16 == CBV_TAG_16).then(|| {
+        View::Constant(
+            u64::from(w[1]) | (u64::from(w[0] >> 16) << 32),
+            w[2],
+        )
+    })
 }
 
 /// The view of `words` (`[tag, ..]`) if it is current.
 #[cfg(windows)]
-pub(super) fn view_from_words(words: [u32; 4]) -> Option<View> {
-    match words[0] {
-        CBV_TAG => Some(View::Constant(u64::from(words[1]) | u64::from(words[2]) << 32, words[3])),
-        PLACED_TAG => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let &(unordered, resource, mut desc) = views.placed_shapes.get(words[1] as usize)?;
-            (desc[10], desc[11]) = (words[2], words[3]);
-            Some(View::Placed(unordered, resource, desc))
-        }
-        VIEW_TAG => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(words[1] as usize)?;
-            (*current == words[2]).then(|| view.clone())
-        }
-        _ => None,
+pub(super) fn view_from_words(words: [u32; 3]) -> Option<View> {
+    if words[0] == VIEW_TAG {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let (view, current) = views.list.get(words[1] as usize)?;
+        (*current == words[2]).then(|| view.clone())
+    } else if words[0] as u16 == CBV_TAG_16 {
+        Some(View::Constant(
+            u64::from(words[1]) | (u64::from(words[0] >> 16) << 32),
+            words[2],
+        ))
+    } else if words[0] as u16 == PLACED_TAG_16 {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let &(unordered, resource, mut desc) = views.placed_shapes.get(words[2] as usize)?;
+        (desc[10], desc[11]) = (words[1], words[0] >> 16);
+        Some(View::Placed(unordered, resource, desc))
+    } else {
+        None
     }
 }
 
 /// For each record (`[tag, ..]`): whether it names a view that is current (one lock for them all).
 #[cfg(windows)]
-fn views_current(records: &[[u32; 4]]) -> Vec<bool> {
+fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     records
         .iter()
-        .map(|&[tag, w1, w2, _]| match tag {
-            CBV_TAG => true,
-            PLACED_TAG => (w1 as usize) < views.placed_shapes.len(),
-            VIEW_TAG => views.list.get(w1 as usize).is_some_and(|(_, current)| *current == w2),
-            _ => false,
+        .map(|&[w0, w1, w2]| {
+            if w0 == VIEW_TAG {
+                views.list.get(w1 as usize).is_some_and(|(_, current)| *current == w2)
+            } else if w0 as u16 == CBV_TAG_16 {
+                true
+            } else if w0 as u16 == PLACED_TAG_16 {
+                (w2 as usize) < views.placed_shapes.len()
+            } else {
+                false
+            }
         })
         .collect()
 }
@@ -796,7 +814,7 @@ pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordError {
-    /// Sixteen zero bytes.
+    /// Twelve zero bytes.
     Empty,
     /// Not a view record.
     Foreign,
@@ -819,30 +837,29 @@ thread_local! {
 impl ViewRecords {
     /// The view `record` names, if it is current.
     pub(crate) fn get(&self, record: Record) -> Result<std::borrow::Cow<'_, View>, RecordError> {
-        let [tag, w1, w2, w3] = record_words(record);
-        match tag {
-            CBV_TAG => Ok(std::borrow::Cow::Owned(View::Constant(
-                u64::from(w1) | u64::from(w2) << 32,
-                w3,
-            ))),
-            PLACED_TAG => {
-                let &(unordered, resource, mut desc) =
-                    self.0.placed_shapes.get(w1 as usize).ok_or(RecordError::Stale)?;
-                (desc[10], desc[11]) = (w2, w3);
-                Ok(std::borrow::Cow::Owned(View::Placed(unordered, resource, desc)))
+        let [w0, w1, w2] = record_words(record);
+        if w0 == VIEW_TAG {
+            let (view, current) = self.0.list.get(w1 as usize).ok_or(RecordError::Stale)?;
+            if *current != w2 {
+                return Err(RecordError::Stale);
             }
-            VIEW_TAG => {
-                let (view, current) = self.0.list.get(w1 as usize).ok_or(RecordError::Stale)?;
-                if *current != w2 {
-                    return Err(RecordError::Stale);
-                }
-                Ok(std::borrow::Cow::Borrowed(view))
-            }
-            _ => Err(if record == [0; 16] {
+            Ok(std::borrow::Cow::Borrowed(view))
+        } else if w0 as u16 == CBV_TAG_16 {
+            Ok(std::borrow::Cow::Owned(View::Constant(
+                u64::from(w1) | (u64::from(w0 >> 16) << 32),
+                w2,
+            )))
+        } else if w0 as u16 == PLACED_TAG_16 {
+            let &(unordered, resource, mut desc) =
+                self.0.placed_shapes.get(w2 as usize).ok_or(RecordError::Stale)?;
+            (desc[10], desc[11]) = (w1, w0 >> 16);
+            Ok(std::borrow::Cow::Owned(View::Placed(unordered, resource, desc)))
+        } else {
+            Err(if record == [0; 12] {
                 RecordError::Empty
             } else {
                 RecordError::Foreign
-            }),
+            })
         }
     }
 }
@@ -1390,8 +1407,8 @@ pub(crate) mod tests {
         // The same view twice is one entry.
         create_srv(null, null, std::ptr::null(), s2);
         // SAFETY: both slots are in `heap`.
-        assert_eq!(unsafe { *(s1 as *const [u32; 4]) }, unsafe {
-            *(s2 as *const [u32; 4])
+        assert_eq!(unsafe { *(s1 as *const [u32; 3]) }, unsafe {
+            *(s2 as *const [u32; 3])
         });
         // Two ranges of one into one range of two.
         let (dst, dst_n, src, src_n) = ([s2], [2u32], [s0, s1], [1u32, 1]);
@@ -1426,7 +1443,7 @@ pub(crate) mod tests {
         create_srv(null, resource, std::ptr::null(), b);
         assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
         // SAFETY: both slots are in `slots`.
-        let (old, new) = unsafe { (*(a as *const [u32; 4]), *(b as *const [u32; 4])) };
+        let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
     }
 
@@ -1537,26 +1554,40 @@ pub(crate) mod tests {
 
         let cbvs = [
             (0x1_0000_1000u64, 256u32),
-            (0x7fff_dead_beef_0000u64, 4096u32),
+            (0x0000_7fff_dead_beefu64, 4096u32),
             (0u64, 64u32),
         ];
         for (i, &(addr, size)) in cbvs.iter().enumerate() {
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0xdead_0000 | i as u32 };
             create_cbv(null, &[addr as u32, (addr >> 32) as u32, size, 0], at(i));
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            assert_eq!(
+                unsafe { *((at(i) + 12) as *const u32) },
+                0xdead_0000 | i as u32,
+                "create_cbv must not touch dword 3"
+            );
         }
 
         {
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(
-                views.list.iter().filter(|(v, _)| matches!(v, View::Constant(..))).count(),
+                views
+                    .list
+                    .iter()
+                    .filter(|(v, _)| matches!(v, View::Constant(a, s) if cbvs.contains(&(*a, *s))))
+                    .count(),
                 0,
-                "CBVs must not be stored in VIEWS.list"
+                "48-bit CBVs must not be stored in VIEWS.list"
             );
         }
 
         let locks_before = VIEW_LOCKS.with(std::cell::Cell::get);
         for (i, &(addr, size)) in cbvs.iter().enumerate() {
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0x3000_dead };
             assert_eq!(view(at(i)), Some(View::Constant(addr, size)));
-            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`, and `Record` is `[u8; 16]`.
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`, and `Record` is `[u8; 12]`.
             let rec = unsafe { *(at(i) as *const Record) };
             assert_eq!(view_record(rec), Some(View::Constant(addr, size)));
             #[cfg(target_os = "macos")]
@@ -1591,15 +1622,23 @@ pub(crate) mod tests {
         for (i, &addr) in addrs.iter().enumerate() {
             let mut d = desc;
             (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0xbeef_0000 | i as u32 };
             create_placed_srv(null, &res, &d, at(i));
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            assert_eq!(
+                unsafe { *((at(i) + 12) as *const u32) },
+                0xbeef_0000 | i as u32,
+                "create_placed_srv must not touch dword 3"
+            );
         }
 
         {
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(
-                views.list.iter().filter(|(v, _)| matches!(v, View::Placed(..))).count(),
+                views.list.iter().filter(|(v, _)| matches!(v, View::Placed(_, r, _) if *r == res)).count(),
                 0,
-                "placed views must not be stored in VIEWS.list"
+                "48-bit placed views must not be stored in VIEWS.list"
             );
             assert_eq!(
                 views.placed_shapes.iter().filter(|(_, r, _)| *r == res).count(),
@@ -1611,6 +1650,8 @@ pub(crate) mod tests {
         for (i, &addr) in addrs.iter().enumerate() {
             let mut want = desc;
             (want[10], want[11]) = (addr as u32, (addr >> 32) as u32);
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0x3000_dead };
             assert_eq!(view(at(i)), Some(View::Placed(false, res, want)));
         }
 
@@ -1626,6 +1667,28 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(view(at(4)), Some(View::Placed(true, res, d_uav)));
+        heap[0] = 0;
+    }
+
+    #[test]
+    fn non_48_bit_addresses_fall_back_to_view_table() {
+        let null = std::ptr::null();
+        let mut heap = vec![0u64; 2 * 8];
+        let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
+
+        let addr = 0x7fff_dead_beef_0000u64;
+        create_cbv(null, &[addr as u32, (addr >> 32) as u32, 4096, 0], at(0));
+        assert_eq!(view(at(0)), Some(View::Constant(addr, 4096)));
+
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        res[4] = 0xcafe_babe;
+        let mut desc = [0u32; 16];
+        desc[0] = 28;
+        desc[1] = 1;
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        create_placed_srv(null, &res, &desc, at(1));
+        assert_eq!(view(at(1)), Some(View::Placed(false, res, desc)));
         heap[0] = 0;
     }
 }

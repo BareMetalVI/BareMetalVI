@@ -13,7 +13,7 @@ use baremetal_backend::resources::{
 };
 
 /// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
-type PendingMirror = ([u8; 16], u64, u64);
+type PendingMirror = ([u8; 12], u64, u64);
 
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
