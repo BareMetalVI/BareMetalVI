@@ -68,6 +68,74 @@ build_tools() {
     printf '%s\n' "${CFLAGS[@]}"
     if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
   } | shasum -a 256 | awk '{print $1}')
+  configure_l7_options
+}
+
+# L7 opt-in lift options: fixed preferred image base for the main exe, PGO (generate or .profdata),
+# and a linker symbol order file (whose hot units also compile with full scheduling). All options key
+# into compiler_key by value/content hash (never by path) so #832 store mode and plain mode stay exact.
+configure_l7_options() {
+  L7_FIXED_BASE=0
+  if [[ ${BAREMETAL_LIFT_FIXED_BASE:-0} == 1 ]]; then L7_FIXED_BASE=1; fi
+  L7_PGO_MODE=off
+  L7_PGO_PATH=""
+  L7_PGO_SHA=""
+  local pgo=${BAREMETAL_LIFT_PGO:-}
+  if [[ -n $pgo && $pgo != 0 && $pgo != off ]]; then
+    if [[ $pgo == generate ]]; then
+      L7_PGO_MODE=generate
+    else
+      [[ -f $pgo && -r $pgo ]] || { echo "BAREMETAL_LIFT_PGO must be 'generate' or a readable .profdata file: $pgo" >&2; exit 2; }
+      L7_PGO_MODE=use
+      L7_PGO_PATH=$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$pgo")
+      L7_PGO_SHA=$(shasum -a 256 "$L7_PGO_PATH" | awk '{print $1}')
+    fi
+  fi
+  L7_ORDER_PATH=""
+  L7_ORDER_SHA=""
+  local order=${BAREMETAL_LIFT_ORDER_FILE:-}
+  if [[ -n $order ]]; then
+    [[ -f $order && -r $order ]] || { echo "BAREMETAL_LIFT_ORDER_FILE must be a readable file: $order" >&2; exit 2; }
+    L7_ORDER_PATH=$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$order")
+    L7_ORDER_SHA=$(shasum -a 256 "$L7_ORDER_PATH" | awk '{print $1}')
+  fi
+  CFLAGS_HOT=()
+  local skip=0 flag
+  for flag in "${CFLAGS[@]}"; do
+    if (( skip )); then skip=0; continue; fi
+    if [[ $flag == -mllvm ]]; then skip=1; continue; fi
+    CFLAGS_HOT+=("$flag")
+  done
+  if [[ $L7_FIXED_BASE == 1 || $L7_PGO_MODE != off || -n $L7_ORDER_PATH ]]; then
+    compiler_key=$({
+      printf '%s\n' "$compiler_key"
+      if [[ $L7_FIXED_BASE == 1 ]]; then printf 'fixed-base=1\n'; fi
+      if [[ $L7_PGO_MODE == generate ]]; then printf 'pgo=generate\n'; fi
+      if [[ $L7_PGO_MODE == use ]]; then printf 'pgo-use=%s\n' "$L7_PGO_SHA"; fi
+      if [[ -n $L7_ORDER_PATH ]]; then printf 'order=%s\n' "$L7_ORDER_SHA"; fi
+    } | shasum -a 256 | awk '{print $1}')
+  fi
+}
+
+# Prints newline-separated basenames of tu_*.c files in <dir> that define any symbol in $L7_ORDER_PATH.
+l7_hot_units() { # <dir>
+  python3 - "$1" "$L7_ORDER_PATH" <<'HOT'
+import re, sys
+from pathlib import Path
+
+d, order = Path(sys.argv[1]), Path(sys.argv[2])
+syms = set()
+for line in order.read_text(errors='ignore').splitlines():
+    tok = line.split('#', 1)[0].strip()
+    if tok:
+        syms.add(tok.lstrip('_'))
+if not syms:
+    sys.exit(0)
+pat = re.compile(r'^void (f_[0-9a-fA-F]+)\(Cpu \*c\)', re.M)
+for c in sorted(d.glob('tu_*.c')):
+    if any(m.group(1) in syms for m in pat.finditer(c.read_text(errors='ignore'))):
+        print(c.name)
+HOT
 }
 
 # Match lift_input's code patches to the current launcher switches. The patched
@@ -339,34 +407,60 @@ cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
 clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
 log "compile with $JOBS jobs"
-export CF="${CFLAGS[*]}"
+export CF="${CFLAGS[*]}" CF_HOT="${CFLAGS_HOT[*]}" L7_PGO_MODE L7_PGO_PATH
 # A changed compiler invalidates the objects, including after an interrupted
 # rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
 reuse=false
 if [[ -f "$LIFT/.compiler" && $(cat "$LIFT/.compiler") == "$compiler_key" ]]; then reuse=true; fi
 if ! $reuse; then rm -f "$LIFT/.compiler"; fi
 {
-  for stem in "${stems[@]}"; do
+  for i in "${!stems[@]}"; do
+    stem=${stems[i]}
+    pe=${inputs[i]}
     dir="$LIFT/$stem"
+    fixed_stem=0
+    if [[ $L7_FIXED_BASE == 1 && $pe == "$LIFT/input/"* ]]; then fixed_stem=1; fi
+    hot_list=""
+    if [[ -n $L7_ORDER_PATH ]]; then hot_list=$'\n'"$(l7_hot_units "$dir")"$'\n'; fi
     for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
       o=${c%.c}.o
       if ! $reuse || [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
-        printf '%s\0' "$c"
+        base_c=$(basename "$c")
+        tag=base
+        if [[ $fixed_stem == 1 && $base_c != rt_unit.c ]]; then tag=fixed; fi
+        if [[ -n $hot_list && $hot_list == *$'\n'"$base_c"$'\n'* ]]; then tag="${tag}+hot"; fi
+        printf '%s\0%s\0' "$tag" "$c"
       fi
     done
   done
-} | xargs -0 -P "$JOBS" -n 1 sh -c '
-  [ "$#" -gt 0 ] || exit 0
-  clang $CF -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
-    { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
+} | xargs -0 -P "$JOBS" -n 2 sh -c '
+  [ "$#" -eq 2 ] || exit 0
+  tag=$1; src=$2
+  case "$tag" in
+    *hot*) set -- $CF_HOT ;;
+    *) set -- $CF ;;
+  esac
+  case "$tag" in
+    *fixed*) set -- "$@" -DRT_FIXED_BASE ;;
+  esac
+  if [ "$L7_PGO_MODE" = generate ]; then
+    set -- "$@" -fprofile-instr-generate
+  elif [ "$L7_PGO_MODE" = use ]; then
+    set -- "$@" "-fprofile-instr-use=$L7_PGO_PATH" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+  fi
+  clang "$@" -I "$(dirname "$src")" -c "$src" -o "${src%.c}.o" ||
+    { rm -f "${src%.c}.o"; echo "COMPILE FAILED $src" >&2; exit 255; }
 ' sh
 
+link_flags=()
+if [[ $L7_PGO_MODE == generate ]]; then link_flags+=(-fprofile-instr-generate); fi
+if [[ -n $L7_ORDER_PATH ]]; then link_flags+=(-Wl,-order_file,"$L7_ORDER_PATH"); fi
 for stem in "${stems[@]}"; do
   dir="$LIFT/$stem"
   objects=()
   for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do objects+=("${c%.c}.o"); done
   log "link $stem"
-  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
+  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup ${link_flags[@]+"${link_flags[@]}"} "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
 printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 mv -f "$stamp" "$LIFT/.inputs"
