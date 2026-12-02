@@ -6588,6 +6588,84 @@ mod render_target_tests {
     }
 
     #[test]
+    fn pass_timing_preserves_colour_and_depth_across_render_passes() {
+        let Ok(mut untimed) = Metal::new() else {
+            crate::msc::skip_or_fail("there is no Metal device");
+            return;
+        };
+        untimed.pass_timing = None;
+        let untimed = untimed.with_passes_per_buffer(0);
+        let timed = Metal::new().unwrap().with_pass_timing().with_passes_per_buffer(0);
+        let Some(timing) = &timed.pass_timing else {
+            crate::msc::skip_or_fail("the GPU cannot sample timestamps at stage boundaries");
+            return;
+        };
+
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let render = |metal: &Metal| {
+            let mut colour = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+            colour.render_target = true;
+            let target = metal.create_texture(&colour).unwrap();
+            let mut depth = TextureDesc::d2(Format::D32Float, 16, 16);
+            depth.render_target = true;
+            let depth = metal.create_texture(&depth).unwrap();
+            let pipeline = green_pipeline(metal, true, Some(MTLCompareFunction::Less));
+            let viewport = |x| DrawState {
+                viewport: Some(Viewport {
+                    x, y: 0.0, width: 4.0, height: 16.0, min_depth: 0.0, max_depth: 1.0,
+                }),
+                ..Default::default()
+            };
+            let left_draws = [(&pipeline, viewport(0.0))];
+            let right_draws = [(&pipeline, viewport(12.0))];
+
+            let mut first = triangle_pass(
+                &target, Some(&depth),
+                Some([0.0, 0.0, 1.0, 1.0]), &left_draws
+            );
+            first.depth.as_mut().unwrap().clear = Some(0.75);
+
+            let mut second = triangle_pass(
+                &target, Some(&depth), None, &right_draws
+            );
+            second.depth.as_mut().unwrap().clear = None;
+
+            let passes = [
+                Pass::Render(first),
+                Pass::Render(second),
+            ];
+            let queue = metal.create_queue().unwrap();
+            let fence = metal.create_fence(0).unwrap();
+            metal.submit_passes(&queue, &PassSubmission {
+                passes: &passes, waits: &[], signals: &[(&fence, 1)],
+            }).unwrap();
+            assert!(metal.wait(&fence, 1, 5000), "render passes did not complete");
+            let mut pixels = [0; 16 * 16 * 4];
+            metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
+            pixels
+        };
+        let expected = render(&untimed);
+        assert_eq!(render(&timed), expected, "sampling changed the render output");
+        for row in expected.as_chunks::<64>().0 {
+            for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                let expected = if (4..12).contains(&x) { [0, 0, 255, 255] } else { [0, 255, 0, 255] };
+                assert_eq!(*pixel, expected, "unexpected colour in column {x}");
+            }
+        }
+
+        // The fence can signal before the completion handler reports the samples.
+        let start = std::time::Instant::now();
+        let render_samples = loop {
+            let (keys, buffers) = timing.snapshot();
+            if buffers > 0 || start.elapsed() >= std::time::Duration::from_secs(5) {
+                break keys.iter().filter(|(key, _, _)| key.starts_with("render ")).map(|(_, count, _)| count).sum::<u64>();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(render_samples, 2, "both render passes must have been timed");
+    }
+
+    #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
         let metal = Metal::new().expect("Metal device");
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
