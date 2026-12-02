@@ -2,6 +2,8 @@
 //! Allocation ownership, residency, and Metal objects stay on the submit thread.
 use super::*;
 
+pub(super) const MIN_PARALLEL: usize = 4096;
+
 impl Heap {
     pub fn argument_allocation(&self, index: usize) -> Option<usize> {
         self.entry_resource(index)
@@ -73,12 +75,13 @@ impl Metal {
     }
 
     pub(super) fn write_raw_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
-        const MIN_PARALLEL: usize = 4096;
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if entries.len() < MIN_PARALLEL
-            || workers == 1
             || !heap.fast_buffers
             || heap.dense.is_none()
+            || *WORKERS
+                .get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(6)))
+                == 1
         {
             for e in entries {
                 self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
@@ -86,6 +89,7 @@ impl Metal {
             return;
         }
 
+        let workers = *WORKERS.get().expect("parallel worker count");
         assert_eq!(heap.kind, HeapKind::Resource);
         assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
