@@ -252,6 +252,13 @@ struct State {
     /// Frames the title released and their peak since the last log line.
     released: u64,
     peak: f32,
+    /// Frames the device asked for while the title had started feeding it
+    /// but the queue was empty (played as silence: a dropout), and the
+    /// device callbacks that hit one, since the last log line.
+    missing: u64,
+    dry: u64,
+    /// The title has released frames at least once.
+    fed: bool,
     logged: Instant,
     wav: Option<Wav>,
 }
@@ -278,6 +285,9 @@ impl Shared {
                 position: 0,
                 released: 0,
                 peak: 0.0,
+                missing: 0,
+                dry: 0,
+                fed: false,
                 logged: Instant::now(),
                 wav: baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p)),
             }),
@@ -332,6 +342,7 @@ impl Shared {
     pub fn push(&self, stereo: &[f32]) {
         let mut state = lock(&self.state);
         state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
+        state.fed |= !stereo.is_empty();
         state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
         state.ring.push(stereo);
     }
@@ -369,7 +380,11 @@ impl Shared {
             return None;
         }
         let frames = out.len() / DEVICE_CHANNELS;
-        state.ring.pull(out);
+        let real = state.ring.pull(out);
+        if state.fed && real < frames {
+            state.missing += (frames - real) as u64;
+            state.dry += 1;
+        }
         state.position += frames as u64;
         if let Some(wav) = &mut state.wav {
             let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -383,10 +398,13 @@ impl Shared {
                     frames = state.released,
                     peak = state.peak,
                     padding = state.ring.frames(),
+                    missing = state.missing,
+                    dry = state.dry,
                     "WASAPI: render client released frames in the last second"
                 );
             }
             (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
+            (state.missing, state.dry) = (0, 0);
             if let Some(wav) = &mut state.wav {
                 let _ = wav.header();
             }
@@ -1224,6 +1242,31 @@ mod tests {
         let mut out = vec![1.0; 2 * 100];
         shared.render(&mut out);
         assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_dry_queue_after_the_title_started_feeding_counts_as_a_dropout() {
+        let shared = Shared::new(STEREO_F32, 960, 480);
+        {
+            let mut state = lock(&shared.state);
+            state.running = true;
+            state.event = 7;
+        }
+        // Before the title feeds anything, silence is not a dropout.
+        let mut out = vec![0.0; 2 * 240];
+        shared.render(&mut out);
+        {
+            let state = lock(&shared.state);
+            assert_eq!((state.missing, state.dry), (0, 0));
+        }
+        // 300 real frames, then the device asks for 240 twice: 180 missing.
+        write(&shared, &vec![0.25; 2 * 300]);
+        for _ in 0..2 {
+            let mut out = vec![0.0; 2 * 240];
+            shared.render(&mut out);
+        }
+        let state = lock(&shared.state);
+        assert_eq!((state.missing, state.dry), (180, 1));
     }
 
     /// The spatial stream's loop, on a clock of microseconds: the device takes
