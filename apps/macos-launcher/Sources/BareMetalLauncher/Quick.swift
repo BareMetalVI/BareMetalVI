@@ -158,7 +158,7 @@ enum QuickHelp {
         explanation: "Experimental: lighter skips the top level of textures 1024 wide or more; lightest also the next at 4096.",
         switchNames: ["BAREMETAL_TEXTURE_DROP_TOP_MIP"])
     static let hdr = QuickRow(title: "HDR", symbol: "sun.max",
-        explanation: "Experimental: the title outputs HDR when the game window's screen can show it (#951).",
+        explanation: "Experimental: the title outputs HDR when the game window's screen can show it and HDR is on in the game's own display settings (#951).",
         switchNames: ["BAREMETAL_REPORT_HDR"])
     /// What the main screen can show, for the HDR line: `headroom` is its
     /// `maximumPotentialExtendedDynamicRangeColorComponentValue` (1.0 shows no HDR).
