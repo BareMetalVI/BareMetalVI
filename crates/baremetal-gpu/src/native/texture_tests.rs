@@ -4450,6 +4450,11 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     t.host.release_resource(sb_key);
     let (after_release, _) = crate::native::packet_prep::bake::test_scan(&mut t, &list, 1);
     assert_eq!(after_release, [40, 41, 42]);
+    let refreshed = crate::native::packet_prep::bake::test_write_between_bake_capture_and_apply(
+        &mut t, list, || pool.write(0x10010, &43u32.to_le_bytes()),
+    );
+    assert_eq!(refreshed, [41, 42, 43], "locked retry reads the new candidate");
+
 
     glue::resource_released(texture);
     for key in [sb_key, big] {

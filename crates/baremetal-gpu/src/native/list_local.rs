@@ -743,7 +743,8 @@ impl FastState<Metal> {
 
     pub(super) fn visit_bake_draws(
         &self,
-        scan: &mut super::textures::bake::ReadScan,
+        draws: &mut super::textures::bake::ReadScan,
+        dispatches: &mut super::textures::bake::ReadScan,
         reads: &impl super::textures::bake::ReadViews,
     ) {
         use super::textures::bake::{HeapRead, ReadRoot};
@@ -753,11 +754,19 @@ impl FastState<Metal> {
             let heap = self.heaps[index as usize].inner.as_deref().unwrap();
             (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| HeapRead::new(heap))
         };
-        for &index in &self.bake_draws {
-            let FastCmd::Draw { binding: Some(binding), scalars, tables, heaps: (Some(h), _), .. } =
-                &self.cmds[index].2 else { continue };
+        let mut draw_indices = self.bake_draws.iter().copied().peekable();
+        for (index, (_, _, cmd)) in self.cmds.iter().enumerate() {
+            let (scan, binding, scalars, tables, h) = match cmd {
+                FastCmd::Draw { binding: Some(binding), scalars, tables, heaps: (Some(h), _), .. }
+                    if draw_indices.next_if_eq(&index).is_some() =>
+                    (&mut *draws, &**binding.owned.inner.as_ref().unwrap(), scalars, tables, h),
+                FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h), _), .. } => {
+                    let Some(binding) = &pso.inner.as_deref().unwrap().binding else { continue };
+                    (&mut *dispatches, binding, scalars, tables, h)
+                }
+                _ => continue,
+            };
             let Some(h) = heap(*h) else { continue };
-            let binding = binding.owned.inner.as_deref().unwrap();
             let roots = (0..scalars.len().max(tables.len())).filter_map(|slot| {
                 let root = match tables.get(slot).copied().flatten() {
                     Some((table, index)) => ReadRoot::Table(heap(table)?, index),

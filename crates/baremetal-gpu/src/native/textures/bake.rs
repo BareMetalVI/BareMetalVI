@@ -720,12 +720,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
-        if record_sources() && !list.may_bake {
-            return;
-        }
         for cmd in &list.cmds {
             match cmd {
-                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
+                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } if !record_sources() || list.may_bake => {
                     self.visit_draw(
                         title,
                         b,
