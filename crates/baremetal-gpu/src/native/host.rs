@@ -364,6 +364,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
+    /// #533: pool-backed blocks held from the title's allocator until the fence of their release
+    /// (`BAREMETAL_HOLD_UNTIL_FENCE`), in their own fence-ordered queue
+    /// ([`hold_until_fence::FenceHolds`]) so a title-lock drop that reclaims memory pays one
+    /// fence check, not a walk of every held block. Declared before [`Self::held_memory`], whose
+    /// `Drop` frees what it can first.
+    #[cfg(target_os = "macos")]
+    fence_holds: RefCell<super::hold_until_fence::FenceHolds>,
     /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
     /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
     /// before [`HeldMemories::drop`] frees any backing memory.
@@ -797,6 +804,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            fence_holds: RefCell::default(),
             #[cfg(target_os = "macos")]
             held_memory: RefCell::default(),
             #[cfg(target_os = "macos")]
@@ -2665,6 +2674,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             None
         };
+        if waits.is_empty() {
+            // #533: a pool-backed block with no wrap of its own waits in its own fence-ordered
+            // queue, where the front's fence decides for everything: the walk of every held
+            // block this queue used to join cost the first A/B of this change (PR #836) about
+            // 39% of a world frame. A block with overlapping wraps keeps the `HeldMemory` path,
+            // whose `pool_mark` makes the same fence part of its wait.
+            return match pool_mark {
+                Some(mark) if !self.backend.work_done(mark) => {
+                    self.fence_holds.borrow_mut().push(raw, mark);
+                    None
+                }
+                _ => Some(raw),
+            };
+        }
         let entry = HeldMemory { memory: raw, waits, pool_mark };
         if entry.is_ready(&self.backend) {
             return Some(entry.memory);
@@ -2679,11 +2702,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn take_ready_memory(&self) -> Vec<crate::resource::RawMemory> {
         self.refresh_pending_own();
+        // #533: the pool holds first, decided by the front's fence alone; only a wrap-carrying
+        // block remains for the per-entry scan below.
+        let mut ready = self
+            .fence_holds
+            .borrow_mut()
+            .take_ready(|mark| self.backend.work_done(mark));
         let mut held = self.held_memory.borrow_mut();
         if held.0.is_empty() {
-            return Vec::new();
+            return ready;
         }
-        let mut ready = Vec::new();
         let mut keep = Vec::with_capacity(held.0.len());
         for entry in held.0.drain(..) {
             if entry.is_ready(&self.backend) {
