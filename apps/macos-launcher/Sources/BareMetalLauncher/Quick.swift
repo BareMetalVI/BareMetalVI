@@ -35,6 +35,41 @@ struct QuickSettings: Codable, Equatable {
         var id: String { rawValue }
         var title: String { self == .standard ? "Standard" : "Lean (16 GB)" }
     }
+    /// The upscaler the title picks. The lift bakes the choice into the lifted code
+    /// (tools/macos/lift-all.sh), so a run must use the value its lift was made with (#952).
+    enum Upscaler: String, Codable, CaseIterable, Identifiable {
+        case lift, titleOwn = "6", fidelityFX = "7", metalFX = "9"
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .lift: "Lift default"
+            case .titleOwn: "Title's own"
+            case .fidelityFX: "FidelityFX"
+            case .metalFX: "MetalFX (experimental)"
+            }
+        }
+        /// The `BAREMETAL_UPSCALER` value; nil leaves lift-all.sh's default (6).
+        var value: String? { self == .lift ? nil : rawValue }
+    }
+    /// How much of large textures the host keeps (`BAREMETAL_TEXTURE_DROP_TOP_MIP`).
+    enum TextureDetail: String, Codable, CaseIterable, Identifiable {
+        case full, lighter, lightest
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .full: "Full"
+            case .lighter: "Lighter"
+            case .lightest: "Lightest"
+            }
+        }
+        var value: String? {
+            switch self {
+            case .full: nil
+            case .lighter: "1"
+            case .lightest: "2"
+            }
+        }
+    }
     enum WindowMode: String, Codable, CaseIterable, Identifiable {
         case windowed, fullscreen
         var id: String { rawValue }
@@ -47,6 +82,8 @@ struct QuickSettings: Codable, Equatable {
     var mute = false
     var hud = false
     var memory = Memory.standard
+    var upscaler = Upscaler.lift
+    var textureDetail = TextureDetail.full
     var windowMode = WindowMode.windowed
 
     /// The switches these settings set (the console is a flag, set elsewhere).
@@ -64,6 +101,8 @@ struct QuickSettings: Codable, Equatable {
             result["BAREMETAL_METAL_TEXTURE_BUDGET_MB"] = "3072"
             result["BAREMETAL_COLD_HEAP_EVICT"] = "1"
         }
+        if let value = upscaler.value { result["BAREMETAL_UPSCALER"] = value }
+        if let value = textureDetail.value { result["BAREMETAL_TEXTURE_DROP_TOP_MIP"] = value }
         return result
     }
 
@@ -78,6 +117,8 @@ struct QuickSettings: Codable, Equatable {
         mute = try c.decodeIfPresent(Bool.self, forKey: .mute) ?? d.mute
         hud = try c.decodeIfPresent(Bool.self, forKey: .hud) ?? d.hud
         memory = try c.decodeIfPresent(Memory.self, forKey: .memory) ?? d.memory
+        upscaler = try c.decodeIfPresent(Upscaler.self, forKey: .upscaler) ?? d.upscaler
+        textureDetail = try c.decodeIfPresent(TextureDetail.self, forKey: .textureDetail) ?? d.textureDetail
         windowMode = try c.decodeIfPresent(WindowMode.self, forKey: .windowMode) ?? d.windowMode
     }
 }
@@ -92,7 +133,7 @@ struct QuickRow {
 
 enum QuickHelp {
     static let quality = QuickRow(title: "Graphics", symbol: "photo.on.rectangle",
-        explanation: "Render at full scale (#680). The lift bakes in the upscaler (tools/macos/lift-all.sh).",
+        explanation: "Output size. The title renders at full scale (#680); the upscaler is the next line.",
         switchNames: ["BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE"])
     static let rayTracing = QuickRow(title: "Ray tracing", symbol: "rays",
         explanation: "Experimental: runs the title's structure builder. The ambient light turns off and shaders are translated again.",
@@ -107,6 +148,12 @@ enum QuickHelp {
     static let memory = QuickRow(title: "Memory", symbol: "memorychip",
         explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
         switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
+    static let upscaler = QuickRow(title: "Upscaler", symbol: "arrow.up.left.and.arrow.down.right",
+        explanation: "Baked into the lift: a change takes effect when this checkout is built again. MetalFX is Series S only (#828).",
+        switchNames: ["BAREMETAL_UPSCALER"])
+    static let textureDetail = QuickRow(title: "Texture detail", symbol: "square.stack.3d.down.right",
+        explanation: "Experimental: lighter skips the top level of textures 1024 wide or more; lightest also the next at 4096.",
+        switchNames: ["BAREMETAL_TEXTURE_DROP_TOP_MIP"])
     static func console(label: String) -> QuickRow {
         QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
     }
@@ -158,20 +205,40 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
         quick.switches().merging(switches) { _, own in own }
     }
 
-    /// Prefer the selected checkout's presets and fall back to the app's packaged presets.
-    static func shipped(repository: URL?) -> [LauncherPreset] {
+    /// The names this preset sets that the registry lacks, sorted. Empty when the registry is empty
+    /// (its list could not be read): then nothing can be checked.
+    func unknownSwitches(in registry: [SwitchInfo]) -> [String] {
+        guard !registry.isEmpty else { return [] }
+        let known = Set(registry.map(\.name))
+        return allSwitches().keys.filter { !known.contains($0) }.sorted()
+    }
+
+    /// The reason a shipped preset is rejected, or nil when every switch it names is in the registry (#771).
+    func rejection(in registry: [SwitchInfo]) -> String? {
+        let unknown = unknownSwitches(in: registry)
+        guard !unknown.isEmpty else { return nil }
+        return "Preset \"\(name)\" is not offered: it names \(unknown.count == 1 ? "a switch" : "switches") "
+            + "the switch registry does not have (\(unknown.joined(separator: ", "))). Fix the preset file or add the registry row."
+    }
+
+    /// Prefer the selected checkout's presets and fall back to the app's packaged presets. A preset naming a
+    /// switch that the checkout's own registry lacks is left out, with the reason in `problems`.
+    static func shipped(repository: URL?) -> (presets: [LauncherPreset], problems: [String]) {
+        let registry = repository.map { SwitchCatalog.load(from: $0) } ?? []
         let checkoutPresets = repository?.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
         let packagedPresets = Bundle.main.resourceURL?.appendingPathComponent("presets", isDirectory: true)
         for folder in [checkoutPresets, packagedPresets].compactMap({ $0 }) {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+            var problems: [String] = []
             let presets = files.filter { $0.pathExtension == "json" }.compactMap { url -> LauncherPreset? in
                 guard let data = try? Data(contentsOf: url), var preset = try? JSONDecoder().decode(LauncherPreset.self, from: data) else { return nil }
+                if let reason = preset.rejection(in: registry) { problems.append(reason); return nil }
                 preset.builtIn = true
                 return preset
             }
-            if !presets.isEmpty { return presets.sorted { $0.order < $1.order } }
+            if !presets.isEmpty { return (presets.sorted { $0.order < $1.order }, problems) }
         }
-        return [LauncherPreset(id: "play", name: "Play", symbol: "gamecontroller.fill", summary: "The build's defaults.",
-                               quick: QuickSettings(), switches: [:])]
+        return ([LauncherPreset(id: "play", name: "Play", symbol: "gamecontroller.fill", summary: "The build's defaults.",
+                                quick: QuickSettings(), switches: [:])], [])
     }
 }

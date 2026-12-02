@@ -143,7 +143,8 @@ struct BuildsView: View {
             repository: repository,
             worktreeRoot: settings.worktreeRoot,
             gameFolder: settings.gameFolder,
-            jobs: settings.data.buildJobs
+            jobs: settings.data.buildJobs,
+            liftInputs: LiftInputs.of(settings.data.launchSwitches)
         ) {
             model.loadSwitches()
         }

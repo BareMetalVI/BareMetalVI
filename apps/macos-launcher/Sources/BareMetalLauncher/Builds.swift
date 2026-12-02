@@ -224,7 +224,7 @@ final class BuildStore {
 
     /// Fetches the source, creates or moves its worktree, lifts the title, then builds the arm64 host.
     func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-               gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
+               gameFolder: URL?, jobs: Int, liftInputs: [String: String] = [:], done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
         job = "Building \(source.title)"
         jobLog = []
@@ -233,7 +233,7 @@ final class BuildStore {
         compiled = 0
         Task {
             let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
-                                  gameFolder: gameFolder, jobs: max(1, jobs))
+                                  gameFolder: gameFolder, jobs: max(1, jobs), liftInputs: liftInputs)
             jobFailed = !ok
             jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
             job = nil
@@ -251,7 +251,7 @@ final class BuildStore {
     private func note(_ line: String) { jobLog.append(line); if jobLog.count > 4000 { jobLog.removeFirst(500) } }
 
     private func runJob(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-                        gameFolder: URL?, jobs: Int) async -> Bool {
+                        gameFolder: URL?, jobs: Int, liftInputs: [String: String]) async -> Bool {
         var worktree: URL
         switch source {
         case .worktree(let url):
@@ -303,7 +303,13 @@ final class BuildStore {
         }
         let lift = BuildInfo.liftArguments(game: gameFolder, lift: info.liftDirectory, store: BuildInfo.liftStore,
                                            storeSupported: info.liftStoreSupported, jobs: liftJobs)
-        guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash"] + lift, in: worktree, env: env) else { return false }
+        // Lift-time switches are patched or compiled into the lift (#952): lift with the run's, and say which.
+        if !liftInputs.isEmpty {
+            note("Lifting with " + liftInputs.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + ".")
+        }
+        guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash"] + lift, in: worktree,
+                         env: env.merging(liftInputs) { _, input in input }) else { return false }
+        LiftInputs.record(liftInputs, in: info.liftDirectory)
         jobStep = "Compiling (arm64)"
         return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
                           in: worktree, env: env, counting: true)
