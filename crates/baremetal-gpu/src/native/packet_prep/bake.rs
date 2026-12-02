@@ -97,18 +97,21 @@ impl Observations {
                     return false;
                 }
                 unchanged = false;
-                let word = |bytes: Option<&[u8]>| {
-                    bytes.and_then(|b| {
-                        let start = offset & !3;
-                        Some(u32::from_le_bytes(
-                            b.get(start..start + 4)?.try_into().ok()?,
-                        ))
-                    })
+                let word = |bytes: Option<&[u8]>, start: usize| {
+                    Some(u32::from_le_bytes(
+                        bytes?.get(start..start + 4)?.try_into().ok()?,
+                    ))
+                };
+                let descriptor_generation = |bytes| {
+                    let stride = range.descriptor_stride?;
+                    word(bytes, offset / stride * stride + 8)
                 };
                 tracing::info!(
                     source = if range.descriptor_stride.is_some() { "descriptor" } else { "buffer" },
                     address = range.address, byte_offset = offset, source_len = range.len,
-                    old_word = ?word(captured), new_word = ?word(current),
+                    old_word = ?word(captured, offset & !3), new_word = ?word(current, offset & !3),
+                    old_descriptor_generation = ?descriptor_generation(captured),
+                    new_descriptor_generation = ?descriptor_generation(current),
                     memory_generation = generation, buffer_generation,
                     frame = crate::frame::current(), "off-lock bake source changed"
                 );
@@ -588,9 +591,13 @@ fn report_differences(
                 let texture_id = native
                     .as_ref()
                     .and_then(|(h, _)| title.host.entry_texture(h, index).map(|(key, _)| key));
+                let descriptor_generation = native.as_ref().map(|(h, _)| {
+                    u32::from_le_bytes(title.host.entry_record(h, index)[8..12].try_into().unwrap())
+                });
                 tracing::info!(
                     work,
                     side,
+                    descriptor_generation,
                     texture_id,
                     heap = heap.start,
                     index,
