@@ -1323,6 +1323,21 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings, NSString *
 @end
 
 #ifdef BAREMETAL_EMBEDDED_SETTINGS
+void bm_game_lock_content_aspect(NSWindow *window, NSSize aspect) {
+    window.contentAspectRatio = aspect;
+    // AppKit only constrains live resizing. A previously saved frame can be freeform.
+    NSRect frame = window.frame;
+    NSRect content = [window contentRectForFrameRect:frame];
+    CGFloat scale = MIN(content.size.width / aspect.width, content.size.height / aspect.height);
+    NSSize fitted = NSMakeSize(aspect.width * scale, aspect.height * scale);
+    if (fabs(content.size.width - fitted.width) > 0.5 || fabs(content.size.height - fitted.height) > 0.5) {
+        content.size = fitted;
+        NSRect adjusted = [window frameRectForContentRect:content];
+        adjusted.origin.y = NSMaxY(frame) - NSHeight(adjusted);
+        [window setFrame:adjusted display:NO];
+    }
+}
+
 @interface GameTerminationDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic) void (*shutdown)(void);
 @property (nonatomic, weak) NSWindow *gameWindow;

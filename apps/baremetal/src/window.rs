@@ -54,8 +54,10 @@ use objc2_foundation::{
 };
 
 /// Content size in points.
-pub const WIDTH: usize = 1920;
+const ASPECT_WIDTH: usize = 16;
+const ASPECT_HEIGHT: usize = 9;
 pub const HEIGHT: usize = 1080;
+pub const WIDTH: usize = HEIGHT * ASPECT_WIDTH / ASPECT_HEIGHT;
 
 /// A process activity for the lifetime of the windowed run. Idle system sleep is allowed.
 struct WindowActivity {
@@ -253,6 +255,7 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             defer: Bool::NO
         ];
         unsafe extern "C" {
+            fn bm_game_lock_content_aspect(window: *const AnyObject, aspect: NSSize);
             fn bm_game_install_termination_delegate(
                 window: *const AnyObject,
                 shutdown: extern "C" fn(),
@@ -280,6 +283,9 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         if remember_frame {
             let name = NSString::from_str(GAME_WINDOW_FRAME);
             let _: Bool = msg_send![&*window, setFrameUsingName: &*name];
+        }
+        bm_game_lock_content_aspect(&*window, NSSize::new(ASPECT_WIDTH as f64, ASPECT_HEIGHT as f64));
+        if remember_frame {
             set_frame_autosave(&window, true);
         }
         let _: () = msg_send![&*window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
