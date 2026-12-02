@@ -41,6 +41,7 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod fast_float;
 mod shader_opt;
 pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
@@ -693,6 +694,8 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// f32 values that a second denormal flush must leave unchanged.
+    flushed_floats: Set<V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1748,6 +1751,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            flushed_floats: Set::default(),
             low16: Map::default(),
             high16: Map::default(),
             block: vec![None; p.blocks.len()],
@@ -5406,6 +5410,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(result) = self.known_ftz(f) {
+            return result;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -5417,7 +5424,8 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.mark_flushed(r)
     }
 
     /// Scale a normal f32 by an integer power of two without overflowing
@@ -5468,8 +5476,12 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(result) = self.known_max_min(max, a, b) {
+            return result;
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let result = self.max_min_flushed(max, a, b);
+        self.mark_flushed(result)
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -5880,7 +5892,8 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let result = self.s.m.select(c, nan, least, median);
+        self.mark_flushed(result)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5976,6 +5989,9 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(result) = self.known_legacy_mul(a, b) {
+            return result;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -7154,11 +7170,16 @@ impl<'a> Lower<'a> {
                 let e = self.s.m.bin(c, Bin::And, x, exp);
                 let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
                 let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
+                let result = self.as_float(x);
+                f = self.mark_flushed(result);
             }
         }
         if v.clamp {
+            let known_flushed = self.flushed_floats.contains(&f);
             f = self.unary(7, f);
+            if known_flushed {
+                f = self.mark_flushed(f);
+            }
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
