@@ -721,6 +721,125 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offline Rosetta timing fixture"]
+    fn upload_size_crossover() {
+        use baremetal_backend::backend::ComputeBackend;
+        const ROW: usize = 4096;
+        const WARMUP: usize = 5;
+        const SAMPLES: usize = 41;
+
+        assert!(mode() == Mode::On, "set BAREMETAL_TEXTURE_UPLOAD_RING=1");
+        let metal = Metal::new().expect("Metal for the timing fixture");
+        let queue = metal.create_queue().unwrap();
+
+        for batch in [1, 4] {
+            for kib in [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+                let bytes = kib * 1024;
+                let updated_rows = bytes / ROW;
+                let height = updated_rows + 2;
+                let desc = TextureDesc::d2(Format::Rgba8Unorm, ROW / 4, height);
+                let textures: Vec<_> = (0..batch)
+                    .map(|_| metal.create_texture(&desc).unwrap())
+                    .collect();
+                let initial = vec![23; height * ROW];
+                let data: Vec<_> = (0..batch).map(|i| vec![174 + i as u8; bytes]).collect();
+                for texture in &textures {
+                    metal.upload_texture(texture, 0, 0, &initial, ROW, 0);
+                }
+
+                let sample = |staged| {
+                    objc2::rc::autoreleasepool(|_| {
+                        // Both paths get a fresh consuming command buffer. Fixture setup, GPU
+                        // execution, and retirement waits are outside the timed CPU work.
+                        let cb = queue.0.commandBuffer().unwrap();
+                        let previous = metal
+                            .texture_upload_ring
+                            .borrow()
+                            .as_ref()
+                            .map_or(0, |r| r.last);
+                        let started = std::time::Instant::now();
+                        for (texture, bytes) in textures.iter().zip(&data) {
+                            let rows = 1..updated_rows + 1;
+                            if staged {
+                                let mut uploads = Vec::new();
+                                uploads.push(TextureUpload {
+                                    mip: 0,
+                                    slice: 0,
+                                    rows: Some(rows),
+                                    bytes,
+                                    row_pitch: ROW,
+                                    slice_pitch: bytes.len(),
+                                });
+                                assert!(metal.stage_texture_upload(texture, &uploads));
+                            } else {
+                                metal.upload_texture_rows(texture, (0, 0), rows, bytes, ROW);
+                            }
+                        }
+                        metal.encode_texture_upload_prefix(&cb, &queue, queue.1.get(), false);
+                        let elapsed = started.elapsed().as_nanos();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        assert_eq!(
+                            cb.status(),
+                            MTLCommandBufferStatus::Completed,
+                            "{:?}",
+                            cb.error()
+                        );
+                        if staged {
+                            let mut ring = metal.texture_upload_ring.borrow_mut();
+                            let ring = ring.as_mut().unwrap();
+                            ring.retire(true, Mode::On);
+                            assert_eq!(ring.last, previous + 1, "the prefix was encoded");
+                            assert!(!ring.has_live());
+                        }
+                        elapsed
+                    })
+                };
+                let check = || {
+                    let mut actual = initial.clone();
+                    for (texture, bytes) in textures.iter().zip(&data) {
+                        metal.read_texture(texture, 0, 0, &mut actual, ROW, 0);
+                        assert_eq!(&actual[..ROW], &initial[..ROW]);
+                        assert_eq!(&actual[ROW..bytes.len() + ROW], bytes);
+                        assert_eq!(&actual[bytes.len() + ROW..], &initial[bytes.len() + ROW..]);
+                    }
+                };
+                sample(false);
+                check();
+                for texture in &textures {
+                    metal.upload_texture(texture, 0, 0, &initial, ROW, 0);
+                }
+                sample(true);
+                check();
+
+                let mut ordered_cpu = Vec::with_capacity(SAMPLES);
+                let mut staged_cpu = Vec::with_capacity(SAMPLES);
+                for n in 0..WARMUP + SAMPLES {
+                    let (direct, staged) = if n % 2 == 0 {
+                        (sample(false), sample(true))
+                    } else {
+                        let staged = sample(true);
+                        (sample(false), staged)
+                    };
+                    if n >= WARMUP {
+                        ordered_cpu.push(direct);
+                        staged_cpu.push(staged);
+                    }
+                }
+                ordered_cpu.sort_unstable();
+                staged_cpu.sort_unstable();
+                eprintln!(
+                    "crossover,{batch},{kib},{},{},{},{}",
+                    ordered_cpu[SAMPLES / 2],
+                    staged_cpu[SAMPLES / 2],
+                    ordered_cpu[SAMPLES * 9 / 10],
+                    staged_cpu[SAMPLES * 9 / 10],
+                );
+            }
+        }
+    }
+
+    #[test]
     fn blit_bytes_match_replace_region_for_mips_slices_and_compressed_blocks() {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
