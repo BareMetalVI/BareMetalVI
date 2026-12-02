@@ -19,18 +19,21 @@ struct BuildsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 SettingsSection("Source") {
-                    PathRow(
-                        title: "Repository",
-                        symbol: "folder.badge.gearshape",
-                        path: settings.repository.path,
-                        placeholder: "",
-                        choose: {
-                            if let url = Panels.chooseFolder(message: "Choose your clone of the repository.") {
-                                settings.data.repository = url.path
-                                Task { await model.refreshBuilds() }
-                            }
+                    if model.needsRepository {
+                        RepositorySetupView()
+                    } else {
+                        PathRow(
+                            title: "Repository",
+                            symbol: "folder.badge.gearshape",
+                            path: settings.repository?.path,
+                            placeholder: "No repository selected",
+                            choose: { Task { await model.chooseRepository() } }
+                        )
+                        .disabled(!model.canChangeRepository)
+                        if let message = model.repositoryMessage {
+                            Text(message).font(.caption).foregroundStyle(.orange)
                         }
-                    )
+                    }
                     Hairline()
                     PathRow(
                         title: "New worktrees go to",
@@ -85,7 +88,7 @@ struct BuildsView: View {
                         }
                         Button(sourceKind == .worktree ? "Build" : "Fetch and build", systemImage: "hammer.fill") { startBuild() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(store.job != nil || currentSource == nil)
+                            .disabled(store.job != nil || store.loading || currentSource == nil)
                     }
 
                     if runtime == .arm64 {
@@ -100,6 +103,7 @@ struct BuildsView: View {
                         progress
                     }
                 }
+                .disabled(model.needsRepository || model.cloningRepository)
 
                 SettingsSection("Builds on this Mac", padding: 0) {
                     Toggle("Also show unbuilt worktrees", isOn: $showAllWorktrees)
@@ -111,15 +115,19 @@ struct BuildsView: View {
             }
             .padding(22)
         }
-        .task { await reload() }
+        .task(id: model.settings.repository) {
+            selection = nil
+            await reload()
+        }
         .onChange(of: sourceKind) { selection = nil; Task { await reload() } }
     }
 
     private func reload(force: Bool = false) async {
+        guard let repository = model.settings.usableRepository else { return }
         switch sourceKind {
         case .branch:
-            if force || model.builds.branches.isEmpty { await model.builds.loadBranches(repository: model.settings.repository) }
-        case .pullRequest: await model.builds.loadPullRequests(repository: model.settings.repository)
+            if force || model.builds.branches.isEmpty { await model.builds.loadBranches(repository: repository) }
+        case .pullRequest: await model.builds.loadPullRequests(repository: repository)
         case .worktree: await model.refreshBuilds()
         }
     }
@@ -134,12 +142,13 @@ struct BuildsView: View {
     }
 
     private func startBuild() {
-        guard let source = currentSource else { return }
         let settings = model.settings
+        guard model.canChangeRepository,
+              let source = currentSource, let repository = settings.usableRepository else { return }
         model.builds.build(
             source,
             runtime: runtime,
-            repository: settings.repository,
+            repository: repository,
             worktreeRoot: settings.worktreeRoot,
             gameFolder: settings.gameFolder,
             jobs: settings.data.buildJobs
@@ -289,6 +298,33 @@ struct SourceRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+            }
+        }
+    }
+}
+
+struct RepositorySetupView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(Repository.problem(at: model.settings.repository) ?? "Repository")
+                .font(.callout)
+            HStack(spacing: 10) {
+                Button("Choose your BareMetalVI clone…", systemImage: "folder") {
+                    Task { await model.chooseRepository() }
+                }
+                Button("Clone it", systemImage: "arrow.down.circle") {
+                    Task { await model.cloneRepository() }
+                }
+                if model.cloningRepository {
+                    ProgressView().controlSize(.small)
+                    Text("Cloning to ~/BareMetalVI…").font(.caption)
+                }
+            }
+            .disabled(!model.canChangeRepository)
+            if let message = model.repositoryMessage {
+                Text(message).font(.caption).foregroundStyle(.orange)
             }
         }
     }

@@ -88,7 +88,8 @@ final class BuildStore {
     var builds: [BuildInfo] = []
     var branches: [RemoteBranch] = []
     var pullRequests: [PullRequest] = []
-    var loading = false
+    private var pendingLoads = 0
+    var loading: Bool { pendingLoads > 0 }
     var message: String?
 
     // The running build job.
@@ -104,8 +105,8 @@ final class BuildStore {
     var builtBuilds: [BuildInfo] { builds.filter(\.isBuilt).sorted { ($0.lastBuilt ?? .distantPast) > ($1.lastBuilt ?? .distantPast) } }
 
     func refresh(repository: URL, worktreeRoot: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let list = await Shell.git(["worktree", "list", "--porcelain"], in: repository)
         guard list.status == 0 else {
             builds = []
@@ -158,8 +159,8 @@ final class BuildStore {
     }
 
     func loadBranches(repository: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
                                     in: repository, environment: Shell.fetchEnvironment())
         if fetch.status == 0 {
@@ -183,8 +184,8 @@ final class BuildStore {
     }
 
     func loadPullRequests(repository: URL) async {
-        loading = true
-        defer { loading = false }
+        pendingLoads += 1
+        defer { pendingLoads -= 1 }
         let slug = await Self.githubSlug(repository) ?? "BareMetalVI/BareMetalVI"
         let result = await Shell.run("/bin/bash", ["-c", "exec gh pr list -R \"$1\" --state open --limit 100 --json number,title,headRefName,author,isDraft,updatedAt", "bash", slug])
         guard result.status == 0, let data = result.output.data(using: .utf8),

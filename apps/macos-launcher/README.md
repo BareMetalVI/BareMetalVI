@@ -1,6 +1,6 @@
 # The tester launcher (macOS)
 
-A SwiftUI app for testers: pick your game folder once, pick a build, a preset or a few simple settings, and press Play. It drives the repository's own scripts and the built `baremetal` binary (`tools/macos/run-native.sh`, `run-summary.sh`, `tester-report.sh`, `lift-all.sh`, `baremetal translate --cache`); it does not reimplement them. It has no dependencies beyond the Xcode command line tools.
+A SwiftUI app for testers: pick your game folder once, pick a build, a preset or a few simple settings, and press Play. It drives the repository's own scripts and the built `baremetal` binary (`tools/macos/run-native.sh`, `run-summary.sh`, `tester-report.sh`, `lift-all.sh`, `baremetal translate --cache`); it does not reimplement them. Building the launcher requires full Xcode.
 
 It is a Swift package, not a Cargo crate: the workspace's `Cargo.toml` excludes this folder.
 
@@ -13,7 +13,9 @@ open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 
 `swift build` in this folder builds the bare executable for development. The app needs macOS 14 or newer.
 
-On first launch, click **Select Game Folder…**. Choose the folder containing the game executable to unlock Settings and **Play**. The runtime checks compatibility when you start the game. To change the folder later, open **Settings → General**. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder. The launcher keeps the game folder read-only during runs by default.
+On first launch, the launcher finds the BareMetalVI checkout that contains it, if there is one. Otherwise, click **Choose your BareMetalVI clone…** or use **Clone it** to clone the repository into `~/BareMetalVI`. The launcher uses your saved selection on later launches. If the folder is missing, the launcher shows its path and asks you to choose a checkout.
+
+Click **Select Game Folder…**. Choose the folder containing the game executable to unlock Settings and **Play**. The runtime checks compatibility when you start the game. To change the folder later, open **Settings → General**. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder. The launcher keeps the game folder read-only during runs by default.
 
 Choose a build in **General**. If the list is empty, use **Settings → Builds** to build a branch, pull request, or local worktree. Runtime builds need the prerequisites in the [repository setup guide](../../README.md#get-it-running).
 

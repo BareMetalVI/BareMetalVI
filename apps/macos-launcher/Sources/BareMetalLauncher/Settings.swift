@@ -202,8 +202,21 @@ final class SettingsStore {
         history = (try? Data(contentsOf: historyFile)).flatMap { try? decoder.decode([RunRecord].self, from: $0) } ?? []
     }
 
-    var repository: URL {
-        data.repository.map { URL(fileURLWithPath: $0) } ?? Shell.builtFromRepository
+    private let launchRepository = Repository.resolve(
+        savedPath: nil,
+        startingAt: [Bundle.main.bundleURL, Bundle.main.executableURL?.deletingLastPathComponent()].compactMap { $0 }
+    )
+
+    var repository: URL? {
+        if let savedPath = data.repository {
+            return Repository.resolve(savedPath: savedPath, startingAt: [])
+        }
+        return launchRepository
+    }
+
+    var usableRepository: URL? {
+        guard let repository, Repository.isCheckout(repository) else { return nil }
+        return repository
     }
     var worktreeRoot: URL {
         data.worktreeRoot.map { URL(fileURLWithPath: $0) } ?? Shell.supportDirectory.appendingPathComponent("worktrees")
@@ -215,7 +228,7 @@ final class SettingsStore {
     var shippedPresets: [LauncherPreset] = []
 
     func loadPresets() {
-        shippedPresets = LauncherPreset.shipped(repository: repository)
+        shippedPresets = LauncherPreset.shipped(repository: usableRepository)
         // A saved built-in selection follows the shipped definition after an update.
         if let preset = activePreset, preset.builtIn,
            data.quick != preset.quick || data.switchValues != preset.switches {

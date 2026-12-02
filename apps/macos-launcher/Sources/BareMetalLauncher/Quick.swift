@@ -163,10 +163,11 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
         quick.switches(for: runtime).merging(switches) { _, own in own }
     }
 
-    /// Reads apps/macos-launcher/presets/*.json of the repository (else of the launcher's own source).
-    static func shipped(repository: URL) -> [LauncherPreset] {
-        for root in [repository, Shell.builtFromRepository] {
-            let folder = root.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
+    /// Prefer the selected checkout's presets and fall back to the app's packaged presets.
+    static func shipped(repository: URL?) -> [LauncherPreset] {
+        let checkoutPresets = repository?.appendingPathComponent("apps/macos-launcher/presets", isDirectory: true)
+        let packagedPresets = Bundle.main.resourceURL?.appendingPathComponent("presets", isDirectory: true)
+        for folder in [checkoutPresets, packagedPresets].compactMap({ $0 }) {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
             let presets = files.filter { $0.pathExtension == "json" }.compactMap { url -> LauncherPreset? in
                 guard let data = try? Data(contentsOf: url), var preset = try? JSONDecoder().decode(LauncherPreset.self, from: data) else { return nil }

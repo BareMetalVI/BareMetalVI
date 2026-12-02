@@ -55,14 +55,62 @@ final class AppModel {
 
     func refreshBuilds() async {
         settings.loadPresets()
-        await builds.refresh(repository: settings.repository, worktreeRoot: settings.worktreeRoot)
+        if let repository = settings.usableRepository {
+            await builds.refresh(repository: repository, worktreeRoot: settings.worktreeRoot)
+        } else {
+            builds.builds = []
+        }
         loadSwitches()
     }
 
     /// The switch list of the selected build's checkout, else of the repository.
     func loadSwitches() {
-        let source = selectedBuild?.path ?? settings.repository
-        switches = SwitchCatalog.load(from: source)
+        let source = selectedBuild?.path ?? settings.usableRepository
+        switches = source.map { SwitchCatalog.load(from: $0) } ?? []
+    }
+
+    var cloningRepository = false
+    var repositoryMessage: String?
+    var needsRepository: Bool { !firstRunDemo && settings.usableRepository == nil }
+    var canChangeRepository: Bool { !cloningRepository && !builds.loading && builds.job == nil }
+
+    func chooseRepository() async {
+        guard canChangeRepository,
+              let folder = Panels.chooseFolder(message: "Choose your BareMetalVI clone…", start: settings.usableRepository)
+        else { return }
+        guard Repository.isCheckout(folder) else {
+            repositoryMessage = Repository.problem(at: folder)
+            return
+        }
+        await useRepository(folder)
+    }
+
+    func cloneRepository() async {
+        guard canChangeRepository else { return }
+        cloningRepository = true
+        repositoryMessage = nil
+        defer { cloningRepository = false }
+
+        let folder = Shell.home.appendingPathComponent("BareMetalVI", isDirectory: true)
+        let result = await Shell.run("/usr/bin/git", ["clone", Repository.remote, folder.path])
+        guard result.status == 0, Repository.isCheckout(folder) else {
+            let lastLine = result.output.split(whereSeparator: \.isNewline).last.map(String.init)
+            repositoryMessage = lastLine.map { "Could not clone BareMetalVI. \($0)" } ?? "Could not clone BareMetalVI."
+            return
+        }
+        await useRepository(folder)
+    }
+
+    private func useRepository(_ folder: URL) async {
+        repositoryMessage = nil
+        if settings.repository?.path != folder.path {
+            builds.builds = []
+            builds.branches = []
+            builds.pullRequests = []
+            builds.message = nil
+        }
+        settings.data.repository = folder.path
+        await refreshBuilds()
     }
 
     var buildHasMute: Bool { missingSwitches(["BAREMETAL_MUTE"]).isEmpty }
@@ -180,6 +228,9 @@ final class AppModel {
     var launchProblem: LaunchProblem? {
         if firstRunDemo { return nil }
         guard !needsGameFolder else { return nil }
+        if needsRepository {
+            return LaunchProblem(text: "Set up the BareMetalVI repository.", page: .builds)
+        }
         guard let build = selectedBuild else {
             return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
         }
