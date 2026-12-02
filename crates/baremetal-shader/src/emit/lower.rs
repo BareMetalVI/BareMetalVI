@@ -9128,14 +9128,27 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+            let grouped = if count > 1
+                && shader_opt::on(shader_opt::GUARDED_SCALAR_LOADS)
+                && srv
+                && tail.is_none()
+                && !self.x.native.wave64
+                && matches!(&self.x.native.io, StageIo::Cs(_))
+                && self.root_address(src).is_none()
+                && self.s.m.int_value(addr).is_none()
+            {
+                Some(self.guarded_scalar_dwords(h, addr, count))
+            } else if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                Some(self.wide_dwords(h, addr, count, tail))
+            } else {
+                None
+            };
+            if let Some(words) = grouped {
+                for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());
             }
-            let c = self.cur;
             let frame_word = frame_seconds_word(
                 self.frame_seconds_at,
                 table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
@@ -9143,6 +9156,7 @@ impl<'a> Lower<'a> {
                 base,
                 count,
             );
+            let c = self.cur;
             for k in 0..count {
                 if frame_word == Some(k) {
                     let index = self.x.native.layout.iter()
@@ -26227,7 +26241,16 @@ mod tests {
     /// read, lowered with `BAREMETAL_SHADER_OPT` bit 64 = `wide`: the raw buffer loads, as their
     /// offset and mask (after 64bitMango 759c4d6b's test).
     fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(u32, u32)> {
+        let bits = if wide { super::shader_opt::WIDE_LOADS } else { 0 };
+        scalar_load_calls(count, offset, false, bits)
+            .into_iter()
+            .map(|(at, mask)| (at.unwrap(), mask))
+            .collect()
+    }
+
+    fn scalar_load_calls(count: u32, offset: i32, dynamic: bool, bits: u32) -> Vec<(Option<u32>, u32)> {
         let op = match count {
+            2 => 9,
             4 => 10,
             8 => 11,
             16 => 12,
@@ -26242,7 +26265,7 @@ mod tests {
             0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0xF400_0404 | (op << 18),
-            0xFA00_0000 | (offset as u32 & 0x1F_FFFF), // s_buffer_load_dword<x4|x8|x16> s[16:..], s[8:11], <offset>
+            (if dynamic { 0x0200_0000 } else { 0xFA00_0000 }) | (offset as u32 & 0x1F_FFFF),
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         ];
         for k in 0..count {
@@ -26263,10 +26286,14 @@ mod tests {
             user_data: 0,
             slot: 0,
         };
-        super::shader_opt::BITS.set(Some(if wide { super::shader_opt::WIDE_LOADS } else { 0 }));
+        let mut layout = vec![root(RootType::Table, 0, 0)];
+        if dynamic {
+            layout.push(root(RootType::Constants, 1, 1));
+        }
+        super::shader_opt::BITS.set(Some(bits));
         let l = lower_wave(
             &words,
-            vec![root(RootType::Table, 0, 0)],
+            layout,
             vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 4)],
             false,
         );
@@ -26274,7 +26301,7 @@ mod tests {
         l.unwrap()
             .raw_loads
             .iter()
-            .map(|(_, args)| (args[2].unwrap() as u32, args[4].unwrap() as u32))
+            .map(|(_, args)| (args[2].map(|value| value as u32), args[4].unwrap() as u32))
             .collect()
     }
 
@@ -26317,6 +26344,23 @@ mod tests {
         }
         // Its last dword at 0xffff_fffc, its bytes below 2^32: one call.
         assert_eq!(scalar_load_raw_loads(4, -16, true), [(0xffff_fff0, 0xF)]);
+    }
+
+    #[test]
+    fn a_dynamic_scalar_load_keeps_its_per_word_path_for_wrap() {
+        for count in [2, 4, 8, 16] {
+            let narrow = scalar_load_calls(count, 0, true, 0);
+            assert_eq!(narrow, vec![(None, 1); count as usize]);
+            let fast_mask = (1 << count.min(4)) - 1;
+            for bits in [super::shader_opt::GUARDED_SCALAR_LOADS,
+                         super::shader_opt::GUARDED_SCALAR_LOADS | super::shader_opt::WIDE_LOADS] {
+                let grouped = scalar_load_calls(count, 0, true, bits);
+                assert!(grouped.iter().all(|(offset, _)| offset.is_none()));
+                assert_eq!(grouped.iter().filter(|&&(_, mask)| mask == fast_mask).count(),
+                           count.div_ceil(4) as usize);
+                assert_eq!(grouped.iter().filter(|&&(_, mask)| mask == 1).count(), count as usize);
+            }
+        }
     }
 
     /// `BAREMETAL_SHADER_OPT`'s bits, decimal or hex; none when unset or unreadable.

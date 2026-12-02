@@ -21,13 +21,11 @@
 //!
 //! - **1024, fast math**: omit an operation on a known operand when that cannot change the result.
 //! - **2048, fast flush**: fold constant flushes and omit flushes of values already known flushed.
-//!
-//! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
-//! number of operations changes. Bit 8192 picks between two existing translations of the same
-//! program.
+//! - **16384, guarded scalar loads**: group a wave32 scalar raw load only when its complete span
+//!   is aligned and inside one bound raw view. Use dword loads for partial or wrapping spans.
 
 use super::{Lower, Tail};
-use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use crate::ir::Program;
 use crate::native::{NativeProgram, StageIo};
 
@@ -62,6 +60,7 @@ fn one_split_wave_with_lds(native: &NativeProgram, p: &Program) -> bool {
 
 pub(super) const FAST_MATH: u32 = 1024;
 pub(super) const FAST_FLUSH: u32 = 2048;
+pub(super) const GUARDED_SCALAR_LOADS: u32 = 16384;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {
@@ -251,5 +250,73 @@ impl Lower<'_> {
         (0..count)
             .map(|k| self.tail_pick(tail, k, out[k as usize]))
             .collect()
+    }
+
+    /// Group words only after the bound raw view covers the entire byte range. A partial view
+    /// can behave differently for a grouped Metal load than for individual dword reads.
+    pub(super) fn guarded_scalar_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let head = self.cur;
+        let i32t = self.s.t.i32;
+        let dims_t = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let dims = self.s.op(head, "getDimensions", Attr::ReadOnly, dims_t, 72, &[h, mip]);
+        let bytes = self.s.m.extract(head, dims, 0);
+        let span = self.s.m.i32(4 * count);
+        let has_span = self.s.m.cmp(head, pred::IUGE, bytes, span);
+        let last_start = self.s.m.bin(head, Bin::Sub, bytes, span);
+        let in_view = self.s.m.cmp(head, pred::IULE, addr, last_start);
+        let low_mask = self.s.m.i32(3);
+        let low = self.s.m.bin(head, Bin::And, addr, low_mask);
+        let zero = self.s.m.i32(0);
+        let aligned = self.s.m.cmp(head, pred::EQ, low, zero);
+        let bounded = self.s.m.bin(head, Bin::And, has_span, in_view);
+        let fits = self.s.m.bin(head, Bin::And, bounded, aligned);
+        let fast = self.s.m.new_block();
+        let slow = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(head, Term::CondBr(fits, fast, slow));
+
+        let mut grouped = Vec::with_capacity(count as usize);
+        self.cur = fast;
+        for first in (0..count).step_by(4) {
+            let offset = self.s.m.i32(4 * first);
+            let at = self.s.m.bin(fast, Bin::Add, addr, offset);
+            self.append_dword_group(h, at, (count - first).min(4), &mut grouped);
+        }
+        self.s.m.terminate(fast, Term::Br(join));
+
+        let mut per_word = Vec::with_capacity(count as usize);
+        self.cur = slow;
+        for k in 0..count {
+            let offset = self.s.m.i32(4 * k);
+            let at = self.s.m.bin(slow, Bin::Add, addr, offset);
+            self.append_dword_group(h, at, 1, &mut per_word);
+        }
+        self.s.m.terminate(slow, Term::Br(join));
+
+        self.cur = join;
+        grouped.into_iter().zip(per_word).map(|(wide, narrow)| {
+            let word = self.s.m.phi(join, self.s.t.i32);
+            self.s.m.set_phi(word, vec![(wide, fast), (narrow, slow)]);
+            word
+        }).collect()
+    }
+
+    fn append_dword_group(&mut self, h: V, addr: V, count: u32, out: &mut Vec<V>) {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << count) - 1);
+        let raw = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, addr, u, mask, al],
+        );
+        for k in 0..count {
+            let word = self.s.m.extract(c, raw, k);
+            out.push(self.as_int(word));
+        }
     }
 }

@@ -456,6 +456,82 @@ fn a_buffer_load_through_a_descriptor_around_the_code_table_reads_it_on_the_gpu(
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// Run with SHADER_OPT=0 and 16384. Both preserve the same raw-view bounds and wrapping offsets.
+#[test]
+fn dynamic_scalar_raw_loads_keep_bounds_and_wrapping_on_metal() {
+    let mut words = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 32
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF428_0404, 0x0200_0000, // s_buffer_load_dwordx4 s[16:19], s[8:11], s1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    for word in 0..4 {
+        words.extend([
+            0x7E02_0210 + word, // v_mov_b32 v1, s[16 + word]
+            0xE070_0000 | (4 * word), 0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0
+        ]);
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let root = |root, user_data, slot| RootParam {
+        root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
+    };
+    let view = |kind, offset, register| UsedResource {
+        kind, root: RootType::Table, table_offset_dwords: offset, lower_bound: register,
+        stride: 0, dwords: 4, user_data: 0, slot: 0,
+    };
+    let program = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)],
+        used: vec![view(ResourceType::Srv, 0, 0), view(ResourceType::Uav, 8, 0)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [1, 1, 1] }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let Some(mut title) = title() else { return };
+    let shader = try_translate_native(&program, shaders::options()).unwrap();
+    let Pipe::Compute(pso) = title.compute_pipe(&shader, "dynamic scalar raw load") else {
+        panic!("{:?}", title.shaders)
+    };
+    let fixture = Fixture::new(&title);
+    let input = [0x1234_5678, 0x8372_019A, 0x8000_0000, 0x7FC0_FFFF];
+    fixture.put(0x2_1000, &input);
+    let descriptors = [0u32; 16];
+    let start = descriptors.as_ptr() as u64;
+    let heap = title.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut srv = [0u32; 16];
+    (srv[1], srv[6], srv[8]) = (1, 4, 1);
+    [srv[10], srv[11]] = halves(VA_A + 0x1000);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv, start);
+    let mut uav = [0u32; 16];
+    (uav[1], uav[4], uav[8]) = (1, 4, 1);
+    [uav[10], uav[11]] = halves(VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 32);
+    assert!(title.host.mirror(start).unwrap());
+    assert!(title.host.mirror(start + 32).unwrap());
+
+    for offset in [0u32, 4, 12, 16, u32::MAX - 3, u32::MAX - 7] {
+        let expected: Vec<_> = (0..4).map(|word| {
+            let at = offset.wrapping_add(4 * word) as usize / 4;
+            input.get(at).copied().unwrap_or(0)
+        }).collect();
+        fixture.put(0x2_0000, &[CANARY; 4]);
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.set_compute_root_constants(1, &[offset]);
+        list.dispatch(1, 1, 1).unwrap();
+        super::run(&title.host, &[&list]);
+        assert_eq!(fixture.get(0x2_0000, 4), expected, "offset {offset:#010x}");
+    }
+}
+
 #[test]
 fn compares_with_16bit_dpp_vcmpx_and_class_run_on_the_gpu() {
     // Input words at `VA_A + 0x1000` (`s[2:3]`): each lane loads its own pre-built dword into `v2`

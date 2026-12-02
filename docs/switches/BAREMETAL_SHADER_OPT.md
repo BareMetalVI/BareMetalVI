@@ -10,6 +10,7 @@
 | 1024 | Simplify min/max and legacy multiply using known operands. Keep the ordinary behavior for signed-zero ties and values whose treatment depends on the host's denormal mode. | Halfwave's `fast_math`, restricted to the semantics of this lowering. |
 | 2048 | Fold a constant flush and bypass a second flush on a value already known to have no denormals. | Halfwave's `fast_flush`. |
 | 32768 | Saturate float-to-i32 and float-to-u32 conversions. Check the range before casting so an exceptional input cannot make a later store disappear. | #679 |
+| 16384 | Group aligned dynamic-offset scalar raw loads in wave32 compute when the full range lies inside the bound view. Partial views and wrapping offsets keep the individual dword reads. | #745 (B3.2/B3.3, expires 2026-12-16). |
 
 These bits preserve the ordinary lowering's inputs, outputs, and lane selection. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
