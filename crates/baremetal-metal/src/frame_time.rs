@@ -191,6 +191,8 @@ metrics! {
     FrameAdmission => ("frame_admission", Ms),
     FrameInputSamples => ("frame_input_samples", Count),
     FrameInputToPresent => ("input_to_cpu_present", Ms),
+    PacketPrep => ("packet_prep", Ms),
+    PacketCommands => ("packet_commands", Count),
 }
 
 impl Metric {
