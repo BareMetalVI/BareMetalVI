@@ -2014,9 +2014,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut buffers = self.buffers.borrow_mut();
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-            std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
-                .clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let buf = Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?);
+                // #920: a pool outside BAREMETAL_RESIDENT_POOLS never joins the queue's set; its
+                // buffer still reaches the GPU, named by the encoders that use it. Logged once.
+                if super::resident_pools::ids().is_some_and(|ids| !ids.contains(&id)) {
+                    tracing::info!(
+                        pool = id,
+                        "pool buffer stays off the queue's residency set (BAREMETAL_RESIDENT_POOLS)"
+                    );
+                }
+                e.insert(buf).clone()
+            }
         })
     }
 
@@ -5639,6 +5648,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.indirect.iter().map(|b| &*b.0));
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
+        // #920: BAREMETAL_RESIDENT_POOLS names the only pools whose buffers join the queue's
+        // set; the others stay out of it and keep the encoders' per-use naming (`names`), so the
+        // slice changes how much title memory is pinned at once, never what the GPU can see.
+        super::resident_pools::retain_reached(&self.buffers, &mut buffers);
         #[cfg(target_os = "macos")]
         let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
