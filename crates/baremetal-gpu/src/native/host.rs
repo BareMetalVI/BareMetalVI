@@ -211,6 +211,7 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
+mod page_map;
 #[path = "table_clean.rs"]
 mod table_clean;
 pub use mirror_cache::DescriptorBackend;
@@ -4069,32 +4070,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         *heap.strides.borrow_mut() = Some(pages.clone());
         Ok(pages)
-    }
-
-    /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
-    /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
-    pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
-        if !addr::fits(heap.count) {
-            return Err(format!(
-                "a resource heap of {} entries has no room for title memory views",
-                heap.count
-            ));
-        }
-        if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
-        {
-            return Ok(t.clone());
-        }
-        #[cfg(target_os = "macos")]
-        let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
-        let (generation, maps) = self.mapping_list();
-        let mut c = self.contract.borrow_mut();
-        let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
-        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
-        table.write(&words);
-        // The table it replaces stays with the submissions that read it ([`Pages`]).
-        *heap.table.borrow_mut() = Some((generation, table.clone()));
-        Ok(table)
     }
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the

@@ -79,6 +79,7 @@ metrics! {
     Execute => ("execute", Ms),
     Executes => ("executes", Count),
     Prep => ("prep", Ms),
+    PageMap => ("page_map_ms", Ms),
     Cmds => ("cmds", Count),
     Mirror => ("mirror", Ms),
     Mirrors => ("mirrors", Count),
