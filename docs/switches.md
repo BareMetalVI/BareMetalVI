@@ -355,7 +355,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PROVE_MESH_SPILL_COPIES` | bool | on | number | kill switch | Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08) |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
 | [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | Enables exact translator optimizations by bitmask (#745, review by 2026-12-15) |
-| `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
+| [`BAREMETAL_STALE_JOINS`](#baremetal_stale_joins) | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
 | `BAREMETAL_WARP` | bool | off | number | deprecated | Uses the D3D12 WARP software adapter instead of hardware (Windows host only) |
 
@@ -806,6 +806,18 @@ These bits preserve the ordinary lowering's inputs, outputs, and lane selection.
 The world frame is CPU-bound, so a GPU saving does not show in FPS. Compare the median of the frame line's `gpu` field (`BAREMETAL_TRACE_FRAME_TIME=1`) between runs with the switch unset and set, each on its own warm cache. `BAREMETAL_PASS_TIMING=1` shows which passes changed.
 
 The fork line measured 19 to 29 ms less GPU time a frame for bit 64 on its Wine and D3DMetal route. No measurement exists for this host yet. The experiment ends on 2026-12-15 with a bench verdict in #627.
+
+### BAREMETAL_STALE_JOINS
+
+Takes a join of data, a mask or a spill lane with a descriptor dword that has no host value as two
+variables sharing a register: the edge that brings the dword brings 0. A guess about the console
+compiler's code, not a proof (see `docs/native-host-shaders.md`, "Joins of data with a stale
+descriptor dword").
+
+A sampler heap's dword is taken that way without this switch since #914, as the last retry and only
+for the program that refusal stops: a program that translates, or that another reason refuses, is
+untouched. A buffer's, a constant buffer's and an image's dword still need the switch: those dwords
+can reach a reader that means them, so the wider guess stays opt-in until a run shows it pays.
 
 ### BAREMETAL_TEXBUF_WINDOW
 
