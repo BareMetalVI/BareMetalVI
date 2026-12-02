@@ -100,6 +100,8 @@ configure_l7_options() {
     L7_ORDER_SHA=$(shasum -a 256 "$L7_ORDER_PATH" | awk '{print $1}')
   fi
   CFLAGS_HOT=()
+  # Hot units drop every -mllvm pair. Today those are only -disable-machine-sink and
+  # -enable-misched=false (CFLAGS above); revisit this if another -mllvm flag is added.
   local skip=0 flag
   for flag in "${CFLAGS[@]}"; do
     if (( skip )); then skip=0; continue; fi

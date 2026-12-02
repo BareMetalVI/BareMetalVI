@@ -348,9 +348,12 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
         bail!("dlopen {}: {}", unit.display(), e.to_string_lossy());
     }
     // SAFETY: lib is a live handle; base..base+len is a mapped image.
-    if let Err(e) = unsafe { check_image_id(lib, base, len) }
-        .and_then(|()| unsafe { check_fixed_base(lib, base) })
-    {
+    let checked = unsafe { check_image_id(lib, base, len) };
+    let checked = checked.and_then(|()| {
+        // SAFETY: lib is a live handle; base is where the unit's image is mapped.
+        unsafe { check_fixed_base(lib, base) }
+    });
+    if let Err(e) = checked {
         // SAFETY: lib is a live handle, and nothing of the unit has been used.
         unsafe { dlclose(lib) };
         return Err(e.context(format!("cannot attach {}", unit.display())));
