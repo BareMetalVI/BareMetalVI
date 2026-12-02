@@ -845,7 +845,7 @@ impl HostHeap {
     /// host view (made when read).
     pub(crate) fn unmade_placed(&self, index: u32) -> Option<View> {
         let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
-        let view = (key != [0; 4]).then(|| view_from_words(key)).flatten()?;
+        let view = (key != [0; 3]).then(|| view_from_words(key)).flatten()?;
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some();
         (is_placed_texture(&view) && !kept).then_some(view)
     }
