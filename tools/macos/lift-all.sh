@@ -50,8 +50,24 @@ build_tools() {
   cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p baremetal --example lift_input >&2
   TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
   RECOMP=$TARGET/release/baremetal-recomp
-  CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
-  compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}"; } | shasum -a 256 | awk '{print $1}')
+  cpu=apple-m1
+  if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then
+    # Resolve native to a named target so the same compiler cannot reuse another CPU's objects.
+    host_cpu=$(clang -### -arch arm64 -mcpu=native -x c -c /dev/null 2>&1 | awk -F '"' '
+      { for (i = 2; i + 2 < NF; i += 2) if ($i == "-target-cpu") print $(i+2) }
+    ') || host_cpu=
+    if [[ $host_cpu =~ ^apple-[a-z0-9][a-z0-9-]*$ ]]; then
+      cpu=$host_cpu
+    else
+      echo "clang did not resolve the host CPU. Using $cpu." >&2
+    fi
+  fi
+  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+  compiler_key=$({
+    clang --version || exit
+    printf '%s\n' "${CFLAGS[@]}"
+    if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
+  } | shasum -a 256 | awk '{print $1}')
 }
 
 # Match lift_input's code patches to the current launcher switches. The patched

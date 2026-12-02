@@ -42,6 +42,10 @@ cat > "$tmp/bin/clang" <<'FIXTURE'
 #!/bin/bash
 set -eu
 if [[ $1 == --version ]]; then echo "fixture clang"; exit; fi
+if [[ $1 == -\#\#\# ]]; then
+  printf ' "clang" "-target-cpu" "%s" "-x" "c"\n' "${fixture_cpu:-apple-m4}" >&2
+  exit
+fi
 printf '%s\n' "$*" >> "$fixture/clang.log"
 for arg in "$@"; do
   [[ "$arg" != */obsolete.o ]] || exit 9
@@ -85,6 +89,29 @@ rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
 
+# Fail the fixture when a negative cache assertion does not hold.
+refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
+
+cp "$lift/.inputs" "$tmp/default.inputs"
+cp "$lift/.compiler" "$tmp/default.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_CPU=1 run_lift
+grep -F -- '-mcpu=apple-m4' "$tmp/clang.log" >/dev/null
+refute cmp -s "$tmp/default.inputs" "$lift/.inputs"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_CPU=1 run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -e "$tmp/clang.log" ]]
+
+fixture_cpu=unknown BAREMETAL_LIFT_HOST_CPU=1 run_lift
+grep -qF 'clang did not resolve the host CPU' "$tmp/output"
+grep -F -- '-mcpu=apple-m1' "$tmp/clang.log" >/dev/null
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+BAREMETAL_LIFT_HOST_CPU=0 run_lift
+cmp -s "$tmp/default.inputs" "$lift/.inputs"
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.
 store="$tmp/lift store"
 links="$tmp/links"
@@ -94,8 +121,6 @@ run_store() { # <repo> <link>
 }
 lifts() { find "$store" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort; }
 compiles() { [[ -f "$tmp/clang.log" ]] || { echo 0; return; }; grep -c -- ' -c ' "$tmp/clang.log" || true; }
-# set -e ignores a failing command negated with !, so negative checks go through this.
-refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
 
 # Usage and path checks: a store inside the input is refused before anything is made.
 if "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" 1 >/dev/null 2>&1; then
@@ -196,4 +221,12 @@ release
 grep -qE '^new lift [0-9a-f]{16}, empty$' "$tmp/output"
 sixth=$(readlink "$links/legacy checkout")
 [[ $(compiles) -gt 0 && -s "$sixth/sample/libsample.dylib" ]]
+# The selected compiler CPU also separates store directories.
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_CPU=1 run_store "$repo" "$links/host cpu"
+tuned=$(readlink "$links/host cpu")
+[[ $tuned != "$sixth" ]]
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_CPU=1 run_store "$repo" "$links/host cpu reuse"
+[[ $(readlink "$links/host cpu reuse") == "$tuned" && ! -e "$tmp/clang.log" ]]
+
 echo 'lift-all fixture passed'
