@@ -6,6 +6,7 @@ pub mod host_lib;
 pub mod image;
 pub mod lift;
 pub mod saved_regs;
+pub mod write_spill;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
@@ -334,6 +335,16 @@ pub type Stub = (u32, String);
 /// ([`saved_regs`]). Read by the lifter, so `lift-all.sh` puts it in the lift's key.
 pub fn abi_spill() -> bool {
     std::env::var("BAREMETAL_LIFT_ABI_SPILL").is_ok_and(|v| v == "1")
+}
+
+/// BAREMETAL_LIFT_WRITE_SPILL (#745, [`write_spill`]): 1 spills only the registers the function writes; check also
+/// compares the others with the `Cpu` and logs a difference. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn write_spill() -> write_spill::Mode {
+    match std::env::var("BAREMETAL_LIFT_WRITE_SPILL").as_deref() {
+        Ok("1") => write_spill::Mode::Narrow,
+        Ok("check") => write_spill::Mode::Check,
+        _ => write_spill::Mode::Full,
+    }
 }
 
 /// [`saved_regs::reads_saved`] over the code of `img`, remembered per callee (the lifting threads share it).
