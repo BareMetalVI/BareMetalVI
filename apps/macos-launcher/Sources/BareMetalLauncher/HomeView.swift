@@ -524,13 +524,24 @@ struct QuickPanel: View {
                         ConsolePicker(selection: Binding(get: { settings.data.console }, set: { settings.data.console = $0 }))
                     }
 
-                    let qualitySwitches = QuickHelp.quality.switchNames + ["BAREMETAL_UPSCALER"]
-                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(qualitySwitches, quick))) {
+                    QuickLine(row: QuickHelp.quality, sets: pairs(onlyKeys(QuickHelp.quality, quick))) {
                         Picker("", selection: binding(\.quality)) {
                             ForEach(QuickSettings.Quality.allCases) { level in
                                 Text(level.output.map { "\(level.title) (\($0.split(separator: "x").last ?? "")p)" } ?? level.title)
                                     .tag(level)
                             }
+                        }
+                    }
+
+                    QuickLine(row: QuickHelp.upscaler, sets: pairs(onlyKeys(QuickHelp.upscaler, quick))) {
+                        Picker("", selection: binding(\.upscaler)) {
+                            ForEach(QuickSettings.Upscaler.allCases) { Text($0.title).tag($0) }
+                        }
+                    }
+
+                    QuickLine(row: QuickHelp.textureDetail, sets: pairs(onlyKeys(QuickHelp.textureDetail, quick))) {
+                        Picker("", selection: binding(\.textureDetail)) {
+                            ForEach(QuickSettings.TextureDetail.allCases) { Text($0.title).tag($0) }
                         }
                     }
 
