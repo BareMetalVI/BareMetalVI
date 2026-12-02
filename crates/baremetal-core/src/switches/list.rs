@@ -243,6 +243,8 @@ super::switches! {
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
+    FRAME_GENERATION_OVERLAP: String = "off", Gpu, Experimental, Value,
+        "1 caps live frame generations at two. check audits without waiting (#745, expires 2026-12-16)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
     GPU_TIMING: Bool = "off", Gpu, Deprecated, SetNotZero,

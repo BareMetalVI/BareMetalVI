@@ -740,7 +740,8 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
-pub(crate) fn submit(queue: This, lists: &[This]) {
+pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
+    let frame = baremetal_core::frame_overlap::submission_leases(token);
     frame_time::count(Metric::Submits, 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
@@ -866,7 +867,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        let segments = segments(t);
+        let mut segments = segments(t);
+        for (list, _) in &mut segments {
+            list.frame_leases.extend_from_slice(&frame);
+        }
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -1977,8 +1981,15 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
-pub(crate) fn present(queue: This, planes: &[This]) {
-    let Some(&resource) = planes.first() else { return };
+pub(crate) fn present(queue: This, planes: &[This], token: u64) {
+    let lease = baremetal_core::frame_overlap::present_lease(token);
+    crate::frame::note_present_submission(token);
+    let Some(&resource) = planes.first() else {
+        if let Some(lease) = &lease {
+            lease.seal();
+        }
+        return;
+    };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2014,11 +2025,20 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         super::ic_trace::present(t);
         records = super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
-        let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-        t.present(queue as usize, &keys)
+        let keys = planes.iter().map(|&p| p as usize);
+        if let Some(lease) = &lease {
+            lease.with_present_keys(keys, |keys| {
+                t.present(queue as usize, keys, Some(lease.clone()))
+            })
+        } else {
+            t.present(queue as usize, &keys.collect::<Vec<_>>(), None)
+        }
     });
     if let Some(records) = records {
         records.log();
+    }
+    if let Some(lease) = &lease {
+        lease.seal();
     }
     let presented = matches!(&shown, Some(Ok(true)));
     match shown {
