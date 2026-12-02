@@ -2009,13 +2009,17 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
+    let mut records = None;
     let shown = with_title(|t| {
         super::ic_trace::present(t);
-        super::rec_trace::present(t);
+        records = super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
     });
+    if let Some(records) = records {
+        records.log();
+    }
     let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
