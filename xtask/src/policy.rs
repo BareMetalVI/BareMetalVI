@@ -10,6 +10,13 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::terms;
+
+/// The listings `run` checks, in its order (sorted for the tracked files), for finding a file it
+/// reports by number.
+const STAGED: &str = "git diff --cached --name-only --diff-filter=ACMR";
+const TRACKED: &str = "git ls-files --cached --others --exclude-standard | sort -u";
+
 const MAX_FILE_SIZE: usize = 512 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
@@ -85,10 +92,9 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
 pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
-    for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
-            continue;
-        }
+    let mut terms = terms::Terms::new(terms::BANNED);
+    for (n, path) in files.iter().enumerate() {
+        let shown = shown_path(&mut terms, path, n, staged, &mut violations);
         let content = if staged {
             let out = Command::new("git")
                 .args(["show", &format!(":{path}")])
@@ -104,8 +110,17 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
                 Err(_) => continue,
             }
         };
+        // Text only: the binary exceptions hold no words.
+        if !content.contains(&0) {
+            for (line, hash) in terms.find(&String::from_utf8_lossy(&content)) {
+                violations.push(format!("{shown}:{line}: banned term (hash {hash})"));
+            }
+        }
+        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
+            continue;
+        }
         for problem in check(path, &content) {
-            violations.push(format!("{path}: {problem}"));
+            violations.push(format!("{shown}: {problem}"));
         }
     }
     if violations.is_empty() {
@@ -120,6 +135,26 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
          see docs/asset-policy.md",
         violations.len()
     )
+}
+
+/// How the report shows the `n`-th path: a path that holds a banned term is shown by its number
+/// in the listing instead, so the log never spells the term, and each such term is a violation.
+fn shown_path(
+    terms: &mut terms::Terms,
+    path: &str,
+    n: usize,
+    staged: bool,
+    violations: &mut Vec<String>,
+) -> String {
+    let named = terms.find(path);
+    if named.is_empty() {
+        return path.to_owned();
+    }
+    let shown = format!("file {} of `{}`", n + 1, if staged { STAGED } else { TRACKED });
+    for (_, hash) in named {
+        violations.push(format!("{shown}: banned term in the path (hash {hash})"));
+    }
+    shown
 }
 
 fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
@@ -261,7 +296,7 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{TRACKED, check, shown_path};
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
@@ -277,6 +312,19 @@ mod tests {
             return;
         }
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn a_path_with_a_banned_term_is_never_spelled_out() {
+        let entry = crate::terms::hash_term("zorbex").unwrap();
+        let mut terms = crate::terms::Terms::new(&[&entry]);
+        let mut violations = Vec::new();
+        let shown = shown_path(&mut terms, "docs/zorbex-demo.md", 6, false, &mut violations);
+        assert_eq!(shown, format!("file 7 of `{TRACKED}`"));
+        assert_eq!(violations.len(), 1);
+        assert!(!violations[0].to_lowercase().contains("zorbex"), "{violations:?}");
+        assert_eq!(shown_path(&mut terms, "docs/plain.md", 0, true, &mut violations), "docs/plain.md");
+        assert_eq!(violations.len(), 1);
     }
 
     #[test]

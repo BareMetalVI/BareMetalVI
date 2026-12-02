@@ -138,6 +138,10 @@ extern "system" fn release(this: This) -> u32 {
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run (`crate::hold`; decision 0007).
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    execute_frame(this, count, lists, 0);
+}
+
+fn execute_frame(this: This, count: u32, lists: *const This, _token: u64) {
     if lists.is_null() {
         return;
     }
@@ -160,7 +164,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        crate::native::glue::submit(this, lists);
+        crate::native::glue::submit(this, lists, _token);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -388,8 +392,8 @@ pub(crate) struct Plane {
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
-    execute(this, count, lists);
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, _flags: u32) {
+    execute_frame(this, count, lists, token);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they run, so it signals as Signal does.
@@ -769,7 +773,17 @@ extern "system" fn present(
         let want = std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok());
         let shown: Vec<This> =
             planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
-        crate::native::glue::present(this, &shown);
+        let mut token = [0u8; 8];
+        let token = if !found.is_empty()
+            && (baremetal_metal::frame_time::enabled()
+                || baremetal_core::frame_overlap::mode() != baremetal_core::frame_overlap::Mode::Off)
+            && read_bytes(plane_parameters as usize, &mut token)
+        {
+            u64::from_le_bytes(token)
+        } else {
+            0
+        };
+        crate::native::glue::present(this, &shown, token);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (planes, plane_parameters);

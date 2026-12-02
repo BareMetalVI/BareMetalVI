@@ -115,11 +115,38 @@ pub(super) fn note(t: &mut MetalTitle, l: &mut MetalList, hashes: &[String], rec
     f.rows.push(Row { hash: hash.to_owned(), state, rec_skip, count_skip });
 }
 
-/// At each present: read back the frames the GPU is done with, and log the totals now and then.
-pub(super) fn present(t: &mut MetalTitle) {
-    if filter().is_none() {
-        return;
+/// The totals line of one 64-present interval, taken under the title lock and logged after it
+/// is released: a log sink that blocks then cannot hold the title (#850).
+pub(super) struct Report {
+    present: u64,
+    over_cap: u64,
+    rows: Vec<String>,
+}
+
+impl Report {
+    /// Writes the line. Call it after the title lock is released.
+    pub(super) fn log(self) {
+        tracing::info!(
+            present = self.present,
+            over_cap = self.over_cap,
+            "BAREMETAL_TRACE_RECORDS (first record of each dispatch): {}",
+            self.rows.join(" | ")
+        );
     }
+}
+
+/// Rows of the totals line: most groups first, then by key, at most 160.
+fn report_rows(totals: &HashMap<(String, &'static str), [u64; 4]>) -> Vec<String> {
+    let mut v: Vec<_> = totals.iter().collect();
+    v.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(a.0.cmp(b.0)));
+    v.iter().take(160).map(|((h, s), [r, z, g, u])| format!("{h} {s} runs {r} zero {z} groups {g} unread {u}")).collect()
+}
+
+/// At each present: read back the frames the GPU is done with. Every 64 presents, returns the
+/// totals as a [`Report`] for the caller to log once it has let go of the title.
+#[must_use]
+pub(super) fn present(t: &mut MetalTitle) -> Option<Report> {
+    filter()?;
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = st.get_or_insert_default();
     st.presents += 1;
@@ -149,18 +176,8 @@ pub(super) fn present(t: &mut MetalTitle) {
             }
         }
     }
-    if now.is_multiple_of(64) && !st.totals.is_empty() {
-        let mut v: Vec<_> = st.totals.iter().collect();
-        v.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(a.0.cmp(b.0)));
-        let lines: Vec<String> =
-            v.iter().take(160).map(|((h, s), [r, z, g, u])| format!("{h} {s} runs {r} zero {z} groups {g} unread {u}")).collect();
-        tracing::info!(
-            present = now,
-            over_cap = st.over,
-            "BAREMETAL_TRACE_RECORDS (first record of each dispatch): {}",
-            lines.join(" | ")
-        );
-    }
+    (now.is_multiple_of(64) && !st.totals.is_empty())
+        .then(|| Report { present: now, over_cap: st.over, rows: report_rows(&st.totals) })
 }
 
 /// Each row's groups as read back, or `None` while it still holds [`UNWRITTEN`] (not copied yet).
@@ -192,7 +209,7 @@ mod tests {
         use super::{Row, UNWRITTEN, WORDS, read_rows};
         let row = |rec_skip, count_skip| Row { hash: String::new(), state: "ran", rec_skip, count_skip };
         let rows = [row(1, None), row(0, Some(2)), row(0, Some(0))];
-        let mut words = vec![UNWRITTEN; WORDS * 3];
+        let mut words = [UNWRITTEN; WORDS * 3];
         // Row 0: record at dword 1 (16, 2, 1), no count.
         words[1..4].copy_from_slice(&[16, 2, 1]);
         // Row 1: record (4, 4, 1), count still unwritten.
@@ -202,6 +219,26 @@ mod tests {
         words[2 * WORDS + 8] = 3;
         let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(read_rows(&rows, &raw), [Some(32), None, Some(0)]);
+    }
+
+    #[test]
+    fn the_report_lists_most_groups_first_and_at_most_160_rows() {
+        let mut totals = std::collections::HashMap::new();
+        totals.insert(("b".to_owned(), "ran"), [2, 0, 4, 1]);
+        totals.insert(("a".to_owned(), "dropped"), [2, 0, 4, 0]);
+        totals.insert(("c".to_owned(), "ran"), [3, 1, 42, 0]);
+        assert_eq!(
+            super::report_rows(&totals),
+            [
+                "c ran runs 3 zero 1 groups 42 unread 0",
+                "a dropped runs 2 zero 0 groups 4 unread 0",
+                "b ran runs 2 zero 0 groups 4 unread 1",
+            ]
+        );
+        let many = (0..200u64).map(|i| ((format!("{i:03}"), "ran"), [1, 0, i, 0])).collect();
+        let rows = super::report_rows(&many);
+        assert_eq!(rows.len(), 160);
+        assert_eq!(rows[0], "199 ran runs 1 zero 0 groups 199 unread 0");
     }
 
     #[test]

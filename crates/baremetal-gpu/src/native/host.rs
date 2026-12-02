@@ -106,15 +106,17 @@ struct PendingOwnWrap {
 #[cfg(target_os = "macos")]
 struct HeldMemory {
     memory: crate::resource::RawMemory,
+    pool_mark: Option<u64>,
     waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
 }
 
 #[cfg(target_os = "macos")]
 impl HeldMemory {
     fn is_ready<B: DescriptorBackend>(&self, backend: &B) -> bool {
-        self.waits
-            .iter()
-            .all(|(rel, mark)| rel.load(Ordering::Acquire) && pool_may_go(*mark, |m| backend.work_done(m)))
+        pool_may_go(self.pool_mark, |mark| backend.work_done(mark))
+            && self.waits.iter().all(|(rel, mark)| {
+                rel.load(Ordering::Acquire) && pool_may_go(*mark, |mark| backend.work_done(mark))
+            })
     }
 }
 
@@ -128,13 +130,17 @@ struct HeldMemories(Vec<HeldMemory>);
 impl Drop for HeldMemories {
     fn drop(&mut self) {
         for entry in self.0.drain(..) {
-            if entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire)) {
+            // This is the last host field. Without the backend a still-queued pool hold
+            // cannot be proven complete, so returning that memory would permit early reuse.
+            if entry.pool_mark.is_none()
+                && entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire))
+            {
                 drop(entry.memory);
             } else {
                 tracing::warn!(
                     at = format_args!("{:#x}", entry.memory.address()),
                     len = entry.memory.len(),
-                    "native host dropped while GPU still holds a no-copy buffer wrap; keeping pages mapped"
+                    "native host dropped with an unresolved memory hold; keeping pages mapped"
                 );
                 std::mem::forget(entry.memory);
             }
@@ -222,6 +228,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
+    /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): see [`Self::drop_moved_snapshots`].
+    cache_keep: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -250,7 +258,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
     #[cfg(target_os = "macos")]
     cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<HashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    mirror_cache: RefCell<baremetal_core::fast_hash::HashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
@@ -283,7 +291,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     resources_epoch: std::cell::Cell<u64>,
     /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
     /// a re-registration always gets a fresh nonzero version, even at the same title address.
-    resource_versions: RefCell<HashMap<usize, u64>>,
+    resource_versions: RefCell<baremetal_core::fast_hash::HashMap<usize, u64>>,
     /// Textures made without their top levels (`BAREMETAL_TEXTURE_DROP_TOP_MIP`): key to
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<HashMap<usize, (usize, usize)>>,
@@ -721,6 +729,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
+            cache_keep: mirror_cache::keep_untouched(),
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
@@ -1282,11 +1291,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return;
         }
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
-            self.note_cache_removal(*record, keep);
-            keep
-        });
+        self.drop_moved_snapshots(since, generation);
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
@@ -2005,7 +2010,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The buffer over pool `id`, made the first time the GPU needs it.
-    fn pool_buffer(&self, id: usize, base: usize, len: usize) -> Result<Rc<B::Buffer>, String> {
+    pub(super) fn pool_buffer(&self, id: usize, base: usize, len: usize) -> Result<Rc<B::Buffer>, String> {
         let mut buffers = self.buffers.borrow_mut();
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
@@ -2624,10 +2629,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Keeps `raw` alive until every overlapping `own_buffer` wrap has been released by the
     /// backend and its submitted GPU work has finished; returns `Some(raw)` immediately if no
     /// wrap overlaps it (the caller drops `raw` outside any host lock).
-    #[cfg(target_os = "macos")]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn defer_or_return_memory(
         &self,
         raw: crate::resource::RawMemory,
+    ) -> Option<crate::resource::RawMemory> {
+        self.defer_or_return_memory_for(raw, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_or_return_memory_for(
+        &self,
+        raw: crate::resource::RawMemory,
+        hold_pool: bool,
     ) -> Option<crate::resource::RawMemory> {
         self.refresh_pending_own();
         let mem_start = raw.address();
@@ -2646,10 +2660,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 waits.push((w.released.clone(), w.mark));
             }
         }
-        if waits.is_empty() {
-            return Some(raw);
-        }
-        let entry = HeldMemory { memory: raw, waits };
+        let pool_mark = if hold_pool && self.memory.any_mapped(mem_start, raw.len()) {
+            self.backend.work_mark()
+        } else {
+            None
+        };
+        let entry = HeldMemory { memory: raw, waits, pool_mark };
         if entry.is_ready(&self.backend) {
             return Some(entry.memory);
         }
@@ -4090,6 +4106,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
         let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
+        // A new generation often leaves the words as they were (a range unmapped and mapped again,
+        // a mapping the heap's views do not reach): the current table is kept, as a new buffer for
+        // each would stay allocated until the work that read the old one finished (#8).
+        if let Some((g, current)) = &mut *heap.table.borrow_mut()
+            && current.holds(&words)
+        {
+            *g = generation;
+            return Ok(current.clone());
+        }
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         // The table it replaces stays with the submissions that read it ([`Pages`]).
@@ -4894,6 +4919,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Frame-line counts for #745 C1.2 (`rp_same_subresource`, `rp_repeat_targets`): render pass
+    /// boundaries between adjacent draws on the same texels through different view objects
+    /// (counted inside a merged pass too, so both arms of an A/B count the same boundaries), and
+    /// render passes on the previous render pass's targets with other passes between them.
+    #[cfg(target_os = "macos")]
+    fn count_target_repeats(
+        &self,
+        cmds: &[&Cmd<B>],
+        groups: &[Group],
+        cut: &[bool],
+        same_texels: impl Fn(&Targets<B>, &Targets<B>) -> bool,
+    ) {
+        fn targets<B: GraphicsBackend>(c: &Cmd<B>) -> Option<&Targets<B>> {
+            match c {
+                Cmd::Draw { targets, .. } => Some(targets),
+                _ => None,
+            }
+        }
+        let (mut same, mut repeat) = (0, 0);
+        // The last render pass's targets, and whether nothing came after it.
+        let mut last: Option<(&Targets<B>, bool)> = None;
+        for g in groups {
+            let Group::Render(a, b) = *g else {
+                if let Some((_, adjacent)) = &mut last {
+                    *adjacent = false;
+                }
+                continue;
+            };
+            let Some(first) = targets(cmds[a]) else { continue };
+            if let Some((before, adjacent)) = last
+                && !before.same(first)
+                && same_texels(before, first)
+            {
+                if adjacent && !cut[a] {
+                    same += 1;
+                } else {
+                    repeat += 1;
+                }
+            } else if let Some((before, false)) = last
+                && before.same(first)
+            {
+                repeat += 1;
+            }
+            // Boundaries a merged pass took in.
+            same += (a + 1..b)
+                .filter(|&k| targets(cmds[k]).zip(targets(cmds[k - 1])).is_some_and(|(x, y)| !x.same(y)))
+                .count() as u64;
+            last = targets(cmds[b - 1]).map(|t| (t, true));
+        }
+        frame_time::count(Metric::RpSameSubresource, same);
+        frame_time::count(Metric::RpRepeatTargets, repeat);
+    }
+
     /// For each of `cmds`, the twin copies to run before it (the twin, and whether into the depth
     /// texture), in order; a command that has any starts a pass (`cut`). A command uses the
     /// depth side of a texture as its depth target, as a copy's source or destination, or
@@ -5306,6 +5384,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
         // compute pass ends where the program changes, so the timing ranks programs, not passes.
         let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
+        // `BAREMETAL_MERGE_SAME_TARGETS=1` (#745 C1.2): draws on the same texture levels through
+        // two view objects of the title's (two descriptors of one target) share a pass too.
+        let merge_views = baremetal_core::switch_on!(baremetal_core::switches::MERGE_SAME_TARGETS);
+        let same_texels = |x: &Targets<B>, y: &Targets<B>| {
+            x.same_by(y, |a, b| Rc::ptr_eq(a, b) || self.backend.same_attachment(a, b))
+        };
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
             (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
@@ -5320,7 +5404,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 | Cmd::CopyBufferToTexture { .. }
                 | Cmd::CopyTextureToBuffer { .. },
             ) => true,
-            (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y),
+            (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y) || (merge_views && same_texels(x, y)),
             _ => false,
         };
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");
@@ -5539,6 +5623,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
+        }
+        #[cfg(target_os = "macos")]
+        if frame_time::enabled() {
+            self.count_target_repeats(&cmds, &groups, &cut, same_texels);
         }
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).

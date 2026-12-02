@@ -54,8 +54,10 @@ use objc2_foundation::{
 };
 
 /// Content size in points.
-pub const WIDTH: usize = 1920;
+const ASPECT_WIDTH: usize = 16;
+const ASPECT_HEIGHT: usize = 9;
 pub const HEIGHT: usize = 1080;
+pub const WIDTH: usize = HEIGHT * ASPECT_WIDTH / ASPECT_HEIGHT;
 
 /// A process activity for the lifetime of the windowed run. Idle system sleep is allowed.
 struct WindowActivity {
@@ -253,6 +255,7 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             defer: Bool::NO
         ];
         unsafe extern "C" {
+            fn bm_game_lock_content_aspect(window: *const AnyObject, aspect: NSSize);
             fn bm_game_install_termination_delegate(
                 window: *const AnyObject,
                 shutdown: extern "C" fn(),
@@ -280,6 +283,9 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         if remember_frame {
             let name = NSString::from_str(GAME_WINDOW_FRAME);
             let _: Bool = msg_send![&*window, setFrameUsingName: &*name];
+        }
+        bm_game_lock_content_aspect(&*window, NSSize::new(ASPECT_WIDTH as f64, ASPECT_HEIGHT as f64));
+        if remember_frame {
             set_frame_autosave(&window, true);
         }
         let _: () = msg_send![&*window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
@@ -300,9 +306,10 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             }
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
-        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
-            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
-        }
+        // The event loop enters full screen once the window is key and the app active: sent here,
+        // before the loop has turned, AppKit drops the request (#837).
+        let fullscreen = std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen");
+        FULLSCREEN_PENDING.store(fullscreen, Ordering::Relaxed);
         Ok(window)
     }
 }
@@ -461,6 +468,26 @@ unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
 /// Whether the window holds the cursor: hidden, parted from the mouse, which then only
 /// moves the title's view.
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// The saved WindowMode asks for full screen and the window has not entered it yet (#837).
+static FULLSCREEN_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Enters full screen for the saved WindowMode, unless the window is in it already.
+///
+/// # Safety
+///
+/// On the AppKit main thread, with `window` the live game window.
+unsafe fn enter_full_screen(window: &AnyObject) {
+    // SAFETY: properties and an action of a live window, on the main thread (the caller's contract).
+    unsafe {
+        let style: usize = msg_send![window, styleMask];
+        // NSWindowStyleMaskFullScreen (1 << 14).
+        if style & (1 << 14) == 0 {
+            tracing::info!("window: entering full screen (the saved WindowMode)");
+            let _: () = msg_send![window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+        }
+    }
+}
 
 /// Holds the cursor (`on`) or lets it go, with every mouse button.
 unsafe fn set_capture(window: &AnyObject, on: bool) {
@@ -1107,6 +1134,7 @@ unsafe fn event_loop(
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
+    let mut idle_cursor = crate::idle_cursor::IdleCursor::new(now);
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -1188,6 +1216,12 @@ unsafe fn event_loop(
                     set_capture(window, false);
                 } else {
                     poll_controller();
+                    if FULLSCREEN_PENDING.swap(false, Ordering::Relaxed) {
+                        enter_full_screen(window);
+                    }
+                }
+                if let Some(cursor) = idle_cursor.as_mut() {
+                    cursor.update(window, now, key.as_bool() && active.as_bool());
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];

@@ -153,7 +153,7 @@ fn cube_srv_and_d3d12_sampler_sample_all_six_faces_on_metal() {
     let key = std::rc::Rc::as_ptr(&cube) as usize;
     t.host.register_texture(key, &cube);
 
-    let vslots = vec![0u32; 8 * 4];
+    let vslots = [0u32; 8 * 4];
     let vbase = vslots.as_ptr() as u64;
     let vheap = t.host.heap(HeapKind::Resource, vbase, 4).unwrap();
     let mut srv = [0u32; 10];
@@ -161,7 +161,7 @@ fn cube_srv_and_d3d12_sampler_sample_all_six_faces_on_metal() {
     crate::descriptor::create_srv(std::ptr::null_mut(), key as _, &srv, vbase);
     assert!(t.host.mirror(vbase).unwrap());
 
-    let sslots = vec![0u32; 8 * 4];
+    let sslots = [0u32; 8 * 4];
     let sbase = sslots.as_ptr() as u64;
     let sheap = t.host.heap(HeapKind::Sampler, sbase, 4).unwrap();
     let smp = [0u32, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7F7F_FFFF]; // MIN_MAG_MIP_POINT, CLAMP
@@ -221,14 +221,14 @@ fn a_cube_descriptor_read_as_data_gives_its_size_and_type_on_metal() {
     let cube = t.host.texture(&desc).expect("6-slice cubemap backing texture");
     let key = std::rc::Rc::as_ptr(&cube) as usize;
     t.host.register_texture(key, &cube);
-    let vslots = vec![0u32; 8 * 4];
+    let vslots = [0u32; 8 * 4];
     let vbase = vslots.as_ptr() as u64;
     let vheap = t.host.heap(HeapKind::Resource, vbase, 4).unwrap();
     let mut srv = [0u32; 10];
     (srv[0], srv[1], srv[2], srv[5]) = (28, 9, 5768, 1); // RGBA8_UNORM, TEXTURECUBE, 1 mip
     crate::descriptor::create_srv(std::ptr::null_mut(), key as _, &srv, vbase);
     assert!(t.host.mirror(vbase).unwrap());
-    let sslots = vec![0u32; 8 * 4];
+    let sslots = [0u32; 8 * 4];
     let sbase = sslots.as_ptr() as u64;
     let sheap = t.host.heap(HeapKind::Sampler, sbase, 4).unwrap();
     let smp = [0u32, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7F7F_FFFF];
@@ -355,7 +355,7 @@ fn volume_3d_mip_ranged_srv_and_1d_srv_read_expected_texels_on_metal() {
     let key_1d = std::rc::Rc::as_ptr(&tex1d) as usize;
     t.host.register_texture(key_1d, &tex1d);
 
-    let vslots = vec![0u32; 8 * 4];
+    let vslots = [0u32; 8 * 4];
     let vbase = vslots.as_ptr() as u64;
     let vheap = t.host.heap(HeapKind::Resource, vbase, 4).unwrap();
     // Slot 0: TEXTURE3D SRV narrowed to mip 1 (`MostDetailedMip = 1, MipLevels = 1`).
@@ -368,7 +368,7 @@ fn volume_3d_mip_ranged_srv_and_1d_srv_read_expected_texels_on_metal() {
     crate::descriptor::create_srv(std::ptr::null_mut(), key_1d as _, &srv1d, vbase + 32);
     assert!(t.host.mirror(vbase).unwrap() && t.host.mirror(vbase + 32).unwrap());
 
-    let sslots = vec![0u32; 8 * 2];
+    let sslots = [0u32; 8 * 2];
     let sbase = sslots.as_ptr() as u64;
     let sheap = t.host.heap(HeapKind::Sampler, sbase, 2).unwrap();
     let smp = [0u32, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7F7F_FFFF];
@@ -454,7 +454,7 @@ fn shadow_comparison_samplers_evaluate_depth_comparisons_on_metal() {
     let key = std::rc::Rc::as_ptr(&shadow) as usize;
     t.host.register_texture(key, &shadow);
 
-    let vslots = vec![0u32; 8 * 2];
+    let vslots = [0u32; 8 * 2];
     let vbase = vslots.as_ptr() as u64;
     let vheap = t.host.heap(HeapKind::Resource, vbase, 2).unwrap();
     let mut srv = [0u32; 10];
@@ -462,7 +462,7 @@ fn shadow_comparison_samplers_evaluate_depth_comparisons_on_metal() {
     crate::descriptor::create_srv(std::ptr::null_mut(), key as _, &srv, vbase);
     assert!(t.host.mirror(vbase).unwrap());
 
-    let sslots = vec![0u32; 8 * 2];
+    let sslots = [0u32; 8 * 2];
     let sbase = sslots.as_ptr() as u64;
     let sheap = t.host.heap(HeapKind::Sampler, sbase, 2).unwrap();
     // Slot 0: console shadow sampler (`CreateSamplerX`, LESS_EQUAL = 4).

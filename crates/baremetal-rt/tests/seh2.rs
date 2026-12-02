@@ -44,9 +44,11 @@ fn divide_errors_continued_faults_and_exceptions_across_a_host_function() {
     assert!(report.missing.is_empty(), "{:?}", report.missing);
     arm64::install();
 
-    // SAFETY (for every call): exports of the lifted image with the arguments they take; the pointers are valid or
-    // null where a fault is the point.
-    let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(image.export(name).unwrap(), args) };
+    let call = |name: &str, args: &[u64]| {
+        // SAFETY (for every call): exports of the lifted image with the arguments they take; the pointers are valid or
+        // null where a fault is the point.
+        unsafe { arm64::call_win64(image.export(name).unwrap(), args) }
+    };
 
     // --- integer divide errors ---
     assert_eq!(call("probe_div", &[5]) as u32, 20, "no fault when the divisor is not zero");
@@ -64,7 +66,7 @@ fn divide_errors_continued_faults_and_exceptions_across_a_host_function() {
     assert_eq!(call("probe_av_continue", &[0]) as u32, 5);
 
     // --- exceptions across a host function ---
-    assert_eq!(baremetal_rt::is_loaded(), true);
+    assert!(baremetal_rt::is_loaded());
     let mut slot = 0i32;
     assert_eq!(call("probe_callback_plain", &[&raw mut slot as u64]) as u32, 3, "no exception: the result comes back");
     assert_eq!(slot, 1);

@@ -254,7 +254,7 @@ fn chain_program(f16: bool, iters: u32) -> Vec<u32> {
     w.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0
     for r in 0..8 {
         // global_store_dword v1, v(2+r), s[2:3] offset:256 r
-        w.extend([0xDC70_8000 | 256 * r, 0x0002_0001 | (2 + r) << 8]);
+        w.extend([0xDC70_8000 | (256 * r), 0x0002_0001 | (2 + r) << 8]);
     }
     w.push(S_ENDPGM);
     w

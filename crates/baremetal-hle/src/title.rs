@@ -518,10 +518,10 @@ pub mod arm64 {
 
     /// Entry points for host functions the title calls through pointers it was handed (the methods of a
     /// COM object), one per target in the same order. Same thunks as everywhere else.
-    pub fn host_callbacks(targets: &[(usize, bool)]) -> std::io::Result<Vec<usize>> {
+    pub fn host_callbacks(targets: &[usize]) -> std::io::Result<Vec<usize>> {
         targets
             .iter()
-            .map(|&(target, _)| {
+            .map(|&target| {
                 stub_for(target)
                     .ok_or_else(|| std::io::Error::other("no import thunk for a method"))
             })

@@ -256,6 +256,8 @@ pub use rect::{CORNER_SHIFT as RECT_CORNER_SHIFT, rectangle_gs, right_angle};
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
+mod fma_reference;
+#[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -911,6 +913,13 @@ fn emit_attempts(
             MADE_BARRIERS.set(if wins { lock_barriers } else { chain_barriers });
             return if wins { Ok(lock) } else { chain };
         }
+    }
+    if options.paired_waves
+        && lower::prefer_paired_hot(native)
+        && lockstep::fits(native, st, &options)
+        && let Ok(shader) = lockstep::retry(c, native, p, io, res, options, false)
+    {
+        return Ok(shader);
     }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.

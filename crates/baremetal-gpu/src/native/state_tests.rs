@@ -251,6 +251,40 @@ fn blend_and_write_mask_are_applied() {
     assert!(near(px(&r.read(&color), 8, 8), [64, 64, 64, 255]));
 }
 
+// Metal uses alpha coverage for the host's single-sample color targets too. Verify the
+// observed cutout behavior at values well away from its threshold (#397).
+#[test]
+fn alpha_to_coverage_controls_the_metal_color_write() {
+    use crate::native::state::Graphics;
+
+    let Some(r) = Rig::new() else { return };
+    let color = r.target(Format::Rgba8Unorm, false);
+    let state = [ColorState { blend: None, write_mask: 0xf }];
+    let enabled = baremetal_core::switches::ALPHA_TO_COVERAGE.on();
+    for (requested, alpha, solid) in [
+        (true, 0.25, [255, 0, 0, 64]),
+        (true, 0.75, [255, 0, 0, 191]),
+        (false, 0.25, [255, 0, 0, 64]),
+    ] {
+        let mut blend = [0_u32; 83];
+        blend[0] = 8;
+        blend[1] = u32::from(requested);
+        let mut graphics = Graphics::default();
+        // SAFETY: `blend` holds the tag and all words of the blend subobject.
+        unsafe { graphics.read(8, blend.as_ptr().cast()) };
+        let pso = r.pipeline(None, &state, |d| d.raster = graphics.raster());
+        let mut list = r.list(&color, None, [0.0, 0.0, 1.0, 1.0]);
+        r.draw(&mut list, &pso, 0, &triangle([1.0, 0.0, 0.0, alpha]));
+        run(&r.h, &[&list]);
+        let expected = if enabled && requested && alpha == 0.25 {
+            [0, 0, 255, 255]
+        } else {
+            solid
+        };
+        assert_eq!(px(&r.read(&color), 8, 8), expected, "requested {requested}, alpha {alpha}");
+    }
+}
+
 /// Blending with a second source colour (`Src1` factors): the pixel program exports mrt0
 /// (1, 0, 0, 1) and mrt1 (0.5, 0.5, 0.5, 0.5), the console's second source. With factors
 /// (source 1, zero) the target takes mrt0 x mrt1. Before, the pixel function was converted with

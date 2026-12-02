@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use super::{
     DEVICE_CHANNELS, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, IID_UNKNOWN,
-    MIX_RATE, Output, S_OK, STEREO, Shared, Simple, coreaudio, guid, leak, lock, parse_format, put,
-    read_guid, signal, simple, table, warn_once,
+    MIX_RATE, MethodTable, Output, S_OK, STEREO, Shared, Simple, coreaudio, guid, leak, lock,
+    parse_format, put, read_guid, signal, simple, table, warn_once,
 };
 
 pub const IID_CLIENT: [u8; 16] =
@@ -48,7 +48,7 @@ pub fn client() -> *mut Simple {
     simple(&CLIENT, IID_CLIENT)
 }
 
-static CLIENT: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static CLIENT: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         super::simple_query,
         super::simple_add_ref,
@@ -64,7 +64,7 @@ static CLIENT: LazyLock<Vec<usize>> = LazyLock::new(|| {
     ])
 });
 
-static FORMATS: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static FORMATS: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         super::simple_query,
         super::simple_add_ref,
@@ -74,7 +74,7 @@ static FORMATS: LazyLock<Vec<usize>> = LazyLock::new(|| {
     ])
 });
 
-static STREAM: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static STREAM: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         stream_query,
         stream_add_ref,
@@ -90,7 +90,7 @@ static STREAM: LazyLock<Vec<usize>> = LazyLock::new(|| {
     ])
 });
 
-static OBJECT: LazyLock<Vec<usize>> = LazyLock::new(|| {
+static OBJECT: LazyLock<MethodTable> = LazyLock::new(|| {
     table(&methods![
         object_query,
         object_add_ref,

@@ -9,6 +9,9 @@
 //!   as `VICTORY_QUAD_SWAP=1`): a quad permutation with a constant pattern that is the identity,
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
 //!   `QuadReadLaneAt`s and four selects ([`Lower::quad_form_pick`]).
+//! - **256, paired wave64**: try the existing paired translation first for two measured
+//!   compute programs with many generated exchange barriers.
+//!
 //! - **8192, one wave in lockstep where it has fewer barriers** (#745, B3.3): a wave64 compute
 //!   group of one console wave that uses LDS and no atomic ([`lockstep_first`]) is translated
 //!   both in lockstep and as before, and lockstep's program is kept where it writes strictly
@@ -19,12 +22,13 @@
 //!   of 21,571 programs it is kept for 47: 2,769 group barriers become 1,794 and 1,571 fences
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //!
-//! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
-//! number of operations changes. Bit 8192 picks between two existing translations of the same
-//! program. Other bits mean nothing yet.
+//! - **1024, fast math**: omit an operation on a known operand when that cannot change the result.
+//! - **2048, fast flush**: fold constant flushes and omit flushes of values already known flushed.
+//! - **16384, guarded scalar loads**: group a wave32 scalar raw load only when its complete span
+//!   is aligned and inside one bound raw view. Use dword loads for partial or wrapping spans.
 
 use super::{Lower, Tail};
-use crate::emit::bitcode::{Attr, Bin, V};
+use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use crate::ir::Program;
 use crate::native::{NativeProgram, StageIo};
 
@@ -34,6 +38,12 @@ pub(super) const WIDE_LOADS: u32 = 64;
 pub(super) const QUAD_SWAP: u32 = 128;
 /// The bit of one wave in lockstep first.
 pub(super) const LOCKSTEP_FIRST: u32 = 8192;
+/// Keep out-of-range floats away from LLVM integer casts.
+pub(super) const SATURATING_CASTS: u32 = 32768;
+/// Correct the sign of a ternary min/max result once.
+pub(super) const MIN_MAX3: u32 = 65536;
+/// Use one barrier for adjacent plain LDS reads in split console flow.
+pub(super) const ADJACENT_LDS_READS: u32 = 131072;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 8192): wave64 compute
@@ -53,6 +63,49 @@ fn one_split_wave_with_lds(native: &NativeProgram, p: &Program) -> bool {
         && (33..=64).contains(&lanes)
         && cs.lds_bytes() != 0
         && !p.blocks.iter().flat_map(|b| &b.insts).any(super::atomic)
+}
+
+pub(super) const FAST_MATH: u32 = 1024;
+pub(super) const FAST_FLUSH: u32 = 2048;
+pub(super) const GUARDED_SCALAR_LOADS: u32 = 16384;
+const PAIRED_HOT: u32 = 256;
+
+/// Limit the experiment to the two profiled native programs and their original workgroup shapes.
+/// Neither program declares LDS or uses a title barrier or atomic. The normal translation is
+/// still available when the paired retry refuses.
+pub(in crate::emit) fn prefer_paired_hot(native: &NativeProgram) -> bool {
+    if !on(PAIRED_HOT) || !native.wave64 {
+        return false;
+    }
+    let StageIo::Cs(cs) = &native.io else {
+        return false;
+    };
+    if cs.lds_bytes() != 0
+        || !matches!((cs.threads, native.code.len()), ([16, 16, 1], 16_896) | ([8, 16, 1], 40_000))
+    {
+        return false;
+    }
+    let digest = u128::from_be_bytes(crate::emit::container::md5(&native.code));
+    paired_target(cs.threads, digest)
+}
+
+fn paired_target(threads: [u32; 3], digest: u128) -> bool {
+    matches!(
+        (threads, digest),
+        ([16, 16, 1], 0x6377_27ae_9928_7d0d_5523_a481_5785_e909)
+            | ([8, 16, 1], 0x3bdf_1c97_fd10_2fdf_a365_a316_af6d_a979)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn paired_target_requires_the_profiled_workgroup_shape() {
+    let wide = 0x6377_27ae_9928_7d0d_5523_a481_5785_e909;
+    let narrow = 0x3bdf_1c97_fd10_2fdf_a365_a316_af6d_a979;
+    assert!(paired_target([16, 16, 1], wide));
+    assert!(paired_target([8, 16, 1], narrow));
+    assert!(!paired_target([16, 8, 1], narrow));
+    assert!(!paired_target([16, 16, 1], 0));
 }
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
@@ -126,6 +179,36 @@ pub(super) fn swizzle_pattern(offset: u32) -> Option<u8> {
 }
 
 impl Lower<'_> {
+    /// Convert only floats in the representable interval. Ordered comparisons make
+    /// a NaN take the zero path. The caller handles the sign rule for rounded casts.
+    pub(super) fn saturating_float_cast(&mut self, op: Cast, value: V) -> V {
+        let (lo, hi, signed) = match op {
+            Cast::FpToSi => (-2_147_483_648.0f32, 2_147_483_648.0f32, true),
+            Cast::FpToUi => (0.0, 4_294_967_296.0, false),
+            _ => unreachable!(),
+        };
+        let m = &mut self.s.m;
+        let c = self.cur;
+        let lower = m.f32(lo.to_bits());
+        let upper = m.f32(hi.to_bits());
+        let above_low = m.cmp(c, pred::OGE, value, lower);
+        let below_high = m.cmp(c, pred::OLT, value, upper);
+        let valid = m.bin(c, Bin::And, above_low, below_high);
+        let zero = m.f32(0);
+        let safe = m.select(c, valid, value, zero);
+        let converted = m.cast(c, op, safe, self.s.t.i32);
+        let too_high = m.cmp(c, pred::OGE, value, upper);
+        let max = m.i32(if signed { i32::MAX as u32 } else { u32::MAX });
+        let result = m.select(c, too_high, max, converted);
+        if signed {
+            let too_low = m.cmp(c, pred::OLT, value, lower);
+            let min = m.i32(i32::MIN as u32);
+            m.select(c, too_low, min, result)
+        } else {
+            result
+        }
+    }
+
     /// `x` of the quad lane `pattern` names for this lane, as one quad operation or none, where
     /// bit 128 is set and the pattern has a [`QuadForm`]; else `None`, and the caller reads as
     /// before. Exact: quad lane `n XOR 1` is across X from `n`, `n XOR 2` across Y (D3D's quad:
@@ -213,5 +296,73 @@ impl Lower<'_> {
         (0..count)
             .map(|k| self.tail_pick(tail, k, out[k as usize]))
             .collect()
+    }
+
+    /// Group words only after the bound raw view covers the entire byte range. A partial view
+    /// can behave differently for a grouped Metal load than for individual dword reads.
+    pub(super) fn guarded_scalar_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let head = self.cur;
+        let i32t = self.s.t.i32;
+        let dims_t = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let dims = self.s.op(head, "getDimensions", Attr::ReadOnly, dims_t, 72, &[h, mip]);
+        let bytes = self.s.m.extract(head, dims, 0);
+        let span = self.s.m.i32(4 * count);
+        let has_span = self.s.m.cmp(head, pred::IUGE, bytes, span);
+        let last_start = self.s.m.bin(head, Bin::Sub, bytes, span);
+        let in_view = self.s.m.cmp(head, pred::IULE, addr, last_start);
+        let low_mask = self.s.m.i32(3);
+        let low = self.s.m.bin(head, Bin::And, addr, low_mask);
+        let zero = self.s.m.i32(0);
+        let aligned = self.s.m.cmp(head, pred::EQ, low, zero);
+        let bounded = self.s.m.bin(head, Bin::And, has_span, in_view);
+        let fits = self.s.m.bin(head, Bin::And, bounded, aligned);
+        let fast = self.s.m.new_block();
+        let slow = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(head, Term::CondBr(fits, fast, slow));
+
+        let mut grouped = Vec::with_capacity(count as usize);
+        self.cur = fast;
+        for first in (0..count).step_by(4) {
+            let offset = self.s.m.i32(4 * first);
+            let at = self.s.m.bin(fast, Bin::Add, addr, offset);
+            self.append_dword_group(h, at, (count - first).min(4), &mut grouped);
+        }
+        self.s.m.terminate(fast, Term::Br(join));
+
+        let mut per_word = Vec::with_capacity(count as usize);
+        self.cur = slow;
+        for k in 0..count {
+            let offset = self.s.m.i32(4 * k);
+            let at = self.s.m.bin(slow, Bin::Add, addr, offset);
+            self.append_dword_group(h, at, 1, &mut per_word);
+        }
+        self.s.m.terminate(slow, Term::Br(join));
+
+        self.cur = join;
+        grouped.into_iter().zip(per_word).map(|(wide, narrow)| {
+            let word = self.s.m.phi(join, self.s.t.i32);
+            self.s.m.set_phi(word, vec![(wide, fast), (narrow, slow)]);
+            word
+        }).collect()
+    }
+
+    fn append_dword_group(&mut self, h: V, addr: V, count: u32, out: &mut Vec<V>) {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << count) - 1);
+        let raw = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, addr, u, mask, al],
+        );
+        for k in 0..count {
+            let word = self.s.m.extract(c, raw, k);
+            out.push(self.as_int(word));
+        }
     }
 }

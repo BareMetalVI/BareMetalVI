@@ -716,6 +716,7 @@ pub extern "system" fn WSAIoctl(
     }
     match code {
         FIONBIO if input_len >= 4 && !input.is_null() => {
+            // SAFETY: the title supplied a non-null input buffer of at least four bytes.
             let mut v = unsafe { input.cast::<u32>().read_unaligned() };
             ioctlsocket(s, code, &mut v)
         }

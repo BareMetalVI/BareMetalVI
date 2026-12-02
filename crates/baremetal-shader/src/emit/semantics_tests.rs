@@ -885,7 +885,7 @@ fn mul_legacy(a: u32, b: u32) -> u32 {
 }
 
 fn fma(a: u32, b: u32, c: u32) -> u32 {
-    out64(d(a).mul_add(d(b), d(c)))
+    super::fma_reference::fused_f32(fl(ftz(a)), fl(ftz(b)), fl(ftz(c)))
 }
 
 /// `v_mad_f32`: the product rounded (and flushed) before the add.
@@ -2287,12 +2287,15 @@ fn mix_probes() -> Vec<Probe> {
     ] {
         // Fused (the hardware), or the product rounded first (the lowering's
         // multiply-add where the host does not fuse).
+        let sources = move |i: [u32; 4]| {
+            [0, 1, 2].map(|k| mix_source(i[k], k as u32, opsel, opsel_hi, neg))
+        };
         let f = move |i: [u32; 4], fused: bool| -> f64 {
-            let s = |k: usize| mix_source(i[k], k as u32, opsel, opsel_hi, neg);
+            let [a, b, c] = sources(i);
             if fused {
-                s(0).mul_add(s(1), s(2))
+                a.mul_add(b, c)
             } else {
-                f64::from(fl(out64(s(0) * s(1)))) + s(2)
+                f64::from(fl(out64(a * b))) + c
             }
         };
         let f16_read = move |i: [u32; 4]| -> Vec<u32> {
@@ -2308,13 +2311,16 @@ fn mix_probes() -> Vec<Probe> {
                 .collect()
         };
         let words = |op| vop3p(op, 5, [v(1), v(2), v(3)], opsel, opsel_hi, neg);
+        let fused_mix_f32 = move |i| {
+            // Both the f32 sources and the promoted f16 sources are exact in f32.
+            let [a, b, c] = sources(i).map(|value| value as f32);
+            vec![super::fma_reference::fused_f32(a, b, c)]
+        };
         p.push(
-            probe(words(0x20), inputs.clone(), tolerant(1, NONE), move |i| {
-                vec![out64(f(i, true))]
-            })
+            probe(words(0x20), inputs.clone(), tolerant(1, NONE), fused_mix_f32)
             .shows_where(
                 FMA,
-                move |i| vec![out64(f(i, true))],
+                fused_mix_f32,
                 move |i| vec![out64(f(i, false))],
             )
             .shows(F16_TWICE, move |i| {

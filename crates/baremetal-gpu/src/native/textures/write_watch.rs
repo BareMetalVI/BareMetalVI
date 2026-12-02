@@ -83,15 +83,18 @@ impl Writes {
     }
 }
 
+/// Pool ID, byte offset in the pool and byte count for a GPU write.
+pub(in crate::native) type GpuRange = (usize, u64, u64);
+
 #[derive(Default)]
 pub(in crate::native) struct GpuWrites {
-    pending: std::collections::VecDeque<(u64, Vec<(usize, u64, u64)>)>,
+    pending: std::collections::VecDeque<(u64, Vec<GpuRange>)>,
     pending_ranges: usize,
     overflow: bool,
 }
 
 impl GpuWrites {
-    pub(in crate::native) fn submitted(&mut self, mark: u64, ranges: Vec<(usize, u64, u64)>) {
+    pub(in crate::native) fn submitted(&mut self, mark: u64, ranges: Vec<GpuRange>) {
         if ranges.is_empty() {
             return;
         }
@@ -117,7 +120,7 @@ impl GpuWrites {
     pub(in crate::native) fn capture<B: GraphicsBackend>(
         pools: &PoolTable,
         cmds: &[&Cmd<B>],
-    ) -> Vec<(usize, u64, u64)> {
+    ) -> Vec<GpuRange> {
         if mode() == Mode::Off {
             return Vec::new();
         }
@@ -176,7 +179,7 @@ pub fn note_texture_copy(at: usize, len: usize) {
     }
 }
 
-fn note_gpu_writes(ranges: &[(usize, u64, u64)]) {
+fn note_gpu_writes(ranges: &[GpuRange]) {
     let mut writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     for &(pool, offset, size) in ranges {
         writes.push(Some(pool), offset as usize, (offset + size) as usize);

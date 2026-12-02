@@ -308,7 +308,7 @@ fn shadow_rays_publish_occlusion_with_the_builder_off() {
         list.set_compute_root_table(1, &heap, 0);
         list.dispatch(1, 1, 1).unwrap();
         super::run(&t.host, &[&list]);
-        for (lane, entry) in fx.get(OUT, 128).chunks_exact(4).enumerate() {
+        for (lane, &entry) in fx.get(OUT, 128).as_chunks::<4>().0.iter().enumerate() {
             let expected = if shadow_occlusion { 0x8000 | lane as u32 } else { CANARY };
             assert_eq!(entry, [expected; 4], "lane {lane}, fallback {shadow_occlusion}");
         }
