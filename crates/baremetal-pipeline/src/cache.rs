@@ -7,6 +7,17 @@ use anyhow::{Context, Result};
 
 use crate::Converter;
 
+/// Prefixes a cache payload with its BLAKE3 checksum.
+pub fn seal(payload: &[u8]) -> Vec<u8> {
+    [blake3::hash(payload).as_bytes().as_slice(), payload].concat()
+}
+
+/// Borrows the payload of an intact cache entry.
+pub fn unseal(entry: &[u8]) -> Option<&[u8]> {
+    let (sum, payload) = entry.split_at_checked(blake3::OUT_LEN)?;
+    (blake3::hash(payload).as_bytes() == sum).then_some(payload)
+}
+
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey(blake3::Hash);
@@ -129,6 +140,24 @@ fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, F
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sealed_entries_keep_their_checksum_prefix() {
+        for payload in [b"".as_slice(), b"synthetic cache entry"] {
+            let mut legacy = blake3::hash(payload).as_bytes().to_vec();
+            legacy.extend_from_slice(payload);
+            assert_eq!(seal(payload), legacy);
+            assert_eq!(unseal(&legacy), Some(payload));
+            for len in 0..legacy.len() {
+                assert_eq!(unseal(&legacy[..len]), None);
+            }
+            for offset in 0..legacy.len() {
+                legacy[offset] ^= 1;
+                assert_eq!(unseal(&legacy), None);
+                legacy[offset] ^= 1;
+            }
+        }
+    }
 
     struct Upper {
         version: u32,

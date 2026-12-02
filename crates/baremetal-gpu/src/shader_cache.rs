@@ -13,14 +13,13 @@
 //! `baremetal translate --cache` fills the same cache ahead of a run, through
 //! [`host_shader`].
 //!
-//! The entry is our own encoding of [`HostShader`]; this file's text is part
-//! of the key, so changing the encoding invalidates every entry.
+//! The entry is our own encoding of [`HostShader`]. Its format ID is part of the key.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use baremetal_pipeline::{Cache, Converter};
+use baremetal_pipeline::{Cache, Converter, seal, unseal};
 use baremetal_shader::emit::{HostShader, StaticSampler, UserData};
 use baremetal_shader::{HwStage, RootType};
 
@@ -224,7 +223,7 @@ pub fn counts() -> (u64, u64) {
 
 /// What a translation depends on besides its container: the translator
 /// (`baremetal_shader::SOURCE_HASH`: its sources, manifest, the lock file and
-/// the compiler), the entry's encoding (this file's text) and the
+/// the compiler), the entry's encoding ID and the
 /// translation settings: the loop limit, which a diagnostics build can
 /// change at run time, and the translator's environment switches
 /// ([`baremetal_shader::emit::TRANSLATION_SWITCHES`]).
@@ -245,17 +244,21 @@ fn build() -> &'static [u8; 32] {
                 "translation switches set: translations are cached apart from those made without them"
             );
         }
-        key(baremetal_shader::SOURCE_HASH, ENCODING, limit, switches)
+        key(baremetal_shader::SOURCE_HASH, &ENCODING_ID, limit, switches)
     })
 }
 
-/// This file, whose `encode` and `decode` define the entries.
-const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
+/// Encoding ID initialized with the checksum of this file at `ef37a6cc` to retain existing keys.
+/// Update it when the shader cache payload ceases to be compatible.
+const ENCODING_ID: [u8; 32] = [
+    0xd9, 0xb7, 0x6e, 0xed, 0x77, 0x66, 0xa7, 0x49, 0x6b, 0x54, 0xf6, 0xbb, 0xb9, 0x7a, 0x0d, 0x1c,
+    0x66, 0x0a, 0x3b, 0x6c, 0x72, 0x26, 0x6f, 0xc7, 0x46, 0x3e, 0x8f, 0xae, 0xde, 0x85, 0xfb, 0x82,
+];
 
-fn key(translator: &str, encoding: &[u8], limit: u32, switches: &str) -> [u8; 32] {
+fn key(translator: &str, encoding: &[u8; 32], limit: u32, switches: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
-    h.update(blake3::hash(encoding).as_bytes());
+    h.update(encoding);
     h.update(&limit.to_le_bytes());
     h.update(switches.as_bytes());
     *h.finalize().as_bytes()
@@ -414,7 +417,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        Ok(seal(encode(&(self.translate)(&input[32..]))))
+        Ok(seal(&encode(&(self.translate)(&input[32..]))))
     }
 }
 
@@ -581,17 +584,6 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         word(&mut out, n);
     }
     out
-}
-
-/// An entry: the blake3 sum of the encoding, then the encoding.
-fn seal(encoding: Vec<u8>) -> Vec<u8> {
-    [blake3::hash(&encoding).as_bytes().as_slice(), &encoding].concat()
-}
-
-/// The encoding in an entry; `None` if the sum does not match (a damaged or cut-short file).
-fn unseal(entry: &[u8]) -> Option<&[u8]> {
-    let (sum, encoding) = entry.split_at_checked(32)?;
-    (blake3::hash(encoding).as_bytes() == sum).then_some(encoding)
 }
 
 fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
@@ -798,13 +790,14 @@ mod tests {
     /// another key, so no entry written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let k = key("0123456789abcdef", b"encoding", 1 << 20, "");
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, ""));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, ""));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, ""));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, ""));
+        let encoding = &[1; 32];
+        let k = key("0123456789abcdef", encoding, 1 << 20, "");
+        assert_eq!(k, key("0123456789abcdef", encoding, 1 << 20, ""));
+        assert_ne!(k, key("0123456789abcdee", encoding, 1 << 20, ""));
+        assert_ne!(k, key("0123456789abcdef", &[2; 32], 1 << 20, ""));
+        assert_ne!(k, key("0123456789abcdef", encoding, 1 << 19, ""));
         // A debug switch's translations are not those of a run without it.
-        let with = |switches| key("0123456789abcdef", b"encoding", 1 << 20, switches);
+        let with = |switches| key("0123456789abcdef", encoding, 1 << 20, switches);
         assert_eq!(k, with(""));
         assert_ne!(k, with("BAREMETAL_DEBUG_PS_RED=1\n"));
         assert_ne!(
@@ -815,16 +808,20 @@ mod tests {
             *build(),
             key(
                 baremetal_shader::SOURCE_HASH,
-                ENCODING,
+                &ENCODING_ID,
                 baremetal_shader::emit::loop_limit(),
                 baremetal_shader::emit::translation_switches()
             )
         );
-        // The encoding part is this file as built.
-        assert!(
-            std::str::from_utf8(ENCODING)
-                .unwrap()
-                .contains("fn encode(translation: &Result<HostShader, String>)")
+    }
+
+    #[test]
+    fn shader_cache_key_matches_the_previous_encoding() {
+        let actual = key("test-translator", &ENCODING_ID, 0x1234, "debug=1\n");
+        let expected = "7da61835f332be239885ff6a41e8d58b000d5a7ecc5282ebc1d94474580ada8f";
+        assert_eq!(
+            blake3::Hash::from(actual),
+            blake3::Hash::from_hex(expected).unwrap()
         );
     }
 
