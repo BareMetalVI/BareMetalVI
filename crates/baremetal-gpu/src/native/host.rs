@@ -3832,12 +3832,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         let memory = self.memory.generation();
-        let promote = |h: &NativeHeap<B>, index: usize| {
+        let promote = |h: &NativeHeap<B>, index: usize, explicit: bool| {
             let handle = h.start + index as u64 * Self::step(h.kind);
             // Same descriptor-write exclusion as descriptor::view: the title supplied this
             // live slot, and must not rewrite it while its command is being prepared.
-            // SAFETY: this is the live heap slot the old promotion path read via view(handle).
-            let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+            let (record, read) = if self.records_readable(h) {
+                // SAFETY: the heap's whole range is readable, and `index` is inside it.
+                (unsafe { record_loaded(handle) }, true)
+            } else {
+                record_read(handle)
+            };
+            if !read {
+                // Unreadable title memory: not promoted, and pending again for a later draw.
+                h.typed_pending.borrow_mut().set(index, true, explicit);
+                return;
+            }
             if self.cached_typed(h, index, record, memory, self.resources_epoch.get()) { return; }
             let Some(view) = crate::descriptor::view_record(record) else { return };
             let resources = self.resources.borrow();
@@ -3883,7 +3892,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             indices.clear();
             h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
             for &index in &indices {
-                promote(h, index);
+                promote(h, index, false);
             }
         }
         let heap_typed = binding.is_some_and(|b| {
@@ -3896,7 +3905,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             indices.clear();
             h.typed_pending.borrow_mut().drain_explicit(&mut indices);
             for &index in &indices {
-                promote(h, index);
+                promote(h, index, true);
             }
         }
     }
