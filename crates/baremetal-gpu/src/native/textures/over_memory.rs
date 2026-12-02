@@ -125,9 +125,7 @@ fn candidate<B: ResourceBackend>(
     }
     let len = pitch.checked_mul(desc.height)?;
     pools.with_linear_mapping(info.memory as u64, len as u64, |pool, ptr, version| {
-        // Rosetta can report 4 KiB through sysconf, but Metal and Mach remap use
-        // the Apple Silicon kernel's 16 KiB page alignment.
-        let page = baremetal_metal::mem::page_size().max(16 * 1024);
+        let page = baremetal_metal::mem::kernel_page_size();
         let offset = ptr as usize % page;
         let start = (ptr as usize).checked_sub(offset)?;
         let span = (offset.checked_add(len)?).checked_next_multiple_of(page)?;
