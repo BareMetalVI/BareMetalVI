@@ -173,7 +173,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MAGENTA` | bool | off | set | diagnostic | Fills new render targets with magenta, so a target never drawn into stays magenta |
 | `BAREMETAL_MESH_FIT` | bool | on | unless 0 | kill switch | 0 leaves an over-limit linked mesh program as linked, so it is refused as before |
 | `BAREMETAL_MESH_OVER_LIMIT` | bool | off | only 1 | diagnostic | 1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion |
-| `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of host texture copies to keep before evicting the least recently used; unset, 0 or not a number: no limit |
+| `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | string | off | value | experimental | Metal texture LRU budget in MiB. auto uses up to 3072 MiB. Unset or 0 disables it (#745 M1.2, until 2026-12-16) |
 | `BAREMETAL_MIRROR_BATCH` | bool | on | unless 0 | kill switch | 0 mirrors each descriptor of a range one at a time instead of as a batch |
 | `BAREMETAL_MIRROR_CACHE` | bool | on | unless 0 | kill switch | 0 disables the bounded descriptor-content cache, so each changed slot is decoded again |
 | `BAREMETAL_MIRROR_CACHE_KEEP` | bool | off | number | experimental | 1: a pool-table change keeps the cached descriptor snapshots it cannot have touched (#537, until 2026-12-15) |

@@ -4464,10 +4464,14 @@ pub(super) const RECHECK: u64 = 64;
 /// frame.
 pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 
-/// Bytes of host texture copies to allow: `BAREMETAL_METAL_TEXTURE_BUDGET_MB` MiB. Off (0) unless
-/// that is set to a number, until there are runs on more machines.
-pub fn texture_budget(var: Option<&str>) -> u64 {
-    var.and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb << 20)
+/// Bytes of host texture copies to allow. Auto caps the suggested budget at 3 GiB.
+pub fn texture_budget(var: Option<&str>, suggested: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    match var.map(str::trim) {
+        Some("auto") => suggested.min(3072 * MIB),
+        Some(value) => value.parse::<u64>().ok().and_then(|mib| mib.checked_mul(MIB)).unwrap_or(0),
+        None => 0,
+    }
 }
 
 /// The budget to try on this Mac, logged at startup: what Metal's recommended working set leaves
@@ -4690,18 +4694,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// lists, and an entry naming a texture not made yet shows nothing: the draw would sample
     /// transparent black. The names stay out of the budget's reach until the caller hands them to
     /// [`Self::let_named_go`], once the submission is with its queue, so another submission's sync
-    /// in between cannot give them up. Nothing is read under the budget with nothing given up
-    /// (`glue::submit` runs one submission at a time, so none goes over budget in between), unless
-    /// the trace logs at this submission or covered entries may be cleared, so a named copy stays
-    /// protected even before the first eviction with the budget off.
+    /// in between cannot give them up. Trace sampling and covered-copy eviction also need the
+    /// names even when the budget is off.
     #[must_use = "the names stay kept until handed to `let_named_go`"]
     /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
     /// trace due, or covered entries that may be cleared. Checked before the lists' snapshots.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0
-            && self.budget.live > self.budget.limit
+        // Sync can realize textures and cross the limit after this snapshot.
+        let budget_due = self.budget.limit > 0
             && self.budget.serial.saturating_add(1) >= self.budget.next_check;
-        over || self.host.any_evicted() || self.budget.trace_due()
+        budget_due || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && self.covered_needs_names())
     }
 
@@ -4830,7 +4832,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if check {
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
-            let low_water = self.budget.limit * 9 / 10;
+            let low_water = self.budget.limit - self.budget.limit.div_ceil(10);
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
             let freed_unshown: u64 = to_evict
@@ -6776,6 +6778,10 @@ mod barrier_ownership_tests {
         t.budget.next_check = 64;
         // `names_wanted` runs before `keep_to_budget` increments `serial` to 64.
         assert!(t.names_wanted(), "names_wanted must fire on the submission that checks budget");
+        t.set_texture_budget(t.budget.live + 1);
+        assert!(t.names_wanted(), "sync can realize another copy and cross the budget");
+        t.budget.next_check += 1;
+        assert!(!t.names_wanted(), "skip the scan when eviction is not due");
     }
 
     #[test]

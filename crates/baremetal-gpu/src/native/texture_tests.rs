@@ -3624,10 +3624,13 @@ fn the_least_recently_used_textures_go_first_until_the_excess_is_freed() {
 fn the_texture_budget_is_off_unless_set() {
     use crate::native::textures::{MIN_TEXTURE_BUDGET, suggested_texture_budget, texture_budget};
     const MIB: u64 = 1 << 20;
-    assert_eq!(texture_budget(None), 0, "off by default");
-    assert_eq!(texture_budget(Some("2048")), 2048 * MIB);
-    assert_eq!(texture_budget(Some("0")), 0, "0: no budget");
-    assert_eq!(texture_budget(Some("lots")), 0, "not a number: no budget");
+    assert_eq!(texture_budget(None, 4096 * MIB), 0, "off by default");
+    assert_eq!(texture_budget(Some("2048"), 4096 * MIB), 2048 * MIB);
+    assert_eq!(texture_budget(Some("0"), 4096 * MIB), 0, "0: no budget");
+    assert_eq!(texture_budget(Some("lots"), 4096 * MIB), 0, "invalid: no budget");
+    assert_eq!(texture_budget(Some("17592186044416"), 4096 * MIB), 0, "overflow: no budget");
+    assert_eq!(texture_budget(Some("auto"), 4096 * MIB), 3072 * MIB);
+    assert_eq!(texture_budget(Some("auto"), 2048 * MIB), 2048 * MIB);
     // An M4 with 16 GB, Series S (#8).
     assert_eq!(suggested_texture_budget(12124 * MIB, 7776 * MIB), 4348 * MIB);
     // Series X on the same Mac: the title alone is past the working set.
