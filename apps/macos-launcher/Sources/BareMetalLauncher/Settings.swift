@@ -215,9 +215,11 @@ final class SettingsStore {
     var dataDirectory: URL { data.dataDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultDataDirectory }
 
     var shippedPresets: [LauncherPreset] = []
+    /// Why a shipped preset was left out: it names a switch the registry lacks (#771).
+    var presetProblems: [String] = []
 
     func loadPresets() {
-        shippedPresets = LauncherPreset.shipped(repository: usableRepository)
+        (shippedPresets, presetProblems) = LauncherPreset.shipped(repository: usableRepository)
         // A saved built-in selection follows the shipped definition after an update.
         if let preset = activePreset, preset.builtIn,
            data.quick != preset.quick || data.switchValues != preset.switches {
