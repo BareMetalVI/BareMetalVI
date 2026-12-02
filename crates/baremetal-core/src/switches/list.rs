@@ -142,7 +142,7 @@ super::switches! {
     RELAUNCHED_FROM: Int = "unset", Hle, Deprecated, Value,
         "Internal: handle of the process a relaunched run replaces; it waits up to 30 s for it (Windows host only)";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,
-        "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
+        "Reports HDR to the title when the window's screen shows HDR (#951); presents 10-bit output as PQ/BT.2020";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
