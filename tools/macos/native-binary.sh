@@ -107,6 +107,24 @@ launcher_resolve_icon() (
   printf '%s\n' "$cache"
 )
 
+compile_baremetal_icon() (
+  local icon_src="$1" out_dir="$2" partial_plist="${3:-}"
+  local tmp_plist=""
+  if [[ -z "$partial_plist" ]]; then
+    tmp_plist=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-plist.XXXXXX") || return 1
+    trap 'rm -f "$tmp_plist"' EXIT
+    partial_plist="$tmp_plist"
+  fi
+  xcrun actool "$icon_src" \
+    --compile "$out_dir" \
+    --output-format human-readable-text --errors \
+    --output-partial-info-plist "$partial_plist" \
+    --app-icon baremetal --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en --target-device mac \
+    --minimum-deployment-target 14.0 --platform macosx
+)
+
 launcher_compile_default_icon() (
   local bin="$1" root icon_src cache stamp fingerprint scratch actool failed attempt
   root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || return 1
@@ -127,14 +145,7 @@ launcher_compile_default_icon() (
   if [[ ! -f "$cache/Assets.car" || ! -f "$cache/baremetal.icns" || ! -f "$stamp" || "$(cat "$stamp" 2>/dev/null)" != "$fingerprint" ]]; then
     scratch=$(mktemp -d "$(dirname "$bin")/.default-icon.XXXXXX") || return 1
     trap 'rm -rf "$scratch"' EXIT
-    xcrun actool "$icon_src" \
-      --compile "$scratch" \
-      --output-format human-readable-text --errors \
-      --output-partial-info-plist "$scratch/partial.plist" \
-      --app-icon baremetal --include-all-app-icons \
-      --enable-on-demand-resources NO \
-      --development-region en --target-device mac \
-      --minimum-deployment-target 14.0 --platform macosx >/dev/null &&
+    compile_baremetal_icon "$icon_src" "$scratch" "$scratch/partial.plist" >/dev/null 2>&1 &&
       [[ -f "$scratch/Assets.car" && -f "$scratch/baremetal.icns" ]] &&
       mkdir -p "$cache" &&
       mv -f "$scratch/Assets.car" "$cache/Assets.car" &&

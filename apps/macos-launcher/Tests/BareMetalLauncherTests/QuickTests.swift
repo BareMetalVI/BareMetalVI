@@ -70,6 +70,29 @@ final class QuickTests: XCTestCase {
         store.unpinSwitch("BAREMETAL_BAR")
         XCTAssertEqual(store.data.pinnedSwitches, [])
     }
+
+    func testShowQuickSettingsDefaultsFalseAndDecodesFromPreset() throws {
+        let minimal = try JSONDecoder().decode(
+            LauncherPreset.self,
+            from: Data(#"{"id":"x","name":"X"}"#.utf8)
+        )
+        XCTAssertFalse(minimal.showQuickSettings)
+
+        let explicit = try JSONDecoder().decode(
+            LauncherPreset.self,
+            from: Data(#"{"id":"y","name":"Y","showQuickSettings":true}"#.utf8)
+        )
+        XCTAssertTrue(explicit.showQuickSettings)
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let shipped = LauncherPreset.shipped(repository: repoRoot)
+        let debugPreset = try XCTUnwrap(shipped.first { $0.id == "debug" })
+        let playPreset = try XCTUnwrap(shipped.first { $0.id == "play" })
+        XCTAssertTrue(debugPreset.showQuickSettings)
+        XCTAssertFalse(playPreset.showQuickSettings)
+    }
 }
 
 final class ConsoleModelTests: XCTestCase {

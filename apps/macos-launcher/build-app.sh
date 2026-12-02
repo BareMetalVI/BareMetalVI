@@ -34,23 +34,17 @@ cp -R "$here/presets" "$app/Contents/Resources/presets"
 # launcher without it rather than failing the build.
 icon_ok=0
 if [[ -d "$here/baremetal.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  # shellcheck source=../../tools/macos/native-binary.sh
+  source "$here/../../tools/macos/native-binary.sh"
   icon_log=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-log.XXXXXX")
-  partial_plist=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-plist.XXXXXX")
-  if xcrun actool "$here/baremetal.icon" \
-    --compile "$app/Contents/Resources" \
-    --output-format human-readable-text --errors \
-    --output-partial-info-plist "$partial_plist" \
-    --app-icon baremetal --include-all-app-icons \
-    --enable-on-demand-resources NO \
-    --development-region en --target-device mac \
-    --minimum-deployment-target 14.0 --platform macosx >"$icon_log" 2>&1 &&
+  if compile_baremetal_icon "$here/baremetal.icon" "$app/Contents/Resources" >"$icon_log" 2>&1 &&
     [[ -f "$app/Contents/Resources/Assets.car" ]]; then
     icon_ok=1
   else
     echo "Could not compile the app icon; building without it. actool said:" >&2
     sed 's/^/  /' "$icon_log" >&2
   fi
-  rm -f "$partial_plist" "$icon_log"
+  rm -f "$icon_log"
 fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

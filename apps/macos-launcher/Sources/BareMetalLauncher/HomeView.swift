@@ -13,7 +13,8 @@ struct HomeView: View {
     @State private var quickChoice: Bool?
 
     private var quickOpen: Bool {
-        quickChoice ?? (model.activePreset == nil || model.activePreset?.id == "debug"
+        quickChoice ?? (model.activePreset == nil
+            || model.activePreset?.showQuickSettings == true
             || !model.settings.data.pinnedSwitches.isEmpty)
     }
 
@@ -351,59 +352,67 @@ struct PresetDropdown: View {
         let activeTitle = active?.name ?? "Custom"
         let activeHelp = active.map(presetHelp) ?? "Your own switches: Custom opens the full switch list."
 
-        HStack(spacing: 8) {
-            Image(systemName: activeSymbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(theme.accentSoft)
-            Text(activeTitle)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(theme.inkPrimary.opacity(0.92))
-                .lineLimit(1)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.inkSecondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            theme.controlSurface.opacity(hover ? 0.95 : 0.85),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.white.opacity(hover ? 0.18 : 0.09), lineWidth: 1)
-        )
-        .overlay {
-            Menu {
-                Picker("Preset", selection: Binding(
-                    get: { model.activePreset?.id ?? "custom" },
-                    set: { id in
-                        if id == "custom" {
-                            settings.markCustom()
-                            model.settingsPage = .switches
-                        } else if let preset = model.availablePresets.first(where: { $0.id == id }) {
-                            settings.apply(preset)
-                        }
-                    }
-                )) {
-                    ForEach(model.availablePresets) { preset in
-                        Label(preset.name, systemImage: preset.symbol).tag(preset.id)
-                    }
-                    Divider()
-                    Label("Custom", systemImage: "slider.horizontal.below.square.and.square.filled").tag("custom")
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            } label: {
-                Color.clear
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: activeSymbol)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.accentSoft)
+                Text(activeTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.inkPrimary.opacity(0.92))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.inkSecondary)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel("Preset: \(activeTitle)")
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                theme.controlSurface.opacity(hover ? 0.95 : 0.85),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.white.opacity(hover ? 0.18 : 0.09), lineWidth: 1)
+            )
+            .overlay {
+                Menu {
+                    Picker("Preset", selection: Binding(
+                        get: { model.activePreset?.id ?? "custom" },
+                        set: { id in
+                            if id == "custom" {
+                                settings.markCustom()
+                                model.settingsPage = .switches
+                            } else if let preset = model.availablePresets.first(where: { $0.id == id }) {
+                                settings.apply(preset)
+                            }
+                        }
+                    )) {
+                        ForEach(model.availablePresets) { preset in
+                            Label(preset.name, systemImage: preset.symbol).tag(preset.id)
+                        }
+                        Divider()
+                        Label("Custom", systemImage: "slider.horizontal.below.square.and.square.filled").tag("custom")
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                } label: {
+                    Color.clear
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .accessibilityLabel("Preset: \(activeTitle)")
+            }
+            .onHover { hover = $0 }
+            .help(activeHelp)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+
+            if let warning = active?.warning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .onHover { hover = $0 }
-        .help(activeHelp)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
     }
 
     private func presetHelp(_ preset: LauncherPreset) -> String {
