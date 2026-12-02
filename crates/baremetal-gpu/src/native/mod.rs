@@ -63,6 +63,8 @@ pub mod list;
 pub(crate) mod list_local;
 pub mod memory;
 #[cfg(target_os = "macos")]
+pub mod memwatch;
+#[cfg(target_os = "macos")]
 mod packet_prep;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]

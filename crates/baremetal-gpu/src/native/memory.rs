@@ -91,6 +91,35 @@ struct Inner {
     /// from which the log is whole.
     changes: std::collections::VecDeque<(u64, usize, usize)>,
     changes_floor: u64,
+    /// The bytes the maps show in all ([`WATCH`]'s live `mapped`), kept as the maps change so the
+    /// memwatch counts need no walk of the table.
+    mapped_bytes: u64,
+}
+
+/// The pool table's counts for `BAREMETAL_MEMWATCH` (#196), one counter each: pools live, their
+/// bytes live, title bytes mapped to pools now, title bytes mapped in all, title bytes that stopped
+/// being shown in all, pools released in all. Live bytes that only grow while the bytes that
+/// stopped being shown stay flat point at a leak; the two growing together is churn.
+static WATCH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(target_os = "macos")]
+pub(in crate::native) fn watch_counts() -> [u64; 6] {
+    WATCH.each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Adds `bytes` to [`WATCH`]'s counter `i` (nothing for 0).
+fn watch_add(i: usize, bytes: u64) {
+    if bytes != 0 {
+        WATCH[i].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Takes `bytes` off [`WATCH`]'s counter `i` (nothing for 0).
+fn watch_sub(i: usize, bytes: u64) {
+    if bytes != 0 {
+        WATCH[i].fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 const CHANGES_KEPT: usize = 16_384;
@@ -121,8 +150,10 @@ impl Inner {
             .or_else(|| self.maps.range(at..end).next().map(|(&a, _)| a))
         {
             let m = self.maps.remove(&a).expect("overlapping mapping");
+            self.mapped_bytes -= m.len as u64;
             if a < at {
                 self.maps.insert(a, Map { len: at - a, ..m });
+                self.mapped_bytes += (at - a) as u64;
             }
             if a + m.len > end {
                 let cut = end - a;
@@ -134,6 +165,7 @@ impl Inner {
                         ..m
                     },
                 );
+                self.mapped_bytes += (m.len - cut) as u64;
                 break;
             }
         }
@@ -145,11 +177,24 @@ impl Inner {
 pub struct PoolTable {
     inner: Mutex<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
+    /// This table's shown bytes as last published to [`WATCH`], so the process's live count is the
+    /// sum over every table (the run has one; tests make many).
+    watch_mapped: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl PoolTable {
+    /// Publishes this table's live shown bytes to [`WATCH`] as the change since the last publish.
+    fn watch_publish(&self, mapped: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let last = self.watch_mapped.swap(mapped, Relaxed);
+        if mapped > last {
+            WATCH[2].fetch_add(mapped - last, Relaxed);
+        } else if mapped < last {
+            WATCH[2].fetch_sub(last - mapped, Relaxed);
+        }
+    }
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -613,6 +658,8 @@ thread_local! {
 
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
+        watch_add(0, 1);
+        watch_add(1, pool.len as u64);
         let mut g = self.lock();
         g.generation += 1;
         g.pools.insert(pool.id, pool.clone());
@@ -627,7 +674,14 @@ impl PoolObserver for PoolTable {
         for (a, b) in gone {
             g.note_change(a, b);
         }
+        let shown: u64 = g.maps.values().filter(|m| m.pool == pool.id).map(|m| m.len as u64).sum();
         g.maps.retain(|_, m| m.pool != pool.id);
+        g.mapped_bytes -= shown;
+        watch_add(4, shown);
+        watch_sub(0, 1);
+        watch_sub(1, pool.len as u64);
+        watch_add(5, 1);
+        self.watch_publish(g.mapped_bytes);
         g.released.push(pool.id);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
@@ -642,7 +696,9 @@ impl PoolObserver for PoolTable {
         }
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
+        let shown_before = g.mapped_bytes;
         g.cut(at, len);
+        watch_add(4, shown_before - g.mapped_bytes);
         g.note_change(at, at + len);
         let mapped_at = g.generation;
         g.maps.insert(
@@ -654,12 +710,18 @@ impl PoolObserver for PoolTable {
                 mapped_at,
             },
         );
+        g.mapped_bytes += len as u64;
+        watch_add(3, len as u64);
+        self.watch_publish(g.mapped_bytes);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
         let mut g = self.lock();
+        let shown_before = g.mapped_bytes;
         g.cut(at, len);
+        watch_add(4, shown_before - g.mapped_bytes);
+        self.watch_publish(g.mapped_bytes);
         g.note_change(at, at + len);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
@@ -676,6 +738,43 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    /// The memwatch counts follow the table: what is live falls as ranges are unmapped or remapped,
+    /// and the cumulative counters keep every byte mapped and every byte that stopped being shown.
+    /// The counters are process-wide, so the test reads them as deltas around what it does itself.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn watch_counts_follow_mappings_unmappings_and_releases() {
+        let before = watch_counts();
+        let [pools, pool_bytes, mapped, mapped_total, unmapped_total, released] = before;
+        let t = PoolTable::default();
+        let (p, q) = (pool(1), pool(2));
+        t.pool_created(&p);
+        t.pool_created(&q);
+        let mid = watch_counts();
+        assert_eq!(mid[0] - pools, 2, "two pools live");
+        assert_eq!(mid[1] - pool_bytes, 2 * 0x100_0000, "their bytes live");
+
+        t.mapped(0x7000_0000, 0x20_0000, &p, 0);
+        t.mapped(0x1000_0000, 0x10_0000, &q, 0);
+        t.unmapped(0x1000_8000, 0x8_0000);
+        // Remapping the same range replaces the bytes it showed.
+        t.mapped(0x7000_0000, 0x8_0000, &q, 0);
+        let mid = watch_counts();
+        assert_eq!(mid[2] - mapped, 0x20_0000 + 0x8_0000, "live shown bytes");
+        assert_eq!(mid[3] - mapped_total, 0x20_0000 + 0x10_0000 + 0x8_0000, "every mapping counted");
+        assert_eq!(mid[4] - unmapped_total, 0x8_0000 + 0x8_0000, "the unmapped and replaced bytes");
+
+        t.pool_released(&q);
+        let after = watch_counts();
+        assert_eq!(after[0] - pools, 1, "one pool live");
+        assert_eq!(after[1] - pool_bytes, 0x100_0000, "the released pool's bytes off");
+        assert_eq!(after[5] - released, 1, "one release in all");
+        // The release also stopped its 0x10_0000 shown bytes: the 0x8_0000 left of its mapping and
+        // the 0x8_0000 it had replaced the other pool's range with.
+        assert_eq!(after[4] - unmapped_total, 0x20_0000, "unmapped, replaced and released bytes");
+        assert_eq!(after[2] - mapped, 0x18_0000, "the bytes of the released pool's mappings off");
     }
 
     /// A cached signature is never served after the table changed: remapping or unmapping what a
