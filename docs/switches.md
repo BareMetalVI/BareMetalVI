@@ -43,10 +43,10 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FRAME_DUMP` | string | unset | value | diagnostic | &lt;seconds&gt;,&lt;file.ppm&gt;: after that many seconds, logs frame and shader counts and saves the last frame as PPM |
 | `BAREMETAL_IDLE_CURSOR_HIDE` | bool | off | number | experimental | 1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16) |
 | `BAREMETAL_LIFT_DIR` | string | unset | value | experimental | Folder of the recompiled title units (&lt;name&gt;/lib&lt;name&gt;.dylib, rt/librt.dylib) for the arm64 host |
-| `BAREMETAL_LIFT_FIXED_BASE` | bool | off | only 1 | experimental | 1 compiles the main executable's lifted units with its preferred ImageBase as a constant, eliminating IMG reloads (#745, expires 2026-12-16) |
+| `BAREMETAL_LIFT_FIXED_BASE` | bool | off | only 1 | experimental | Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_HOST_CPU` | bool | off | only 1 | experimental | 1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16) |
-| `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Path to a linker symbol order file (-Wl,-order_file) for arm64 lifted dylibs; hot units also drop -disable-machine-sink and -enable-misched=false (#745, expires 2026-12-16) |
-| `BAREMETAL_LIFT_PGO` | string | unset | value | experimental | PGO for arm64 lifts: 'generate' instruments lifted units (-fprofile-instr-generate), or a path to a .profdata file uses it (-fprofile-instr-use) (#745, expires 2026-12-16) |
+| `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16) |
+| `BAREMETAL_LIFT_PGO` | string | unset | value | experimental | Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16) |
 | `BAREMETAL_LIST_DXIL` | bool | off | set | diagnostic | Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds |
 | `BAREMETAL_MESH_PAIRS_OUT` | string | unset | value | diagnostic | Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program |
 | `BAREMETAL_NATIVE_NO_APPNAP` | bool | off | number | experimental | Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627) |
