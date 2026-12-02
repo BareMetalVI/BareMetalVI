@@ -9,6 +9,7 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
+pub mod frame_overlap;
 pub mod logging;
 pub mod policy;
 pub mod switch;

@@ -1653,7 +1653,7 @@ fn check_present_planes(
     let frames = if single.is_none() { 3 } else { 1 };
     for _ in 0..frames {
         let planes = match single { Some(0) => vec![bottom], Some(1) => vec![top], _ => vec![bottom, top] };
-        glue::present(q, &planes);
+        glue::present(q, &planes, 0);
     }
     glue::queue_signal(q, done, 1);
     assert_eq!(glue::frames_presented(), before, "present bypassed the wait and clears");

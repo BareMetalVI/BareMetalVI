@@ -16,6 +16,8 @@ pub mod disk;
 #[cfg(target_os = "macos")]
 pub mod bvh_metal;
 #[cfg(target_os = "macos")]
+mod frame_completion;
+#[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
 pub mod gfx;
