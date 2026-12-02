@@ -107,7 +107,8 @@ pub(crate) struct TitleOwned<T> {
 // `Drop` moves `Rc<T>` by value to `RETIRED` without touching `Rc`'s refcount or `T`.
 unsafe impl<T> Send for TitleOwned<T> {}
 // SAFETY: Shared references `&TitleOwned<T>` only expose `inner` when the caller follows the
-// `TITLE`-held convention above, serialising all `Rc` accesses onto the `TITLE` holder.
+// `TITLE`-held convention above. Bake preparation borrows immutable fields while retaining the
+// surrounding Arc. It never touches an Rc count or a mutable field.
 unsafe impl<T> Sync for TitleOwned<T> {}
 
 impl<T> TitleOwned<T> {
@@ -663,6 +664,15 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
     }
     let _bake = super::textures::bake::lock_timer();
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
+    scan_heap_draw_sources(t, lists, &mut scan);
+    t.finish_heap_draw_scan(scan);
+}
+
+pub(super) fn scan_heap_draw_sources(
+    t: &MetalTitle,
+    lists: &[This],
+    scan: &mut super::textures::bake::HeapDrawScan<Metal>,
+) {
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
     for &raw in lists.iter().filter(|l| !l.is_null()) {
@@ -724,7 +734,40 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
     for seg in &held {
         scan.visit_native_list(t, seg);
     }
-    t.finish_heap_draw_scan(scan);
+}
+
+impl FastState<Metal> {
+    pub(super) fn bake_draw_count(&self) -> usize {
+        self.bake_draws.len()
+    }
+
+    pub(super) fn visit_bake_draws(
+        &self,
+        scan: &mut super::textures::bake::ReadScan,
+        reads: &impl super::textures::bake::ReadViews,
+    ) {
+        use super::textures::bake::{HeapRead, ReadRoot};
+        // These projections only borrow immutable fields. The list guard keeps the containing
+        // Arcs alive. No Rc count, heap Cell or backend object is accessed on this helper.
+        let heap = |index: u32| {
+            let heap = self.heaps[index as usize].inner.as_deref().unwrap();
+            (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| HeapRead::new(heap))
+        };
+        for &index in &self.bake_draws {
+            let FastCmd::Draw { binding: Some(binding), scalars, tables, heaps: (Some(h), _), .. } =
+                &self.cmds[index].2 else { continue };
+            let Some(h) = heap(*h) else { continue };
+            let binding = binding.owned.inner.as_deref().unwrap();
+            let roots = (0..scalars.len().max(tables.len())).filter_map(|slot| {
+                let root = match tables.get(slot).copied().flatten() {
+                    Some((table, index)) => ReadRoot::Table(heap(table)?, index),
+                    None => ReadRoot::of(scalars.get(slot)?.as_ref()?)?,
+                };
+                Some((slot, root))
+            });
+            scan.visit(reads, binding, h, roots, |_, _| {}, false);
+        }
+    }
 }
 
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).

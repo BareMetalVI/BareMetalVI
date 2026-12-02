@@ -804,6 +804,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
+        let prepared_bake = super::packet_prep::bake::prepare(lists);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             use super::submit_timing::SyncReadScope;
             let _reads = SyncReadScope::enter(Metric::SyncUnattributedReads, None);
@@ -812,8 +813,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             if t.names_wanted() {
                 let segs = segments(t, None);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
-                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
-            } else {
+                if !super::packet_prep::bake::apply(t, lists, prepared_bake) {
+                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                }
+            } else if !super::packet_prep::bake::apply(t, lists, prepared_bake) {
                 super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             drop(bake_reads);
