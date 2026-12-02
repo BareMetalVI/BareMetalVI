@@ -491,6 +491,11 @@ fn apply_mode(
             unchanged = false;
         }
     }
+    // Pool mappings can change outside TITLE. Do not publish a packet if they changed
+    // while validation was reading its ranges.
+    if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
+        return false;
+    }
     let Some(mut scan) = combine(title, packet.snapshot.memory, packet.pieces) else {
         return false;
     };
