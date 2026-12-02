@@ -479,6 +479,7 @@ struct PlayButton: View {
 struct QuickPanel: View {
     @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
+    @State private var recommendation: MacRecommendation?
 
     var body: some View {
         let settings = model.settings
@@ -489,6 +490,13 @@ struct QuickPanel: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.inkPrimary)
                 Spacer()
+                Button("Recommended for this Mac") {
+                    recommendation = MacRecommendation.make(physicalMemory: ProcessInfo.processInfo.physicalMemory,
+                                                            gpuCores: ConsoleModel.appleGPUCores)
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11, weight: .medium))
+                .help("Choose the console profile, graphics and memory settings from this Mac's RAM and GPU cores")
                 Text(model.activePreset?.name ?? "Custom")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.accentSoft)
@@ -570,6 +578,19 @@ struct QuickPanel: View {
         }
         .foregroundStyle(theme.inkPrimary)
         .background(theme.inspectorSurface)
+        .alert("Recommended for this Mac", isPresented: Binding(
+            get: { recommendation != nil },
+            set: { if !$0 { recommendation = nil } }
+        ), presenting: recommendation) { choice in
+            Button("Apply") {
+                settings.data.console = choice.console
+                settings.updateQuick { $0 = choice.applied(to: $0) }
+                recommendation = nil
+            }
+            Button("Cancel", role: .cancel) { recommendation = nil }
+        } message: { choice in
+            Text(choice.reasons.joined(separator: "\n"))
+        }
     }
 
     private func binding<T: Equatable>(_ path: WritableKeyPath<QuickSettings, T>) -> Binding<T> {
