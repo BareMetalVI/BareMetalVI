@@ -14,16 +14,16 @@
 //! of the writes that reached it, never reset, so no announce can be lost to a
 //! race — a consumer that reads a generation before it reads the records picks
 //! up every write whose bump it has seen, and one whose bump lands too early
-//! (the store order in the stubs is bytes first, bump second) is seen by the
-//! next submission. False dirt (a bump for bytes a scan then finds unchanged, or
-//! a write racing a scan) only costs a rescan, which is what the unannounced
-//! path always does.
+//! (the notes store bytes first, bump second) is seen by the next submission.
+//! False dirt (a bump for bytes a scan then finds unchanged, or a write racing
+//! a scan) only costs a rescan, which is what the unannounced path always does.
 //!
-//! Producers: the loader's store-site stubs (which read [`table`]'s raw
-//! addresses) and its `memcpy`/`memmove`/`memset` wrappers ([`note_range`]).
-//! Consumer: the GPU host's mirroring path ([`Range::snapshot`],
-//! [`Range::chunk_gen`]). Registration happens under the host's lock when a
-//! heap is made; the stubs read the table lock-free.
+//! Producers: the lift's store-site notes (which reach
+//! [`note_range`] through the note hook the host installs) and the
+//! `memcpy`/`memmove`/`memset` wrappers. Consumer: the GPU host's mirroring
+//! path ([`Range::snapshot`], [`Range::chunk_gen`]). Registration happens under
+//! the host's lock when a heap is made; the producers read the table
+//! lock-free.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -37,14 +37,13 @@ pub const CHUNK: usize = 4096;
 /// switch.
 pub const MAX_RANGES: usize = 64;
 
-/// The size of one table entry in bytes; also the store-site stubs' stride.
+/// The size of one table entry in bytes; also [`note_range`]'s stride.
 pub const ENTRY_SIZE: usize = 24;
 
 /// One registered heap: its byte range in title memory and the address of its
-/// chunk-generation array. `repr(C)` for the store-site stubs, which read these
-/// fields at fixed offsets and take `gens` as a raw address. A free slot holds
-/// zeroes, which the producers' range check (`dst < start || dst >= end`)
-/// never matches: no `dst` is below 0, and every `dst` is at or above `end == 0`.
+/// chunk-generation array. A free slot holds zeroes, which the producers' range
+/// check (`dst < start || dst >= end`) never matches: no `dst` is below 0, and
+/// every `dst` is at or above `end == 0`.
 #[repr(C)]
 pub struct Entry {
     /// First byte of the heap's descriptor records; 0 when the slot is free.
@@ -55,8 +54,7 @@ pub struct Entry {
     pub gens: AtomicU64,
 }
 
-/// The table the producers scan. Its address, and [`LIVE`]'s, are baked into
-/// the loader's store-site stubs at patch time.
+/// The table the producers scan.
 static TABLE: [Entry; MAX_RANGES] = [const {
     Entry {
         start: AtomicU64::new(0),
@@ -65,16 +63,9 @@ static TABLE: [Entry; MAX_RANGES] = [const {
     }
 }; MAX_RANGES];
 
-/// How many leading entries of [`TABLE`] the stubs scan. Never decreases; free
-/// slots inside it are reused before the count grows.
+/// How many leading entries of [`TABLE`] the producers scan. Never decreases;
+/// free slots inside it are reused before the count grows.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-
-/// The address of the entry table and of its live count, for the store-site
-/// stubs the loader emits. The table is all-zero until the first heap is
-/// registered, and the stubs announce nothing then.
-pub fn table() -> (*const Entry, *const AtomicUsize) {
-    (TABLE.as_ptr(), &LIVE)
-}
 
 /// A registered heap's write generations: the index of its [`TABLE`] entry. A
 /// handle stays valid (its slot never moves) until the heap is unregistered.

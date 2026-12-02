@@ -417,7 +417,7 @@ mod keep {
         h.follow_title_pages();
         h.forget_released();
         h.prep_scope.set(h.prep_scope.get() + 1);
-        let _scope = h.clean_tables.begin(true);
+        let _scope = h.clean_tables.begin(true, false);
         h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], None);
     }
     /// Whether the mirror cache holds a snapshot of the record in `slot`.
@@ -845,7 +845,7 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
             h.follow_title_pages();
             h.forget_released();
             h.prep_scope.set(h.prep_scope.get() + 1);
-            let _scope = h.clean_tables.begin(true);
+            let _scope = h.clean_tables.begin(true, false);
             let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
             for _ in 0..2 {
                 h.remirror_tables(&[Some(Root::Table(heap.clone(), table))], Some(&binding));
@@ -4450,3 +4450,4 @@ fn check_counts_the_changes_no_write_announced() {
     h.drop_heap(start);
     // SAFETY: the value is this test's to remove.
     unsafe { std::env::remove_var("BAREMETAL_DESC_SITES") };
+}

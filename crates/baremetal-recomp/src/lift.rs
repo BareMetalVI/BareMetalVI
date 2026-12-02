@@ -468,6 +468,7 @@ impl L<'_> {
             (true, false) => ("SPILL_CALL()", "RELOAD_CALL()"),
             (true, true) => ("SPILLY_CALL()", "RELOADY_CALL()"),
         }
+    }
 
     /// The note a mapped descriptor store emits right after itself (#536): `rt_desc_note` with the
     /// store's destination and width in bytes, handed to the host's write generations by the
@@ -1537,7 +1538,7 @@ mod tests {
         let is_func = move |va: u64| va == at || va == plain || va == reader;
         let reads = move |va: u64| va == reader;
         let f = FuncIn { begin_va: at, end_va: at + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads) };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads), desc_sites: None };
         let c = lift_function(&ctx, &f).unwrap();
         // The plain callee and `call rax`: the ABI spill; the reader and the import (`call [rip+x]`): the full one.
         assert_eq!(c.matches("SPILL_CALL();").count(), 2, "{c}");
@@ -1547,7 +1548,7 @@ mod tests {
         let c = lift_function(&ctx, &f).unwrap();
         assert!(!c.contains("SPILL_CALL()"), "{c}");
         // Off: no ABI spill at all.
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None, desc_sites: None };
         let f = FuncIn { landing_pads: vec![], ..f };
         assert!(!lift_function(&ctx, &f).unwrap().contains("SPILL_CALL()"));
     }
@@ -1639,7 +1640,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: Some(sites) };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None, desc_sites: Some(sites) };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
