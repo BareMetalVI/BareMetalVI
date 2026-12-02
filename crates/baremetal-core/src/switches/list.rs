@@ -381,6 +381,8 @@ super::switches! {
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_VOLUME_MIPS: Enum = "off", Gpu, Experimental, Value,
+        "1 defers unmapped leading mips of linear sampled volumes. check logs candidates (#745 M1.3, until 2026-12-16)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,

@@ -41,6 +41,8 @@ mod attachments;
 pub(crate) mod bake;
 mod in_title;
 mod staging;
+#[cfg(target_os = "macos")]
+mod volume_mips;
 
 #[cfg(target_os = "macos")]
 pub(super) mod write_watch;
@@ -375,6 +377,9 @@ impl TextureInfo {
         let n = n.min(desc.mips.saturating_sub(1));
         desc.width = (desc.width >> n).max(1);
         desc.height = (desc.height >> n).max(1);
+        if desc.dim == TexDim::D3 {
+            desc.depth_or_layers = (desc.depth_or_layers >> n).max(1);
+        }
         desc.mips -= n;
         Some(desc)
     }
@@ -462,7 +467,17 @@ fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usiz
 /// Number of leading title mip levels (`dropped_levels()` or more) that should be left off `info`
 /// right now because leading fine mips above the tail have zero mapped pages in `pools`. Outside
 /// pools (`!pools.any_mapped(memory, size)`), falls back to `info.dropped_levels()`.
-pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> usize {
+fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> usize {
+    if info.dimension == Dimension::Tex3d {
+        #[cfg(target_os = "macos")]
+        return volume_mips::leading_mips(info, pools);
+        #[cfg(not(target_os = "macos"))]
+        return 0;
+    }
+    count_unmapped_leading_mips(info, pools)
+}
+
+fn count_unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> usize {
     let floor = info.dropped_levels();
     let Some(desc) = info.desc() else {
         return floor;
@@ -470,7 +485,6 @@ pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> us
     if info.render_target()
         || desc.format.is_depth()
         || info.flags & UNORDERED_ACCESS != 0
-        || info.dimension == Dimension::Tex3d
         || !info.layout.addressable()
         || desc.mips < 2
         || !pools.any_mapped(info.memory as u64, info.size as u64)
@@ -2153,7 +2167,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let pools = self.host.memory();
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
-        let dropped = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) };
+        let dropped = if self.full.contains(&key)
+            || (info.dimension == Dimension::Tex3d && self.barrier_owned.contains(&key))
+        {
+            0
+        } else {
+            unmapped_leading_mips(&info, &pools)
+        };
         let Some(desc) = info.host_desc_without(dropped) else {
             // Loud once per format: views of it get no texture and their draws sample nothing.
             static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -2718,6 +2738,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn copy_level(&mut self, key: usize, mip: usize) -> Option<usize> {
         self.realize(key);
         let dropped = self.host.dropped_count(key);
+        // A copy can write a retained mip. Keep the whole volume before that happens so a later
+        // pool remap cannot replace GPU-written contents with a fresh allocation.
+        if dropped != 0 && self.title_desc(key).is_some_and(|desc| desc.dim == TexDim::D3) {
+            return self.full_levels(key).then_some(mip);
+        }
         if let Some(level) = mip.checked_sub(dropped) {
             return Some(level);
         }
@@ -3571,6 +3596,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
         for key in keys {
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
+                if t.info.dimension == Dimension::Tex3d && t.gpu_written {
+                    return None;
+                }
                 let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
                 (d < t.dropped)
                     .then(|| t.info.host_desc_without(d).map(|desc| (d, t.info.dropped_levels(), desc)))
@@ -6580,6 +6608,79 @@ mod barrier_ownership_tests {
         assert_eq!(t.textures[&1].dropped, 0);
         assert!(!t.trimmed.contains(&1));
         assert_eq!(t.host.dropped_count(1), 0);
+    }
+
+    #[test]
+    fn linear_volume_leading_mip_requires_no_mapped_slice() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = PoolTable::default();
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            width: 256,
+            height: 256,
+            depth: 4,
+            mips: 2,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let va = 0x4_0000_0000usize;
+        let fine_offset = layout.mips[0].offset as usize;
+        let slice_size = layout.slice_size as usize;
+        let backing = vec![0u8; layout.size as usize];
+        let pool = PoolInfo {
+            id: 1,
+            base: backing.as_ptr() as usize,
+            len: backing.len(),
+            memory_entry: None,
+        };
+        pools.pool_created(&pool);
+        for z in 0..2 {
+            let coarse_offset = z * slice_size;
+            pools.mapped(va + coarse_offset, fine_offset, &pool, coarse_offset);
+        }
+        let info = TextureInfo {
+            dimension: Dimension::Tex3d,
+            format: 28,
+            width: 256,
+            height: 256,
+            depth_or_layers: 4,
+            flags: 0,
+            layout,
+            memory: va as *const u8,
+            size: backing.len(),
+        };
+        let dropped = volume_mips::candidate(&info, &pools);
+        assert_eq!(dropped, 1);
+        let desc = info.host_desc_without(dropped).unwrap();
+        assert_eq!(
+            (desc.width, desc.height, desc.depth_or_layers, desc.mips),
+            (128, 128, 2, 1)
+        );
+        let enabled = baremetal_core::switches::TEXTURE_VOLUME_MIPS.var().as_deref() == Ok("1");
+        let mut title = Title::new(Recording::default(), Arc::new(pools));
+        title.texture_created(1, info.clone());
+        assert!(title.realize(1));
+        assert_eq!(title.host.dropped_count(1), usize::from(enabled));
+
+        let pools = title.host.memory();
+        let last_slice_fine = 3 * slice_size + fine_offset;
+        pools.mapped(va + last_slice_fine, slice_size - fine_offset, &pool, last_slice_fine);
+        assert_eq!(volume_mips::candidate(&info, &pools), 0);
+        title.upgrade_trimmed_textures();
+        assert_eq!(title.host.dropped_count(1), 0);
+
+        pools.unmapped(va + last_slice_fine, slice_size - fine_offset);
+        title.texture_released(1);
+        title.texture_created(1, info);
+        assert!(title.realize(1));
+        assert_eq!(title.host.dropped_count(1), usize::from(enabled));
+        assert_eq!(title.copy_level(1, 1), Some(1));
+        assert_eq!(title.host.dropped_count(1), 0);
     }
 
     fn aliased_texture_pair() -> (Title<Recording>, TextureInfo, TextureInfo, Vec<u8>) {
