@@ -43,6 +43,8 @@ super::switches! {
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
         "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
+    LIFT_NEON_HELPERS: Bool = "off", App, Experimental, OnlyOne,
+        "1 lifts with bit-exact NEON fast paths for hot vector helpers (FMA, pshufb) (#894, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,

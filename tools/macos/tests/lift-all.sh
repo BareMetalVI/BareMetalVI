@@ -129,6 +129,21 @@ if BAREMETAL_LIFT_FPCR_AH=yes run_lift; then echo "unexpected: a bad BAREMETAL_L
 BAREMETAL_LIFT_FPCR_AH=off run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
 
+# BAREMETAL_LIFT_NEON_HELPERS=1 compiles with -DRT_NEON_HELPERS under its own key; 0 goes back to the default.
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
+grep -F -- '-DRT_NEON_HELPERS' "$tmp/clang.log" >/dev/null
+refute cmp -s "$tmp/default.inputs" "$lift/.inputs"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+rm "$tmp/clang.log"
+BAREMETAL_LIFT_NEON_HELPERS=1 run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -e "$tmp/clang.log" ]]
+BAREMETAL_LIFT_NEON_HELPERS=0 run_lift
+refute grep -qF -- '-DRT_NEON_HELPERS' "$tmp/clang.log"
+cmp -s "$tmp/default.inputs" "$lift/.inputs"
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
 # Store mode (#816): the lift is keyed by its inputs, not by the checkout or lift path.
 store="$tmp/lift store"
 links="$tmp/links"

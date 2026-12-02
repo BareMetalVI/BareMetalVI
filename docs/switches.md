@@ -47,6 +47,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LIFT_FPCR_AH` | enum | off | value | experimental | Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30) |
 | `BAREMETAL_LIFT_HOST_CPU` | bool | off | only 1 | experimental | 1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_HOST_LIB` | enum | off | value | experimental | 1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16) |
+| `BAREMETAL_LIFT_NEON_HELPERS` | bool | off | only 1 | experimental | 1 lifts with bit-exact NEON fast paths for hot vector helpers (FMA, pshufb) (#894, expires 2026-12-16) |
 | `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_PGO` | string | unset | value | experimental | Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16) |
 | `BAREMETAL_LIST_DXIL` | bool | off | set | diagnostic | Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds |
