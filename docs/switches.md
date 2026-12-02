@@ -335,7 +335,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_PROVE_DESCRIPTOR_RELAYS`](#baremetal_prove_descriptor_relays) | bool | on | number | kill switch | Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value |
 | `BAREMETAL_PROVE_MESH_SPILL_COPIES` | bool | on | number | kill switch | Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08) |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
-| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | 64 raw, 128 quad, 8192 LDS lockstep, 1024 exact math, 2048 exact flush (#745, review by 2026-12-15) |
+| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | 64 raw, 128 quad, 1024/2048 float, 8192 LDS, 32768 sat casts (#679, #745, review by 2026-12-15) |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
 | `BAREMETAL_WARP` | bool | off | number | deprecated | Uses the D3D12 WARP software adapter instead of hardware (Windows host only) |
@@ -774,6 +774,7 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 | 8192 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. On a 32-lane host the fast path runs the wave as two host waves that meet at group barriers with UAV fences; lockstep, already the translation of such programs when the fast path refuses them, needs fewer for some programs and more for others. On a 21,571-program corpus it is kept for 47 programs: group barriers 2,769 → 1,794, fences 1,571 → 586, branches +1.5%. Where lockstep refuses or has as many barriers or more, the output is as before. | #745 (B3.3). |
 | 1024 | Simplify min/max and legacy multiply using known operands. Keep the ordinary behavior for signed-zero ties and values whose treatment depends on the host's denormal mode. | Halfwave's `fast_math`, restricted to the semantics of this lowering. |
 | 2048 | Fold a constant flush and bypass a second flush on a value already known to have no denormals. | Halfwave's `fast_flush`. |
+| 32768 | Saturate float-to-i32 and float-to-u32 conversions. Check the range before casting so an exceptional input cannot make a later store disappear. | #679 |
 
 These bits preserve the ordinary lowering's inputs, outputs, and lane selection. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
