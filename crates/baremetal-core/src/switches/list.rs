@@ -153,6 +153,36 @@ super::switches! {
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ALPHA_TO_COVERAGE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16)";
+    AMBIENT: Enum = "1 without the builder", Gpu, Stable, Value,
+        "Stand-in for indirect light: 1 (the default while the ray-tracing builder is off), estimate, or 0 for off";
+    AMBIENT_AIR: Float = "1.5", Gpu, Experimental, Value,
+        "Estimate mode: limit of atmospheric scattering as a multiple of ambient light; 0 turns that pass off";
+    AMBIENT_AIR_PASS: String = "unset", Gpu, Experimental, Value,
+        "Estimate mode: hash:entry of the compute pass that writes the scattering volume; unset matches it by name";
+    AMBIENT_FLOOR: Float = "0.1", Gpu, Experimental, Value,
+        "Estimate mode: fraction of ambient light given when few bright surfaces are visible";
+    AMBIENT_KEEP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 uses the stand-in as a floor under the title's own indirect light instead of replacing it";
+    AMBIENT_KEEP_CAP: Float = "0", Gpu, Experimental, Value,
+        "Luminance limit, as a multiple of ambient light, of the indirect light keep mode preserves; 0 is no limit";
+    AMBIENT_LEVEL: Float = "0.6", Gpu, Experimental, Value,
+        "Intensity of the ambient stand-in";
+    AMBIENT_PASS: String = "per pipeline profile", Gpu, Experimental, Value,
+        "hash:entry of the compute pass whose indirect diffuse output the stand-in replaces";
+    AMBIENT_RADIANCE_PASS: String = "unset", Gpu, Experimental, Value,
+        "Estimate mode: hash:entry of the compute pass that updates the radiance cache; unset matches it by name";
+    AMBIENT_REFLECT: Float = "0.5", Gpu, Experimental, Value,
+        "Upper bound of the reflection history's intensity";
+    AMBIENT_REFLECT_FLOOR: Float = "0.15", Gpu, Experimental, Value,
+        "Lowest reflection of surfaces while the ray-tracing builder is off; at most BAREMETAL_AMBIENT_REFLECT";
+    AMBIENT_REFLECT_PASS: String = "per pipeline profile", Gpu, Experimental, Value,
+        "hash:entry of the compute pass that last writes the reflection history";
+    AMBIENT_SHADE: List = "1,0.6,0.1,0.45", Gpu, Experimental, Value,
+        "Four numbers: how much the depth image darkens ambient light near corners and creases";
+    AMBIENT_SKY: List = "0.36,0.05,0.4", Gpu, Experimental, Value,
+        "Three numbers: how ambient light follows the sky reflection image; off stops it";
+    AMBIENT_SKY_PASS: String = "per pipeline profile", Gpu, Experimental, Value,
+        "16-digit hash of the draw that writes the sky reflection image";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,

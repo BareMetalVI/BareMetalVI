@@ -452,6 +452,21 @@ mod tests {
     }
 
     #[test]
+    fn every_setting_the_stand_in_reads_is_a_registry_switch() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let get = |key: &str| {
+            asked.borrow_mut().push(key.to_owned());
+            (key == "BAREMETAL_AMBIENT").then(|| "estimate".to_owned())
+        };
+        assert!(Settings::read(get).is_some());
+        let asked = asked.into_inner();
+        assert!(asked.iter().any(|key| key == "BAREMETAL_AMBIENT_AIR_PASS"), "{asked:?}");
+        for key in &asked {
+            assert!(baremetal_core::switches::find(key).is_some(), "{key} has no registry row");
+        }
+    }
+
+    #[test]
     fn settings_default_on_without_the_builder() {
         let settings = Settings::read(|_| None).unwrap();
         assert_eq!(
