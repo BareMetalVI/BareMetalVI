@@ -145,6 +145,36 @@ super::switches! {
     // Gpu
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
+    AMBIENT: Enum = "on without the builder", Gpu, Experimental, Value,
+        "Stand-in for indirect light while the ray-tracing builder is off: 1 (default), estimate, or 0 for off";
+    AMBIENT_AIR: Float = "1.5", Gpu, Experimental, Value,
+        "Limits atmospheric scattering in estimate mode, as a multiple of ambient light; 0 turns the pass off";
+    AMBIENT_AIR_PASS: String = "unset", Gpu, Experimental, Value,
+        "Selects the compute pass that writes the scattering volume for estimate mode (hash:entry)";
+    AMBIENT_FLOOR: Float = "0.1", Gpu, Experimental, Value,
+        "Gives estimate mode light when few bright surfaces are visible";
+    AMBIENT_KEEP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 uses the stand-in as a floor under the existing indirect light";
+    AMBIENT_KEEP_CAP: Float = "0", Gpu, Experimental, Value,
+        "Limits the luminance of the indirect light that keep mode preserves; 0 leaves it uncapped";
+    AMBIENT_LEVEL: Float = "0.6", Gpu, Experimental, Value,
+        "Intensity of the ambient light";
+    AMBIENT_PASS: String = "per console profile", Gpu, Experimental, Value,
+        "Selects the compute pass that writes indirect diffuse light and its table entry (hash:entry)";
+    AMBIENT_RADIANCE_PASS: String = "unset", Gpu, Experimental, Value,
+        "Selects the compute pass that updates the radiance cache for estimate mode (hash:entry)";
+    AMBIENT_REFLECT: Float = "0.5", Gpu, Experimental, Value,
+        "Bounds the intensity of the reflection history";
+    AMBIENT_REFLECT_FLOOR: Float = "0.15", Gpu, Experimental, Value,
+        "Minimum reflection of surfaces while the ray-tracing builder is off";
+    AMBIENT_REFLECT_PASS: String = "per console profile", Gpu, Experimental, Value,
+        "Selects the compute pass that last writes the reflection history (hash:entry)";
+    AMBIENT_SHADE: List = "1,0.6,0.1,0.45", Gpu, Experimental, Value,
+        "Uses the depth image to reduce ambient light near corners and creases";
+    AMBIENT_SKY: List = "0.36,0.05,0.4", Gpu, Experimental, Value,
+        "Follows light sampled from the sky reflection image; off turns it off";
+    AMBIENT_SKY_PASS: String = "per console profile", Gpu, Experimental, Value,
+        "Selects the draw that writes the sky reflection image (16-digit hash)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
