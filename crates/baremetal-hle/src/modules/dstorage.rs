@@ -258,7 +258,11 @@ extern "system" fn create_status_array(
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray {
+            entries,
+            since: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
+            warned: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
+        },
     );
     put(out, array)
 }
@@ -385,6 +389,11 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// Since when each entry has been pending, and when its state was last
+    /// warned, on the clock of [`now_nanos`]; 0 before the first pending
+    /// (#953).
+    since: Box<[AtomicU64]>,
+    warned: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -399,24 +408,72 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
+/// The title polls this without sleeping while it loads: about 1.7 million
+/// polls a second (#953), where the `Sleep(1)` loop the comment here used
+/// to describe would reach at most a thousand a second per thread. A
+/// pending entry is normal for that whole time, so no poll of it says
+/// anything; one that stays pending for seconds does, by itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let pending = status_result(this, index) == E_PENDING;
     if pending {
-        // Debugging: a request polled this long is stuck; say where its queue's requests are.
-        static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(5000) {
-            log_pending(this, index, n);
+        // SAFETY: an array we created and the title still holds.
+        let array = &unsafe { &*this }.state;
+        if let Some(pending) = array.warn_when_stuck(index, now_nanos()) {
+            log_pending(this, index, pending);
         }
     }
     !pending
 }
 
-/// Logs the state of every lane (the scheduler's queue) for a status entry still pending.
+/// Nanoseconds on one clock, for a status entry's pending bookkeeping (#953).
+fn now_nanos() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+
+/// Nanoseconds a status entry stays pending before it is stuck and warns;
+/// while it stays pending, the next warning waits this long after the one
+/// before (#953). Loading's requests each finish well inside two seconds,
+/// so they warn about nothing.
+const STUCK_AFTER: u64 = 2_000_000_000;
+const STUCK_EVERY: u64 = 10_000_000_000;
+
+impl StatusArray {
+    /// Whether to warn for a pending entry at `now`, and for how long it
+    /// has been pending: each entry's own clock, not a count of polls over
+    /// every array (#953). Warns once after `STUCK_AFTER`, then at most
+    /// every `STUCK_EVERY`; the exchange keeps concurrent pollers to one
+    /// warning.
+    fn warn_when_stuck(&self, index: u32, now: u64) -> Option<std::time::Duration> {
+        let (since, warned) = (
+            self.since.get(index as usize)?,
+            self.warned.get(index as usize)?,
+        );
+        let since = since.load(Ordering::Relaxed);
+        let last = warned.load(Ordering::Relaxed);
+        // A `warned` older than `since` is from an earlier pending period.
+        let (reference, after) = if last > since {
+            (last, STUCK_EVERY)
+        } else {
+            (since, STUCK_AFTER)
+        };
+        if now.saturating_sub(reference) < after {
+            return None;
+        }
+        warned
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?; // another poller warned first
+        Some(std::time::Duration::from_nanos(now.saturating_sub(since)))
+    }
+}
+
+/// Logs the state of every lane (the scheduler's queue) for a status entry
+/// still pending: which array entry, for how long, and what it waits for.
 #[inline(never)]
-fn log_pending(this: Array, index: u32, polls: u64) {
+fn log_pending(this: Array, index: u32, pending: std::time::Duration) {
     let Some(s) = scheduler() else { return };
     let lanes = s.lock();
     let state: Vec<String> = lanes
@@ -437,7 +494,15 @@ fn log_pending(this: Array, index: u32, polls: u64) {
         })
         .collect();
     let running = running_reads(&lanes);
-    tracing::warn!(array = ?this, index, polls, staged = lanes.staged, ?state, ?running, "dstorage: a status entry is still pending");
+    tracing::warn!(
+        array = ?this,
+        index,
+        pending = format_args!("{:.1} s", pending.as_secs_f64()),
+        staged = lanes.staged,
+        ?state,
+        ?running,
+        "dstorage: a status entry is still pending"
+    );
 }
 
 /// The reads running longest (at most 8), oldest first: for how long, on which worker, and what
@@ -1052,13 +1117,18 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    let Some(entry) = state.entries.get(index as usize) else {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    // The entry's own pending period starts here, so a warning can say how
+    // long this request has kept it pending, not how long everything has
+    // been polled (#953). Stored before the entry: a poll that sees the
+    // `E_PENDING` below reads this or a later period's stamp.
+    state.since[index as usize].store(now_nanos(), Ordering::Relaxed);
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(this, Command::Status(Status { array, index }));
@@ -2073,6 +2143,176 @@ mod tests {
         }
         l.finish(&job, Ok(()));
         assert!(running_reads(&l).is_empty());
+    }
+
+    /// The tracing lines a closure logs on this thread, for the tests that
+    /// check what a warning says. The suite runs one test at a time (#148).
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        #[derive(Clone)]
+        struct Lines(std::sync::Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Lines {
+            type Writer = Lines;
+
+            fn make_writer(&self) -> Lines {
+                self.clone()
+            }
+        }
+
+        let lines = Lines(std::sync::Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(lines.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f();
+        let bytes = std::mem::take(&mut *lines.0.lock().unwrap_or_else(|e| e.into_inner()));
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// A completing entry unblocks the title's poll: `IsComplete` is false
+    /// while an earlier read of the entry's segment runs, and true once the
+    /// entry is written (#953).
+    #[test]
+    fn a_completing_entry_unblocks_the_poll() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        add_ref_instance(array);
+        // The entry goes pending with a fresh stamp, as `enqueue_status` writes.
+        // SAFETY: an array we created.
+        unsafe {
+            (*array).state.entries[0].store(E_PENDING, Ordering::Release);
+            (*array).state.since[0].store(now_nanos(), Ordering::Relaxed);
+        }
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status { array, index: 0 }));
+        l.submit(0);
+        let job = l.start().unwrap();
+        let is_done: extern "system" fn(Array, u32) -> bool = call(array.cast(), 0x18);
+        assert!(!is_done(array, 0), "pending while the read before it runs");
+        l.finish(&job, Ok(())); // `flush` writes the entry
+        assert!(is_done(array, 0), "the poll ends when the entry is written");
+    }
+
+    /// The warning times each entry by itself: one pending under two seconds
+    /// warns nothing however often it is polled, one that stays pending warns
+    /// once and then at most every ten seconds, and each entry keeps its own
+    /// clock (#953). Before, one poll count over every array and entry
+    /// warned the 5000th poll, whatever that entry was pending on.
+    #[test]
+    fn a_pending_entry_warns_by_its_own_clock() {
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        let state = unsafe { &(*array).state };
+        for entry in &state.entries {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        const SECOND: u64 = 1_000_000_000;
+        state.since[0].store(100 * SECOND, Ordering::Relaxed);
+        state.since[1].store(101 * SECOND, Ordering::Relaxed);
+        // Loading: pending under two seconds, nothing.
+        assert_eq!(state.warn_when_stuck(0, 101 * SECOND + 900_000_000), None);
+        // Two seconds pending: one warning, with this entry's own time.
+        assert_eq!(
+            state.warn_when_stuck(0, 102 * SECOND),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(state.warn_when_stuck(0, 102 * SECOND), None, "warned once");
+        // Then at most every ten seconds.
+        assert_eq!(state.warn_when_stuck(0, 111 * SECOND + 999_999_999), None);
+        assert_eq!(
+            state.warn_when_stuck(0, 112 * SECOND),
+            Some(Duration::from_secs(12))
+        );
+        // The other entry's clock is its own, not moved by the first's polls.
+        assert_eq!(state.warn_when_stuck(1, 102 * SECOND), None);
+        assert_eq!(
+            state.warn_when_stuck(1, 103 * SECOND),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    /// The warning names the stuck entry: which array and entry, how long it
+    /// has been pending — while polls of entries pending inside two seconds
+    /// say nothing however many they are, and a completing entry unblocks its
+    /// poll with nothing more logged (#953).
+    #[test]
+    fn the_pending_warning_names_the_stuck_entry() {
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        let state = unsafe { &mut (*array).state };
+        let now = now_nanos();
+        for (i, entry) in state.entries.iter_mut().enumerate() {
+            entry.store(E_PENDING, Ordering::Release);
+            state.since[i].store(now, Ordering::Relaxed);
+        }
+        let is_done: extern "system" fn(Array, u32) -> bool = call(array.cast(), 0x18);
+        // Loading: pending inside two seconds, and no poll of it says
+        // anything — the 5000th poll of every array together used to warn.
+        let warnings = logged(|| {
+            for _ in 0..10_000 {
+                assert!(!is_done(array, 0), "the entry stays pending");
+                assert!(!is_done(array, 1), "the entry stays pending");
+            }
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // A completing entry unblocks its poll, still with nothing said.
+        state.entries[1].store(S_OK, Ordering::Release);
+        let warnings = logged(|| {
+            assert!(is_done(array, 1), "a completing entry unblocks the poll");
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Two seconds pending: one warning, naming the entry and its own
+        // pending time.
+        let warnings = logged(|| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(2200) {
+                assert!(!is_done(array, 0), "the stuck entry stays pending");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let line = &warnings[0];
+        for part in [
+            "a status entry is still pending",
+            "index=0",
+            "pending=2.",
+            &format!("{:?}", array),
+        ] {
+            assert!(line.contains(part), "{part:?} in {line:?}");
+        }
+        // Warned once: further polls say nothing, and completing the entry
+        // ends its poll.
+        let warnings = logged(|| {
+            for _ in 0..1000 {
+                assert!(!is_done(array, 0), "the stuck entry stays pending");
+            }
+            state.entries[0].store(S_OK, Ordering::Release);
+            assert!(is_done(array, 0), "the poll ends when the entry is written");
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// A request with an option `execute` refuses is named without reading its source, which need

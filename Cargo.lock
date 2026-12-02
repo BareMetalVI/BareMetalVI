@@ -170,6 +170,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "windows",
  "windows-core",
  "windows-sys",
