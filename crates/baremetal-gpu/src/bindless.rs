@@ -28,7 +28,10 @@ enum Seen {
     /// A view left without a host view (textures the title placed itself),
     /// by kind (diagnostics: `KINDS`), with a placed texture's address and
     /// console bytes.
-    Left(#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] (usize, u64, u64)),
+    Left {
+        #[cfg(feature = "diagnostics")]
+        details: (usize, u64, u64),
+    },
 }
 
 /// Kinds of views left without a host view, for the census.
@@ -121,7 +124,7 @@ impl Inner {
                     self.textures.remove(r);
                 }
             }
-            Seen::Left(_) => {}
+            Seen::Left { .. } => {}
         }
     }
 }
@@ -130,7 +133,16 @@ impl Viewed {
     /// Title slot `index` now holds `view` (none: no view), made on the
     /// host (`made`) or left without a host view.
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
-        let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
+        let seen = view.and_then(|v| {
+            if made {
+                seen(v)
+            } else {
+                Some(Seen::Left {
+                    #[cfg(feature = "diagnostics")]
+                    details: left_kind(v),
+                })
+            }
+        });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = inner.slots.remove(&index) {
             inner.count(&old, false);
@@ -174,6 +186,7 @@ fn seen(view: &View) -> Option<Seen> {
     Some(Seen::Buffer(shadow, address, len, uav))
 }
 
+#[cfg(feature = "diagnostics")]
 fn left_kind(view: &View) -> (usize, u64, u64) {
     match view {
         View::Placed(_, resource, desc) if resource[0] != 1 => {
@@ -375,7 +388,7 @@ pub(crate) fn log(frames: f64) {
             match seen {
                 Seen::Buffer(..) => buffers += 1,
                 Seen::Texture(_) => textures += 1,
-                Seen::Left((k, address, bytes)) => {
+                Seen::Left { details: (k, address, bytes) } => {
                     left[*k] += 1;
                     if *k == 2 {
                         let b = placed.entry(*address).or_insert(0u64);

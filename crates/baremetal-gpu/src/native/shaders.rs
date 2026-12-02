@@ -415,6 +415,61 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
     }
 }
 
+/// What a pipeline's [`Binding`] is made of besides its DXIL: the user-data map, the root views,
+/// the static samplers and the rest of what the host binds (`Binding::of`). Shaders of one DXIL
+/// that differ in any of it need pipelines of their own (#528, was #473).
+fn hash_bindings(h: &mut blake3::Hasher, shader: &HostShader) {
+    use std::io::Write;
+    // Every field by name: one added to `HostShader` must be decided here.
+    let HostShader {
+        stage,
+        dxil: _,
+        user_data,
+        samplers,
+        static_samplers,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        memory,
+        memory_writes,
+        view_addresses,
+        heap,
+        heap_writes,
+        view_marks,
+        splits,
+        table_entries,
+    } = shader;
+    let _ = write!(
+        h,
+        "{stage:?}{user_data:?}{samplers:?}{static_samplers:?}{root_cbvs:?}{root_srvs:?}{root_uavs:?}\
+         {memory}{memory_writes}{view_addresses}{heap}{heap_writes}{view_marks}{splits:?}{table_entries:?}"
+    );
+}
+
+/// The key of a compute pipeline in [`Libraries`].
+fn compute_key(shader: &HostShader) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&shader.dxil);
+    hash_bindings(&mut h, shader);
+    *h.finalize().as_bytes()
+}
+
+/// The key of a render pipeline in [`Libraries`].
+fn render_key(vs: &HostShader, more: &[&HostShader], ps: Option<&HostShader>, graphics: &Graphics) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&vs.dxil);
+    h.update(ps.map_or(&[][..], |p| &p.dxil));
+    h.update(format!("{graphics:?}").as_bytes());
+    for pass in more {
+        h.update(b"pass").update(&pass.dxil.len().to_le_bytes()).update(&pass.dxil);
+    }
+    // The bindings are part of the pipeline's: the arguments, the root views, the samplers.
+    hash_bindings(&mut h, vs);
+    ps.inspect(|p| hash_bindings(&mut h, p));
+    more.iter().for_each(|pass| hash_bindings(&mut h, pass));
+    *h.finalize().as_bytes()
+}
+
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
@@ -425,7 +480,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused(why::UNSUPPORTED);
         }
-        let key = *blake3::hash(&shader.dxil).as_bytes();
+        let key = compute_key(shader);
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
             return p.clone();
@@ -478,7 +533,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let left = shaders
             .into_iter()
             .filter(|(name, shader)| {
-                let key = *blake3::hash(&shader.dxil).as_bytes();
+                let key = compute_key(shader);
                 let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
                 };
@@ -537,16 +592,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.refuse(name, why.into());
             return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused(why::UNSUPPORTED) };
         }
-        let mut h = blake3::Hasher::new();
-        h.update(&vs.dxil);
-        h.update(ps.map_or(&[][..], |p| &p.dxil));
-        h.update(format!("{graphics:?}").as_bytes());
-        for pass in more {
-            h.update(b"pass").update(&pass.dxil.len().to_le_bytes()).update(&pass.dxil);
-        }
-        // The arguments are part of the pipeline's binding.
-        h.update(format!("{:?}{:?}", vs.user_data, ps.map(|p| &p.user_data)).as_bytes());
-        let key = *h.finalize().as_bytes();
+        let key = render_key(vs, more, ps, graphics);
         if let Some(p) = self.libraries.render.get(&key) {
             self.shaders.cached += 1;
             return p.clone();
@@ -788,5 +834,80 @@ mod builder_tests {
         let runs = builder_requested(std::env::var_os("BAREMETAL_BVH_BUILDER").as_deref());
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
+    }
+}
+
+/// Pipelines of one DXIL with different bindings are different pipelines (#528, was #473): the
+/// cached pipeline carries the shader's `Binding`, which the DXIL does not determine. CPU only.
+#[cfg(all(test, target_os = "macos"))]
+mod key_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::View;
+    use baremetal_shader::emit::StaticSampler;
+
+    /// A translated compute shader with no bindings of its own.
+    fn shader() -> HostShader {
+        let container = crate::pipeline::test_compute_container(&[0xBF81_0000], &[], 5);
+        baremetal_shader::emit::translate_with(&container, options()).expect("translates")
+    }
+
+    fn sampler(filter: u32) -> StaticSampler {
+        StaticSampler { filter, address: [1; 3], mip_lod_bias: 0.0, max_anisotropy: 1, comparison: 8, border: 0, min_lod: 0.0, max_lod: 16.0 }
+    }
+
+    /// The same DXIL with the bindings each case names.
+    fn variants() -> Vec<HostShader> {
+        let base = shader();
+        let mut views = base.clone();
+        views.root_cbvs = vec![2];
+        let mut srvs = base.clone();
+        srvs.root_srvs = vec![3];
+        let mut uavs = base.clone();
+        uavs.root_uavs = vec![3];
+        let mut samplers = base.clone();
+        samplers.static_samplers = vec![sampler(0x15)];
+        let mut other_sampler = base.clone();
+        other_sampler.static_samplers = vec![sampler(0x55)];
+        vec![base, views, srvs, uavs, samplers, other_sampler]
+    }
+
+    #[test]
+    fn compute_pipelines_of_one_dxil_and_different_bindings_are_not_shared() {
+        let shaders = variants();
+        assert!(shaders.windows(2).all(|w| w[0].dxil == w[1].dxil && w[0] != w[1]));
+        let mut t = Title::new(Recording::default(), Default::default());
+        for round in 0..2 {
+            for (i, shader) in shaders.iter().enumerate() {
+                let Pipe::Compute(pso) = t.compute_pipe(shader, &format!("variant {i}")) else {
+                    panic!("{:?}", t.shaders);
+                };
+                let binding = pso.binding.as_ref().expect("a binding");
+                let want = Binding::of(shader);
+                assert_eq!(binding.views, want.views, "variant {i}, round {round}: root views");
+                assert_eq!(binding.static_samplers, want.static_samplers, "variant {i}, round {round}: static samplers");
+            }
+        }
+        // The second round took every pipeline from the cache.
+        assert_eq!(t.shaders.cached, shaders.len() as u64);
+        assert!(Binding::of(&shaders[1]).views.contains(&(2, View::Cbv)));
+    }
+
+    #[test]
+    fn render_pipelines_of_one_dxil_and_different_bindings_have_different_keys() {
+        let shaders = variants();
+        let graphics = Graphics::default();
+        let keys: Vec<_> = shaders.iter().map(|s| render_key(s, &[], Some(s), &graphics)).collect();
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "variants {i} and {j} share a render key");
+            }
+        }
+        // A pixel shader's bindings and a further pass's count too.
+        let ps_keys: Vec<_> = shaders.iter().map(|s| render_key(&shaders[0], &[], Some(s), &graphics)).collect();
+        let pass_keys: Vec<_> = shaders.iter().map(|s| render_key(&shaders[0], &[s], None, &graphics)).collect();
+        for keys in [ps_keys, pass_keys] {
+            assert!(keys.iter().enumerate().all(|(i, a)| keys.iter().skip(i + 1).all(|b| a != b)));
+        }
     }
 }
