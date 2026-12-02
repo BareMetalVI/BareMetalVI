@@ -2095,12 +2095,15 @@ pub(crate) fn resource_released(res: This) {
 }
 
 /// Hands a dropping host-memory allocation to the native host if any live or pending `own_buffer`
-/// wrap overlaps its range; otherwise drops it immediately on the caller's thread.
+/// wrap overlaps its range, or if `BAREMETAL_HOLD_UNTIL_FENCE` (#533) is on and the block may lie
+/// in pool memory the host must check; otherwise drops it immediately on the caller's thread.
 ///
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
-    if !TITLE_READY.load(Ordering::Acquire) || !super::host::has_live_own_wraps() {
+    if !TITLE_READY.load(Ordering::Acquire)
+        || (!super::host::has_live_own_wraps() && !super::hold_until_fence::on())
+    {
         drop(raw);
         return;
     }

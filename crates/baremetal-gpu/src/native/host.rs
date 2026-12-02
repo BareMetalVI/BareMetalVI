@@ -102,11 +102,16 @@ struct PendingOwnWrap {
     _guard: OwnWrapGuard,
 }
 
-/// A dropping host-memory allocation held until every overlapping no-copy wrap has finished.
+/// A dropping host-memory allocation held until every overlapping no-copy wrap has finished
+/// and, when it is a pool-backed block retired under `BAREMETAL_HOLD_UNTIL_FENCE` (#533), until
+/// the work submitted before its release has finished too.
 #[cfg(target_os = "macos")]
 struct HeldMemory {
     memory: crate::resource::RawMemory,
     waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
+    /// The work mark of the block's retirement: while it is not done, a submission still on the
+    /// GPU can write the block's pool pages. `None`: no fence to wait for.
+    fence: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -115,6 +120,7 @@ impl HeldMemory {
         self.waits
             .iter()
             .all(|(rel, mark)| rel.load(Ordering::Acquire) && pool_may_go(*mark, |m| backend.work_done(m)))
+            && pool_may_go(self.fence, |m| backend.work_done(m))
     }
 }
 
@@ -2646,10 +2652,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 waits.push((w.released.clone(), w.mark));
             }
         }
-        if waits.is_empty() {
+        // #533: the block's pages lie in mapped pool memory, so a submission still on the GPU
+        // writes them through the pool's own mapping (the shared page). BAREMETAL_HOLD_UNTIL_FENCE
+        // keeps the block from the title's allocator until the work submitted before its release
+        // has finished; the reuse then happens later, never differently.
+        let fence = super::hold_until_fence::on()
+            .then(|| self.backend.work_mark())
+            .filter(|_| self.memory.any_mapped(mem_start, mem_end - mem_start))
+            .flatten();
+        if waits.is_empty() && fence.is_none() {
             return Some(raw);
         }
-        let entry = HeldMemory { memory: raw, waits };
+        let entry = HeldMemory { memory: raw, waits, fence };
         if entry.is_ready(&self.backend) {
             return Some(entry.memory);
         }

@@ -3471,6 +3471,72 @@ fn own_buffer_backing_memory_waits_for_in_flight_work_and_idle_heap_flush() {
     assert!(!has_live_own_wraps(), "all tracked wrap guards must be reclaimed");
 }
 
+/// Zeroed test memory that sets `freed` when it goes back to the allocator.
+fn held_block(freed: &Arc<AtomicBool>) -> crate::resource::RawMemory {
+    let f = freed.clone();
+    crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || f.store(true, Ordering::Release))
+}
+
+/// #533's hold (`BAREMETAL_HOLD_UNTIL_FENCE`): a pool-backed block retired while the GPU work
+/// that last referenced it is mid-flight is not handed back to the title's allocator until the
+/// fence of that submission completes.
+#[test]
+fn a_pool_block_retired_mid_flight_is_not_reused_until_work_done() {
+    super::super::hold_until_fence::with_hold(true, || {
+        let h = NativeHost::new(Recording::default());
+        let freed = Arc::new(AtomicBool::new(false));
+        let raw = held_block(&freed);
+        // The block's pages lie in mapped pool memory: the GPU reaches them through the pool
+        // table, so a submission still on the GPU can write them.
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+        h.memory.mapped(raw.address() as usize, 65536, &pool, 0);
+        // Work 1, the mark of the block's last submission, has not finished.
+        h.backend.work.set(Some((1, 0)));
+        assert!(
+            h.defer_or_return_memory(raw).is_none(),
+            "a block retired mid-flight must stay held while its fence is unfinished"
+        );
+        assert!(!freed.load(Ordering::Acquire), "the block is not back with the allocator yet");
+        assert!(h.take_ready_memory().is_empty(), "work 1 is still in flight");
+        h.backend.work.set(Some((1, 1)));
+        let ready = h.take_ready_memory();
+        assert_eq!(ready.len(), 1, "the fence of the block's last submission has completed");
+        drop(ready);
+        assert!(freed.load(Ordering::Acquire), "the block goes back to the allocator only now");
+    });
+}
+
+/// The hold off (its default), the same released pool-backed block returns at once, as before.
+#[test]
+fn a_pool_block_retired_without_the_hold_returns_at_once() {
+    let h = NativeHost::new(Recording::default());
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw = held_block(&freed);
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(raw.address() as usize, 65536, &pool, 0);
+    h.backend.work.set(Some((1, 0)));
+    super::super::hold_until_fence::with_hold(false, || {
+        let returned = h.defer_or_return_memory(raw).expect("the hold is off: not deferred");
+        drop(returned);
+    });
+    assert!(freed.load(Ordering::Acquire), "the block returns to the allocator at once");
+}
+
+/// A block outside every mapped pool is not held even with the hold on: the GPU cannot reach it
+/// through a pool's own mapping, so no late store of a stale view can land in it.
+#[test]
+fn a_block_outside_every_pool_is_not_held() {
+    super::super::hold_until_fence::with_hold(true, || {
+        let h = NativeHost::new(Recording::default());
+        h.backend.work.set(Some((1, 0)));
+        let freed = Arc::new(AtomicBool::new(false));
+        let raw = held_block(&freed);
+        let returned = h.defer_or_return_memory(raw).expect("no own wrap and no pool: not held");
+        drop(returned);
+        assert!(freed.load(Ordering::Acquire));
+    });
+}
+
 #[test]
 fn heap_memory_backing_multiple_placed_own_buffers_waits_for_every_wrap() {
     let h = NativeHost::new(Recording::default());
