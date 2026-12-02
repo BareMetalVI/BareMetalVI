@@ -180,3 +180,62 @@ final class StreamingProcess {
 extension Int64 {
     var byteText: String { ByteCountFormatter.string(fromByteCount: self, countStyle: .file) }
 }
+
+/// Spawns and inspects detached background processes that survive the launcher closing.
+enum DetachedProcess {
+    /// Spawns `executable` in its own session (`POSIX_SPAWN_SETSID`, so `pgid == pid`) with
+    /// stdin/stdout/stderr redirected to `/dev/null` and all other file descriptors closed.
+    static func spawn(executable: String, arguments: [String], environment: [String: String]) throws -> pid_t {
+        var fileActions: posix_spawn_file_actions_t?
+        var rc = posix_spawn_file_actions_init(&fileActions)
+        guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: rc) ?? .EIO) }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        for (fd, mode) in [(STDIN_FILENO, O_RDONLY), (STDOUT_FILENO, O_WRONLY), (STDERR_FILENO, O_WRONLY)] {
+            rc = posix_spawn_file_actions_addopen(&fileActions, fd, "/dev/null", mode, 0)
+            guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: rc) ?? .EIO) }
+        }
+
+        var attr: posix_spawnattr_t?
+        rc = posix_spawnattr_init(&attr)
+        guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: rc) ?? .EIO) }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        let flags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        rc = posix_spawnattr_setflags(&attr, flags)
+        guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: rc) ?? .EIO) }
+
+        let argvStrings = [executable] + arguments
+        var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        defer { for ptr in cArgs { free(ptr) } }
+
+        let envStrings = environment.map { "\($0.key)=\($0.value)" }
+        var cEnv: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer { for ptr in cEnv { free(ptr) } }
+
+        var pid: pid_t = 0
+        rc = posix_spawn(&pid, executable, &fileActions, &attr, &cArgs, &cEnv)
+        guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: rc) ?? .EIO) }
+        return pid
+    }
+
+    /// Reaps a child spawned by this process so it never stays a zombie while the launcher stays open.
+    static func reap(_ pid: pid_t, onExit: @escaping @Sendable (Int32) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+            onExit(status)
+        }
+    }
+
+    /// True while another process holds an exclusive `flock(2)` (e.g. via `lockf(1)`) on `url`.
+    static func isLockHeld(at url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            return errno == EWOULDBLOCK
+        }
+        return false
+    }
+}

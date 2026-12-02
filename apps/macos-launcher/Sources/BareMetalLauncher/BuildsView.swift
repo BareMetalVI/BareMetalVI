@@ -199,6 +199,14 @@ struct BuildsView: View {
                 if store.job != nil { ProgressView().controlSize(.small) }
                 Text(store.job ?? store.jobStep).font(.system(size: 13, weight: .medium))
                 Spacer()
+                if store.job != nil, let started = store.jobStarted {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(GeneralView.elapsed(from: started, to: context.date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
                 if store.compiled > 0 {
                     Text("\(store.compiled) crates compiled")
                         .font(.caption)

@@ -63,6 +63,12 @@ final class AppModel {
         loadSwitches()
     }
 
+    func attachRunningBuild() {
+        builds.attachIfRunning { [weak self] in
+            await self?.refreshBuilds()
+        }
+    }
+
     /// The switch list of the selected build's checkout, else of the repository.
     func loadSwitches() {
         let source = selectedBuild?.path ?? settings.usableRepository
@@ -232,6 +238,9 @@ final class AppModel {
             return LaunchProblem(text: "Set up the BareMetalVI repository.", page: .builds)
         }
         guard let build = selectedBuild else {
+            if builds.job != nil {
+                return LaunchProblem(text: "Build in progress.", page: .builds)
+            }
             return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
         }
         if !build.isRunnable {
@@ -301,6 +310,7 @@ struct LauncherApp: App {
                     if model.firstRunDemo {
                         model.settings.loadPresets()
                     } else {
+                        model.attachRunningBuild()
                         if let page = LaunchOptions.page {
                             await model.checkGameFolder()
                             if !model.needsGameFolder { model.settingsPage = page }

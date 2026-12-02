@@ -169,9 +169,16 @@ struct GeneralView: View {
         let built = model.builds.builtBuilds
         return HStack(spacing: 10) {
             if built.isEmpty {
-                Text(model.builds.loading ? "Looking for builds…" : "No build yet.")
-                    .foregroundStyle(.secondary)
-                Button("Build one…") { model.settingsPage = .builds }
+                if let job = model.builds.job {
+                    ProgressView().controlSize(.small)
+                    Text(job)
+                        .foregroundStyle(.secondary)
+                    Button("View build…") { model.settingsPage = .builds }
+                } else {
+                    Text(model.builds.loading ? "Looking for builds…" : "No build yet.")
+                        .foregroundStyle(.secondary)
+                    Button("Build one…") { model.settingsPage = .builds }
+                }
             } else {
                 Picker("Build", selection: Binding(
                     get: { model.selectedBuild?.id ?? "" },

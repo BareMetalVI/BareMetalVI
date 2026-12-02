@@ -91,6 +91,48 @@ enum BuildSource: Hashable {
     }
 }
 
+/// Metadata for the running (or most recently started) detached build job, written once before spawn.
+struct ActiveBuildMetadata: Codable, Equatable {
+    var id: String
+    var title: String
+    var repository: String
+    var worktreeRoot: String
+    var startedAt: Date
+}
+
+/// Live status updated atomically by the detached build worker in `status.txt`.
+struct ActiveBuildStatus: Equatable {
+    enum State: String {
+        case starting, running, succeeded, failed, cancelled
+    }
+
+    var state: State = .starting
+    var pid: Int32 = 0
+    var pgid: Int32 = 0
+    var expectedCrates = 0
+    var compileOffset: Int64 = -1
+    var step = ""
+
+    static func parse(_ text: String) -> ActiveBuildStatus {
+        var status = ActiveBuildStatus()
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq])
+            let value = String(line[line.index(after: eq)...])
+            switch key {
+            case "state": status.state = State(rawValue: value) ?? status.state
+            case "pid": status.pid = Int32(value) ?? 0
+            case "pgid": status.pgid = Int32(value) ?? 0
+            case "expected_crates": status.expectedCrates = Int(value) ?? 0
+            case "compile_offset": status.compileOffset = Int64(value) ?? -1
+            case "step": status.step = value
+            default: break
+            }
+        }
+        return status
+    }
+}
+
 @MainActor @Observable
 final class BuildStore {
     var builds: [BuildInfo] = []
@@ -100,15 +142,42 @@ final class BuildStore {
     var loading: Bool { pendingLoads > 0 }
     var message: String?
 
-    // The running build job.
+    // The running (or most recently observed) build job.
     var job: String?
     var jobStep = ""
+    var jobStarted: Date?
     var jobLog: [String] = []
     var compiled = 0
     var expectedCrates = 0
     var jobFailed = false
-    private var process: StreamingProcess?
-    private var cancelled = false
+
+    /// Folder for persistent detached-build state (lock, metadata, status, log, worker script).
+    /// Tests redirect this to a temporary directory.
+    var stateDirectory: URL = Shell.supportDirectory.appendingPathComponent("build", isDirectory: true)
+    /// Root folder for lifts (matches BuildInfo.liftDirectory / BuildInfo.liftStore). Tests redirect this.
+    var liftRoot: URL = Shell.supportDirectory.appendingPathComponent("lift", isDirectory: true)
+    /// Prepended to PATH for build jobs (empty in production; used by tests).
+    var extraPath: [String] = []
+
+    @ObservationIgnored private var activePGID: Int32?
+    @ObservationIgnored private var ownedPID: Int32?
+    @ObservationIgnored private var ownedProcessExited = false
+    @ObservationIgnored private var cancelled = false
+    @ObservationIgnored private var logOffset: UInt64 = 0
+    @ObservationIgnored private var logPartial = Data()
+    @ObservationIgnored private var compileOffset: Int64 = -1
+    @ObservationIgnored private var onJobFinished: (@MainActor () async -> Void)?
+    @ObservationIgnored private nonisolated(unsafe) var pollTask: Task<Void, Never>?
+
+    deinit {
+        pollTask?.cancel()
+    }
+
+    var lockFile: URL { stateDirectory.appendingPathComponent("build.lock") }
+    var metadataFile: URL { stateDirectory.appendingPathComponent("meta.json") }
+    var statusFile: URL { stateDirectory.appendingPathComponent("status.txt") }
+    var logFile: URL { stateDirectory.appendingPathComponent("build.log") }
+    private var workerFile: URL { stateDirectory.appendingPathComponent("worker.sh") }
 
     var builtBuilds: [BuildInfo] { builds.filter(\.isBuilt).sorted { ($0.lastBuilt ?? .distantPast) > ($1.lastBuilt ?? .distantPast) } }
 
@@ -223,126 +292,493 @@ final class BuildStore {
     }
 
     /// Fetches the source, creates or moves its worktree, lifts the title, then builds the arm64 host.
+    /// Runs in a detached process group locked on `build.lock` so closing the launcher leaves the build
+    /// running and reopening reattaches to it.
     func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
                gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
-        job = "Building \(source.title)"
+        let finish: @MainActor () async -> Void = { [weak self] in
+            await self?.refresh(repository: repository, worktreeRoot: worktreeRoot)
+            done()
+        }
+        if attachIfRunning(onFinished: finish) { return }
+
+        let jobs = max(1, jobs)
+        let memory = ProcessInfo.processInfo.physicalMemory
+        let liftJobs = Self.liftJobs(requested: jobs, physicalMemory: memory)
+        let worktree: URL = switch source {
+        case .worktree(let url): url
+        case .branch, .pullRequest: worktreeRoot.appendingPathComponent(source.slug, isDirectory: true)
+        }
+        let liftKey = worktree.path.replacingOccurrences(of: "/", with: "_")
+        let liftDir = liftRoot.appendingPathComponent(liftKey, isDirectory: true)
+        let liftStore = liftRoot.appendingPathComponent("store", isDirectory: true)
+
+        let title = "Building \(source.title)"
+        let startedAt = Date()
+        let initialStep = switch source {
+        case .branch, .pullRequest: "Fetching"
+        case .worktree: "Starting"
+        }
+
+        job = title
+        jobStep = initialStep
+        jobStarted = startedAt
         jobLog = []
         jobFailed = false
         cancelled = false
         compiled = 0
-        Task {
-            let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
-                                  gameFolder: gameFolder, jobs: max(1, jobs))
-            jobFailed = !ok
-            jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
+        expectedCrates = 0
+        logOffset = 0
+        logPartial = Data()
+        compileOffset = -1
+        ownedPID = nil
+        ownedProcessExited = false
+        activePGID = nil
+        onJobFinished = finish
+
+        do {
+            try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+            try Self.workerScript.write(to: workerFile, atomically: true, encoding: .utf8)
+            try Data().write(to: logFile, options: .atomic)
+
+            let meta = ActiveBuildMetadata(
+                id: UUID().uuidString,
+                title: title,
+                repository: repository.path,
+                worktreeRoot: worktreeRoot.path,
+                startedAt: startedAt
+            )
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(meta).write(to: metadataFile, options: .atomic)
+
+            let initialStatus = "state=starting\npid=0\npgid=0\nexpected_crates=0\ncompile_offset=-1\nstep=\(initialStep)\n"
+            try initialStatus.write(to: statusFile, atomically: true, encoding: .utf8)
+
+            var env = Shell.environment(extraPath: extraPath)
+            env["BMVI_BUILD_STATE_DIR"] = stateDirectory.path
+            env["BMVI_BUILD_REPO"] = repository.path
+            env["BMVI_BUILD_WORKTREE_ROOT"] = worktreeRoot.path
+            env["BMVI_BUILD_WORKTREE"] = worktree.path
+            env["BMVI_BUILD_GAME_FOLDER"] = gameFolder?.path ?? ""
+            env["BMVI_BUILD_JOBS"] = "\(jobs)"
+            env["BMVI_BUILD_LIFT_JOBS"] = "\(liftJobs)"
+            env["BMVI_BUILD_MEMORY_GIB"] = "\(memory >> 30)"
+            env["BMVI_BUILD_LIFT_DIR"] = liftDir.path
+            env["BMVI_BUILD_LIFT_STORE"] = liftStore.path
+            env["BMVI_BUILD_FETCH_LOCK_MESSAGE"] = Shell.fetchLockMessage
+            switch source {
+            case .worktree:
+                env["BMVI_BUILD_KIND"] = "worktree"
+            case .branch(let name):
+                env["BMVI_BUILD_KIND"] = "branch"
+                env["BMVI_BUILD_BRANCH"] = name
+            case .pullRequest(let number):
+                env["BMVI_BUILD_KIND"] = "pullRequest"
+                env["BMVI_BUILD_PR"] = "\(number)"
+            }
+
+            let pid = try DetachedProcess.spawn(
+                executable: "/usr/bin/lockf",
+                arguments: ["-t", "0", "-k", lockFile.path, "/bin/bash", workerFile.path],
+                environment: env
+            )
+            ownedPID = pid
+            activePGID = pid
+            DetachedProcess.reap(pid) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.ownedPID == pid else { return }
+                    self.ownedProcessExited = true
+                    self.pollBuild()
+                }
+            }
+            startPolling()
+        } catch {
+            jobLog.append("Could not start: \(error.localizedDescription)")
+            jobFailed = true
+            jobStep = "Failed: see the log"
             job = nil
-            process = nil
-            await refresh(repository: repository, worktreeRoot: worktreeRoot)
-            done()
+            jobStarted = nil
+            onJobFinished = nil
         }
+    }
+
+    /// Reattaches to a detached build that is still holding `build.lock` (e.g. after reopening the launcher).
+    /// Returns true when a running build was found and attached.
+    @discardableResult
+    func attachIfRunning(onFinished: @escaping @MainActor () async -> Void) -> Bool {
+        if job != nil { return true }
+        guard DetachedProcess.isLockHeld(at: lockFile) else { return false }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let meta = (try? Data(contentsOf: metadataFile)).flatMap { try? decoder.decode(ActiveBuildMetadata.self, from: $0) }
+        let status = readStatus()
+
+        job = meta?.title ?? "Building"
+        jobStarted = meta?.startedAt
+        jobStep = (status?.step.isEmpty == false ? status?.step : nil) ?? "Building…"
+        expectedCrates = status?.expectedCrates ?? 0
+        compileOffset = status?.compileOffset ?? -1
+        activePGID = (status?.pgid ?? 0) > 1 ? status?.pgid : nil
+        ownedPID = nil
+        ownedProcessExited = false
+        cancelled = false
+        jobFailed = false
+        jobLog = []
+        compiled = 0
+        logOffset = 0
+        logPartial = Data()
+        onJobFinished = onFinished
+
+        readNewLogBytes(flushPartial: false)
+        startPolling()
+        return true
     }
 
     func cancel() {
+        guard job != nil else { return }
         cancelled = true
-        process?.signal(SIGINT)
+        jobStep = "Cancelling…"
+        guard let pgid = activePGID ?? readStatus()?.pgid,
+              pgid > 1,
+              pgid != getpgrp() else { return }
+        let stillAlive = ownedPID != nil ? !ownedProcessExited : DetachedProcess.isLockHeld(at: lockFile)
+        guard stillAlive else { return }
+        kill(-pgid, SIGINT)
     }
 
-    private func note(_ line: String) { jobLog.append(line); if jobLog.count > 4000 { jobLog.removeFirst(500) } }
-
-    private func runJob(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-                        gameFolder: URL?, jobs: Int) async -> Bool {
-        var worktree: URL
-        switch source {
-        case .worktree(let url):
-            worktree = url
-        case .branch, .pullRequest:
-            jobStep = "Fetching"
-            let ref: String
-            if case .pullRequest(let number) = source {
-                ref = "refs/launcher/pr-\(number)"
-                guard await fetch(["origin", "+pull/\(number)/head:\(ref)"], in: repository) else { return false }
-            } else if case .branch(let name) = source {
-                ref = "origin/\(name)"
-                guard await fetch(["origin", "+refs/heads/\(name):refs/remotes/origin/\(name)"], in: repository) else { return false }
-            } else { return false }
-            worktree = worktreeRoot.appendingPathComponent(source.slug, isDirectory: true)
-            jobStep = "Preparing the worktree"
-            if FileManager.default.fileExists(atPath: worktree.path) {
-                let status = await Shell.git(["status", "--porcelain", "--untracked-files=no"], in: worktree)
-                guard status.status == 0, status.output.isEmpty else {
-                    note("The worktree \(worktree.path) has local changes; it is left as it is. Commit or discard them first.")
-                    return false
-                }
-                guard await step(["/usr/bin/git", "-C", worktree.path, "checkout", "--detach", ref]) else { return false }
-            } else {
-                try? FileManager.default.createDirectory(at: worktreeRoot, withIntermediateDirectories: true)
-                guard await step(["/usr/bin/git", "-C", repository.path, "worktree", "add", "--detach", worktree.path, ref]) else { return false }
+    /// Polls `status.txt`, `build.lock`, and any new bytes appended to `build.log`.
+    func pollBuild() {
+        guard job != nil else {
+            stopPolling()
+            return
+        }
+        // Read status.txt BEFORE scanning new log bytes so compileOffset is up to date before any
+        // `Compiling ` line at or past that offset is processed.
+        let status = readStatus()
+        if let status {
+            if status.pgid > 1 { activePGID = status.pgid }
+            if status.expectedCrates > 0 { expectedCrates = status.expectedCrates }
+            if status.compileOffset >= 0 { compileOffset = status.compileOffset }
+            if !status.step.isEmpty && !cancelled {
+                jobStep = status.step
             }
         }
-        let bin = await Shell.toolchainBin(for: worktree)
-        if bin == nil { note("Could not find the pinned toolchain with rustup; using cargo from PATH (run tools/macos/native-setup.sh once).") }
-        let env = Shell.environment(extraPath: bin.map { [$0] } ?? [])
-        let lock = (try? String(contentsOf: worktree.appendingPathComponent("Cargo.lock"), encoding: .utf8)) ?? ""
-        expectedCrates = lock.components(separatedBy: "\nname = ").count - 1
-        guard let gameFolder else { note("A build lifts the title from your game folder: choose it on the Play page first."); return false }
-        let info = await Self.inspect(worktree, branch: nil, managed: false)
-        guard info?.sourceSupportsArm64 == true, let info else {
-            note("This checkout predates the arm64 path (tools/macos/lift-all.sh and run-native.sh --lifted) and ran only under Rosetta, which the launcher no longer runs.")
-            return false
+
+        let stillRunning: Bool
+        if ownedPID != nil {
+            stillRunning = !ownedProcessExited || DetachedProcess.isLockHeld(at: lockFile)
+        } else {
+            stillRunning = DetachedProcess.isLockHeld(at: lockFile)
         }
-        jobStep = "Lifting the title (the first lift takes about 40 minutes; a lift another build already made is reused)"
-        // With the store, lift-all.sh creates a link at the checkout's lift path.
-        try? FileManager.default.createDirectory(
-            at: info.liftStoreSupported ? info.liftDirectory.deletingLastPathComponent() : info.liftDirectory,
-            withIntermediateDirectories: true)
-        let memory = ProcessInfo.processInfo.physicalMemory
-        let liftJobs = Self.liftJobs(requested: jobs, physicalMemory: memory)
-        if liftJobs < jobs {
-            note("Lifting with \(liftJobs) of \(jobs) jobs: each lift job needs about 2 GB and this Mac has \(memory >> 30) GB.")
+
+        readNewLogBytes(flushPartial: !stillRunning)
+        guard !stillRunning else { return }
+
+        // Re-read status.txt and build.log once after lock release to catch the final transition.
+        let finalStatus = readStatus() ?? status
+        if let finalStatus {
+            if finalStatus.expectedCrates > 0 { expectedCrates = finalStatus.expectedCrates }
+            if finalStatus.compileOffset >= 0 { compileOffset = finalStatus.compileOffset }
         }
-        let lift = BuildInfo.liftArguments(game: gameFolder, lift: info.liftDirectory, store: BuildInfo.liftStore,
-                                           storeSupported: info.liftStoreSupported, jobs: liftJobs)
-        guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash"] + lift, in: worktree, env: env) else { return false }
-        jobStep = "Compiling (arm64)"
-        return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
-                          in: worktree, env: env, counting: true)
+        readNewLogBytes(flushPartial: true)
+
+        stopPolling()
+        let succeeded = finalStatus?.state == .succeeded && !cancelled
+        let wasCancelled = cancelled || finalStatus?.state == .cancelled
+        jobFailed = !succeeded
+        jobStep = succeeded ? "Finished" : (wasCancelled ? "Cancelled" : "Failed: see the log")
+        job = nil
+        jobStarted = nil
+        activePGID = nil
+        ownedPID = nil
+        ownedProcessExited = false
+
+        let finish = onJobFinished
+        onJobFinished = nil
+        if let finish {
+            Task { await finish() }
+        }
     }
 
-    private func fetch(_ arguments: [String], in repository: URL) async -> Bool {
-        await step(["/usr/bin/git", "-C", repository.path] + Shell.fetchArguments(arguments),
-                   env: Shell.fetchEnvironment(), fetching: true)
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self else { break }
+                self.pollBuild()
+            }
+        }
     }
 
-    /// Streams build output. Holds fetch output until it can replace ref-lock failures.
-    private func step(_ command: [String], in directory: URL? = nil, env: [String: String] = Shell.environment(),
-                      counting: Bool = false, fetching: Bool = false) async -> Bool {
-        if cancelled { return false }
-        note("$ " + command.joined(separator: " "))
-        let executable = command[0].hasPrefix("/") ? command[0] : "/usr/bin/env"
-        let arguments = command[0].hasPrefix("/") ? Array(command.dropFirst()) : command
-        let process = StreamingProcess(executable: executable, arguments: arguments, directory: directory, environment: env)
-        self.process = process
-        var fetchOutput: [String] = []
-        return await withCheckedContinuation { continuation in
-            do {
-                try process.start(onLine: { [weak self] line in
-                    guard let self else { return }
-                    if fetching { fetchOutput.append(line) } else { self.note(line) }
-                    if counting, line.trimmingCharacters(in: .whitespaces).hasPrefix("Compiling ") { self.compiled += 1 }
-                }, onExit: { [weak self] status in
-                    if status != 0, Shell.fetchHitRefLock(fetchOutput.joined(separator: "\n")) {
-                        self?.note(Shell.fetchLockMessage)
-                    } else {
-                        for line in fetchOutput { self?.note(line) }
+    private func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func readStatus() -> ActiveBuildStatus? {
+        guard let text = try? String(contentsOf: statusFile, encoding: .utf8) else { return nil }
+        return ActiveBuildStatus.parse(text)
+    }
+
+    private func readNewLogBytes(flushPartial: Bool) {
+        guard let handle = try? FileHandle(forReadingFrom: logFile) else { return }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: logOffset)
+            let data = try handle.readToEnd() ?? Data()
+            if !data.isEmpty {
+                logOffset += UInt64(data.count)
+                var lineStart = logOffset - UInt64(data.count) - UInt64(logPartial.count)
+                logPartial.append(data)
+                var cursor = logPartial.startIndex
+                while let newline = logPartial[cursor...].firstIndex(of: 0x0A) {
+                    var lineEnd = newline
+                    if lineEnd > cursor && logPartial[logPartial.index(before: lineEnd)] == 0x0D {
+                        lineEnd = logPartial.index(before: lineEnd)
                     }
-                    self?.note(status == 0 ? "(done)" : "(exit code \(status))")
-                    continuation.resume(returning: status == 0)
-                })
-            } catch {
-                note("Could not start: \(error.localizedDescription)")
-                continuation.resume(returning: false)
+                    let line = Shell.stripEscapes(String(decoding: logPartial[cursor..<lineEnd], as: UTF8.self))
+                    appendLogLine(line, byteOffset: lineStart)
+                    let next = logPartial.index(after: newline)
+                    lineStart += UInt64(logPartial.distance(from: cursor, to: next))
+                    cursor = next
+                }
+                if cursor > logPartial.startIndex {
+                    logPartial = Data(logPartial[cursor...])
+                }
             }
+            if flushPartial, !logPartial.isEmpty {
+                let lineStart = logOffset - UInt64(logPartial.count)
+                let line = Shell.stripEscapes(String(decoding: logPartial, as: UTF8.self))
+                appendLogLine(line, byteOffset: lineStart)
+                logPartial.removeAll(keepingCapacity: false)
+            }
+            if jobLog.count > 4000 {
+                jobLog.removeFirst(jobLog.count - 3500)
+            }
+        } catch {}
+    }
+
+    private func appendLogLine(_ line: String, byteOffset: UInt64) {
+        jobLog.append(line)
+        if compileOffset >= 0, byteOffset >= UInt64(compileOffset),
+           line.trimmingCharacters(in: .whitespaces).hasPrefix("Compiling ") {
+            compiled += 1
         }
     }
+
+    /// Static bash worker executed under `/usr/bin/lockf` in a detached session.
+    /// Parameters arrive via `BMVI_BUILD_*` environment variables and are unset before invoking build tools.
+    private static let workerScript = #"""
+#!/bin/bash
+set -u
+
+STATE_DIR="${BMVI_BUILD_STATE_DIR:?}"
+KIND="${BMVI_BUILD_KIND:?}"
+BRANCH="${BMVI_BUILD_BRANCH:-}"
+PR="${BMVI_BUILD_PR:-}"
+REPO="${BMVI_BUILD_REPO:?}"
+WORKTREE_ROOT="${BMVI_BUILD_WORKTREE_ROOT:?}"
+WORKTREE="${BMVI_BUILD_WORKTREE:?}"
+GAME_FOLDER="${BMVI_BUILD_GAME_FOLDER:-}"
+JOBS="${BMVI_BUILD_JOBS:?}"
+LIFT_JOBS="${BMVI_BUILD_LIFT_JOBS:?}"
+MEMORY_GIB="${BMVI_BUILD_MEMORY_GIB:-0}"
+LIFT_DIR="${BMVI_BUILD_LIFT_DIR:?}"
+LIFT_STORE="${BMVI_BUILD_LIFT_STORE:?}"
+FETCH_LOCK_MESSAGE="${BMVI_BUILD_FETCH_LOCK_MESSAGE:?}"
+
+unset BMVI_BUILD_STATE_DIR BMVI_BUILD_KIND BMVI_BUILD_BRANCH BMVI_BUILD_PR \
+      BMVI_BUILD_REPO BMVI_BUILD_WORKTREE_ROOT BMVI_BUILD_WORKTREE \
+      BMVI_BUILD_GAME_FOLDER BMVI_BUILD_JOBS BMVI_BUILD_LIFT_JOBS \
+      BMVI_BUILD_MEMORY_GIB BMVI_BUILD_LIFT_DIR BMVI_BUILD_LIFT_STORE \
+      BMVI_BUILD_FETCH_LOCK_MESSAGE
+
+LOG="$STATE_DIR/build.log"
+STATUS="$STATE_DIR/status.txt"
+FETCH_TMP="$STATE_DIR/fetch.$$.log"
+exec >> "$LOG" 2>&1
+
+PGID=$(/bin/ps -o pgid= -p $$ | /usr/bin/tr -d ' \t\n')
+EXPECTED_CRATES=0
+COMPILE_OFFSET=-1
+FINALIZED=0
+
+write_status() {
+  local tmp="$STATUS.tmp.$$"
+  {
+    printf 'state=%s\n' "$1"
+    printf 'pid=%s\n' "$$"
+    printf 'pgid=%s\n' "$PGID"
+    printf 'expected_crates=%s\n' "$EXPECTED_CRATES"
+    printf 'compile_offset=%s\n' "$COMPILE_OFFSET"
+    printf 'step=%s\n' "$2"
+  } > "$tmp" && /bin/mv -f "$tmp" "$STATUS"
+}
+
+finish_status() {
+  if [[ $FINALIZED -eq 0 ]]; then
+    FINALIZED=1
+    write_status "$1" "$2"
+  fi
+}
+
+on_cancel() {
+  trap '' INT TERM
+  finish_status cancelled "Cancelled"
+  exit 130
+}
+
+on_exit() {
+  local rc=$?
+  /bin/rm -f "$FETCH_TMP"
+  if [[ $FINALIZED -eq 0 ]]; then
+    if [[ $rc -eq 0 ]]; then
+      finish_status succeeded "Finished"
+    else
+      finish_status failed "Failed: see the log"
+    fi
+  fi
+}
+
+trap on_cancel INT TERM
+trap on_exit EXIT
+
+write_status running "Starting"
+
+log_cmd() {
+  printf '$'
+  local arg
+  for arg in "$@"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
+}
+
+run_step() {
+  local dir="$1"
+  shift
+  log_cmd "$@"
+  local rc=0
+  if [[ -n "$dir" ]]; then
+    (cd "$dir" && exec "$@") || rc=$?
+  else
+    "$@" || rc=$?
+  fi
+  if [[ $rc -eq 0 ]]; then
+    echo "(done)"
+  else
+    echo "(exit code $rc)"
+  fi
+  return $rc
+}
+
+run_fetch() {
+  log_cmd /usr/bin/git -C "$REPO" -c core.filesRefLockTimeout=5000 fetch "$@"
+  local rc=0
+  LC_ALL=C /usr/bin/git -C "$REPO" -c core.filesRefLockTimeout=5000 fetch "$@" >"$FETCH_TMP" 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]] && /usr/bin/awk '/cannot lock ref / && /\.lock/ && /File exists/ { f=1 } END { exit !f }' "$FETCH_TMP"; then
+    echo "$FETCH_LOCK_MESSAGE"
+  else
+    /bin/cat "$FETCH_TMP"
+  fi
+  /bin/rm -f "$FETCH_TMP"
+  if [[ $rc -eq 0 ]]; then
+    echo "(done)"
+  else
+    echo "(exit code $rc)"
+  fi
+  return $rc
+}
+
+resolve_toolchain_bin() {
+  local file="$1/rust-toolchain.toml"
+  [[ -f "$file" ]] || return 1
+  local channel
+  channel=$(/usr/bin/awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' "$file")
+  [[ -n "$channel" ]] || return 1
+  local sysroot
+  sysroot=$(cd "$1" && rustup run "$channel" rustc --print sysroot 2>/dev/null | /usr/bin/tr -d '\r\n')
+  [[ "$sysroot" == /* ]] || return 1
+  printf '%s/bin' "$sysroot"
+}
+
+if [[ "$KIND" == "branch" || "$KIND" == "pullRequest" ]]; then
+  write_status running "Fetching"
+  if [[ "$KIND" == "pullRequest" ]]; then
+    REF="refs/launcher/pr-$PR"
+    run_fetch origin "+pull/$PR/head:$REF" || exit 1
+  else
+    REF="origin/$BRANCH"
+    run_fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || exit 1
+  fi
+  write_status running "Preparing the worktree"
+  if [[ -e "$WORKTREE" ]]; then
+    wt_status=$(/usr/bin/git -C "$WORKTREE" status --porcelain --untracked-files=no 2>&1) || {
+      echo "The worktree $WORKTREE has local changes; it is left as it is. Commit or discard them first."
+      exit 1
+    }
+    if [[ -n "$wt_status" ]]; then
+      echo "The worktree $WORKTREE has local changes; it is left as it is. Commit or discard them first."
+      exit 1
+    fi
+    run_step "" /usr/bin/git -C "$WORKTREE" checkout --detach "$REF" || exit 1
+  else
+    /bin/mkdir -p "$WORKTREE_ROOT"
+    run_step "" /usr/bin/git -C "$REPO" worktree add --detach "$WORKTREE" "$REF" || exit 1
+  fi
+fi
+
+if TOOLCHAIN_BIN=$(resolve_toolchain_bin "$WORKTREE"); then
+  export PATH="$TOOLCHAIN_BIN:$PATH"
+else
+  echo "Could not find the pinned toolchain with rustup; using cargo from PATH (run tools/macos/native-setup.sh once)."
+fi
+
+if [[ -f "$WORKTREE/Cargo.lock" ]]; then
+  EXPECTED_CRATES=$(/usr/bin/awk 'NR > 1 && /^name = / { n++ } END { print n + 0 }' "$WORKTREE/Cargo.lock")
+fi
+
+if [[ -z "$GAME_FOLDER" ]]; then
+  echo "A build lifts the title from your game folder: choose it on the Play page first."
+  exit 1
+fi
+
+if [[ ! -s "$WORKTREE/tools/macos/lift-all.sh" ]] || ! /usr/bin/grep -Fq -- '--lifted' "$WORKTREE/tools/macos/run-native.sh" 2>/dev/null; then
+  echo "This checkout predates the arm64 path (tools/macos/lift-all.sh and run-native.sh --lifted) and ran only under Rosetta, which the launcher no longer runs."
+  exit 1
+fi
+
+LIFT_STORE_SUPPORTED=0
+if /usr/bin/grep -Fq -- '--store <root> --link <path>' "$WORKTREE/tools/macos/lift-all.sh" 2>/dev/null; then
+  LIFT_STORE_SUPPORTED=1
+fi
+
+write_status running "Lifting the title (the first lift takes about 40 minutes; a lift another build already made is reused)"
+if [[ $LIFT_STORE_SUPPORTED -eq 1 ]]; then
+  /bin/mkdir -p "$(/usr/bin/dirname "$LIFT_DIR")"
+else
+  /bin/mkdir -p "$LIFT_DIR"
+fi
+
+if [[ "$LIFT_JOBS" -lt "$JOBS" ]]; then
+  echo "Lifting with $LIFT_JOBS of $JOBS jobs: each lift job needs about 2 GB and this Mac has $MEMORY_GIB GB."
+fi
+
+if [[ $LIFT_STORE_SUPPORTED -eq 1 ]]; then
+  run_step "$WORKTREE" /usr/bin/nice -n 15 /bin/bash tools/macos/lift-all.sh "$GAME_FOLDER" --store "$LIFT_STORE" --link "$LIFT_DIR" "$LIFT_JOBS" || exit 1
+else
+  run_step "$WORKTREE" /usr/bin/nice -n 15 /bin/bash tools/macos/lift-all.sh "$GAME_FOLDER" "$LIFT_DIR" "$LIFT_JOBS" || exit 1
+fi
+
+COMPILE_OFFSET=$(/usr/bin/wc -c < "$LOG" | /usr/bin/tr -d ' \t\n')
+write_status running "Compiling (arm64)"
+run_step "$WORKTREE" /usr/bin/nice -n 15 cargo build --release --locked -j "$JOBS" -p baremetal || exit 1
+
+finish_status succeeded "Finished"
+exit 0
+"""#
 }
