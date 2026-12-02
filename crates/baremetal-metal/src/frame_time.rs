@@ -239,6 +239,7 @@ metrics! {
     ZeroCopyChecked => ("zero_copy_checked", Count),
     ZeroCopyDifferences => ("zero_copy_differences", Count),
     ZeroCopyCheckSkipped => ("zero_copy_check_skipped", Count),
+    TextureCensus => ("texture_census_ms", Ms),
 }
 
 impl Metric {

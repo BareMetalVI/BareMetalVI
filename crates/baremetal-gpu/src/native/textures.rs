@@ -2019,8 +2019,23 @@ pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
         // Words 1 and 13 are padding (stack bytes in the title's records).
         h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
     }
-    let b = h.finalize();
-    (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+    tagged_placed_key(h.finalize())
+}
+
+pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
+    let mut input = [0; 64];
+    input[..8].copy_from_slice(&address.to_le_bytes());
+    for (dest, word) in input[8..].chunks_exact_mut(4).zip(description) {
+        dest.copy_from_slice(&word.to_le_bytes());
+    }
+    // Description words 1 and 13 are padding from the title's view records.
+    input[12..16].fill(0);
+    input[60..64].fill(0);
+    tagged_placed_key(blake3::hash(&input))
+}
+
+fn tagged_placed_key(hash: blake3::Hash) -> usize {
+    (u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
@@ -6653,6 +6668,62 @@ mod barrier_ownership_tests {
             size,
         };
         (Title::new(Recording::default(), pools), make(va1), make(va2), pool_mem)
+    }
+
+    #[test]
+    fn texture_census_cache_protects_the_current_alias_owner_from_eviction() {
+        use crate::descriptor::{View, record};
+        use crate::native::list::ComputePso;
+
+        let (mut t, owner, heir, _pool_memory) = aliased_texture_pair();
+        let object = 0x5e00_5220;
+        let description = [4; 14];
+        let address = heir.memory as u64;
+        let key = placed_key(address, &description);
+        t.texture_created(object, owner);
+        t.texture_created(key, heir);
+        assert!(t.realize(object));
+        assert!(t.realize(key));
+        assert_eq!(t.owner_of(key), object);
+
+        let mut records = [0u32; 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+        let mut view = [0; 16];
+        view[10] = address as u32;
+        view[11] = (address >> 32) as u32;
+        record(start, View::Placed(false, description, view));
+        let mut list = NativeList::default();
+        let pso = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        t.set_texture_budget(1);
+        let named = t.keep_named(std::iter::once(&list));
+        assert_eq!(named, HashSet::from([key]));
+        assert_eq!(t.textures[&object].used, t.budget.serial);
+        t.let_named_go(named);
+
+        // The heap record stays the same. Releasing the former owner promotes the alias.
+        t.texture_released(object);
+        assert_eq!(t.owner_of(key), key);
+        t.budget.serial += 1;
+        let named = t.keep_named(std::iter::once(&list));
+        assert_eq!(named, HashSet::from([key]));
+        assert_eq!(t.textures[&key].used, t.budget.serial);
+        t.keep_to_budget();
+        assert!(t.textures.contains_key(&key));
+        t.let_named_go(named);
+        t.texture_released(key);
+    }
+
+    #[test]
+    fn texture_census_cache_hash_matches_the_ordered_stream_hash() {
+        for address in [0, 0x12_3456_789a, u64::MAX] {
+            let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
+            assert_eq!(placed_key_once(address, &words), placed_key(address, &words));
+        }
     }
 
     #[test]
