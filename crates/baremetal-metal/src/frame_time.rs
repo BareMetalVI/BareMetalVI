@@ -79,8 +79,6 @@ metrics! {
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
     TextureBake => ("texture_bake", Ms),
-    TextureSweep => ("texture_sweep", Ms),
-    TextureSweeps => ("texture_sweeps", Count),
     TextureUploadBytes => ("texture_upload_bytes", Count),
     UploadStagedBytes => ("upload_staged_bytes", Count),
     UploadRingBytes => ("upload_ring_bytes", Count),

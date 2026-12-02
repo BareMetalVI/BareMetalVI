@@ -40,7 +40,6 @@ mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
 mod staging;
-pub(super) mod sweep;
 #[cfg(target_os = "macos")]
 mod upload_ring;
 
@@ -3597,16 +3596,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let t = std::time::Instant::now();
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
-        let per_frame = sweep::sweeps_per_frame();
-        if self.sweep_frame.take(per_frame) {
-            #[cfg(target_os = "macos")]
-            let _sweep = baremetal_metal::frame_time::Timer::counted(
-                baremetal_metal::frame_time::Metric::TextureSweep,
-                baremetal_metal::frame_time::Metric::TextureSweeps,
-            );
-            self.give_up_covered();
-            self.trim_heap_reads(per_frame);
-        }
+        self.give_up_covered();
+        self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
         let dirty = watch(|w| std::mem::take(&mut w.dirty));
@@ -5027,8 +5018,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Forgets heap reads older than [`HEAP_READ_KEEP`] submissions (now and then).
-    fn trim_heap_reads(&mut self, frame_sweep: bool) {
-        if self.sweep_frame.trim_due(self.sync_serial, frame_sweep) {
+    pub(crate) fn trim_heap_reads(&mut self) {
+        if self.sync_serial.is_multiple_of(HEAP_READ_KEEP) {
             let serial = self.sync_serial;
             self.heap_read.retain(|_, s| s.saturating_add(HEAP_READ_KEEP) >= serial);
         }
