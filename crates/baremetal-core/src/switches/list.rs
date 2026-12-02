@@ -359,6 +359,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    RESIDENT_POOLS: List = "unset", Gpu, Experimental, Value,
+        "Comma list of pool ids: only these pools' buffers join the queue residency set; empty: none (#920, expires 2026-12-16)";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,

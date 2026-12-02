@@ -58,6 +58,7 @@ mod root_words;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
+pub(crate) mod resident_pools;
 pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
