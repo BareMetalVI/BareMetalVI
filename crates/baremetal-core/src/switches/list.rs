@@ -37,6 +37,8 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
         "Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16)";
+    LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
