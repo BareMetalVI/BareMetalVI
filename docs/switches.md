@@ -216,7 +216,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TABLE_TEXTURE_INDICES` | bool | on | number | kill switch | Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset (needs `BAREMETAL_BAKE_SOURCES`) |
 | `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` | bool | off | number | experimental | 1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16) (needs `BAREMETAL_TABLE_TEXTURE_INDICES`) |
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
-| `BAREMETAL_TARGETS_IN_TITLE` | bool | off | number | experimental | #500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy |
+| [`BAREMETAL_TARGETS_IN_TITLE`](#baremetal_targets_in_title) | bool | off | number | experimental | #500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy |
 | `BAREMETAL_TEXTURE_BACK` | enum | unset | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
 | `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
@@ -781,6 +781,20 @@ These bits preserve the ordinary lowering's inputs, outputs, and lane selection.
 The world frame is CPU-bound, so a GPU saving does not show in FPS. Compare the median of the frame line's `gpu` field (`BAREMETAL_TRACE_FRAME_TIME=1`) between runs with the switch unset and set, each on its own warm cache. `BAREMETAL_PASS_TIMING=1` shows which passes changed.
 
 The fork line measured 19 to 29 ms less GPU time a frame for bit 64 on its Wine and D3DMetal route. No measurement exists for this host yet. The experiment ends on 2026-12-15 with a bench verdict in #627.
+
+### BAREMETAL_TARGETS_IN_TITLE
+
+Set `BAREMETAL_TARGETS_IN_TITLE=1` to back single-level, single-sample,
+uncompressed 2D colour targets with their own title memory instead of a host
+copy (#500). Anything else keeps its copy.
+
+Do not combine it with a pool-window experiment (views of large pools wrapped
+as windows instead of whole pools). The target is made over the whole-pool
+buffer, so a window over the same pages binds two no-copy buffers over one set
+of pages in one pass. On an M1 Pro that crashed the driver every run (SIGBUS in
+`AGX::ComputeContext::endComputePass`, frames 1650-1800). Whole-pool wraps on
+`main` do not hit it. If windows land, take the target's buffer from the same
+resolver the views use.
 
 ### BAREMETAL_TEXBUF_WINDOW
 
