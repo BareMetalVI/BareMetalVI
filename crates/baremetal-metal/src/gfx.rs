@@ -11,6 +11,8 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+pub(crate) mod metalfx_check;
+pub mod metalfx_upscale;
 mod buffer_batch;
 use objc2::Message;
 use objc2::rc::Retained;
@@ -2667,7 +2669,7 @@ impl GraphicsBackend for Metal {
             let barrier_before = match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
             if let Some(o) = order
                 && barrier_before
@@ -2679,6 +2681,10 @@ impl GraphicsBackend for Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Upscale(pass) => {
+                    self.encode_upscale(&cb, pass, order);
+                    Ok(())
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -2706,7 +2712,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {

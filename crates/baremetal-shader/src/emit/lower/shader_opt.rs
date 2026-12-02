@@ -9,17 +9,51 @@
 //!   as `VICTORY_QUAD_SWAP=1`): a quad permutation with a constant pattern that is the identity,
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
 //!   `QuadReadLaneAt`s and four selects ([`Lower::quad_form_pick`]).
+//! - **512, one wave in lockstep where it has fewer barriers** (#745, B3.3): a wave64 compute
+//!   group of one console wave that uses LDS and no atomic ([`lockstep_first`]) is translated
+//!   both in lockstep and as before, and lockstep's program is kept where it writes strictly
+//!   fewer group barriers (`emit_kept`). On a 32-lane host the fast path runs the wave as two
+//!   host waves whose exchanges meet at group barriers with UAV fences; lockstep, already the
+//!   translation of such programs when the fast path refuses them, makes fewer for some programs
+//!   and more for others (its guards and whole-mask branches cost barriers too). Over a corpus
+//!   of 21,571 programs it is kept for 47: 2,769 group barriers become 1,794 and 1,571 fences
+//!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //!
-//! Both read the same bytes and lanes as the lowering without the switch; only the number of
-//! operations changes. Other bits mean nothing yet.
+//! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
+//! number of operations changes. Bit 512 picks between two existing translations of the same
+//! program. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
+use crate::ir::Program;
+use crate::native::{NativeProgram, StageIo};
 
 /// The bit of the wide loads.
 pub(super) const WIDE_LOADS: u32 = 64;
 /// The bit of the quad swaps.
 pub(super) const QUAD_SWAP: u32 = 128;
+/// The bit of one wave in lockstep first.
+pub(super) const LOCKSTEP_FIRST: u32 = 512;
+
+/// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
+/// (bit 512): wave64 compute
+/// whose group is one console wave the host splits in two (33 to 64 threads), with LDS and no
+/// atomic ([`super::atomic`]: buffer, global, image and LDS atomics, `ds_append`, GWS). Atomics
+/// stay on the fast path: lockstep guards each vector instruction per thread, and no Metal test
+/// covers its atomics against the fast path's yet.
+pub(in crate::emit) fn lockstep_first(native: &NativeProgram, p: &Program) -> bool {
+    on(LOCKSTEP_FIRST) && one_split_wave_with_lds(native, p)
+}
+
+/// [`lockstep_first`] without the switch. Pure, for testing.
+fn one_split_wave_with_lds(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>();
+    native.wave64
+        && (33..=64).contains(&lanes)
+        && cs.lds_bytes() != 0
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(super::atomic)
+}
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {
