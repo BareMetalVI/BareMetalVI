@@ -701,6 +701,9 @@ struct Lower<'a> {
     /// [`Lower::lane_loops`], which lives as long as this): the walk was taken again for every
     /// read of a mask, and took most of the time of the slowest translations.
     made_in_loop: std::cell::RefCell<Map<(Value, usize), bool>>,
+    /// [`Lower::dead_on_edge_from`]'s answers by question (block, edge, register, `bits`, slot):
+    /// the proofs ask the same edges again for every join, and again in the dead-lanes retry.
+    dead_on_edge: std::cell::RefCell<Map<(usize, usize, Reg, bool, Option<u32>), bool>>,
     /// VGPRs read by any cross-lane instruction (`DPP`, `v_readlane`, `ds_swizzle`, etc.),
     /// computed on demand for [`Lower::dead_on_edge`].
     cross_lane_vgprs: std::cell::OnceCell<Set<Reg>>,
@@ -1697,6 +1700,7 @@ impl<'a> Lower<'a> {
             users: Default::default(),
             defs: Default::default(),
             made_in_loop: Default::default(),
+            dead_on_edge: Default::default(),
             cross_lane_vgprs: Default::default(),
             barrier_phases: Default::default(),
             guarded_const: Map::default(),
@@ -19150,6 +19154,19 @@ impl<'a> Lower<'a> {
             }
             return false;
         }
+        // Past here the answer depends only on the question: the program, its structure and
+        // `rpo` are fixed while lowering, and `DEAD_LANES` is read only above.
+        let key = (b, n, reg, bits, slot);
+        if let Some(&known) = self.dead_on_edge.borrow().get(&key) {
+            return known;
+        }
+        let dead = self.dead_on_edge_search(b, n, reg, bits, slot);
+        self.dead_on_edge.borrow_mut().insert(key, dead);
+        dead
+    }
+
+    /// [`Self::dead_on_edge_from`]'s search, without its memory.
+    fn dead_on_edge_search(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         if self.console_cf { return false; }
         let p = self.x.p;
         let st = self.x.st;
