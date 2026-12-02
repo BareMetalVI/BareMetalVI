@@ -1,0 +1,16 @@
+{
+  "id": "performance",
+  "order": 6,
+  "name": "Performance (MetalFX)",
+  "symbol": "bolt.fill",
+  "summary": "Experimental: MetalFX temporal upscaling replaces FidelityFX's output at 720p (BAREMETAL_UPSCALER=9, #745).",
+  "console": "series-s",
+  "quick": { "quality": "performance", "warmup": "smooth", "mute": false },
+  "switches": {
+    "BAREMETAL_CONSOLE_PIPELINES": "0",
+    "BAREMETAL_METAL_RESIDENCY_SETS": "1",
+    "BAREMETAL_TEXTURE_DROP_TOP_MIP": "1",
+    "BAREMETAL_UPSCALER": "9"
+  },
+  "warning": "Experimental. MetalFX did not run on an M1 Max in the only report so far (#828, measured under Rosetta; not yet repeated on arm64), and the lift must be made with BAREMETAL_UPSCALER=9 because the upscaler choice is patched into it. Series S only: Series X at 1080p shows a black picture."
+}
