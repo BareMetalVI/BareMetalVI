@@ -61,7 +61,7 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     #[cfg(target_os = "macos")]
-    digest: [u8; 32],
+    pub(crate) digest: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Classified before prewarming can release the container.
@@ -232,7 +232,10 @@ fn prewarm(shader: &Arc<Shader>) {
     });
     if on {
         QUEUED.fetch_add(1, Relaxed);
-        let first = with_first_binds(|l| l.contains(&shader.hash));
+        let prepared = shader.stage == "compute"
+            && crate::native::shaders::is_prepared_compute(&shader.digest)
+            && !baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS);
+        let first = !prepared && with_first_binds(|l| l.contains(&shader.hash));
         shader.wanted.store(first, Relaxed);
         QUEUE.push(shader.clone(), first);
     }
@@ -513,7 +516,9 @@ impl Shader {
     /// Whether the translation for the native host is made (or refused) already, or in the disk
     /// cache, where `native()` reads it without translating.
     pub(crate) fn native_ready(&self) -> bool {
-        self.native.get().is_some() || self.ahead.load(std::sync::atomic::Ordering::Relaxed)
+        self.native.get().is_some()
+            || self.ahead.load(std::sync::atomic::Ordering::Relaxed)
+            || (self.stage == "compute" && crate::native::shaders::is_prepared_compute(&self.digest))
     }
 
     /// The prewarm pool's work on this shader: its translation made, and kept
@@ -529,7 +534,8 @@ impl Shader {
             return 0;
         }
         crate::native::shaders::keep(&container);
-        if crate::native::shaders::cached(&container) {
+        let prepared = self.stage == "compute" && crate::native::shaders::is_prepared_compute(&self.digest);
+        if prepared || crate::native::shaders::cached(&container) {
             drop(container);
             self.release_if_kept(crate::prewarm::kept_dir().as_deref());
             self.ahead.store(true, Relaxed);
@@ -1958,6 +1964,16 @@ mod tests {
         s.ahead.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(s.native_ready());
         assert!(s.native.get().is_none(), "nothing held in memory");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepared_compute_skips_dxil_retention() {
+        let cs = Shader::for_test("compute", b"prepared compute shader bytes");
+        crate::native::shaders::record_prepared_compute_for_test(cs.digest);
+        assert!(cs.native_ready());
+        assert_eq!(cs.warm(), 0);
+        assert!(cs.native.get().is_none());
     }
 
     #[cfg(target_os = "macos")]

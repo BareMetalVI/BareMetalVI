@@ -3589,6 +3589,13 @@ fn make_host_pipe(
             _ => Pipe::MeshRefused(super::title::MeshRefusal::NoPipeline),
         };
     }
+    if graphics.is_none()
+        && !baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS)
+        && let [("compute", shader)] = stages.as_slice()
+        && let Some(pipe) = t.prepared_compute_pipe(&shader.digest)
+    {
+        return pipe;
+    }
     // A pixel shader drawing into integer targets is translated for them (Metal refuses a float
     // output for an integer attachment).
     let integer = graphics.as_ref().and_then(|g| g.color_formats().ok()).map_or(0, |c| super::shaders::integer_targets(&c));
@@ -3673,7 +3680,7 @@ pub struct PreparedCompute {
 /// finished. Returns how many were made, how many failed (the title's own use refuses those), and
 /// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
 pub fn prepare_compute(
-    shaders: &[(String, baremetal_shader::emit::HostShader)],
+    shaders: &[(String, [u8; 32], baremetal_shader::emit::HostShader)],
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();

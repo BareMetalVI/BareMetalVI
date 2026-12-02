@@ -154,6 +154,35 @@ pub fn keep(container: &[u8]) {
     }
 }
 
+#[cfg(target_os = "macos")]
+static PREPARED_COMPUTE: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_prepared_compute(digest: &[u8; 32]) -> bool {
+    PREPARED_COMPUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(digest))
+}
+
+#[cfg(target_os = "macos")]
+fn record_prepared_compute(digest: [u8; 32]) {
+    if digest != [0u8; 32] {
+        PREPARED_COMPUTE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(digest);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn record_prepared_compute_for_test(digest: [u8; 32]) {
+    record_prepared_compute(digest);
+}
+
 /// The files of the containers earlier runs kept ([`keep`]).
 #[cfg(target_os = "macos")]
 pub fn kept() -> Vec<std::path::PathBuf> {
@@ -403,6 +432,7 @@ impl ShaderStats {
 /// The pipelines made, by the content of their DXIL (and, for graphics, their state).
 pub struct Libraries<B: GraphicsBackend> {
     compute: HashMap<[u8; 32], Pipe<B>>,
+    compute_by_container: HashMap<[u8; 32], Pipe<B>>,
     render: HashMap<[u8; 32], Pipe<B>>,
 }
 
@@ -410,12 +440,20 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
     fn default() -> Self {
         Libraries {
             compute: HashMap::new(),
+            compute_by_container: HashMap::new(),
             render: HashMap::new(),
         }
     }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
+    /// A compute pipeline already compiled before the title ran, looked up by source container
+    /// digest so the title does not need to reload its DXIL from the shader cache.
+    pub fn prepared_compute_pipe(&mut self, digest: &[u8; 32]) -> Option<Pipe<B>> {
+        let pipe = self.libraries.compute_by_container.get(digest)?.clone();
+        self.shaders.cached += 1;
+        Some(pipe)
+    }
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
@@ -473,13 +511,24 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
     /// what the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
-    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
+    pub fn prepare_compute_round<'a>(
+        &mut self,
+        shaders: Vec<&'a (String, [u8; 32], HostShader)>,
+    ) -> (Vec<&'a (String, [u8; 32], HostShader)>, usize, usize) {
         let (mut made, mut failed) = (0, 0);
         let left = shaders
             .into_iter()
-            .filter(|(name, shader)| {
+            .filter(|(name, digest, shader)| {
                 let key = *blake3::hash(&shader.dxil).as_bytes();
-                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
+                if let Some(existing) = self.libraries.compute.get(&key).cloned() {
+                    if *digest != [0u8; 32] {
+                        self.libraries.compute_by_container.insert(*digest, existing);
+                        #[cfg(target_os = "macos")]
+                        record_prepared_compute(*digest);
+                    }
+                    return false;
+                }
+                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none()) else {
                     return false;
                 };
                 let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
@@ -488,7 +537,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     Ok(Some(pso)) => {
                         made += 1;
                         self.host.backend.name_pipeline(&pso, name);
-                        self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
+                        let pipe = Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) }));
+                        self.libraries.compute.insert(key, pipe.clone());
+                        if *digest != [0u8; 32] {
+                            self.libraries.compute_by_container.insert(*digest, pipe);
+                            #[cfg(target_os = "macos")]
+                            record_prepared_compute(*digest);
+                        }
                         false
                     }
                     Err(e) => {

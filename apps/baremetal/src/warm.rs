@@ -460,7 +460,7 @@ pub fn before_title() {
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
     let bound: std::collections::HashSet<&str> = first.iter().copied().collect();
-    compute.retain(|(name, _)| {
+    compute.retain(|(name, _, _)| {
         name.strip_prefix("compute ")
             .is_some_and(|h| bound.contains(h))
     });
@@ -503,7 +503,7 @@ fn translate(
     progress: &Progress,
     compute: bool,
     jobs: &[TranslationJob],
-) -> ([usize; 5], Vec<(String, HostShader)>) {
+) -> ([usize; 5], Vec<(String, [u8; 32], HostShader)>) {
     let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
     let kept = Mutex::new(Vec::new());
@@ -535,9 +535,10 @@ fn translate(
                                                     .map_or_else(String::new, |n| {
                                                         n.to_string_lossy().into_owned()
                                                     });
+                                                let digest = *blake3::hash(&container).as_bytes();
                                                 kept.lock()
                                                     .unwrap_or_else(|e| e.into_inner())
-                                                    .push((format!("compute {name}"), h));
+                                                    .push((format!("compute {name}"), digest, h));
                                             }
                                             usize::from(!cached)
                                         }

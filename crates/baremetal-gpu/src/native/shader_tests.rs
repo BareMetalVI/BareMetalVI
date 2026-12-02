@@ -144,9 +144,12 @@ fn a_compute_pipeline_put_off_is_made_by_a_later_use() {
 #[test]
 fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     let Some(mut t) = title() else { return };
-    let cs = ("compute a".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
-    let mut paged = ("compute b".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
-    paged.1.memory_writes = true;
+    let digest_a = [0x11; 32];
+    let digest_b = [0x22; 32];
+    let cs = ("compute a".to_owned(), digest_a, host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    let cs_dup = ("compute dup".to_owned(), digest_b, host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    let mut paged = ("compute b".to_owned(), [0x33; 32], host_shader(HwStage::Cs, read("tests/affine.dxil")));
+    paged.2.memory_writes = true;
     let (mut left, mut rounds, mut made) = (vec![&cs, &paged], 0, 0);
     while !left.is_empty() {
         let (still, m, failed) = t.prepare_compute_round(left);
@@ -159,9 +162,11 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     assert_eq!(made, 1, "the refused shader is skipped");
     assert_eq!((t.shaders.pipelines, t.shaders.put_off, t.shaders.refusals()), (0, 0, 0));
     t.compile_wait = std::time::Duration::ZERO;
-    assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
-    assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
-    assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
+    assert!(matches!(t.compute_pipe(&cs.2, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
+    assert!(matches!(t.prepared_compute_pipe(&digest_a), Some(Pipe::Compute(_))), "reused by container digest");
+    assert_eq!((t.shaders.cached, t.shaders.put_off), (2, 0));
+    assert!(t.prepare_compute_round(vec![&cs, &cs_dup]).0.is_empty(), "made once and duplicate DXIL mapped");
+    assert!(matches!(t.prepared_compute_pipe(&digest_b), Some(Pipe::Compute(_))));
 }
 
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing
