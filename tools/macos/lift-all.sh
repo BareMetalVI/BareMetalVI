@@ -63,11 +63,12 @@ build_tools() {
     fi
   fi
   # BAREMETAL_LIFT_TSO (#745, D1.1): strict orders every access, the guest stack included (-DRT_TSO_ALL), for the
-  # long-run check against the default lift (docs/recompiler.md, "Checking the TSO lift").
+  # long-run check against the default lift (docs/recompiler.md, "Checking the TSO lift"). relaxed (L4): the
+  # recompiler makes 128-bit accesses plain and fences only where x86 ordering needs it ("Relaxed TSO lift").
   case ${BAREMETAL_LIFT_TSO:-default} in
-    default) defs=(-DRT_TSO) ;;
+    default | relaxed) defs=(-DRT_TSO) ;;
     strict) defs=(-DRT_TSO_ALL) ;;
-    *) echo "BAREMETAL_LIFT_TSO must be default or strict" >&2; exit 2 ;;
+    *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
   esac
   # BAREMETAL_LIFT_FPCR_AH (#745): 1 lifts for FPCR.AH (x86 NaN results in hardware, no software fix-ups); check also
   # keeps the fix-ups and logs a result they change. Needs FEAT_AFP (M2 or later); librt checks it again at run time.
@@ -83,8 +84,8 @@ build_tools() {
       ;;
     *) echo "BAREMETAL_LIFT_FPCR_AH must be 0, 1 or check" >&2; exit 2 ;;
   esac
-  # BAREMETAL_LIFT_NEON_HELPERS (#894): bit-exact NEON fast paths for the hottest vector helpers (rt_vec.h).
-  if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-0} == 1 ]]; then defs+=(-DRT_NEON_HELPERS); fi
+  # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers (rt_vec.h); on by default, 0 disables.
+  if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then defs+=(-DRT_NEON_HELPERS); fi
   CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
   compiler_key=$({
     clang --version || exit
@@ -94,6 +95,8 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_ABI_SPILL:-0} == 1 ]]; then printf 'abi-spill=1\n'; fi
     # BAREMETAL_LIFT_WRITE_SPILL (#745): the recompiler reads it too (spills store only what each function writes).
     if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
+    # BAREMETAL_LIFT_TSO=relaxed: the recompiler reads it as well (the CFLAGS are those of the default).
+    if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
   } | shasum -a 256 | awk '{print $1}')
   case ${BAREMETAL_LIFT_ABI_SPILL:-0} in
     0 | 1) ;;
