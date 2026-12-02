@@ -349,6 +349,10 @@ static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <=
   c->xh[0]=xh0;c->xh[1]=xh1;c->xh[2]=xh2;c->xh[3]=xh3;c->xh[4]=xh4;c->xh[5]=xh5; } while (0)
 #define RELOADY_CALL() do { RELOAD_CALL(); \
   xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5]; } while (0)
+/* BAREMETAL_LIFT_WRITE_SPILL=check (#745, write_spill.rs): a register the function never writes still equals its slot at a
+ * spill; this compares, reports a difference (reg 0-15 r, 16-31 x, 32-47 xh) and stores the register as SPILL does. */
+void rt_write_spill_mismatch(const char *fn, int reg);
+#define RT_WS_CHECK(reg, slot, v) do { if (memcmp(&(slot), &(v), sizeof (v))) rt_write_spill_mismatch(__func__, (reg)); (slot) = (v); } while (0)
 #define FUNC_PROLOGUE_Y() FUNC_PROLOGUE(); \
   X128 xh0=c->xh[0],xh1=c->xh[1],xh2=c->xh[2],xh3=c->xh[3],xh4=c->xh[4],xh5=c->xh[5],xh6=c->xh[6],xh7=c->xh[7], \
        xh8=c->xh[8],xh9=c->xh[9],xh10=c->xh[10],xh11=c->xh[11],xh12=c->xh[12],xh13=c->xh[13],xh14=c->xh[14],xh15=c->xh[15]

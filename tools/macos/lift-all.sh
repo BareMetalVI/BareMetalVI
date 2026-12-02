@@ -62,7 +62,13 @@ build_tools() {
       echo "clang did not resolve the host CPU. Using $cpu." >&2
     fi
   fi
-  defs=(-DRT_TSO)
+  # BAREMETAL_LIFT_TSO (#745, D1.1): strict orders every access, the guest stack included (-DRT_TSO_ALL), for the
+  # long-run check against the default lift (docs/recompiler.md, "Checking the TSO lift").
+  case ${BAREMETAL_LIFT_TSO:-default} in
+    default) defs=(-DRT_TSO) ;;
+    strict) defs=(-DRT_TSO_ALL) ;;
+    *) echo "BAREMETAL_LIFT_TSO must be default or strict" >&2; exit 2 ;;
+  esac
   # BAREMETAL_LIFT_FPCR_AH (#745): 1 lifts for FPCR.AH (x86 NaN results in hardware, no software fix-ups); check also
   # keeps the fix-ups and logs a result they change. Needs FEAT_AFP (M2 or later); librt checks it again at run time.
   case ${BAREMETAL_LIFT_FPCR_AH:-0} in
@@ -86,10 +92,16 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
     # BAREMETAL_LIFT_ABI_SPILL (#745): the recompiler reads it (only the ABI's registers at calls).
     if [[ ${BAREMETAL_LIFT_ABI_SPILL:-0} == 1 ]]; then printf 'abi-spill=1\n'; fi
+    # BAREMETAL_LIFT_WRITE_SPILL (#745): the recompiler reads it too (spills store only what each function writes).
+    if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
   } | shasum -a 256 | awk '{print $1}')
   case ${BAREMETAL_LIFT_ABI_SPILL:-0} in
     0 | 1) ;;
     *) echo "BAREMETAL_LIFT_ABI_SPILL must be 0 or 1" >&2; exit 2 ;;
+  esac
+  case ${BAREMETAL_LIFT_WRITE_SPILL:-0} in
+    0 | 1 | check) ;;
+    *) echo "BAREMETAL_LIFT_WRITE_SPILL must be 0, 1 or check" >&2; exit 2 ;;
   esac
   configure_l7_options
   configure_l2_options

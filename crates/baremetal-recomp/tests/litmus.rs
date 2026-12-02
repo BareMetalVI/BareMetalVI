@@ -160,6 +160,7 @@ fn clang_arm(dir: &std::path::Path, drv: &str, out: &str, flags: &[&str]) {
             "-DLIFTED",
             "-pthread",
         ])
+        .args(env_cflags())
         .args(flags)
         .arg("-I")
         .arg(dir)

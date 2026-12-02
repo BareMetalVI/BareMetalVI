@@ -1174,10 +1174,10 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
             let (o, errs) = lift_core(ctx, &pruned, false);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
-                None => Ok(o),
+                None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
             }
         }
-        None => Ok(o),
+        None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
     }
 }
 
