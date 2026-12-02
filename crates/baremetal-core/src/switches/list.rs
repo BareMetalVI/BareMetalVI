@@ -577,6 +577,8 @@ super::switches! {
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
+    TRACE_SYNC_READS: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Attributes kernel reads and time to texture sync phases when frame tracing is enabled";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
         "Logs frame wall time and locked submit phases. 2 also splits GPU idle time by cause";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,

@@ -805,7 +805,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            use super::submit_timing::SyncReadScope;
+            let _reads = SyncReadScope::enter(Metric::SyncUnattributedReads, None);
             take_dispatch_writes(t);
+            let bake_reads = SyncReadScope::enter(Metric::SyncBakeReads, None);
             if t.names_wanted() {
                 let segs = segments(t, None);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
@@ -813,6 +816,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             } else {
                 super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
+            drop(bake_reads);
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
             // known dirty or not loaded (`Title::take_probe_round`).
@@ -1022,6 +1026,9 @@ pub(crate) fn barrier_gpu_owned(resource: This) {
 /// submissions' dispatches wrote, are the GPU's (off, those marks are taken after the sync, so a
 /// change in their memory meanwhile is still uploaded over what the dispatches wrote).
 pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
+    let _reads = super::submit_timing::SyncReadScope::enter(
+        Metric::SyncDispatchReads, Some(Metric::SyncDispatchWrites),
+    );
     if super::textures::barrier_ownership() {
         drain_barrier_owned(t);
     }

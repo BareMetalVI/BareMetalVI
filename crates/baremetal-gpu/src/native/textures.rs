@@ -3623,6 +3623,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
     #[cfg(target_os = "macos")]
     pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
+        use baremetal_metal::frame_time::Metric;
+        let _reads = super::submit_timing::SyncReadScope::enter(
+            Metric::SyncDirtyReads, Some(Metric::SyncDirtyJobs),
+        );
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         self.jobs(keys_to_sync(&unloaded, &dirty))
@@ -3639,6 +3643,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs_for_frame(&mut self, frame: u64) -> (Vec<Job>, ProbeJobs) {
+        use baremetal_metal::frame_time::Metric;
+        let _reads = super::submit_timing::SyncReadScope::enter(
+            Metric::SyncProbeJobReads, Some(Metric::SyncProbeJobs),
+        );
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
@@ -3711,6 +3719,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Reject results if release/replacement, an upload/copy-back, or GPU ownership intervened.
     #[cfg(target_os = "macos")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
+        use baremetal_metal::frame_time::Metric;
+        let _reads = super::submit_timing::SyncReadScope::enter(
+            Metric::SyncProbeApplyReads, Some(Metric::SyncProbeApply),
+        );
         self.record_probe_time(results.frame, results.elapsed[0] + results.elapsed[1]);
         let mut dirty = std::collections::HashSet::new();
         if !results.glyphs.is_empty() {

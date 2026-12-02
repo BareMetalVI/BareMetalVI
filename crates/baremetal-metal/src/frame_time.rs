@@ -205,6 +205,17 @@ metrics! {
     MemoryTables => ("memory_tables", Count),
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),
+    SyncDispatchWrites => ("sync_dispatch_writes", Ms),
+    SyncDirtyJobs => ("sync_dirty_jobs", Ms),
+    SyncProbeJobs => ("sync_probe_jobs", Ms),
+    SyncProbeApply => ("sync_probe_apply", Ms),
+    SyncDispatchReads => ("sync_dispatch_kernel_reads", Count),
+    SyncDirtyReads => ("sync_dirty_kernel_reads", Count),
+    SyncProbeJobReads => ("sync_probe_job_kernel_reads", Count),
+    SyncProbeApplyReads => ("sync_probe_apply_kernel_reads", Count),
+    SyncUploadApplyReads => ("sync_upload_apply_kernel_reads", Count),
+    SyncBakeReads => ("sync_bake_kernel_reads", Count),
+    SyncUnattributedReads => ("sync_other_kernel_reads", Count),
 }
 
 impl Metric {
