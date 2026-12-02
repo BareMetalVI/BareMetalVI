@@ -950,11 +950,20 @@ fn emit_retried(
 }
 
 fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
-    match emit() {
+    // Whether this attempt asks the proof's question, kept apart from an enclosing attempt's.
+    let outer = lower::DEAD_LANES_ASKED.replace(false);
+    let first = emit();
+    let asked = lower::DEAD_LANES_ASKED.get();
+    lower::DEAD_LANES_ASKED.set(outer || asked);
+    match first {
         // Refused for a descriptor dword with no host value: everything again with the
         // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
-        // output. Still refused: the earlier reason.
-        Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
+        // output. Still refused: the earlier reason. Only where the first attempt asked the
+        // proof's question: otherwise the retry repeats it to the same refusal, at the cost of
+        // a second whole translation (the slowest refused programs took twice as long).
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if asked && lower::no_host_value(what) && !lower::DEAD_LANES.get() =>
+        {
             lower::DEAD_LANES.set(true);
             let r = emit();
             lower::DEAD_LANES.set(false);
@@ -2033,6 +2042,7 @@ mod tests {
                 if lower::DEAD_LANES.get() {
                     Err(ShaderError::Unsupported { offset: 16, what })
                 } else {
+                    lower::DEAD_LANES_ASKED.set(true);
                     Err(first())
                 }
             }).unwrap_err();
@@ -2041,6 +2051,41 @@ mod tests {
             assert_eq!(failure.error, first());
             assert_eq!(failure.unmade_mask_join, unmade_mask_join);
         }
+    }
+
+    #[test]
+    fn dead_lane_retry_is_skipped_when_the_first_attempt_never_asked_the_proof() {
+        let attempts = std::cell::Cell::new(0);
+        let failure = retry_dead_lanes(|| {
+            attempts.set(attempts.get() + 1);
+            Err(ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" })
+        })
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1, "a retry with nothing to prove repeats the same refusal");
+        assert_eq!(failure.error, ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" });
+        assert!(!failure.unmade_mask_join);
+        assert!(!lower::DEAD_LANES_ASKED.get());
+    }
+
+    #[test]
+    fn a_nested_attempt_keeps_the_enclosing_attempts_question() {
+        let inner = std::cell::Cell::new(0);
+        let outer = std::cell::Cell::new(0);
+        let _ = retry_dead_lanes(|| {
+            outer.set(outer.get() + 1);
+            if !lower::DEAD_LANES.get() {
+                lower::DEAD_LANES_ASKED.set(true);
+                // An inner translation that asks nothing must not clear the outer question.
+                let _ = retry_dead_lanes(|| {
+                    inner.set(inner.get() + 1);
+                    Err(ShaderError::Unsupported { offset: 8, what: "a descriptor read only as data" })
+                });
+            }
+            Err(ShaderError::Unsupported { offset: 4, what: "a descriptor read only as data" })
+        });
+        assert_eq!(inner.get(), 1);
+        assert_eq!(outer.get(), 2, "the outer attempt asked, so it is retried");
+        lower::DEAD_LANES_ASKED.set(false);
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.

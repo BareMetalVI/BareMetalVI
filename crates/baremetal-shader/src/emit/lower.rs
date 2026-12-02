@@ -418,6 +418,12 @@ thread_local! {
     /// proof (`bits`). Off, everything translates as before it, so outputs do not change.
     pub(super) static DEAD_LANES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
+    /// Set when a translation without [`DEAD_LANES`] reached a demanded-lanes question that the
+    /// proof answers yes ([`Lower::dead_on_edge_from`] with `bits`). The flag changes nothing but
+    /// those answers, so where each was no the retry runs the same code to the same refusal, and
+    /// `emit_retried` skips it.
+    pub(super) static DEAD_LANES_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
     /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
     /// lockstep retry refused the program: each lane keeps the value of the edge it took.
     pub(super) static PER_LANE_SCALAR_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -685,6 +691,10 @@ struct Lower<'a> {
     users: std::cell::OnceCell<Map<Value, Users>>,
     /// Where each value an instruction writes is written (block, index), for [`Lower::def_inst`].
     defs: std::cell::OnceCell<Map<Value, (usize, usize)>>,
+    /// [`Lower::made_in_loop`]'s answers by value and loop body (the body's place in
+    /// [`Lower::lane_loops`], which lives as long as this): the walk was taken again for every
+    /// read of a mask, and took most of the time of the slowest translations.
+    made_in_loop: std::cell::RefCell<Map<(Value, usize), bool>>,
     /// VGPRs read by any cross-lane instruction (`DPP`, `v_readlane`, `ds_swizzle`, etc.),
     /// computed on demand for [`Lower::dead_on_edge`].
     cross_lane_vgprs: std::cell::OnceCell<Set<Reg>>,
@@ -1680,6 +1690,7 @@ impl<'a> Lower<'a> {
             writes_uavs,
             users: Default::default(),
             defs: Default::default(),
+            made_in_loop: Default::default(),
             cross_lane_vgprs: Default::default(),
             barrier_phases: Default::default(),
             guarded_const: Map::default(),
@@ -4151,6 +4162,18 @@ impl<'a> Lower<'a> {
     /// compare of a counter) are not followed: that is no loop-carried lane mask. Past many
     /// steps, taken as so.
     fn made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
+        // Every body is one of `lane_loops`, kept for this `Lower`'s life: its address names it.
+        let key = (v, std::ptr::from_ref(body) as usize);
+        if let Some(&known) = self.made_in_loop.borrow().get(&key) {
+            return known;
+        }
+        let made = self.walk_made_in_loop(v, body);
+        self.made_in_loop.borrow_mut().insert(key, made);
+        made
+    }
+
+    /// [`Self::made_in_loop`] without its memory.
+    fn walk_made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         let mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
@@ -19108,6 +19131,17 @@ impl<'a> Lower<'a> {
     fn dead_on_edge_from(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         // `bits` only in the last retry (`DEAD_LANES`): what translated without it is unchanged.
         if bits && !DEAD_LANES.get() {
+            // The retry would answer otherwise only past the checks below that refuse it too:
+            // console control flow, and a spill slot without a 32-lane VGPR's bits.
+            let slot_refused = slot.is_some() && (self.x.p.wave64 || !matches!(reg, Reg::V(_)));
+            // Only a proof that holds changes what the retry does: where every answer it would
+            // give is the same no, it runs the same code to the same refusal.
+            if !self.console_cf && !slot_refused && !DEAD_LANES_ASKED.get() {
+                DEAD_LANES.set(true);
+                let dead = self.dead_on_edge_from(b, n, reg, bits, slot);
+                DEAD_LANES.set(false);
+                DEAD_LANES_ASKED.set(dead);
+            }
             return false;
         }
         if self.console_cf { return false; }
