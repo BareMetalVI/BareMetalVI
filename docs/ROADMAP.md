@@ -77,7 +77,7 @@ Owner: unowned, wanted.
 - [#531](../../../issues/531) Crash at the intro mission prestream (check against #28 first)
 - [#532](../../../issues/532) A refused submission loses its fence signals
 - [#541](../../../issues/541) Stack-overflow fault ends the run with a silent exit 139
-- [#542](../../../issues/542) AVX and AVX2 are reported on the Rosetta path
+- [#542](../../../issues/542) AVX and AVX2 are reported on the Rosetta path (moot: the Rosetta path was removed in #196)
 - [#528](../../../issues/528) Code-review findings waiting for a failing test (includes the three memory-safety claims; each gets a failing test or is dropped)
 
 Exit: 10 of 10 scripted 30-minute world runs on a 16 GB Mac end without a crash, hang, GPU time-out or title breakpoint; after a stop, process memory is gone within 10 s (no stranded 20 GB); the nightly crash rate is in `status.md`.
@@ -116,12 +116,14 @@ Exit (proposal): world scene median 15 fps at native output without an upscaler 
 
 Owner: unowned, wanted.
 
+Decided: Rosetta support was removed, and the lifted arm64 build is the only macOS path (#196).
+
 - [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory
 - [#543](../../../issues/543) arm64 recompiled path: open risks
 
 No other issue yet; issues open when the harness runs on it.
 
-Exit: on the recompiled path the harness matches the Rosetta path on picture score, passes the M2 exit, and fps is equal or better; then it becomes the default.
+Exit: the old exit (match the Rosetta path on picture score and fps, then become the default) no longer applies, since the decision above made the recompiled path the default. The stability and memory work stays open in #196 and #543.
 
 This work is in loader, recomp and rt, away from the GPU hot files, so one person can carry it beside M1 without conflicts.
 

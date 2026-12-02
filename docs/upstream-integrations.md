@@ -63,7 +63,7 @@ Table scans pass their already-read record and resolved heap directly to the mir
 per-entry tracing uses the host/heap's cached enabled flag. Empty sparse tracking maps skip
 removal lookups explicitly: `HashMap::remove` still computes a hash for an empty map. Inspection
 of the host's generated x86_64 code and the CPU benchmark found these redundant hashes were a
-substantial part of the remaining Rosetta hit cost.
+substantial part of the remaining hit cost under Rosetta (the host removed in #196).
 
 Device writes remain eager. `glue::mirror` also realizes placed/object textures; heap-indexing
 shaders, `view_strides`, and `view_addresses` can consume entries outside every bound table.
@@ -85,7 +85,7 @@ fresh_ring_mirror_benchmark -- --ignored --nocapture`. It measures the host path
 Capture backend; actual Metal residency cost and the target of remirror below 50 ms/world
 frame require the coordinator's GPU/game A/B run.
 
-Measured here, tracing off, median of seven samples (ns/mirror):
+Measured here, tracing off, median of seven samples (ns/mirror). The x86_64 row ran under Rosetta, which was removed in #196:
 
 | CPU target | Starting HEAD `02ca25fc` | New code, cache off | Cache enabled | Speedup over HEAD |
 | --- | ---: | ---: | ---: | ---: |

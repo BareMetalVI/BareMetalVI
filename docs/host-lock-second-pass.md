@@ -140,7 +140,7 @@ the other switches too when comparing with the original implementation.
 
 ## CPU measurements and validation
 
-Offline release x86_64 under Rosetta, tracing off, median of seven samples, no GPU.
+Offline release x86_64 under Rosetta (the host removed in #196), tracing off, median of seven samples, no GPU.
 The recording backend verifies final entries and cannot measure Objective-C or
 Metal residency cost.
 
@@ -167,8 +167,8 @@ determine the net result. Use `BAREMETAL_BUFFER_FAST=0` for the coordinator's A/
 These measurements do not establish the game's miss distribution or gains for
 lock batching, texture sync, or timer work.
 
-Run CPU benchmarks using `cargo test -j4 --offline --release --target
-x86_64-apple-darwin -p baremetal-gpu native::host::mirror_tests -- --ignored
+Run CPU benchmarks using `cargo test -j4 --offline --release
+-p baremetal-gpu native::host::mirror_tests -- --ignored
 --nocapture --test-threads=1`. The real-Metal companion test
 `raw_buffer_fast_path_matches_reference_ownership_and_residency` is compiled here
 for the coordinator, along with the existing descriptor/residency regressions.
