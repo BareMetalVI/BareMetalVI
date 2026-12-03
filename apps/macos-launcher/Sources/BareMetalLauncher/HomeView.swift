@@ -74,6 +74,9 @@ struct HomeView: View {
             StageToolbarButton(title: "Runs", symbol: "clock.arrow.circlepath") {
                 model.settingsPage = .runs
             }
+            StageToolbarButton(title: "Saves", symbol: "folder") {
+                model.openSaves()
+            }
             StageToolbarButton(title: "Settings", symbol: "gearshape") {
                 model.settingsPage = .general
             }
