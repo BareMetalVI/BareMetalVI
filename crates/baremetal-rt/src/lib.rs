@@ -122,6 +122,7 @@ struct Rt {
     bind: Bind,
     init: Init,
     cur_import: CurImport,
+    import_return: ImportReturn,
     fault_install: FaultInstall,
     resume: Resume,
     image_add: ImageAdd,
@@ -136,6 +137,7 @@ type Resume = unsafe extern "C" fn(*const u64, *const [u8; 16], u64, u64) -> !;
 type CallbackContext = unsafe extern "C" fn(u64, *mut Cpu, *mut u64, *mut u64) -> i32;
 type Init = unsafe extern "C" fn(*mut u8, u64);
 type CurImport = unsafe extern "C" fn() -> *const c_char;
+type ImportReturn = unsafe extern "C" fn() -> u64;
 type Bind = unsafe extern "C" fn(*const RtImport) -> u64;
 type CallGuest = unsafe extern "C" fn(u64, *const u64, u32, u32, *mut u64) -> u64;
 type ThreadInit = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8);
@@ -169,6 +171,14 @@ pub fn set_fallback(f: unsafe extern "C" fn(*mut Cpu, u64)) -> Result<()> {
 pub fn unresolved_caller() -> u64 {
     // SAFETY: a plain query of the runtime's thread-local state.
     RT.get().map_or(0, |rt| unsafe { (rt.unresolved_caller)() })
+}
+
+/// The guest return address of the import call the calling thread's lifted code is inside (the runtime's
+/// `rt_import_return`: lifted code pushed it onto the guest stack before the dispatch), or 0 when this thread
+/// is not inside an import. What a host function names its caller by.
+pub fn import_return() -> u64 {
+    // SAFETY: a plain query of the runtime's thread-local state.
+    RT.get().map_or(0, |rt| unsafe { (rt.import_return)() })
 }
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
@@ -296,6 +306,9 @@ pub fn open(dylib: &Path) -> Result<()> {
             bind: std::mem::transmute::<*mut c_void, Bind>(sym("rt_import_bind")?),
             init: std::mem::transmute::<*mut c_void, Init>(sym("rt_init")?),
             cur_import: std::mem::transmute::<*mut c_void, CurImport>(sym("rt_current_import")?),
+            import_return: std::mem::transmute::<*mut c_void, ImportReturn>(sym(
+                "rt_import_return",
+            )?),
             fault_install: std::mem::transmute::<*mut c_void, FaultInstall>(sym(
                 "rt_fault_install",
             )?),
