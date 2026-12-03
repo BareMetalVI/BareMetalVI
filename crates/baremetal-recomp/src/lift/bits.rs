@@ -81,17 +81,10 @@ impl L<'_> {
             }
             M::Cmpxchg => {
                 let src = self.rd(i, 1, bits)?;
-                let ax = match bits {
-                    8 => "(u8)r0".to_string(),
-                    _ => format!("(u{bits})r0"),
-                };
-                let setax = match bits {
-                    8 => "r0 = (r0 & ~0xffull) | old;".to_string(),
-                    16 => "r0 = (r0 & ~0xffffull) | old;".to_string(),
-                    _ => "r0 = old;".to_string(),
-                };
+                let ax = format!("({t})r0");
+                let setax = self.wr_ax(bits)?;
                 self.emit(&format!(
-                    "{{ {p} {t} exp = {ax}; {t} want = ({t})({src}); int ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); u64 old = exp; u64 a = {ax}; u64 r = (a - old) & {mk}; {setax} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = old; F.r = r; F.c = 0; }}"
+                    "{{ {p} {t} exp = {ax}; {t} want = ({t})({src}); int ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); u64 old = exp; u64 a = {ax}; u64 r = (a - old) & {mk}; if (!ok) {{ {setax} }} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = old; F.r = r; F.c = 0; }}"
                 ));
             }
             _ => unreachable!(),
@@ -248,10 +241,9 @@ impl L<'_> {
                 let (_, bits) = Self::ity(i)?;
                 let (d, s) = (self.rd(i, 0, bits)?, self.rd(i, 1, bits)?);
                 let (wd, wa) = (self.wr(i, 0, &s)?, self.wr_ax(bits)?);
-                let wd2 = self.wr(i, 0, "d")?;
                 let mk = mask(bits);
                 self.emit(&format!(
-                    "{{ u64 a = r0 & {mk}; u64 d = {d}; u64 r = (a - d) & {mk}; u64 old = d; {wa} if (a == d) {{ {wd} }} else {{ {wd2} }} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = d; F.r = r; F.c = 0; }}"
+                    "{{ u64 a = r0 & {mk}; u64 old = {d}; u64 r = (a - old) & {mk}; if (a == old) {{ {wd} }} else {{ {wa} }} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = old; F.r = r; F.c = 0; }}"
                 ));
             }
             M::Xadd => {

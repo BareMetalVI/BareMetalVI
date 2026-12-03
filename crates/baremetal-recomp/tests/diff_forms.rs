@@ -467,9 +467,26 @@ fn run_batch(label: &str, forms: &[Form]) -> (Vec<Mismatch>, Vec<String>) {
             continue;
         }
         let (Some((name, a, b, mut xw)), Some((_, _, _, mut aw))) = (parse(l), parse(r)) else { continue };
+        let form = by_name[name.as_str()];
+        if form.code == Code::Cmpxchg_rm32_r32 && xw[16] == aw[16] {
+            // Rosetta clears the high half of the unwritten 32-bit operand (#978).
+            let ins = Decoder::new(64, &form.bytes, DecoderOptions::NONE).decode();
+            let unwritten = if xw[16] & 0x40 != 0 {
+                (ins.op0_register() != Register::EAX).then_some(Register::EAX)
+            } else {
+                (ins.op0_kind() == OpKind::Register).then_some(ins.op0_register())
+            };
+            if let Some(reg) = unwritten {
+                xw[reg.number()] &= u64::from(u32::MAX);
+                aw[reg.number()] &= u64::from(u32::MAX);
+                if xw == aw {
+                    continue;
+                }
+            }
+        }
         // Signalling NaNs are ordered differently by x86 and ARM (documented, not fixed): where both sides produced a NaN
         // of the same sign in a float lane, the payload is not compared.
-        let kind = by_name[name.as_str()].kind;
+        let kind = form.kind;
         if matches!(kind, Kind::WideFl | Kind::WideDb) {
             for k in (32..96).chain(104..120) {
                 let (w, nan): (u32, &dyn Fn(u64) -> bool) = if kind == Kind::WideFl { (32, &|h| (h >> 23) & 0xff == 0xff && h & 0x7f_ffff != 0) } else { (64, &|h| (h >> 52) & 0x7ff == 0x7ff && h & 0xf_ffff_ffff_ffff != 0) };
@@ -573,7 +590,9 @@ fn every_supported_instruction_form_matches_x86() {
             if mnemonic.contains("ptest") || mnemonic.starts_with("vtestp") {
                 mask &= 0x41;
             }
-            if mnemonic.starts_with("cmpxchg") {
+            if code == Code::Cmpxchg_rm32_r32 {
+                mask &= 0x40;
+            } else if mnemonic.starts_with("cmpxchg") {
                 mask = 0;
             }
             let name = format!("{code:?}_{}", forms.len());

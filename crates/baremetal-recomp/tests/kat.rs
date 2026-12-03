@@ -421,3 +421,47 @@ fn evex_qword_min_max_known_answers() {
         assert_eq!((l.w[8], l.w[9]), (want, want), "{} {a:#x} {b:#x}", l.name);
     }
 }
+
+/// The accumulator is written only on failure. Rosetta zero-extends it on success too,
+/// so compare against the architectural result directly (#978).
+#[test]
+fn cmpxchg32_writes_eax_only_when_the_compare_fails() {
+    const HIGH: u64 = 0x4142_4344_0000_0000;
+    const DEST: u32 = 0x1234_5678;
+    const SOURCE: u32 = 0x5555_5555;
+    let mut cases = vec![];
+    for form in ["locked", "memory", "register"] {
+        for (outcome, hit) in [("hit", true), ("miss", false)] {
+            cases.push(case("cmpxchg32", format!("{form}_{outcome}"), Kind::Int, move |a, _| {
+                a.mov(rax, HIGH | u64::from(if hit { DEST } else { 0x9abc }))?;
+                a.mov(rdx, HIGH | u64::from(DEST))?;
+                a.mov(dword_ptr(r8 + 64), edx)?;
+                a.mov(ecx, SOURCE)?;
+                match form {
+                    "locked" => a.lock().cmpxchg(dword_ptr(r8 + 64), ecx)?,
+                    "memory" => a.cmpxchg(dword_ptr(r8 + 64), ecx)?,
+                    _ => a.cmpxchg(edx, ecx)?,
+                }
+                fl(a, "z")?;
+                a.mov(qword_ptr(r8 + 16), rax)?;
+                if form == "register" {
+                    a.mov(rax, rdx)?;
+                } else {
+                    a.mov(eax, dword_ptr(r8 + 64))?;
+                }
+                done(a)
+            }));
+        }
+    }
+    let lines = run_arm_only("kat_cmpxchg32", cases);
+    assert_eq!(lines.len(), 6 * 300);
+    for l in lines {
+        let hit = l.name.ends_with("_hit");
+        let reg = l.name.starts_with("register_");
+        let accumulator = if hit { HIGH | u64::from(DEST) } else { u64::from(DEST) };
+        let dest = if hit { u64::from(SOURCE) } else { u64::from(DEST) | if reg { HIGH } else { 0 } };
+        assert_eq!(l.w[2], accumulator, "{}: RAX", l.name);
+        assert_eq!(l.w[1], dest, "{}: destination", l.name);
+        assert_eq!((l.w[0] >> 8) & 0xff, u64::from(hit), "{}: ZF", l.name);
+    }
+}
