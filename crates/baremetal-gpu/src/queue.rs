@@ -517,7 +517,9 @@ impl Written {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn presented() -> u64 {
+/// Frames the title has presented so far (its `PresentX` calls, the numbers of the log's frame
+/// lines). Lock-free; `BAREMETAL_KEYS_FILE`'s `wait_frames` waits on it (#282).
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
