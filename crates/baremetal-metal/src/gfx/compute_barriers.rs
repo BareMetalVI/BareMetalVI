@@ -1,114 +1,175 @@
-use super::Metal;
-use crate::backend::Dispatch;
-use objc2_metal::MTLBuffer;
+//! Scope selection and frame counts for barriers emitted by the pass encoder.
+
+use super::Order;
+use crate::backend::{BarrierBefore, Dispatch};
+use crate::frame_time::{self, Metric};
+use crate::metal::Metal;
+use crate::resources::Pass;
+use baremetal_core::switches;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLBarrierScope, MTLComputeCommandEncoder};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DependencyMode {
+    Off,
+    Verify,
+    Elide,
+}
+
+pub(super) fn dependency_mode() -> DependencyMode {
+    static MODE: OnceLock<DependencyMode> = OnceLock::new();
+    *MODE.get_or_init(|| match switches::COMPUTE_DEP_BARRIERS.var().as_deref() {
+        Ok("1") => DependencyMode::Elide,
+        Ok("verify") => DependencyMode::Verify,
+        _ => DependencyMode::Off,
+    })
+}
+
+pub(super) fn exact_hazard_mode() -> DependencyMode {
+    static MODE: OnceLock<DependencyMode> = OnceLock::new();
+    *MODE.get_or_init(|| match switches::COMPUTE_EXACT_HAZARDS.var().as_deref() {
+        Ok("1") => DependencyMode::Elide,
+        Ok("verify") => DependencyMode::Verify,
+        _ => DependencyMode::Off,
+    })
+}
+
+pub fn track_compute_hazards() -> bool {
+    frame_time::enabled() || exact_hazard_mode() != DependencyMode::Off
+}
 
 #[derive(Clone, Copy)]
-struct ComputeBufferAccess {
-    start: u64,
-    end: u64,
-    writes: bool,
+pub(super) enum Mode {
+    Off,
+    Narrow,
+    Verify,
 }
 
-impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
-        (self.writes || other.writes) && self.start < other.end && other.start < self.end
+pub(super) struct ComputeBarriers {
+    enabled: bool,
+    scope: MTLBarrierScope,
+    verify_diff: bool,
+}
+
+impl ComputeBarriers {
+    pub(super) fn new(
+        mode: Mode,
+        active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        enabled: bool,
+    ) -> Self {
+        let buffer_only = enabled
+            && !matches!(mode, Mode::Off)
+            && active.iter().all(|(d, _)| d.heap_access.buffer_only);
+        Self::for_pass(mode, enabled, buffer_only)
     }
-}
 
-/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
-/// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
-            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
-            let size = u64::from(metadata as u32);
-            if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess {
-                    start,
-                    end: start.saturating_add(size),
-                    writes: range.writes,
-                });
+    pub(super) fn boundary(recorded: BarrierBefore, before: bool, enabled: bool) -> BarrierBefore {
+        if !before {
+            return BarrierBefore::None;
+        }
+        if enabled {
+            let metric = match recorded {
+                BarrierBefore::None => Metric::ComputeBarriersSynthetic,
+                BarrierBefore::Title => Metric::ComputeBarriersTitle,
+                BarrierBefore::Required => Metric::ComputeBarriersList,
+            };
+            frame_time::count(metric, 1);
+        }
+        if recorded.is_set() {
+            recorded
+        } else {
+            BarrierBefore::Required
+        }
+    }
+
+    fn for_pass(mode: Mode, enabled: bool, buffer_only: bool) -> Self {
+        // Gates use only buffers. Requiring the entire encoder to use only buffers
+        // also covers reads before later writes and aliases through texture views.
+        Self {
+            enabled,
+            scope: if buffer_only && matches!(mode, Mode::Narrow) {
+                MTLBarrierScope::Buffers
+            } else {
+                MTLBarrierScope::Buffers | MTLBarrierScope::Textures
+            },
+            verify_diff: buffer_only && matches!(mode, Mode::Verify),
+        }
+    }
+
+    pub(super) fn encode(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        before: bool,
+    ) {
+        if self.enabled && before {
+            encoder.memoryBarrierWithScope(self.scope);
+        }
+    }
+
+    pub(super) fn record_dispatch(&self, before: bool) {
+        if !frame_time::enabled() {
+            return;
+        }
+        frame_time::count(Metric::Dispatches, 1);
+        frame_time::count(Metric::ComputeDispatches, 1);
+        if self.enabled && before {
+            let metric = if self.scope.contains(MTLBarrierScope::Textures) {
+                Metric::ComputeBarriersFull
+            } else {
+                Metric::ComputeBarriersBuffers
+            };
+            frame_time::count(metric, 1);
+            if self.verify_diff {
+                frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
             }
         }
     }
 }
 
-/// A conflict starts a new compute wave. An explicit title barrier already
-/// orders all earlier accesses, so only the new dispatch belongs to that wave.
-fn order_compute_buffers(
-    wave: &mut Vec<ComputeBufferAccess>,
-    next: &[ComputeBufferAccess],
-    barrier_before: bool,
-) -> bool {
-    let barrier = barrier_before
-        || next
-            .iter()
-            .any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
-    if barrier {
-        wave.clear();
-    }
-    wave.extend_from_slice(next);
-    barrier
-}
-
-#[test]
-fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess {
-        start: 0x1000,
-        end: 0x1400,
-        writes: true,
+pub(super) fn order_before_pass(
+    order: Option<&Order<'_>>,
+    pass: &Pass<'_, Metal>,
+    wave_has_render: &mut bool,
+    isolated: bool,
+) {
+    let (barrier, metric) = match pass {
+        Pass::Compute(d) => (
+            d.first().is_some_and(|x| x.barrier_before.is_set()),
+            Some(Metric::ComputeBarrierPassBoundaries),
+        ),
+        // Consecutive render passes already order draws to the same target.
+        Pass::Render(_) if *wave_has_render => (true, None),
+        Pass::Render(rp) => (rp.barrier_before, Some(Metric::RenderBarrierPassBoundaries)),
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => {
+            (true, None)
+        }
     };
-    let atomic_alias = ComputeBufferAccess {
-        start: 0x1100,
-        end: 0x1400,
-        writes: true,
-    };
-    let adjacent = ComputeBufferAccess {
-        start: 0x1400,
-        end: 0x1800,
-        writes: true,
-    };
-    let read = ComputeBufferAccess {
-        writes: false,
-        ..clear
-    };
-    let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-}
-
-/// Drop empty dispatches while carrying their recorded barriers to the next active dispatch.
-/// A barrier before the first dispatch has no earlier work to order in this encoder.
-pub(super) fn plan<'a, 'work>(
-    dispatches: &'a [Dispatch<'work, Metal>],
-    buffer_barriers: bool,
-) -> Vec<(&'a Dispatch<'work, Metal>, bool)> {
-    let runs = |d: &Dispatch<'_, Metal>| d.indirect.is_some() || !d.groups.contains(&0);
-    let mut active: Vec<(&Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
-    let mut carry_barrier = false;
-    let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
-    let mut dispatch_buffers = Vec::new();
-    for d in dispatches {
-        carry_barrier |= d.barrier_before;
-        if runs(d) {
-            let mut barrier = carry_barrier;
-            if buffer_barriers {
-                dispatch_buffers.clear();
-                compute_buffer_accesses(d, &mut dispatch_buffers);
-                barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
-            }
-            carry_barrier = false;
-            active.push((d, barrier && !active.is_empty()));
+    if let Some(order) = order
+        && (barrier || isolated)
+    {
+        let cuts_wave = order.barrier();
+        *wave_has_render = false;
+        if cuts_wave && let Some(metric) = metric {
+            frame_time::count(metric, 1);
         }
     }
-    active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barrier_scope_requires_buffer_only_pass_and_opt_in() {
+        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+        let scope = |mode, buffer_only| ComputeBarriers::for_pass(mode, true, buffer_only);
+        assert_eq!(scope(Mode::Off, true).scope, full);
+        assert_eq!(scope(Mode::Narrow, false).scope, full);
+        assert_eq!(scope(Mode::Narrow, true).scope, MTLBarrierScope::Buffers);
+        let verify = scope(Mode::Verify, true);
+        assert_eq!(verify.scope, full);
+        assert!(verify.verify_diff);
+        assert!(!scope(Mode::Verify, false).verify_diff);
+    }
 }

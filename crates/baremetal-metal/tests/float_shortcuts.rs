@@ -2,7 +2,7 @@
 
 mod common;
 
-use baremetal_metal::backend::{ComputeBackend, Dispatch, Heaps, RootArgs, RootLayout, RootParam};
+use baremetal_metal::backend::{BarrierBefore, ComputeBackend, Dispatch, Heaps, RootArgs, RootLayout, RootParam};
 use baremetal_metal::resources::{HeapKind, ResourceBackend};
 use baremetal_shader::emit::{HostShader, MEMORY_SPACE, Options, USER_DATA_SPACE, emit_with};
 use baremetal_shader::native::{
@@ -149,11 +149,12 @@ fn float_shortcuts_preserve_gpu_output_bits() {
                         sampler: None,
                     },
                     heap_access: Default::default(),
+                    root_heap_views: None,
                     groups: [1, 1, 1],
                     threads_per_group: [1, 1, 1],
                     indirect: None,
                     count: None,
-                    barrier_before: false,
+                    barrier_before: BarrierBefore::None,
                 }],
             );
             let value = arena.read::<u32>(0, 1)[0];

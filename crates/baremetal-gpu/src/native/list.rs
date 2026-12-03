@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use baremetal_backend::backend::{RootLayout, RootParam};
+use baremetal_backend::backend::{RootArgs, RootLayout, RootParam};
 use baremetal_backend::resources::{
     ClearRect, DrawCall, DrawState, GraphicsBackend, HeapKind, Topology, Viewport,
 };
@@ -88,6 +88,12 @@ impl PendingTyped {
 
     pub fn has_explicit(&self) -> bool {
         self.explicit_count > 0
+    }
+
+    pub(super) fn has_slot_metadata(&self, index: usize) -> bool {
+        self.contains(index)
+            || self.is_explicit(index)
+            || self.batch_ordered.as_ref().is_some_and(|slots| slots.contains(&index))
     }
 
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
@@ -347,7 +353,7 @@ impl std::ops::Deref for TitleViews {
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
-    of: Entries<usize>,
+    pub(super) of: Entries<usize>,
     entries: std::collections::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: std::collections::HashMap<usize, Vec<usize>>,
@@ -362,7 +368,7 @@ impl Shown {
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
 /// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
 pub struct OwnShown {
-    of: Entries<usize>,
+    pub(super) of: Entries<usize>,
     entries: std::collections::HashMap<usize, Vec<usize>>,
 }
 
@@ -468,6 +474,12 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn shows_own_at(&self, index: usize) -> bool {
+        self.own_buffers.borrow().of.contains_key(&index)
+    }
+
     /// The entries that show host-memory buffer `resource`, which they stop showing.
     pub fn take_own_entries(&self, resource: usize) -> Vec<usize> {
         let OwnShown { of, entries } = &mut *self.own_buffers.borrow_mut();
@@ -524,6 +536,8 @@ pub struct Binding {
     pub heap: bool,
     /// Resource-heap entries this stage may dereference when residency sets are off.
     pub heap_access: StageHeapAccess,
+    /// This compute stage uses only raw/structured buffers, CBVs and samplers.
+    pub buffer_only: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
@@ -573,6 +587,8 @@ pub enum StageHeapElem {
     Table { slot: u8, offset: u32, writes: bool },
     /// Pool-offset contract view pairs `[heap.count .. heap.count + 2 * pairs)`.
     Pairs { writes: bool },
+    /// A root SRV/UAV heap index filled into this user-data dword at submit.
+    RootPair { dword: u32, writes: bool },
     /// Fixed constant heap index `index`.
     Fixed { index: u32, writes: bool },
 }
@@ -598,6 +614,24 @@ impl Default for StageHeapAccess {
     }
 }
 
+impl StageHeapAccess {
+    pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
+        let mut views = Vec::new();
+        for &elem in &self.bounded {
+            match elem {
+                StageHeapElem::RootPair { dword, writes } => {
+                    let at = dword as usize * 4;
+                    let index = u32::from_le_bytes(root.0.get(at..at + 4)?.try_into().ok()?);
+                    views.push((index as usize, writes));
+                }
+                StageHeapElem::Pairs { .. } => return None,
+                _ => {}
+            }
+        }
+        Some(views)
+    }
+}
+
 /// A root view's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -608,7 +642,7 @@ pub enum View {
 
 impl Binding {
     pub fn of(shader: &baremetal_shader::emit::HostShader) -> Binding {
-        let info = analyze_dxil(&shader.dxil, &shader.user_data);
+        let info = analyze_dxil(&shader.dxil, &shader.user_data, shader.stage == baremetal_shader::HwStage::Cs);
         let typed_buffers = info.typed_buffers;
         Binding {
             dwords: shader.user_data_dwords() as usize,
@@ -648,6 +682,7 @@ impl Binding {
             heap_typed_buffers: typed_buffers && shader.heap,
             heap: shader.heap,
             heap_access: info.heap_access,
+            buffer_only: info.buffer_only,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
@@ -707,6 +742,7 @@ impl Binding {
 
 struct DxilInfo {
     typed_buffers: bool,
+    buffer_only: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
 }
@@ -718,11 +754,20 @@ struct DxilInfo {
 ///    entries are statically bounded (`Table`, `Pairs`, `Fixed`) vs unbounded (`unbounded`).
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
-fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData]) -> DxilInfo {
+fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], prove_buffer_only: bool) -> DxilInfo {
     baremetal_backend::dxil::dxil_bitcode(dxil)
-        .and_then(|bc| scan_dxil_info(bc, user_data))
+        .and_then(|bc| {
+            let info = scan_dxil_info(bc, user_data, prove_buffer_only);
+            if info.is_none() && prove_buffer_only {
+                // A program the scope check cannot decode can still use legacy binding analysis.
+                scan_dxil_info(bc, user_data, false)
+            } else {
+                info
+            }
+        })
         .unwrap_or(DxilInfo {
             typed_buffers: true,
+            buffer_only: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
         })
@@ -740,6 +785,7 @@ fn dedup_stage_elems(elems: &mut Vec<StageHeapElem>) {
     let key = |e: &StageHeapElem| match *e {
         StageHeapElem::Table { slot, offset, writes } => (0u8, slot, offset, !writes),
         StageHeapElem::Pairs { writes } => (1, 0, 0, !writes),
+        StageHeapElem::RootPair { dword, writes } => (1, 1, dword, !writes),
         StageHeapElem::Fixed { index, writes } => (2, 0, index, !writes),
     };
     elems.sort_unstable_by_key(key);
@@ -753,6 +799,7 @@ fn dedup_stage_elems(elems: &mut Vec<StageHeapElem>) {
 fn scan_dxil_info(
     bc: &[u8],
     user_data: &[baremetal_shader::emit::UserData],
+    prove_buffer_only: bool,
 ) -> Option<DxilInfo> {
     use baremetal_shader::RootType;
     use baremetal_shader::emit::{
@@ -827,6 +874,7 @@ fn scan_dxil_info(
     let mut has_typed_props = false;
     let mut has_buf_load_store = false;
     let mut has_get_dims = false;
+    let mut buffer_only = prove_buffer_only;
     let mut seen_symtab = false;
     let mut fn_create_from_binding: Option<u64> = None;
     let mut fn_create_from_heap: Option<u64> = None;
@@ -1007,6 +1055,8 @@ fn scan_dxil_info(
                                             fn_create_from_binding = Some(val_id);
                                         } else if scratch == b"dx.op.createHandleFromHeap" {
                                             fn_create_from_heap = Some(val_id);
+                                        } else if scratch.starts_with(b"dx.op.createHandle") {
+                                            buffer_only = false;
                                         } else if scratch == b"dx.op.annotateHandle" {
                                             fn_annotate = Some(val_id);
                                         } else if scratch == b"dx.op.cbufferLoadLegacy.i32" {
@@ -1037,7 +1087,7 @@ fn scan_dxil_info(
                         }
                         let fty = *defined_func_tys.get(func_idx)?;
                         func_idx += 1;
-                        if fn_create_from_heap.is_none() {
+                        if fn_create_from_heap.is_none() && !buffer_only {
                             r.bit = sub_end;
                             continue;
                         }
@@ -1049,6 +1099,7 @@ fn scan_dxil_info(
                         let mut nodes: Vec<Node> = Vec::new();
                         let mut phi_args: Vec<u32> = Vec::new();
                         let mut heap_handles: Vec<HeapHandle> = Vec::new();
+                        let mut unannotated = Vec::new();
 
                         let const_raw = |id: u64| -> Option<u32> {
                             id.checked_sub(value_base)
@@ -1172,6 +1223,23 @@ fn scan_dxil_info(
                                             let arg = |k: usize| -> Option<u64> {
                                                 inst_id.checked_sub(*ops.get(4 + k)?)
                                             };
+                                            // The emitter creates every resource handle through
+                                            // these two ops and annotates it in the same function.
+                                            // Kind 10 (typed buffers) can use a Metal texture view.
+                                            if buffer_only {
+                                                if Some(callee) == fn_create_from_binding || Some(callee) == fn_create_from_heap {
+                                                    unannotated.push(inst_id);
+                                                } else if Some(callee) == fn_annotate {
+                                                    let props = arg(2).and_then(props_raw);
+                                                    buffer_only = ops.len() == 7 && matches!(props.map(|p| p & 0xff), Some(11..=14));
+                                                    let handle = arg(1)?;
+                                                    if let Some(i) = unannotated.iter().position(|&id| id == handle) {
+                                                        unannotated.swap_remove(i);
+                                                    } else {
+                                                        buffer_only = false;
+                                                    }
+                                                }
+                                            }
                                             let node = if Some(callee) == fn_create_from_binding && ops.len() == 8 {
                                                 match bind_raw(arg(1)?) {
                                                     Some((0, USER_DATA_SPACE, 2)) => Node::UserCbv,
@@ -1253,6 +1321,7 @@ fn scan_dxil_info(
                             }
                         }
                         r.bit = sub_end;
+                        buffer_only &= unannotated.is_empty();
 
                         let node_of = |id: u32| -> Option<Node> {
                             u64::from(id)
@@ -1402,7 +1471,7 @@ fn scan_dxil_info(
                                             && matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW)
                                     });
                                     if is_root_pair {
-                                        out.push(StageHeapElem::Pairs { writes });
+                                        out.push(StageHeapElem::RootPair { dword: ud_idx, writes });
                                     }
                                     is_root_pair
                                 }
@@ -1614,6 +1683,7 @@ fn scan_dxil_info(
     texture_indices.dedup();
     Some(DxilInfo {
         typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props),
+        buffer_only: buffer_only && seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len(),
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
             unbounded_writes: stage_unbounded_writes,
@@ -1793,6 +1863,18 @@ pub enum Cmd<B: GraphicsBackend> {
         inputs: Vec<Option<Root<B>>>,
         root: Vec<Option<Root<B>>>,
     },
+}
+
+impl<B: GraphicsBackend> Cmd<B> {
+    /// Counts marker visits in queue order, including repeated submissions of the recording.
+    pub(super) fn submit_barrier(&self) -> bool {
+        let barrier = matches!(self, Self::Barrier);
+        #[cfg(target_os = "macos")]
+        if barrier {
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
+        }
+        barrier
+    }
 }
 
 type VertexBindings = Vec<(usize, u64, u32)>;
@@ -2266,6 +2348,8 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     pub fn barrier(&mut self) {
         self.cmds.push(Cmd::Barrier);
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
     #[cfg(target_os = "macos")]

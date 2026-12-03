@@ -563,6 +563,8 @@ extern "system" fn list_release(this: This) -> u32 {
         // Its recording holds `Rc`s of the native host: dropped under the host's lock.
         // Uploads were moved out above so `Upload::drop` never runs under `TITLE`.
         #[cfg(target_os = "macos")]
+        crate::native::glue::forget_list(this);
+        #[cfg(target_os = "macos")]
         crate::native::glue::locked(|| {
             let recording = std::mem::take(&mut *list.native.lock().unwrap_or_else(|e| e.into_inner()));
             drop(recording);
@@ -705,20 +707,68 @@ fn native_barrier_orders(b: &Barrier, elide_read_only: bool) -> bool {
     !elide_read_only || b.flags != 0 || !read_only((b.second >> 32) as u32) || !read_only(b.last as u32)
 }
 
+#[cfg(target_os = "macos")]
+fn native_barrier_counts(barriers: &[Barrier], elide: bool) -> [[u64; 2]; 4] {
+    let mut counts = [[0; 2]; 4];
+    for b in barriers {
+        let [seen, kept] = &mut counts[b.kind.min(3) as usize];
+        *seen += 1;
+        *kept += u64::from(native_barrier_orders(b, elide));
+    }
+    counts
+}
+
+#[cfg(target_os = "macos")]
+fn trace_native_barriers(barriers: &[Barrier], elide: bool) -> bool {
+    use baremetal_metal::frame_time::{self, Metric::*};
+    let counts = native_barrier_counts(barriers, elide);
+    let metrics = [
+        (BarrierTransitionCalls, BarrierTransition, BarrierTransitionKept),
+        (BarrierAliasingCalls, BarrierAliasing, BarrierAliasingKept),
+        (BarrierUavCalls, BarrierUav, BarrierUavKept),
+        (BarrierOtherCalls, BarrierOther, BarrierOtherKept),
+    ];
+    for ((calls, entries, ordered), [seen, kept]) in metrics.into_iter().zip(counts) {
+        if seen != 0 {
+            frame_time::count(calls, 1);
+            frame_time::count(entries, seen);
+        }
+        if kept != 0 {
+            frame_time::count(ordered, kept);
+        }
+    }
+    let orders = counts.iter().any(|[_, kept]| *kept != 0);
+    if orders {
+        frame_time::count(BarrierCallsKept, 1);
+    }
+    orders
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(target_os = "macos")]
-    if count > 0 && !barriers.is_null() {
-        static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let elide = *ELIDE.get_or_init(|| baremetal_core::switches::BARRIER_LEGACY_READ_ONLY.on());
-        // SAFETY: the title passes `count` barriers.
-        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let kept = slice.iter().any(|b| native_barrier_orders(b, elide));
-        if crate::native::pass_on() {
-            crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, kept));
+    {
+        use baremetal_metal::frame_time::{self, Metric};
+        let trace = frame_time::enabled();
+        if trace {
+            frame_time::count(Metric::BarrierCalls, 1);
         }
-        if kept {
-            crate::native::glue::barrier(this);
+        if count > 0 && !barriers.is_null() {
+            static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let elide = *ELIDE.get_or_init(|| baremetal_core::switches::BARRIER_LEGACY_READ_ONLY.on());
+            // SAFETY: the title passes `count` barriers.
+            let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            let orders = if trace {
+                trace_native_barriers(slice, elide)
+            } else {
+                slice.iter().any(|b| native_barrier_orders(b, elide))
+            };
+            if crate::native::pass_on() {
+                crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, orders));
+            }
+            if orders {
+                crate::native::glue::barrier(this);
+            }
         }
     }
     #[cfg(windows)]
@@ -1543,11 +1593,14 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// a barrier.
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
     #[cfg(target_os = "macos")]
-    if crate::native::pass_on() {
-        crate::native::glue::pass_note_barrier(this, &format!("api=Sync kept=true flags={_flags:#x} control={_control:#x}"));
+    {
+        use baremetal_metal::frame_time::{self, Metric};
+        if crate::native::pass_on() {
+            crate::native::glue::pass_note_barrier(this, &format!("api=Sync kept=true flags={_flags:#x} control={_control:#x}"));
+        }
+        frame_time::count(Metric::BarrierSyncCalls, 1);
+        crate::native::glue::barrier(this);
     }
-    #[cfg(target_os = "macos")]
-    crate::native::glue::barrier(this);
     #[cfg(not(target_os = "macos"))]
     let _ = this;
 }
@@ -2422,6 +2475,8 @@ fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
     if count > 0 && !_groups.is_null() {
+        use baremetal_metal::frame_time::{self, Metric};
+        frame_time::count(Metric::BarrierEnhancedCalls, 1);
         const GLOBAL_GROUP: u32 = 0;
         const TEXTURE_GROUP: u32 = 1;
         const BUFFER_GROUP: u32 = 2;
@@ -3022,6 +3077,27 @@ mod tests {
         }
         assert!(native_barrier_orders(&Barrier { kind: 1, ..read }, true));
         assert!(native_barrier_orders(&UAV_BARRIER, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_barrier_counts_include_all_entries_in_mixed_calls() {
+        let read = Barrier {
+            kind: 0,
+            second: 0x80u64 << 32,
+            last: 0x200,
+            ..UAV_BARRIER
+        };
+        let barriers = [
+            UAV_BARRIER,
+            read,
+            Barrier { flags: 1, ..read },
+            Barrier { flags: 2, ..read },
+            Barrier { kind: 1, ..read },
+            Barrier { kind: u32::MAX, ..read },
+        ];
+        assert_eq!(native_barrier_counts(&barriers, true), [[3, 1], [1, 1], [1, 1], [1, 1]]);
+        assert_eq!(native_barrier_counts(&barriers, false), [[3, 2], [1, 1], [1, 1], [1, 1]]);
     }
 
     #[cfg(target_os = "macos")]

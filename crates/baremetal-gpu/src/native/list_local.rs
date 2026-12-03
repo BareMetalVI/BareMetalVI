@@ -394,6 +394,9 @@ fn lookup_graphics(
     }
 }
 
+/// The compute pipeline, scalar roots and table slots an ambient pass after a dispatch reads.
+type AmbientCompute<B> = (Arc<TitleOwned<ComputePso<B>>>, Vec<Option<Root<B>>>, Vec<Option<(u32, usize)>>);
+
 enum FastCmd<B: GraphicsBackend> {
     Dispatch {
         pso: Arc<TitleOwned<ComputePso<B>>>,
@@ -422,6 +425,13 @@ enum FastCmd<B: GraphicsBackend> {
         count: Option<(u64, u32)>,
         records: (u32, u32),
     },
+    /// Ambient pass after the dispatch or draw recorded just before (`ambient::after`), decided
+    /// at record time; the request is built under `TITLE` (it reads the pipeline's table slots).
+    Ambient {
+        role: super::ambient::Role,
+        compute: Option<AmbientCompute<B>>,
+        targets: u32,
+    },
 }
 
 pub(crate) struct FastState<B: GraphicsBackend> {
@@ -433,6 +443,9 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd<B>)>,
+    /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
+    /// another submission of the list takes the synchronous path.
+    pub(super) taken: bool,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -445,6 +458,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
+            taken: false,
         }
     }
 }
@@ -545,8 +559,8 @@ impl FastState<Metal> {
 }
 
 impl FastCmd<Metal> {
-    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Cmd<Metal> {
-        match self {
+    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Option<Cmd<Metal>> {
+        Some(match self {
             FastCmd::Dispatch {
                 pso,
                 scalars,
@@ -601,8 +615,49 @@ impl FastCmd<Metal> {
                 count: *count,
                 records: *records,
             },
-        }
+            FastCmd::Ambient { role, compute, targets } => {
+                return ambient_cmd(fast, t, *role, compute.as_ref(), *targets);
+            }
+        })
     }
+}
+
+/// The `Cmd::Ambient` `ambient::after` would have appended after the recorded dispatch or draw.
+fn ambient_cmd(
+    fast: &FastState<Metal>,
+    t: &MetalTitle,
+    role: super::ambient::Role,
+    compute: Option<&AmbientCompute<Metal>>,
+    targets: u32,
+) -> Option<Cmd<Metal>> {
+    let pso = compute.map(|c| c.0.get(t).clone());
+    let request = super::ambient::request(role, pso.as_deref())?;
+    if request.stage.is_sky() {
+        let sky = fast.target_sets.get(targets as usize)?.color.first()?.clone();
+        return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
+    }
+    let (_, scalars, tables) = compute?;
+    let root = FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables);
+    Some(Cmd::Ambient { request, root, sky: None })
+}
+
+fn ambient_compute(l: &mut MetalList, pso: &Arc<TitleOwned<ComputePso<Metal>>>) {
+    if !super::ambient::on() {
+        return;
+    }
+    let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
+    let (seg, pos) = (l.done.len(), l.list.cmds_len());
+    let compute = Some((pso.clone(), l.list.snapshot_compute_roots(), l.fast.compute_tables.clone()));
+    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute, targets: u32::MAX }));
+}
+
+fn ambient_sky(l: &mut MetalList) {
+    if !super::ambient::on() {
+        return;
+    }
+    let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
+    let (seg, pos) = (l.done.len(), l.list.cmds_len());
+    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
 }
 
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
@@ -616,7 +671,9 @@ pub(super) fn build_segments(
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
-        by_seg[(*seg).min(done_len)].push((*pos, fcmd.to_cmd(&l.fast, t)));
+        if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+            by_seg[(*seg).min(done_len)].push((*pos, cmd));
+        }
     }
     let current_ins = by_seg.pop().unwrap_or_default();
     let mut out = Vec::with_capacity(done_len + 1);
@@ -633,16 +690,14 @@ pub(super) fn build_segments(
 
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
-pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
-    for &raw in lists.iter().filter(|l| !l.is_null()) {
-        let list = crate::list::native(raw);
-        let l = list.lock().unwrap_or_else(|e| e.into_inner());
+    lists.each(|l| {
         for (seg_list, _) in &l.done {
             scan.visit_native_list(t, seg_list);
         }
@@ -687,11 +742,8 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 scan.visit_draw(t, b, heap, roots, *indirect);
             }
         }
-    }
-    let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
-    for seg in &held {
-        scan.visit_native_list(t, seg);
-    }
+    });
+    t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
 }
 
@@ -791,6 +843,10 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 count,
                 records,
             },
+            FastCmd::Ambient { role, compute, targets } => {
+                let Some(cmd) = ambient_cmd(&l.fast, t, role, compute.as_ref(), targets) else { continue };
+                cmd
+            }
         };
         let target_seg = seg.min(done_len);
         by_seg[target_seg].push((pos, cmd));
@@ -922,7 +978,8 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         match hit {
             PublishedPipe::Compute { pso, .. } => {
                 let groups = [x as usize, y as usize, z as usize];
-                if !skip_direct_dispatch(groups) {
+                let skip = skip_direct_dispatch(groups);
+                if !skip {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let scalars = l.list.snapshot_compute_roots();
@@ -932,7 +989,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                         seg,
                         pos,
                         FastCmd::Dispatch {
-                            pso,
+                            pso: pso.clone(),
                             scalars,
                             tables,
                             heaps,
@@ -943,6 +1000,9 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                             records: (0, 1),
                         },
                     ));
+                }
+                if !skip || groups.contains(&0) {
+                    ambient_compute(l, &pso);
                 }
                 true
             }
@@ -976,7 +1036,8 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         match hit {
             PublishedPipe::Compute { pso, threads: per } => {
                 let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
-                if !skip_direct_dispatch(groups) {
+                let skip = skip_direct_dispatch(groups);
+                if !skip {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
                     let scalars = l.list.snapshot_compute_roots();
@@ -986,7 +1047,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                         seg,
                         pos,
                         FastCmd::Dispatch {
-                            pso,
+                            pso: pso.clone(),
                             scalars,
                             tables,
                             heaps,
@@ -997,6 +1058,9 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                             records: (0, 1),
                         },
                     ));
+                }
+                if !skip || groups.contains(&0) {
+                    ambient_compute(l, &pso);
                 }
                 true
             }
@@ -1207,6 +1271,7 @@ pub(super) fn try_draw_instanced(
                         records: (0, 1),
                     },
                 ));
+                ambient_sky(l);
             }
             glue::ENCODED.fetch_add(1, Ordering::Relaxed);
             glue::mark_targets_drawn(&l.target_keys);
@@ -1266,6 +1331,7 @@ pub(super) fn try_draw_indexed(
                                 records: (0, 1),
                             },
                         ));
+                        ambient_sky(l);
                     }
                     glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                     glue::mark_targets_drawn(&l.target_keys);
@@ -1311,6 +1377,7 @@ pub(super) fn try_draw_indexed(
                             records: (0, 1),
                         },
                     ));
+                    ambient_sky(l);
                 }
                 glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                 glue::mark_targets_drawn(&l.target_keys);
@@ -1355,7 +1422,7 @@ pub(super) fn try_indirect_dispatch(
                         seg,
                         pos,
                         FastCmd::Dispatch {
-                            pso,
+                            pso: pso.clone(),
                             scalars,
                             tables,
                             heaps,
@@ -1366,6 +1433,7 @@ pub(super) fn try_indirect_dispatch(
                             records: (stride, max),
                         },
                     ));
+                    ambient_compute(l, &pso);
                 }
                 true
             }

@@ -401,6 +401,13 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
+    /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
+    /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
+    #[cfg(target_os = "macos")]
+    pub(super) ensure_memo: std::collections::HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
+    #[cfg(target_os = "macos")]
+    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -580,6 +587,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
+            #[cfg(target_os = "macos")]
+            ensure_memo: std::collections::HashMap::new(),
+            #[cfg(target_os = "macos")]
+            held_scanned: std::collections::HashMap::new(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -776,6 +787,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn try_wait(&mut self, key: usize, initial: u64, value: u64) -> bool {
         self.pump();
         self.fence_value(key, initial) >= value
+    }
+
+    /// What blocks this thread until fence `key` reaches `value` (see `ComputeBackend::blocker`),
+    /// when nothing is held that a pump could release: only GPU work in flight can signal it.
+    pub fn blocker(&mut self, key: usize, initial: u64, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        if !self.held.is_empty() {
+            return None;
+        }
+        let f = self.fence(key, initial).ok()?;
+        self.host.backend.blocker(&f, value)
     }
 
     /// `ExecuteCommandLists` on title queue `queue`: the lists' segments join what the queue holds

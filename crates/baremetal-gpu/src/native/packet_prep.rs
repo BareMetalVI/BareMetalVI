@@ -210,6 +210,16 @@ fn report(compared: usize, differences: usize) {
     }
 }
 
+/// The submission worker owns these recordings and can capture their scalar payloads directly.
+pub(super) fn prepare_owned(lists: &[&MetalList]) -> Option<Vec<Option<Packet>>> {
+    let mode = mode();
+    if mode == Mode::Off {
+        return None;
+    }
+    let _time = Timer::new(Metric::PacketPrep);
+    Some(lists.iter().map(|list| Packet::capture(list, mode)).collect())
+}
+
 /// Called within synchronous ExecuteCommandLists and its submission-order guard. The caller
 /// holds every list live through the helper join. Helpers borrow one list under its own
 /// mutex and copy scalar payloads only. Handle retention still runs under TITLE.

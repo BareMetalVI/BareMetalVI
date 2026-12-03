@@ -337,6 +337,17 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// The entry words [`Self::write_buffer`] would write for these arguments, for a host that
+    /// keeps them (`BAREMETAL_ENTRY_CACHE`); `None` where the backend cannot split the two.
+    fn buffer_words(&self, buffer: &Self::Buffer, title: *const u8, size: u32) -> Option<[u64; 3]> {
+        let _ = (buffer, title, size);
+        None
+    }
+    /// [`Self::write_buffer`] with the words [`Self::buffer_words`] gave for the same arguments.
+    fn write_buffer_words(&self, heap: &Self::Heap, index: usize, buffer: &Self::Buffer, words: [u64; 3], size: u32) {
+        let _ = (heap, index, buffer, words, size);
+        unreachable!("buffer_words gave no words")
+    }
     /// Writes distinct raw buffer slots in increasing index order.
     fn write_buffer_batch(&self, heap: &Self::Heap, entries: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {
         for e in entries {

@@ -2,6 +2,8 @@
 //! backend allocation and reproduces the host's auxiliary tables and lifetime tracking too.
 use super::*;
 
+pub(super) use super::super::command_verify::PrepMode;
+
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
@@ -164,6 +166,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(*record, keep);
             keep
         });
+    }
+
+    /// A successful quick write clears this state and publishes its stamp last. General mirrors
+    /// remove or replace the stamp before installing any of it. Promotion needs a pending bit,
+    /// which a quick buffer never sets. The stamp stays valid for cleanup across record changes.
+    #[inline]
+    pub(super) fn skip_quick_buffer_cleanup(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        if self.quick_buffer_cleanup == PrepMode::Off
+            || !heap.mirrored.borrow().get(&index).is_some_and(|s| s.quick_buffer)
+        {
+            return false;
+        }
+        if self.quick_buffer_cleanup == PrepMode::On {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            frame_time::count(Metric::QuickBufferCleanupCompared, 1);
+            if !Self::quick_buffer_metadata_empty(heap, index) {
+                frame_time::count(Metric::QuickBufferCleanupMismatch, 1);
+            }
+        }
+        false
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn quick_buffer_metadata_empty(heap: &NativeHeap<B>, index: usize) -> bool {
+        !heap.spanned.borrow().contains_key(&index)
+            && !heap.unmapped.borrow().contains_key(&index)
+            && !heap.shows_own_at(index)
+            && !heap.twin_uavs.borrow().contains_key(&index)
+            && !heap.twin_srvs.borrow().contains_key(&index)
+            && !heap.depth_srvs.borrow().contains_key(&index)
+            && !heap.typed_pending.borrow().has_slot_metadata(index)
+            && heap.shown(index).is_none()
+    }
+
+    #[inline]
+    pub(super) fn pool_mapping_signature(&self, mapping: &Mapping, generation: u64) -> Option<u64> {
+        if !self.follow_pool_views {
+            return None;
+        }
+        if self.pool_map_signature == PrepMode::On {
+            return Some(PoolTable::single_mapping_signature(mapping));
+        }
+        let old = self.memory.signature(mapping.at, mapping.len);
+        if self.pool_map_signature == PrepMode::Verify && generation == self.memory.generation() {
+            #[cfg(target_os = "macos")]
+            {
+                frame_time::count(Metric::PoolMapSignatureCompared, 1);
+                if old != Some(PoolTable::single_mapping_signature(mapping)) {
+                    frame_time::count(Metric::PoolMapSignatureMismatch, 1);
+                }
+            }
+        }
+        old
     }
 
     /// Eviction/release must let cached allocations go too, even if the record is never read

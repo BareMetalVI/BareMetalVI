@@ -81,6 +81,8 @@ pub struct HeapRange {
     pub end: usize,
     pub writes: bool,
     pub fragment: bool,
+    /// The legacy span of all pool-pair entries, used for residency and conservative ordering.
+    pub pool_pairs: bool,
 }
 
 /// Which entries of `Heaps::resource` a draw or dispatch may reach when residency sets are off.
@@ -94,6 +96,10 @@ pub struct HeapAccess<'a> {
     pub all_writes: bool,
     /// Statically bounded entry ranges accessed by the command's stages.
     pub ranges: &'a [HeapRange],
+    /// Every bounded heap access resolved to a range during submit preparation.
+    pub ranges_complete: bool,
+    /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
+    pub buffer_only: bool,
 }
 
 impl Default for HeapAccess<'_> {
@@ -102,7 +108,25 @@ impl Default for HeapAccess<'_> {
             all_stages: STAGE_FIRST | STAGE_FRAGMENT,
             all_writes: true,
             ranges: &[],
+            ranges_complete: false,
+            buffer_only: false,
         }
+    }
+}
+
+/// A recorded title barrier may be elided if the backend can prove independence. A required
+/// boundary (such as an implicit list boundary) takes precedence when several markers coalesce.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BarrierBefore {
+    #[default]
+    None,
+    Title,
+    Required,
+}
+
+impl BarrierBefore {
+    pub fn is_set(self) -> bool {
+        self != Self::None
     }
 }
 
@@ -116,6 +140,8 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     pub resources: Vec<&'a B::Buffer>,
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
+    /// Bound root-view heap slots and their write flags, when every pool-pair index is known.
+    pub root_heap_views: Option<Vec<(usize, bool)>>,
     pub groups: [usize; 3],
     pub threads_per_group: [usize; 3],
     /// `ExecuteIndirect`: the group counts are read on the GPU from this title address (three
@@ -126,8 +152,8 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     /// The record runs only if the index is below the count, which the GPU reads when it runs.
     pub count: Option<(&'a B::Buffer, *const u8, u32)>,
     /// Whether the title recorded a barrier or pipeline sync since the previous dispatch of this
-    /// pass (false on the first dispatch of a pass and on records 1..n of one `ExecuteIndirect`).
-    pub barrier_before: bool,
+    /// pass, or the host placed an implicit list boundary here.
+    pub barrier_before: BarrierBefore,
 }
 
 /// The descriptor heaps a draw or dispatch binds (`SetDescriptorHeaps`): slot 0 and slot 1.
@@ -271,4 +297,10 @@ pub trait ComputeBackend {
     fn completed(&self, fence: &Self::Fence) -> u64;
     /// Block until the fence reaches `value`; false on timeout.
     fn wait(&self, fence: &Self::Fence, value: u64, timeout_ms: u64) -> bool;
+    /// A closure that blocks the calling thread for up to `timeout_ms` until the fence reaches
+    /// `value` (true when it did), usable after the caller let go of the backend and its lock;
+    /// `None` when the backend can only be polled (the default).
+    fn blocker(&self, _fence: &Self::Fence, _value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        None
+    }
 }
