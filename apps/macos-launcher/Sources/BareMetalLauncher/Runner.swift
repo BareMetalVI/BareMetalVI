@@ -45,6 +45,7 @@ final class GameRunner {
     private var checkout: URL?
     /// The game lock held for the whole run (#771). The test hook points it at a throwaway file.
     private var gameLock: GameLock?
+    private var runSaveDirectory: URL?
     var lockPath = GameLock.sharedPath
 
     struct Launch {
@@ -57,6 +58,7 @@ final class GameRunner {
         var captureEvery: Int?
         var dataDirectory: URL?
         var cacheDirectory: URL?
+        var saveProfile: SaveProfile? = nil
     }
 
     func launch(_ launch: Launch, store: SettingsStore) {
@@ -81,6 +83,22 @@ final class GameRunner {
         }
         if let directory = launch.dataDirectory { env["BAREMETAL_DATA_DIR"] = directory.path }
         if let directory = launch.cacheDirectory { env["BAREMETAL_CACHE_DIR"] = directory.path }
+        if let profile = launch.saveProfile {
+            do {
+                let usual = env["BAREMETAL_DATA_DIR"].map { URL(fileURLWithPath: $0, relativeTo: launch.build.path).absoluteURL }
+                    ?? store.dataDirectory
+                let run = try SaveDirectory.makeRunDirectory(saves: profile.folder, usual: usual, game: launch.gameFolder)
+                runSaveDirectory = run
+                env["BAREMETAL_DATA_DIR"] = run.path
+            } catch {
+                reset()
+                output.append("Could not prepare \(profile.name): \(error.localizedDescription)")
+                phase = "Not started"
+                state = .finished(-1)
+                gameLock = nil
+                return
+            }
+        }
         environment = env
         checkout = launch.build.path
 
@@ -112,6 +130,7 @@ final class GameRunner {
         } catch {
             output.append("Could not start: \(error.localizedDescription)")
             state = .finished(-1)
+            clearRunSaveDirectory()
             gameLock = nil
             return
         }
@@ -200,6 +219,7 @@ final class GameRunner {
 
     private func finished(_ status: Int32, store: SettingsStore) {
         readLog()
+        clearRunSaveDirectory()
         gameLock = nil
         tailTimer?.invalidate(); tailTimer = nil
         captureTimer?.invalidate(); captureTimer = nil
@@ -213,6 +233,11 @@ final class GameRunner {
             await loadSummary()
             screenshots = Self.images(in: [record?.shotsPath, logURL?.deletingLastPathComponent().path].compactMap { $0 })
         }
+    }
+
+    private func clearRunSaveDirectory() {
+        if let runSaveDirectory { try? FileManager.default.removeItem(at: runSaveDirectory) }
+        runSaveDirectory = nil
     }
 
     func loadSummary() async {

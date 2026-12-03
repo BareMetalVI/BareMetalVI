@@ -19,7 +19,7 @@ struct SavesView: View {
                 folderPath(folder)
             } else {
                 Text(model.runner.isActive ? "Stop the current run to switch saves." :
-                        "Play loads and updates the selected save folder.")
+                        "Play uses this selection for saves and your usual folder for other game data.")
                     .foregroundStyle(.secondary)
                 List {
                     row("Usual Save Folder", folder: model.settings.dataDirectory, profile: nil)
@@ -93,7 +93,7 @@ struct SavesView: View {
 
     private func chooseFolder() {
         guard let picked = Panels.chooseFolder(
-            message: "Choose a BareMetalVI data folder containing a save.",
+            message: "Choose an extracted SARC save folder or a BareMetalVI data folder containing saves.",
             start: model.settings.selectedSaveProfile?.folder ?? model.settings.dataDirectory
         ) else { return }
         model.saveMessage = nil

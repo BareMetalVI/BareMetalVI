@@ -257,12 +257,20 @@ final class AppModel {
         guard !runner.isActive, let gameFolder = settings.gameFolder else { return false }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return false }
-        let path = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        var path = folder.resolvingSymlinksInPath().standardizedFileURL.path
         if settings.data.saveProfiles.contains(where: { $0.path == path }) {
             saveMessage = "This folder is already in your saves."
             return false
         }
-        if let problem = SaveDirectory.problem(at: folder, gameFolder: gameFolder) {
+        if SaveDirectory.isSlot(folder) {
+            do {
+                path = try SaveDirectory.importSlot(folder, game: gameFolder,
+                                                    library: Shell.supportDirectory.appendingPathComponent("Imported Saves")).path
+            } catch {
+                saveMessage = error.localizedDescription
+                return false
+            }
+        } else if let problem = SaveDirectory.problem(at: folder, gameFolder: gameFolder) {
             saveMessage = problem
             return false
         }
@@ -305,8 +313,9 @@ final class AppModel {
             switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
-            dataDirectory: settings.launchDataDirectory,
-            cacheDirectory: data.cacheDirectory.map { URL(fileURLWithPath: $0) }), store: settings)
+            dataDirectory: data.dataDirectory.map { URL(fileURLWithPath: $0) },
+            cacheDirectory: data.cacheDirectory.map { URL(fileURLWithPath: $0) },
+            saveProfile: settings.selectedSaveProfile), store: settings)
     }
 
     /// Test hook: `--autoplay <seconds>` presses Play once the launcher is ready and Stop after

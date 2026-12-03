@@ -228,7 +228,6 @@ final class SettingsStore {
     var cacheDirectory: URL { data.cacheDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultCacheDirectory }
     var dataDirectory: URL { data.dataDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultDataDirectory }
     var selectedSaveProfile: SaveProfile? { data.saveProfiles.first { $0.id == data.selectedSaveID } }
-    var launchDataDirectory: URL? { selectedSaveProfile?.folder ?? data.dataDirectory.map { URL(fileURLWithPath: $0) } }
 
     var shippedPresets: [LauncherPreset] = []
 
