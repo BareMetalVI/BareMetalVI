@@ -407,11 +407,40 @@ fn modifier_key(code: u16) -> Option<(u8, usize)> {
     }
 }
 
+/// Whether the window may capture the cursor right now: the title must be active
+/// in the foreground, visible, unoccluded, without an attached sheet, past shader
+/// prewarm and startup loading, and not yet finished.
+#[allow(clippy::too_many_arguments)]
+fn can_capture_cursor(
+    key: bool,
+    active: bool,
+    shown: bool,
+    minimized: bool,
+    occluded: bool,
+    has_sheet: bool,
+    prewarm: bool,
+    game_presented: bool,
+    finished: bool,
+) -> bool {
+    key && active
+        && shown
+        && !minimized
+        && !occluded
+        && !has_sheet
+        && !prewarm
+        && game_presented
+        && !finished
+}
+
 /// Hands a key-down, key-up or modifier flags-changed event to `GameInput`.
 /// Returns `true` when it was a gameplay key-down/key-up (Command shortcuts
 /// such as Cmd+Q and flags-changed events are left to AppKit), so the caller
 /// does not forward it and AppKit does not beep.
-unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
+unsafe fn key_event(
+    event: *mut AnyObject,
+    can_capture: bool,
+    capture: impl Fn(bool),
+) -> bool {
     use baremetal_hle::modules::gameinput as input;
     // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
     let kind: usize = unsafe { msg_send![event, type] };
@@ -441,11 +470,16 @@ unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
     if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
         capture(false);
     }
-    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
+    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`). While the
+    // cursor may not be taken (loading, shader prewarm, a sheet) F12 is still swallowed, so
+    // AppKit does not beep, but takes nothing.
     if code == 111 && input::mouse_on() {
         // SAFETY: `isARepeat` is valid on key-down events.
         if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
-            capture(!CAPTURED.load(Ordering::Relaxed));
+            let captured = CAPTURED.load(Ordering::Relaxed);
+            if captured || can_capture {
+                capture(!captured);
+            }
         }
         return true;
     }
@@ -519,7 +553,7 @@ unsafe fn set_capture(window: &AnyObject, on: bool) {
 /// Hands a mouse event to `GameInput` while the window holds the cursor.
 /// The click that takes the cursor is not passed on. Returns `true` when it took the event;
 /// others (title bar, scroll bars, a free cursor) go to AppKit.
-unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject) -> bool {
+unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject, can_capture: bool) -> bool {
     use baremetal_hle::modules::gameinput as input;
     if !input::mouse_on() && !input::mouse_look_on() {
         return false;
@@ -527,6 +561,9 @@ unsafe fn mouse_event(window: &AnyObject, event: *mut AnyObject) -> bool {
     // SAFETY: `event` is a live NSEvent; `type` is valid for every event.
     let kind: usize = unsafe { msg_send![event, type] };
     let held = CAPTURED.load(Ordering::Relaxed);
+    if !can_capture && !held {
+        return false;
+    }
     match kind {
         // Left, right and other buttons down.
         1 | 3 | 25 => {
@@ -1149,16 +1186,54 @@ unsafe fn event_loop(
                     inMode: &*mode,
                     dequeue: Bool::YES
                 ];
+                let now = Instant::now();
+                let prewarm = crate::warm::PROGRESS.shown();
+                if now >= next_menu_check
+                    && prewarm.is_none()
+                    && let Some((base, menu)) = engagement_menu
+                {
+                    next_menu_check = now + Duration::from_millis(100);
+                    if menu.is_engaged(base, |address| {
+                        let mut bytes = [0; size_of::<usize>()];
+                        baremetal_gpu::native::safe_read(address as *const u8, &mut bytes)
+                            .then(|| usize::from_le_bytes(bytes))
+                    }) {
+                        engagement_menu = None;
+                        baremetal_gpu::watch_first_window_drawable();
+                        tracing::debug!("startup: engagement menu is interactive");
+                    }
+                }
+                let game_presented = engagement_menu.is_none()
+                    && baremetal_gpu::first_window_drawable_presented();
                 let game_is_key: Bool = msg_send![window, isKeyWindow];
                 let app_is_active: Bool = msg_send![app, isActive];
+                let shown: Bool = msg_send![window, isVisible];
+                let minimized: Bool = msg_send![window, isMiniaturized];
+                // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
+                let occlusion: usize = msg_send![window, occlusionState];
+                let sheet: *mut AnyObject = msg_send![window, attachedSheet];
+                let is_finished = finished();
+                let capture_allowed = can_capture_cursor(
+                    game_is_key.as_bool(),
+                    app_is_active.as_bool(),
+                    shown.as_bool(),
+                    minimized.as_bool(),
+                    occlusion & 2 == 0,
+                    !sheet.is_null(),
+                    prewarm.is_some(),
+                    game_presented,
+                    is_finished,
+                );
+                if !capture_allowed {
+                    set_capture(window, false);
+                }
                 if !event.is_null()
                     && (!game_is_key.as_bool() || !app_is_active.as_bool()
-                        || !(key_event(event, |on| set_capture(window, on))
-                            || mouse_event(window, event)))
+                        || !(key_event(event, capture_allowed, |on| set_capture(window, on))
+                            || mouse_event(window, event, capture_allowed)))
                 {
                     let _: () = msg_send![app, sendEvent: event];
                 }
-                let now = Instant::now();
                 if let Some(remember) = frame_preference.change(now, None) {
                     set_frame_autosave(window, remember);
                 }
@@ -1209,12 +1284,31 @@ unsafe fn event_loop(
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
                 let active: Bool = msg_send![app, isActive];
+                let shown: Bool = msg_send![window, isVisible];
+                let minimized: Bool = msg_send![window, isMiniaturized];
+                // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
+                let occlusion: usize = msg_send![window, occlusionState];
+                let sheet: *mut AnyObject = msg_send![window, attachedSheet];
+                let is_finished = finished();
                 if !key.as_bool() || !active.as_bool() {
                     // A key-up or release sent to another window never reaches us.
                     baremetal_hle::modules::gameinput::release_live_keys();
                     baremetal_hle::modules::gameinput::release_live_pad();
                     set_capture(window, false);
                 } else {
+                    if !can_capture_cursor(
+                        true,
+                        true,
+                        shown.as_bool(),
+                        minimized.as_bool(),
+                        occlusion & 2 == 0,
+                        !sheet.is_null(),
+                        prewarm.is_some(),
+                        game_presented,
+                        is_finished,
+                    ) {
+                        set_capture(window, false);
+                    }
                     poll_controller();
                     if FULLSCREEN_PENDING.swap(false, Ordering::Relaxed) {
                         enter_full_screen(window);
@@ -1224,32 +1318,11 @@ unsafe fn event_loop(
                     cursor.update(window, now, key.as_bool() && active.as_bool());
                 }
                 let _: () = msg_send![app, updateWindows];
-                let shown: Bool = msg_send![window, isVisible];
-                let minimized: Bool = msg_send![window, isMiniaturized];
-                // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
-                let occlusion: usize = msg_send![window, occlusionState];
                 baremetal_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
                 if let Some(indicator) = startup_loading {
-                    if now >= next_menu_check
-                        && prewarm.is_none()
-                        && let Some((base, menu)) = engagement_menu
-                    {
-                        next_menu_check = now + Duration::from_millis(100);
-                        if menu.is_engaged(base, |address| {
-                            let mut bytes = [0; size_of::<usize>()];
-                            baremetal_gpu::native::safe_read(address as *const u8, &mut bytes)
-                                .then(|| usize::from_le_bytes(bytes))
-                        }) {
-                            engagement_menu = None;
-                            baremetal_gpu::watch_first_window_drawable();
-                            tracing::debug!("startup: engagement menu is interactive");
-                        }
-                    }
-                    let presented = engagement_menu.is_none()
-                        && baremetal_gpu::first_window_drawable_presented();
                     let preparing_shaders = prewarm.is_some() && !layer.is_null();
-                    bm_startup_loading_set_hidden(indicator.as_ptr(), i32::from(presented || preparing_shaders));
-                    if presented {
+                    bm_startup_loading_set_hidden(indicator.as_ptr(), i32::from(game_presented || preparing_shaders));
+                    if game_presented {
                         let _: () = msg_send![indicator.as_ptr(), removeFromSuperview];
                         startup_loading = None;
                         tracing::debug!("startup: first Metal drawable displayed, hiding loading indicator");
@@ -1271,7 +1344,7 @@ unsafe fn event_loop(
                         }
                     }
                 }
-                (shown.as_bool() || minimized.as_bool()) && !finished()
+                (shown.as_bool() || minimized.as_bool()) && !is_finished
             }
         });
         if !go_on {
@@ -1473,7 +1546,7 @@ mod tests {
 
             let capture = std::cell::Cell::new(None);
             // SAFETY: this test only passes events constructed by AppKit.
-            let handle_key = |event| unsafe { key_event(event, |on| capture.set(Some(on))) };
+            let handle_key = |event| unsafe { key_event(event, true, |on| capture.set(Some(on))) };
 
             // Gameplay key-down (Return = 36 -> 0x0D) is consumed (returns true).
             let ret_down = make_key(10, 0, 36);
@@ -1500,6 +1573,20 @@ mod tests {
             // Cmd+Tab releases capture and goes on to AppKit.
             assert!(!handle_key(make_key(10, 1 << 20, 48)));
             assert_eq!(capture.replace(None), Some(false));
+
+            // F12 (`BAREMETAL_MOUSE`) takes the cursor when it may, and is swallowed without
+            // taking it while it may not (loading, prewarm), so AppKit does not beep.
+            if baremetal_hle::modules::gameinput::mouse_on() {
+                assert!(!CAPTURED.load(Ordering::Relaxed));
+                assert!(handle_key(make_key(10, 0, 111)));
+                assert_eq!(capture.replace(None), Some(true));
+                // SAFETY: as `handle_key`.
+                assert!(unsafe { key_event(make_key(10, 0, 111), false, |on| capture.set(Some(on))) });
+                assert_eq!(capture.replace(None), None);
+                // SAFETY: as `handle_key`.
+                assert!(unsafe { key_event(make_key(11, 0, 111), false, |on| capture.set(Some(on))) });
+                assert_eq!(capture.replace(None), None);
+            }
 
             // FlagsChanged for Left Shift (0x38 -> 0xA0) down then up.
             let shift_down = make_key(12, 1 << 17, 0x38);
@@ -1643,5 +1730,48 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_capture_requires_active_in_game_window() {
+        assert!(super::can_capture_cursor(
+            true, true, true, false, false, false, false, true, false
+        ));
+        assert!(
+            !super::can_capture_cursor(true, true, true, false, false, false, true, true, false),
+            "must not capture while compiling or translating shaders"
+        );
+        assert!(
+            !super::can_capture_cursor(true, true, true, false, false, false, false, false, false),
+            "must not capture before the game presents its first frame"
+        );
+        assert!(
+            !super::can_capture_cursor(false, true, true, false, false, false, false, true, false),
+            "must not capture when window is not key"
+        );
+        assert!(
+            !super::can_capture_cursor(true, false, true, false, false, false, false, true, false),
+            "must not capture when app is inactive"
+        );
+        assert!(
+            !super::can_capture_cursor(true, true, false, false, false, false, false, true, false),
+            "must not capture when window is hidden"
+        );
+        assert!(
+            !super::can_capture_cursor(true, true, true, true, false, false, false, true, false),
+            "must not capture when window is minimized"
+        );
+        assert!(
+            !super::can_capture_cursor(true, true, true, false, true, false, false, true, false),
+            "must not capture when window is occluded"
+        );
+        assert!(
+            !super::can_capture_cursor(true, true, true, false, false, true, false, true, false),
+            "must not capture when a modal sheet is attached"
+        );
+        assert!(
+            !super::can_capture_cursor(true, true, true, false, false, false, false, true, true),
+            "must not capture after the title has finished"
+        );
     }
 }
