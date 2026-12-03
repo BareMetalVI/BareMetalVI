@@ -1675,7 +1675,7 @@ pub(crate) mod tests {
     #[test]
     fn non_48_bit_addresses_fall_back_to_view_table() {
         let null = std::ptr::null();
-        let mut heap = [0u64; 2 * 8];
+        let heap = [0u64; 2 * 8];
         let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
 
         let addr = 0x7fff_dead_beef_0000u64;
@@ -1691,6 +1691,5 @@ pub(crate) mod tests {
         (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
         create_placed_srv(null, &res, &desc, at(1));
         assert_eq!(view(at(1)), Some(View::Placed(false, res, desc)));
-        heap[0] = 0;
     }
 }
