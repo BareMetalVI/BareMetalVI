@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -23,8 +23,6 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 // `host_posix`'s `WaitForSingleObject`.
 #[cfg(not(windows))]
 use crate::host_posix::{CloseHandle, CreateEventW, SetEvent};
-#[cfg(not(windows))]
-type HANDLE = *mut c_void;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -71,7 +69,7 @@ pub struct ConnectInput {
 #[repr(C)]
 pub struct ConnectOutput {
     memory: *mut c_void,
-    result_event: HANDLE,
+    result_event: *mut c_void,
 }
 
 /// What every command starts with, and what its result echoes.
@@ -133,7 +131,7 @@ unsafe impl Send for ApuResult {}
 pub struct Connection {
     memory: *mut u8,
     layout: Layout,
-    event: HANDLE,
+    event: *mut c_void,
     options: u32,
     per_stream: u32,
     state: Mutex<State>,
