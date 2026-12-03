@@ -2930,7 +2930,7 @@ fn defect(probes: Vec<Probe>, which: &str) {
 /// the host has them: exact product, one rounding to f64, then to f32) or
 /// with an error-free product in f32.
 #[test]
-#[ignore = "defect: multiply-adds are fused only where the host fuses"]
+#[ignore = "DXIL FMad can be unfused on WARP; Windows adapter verification is tracked in #647"]
 fn defect_multiply_adds_fused_only_where_the_host_fuses() {
     let mut p = arithmetic_probes();
     p.extend(mix_probes());
