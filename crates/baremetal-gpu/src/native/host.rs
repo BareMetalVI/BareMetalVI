@@ -5097,6 +5097,44 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
+    fn bind_draw_args(
+        &self,
+        root: &[Option<Root<B>>],
+        b: &Binding,
+        heap: Option<&Rc<NativeHeap<B>>>,
+        quad_sample_mask: Option<u8>,
+        p: &mut Prep<B>,
+    ) -> Result<(), String> {
+        self.translated_args(root, b, heap, [u32::MAX; 3], None, p)?;
+        if b.memory {
+            self.memory_args(heap, p)?;
+        }
+        if b.view_addresses {
+            self.view_address_args(heap, p)?;
+        }
+        if b.atomic_locks {
+            self.lock_word_args(p)?;
+        }
+        if let Some(ps) = &b.ps {
+            let vs_args = std::mem::take(&mut p.root);
+            self.translated_args(root, ps, heap, [u32::MAX; 3], quad_sample_mask, p)?;
+            if ps.memory {
+                self.memory_args(heap, p)?;
+            }
+            if ps.view_addresses {
+                self.view_address_args(heap, p)?;
+            }
+            if ps.atomic_locks {
+                self.lock_word_args(p)?;
+            }
+            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
+        }
+        if let Some(h) = p.heap.clone() {
+            self.write_pairs(&h)?;
+        }
+        Ok(())
+    }
+
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
         let range_start = ranges.len();
         let mut p = Prep {
@@ -5220,39 +5258,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 #[cfg(target_os = "macos")]
                 let args_timer = Timer::new(Metric::Args);
                 match binding {
-                    Some(b) => {
-                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
-                        if b.memory {
-                            self.memory_args(heaps.0.as_ref(), &mut p)?;
-                        }
-                        if b.view_addresses {
-                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
-                        }
-                        if b.atomic_locks {
-                            self.lock_word_args(&mut p)?;
-                        }
-                        if let Some(ps) = &b.ps {
-                            let vs_args = std::mem::take(&mut p.root);
-                            self.translated_args(
-                                root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
-                            )?;
-                            if ps.memory {
-                                self.memory_args(heaps.0.as_ref(), &mut p)?;
-                            }
-                            if ps.view_addresses {
-                                self.view_address_args(heaps.0.as_ref(), &mut p)?;
-                            }
-                            if ps.atomic_locks {
-                                self.lock_word_args(&mut p)?;
-                            }
-                            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
-                        }
-                        if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
-                            && let Some(h) = p.heap.clone()
-                        {
-                            self.write_pairs(&h)?;
-                        }
-                    }
+                    Some(b) => self.bind_draw_args(root, b, heaps.0.as_ref(), state.quad_sample_mask, &mut p)?,
                     None => self.root_args(root, &mut p)?,
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
@@ -6431,6 +6437,57 @@ mod tests {
         let view = addr::pair_index(8, 1);
         let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5, super::super::exposure::step_bits()]);
         assert_eq!(p.root.0, want.0);
+    }
+
+    #[test]
+    fn pixel_root_view_pairs_are_written_after_memory_vertex_stage() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{ROOT_SRV_VIEW, UserData};
+        use baremetal_shader::RootType;
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 1,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        h.memory().mapped(0x7000_0000, 0x1000, &pool, 0x2000);
+
+        let root = vec![Some(Root::View(0x7000_0180))];
+        let b = Binding {
+            memory: true,
+            ps: Some(Rc::new(Binding {
+                dwords: 1,
+                user_data: vec![UserData {
+                    index: 0,
+                    slot: 0,
+                    root: RootType::Descriptor,
+                    dword: ROOT_SRV_VIEW,
+                }],
+                ..Binding::default()
+            })),
+            ..Binding::default()
+        };
+        let mut p = Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: vec![],
+            vertex: vec![],
+            index: None,
+            blit: vec![],
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (0, 0),
+        };
+
+        h.bind_draw_args(&root, &b, Some(&heap), None, &mut p).unwrap();
+        assert_eq!(heap.pairs.get().1, 2);
     }
 
     #[test]
