@@ -408,11 +408,11 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// The title polls this without sleeping while it loads: about 1.7 million
-/// polls a second (#953), where the `Sleep(1)` loop the comment here used
-/// to describe would reach at most a thousand a second per thread. A
-/// pending entry is normal for that whole time, so no poll of it says
-/// anything; one that stays pending for seconds does, by itself.
+/// The title's streaming device waits on this in a `Sleep(1)` loop, and
+/// while the world loads other title code polls it far faster, with no
+/// sleep at all: about 1.7 million polls a second (#953). Either way a
+/// pending entry is normal, so no poll of it says anything; one that stays
+/// pending for seconds does, by itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let pending = status_result(this, index) == E_PENDING;
     if pending {
