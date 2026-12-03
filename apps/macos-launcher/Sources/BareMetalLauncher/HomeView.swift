@@ -145,9 +145,16 @@ struct HomeView: View {
                         .foregroundStyle(theme.inkPrimary)
                         .padding(.top, 22)
                 }
+                if let job = model.builds.job {
+                    activeBuildBanner(job: job)
+                        .padding(.top, 14)
+                }
             } else if !model.needsRepository {
                 buildLine
                     .padding(.top, 22)
+            } else if let job = model.builds.job {
+                activeBuildBanner(job: job)
+                    .padding(.top, 14)
             }
         }
     }
@@ -155,37 +162,45 @@ struct HomeView: View {
     private var buildLine: some View {
         let settings = model.settings
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if let build = model.selectedBuild {
-                    HStack(spacing: 7) {
-                        Image(systemName: "hammer")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(theme.inkSecondary)
-                        Text(build.label)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(theme.inkPrimary.opacity(0.9))
-                            .lineLimit(1)
-                        MonoBadge(text: build.commit, darkStage: true)
-                    }
-                    metaDivider
-                    Text(settings.data.console.title)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(theme.inkSecondary)
-                    if model.effectiveSwitches["BAREMETAL_MUTE"] == "1" {
+            if model.selectedBuild != nil || model.builds.loading {
+                HStack(spacing: 10) {
+                    if let build = model.selectedBuild {
+                        HStack(spacing: 7) {
+                            Image(systemName: "hammer")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.inkSecondary)
+                            Text(build.label)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(theme.inkPrimary.opacity(0.9))
+                                .lineLimit(1)
+                            MonoBadge(text: build.commit, darkStage: true)
+                        }
                         metaDivider
-                        Label("Muted", systemImage: "speaker.slash")
-                            .font(.system(size: 12))
+                        Text(settings.data.console.title)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.inkSecondary)
+                        if model.effectiveSwitches["BAREMETAL_MUTE"] == "1" {
+                            metaDivider
+                            Label("Muted", systemImage: "speaker.slash")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.inkSecondary)
+                        }
+                    } else if model.builds.loading {
+                        ProgressView().controlSize(.small)
+                        Text("Looking for builds…")
+                            .font(.system(size: 12.5))
                             .foregroundStyle(theme.inkSecondary)
                     }
-                } else if model.builds.loading {
-                    ProgressView().controlSize(.small)
-                    Text("Looking for builds…")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(theme.inkSecondary)
                 }
             }
 
-            if let problem = model.launchProblem, !model.runner.isActive {
+            if let job = model.builds.job {
+                activeBuildBanner(job: job)
+            }
+
+            if let problem = model.launchProblem,
+               !model.runner.isActive,
+               !(model.builds.job != nil && model.selectedBuild == nil) {
                 HStack(spacing: 10) {
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(Color.orange.opacity(0.9))
@@ -209,6 +224,60 @@ struct HomeView: View {
                 )
             }
         }
+    }
+
+    private func activeBuildBanner(job: String) -> some View {
+        let builds = model.builds
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(job)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
+                    .lineLimit(1)
+                if builds.compiled > 0 {
+                    metaDivider
+                    Text(builds.expectedCrates > 0
+                         ? "\(builds.compiled) / \(builds.expectedCrates) crates"
+                         : "\(builds.compiled) crates")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(theme.inkSecondary)
+                }
+                if let started = builds.jobStarted {
+                    metaDivider
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(GeneralView.elapsed(from: started, to: context.date))
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(theme.inkSecondary)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button("View build") { model.settingsPage = .builds }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.accentSoft)
+                    .disabled(model.needsGameFolder)
+            }
+            if !builds.jobStep.isEmpty {
+                Text(builds.jobStep)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.inkSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if builds.expectedCrates > 0, builds.compiled > 0 {
+                ProgressView(value: min(Double(builds.compiled) / Double(builds.expectedCrates), 0.99))
+                    .tint(theme.accentSoft)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(theme.controlSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.accentSoft.opacity(0.28), lineWidth: 1)
+        )
     }
 
     private var metaDivider: some View {
