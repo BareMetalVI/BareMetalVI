@@ -21,7 +21,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
-use baremetal_core::frame_overlap::{self, Lease};
+use baremetal_core::frame_overlap;
+#[cfg(target_os = "macos")]
+use baremetal_core::frame_overlap::Lease;
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{Metric, Timer};
 
@@ -274,6 +276,7 @@ enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     /// [`Title::make_unmade`] makes both, it holds its queue as a refused Signal does, and is never
     /// dropped: every waiter on the value would wait forever (#486, #532).
     Unmade(usize, usize, u64, u64),
+    #[cfg(target_os = "macos")]
     Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>, Option<Lease>),
 }
 
@@ -1115,6 +1118,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         return false;
                     }
                 }
+                #[cfg(target_os = "macos")]
                 Some(QueuedAction::Present(queue, surface, planes, lease)) => {
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
                     match frame_overlap::encode(lease.iter().cloned().collect(), || {
@@ -1223,6 +1227,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// work: the first under the others, each later one blended over by its alpha.
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
+    #[cfg(target_os = "macos")]
     pub(super) fn present(
         &mut self, queue: usize, keys: &[usize], lease: Option<Lease>,
     ) -> Result<bool, String> {
