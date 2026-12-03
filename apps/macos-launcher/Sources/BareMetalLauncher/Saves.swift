@@ -1,5 +1,13 @@
 import Foundation
 
+struct SaveProfile: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var path: String
+
+    var folder: URL { URL(fileURLWithPath: path, isDirectory: true) }
+}
+
 enum SaveDirectory {
     static func problem(at folder: URL, gameFolder: URL) -> String? {
         let root = folder.resolvingSymlinksInPath().standardizedFileURL

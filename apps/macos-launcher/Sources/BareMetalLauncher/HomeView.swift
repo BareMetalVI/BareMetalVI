@@ -75,7 +75,7 @@ struct HomeView: View {
                 model.settingsPage = .runs
             }
             StageToolbarButton(title: "Saves", symbol: "folder") {
-                model.settingsPage = .saves
+                model.openSaves()
             }
             StageToolbarButton(title: "Settings", symbol: "gearshape") {
                 model.settingsPage = .general

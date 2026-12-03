@@ -24,6 +24,7 @@ Choose a build in **General**. If the list is empty, use **Settings → Builds**
 - **Presets** use the selected build's switch registry. **Play** uses the build's defaults. **Best picture** applies the workarounds from step 3 at 720p and full render scale. **Max FPS** sets 720p output at full render scale. **Ray tracing** enables the experimental structure builder. **Debug / tester** mutes audio and enables statistics, frame timing logs, and screenshots every 15 seconds.
 - Hover a preset to see its switches. The launcher hides presets that require switches missing from the selected build. Choose **Custom** to open the Switches page. Save your own preset in **Settings → Switches**. The built-in presets live in [`presets/`](presets/).
 - **Play / Stop.** Stop sends one SIGTERM to `run-native.sh`, which passes it to the game: the game wakes and drains its GPU work, frees the GPU memory it holds, and exits. The launcher never sends a second signal or SIGKILL. Play holds the repository's game lock (`/tmp/baremetal-game.lock`, the same file the documented `lockf` wrapper holds around `run-native.sh`), so a launcher run and a terminal run never overlap on one machine; while another run holds the lock, Play refuses to start and says so. Launcher runs also hold App Nap off (`BAREMETAL_NATIVE_NO_APPNAP`, overridable on the Switches page).
+- **Saves**, between **Runs** and **Settings**, opens the save picker. Choose **Add Save…**, pick the data folder that contains the game's title ID folder, and enter a name. The launcher remembers your named folders and the last selection. To switch saves, select a name or **Usual Save Folder**, then click **Done** and **Play**. The game reads and updates the selected folder in place.
 - **Quick settings** (the sliders button) shows the controls supported by the selected build. Expand a row to see the flags or switches it sets. Changing a switch makes the run **Custom**.
 - **Details drawer** (bottom, while and after a run): live FPS from the log's 64-frame counters, the log tail, then `run-summary.sh`, the run's screenshots and **Copy tester report**, which runs `tools/macos/tester-report.sh`, copies the issue body and shows the scrubbed `.gz` in Finder.
 
@@ -37,8 +38,6 @@ The backdrop uses `xbs_splash.png` from your game folder by default (falling bac
 - **Saves and cache**: the saves folder (`BAREMETAL_DATA_DIR`) and shader cache folder (`BAREMETAL_CACHE_DIR`), their sizes, **Warm the shader cache** (`baremetal translate --cache <game folder>`), cleaning the shader cache, and the size and cleaning of macOS's own GPU archive.
 - **Runs**: every run started from the launcher with its build, switches, exit code, `run-summary.sh`, screenshots and the tester report.
 
-To load an existing BareMetalVI save, click **Saves** between **Runs** and **Settings**. Choose the data folder that contains the game's title ID folder, such as a copy of a bench profile's `data.clean` folder. Click **Done**, then **Play**. The game reads and updates that folder until you select **Use Usual Save Folder**.
-
 The Wine route is not offered: the game no longer runs under Wine (`tools/macos/test-wine.sh` only runs the Windows tests).
 
 ## Where it keeps things
@@ -47,4 +46,4 @@ The Wine route is not offered: the game no longer runs under Wine (`tools/macos/
 
 ## Test hooks
 
-`--theme <neonSunset|oceanDrive|midnightChrome>`, `--page <general|builds|switches|storage|saves|runs>` (opens Settings on that page) and `--appearance <dark|light|system>` set the look for screenshots. `--autoplay <seconds>` presses Play when the launcher is ready and Stop after that many seconds, through the same calls as the buttons.
+`--theme <neonSunset|oceanDrive|midnightChrome>` and `--appearance <dark|light|system>` set the look for screenshots. `--page <general|builds|switches|storage|runs>` opens Settings on that page and `--page saves` opens the save picker. `--autoplay <seconds>` presses Play when the launcher is ready and Stop after that many seconds, through the same calls as the buttons.

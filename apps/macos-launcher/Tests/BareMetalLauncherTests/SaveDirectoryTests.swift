@@ -25,36 +25,49 @@ final class SaveDirectoryTests: XCTestCase {
         settings.data.dataDirectory = usual.path
         XCTAssertEqual(settings.launchDataDirectory?.path, usual.path)
 
-        model.selectSaveDirectory(profile)
+        XCTAssertFalse(model.addSave(name: "House", folder: profile))
         XCTAssertNotNil(model.saveMessage)
         XCTAssertEqual(settings.launchDataDirectory?.path, usual.path)
 
         try files.createDirectory(at: storage, withIntermediateDirectories: true)
         let save = storage.appendingPathComponent("save")
         try Data([2]).write(to: save)
-        model.selectSaveDirectory(profile)
+        XCTAssertTrue(model.addSave(name: " House ", folder: profile))
         XCTAssertNil(model.saveMessage)
+        XCTAssertEqual(settings.selectedSaveProfile?.name, "House")
         XCTAssertEqual(settings.launchDataDirectory?.path, profile.resolvingSymlinksInPath().path)
         XCTAssertEqual(settings.dataDirectory.path, usual.path)
 
-        model.selectSaveDirectory(storage)
+        XCTAssertFalse(model.addSave(name: "Wrong Folder", folder: storage))
         XCTAssertNotNil(model.saveMessage)
         XCTAssertEqual(settings.launchDataDirectory?.path, profile.resolvingSymlinksInPath().path)
+        XCTAssertFalse(model.addSave(name: "Duplicate", folder: profile))
+
+        let city = root.appendingPathComponent("Second Save")
+        try files.copyItem(at: profile, to: city)
+        XCTAssertTrue(model.addSave(name: "City", folder: city))
+        XCTAssertEqual(settings.selectedSaveProfile?.name, "City")
 
         let encoded = try JSONEncoder().encode(settings.data)
         settings.data = try JSONDecoder().decode(SettingsData.self, from: encoded)
+        XCTAssertEqual(settings.data.saveProfiles.map(\.name), ["House", "City"])
+        XCTAssertEqual(settings.selectedSaveProfile?.name, "City")
+        model.selectSave(settings.data.saveProfiles.first)
         XCTAssertEqual(settings.launchDataDirectory?.path, profile.resolvingSymlinksInPath().path)
         let old = try JSONDecoder().decode(SettingsData.self, from: Data("{}".utf8))
-        XCTAssertNil(old.saveDirectory)
+        XCTAssertTrue(old.saveProfiles.isEmpty)
+        let legacy = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"saveDirectory":"/tmp/Old House"}"#.utf8))
+        XCTAssertEqual(legacy.saveProfiles.first?.name, "Old House")
+        XCTAssertEqual(legacy.selectedSaveID, legacy.saveProfiles.first?.id)
 
         model.runner.state = .running
-        model.useUsualSaveDirectory()
-        XCTAssertNotNil(settings.selectedSaveDirectory)
+        model.selectSave(nil)
+        XCTAssertNotNil(settings.selectedSaveProfile)
         model.runner.state = .idle
 
         try files.removeItem(at: save)
         XCTAssertNotNil(SaveDirectory.problem(at: profile, gameFolder: game))
-        model.useUsualSaveDirectory()
+        model.selectSave(nil)
         XCTAssertNil(model.saveMessage)
         XCTAssertEqual(settings.launchDataDirectory?.path, usual.path)
         settings.data.dataDirectory = nil
