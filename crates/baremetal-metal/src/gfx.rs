@@ -6841,9 +6841,18 @@ mod render_target_tests {
                     assert!(std::time::Instant::now() < deadline, "missing timestamps for submission {value}");
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 };
+                // The totals add up over the submissions. A pass whose two GPU timestamps did not
+                // resolve is left out of them (`pass_timing::Samples::resolve`), and some GPUs lose
+                // one sample of these clear-only passes, so each submission may be short by one.
+                // An unfolded second submission would still be 3 or more above the expected total.
+                let slack = i as u64 + 1;
+                let within = |got: u64, expected: u64| got <= expected && got + slack >= expected;
                 let clears = keys.iter().find(|(key, _, _)| key == "render 0 draws").unwrap().1;
-                assert_eq!(clears, if i == 0 { 4 } else { 5 }, "folded submission must add only its seed clear");
-                assert_eq!(keys.iter().map(|(_, count, _)| *count).sum::<u64>(), if i == 0 { 5 } else { 7 });
+                let expected_clears = if i == 0 { 4 } else { 5 };
+                assert!(within(clears, expected_clears), "folded submission must add only its seed clear: {clears} clear passes, expected {expected_clears}");
+                let total = keys.iter().map(|(_, count, _)| *count).sum::<u64>();
+                let expected_total = if i == 0 { 5 } else { 7 };
+                assert!(within(total, expected_total), "{total} timed passes, expected {expected_total}");
             }
             metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
         }
