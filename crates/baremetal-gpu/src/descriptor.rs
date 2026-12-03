@@ -1562,8 +1562,9 @@ pub(crate) mod tests {
             unsafe { *((at(i) + 12) as *mut u32) = 0xdead_0000 | i as u32 };
             create_cbv(null, &[addr as u32, (addr >> 32) as u32, size, 0], at(i));
             // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            let dword3 = unsafe { *((at(i) + 12) as *const u32) };
             assert_eq!(
-                unsafe { *((at(i) + 12) as *const u32) },
+                dword3,
                 0xdead_0000 | i as u32,
                 "create_cbv must not touch dword 3"
             );
@@ -1626,8 +1627,9 @@ pub(crate) mod tests {
             unsafe { *((at(i) + 12) as *mut u32) = 0xbeef_0000 | i as u32 };
             create_placed_srv(null, &res, &d, at(i));
             // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            let dword3 = unsafe { *((at(i) + 12) as *const u32) };
             assert_eq!(
-                unsafe { *((at(i) + 12) as *const u32) },
+                dword3,
                 0xbeef_0000 | i as u32,
                 "create_placed_srv must not touch dword 3"
             );
@@ -1673,7 +1675,7 @@ pub(crate) mod tests {
     #[test]
     fn non_48_bit_addresses_fall_back_to_view_table() {
         let null = std::ptr::null();
-        let mut heap = vec![0u64; 2 * 8];
+        let mut heap = [0u64; 2 * 8];
         let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
 
         let addr = 0x7fff_dead_beef_0000u64;
