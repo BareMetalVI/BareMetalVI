@@ -77,6 +77,7 @@ fn lowered_at(body: &[u32], lanes: u32, wave32_host: bool, wave64: bool) -> Resu
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
         view_marks: false,
     })
 }
@@ -600,6 +601,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false,
         bvh_no_hit: false,
+        builder_fenced: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,
@@ -807,6 +809,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
         mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false,
         bvh_no_hit: false,
+        builder_fenced: false,
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,
@@ -1001,6 +1004,7 @@ fn mesh(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 

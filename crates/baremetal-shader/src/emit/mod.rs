@@ -221,6 +221,8 @@ mod bitcode;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 #[cfg(test)]
+mod builder_tests;
+#[cfg(test)]
 mod bvh_no_hit_tests;
 mod bvh_visibility;
 mod container;
@@ -546,6 +548,13 @@ pub struct Options {
     pub bvh_no_hit: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
+    /// The ray-tracing structure builder's atomics and coherent loads run between global
+    /// memory fences (`lower::builder`; the fence half of bulbulogludemir's VIctory-Metal port,
+    /// #422). Each `buffer_atomic*` and `global_atomic*` stands between two fences and each
+    /// coherent (`glc`/`dlc`) load follows one, so a group cannot read what another group has
+    /// not yet made visible (#920). The native host sets it for the builder's own programs
+    /// under `BAREMETAL_BUILDER_FENCED=1`; part of the cache key.
+    pub builder_fenced: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1248,6 +1257,7 @@ fn emit_fast(
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
+        builder_fenced: options.builder_fenced,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
@@ -2785,6 +2795,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
         .expect("lower")

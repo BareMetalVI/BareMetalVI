@@ -189,6 +189,9 @@ super::switches! {
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder; off, ray tests use the empty scene fallback";
+    BUILDER_FENCED: Bool = "off", Gpu, Experimental, Number,
+        "1: the ray-tracing structure builder's atomics and coherent (glc/dlc) loads run between global memory fences (#920; review by 2026-12-17); part of the shader cache key",
+        requires BVH_BUILDER;
     CAPTURE: String = "unset", Gpu, Deprecated, Value,
         "Folder where power-of-two and listed presented frames are saved as PNG at half size (Windows host only)";
     CAPTURE_FRAMES: List = "unset", Gpu, Deprecated, Value,

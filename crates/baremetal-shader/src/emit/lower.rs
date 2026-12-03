@@ -43,6 +43,7 @@ mod paired;
 mod rect;
 mod fast_float;
 mod shader_opt;
+mod builder;
 pub(in crate::emit) use shader_opt::lockstep_first;
 pub(super) use shader_opt::prefer_paired_hot;
 #[cfg(test)]
@@ -189,6 +190,8 @@ pub(crate) struct Lowered {
 pub(crate) struct Parts<'a> {
     /// See [`Options::bvh_no_hit`](super::Options).
     pub bvh_no_hit: bool,
+    /// See [`Options::builder_fenced`](super::Options).
+    pub builder_fenced: bool,
     pub native: &'a NativeProgram,
     pub p: &'a Program,
     pub st: &'a Structured,
@@ -8078,6 +8081,12 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
+        // The structure builder's atomics between two fences, its coherent loads after one
+        // (`lower::builder`).
+        let fenced = self.builder_fenced(name);
+        if fenced || self.builder_coherent_load(inst) {
+            self.builder_fence();
+        }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
@@ -8097,6 +8106,9 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if fenced && r.is_ok() {
+            self.builder_fence();
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -22928,6 +22940,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
         .map(|_| ())
@@ -22999,6 +23012,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
     }
@@ -23375,6 +23389,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
         .unwrap();
@@ -23770,6 +23785,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
     }
@@ -25303,6 +25319,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
         .err()
@@ -25653,6 +25670,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_fenced: false,
             view_marks: false,
         })
         .expect("lower")
@@ -26016,6 +26034,7 @@ mod tests {
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
+                builder_fenced: false,
             })
             .unwrap()
         };
@@ -26093,6 +26112,7 @@ mod tests {
             view_marks: false,
             atomic_locks: false,
         bvh_no_hit: false,
+        builder_fenced: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,

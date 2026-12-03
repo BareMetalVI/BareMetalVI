@@ -340,7 +340,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
-        rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+        rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -432,6 +432,7 @@ fn lower_ps(
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -477,6 +478,7 @@ fn lower_vs(
         rect_list,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     }, true)
 }
 
@@ -1634,7 +1636,7 @@ fn descriptor_words_at_an_index_translate() {
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: false, volume_uav_range: false, view_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
         })
         .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
         assert!(l.view_addresses, "{label}");
@@ -1725,7 +1727,7 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
         })
     };
     let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
@@ -2791,6 +2793,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3252,6 +3255,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -3346,6 +3350,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_fenced: false,
     })
 }
 
@@ -5109,6 +5114,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         mesh_stride: 0,
         mesh_fit: Default::default(),
         bvh_no_hit: false,
+        builder_fenced: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,

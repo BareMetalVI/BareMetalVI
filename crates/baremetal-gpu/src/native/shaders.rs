@@ -39,6 +39,40 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     baremetal_core::switch::parse(value) == baremetal_core::switch::Switch::On
 }
 
+/// `BAREMETAL_BUILDER_FENCED=1`: the ray-tracing structure builder's own programs translate
+/// with their atomics and coherent loads between global memory fences (`Options::builder_fenced`;
+/// the fence half of #422's port of bulbulogludemir's VIctory-Metal fork, #920). Off by default,
+/// for A/B runs; part of the shader cache key.
+#[cfg(target_os = "macos")]
+fn builder_fenced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = baremetal_core::switch_on!(baremetal_core::switches::BUILDER_FENCED);
+        if on {
+            tracing::info!("BAREMETAL_BUILDER_FENCED=1: the BVH builder's atomics and coherent loads run between global memory fences");
+        }
+        on
+    })
+}
+
+/// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
+/// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
+fn fenced_options(container: &[u8], o: Options) -> Options {
+    #[cfg(target_os = "macos")]
+    return fenced_builder(builder_fenced(), container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = container;
+        o
+    }
+}
+
+/// [`fenced_options`] with the switch `on`.
+#[cfg(target_os = "macos")]
+pub(crate) fn fenced_builder(on: bool, container: &[u8], o: Options) -> Options {
+    Options { builder_fenced: on && crate::pipeline::is_builder_container(container), ..o }
+}
+
 pub(super) fn sample_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
@@ -137,7 +171,10 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, options())));
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, options()))),
+    );
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -207,7 +244,7 @@ fn translate_cached_on_miss(
     o: Options,
     on_miss: impl Fn() + Send + Sync,
 ) -> Result<HostShader, String> {
-    let o = super::exposure::configure(container, o);
+    let o = fenced_options(container, super::exposure::configure(container, o));
     let translate = |c: &[u8]| {
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
@@ -240,7 +277,10 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
+    );
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -257,7 +297,10 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", super::exposure::configure(container, o)));
+    return crate::shader_cache::native_present(
+        container,
+        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
+    );
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);
