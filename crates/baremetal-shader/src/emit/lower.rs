@@ -433,6 +433,14 @@ thread_local! {
     /// `emit_retried` skips it.
     pub(super) static DEAD_LANES_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
+    /// Set while `emit_retried` translates a program again that every other attempt refused for
+    /// a sampler heap's dword: the stale-join judgement ([`stale_ok`]) then takes a join of that
+    /// dword with data as two variables sharing a register, as `BAREMETAL_STALE_JOINS` takes any
+    /// descriptor dword's. Only that dword, so buffer, constant buffer and image dwords keep
+    /// their refusal. A program that translates today cannot change: the retry runs only after
+    /// every other attempt refused (#914, a guess about the console compiler's code).
+    pub(super) static SAMPLER_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
     /// The demanded-lanes answers shared by every lowering of one program in [`share_proofs`].
     static SHARED_PROOFS: std::cell::RefCell<Option<SharedProofs>> = const { std::cell::RefCell::new(None) };
 
@@ -546,6 +554,25 @@ fn stale_joins() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_STALE_JOINS"))
+}
+
+/// A sampler heap's dword read only as data: the host keeps none of the console's sampler words,
+/// so the dword has no host value ([`Lower::view_addresses`] names the heap in its refusal).
+/// [`SAMPLER_JOINS`]'s retry takes a join of it with data where it takes no other dword's (#914).
+pub(super) const SAMPLER_DWORD: Why = "a descriptor read only as data: a sampler heap's dword";
+
+/// Whether `why` names a sampler heap's dword ([`SAMPLER_DWORD`]), a reason no other heap's
+/// dword gives.
+pub(super) fn sampler_dword(why: Why) -> bool {
+    why.starts_with(SAMPLER_DWORD)
+}
+
+/// Whether the stale-join judgement ([`stale_joins`]) may take a join whose one edge brings the
+/// descriptor dword `why` with no host value: with the `BAREMETAL_STALE_JOINS` experiment, any
+/// such dword; with [`SAMPLER_JOINS`] set (the retry's last attempt, #914), only a sampler heap's
+/// dword, so buffer, constant buffer and image dwords keep their refusal there.
+fn stale_ok(why: Why) -> bool {
+    stale_joins() || (SAMPLER_JOINS.get() && sampler_dword(why))
 }
 
 #[cfg(test)]
@@ -3642,7 +3669,7 @@ impl<'a> Lower<'a> {
                 let mut xs = Vec::new();
                 for &a in &p.blocks[b].phis[i].args {
                     let x = self.spill_slot(a, lane, seen, false);
-                    xs.push(if stale_joins() { x } else { Ok(x?) });
+                    xs.push(if matches!(&x, Err(why) if stale_ok(why)) { x } else { Ok(x?) });
                 }
                 self.stale_spills(xs, v, lane)?;
                 return Ok(self.s.m.i32(0));
@@ -3651,7 +3678,7 @@ impl<'a> Lower<'a> {
                 let mut xs = Vec::new();
                 for &a in &p.blocks[b].phis[i].args {
                     let x = self.spill_slot(a, lane, seen, true);
-                    xs.push(if stale_joins() { x } else { Ok(x?) });
+                    xs.push(if matches!(&x, Err(why) if stale_ok(why)) { x } else { Ok(x?) });
                 }
                 let xs = self.stale_spills(xs, v, lane)?;
                 let incoming: Vec<_> = xs.into_iter().zip(p.blocks[b].preds.iter().copied()).collect();
@@ -3698,7 +3725,7 @@ impl<'a> Lower<'a> {
                     _ if mask => Ok(self.s.m.i32(0)),
                     // [`stale_joins`]: a descriptor dword with no host value spilled to the lane;
                     // the join above decides (`Self::stale_spills`).
-                    Some(&Val::Missing(why)) if stale_joins() && no_host_value(why) => Err(why),
+                    Some(&Val::Missing(why)) if stale_ok(why) && no_host_value(why) => Err(why),
                     None if !make => Ok(self.s.m.i32(0)),
                     _ => Err(NOT),
                 };
@@ -10451,6 +10478,14 @@ impl<'a> Lower<'a> {
             self.x.native.layout.get(a.param).map(|p| p.root),
             Some(RootType::Table | RootType::ResourceHeap)
         ) {
+            // The host keeps none of the console's sampler words, and shader model 6.6's sampler
+            // heap hands out sampler objects, not words, so the dword has no host value and no
+            // program can edit the words and sample with them. Named, so the stale-join retry
+            // (`SAMPLER_JOINS`, #914's guess) can tell it apart from a buffer's, a constant
+            // buffer's or an image's dword, which keep their refusal.
+            if matches!(self.x.native.layout.get(a.param).map(|p| p.root), Some(RootType::SamplerHeap)) {
+                return Err(SAMPLER_DWORD);
+            }
             return Err("a descriptor read only as data");
         }
         // A size query loads the half of the descriptor it needs (dwords 0-3), which is the
@@ -21575,7 +21610,7 @@ impl<'a> Lower<'a> {
             let hi = high.map(|h| self.i32_of(h.args[n]));
             self.mask_ok = was;
             let mut stale = |r: Result<V, Why>, this: &mut Self| match r {
-                Err(why) if stale_joins() && no_host_value(why) => {
+                Err(why) if stale_ok(why) && no_host_value(why) => {
                     stale_why = Some(why);
                     Ok(this.s.m.i32(0))
                 }
@@ -21797,7 +21832,7 @@ impl<'a> Lower<'a> {
                     // another brings data, so a read of the join is a read of the data.
                     (Some(Val::Missing(why)), false)
                         if read
-                            && stale_joins()
+                            && stale_ok(why)
                             && no_host_value(why)
                             && self.join_brings(
                                 phi.value,
@@ -21870,7 +21905,10 @@ impl<'a> Lower<'a> {
                     {
                         y = Ok(self.s.m.i32(0));
                     }
-                    ys.push(if stale_joins() { y } else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) });
+                    ys.push(
+                        if matches!(&y, Err(why) if stale_ok(why)) { y }
+                        else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) },
+                    );
                     qbs.push(qb);
                 }
                 let v = p.blocks[b].phis[i].value;
@@ -22089,7 +22127,7 @@ impl<'a> Lower<'a> {
                         // [`stale_joins`]: the register is not a mask along this edge, where some
                         // path into the join brings a mask or data (not only the joins' own cycle).
                         if let Err(why) = word
-                            && stale_joins()
+                            && stale_ok(why)
                             && no_host_value(why)
                             && self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
                         {
