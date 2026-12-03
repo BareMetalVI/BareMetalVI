@@ -1,5 +1,5 @@
-//! Exactness of the NEON fast paths in `rt_vec.h` (`-DRT_NEON_HELPERS`, set by the lift-time switch
-//! `BAREMETAL_LIFT_NEON_HELPERS=1`): `fixtures/neon_helpers.c` compares each fast path with its scalar
+//! Exactness of the NEON fast paths in `rt_vec.h` (`-DRT_NEON_HELPERS`, on by default in
+//! `tools/macos/lift-all.sh`; `BAREMETAL_LIFT_NEON_HELPERS=0` disables it): `fixtures/neon_helpers.c` compares each fast path with its scalar
 //! helper bit for bit over edge and random inputs and under several FPCR settings. It is
 //! built with the flags `tools/macos/lift-all.sh` uses, once more at -O1, so the result does not depend
 //! on one optimisation level, and with `-DRT_FPCR_AH` (`BAREMETAL_LIFT_FPCR_AH=1`) under FPCR.AH settings.
@@ -39,7 +39,7 @@ fn neon_fast_paths_match_scalar_bits() {
     }
 }
 
-/// Without the define, the scalar helpers keep their names: the default lift does not change.
+/// Without the define (`BAREMETAL_LIFT_NEON_HELPERS=0`), the scalar helpers keep their names.
 #[test]
 fn default_build_keeps_scalar_names() {
     let h = baremetal_recomp::lift::RT_HEADER;

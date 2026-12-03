@@ -4,9 +4,10 @@
  * Semantics follow the Intel SDM; they are checked against Rosetta 2 by tests/diff.rs. */
 typedef struct { X128 l, h; } Y;
 #define LP(n) for (int k = 0; k < (n); k++)
-/* With -DRT_NEON_HELPERS (BAREMETAL_LIFT_NEON_HELPERS=1) on arm64, the helpers that have a NEON fast path
- * at the end of this file keep their scalar body as <name>_scalar: the fast path falls back to it and the
- * exactness tests compare the two. Without the define the names, and the code, stay as they are. */
+/* With -DRT_NEON_HELPERS (on by default in lift-all.sh; BAREMETAL_LIFT_NEON_HELPERS=0 disables it) on arm64,
+ * the helpers that have a NEON fast path at the end of this file keep their scalar body as <name>_scalar:
+ * the fast path falls back to it and the exactness tests compare the two. Without the define the names, and
+ * the code, stay scalar. */
 #if defined(RT_NEON_HELPERS) && defined(__aarch64__)
 #define RT_NH(n) n##_scalar
 #else
@@ -475,7 +476,7 @@ static inline u32 h_pcmpstr(X128 a, X128 b, long long la, long long lb, int imm,
   return (imm & 0x40) ? 31 - __builtin_clz(res) : __builtin_ctz(res);
 }
 
-/* ---- arm64 NEON fast paths: -DRT_NEON_HELPERS, set by BAREMETAL_LIFT_NEON_HELPERS=1 ----
+/* ---- arm64 NEON fast paths: -DRT_NEON_HELPERS (on by default; BAREMETAL_LIFT_NEON_HELPERS=0 disables) ----
  * Each fast path gives the same bits as its scalar helper (<name>_scalar above) for every input, under the
  * same FPCR (rounding mode, flush-to-zero and default-NaN apply to scalar and vector instructions alike).
  * Float arithmetic takes the vector path only when no input lane is NaN: then the only NaN a lane can

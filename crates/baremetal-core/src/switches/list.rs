@@ -45,12 +45,16 @@ super::switches! {
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
         "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
-    LIFT_NEON_HELPERS: Bool = "off", App, Experimental, OnlyOne,
-        "1 lifts with bit-exact NEON fast paths for hot vector helpers (FMA, pshufb) (#894, expires 2026-12-16)";
+    LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
+        "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
         "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
+    LIFT_TSO: Enum = "default", App, Diagnostic, Value,
+        "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
+    LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
