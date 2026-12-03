@@ -119,19 +119,13 @@ pub fn mesh_pairs(pairs: &std::path::Path, paths: Vec<PathBuf>) -> Result<()> {
     if let Some(out) = &out {
         std::fs::create_dir_all(out)?;
     }
-    let fit = baremetal_gpu::native::shaders::mesh_fit();
     let mut counts = BTreeMap::<&str, usize>::new();
     for line in std::fs::read_to_string(pairs)?.lines() {
         let mut words = line.split_whitespace();
         let (Some(mesh), Some(pixel)) = (words.next(), words.next()) else { continue };
         let ms = std::fs::read(dir.join(mesh))?;
         let ps = (pixel != "-").then(|| std::fs::read(dir.join(pixel))).transpose()?;
-        let made = if fit {
-            emit::translate_fitted(&ms, ps.as_deref(), options)
-        } else {
-            emit::translate_linked(&ms, ps.as_deref(), options)
-                .map(|(m, pixel)| emit::FittedMesh { passes: vec![m], pixel, fit: Fitted::AsLinked })
-        };
+        let made = emit::translate_fitted(&ms, ps.as_deref(), options);
         let outcome = match made {
             Ok(m) => {
                 let bytes = m.passes.iter().map(|p| emit::metal_mesh_bytes(&p.dxil)).max().flatten();

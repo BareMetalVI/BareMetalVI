@@ -263,8 +263,6 @@ super::switches! {
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
     FRAME_GENERATION_OVERLAP: String = "off", Gpu, Experimental, Value,
         "1 caps live frame generations at two. check audits without waiting (#745, expires 2026-12-16)";
-    GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
     GPU_TIMING: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
@@ -291,8 +289,6 @@ super::switches! {
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: adjacent draws on one texture level through two view objects share a pass (#745 C1.2, review by 2026-12-16)";
-    MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
     METAL_TEXTURE_BUDGET_MB: String = "off", Gpu, Experimental, Value,
@@ -355,8 +351,6 @@ super::switches! {
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
-    RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,

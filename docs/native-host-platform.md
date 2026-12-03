@@ -358,9 +358,6 @@ not a claim that the observed `+0x55e56f8` crash is conclusively diagnosed.
 | `BAREMETAL_UPSCALER` | Optional `6` (title's own) or `7` (FidelityFX). |
 | `BAREMETAL_REPORT_HDR=1` | Default off. Report enabled (`1`) and, for non-null info, write `[0.0,1600.0,1000.0]`. These are fixed Wine-route luminance values, not measured display capabilities. |
 | `BAREMETAL_MESH_OVER_LIMIT=1` | Default guard refuses mesh outputs above 32,768 bytes before conversion, warning and counting the refusal, by Metal's own count ("Mesh programs over Metal's output limit" below). `1` bypasses only this first guard: the pipeline builder and Metal itself still refuse such a pipeline. |
-| `BAREMETAL_MESH_FIT=0` | Default on: a linked mesh program over the limit is made to fit (outputs reordered, then drawn in four passes). `0` leaves it as linked, so it is refused as before; for comparing pictures. |
-| `BAREMETAL_RECT_STAGE_IN=0` | Default on: a described pipeline's rectangle list whose vertex shader takes stage-in attributes is drawn as strip instances ("Described rectangle lists with stage-in attributes" below). `0` refuses such a pipeline as before (`rectangle output expansion of stage-in vertex attributes is not supported (BAREMETAL_RECT_STAGE_IN=0)`); for comparing pictures. |
-| `BAREMETAL_GFX_PAGE_TABLE=0` | Default on: a described graphics pipeline whose vertex or pixel shader reads title memory at computed addresses is given the page table, as compute, mesh and guessed pipelines are. `0` refuses it as before (`reads title memory through the page table in a graphics pipeline`); for comparing pictures. |
 
 The pool-trap step-over was removed with Rosetta support (#196); see git history before that change.
 
