@@ -20,6 +20,7 @@
 #   wired_mib (vm_stat "Pages wired down").
 # Tests: GPU_MEMORY_IOREG and GPU_MEMORY_VM_STAT name files that stand in for ioreg and vm_stat
 #   output; GPU_MEMORY_DETACHED marks the copy that --detach re-launched. Run tools/macos/tests/gpu-memory.sh.
+#   Check the sampler with pgrep -f gpu-memory.sh: bare "gpu-memory" also matches Chrome's --enable-gpu-memory-buffer helpers.
 set -u
 interval=2 count=0 watch="" detach=0
 args=("$@")
@@ -29,7 +30,7 @@ while [ $# -gt 0 ]; do
     --count) count=$2; shift 2 ;;
     --while) watch=$2; shift 2 ;;
     --detach) detach=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "gpu-memory.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
