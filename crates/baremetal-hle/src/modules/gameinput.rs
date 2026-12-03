@@ -741,9 +741,10 @@ const HELD: Duration = Duration::from_millis(200);
 /// 0.2 s that long after input starts, with or without focus. A key is a
 /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
 /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-/// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
-/// appended to that file while the game runs (one key name) is held 0.2 s from
-/// when the host reads it ([`LiveKeys`]).
+/// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: lines
+/// appended to that file while the game runs hold keys and wait for time or for
+/// presented frames ([`LiveKeys`], [`key_step`]); with
+/// `BAREMETAL_KEYS_FILE_FROM_START=1` the lines already in it run too.
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
@@ -755,54 +756,185 @@ fn scripted() -> Vec<u8> {
         (Instant::now(), keys.collect())
     });
     static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
-        baremetal_core::switches::KEYS_FILE.var_os().map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
+        baremetal_core::switches::KEYS_FILE.var_os().map(|p| {
+            std::sync::Mutex::new(LiveKeys::new(p.into(), baremetal_core::switches::KEYS_FILE_FROM_START.on()))
+        })
     });
     let (start, keys) = &*SCRIPT;
     let now = start.elapsed();
     let mut held: Vec<u8> = keys.iter().filter(|&&(at, _)| (at..at + HELD).contains(&now)).map(|&(_, vk)| vk).collect();
     if let Some(live) = &*LIVE {
-        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now()));
+        let presented = baremetal_gpu::queue::presented();
+        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now(), presented));
     }
     held
 }
 
-/// `BAREMETAL_KEYS_FILE`: keys appended to a file while the game runs. The file
-/// is read from where the last read stopped, at most every 100 ms; each new
-/// complete line naming a key ([`key_named`]) is held for [`HELD`] from then.
+/// A line of a `BAREMETAL_KEYS_FILE` file (#282).
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyStep {
+    /// `<key>` (held [`HELD`]) or `<key>:<ms>`: held that long from the read
+    /// that reaches the line. The next line is reached at once, so keys on
+    /// consecutive lines are held together.
+    Hold(u8, Duration),
+    /// `wait:<ms>`: the lines after it wait that long from when it is reached.
+    Wait(Duration),
+    /// `wait_frames:<n>`: the lines after it wait until the title has presented
+    /// n frames in all (`queue::presented`, the numbers of the log's frame lines).
+    WaitFrames(u64),
+}
+
+/// One line of a keys file: `None` for a blank line or a comment (`#` starts
+/// one). Keys are [`key_named`]'s names; a hold of 0 ms is an error.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+fn key_step(line: &str) -> Result<Option<KeyStep>, String> {
+    let line = line.split('#').next().unwrap_or("").trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let number = |n: &str, of: &str| n.trim().parse::<u64>().map_err(|_| format!("\"{}\" is not a number of {of}", n.trim()));
+    let not_a_key = |k: &str| format!("\"{}\" is not a key name", k.trim());
+    let step = match line.split_once(':') {
+        None if line == "wait" || line == "wait_frames" => return Err(format!("{line} needs a number after ':'")),
+        None => KeyStep::Hold(key_named(line).ok_or_else(|| not_a_key(line))?, HELD),
+        Some((name, n)) => match name.trim() {
+            "wait" => KeyStep::Wait(Duration::from_millis(number(n, "ms")?)),
+            "wait_frames" => KeyStep::WaitFrames(number(n, "frames")?),
+            key => {
+                let vk = key_named(key).ok_or_else(|| not_a_key(key))?;
+                match number(n, "ms")? {
+                    0 => return Err(format!("{key}:0 holds the key for no time")),
+                    ms => KeyStep::Hold(vk, Duration::from_millis(ms)),
+                }
+            }
+        },
+    };
+    Ok(Some(step))
+}
+
+/// The steps of `text`'s lines, the first numbered `first`: all of them, or the
+/// first bad line as an error naming it.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+fn key_script(text: &str, first: u64) -> Result<Vec<KeyStep>, String> {
+    let mut steps = Vec::new();
+    for (n, line) in (first..).zip(text.split('\n')) {
+        steps.extend(key_step(line).map_err(|e| format!("line {n}: {e}"))?);
+    }
+    Ok(steps)
+}
+
+/// What the queued lines of a keys file wait for.
+#[cfg(any(not(windows), feature = "diagnostics", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gate {
+    Open,
+    Until(Instant),
+    Frames(u64),
+}
+
+/// `BAREMETAL_KEYS_FILE`: key lines appended to a file while the game runs.
+/// The file is read from where the last read stopped, at most every 100 ms;
+/// each new complete line ([`key_step`]) joins a queue. The queue is advanced
+/// on every call, not only on reads: a key line starts its hold, a wait closes
+/// the gate for the lines after it until its time or frame count is reached.
 /// Lines already in the file when the run starts are skipped, so one file can
-/// serve several runs.
+/// serve several runs, unless `from_start` (`BAREMETAL_KEYS_FILE_FROM_START`):
+/// then they run too, as a script checked whole, and one bad line refuses it.
 #[cfg(any(not(windows), feature = "diagnostics", test))]
 struct LiveKeys {
     path: std::path::PathBuf,
     read: u64,
     checked: Option<Instant>,
     pressed: Vec<(Instant, u8)>,
+    /// Lines read but not reached yet.
+    queue: VecDeque<KeyStep>,
+    gate: Gate,
+    /// Lines of the file before `read`, so warnings name file lines.
+    lines: u64,
 }
 
 #[cfg(any(not(windows), feature = "diagnostics", test))]
 impl LiveKeys {
-    fn new(path: std::path::PathBuf) -> Self {
-        let read = std::fs::metadata(&path).map_or(0, |m| m.len());
-        LiveKeys { path, read, checked: None, pressed: Vec::new() }
+    fn new(path: std::path::PathBuf, from_start: bool) -> Self {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let mut live = LiveKeys {
+            path,
+            read: 0,
+            checked: None,
+            pressed: Vec::new(),
+            queue: VecDeque::new(),
+            gate: Gate::Open,
+            lines: 0,
+        };
+        if !from_start {
+            live.read = bytes.len() as u64;
+            live.lines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+            return live;
+        }
+        // Only complete lines; a line still being written is read with the appended ones.
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else { return live };
+        live.read = end as u64 + 1;
+        live.lines = bytes[..=end].iter().filter(|&&b| b == b'\n').count() as u64;
+        match key_script(&String::from_utf8_lossy(&bytes[..end]), 1) {
+            Ok(steps) => {
+                tracing::info!(steps = steps.len(), "BAREMETAL_KEYS_FILE: running the lines already in the file");
+                live.queue.extend(steps);
+            }
+            Err(e) => tracing::warn!("BAREMETAL_KEYS_FILE: {e}; the lines already in the file are not run"),
+        }
+        live
     }
 
-    /// The keys held at `now`, after reading lines appended since the last read.
-    fn held(&mut self, now: Instant) -> Vec<u8> {
+    /// The keys held at `now`, with the title at `presented` frames, after
+    /// reading lines appended since the last read and reaching the queued lines
+    /// their waits let through.
+    fn held(&mut self, now: Instant, presented: u64) -> Vec<u8> {
         if self.checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100)) {
             self.checked = Some(now);
-            self.poll(now);
+            self.poll();
         }
+        self.advance(now, presented);
         self.pressed.retain(|&(until, _)| until > now);
         self.pressed.iter().map(|&(_, vk)| vk).collect()
     }
 
-    fn poll(&mut self, now: Instant) {
+    /// Reaches every queued line the gate lets through at `now`.
+    fn advance(&mut self, now: Instant, presented: u64) {
+        loop {
+            match self.gate {
+                Gate::Until(t) if now < t => return,
+                Gate::Frames(n) if presented < n => return,
+                Gate::Frames(n) => tracing::info!(frames = n, presented, "BAREMETAL_KEYS_FILE: frames reached"),
+                Gate::Open | Gate::Until(_) => {}
+            }
+            self.gate = Gate::Open;
+            let Some(step) = self.queue.pop_front() else { return };
+            match step {
+                KeyStep::Hold(vk, how_long) => {
+                    tracing::info!(vk, ms = how_long.as_millis() as u64, "live key (BAREMETAL_KEYS_FILE)");
+                    self.pressed.push((now + how_long, vk));
+                }
+                KeyStep::Wait(how_long) => self.gate = Gate::Until(now + how_long),
+                KeyStep::WaitFrames(n) if presented < n => {
+                    tracing::info!(frames = n, presented, "BAREMETAL_KEYS_FILE: waiting for presented frames");
+                    self.gate = Gate::Frames(n);
+                }
+                KeyStep::WaitFrames(_) => {}
+            }
+        }
+    }
+
+    fn poll(&mut self) {
         use std::io::{Read, Seek, SeekFrom};
         let Ok(mut file) = std::fs::File::open(&self.path) else { return };
         let len = file.metadata().map_or(0, |m| m.len());
         if len < self.read {
-            // Truncated or replaced: start over from its start.
+            // Truncated or replaced: start over from its start, with nothing queued.
             self.read = 0;
+            self.lines = 0;
+            self.queue.clear();
+            self.gate = Gate::Open;
         }
         if len == self.read || file.seek(SeekFrom::Start(self.read)).is_err() {
             return;
@@ -814,14 +946,11 @@ impl LiveKeys {
         // Only complete lines; a line still being written is read next time.
         let Some(end) = text.rfind('\n') else { return };
         self.read += end as u64 + 1;
-        for line in text[..end].lines() {
-            match key_named(line) {
-                Some(vk) => {
-                    tracing::info!(key = line.trim(), "live key (BAREMETAL_KEYS_FILE)");
-                    self.pressed.push((now + HELD, vk));
-                }
-                None if !line.trim().is_empty() => tracing::warn!(line, "BAREMETAL_KEYS_FILE: not a key name"),
-                None => {}
+        for line in text[..end].split('\n') {
+            self.lines += 1;
+            match key_step(line) {
+                Ok(step) => self.queue.extend(step),
+                Err(e) => tracing::warn!("BAREMETAL_KEYS_FILE: line {}: {e}; skipped", self.lines),
             }
         }
     }
@@ -1974,21 +2103,141 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keys");
         std::fs::write(&path, "Enter\n").unwrap();
-        let mut live = LiveKeys::new(path.clone());
+        let mut live = LiveKeys::new(path.clone(), false);
         let t0 = Instant::now();
-        assert!(live.held(t0).is_empty(), "a line from before the run");
+        assert!(live.held(t0, 0).is_empty(), "a line from before the run");
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"Down\nnonsense\nEnt").unwrap();
-        assert!(live.held(t0 + Duration::from_millis(50)).is_empty(), "read again only after 100 ms");
+        assert!(live.held(t0 + Duration::from_millis(50), 0).is_empty(), "read again only after 100 ms");
         let t1 = t0 + Duration::from_millis(100);
-        assert_eq!(live.held(t1), [0x28]);
+        assert_eq!(live.held(t1, 0), [0x28]);
         f.write_all(b"er\n").unwrap();
         let t2 = t1 + Duration::from_millis(150);
-        assert_eq!(live.held(t2), [0x28, 0x0D]);
-        assert_eq!(live.held(t2 + Duration::from_millis(60)), [0x0D], "Down let go after 0.2 s");
-        assert!(live.held(t2 + Duration::from_millis(400)).is_empty());
+        assert_eq!(live.held(t2, 0), [0x28, 0x0D]);
+        assert_eq!(live.held(t2 + Duration::from_millis(60), 0), [0x0D], "Down let go after 0.2 s");
+        assert!(live.held(t2 + Duration::from_millis(400), 0).is_empty());
         assert_eq!(key_named(" q "), Some(b'Q'));
         assert_eq!(key_named("Escape"), None);
+    }
+
+    /// `BAREMETAL_KEYS_FILE` lines (#282): a bare key, `key:ms`, `wait:ms`,
+    /// `wait_frames:n`, comments; a bad line is an error naming its line.
+    #[test]
+    fn key_lines_parse_into_holds_and_waits() {
+        let ms = Duration::from_millis;
+        assert_eq!(key_step("W"), Ok(Some(KeyStep::Hold(b'W', HELD))));
+        assert_eq!(key_step(" w : 5000  # walk"), Ok(Some(KeyStep::Hold(b'W', ms(5000)))));
+        assert_eq!(key_step("Enter:300"), Ok(Some(KeyStep::Hold(0x0D, ms(300)))));
+        assert_eq!(key_step("wait:1000"), Ok(Some(KeyStep::Wait(ms(1000)))));
+        assert_eq!(key_step("wait:0"), Ok(Some(KeyStep::Wait(ms(0)))));
+        assert_eq!(key_step("wait_frames: 1100"), Ok(Some(KeyStep::WaitFrames(1100))));
+        assert_eq!(key_step("# only a comment"), Ok(None));
+        assert_eq!(key_step("  \r"), Ok(None));
+        for bad in ["W:0", "W:soon", "W:-1", "wait", "wait_frames", "wait_frames:x", "wait:1.5", "Escape", "Escape:100"] {
+            assert!(key_step(bad).is_err(), "{bad} parsed");
+        }
+        assert_eq!(
+            key_script("wait_frames:10\n# walk\nW:500\nL:300", 1),
+            Ok(vec![KeyStep::WaitFrames(10), KeyStep::Hold(b'W', ms(500)), KeyStep::Hold(b'L', ms(300))])
+        );
+        let e = key_script("wait_frames:10\nW:500\nW:0\nD", 1).unwrap_err();
+        assert!(e.starts_with("line 3:"), "{e}");
+    }
+
+    /// `wait_frames:n` holds back the lines after it until the title has
+    /// presented n frames, and the queue moves on the first call that sees n,
+    /// even between two reads of the file.
+    #[test]
+    fn a_frame_gate_holds_back_the_lines_after_it() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        std::fs::write(&path, "").unwrap();
+        let mut live = LiveKeys::new(path.clone(), false);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"wait_frames:100\nW:500\n").unwrap();
+        let t0 = Instant::now();
+        assert!(live.held(t0, 0).is_empty());
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(live.held(t1, 99).is_empty(), "one frame short");
+        let t2 = t1 + Duration::from_millis(10);
+        assert_eq!(live.held(t2, 100), [b'W'], "no file read due, the gate opens all the same");
+        assert_eq!(live.held(t2 + Duration::from_millis(499), 101), [b'W']);
+        assert!(live.held(t2 + Duration::from_millis(500), 102).is_empty(), "held 500 ms");
+        assert_eq!(live.gate, Gate::Open);
+    }
+
+    /// `key:ms` holds that long; `wait:ms` delays the lines after it from when
+    /// it is reached.
+    #[test]
+    fn a_long_hold_and_a_wall_clock_wait() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        let mut live = LiveKeys::new(path.clone(), false);
+        std::fs::File::create(&path).unwrap().write_all(b"W:5000\nwait:1000\nD\n").unwrap();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert_eq!(live.held(t0, 0), [b'W']);
+        assert_eq!(live.held(at(999), 0), [b'W'], "D waits 1 s");
+        assert_eq!(live.held(at(1000), 0), [b'W', b'D']);
+        assert_eq!(live.held(at(1200), 0), [b'W'], "a bare key is held 0.2 s");
+        assert_eq!(live.held(at(4999), 0), [b'W']);
+        assert!(live.held(at(5000), 0).is_empty(), "W let go after 5 s");
+    }
+
+    /// Key lines don't wait for each other: keys on consecutive lines are held
+    /// together (walk and turn), each for its own time.
+    #[test]
+    fn keys_on_consecutive_lines_are_held_together() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        let mut live = LiveKeys::new(path.clone(), false);
+        std::fs::File::create(&path).unwrap().write_all(b"W:1000\nL:300\n").unwrap();
+        let t0 = Instant::now();
+        assert_eq!(live.held(t0, 0), [b'W', b'L']);
+        assert_eq!(live.held(t0 + Duration::from_millis(300), 0), [b'W']);
+        assert!(live.held(t0 + Duration::from_millis(1000), 0).is_empty());
+    }
+
+    /// `BAREMETAL_KEYS_FILE_FROM_START`: the lines already in the file run as a
+    /// script, refused whole for one bad line; lines appended later still run.
+    #[test]
+    fn from_start_runs_the_lines_already_in_the_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        std::fs::write(&path, "wait_frames:5\n# walk\nW:400\n").unwrap();
+        let t0 = Instant::now();
+        assert!(LiveKeys::new(path.clone(), false).held(t0, 10).is_empty(), "skipped without the switch");
+        let mut live = LiveKeys::new(path.clone(), true);
+        assert!(live.held(t0, 4).is_empty());
+        assert_eq!(live.held(t0 + Duration::from_millis(10), 5), [b'W']);
+
+        std::fs::write(&path, "W:400\nW:0\n").unwrap();
+        let mut refused = LiveKeys::new(path.clone(), true);
+        assert!(refused.held(t0, 0).is_empty(), "one bad line refuses the script");
+        assert!(refused.queue.is_empty());
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"D\n").unwrap();
+        assert_eq!(refused.held(t0 + Duration::from_millis(100), 0), [b'D'], "appended lines still run");
+    }
+
+    /// A truncated or replaced file starts over from its start, with nothing
+    /// queued and no wait.
+    #[test]
+    fn a_truncated_file_clears_the_queue_and_the_wait() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        let mut live = LiveKeys::new(path.clone(), false);
+        std::fs::File::create(&path).unwrap().write_all(b"wait_frames:1000\nW\n").unwrap();
+        let t0 = Instant::now();
+        assert!(live.held(t0, 0).is_empty());
+        assert_eq!(live.gate, Gate::Frames(1000));
+        std::fs::write(&path, "D\n").unwrap();
+        assert_eq!(live.held(t0 + Duration::from_millis(100), 0), [b'D']);
+        assert_eq!(live.gate, Gate::Open);
+        assert!(live.held(t0 + Duration::from_millis(400), 1000).is_empty(), "W went with the old file");
     }
     use baremetal_pe::ImportSymbol;
 

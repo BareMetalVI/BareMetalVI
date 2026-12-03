@@ -128,7 +128,9 @@ super::switches! {
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
-        "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+        "File path: key lines appended while the title runs (key 0.2 s, key:ms, wait:ms, wait_frames:n) (#282)";
+    KEYS_FILE_FROM_START: Bool = "off", Hle, Diagnostic, Number,
+        "#282: also runs the lines already in the keys file at start, so a script can be written before the run", requires KEYS_FILE;
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
     MOUSE_LOOK: Bool = "on", Hle, Stable, Number,

@@ -39,6 +39,8 @@ A comma-separated list of `<seconds>:<key>` presses. Key names: a letter, a digi
 
 To drive a headless run step by step instead, set `BAREMETAL_KEYS_FILE=<a file outside the repo>` and append one key name per line while it runs (`echo Enter >> <file>`), after checking each screen with an image dump (`BAREMETAL_TRACE_TARGETS=1 BAREMETAL_DUMP_TARGETS=<dir>,30,15`).
 
+For a movement repro with nobody at the keyboard, write the steps to that file before the run and add `BAREMETAL_KEYS_FILE_FROM_START=1`: `wait_frames:<n>` (wait until the title has presented n frames; take n from an earlier run's log), `wait:<ms>`, `W:<ms>` (hold a key that long; `I` `J` `K` `L` turn the camera). Key lines start together; put `wait` between them to sequence. Full syntax: [`docs/switches/BAREMETAL_KEYS_FILE.md`](../../../docs/switches/BAREMETAL_KEYS_FILE.md).
+
 The game saves setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once setup has been completed, later runs skip it and go straight to loading the story. Delete that folder to see the setup screens again.
 
 ## Reading the log
