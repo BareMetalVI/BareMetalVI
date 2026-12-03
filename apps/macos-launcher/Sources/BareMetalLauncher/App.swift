@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, builds, switches, storage, runs
+    case general, builds, switches, storage, saves, runs
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -12,6 +12,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .builds: "Builds"
         case .switches: "Switches"
         case .storage: "Saves and cache"
+        case .saves: "Saves"
         case .runs: "Runs"
         }
     }
@@ -21,6 +22,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .builds: "hammer"
         case .switches: "switch.2"
         case .storage: "externaldrive"
+        case .saves: "folder"
         case .runs: "clock.arrow.circlepath"
         }
     }
@@ -45,6 +47,7 @@ final class AppModel {
     }
     /// The open Settings page; nil when the sheet is closed.
     var settingsPage: SettingsPage?
+    var saveMessage: String?
     var switches: [SwitchInfo] = []
     var art = GameArt.empty
 
@@ -245,13 +248,34 @@ final class AppModel {
         return nil
     }
 
+    func selectSaveDirectory(_ folder: URL) {
+        guard !runner.isActive, let gameFolder = settings.gameFolder else { return }
+        saveMessage = SaveDirectory.problem(at: folder, gameFolder: gameFolder)
+        if saveMessage == nil {
+            settings.data.saveDirectory = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+    }
+
+    func useUsualSaveDirectory() {
+        guard !runner.isActive else { return }
+        settings.data.saveDirectory = nil
+        saveMessage = nil
+    }
+
     func launch() {
-        guard !needsGameFolder else { return }
+        guard !needsGameFolder, !runner.isActive else { return }
         if firstRunDemo {
             demoSetupComplete = true
             return
         }
         guard launchProblem == nil, let build = selectedBuild, let folder = settings.gameFolder else { return }
+        if let save = settings.selectedSaveDirectory,
+           let problem = SaveDirectory.problem(at: save, gameFolder: folder) {
+            saveMessage = problem
+            settingsPage = .saves
+            return
+        }
+        saveMessage = nil
         let data = settings.data
         // The window mode lives in the runtime's own settings, which run-native.sh reads.
         let runtimeSettings = Shell.runtimeSettingsDirectory
@@ -262,7 +286,7 @@ final class AppModel {
             switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
-            dataDirectory: data.dataDirectory.map { URL(fileURLWithPath: $0) },
+            dataDirectory: settings.launchDataDirectory,
             cacheDirectory: data.cacheDirectory.map { URL(fileURLWithPath: $0) }), store: settings)
     }
 
@@ -317,6 +341,8 @@ struct LauncherApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { model.settingsPage = .general }
                     .keyboardShortcut(",")
+                    .disabled(model.needsGameFolder)
+                Button("Saves…") { model.settingsPage = .saves }
                     .disabled(model.needsGameFolder)
             }
         }
@@ -462,6 +488,7 @@ struct SettingsSheet: View {
                     case .builds: BuildsView()
                     case .switches: SwitchesView()
                     case .storage: StorageView()
+                    case .saves: SavesView()
                     case .runs: RunsView()
                     }
                 }

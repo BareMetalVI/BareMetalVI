@@ -37,6 +37,8 @@ The backdrop uses `xbs_splash.png` from your game folder by default (falling bac
 - **Saves and cache**: the saves folder (`BAREMETAL_DATA_DIR`) and shader cache folder (`BAREMETAL_CACHE_DIR`), their sizes, **Warm the shader cache** (`baremetal translate --cache <game folder>`), cleaning the shader cache, and the size and cleaning of macOS's own GPU archive.
 - **Runs**: every run started from the launcher with its build, switches, exit code, `run-summary.sh`, screenshots and the tester report.
 
+To load an existing BareMetalVI save, click **Saves** between **Runs** and **Settings**. Choose the data folder that contains the game's title ID folder, such as a copy of a bench profile's `data.clean` folder. Click **Done**, then **Play**. The game reads and updates that folder until you select **Use Usual Save Folder**.
+
 The Wine route is not offered: the game no longer runs under Wine (`tools/macos/test-wine.sh` only runs the Windows tests).
 
 ## Where it keeps things
@@ -45,4 +47,4 @@ The Wine route is not offered: the game no longer runs under Wine (`tools/macos/
 
 ## Test hooks
 
-`--theme <neonSunset|oceanDrive|midnightChrome>`, `--page <general|builds|switches|storage|runs>` (opens Settings on that page) and `--appearance <dark|light|system>` set the look for screenshots. `--autoplay <seconds>` presses Play when the launcher is ready and Stop after that many seconds, through the same calls as the buttons.
+`--theme <neonSunset|oceanDrive|midnightChrome>`, `--page <general|builds|switches|storage|saves|runs>` (opens Settings on that page) and `--appearance <dark|light|system>` set the look for screenshots. `--autoplay <seconds>` presses Play when the launcher is ready and Stop after that many seconds, through the same calls as the buttons.

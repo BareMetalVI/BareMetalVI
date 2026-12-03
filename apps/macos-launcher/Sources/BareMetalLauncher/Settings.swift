@@ -82,6 +82,7 @@ struct SettingsData: Codable {
     var captureEvery = 15
     var buildJobs = 6
     var dataDirectory: String?
+    var saveDirectory: String?
     var cacheDirectory: String?
     /// The chosen preset's id, or "custom" once a setting or switch is changed by hand.
     var presetID = "play"
@@ -124,6 +125,7 @@ struct SettingsData: Codable {
         captureEvery = try c.decodeIfPresent(Int.self, forKey: .captureEvery) ?? d.captureEvery
         buildJobs = try c.decodeIfPresent(Int.self, forKey: .buildJobs) ?? d.buildJobs
         dataDirectory = try c.decodeIfPresent(String.self, forKey: .dataDirectory)
+        saveDirectory = try c.decodeIfPresent(String.self, forKey: .saveDirectory)
         cacheDirectory = try c.decodeIfPresent(String.self, forKey: .cacheDirectory)
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? d.presetID
         switchValues = try c.decodeIfPresent([String: String].self, forKey: .switchValues) ?? [:]
@@ -213,6 +215,8 @@ final class SettingsStore {
     var gameFolder: URL? { data.gameFolder.map { URL(fileURLWithPath: $0) } }
     var cacheDirectory: URL { data.cacheDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultCacheDirectory }
     var dataDirectory: URL { data.dataDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultDataDirectory }
+    var selectedSaveDirectory: URL? { data.saveDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+    var launchDataDirectory: URL? { selectedSaveDirectory ?? data.dataDirectory.map { URL(fileURLWithPath: $0) } }
 
     var shippedPresets: [LauncherPreset] = []
 
