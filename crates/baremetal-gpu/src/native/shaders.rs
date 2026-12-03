@@ -10,8 +10,8 @@
 //! themselves (the pool-offset contract). What a translated shader needs
 //! from the host that this one does not give yet, and is refused for: buffer views read from the
 //! heap by index, and the write marks and view addresses of the shadow-copy design. Graphics
-//! pipelines are given the page table as compute ones are, for the vertex and the pixel stage
-//! ([`gfx_page_table`]). See docs/metal-backend.md.
+//! pipelines are given the page table as compute ones are, for the vertex and the pixel stage.
+//! See docs/metal-backend.md.
 
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
@@ -270,33 +270,13 @@ pub fn integer_targets(color: &[Format]) -> u8 {
     color.iter().enumerate().filter(|(n, f)| *n < 8 && f.is_integer()).fold(0, |m, (n, _)| m | 1 << n)
 }
 
-/// Whether a described graphics pipeline whose vertex or pixel shader reads title memory at
-/// computed addresses is given the page table (as compute, mesh and guessed pipelines always
-/// are). `BAREMETAL_GFX_PAGE_TABLE=0` refuses such a pipeline as before; for comparing pictures.
-pub fn gfx_page_table() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_GFX_PAGE_TABLE").as_deref() != Ok("0"))
-}
-
-/// Whether a described pipeline's rectangle list with stage-in vertex attributes is drawn (as
-/// strips, [`state::rect_strip`]). `BAREMETAL_RECT_STAGE_IN=0` refuses it as before; for comparing
-/// pictures.
-pub fn rect_stage_in() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_RECT_STAGE_IN").as_deref() != Ok("0"))
-}
-
-/// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
-/// give the page table (compute, mesh and guessed graphics shaders, and described graphics
-/// shaders unless [`gfx_page_table`] is off). A shader that indexes the resource
+/// What the host cannot give a translated shader (the reason is the refusal's). Every pipeline
+/// is given the page table. A shader that indexes the resource
 /// heap itself is not refused here: the bound heaps are at the converter's heap slots for every
 /// stage (`bind_root_render`, `bind_root` in `baremetal-metal`).
-pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
+pub fn unsupported(shader: &HostShader) -> Option<&'static str> {
     if shader.memory_writes {
         return Some("marks the pages it writes (translated without zero_copy_memory)");
-    }
-    if shader.memory && !memory {
-        return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
     // words, which it binds (`Binding::atomic_locks`) when the locks are on.
@@ -307,9 +287,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
 }
 
 /// Why a vertex shader and pixel shader cannot be a pipeline of the host, if they cannot.
-fn refusal(vs: &HostShader, ps: Option<&HostShader>, memory: bool) -> Option<&'static str> {
+fn refusal(vs: &HostShader, ps: Option<&HostShader>) -> Option<&'static str> {
     for s in [Some(vs), ps].into_iter().flatten() {
-        if let Some(why) = unsupported(s, memory) {
+        if let Some(why) = unsupported(s) {
             return Some(why);
         }
     }
@@ -334,14 +314,6 @@ pub fn threads_of(dxil: &[u8]) -> Option<[usize; 3]> {
 /// (`baremetal_shader::emit::mesh_footprint`, checked against Metal's own count).
 pub(crate) fn metal_mesh_bytes(dxil: &[u8]) -> Option<u32> {
     baremetal_shader::emit::metal_mesh_bytes(dxil)
-}
-
-/// Whether a mesh program over Metal's output limit is made to fit (`translate_fitted`: its
-/// outputs reordered, then drawn in passes). `BAREMETAL_MESH_FIT=0` leaves it as linked, so it is
-/// refused as before; for comparing pictures.
-pub fn mesh_fit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_MESH_FIT").as_deref() != Ok("0"))
 }
 
 /// Default on for the native Metal host. The override only bypasses this
@@ -494,7 +466,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
         // Shaders indexing the heap themselves run: the heaps are bound for compute as for render
         // (`heap_tests::a_compute_shader_loads_a_texture_by_heap_index`).
-        if let Some(why) = unsupported(shader, true) {
+        if let Some(why) = unsupported(shader) {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused(why::UNSUPPORTED);
         }
@@ -552,7 +524,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .into_iter()
             .filter(|entry| {
                 let PrewarmComputeShader { name, source, shader } = entry;
-                if unsupported(shader, true).is_some() {
+                if unsupported(shader).is_some() {
                     return false;
                 }
                 let key = compute_key(shader);
@@ -619,7 +591,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if std::iter::once(&vs).chain(more).any(|pass| self.refuse_mesh(pass, name)) {
             return Pipe::MeshRefused(MeshRefusal::OverLimit);
         }
-        if let Some(why) = refusal(vs, ps, graphics.is_guessed() || vs.stage == baremetal_shader::HwStage::Ms || gfx_page_table()) {
+        if let Some(why) = refusal(vs, ps) {
             self.shaders.refuse(name, why.into());
             return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused(why::UNSUPPORTED) };
         }
@@ -681,10 +653,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return failed(why::STATE);
             };
             rect_strip = !g.is_guessed() && state::rect_strip(&reads);
-            if rect_strip && !rect_stage_in() {
-                self.shaders.refuse(name, "translation: rectangle output expansion of stage-in vertex attributes is not supported (BAREMETAL_RECT_STAGE_IN=0)".into());
-                return failed(why::STATE);
-            }
             // A rectangle is an instance of the strip, so nothing else can step by instance.
             if rect_strip && g.inputs().iter().any(|e| e.per_instance) {
                 self.shaders.refuse(name, "a rectangle list with per-instance vertex attributes".into());
@@ -805,11 +773,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && let Some(bytes) = metal_mesh_bytes(&shader.dxil)
             && bytes > baremetal_shader::emit::METAL_MESH_OUTPUT_BYTES
         {
-            // What is left after `translate_fitted`: outputs too large for its passes, the
-            // fitting switched off, or a guessed pipeline's mesh-style vertex program.
+            // What is left after `translate_fitted`: outputs too large for its passes, or a
+            // guessed pipeline's mesh-style vertex program.
             self.shaders.refuse(name, format!(
-                "mesh outputs {bytes} bytes exceed Metal's 32,768-byte limit{} (BAREMETAL_MESH_OVER_LIMIT=1 bypasses this guard)",
-                if mesh_fit() { "" } else { " and BAREMETAL_MESH_FIT=0 leaves them as they are" }
+                "mesh outputs {bytes} bytes exceed Metal's 32,768-byte limit (BAREMETAL_MESH_OVER_LIMIT=1 bypasses this guard)"
             ));
             return true;
         }

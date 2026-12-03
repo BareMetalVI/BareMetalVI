@@ -363,30 +363,19 @@ pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
     (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()))
 }
 
-/// The mesh and pixel containers linked, the mesh program made to fit Metal's limit if `fit`.
+/// The mesh and pixel containers linked, the mesh program made to fit Metal's limit.
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linked, String> {
-    link_fitted(mesh, pixel, fit, linked_options(pixel)).map(Linked::from_fitted)
+pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>) -> Result<Linked, String> {
+    link_fitted(mesh, pixel, linked_options(pixel)).map(Linked::from_fitted)
 }
 
 #[cfg(target_os = "macos")]
 fn link_fitted(
     mesh: &[u8],
     pixel: Option<&[u8]>,
-    fit: bool,
     options: baremetal_shader::emit::Options,
 ) -> Result<baremetal_shader::emit::FittedMesh, String> {
-    use baremetal_shader::emit;
-    let made = if fit {
-        emit::translate_fitted(mesh, pixel, options)
-    } else {
-        emit::translate_linked(mesh, pixel, options).map(|(mesh, pixel)| emit::FittedMesh {
-            passes: vec![mesh],
-            pixel,
-            fit: emit::Fitted::AsLinked,
-        })
-    };
-    made.map_err(|e| e.to_string())
+    baremetal_shader::emit::translate_fitted(mesh, pixel, options).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -401,14 +390,16 @@ impl Linked {
 }
 
 #[cfg(target_os = "macos")]
-fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
+pub(crate) fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
     let options = crate::native::shaders::options();
     pixel.map_or(options, |pixel| crate::native::exposure::configure(pixel, options))
 }
 
 #[cfg(target_os = "macos")]
-fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> String {
-    format!("{options:?};fit={fit}")
+fn linked_settings(options: &baremetal_shader::emit::Options) -> String {
+    // `fit=true` stays in the key, so the linked cache entries kept before the fitting switch
+    // was removed are still found.
+    format!("{options:?};fit=true")
 }
 
 /// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
@@ -416,10 +407,9 @@ fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> Stri
 #[cfg(target_os = "macos")]
 pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
     let options = linked_options(pixel);
-    let fit = crate::native::shaders::mesh_fit();
-    let settings = linked_settings(&options, fit);
+    let settings = linked_settings(&options);
     let cached = crate::linked_cache::present(mesh, pixel, &settings);
-    let made = crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options));
+    let made = crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, options));
     (cached, made.is_ok())
 }
 
@@ -457,14 +447,13 @@ impl Shader {
             Ok(ps) => ps,
             Err(_) => return false,
         };
-        let settings = linked_settings(&linked_options(ps.as_deref()), crate::native::shaders::mesh_fit());
+        let settings = linked_settings(&linked_options(ps.as_deref()));
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
 
     /// Link before conversion, with the native page-table layout and wave32 host options, and
-    /// make the mesh program fit Metal's mesh output limit (`translate_fitted`; with
-    /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
-    /// persisted on disk through [`crate::linked_cache`].
+    /// make the mesh program fit Metal's mesh output limit (`translate_fitted`). Kept in memory
+    /// per `(mesh, pixel)` pair and persisted on disk through [`crate::linked_cache`].
     pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
         let key = self.linked_key(pixel);
         let slot = Arc::clone(
@@ -478,15 +467,14 @@ impl Shader {
             let mesh = self.container_again()?;
             let ps = pixel.map(Shader::container_again).transpose()?;
             let options = linked_options(ps.as_deref());
-            let fit = crate::native::shaders::mesh_fit();
-            let settings = linked_settings(&options, fit);
+            let settings = linked_settings(&options);
             crate::native::shaders::keep(&mesh);
             if let Some(ps_bytes) = ps.as_deref() {
                 crate::native::shaders::keep(ps_bytes);
             }
             crate::native::shaders::keep_pair(&mesh, ps.as_deref());
             let fitted = crate::linked_cache::get_or_translate(&mesh, ps.as_deref(), &settings, || {
-                link_fitted(&mesh, ps.as_deref(), fit, options)
+                link_fitted(&mesh, ps.as_deref(), options)
             })?;
             let linked = Linked::from_fitted(fitted);
             use baremetal_shader::emit::Fitted;

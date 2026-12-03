@@ -1287,11 +1287,11 @@ mod over_limit {
         Ok((bytes, pso.mesh_passes()))
     }
 
-    /// The grid pair of `rows` parameter rows declared with `max_vertices` vertices, linked (and
-    /// fitted, if `fit`) as the host links a pipeline's mesh and pixel programs.
-    fn linked(rows: u8, split: bool, max_vertices: u16, fit: bool) -> crate::pipeline::Linked {
+    /// The grid pair of `rows` parameter rows declared with `max_vertices` vertices, linked and
+    /// fitted as the host links a pipeline's mesh and pixel programs.
+    fn linked(rows: u8, split: bool, max_vertices: u16) -> crate::pipeline::Linked {
         let (ms, ps) = synthetic::grid_pair(rows, split, max_vertices);
-        crate::pipeline::link(&ms, Some(&ps), fit).unwrap()
+        crate::pipeline::link(&ms, Some(&ps)).unwrap()
     }
 
     fn picture(t: &mut Title<Metal>, l: &crate::pipeline::Linked) -> (Vec<u8>, usize) {
@@ -1317,7 +1317,7 @@ mod over_limit {
     /// The reference: the program declared with the 64 vertices it stores fits as linked, and
     /// draws its grid (four of the seven columns of cells, all seven rows).
     fn reference(t: &mut Title<Metal>, rows: u8, split: bool) -> Vec<u8> {
-        let l = linked(rows, split, 64, true);
+        let l = linked(rows, split, 64);
         assert_eq!(l.fit, Fitted::AsLinked);
         let (bytes, passes) = picture(t, &l);
         assert_eq!(passes, 1);
@@ -1336,7 +1336,7 @@ mod over_limit {
     fn reordered_outputs_draw_what_the_declared_order_draws() {
         let Some(mut t) = title() else { return };
         let expected = reference(&mut t, 11, true);
-        let l = linked(11, true, 128, true);
+        let l = linked(11, true, 128);
         assert_eq!(l.fit, Fitted::Reordered { from: 35_840, bytes: 24_576 });
         let (bytes, passes) = picture(&mut t, &l);
         assert_eq!(passes, 1);
@@ -1353,7 +1353,7 @@ mod over_limit {
         let Some(mut t) = title() else { return };
         for split in [false, true] {
             let expected = reference(&mut t, 16, split);
-            let l = linked(16, split, 128, true);
+            let l = linked(16, split, 128);
             assert!(matches!(l.fit, Fitted::Split { excluded: 8, bytes: 32_640, .. }), "{:?}", l.fit);
             assert_eq!(l.passes.len(), 4);
             for pass in &l.passes {
@@ -1382,25 +1382,23 @@ mod over_limit {
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
     }
 
-    /// With the fitting off (`BAREMETAL_MESH_FIT=0`) such a program is left as linked and refused
-    /// with its size, as before; so is a program whose outputs are too large even for passes.
+    /// A program whose outputs are too large even for passes is refused with its size.
     #[test]
     fn a_program_that_is_not_fitted_is_refused_with_its_size() {
         let Some(mut t) = title() else { return };
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
-        for (rows, fit, bytes) in [(16, false, 128 * 272), (22, true, 128 * 368)] {
-            let l = linked(rows, false, 128, fit);
-            assert_eq!(l.passes.len(), 1);
-            assert_eq!(metal_mesh_bytes(&l.passes[0].dxil), Some(bytes));
-            assert_eq!(l.fit, if fit { Fitted::TooLarge { from: bytes, bytes } } else { Fitted::AsLinked });
-            let pipe = t.render_pipe(&l.passes[0], l.pixel.as_deref(), &state, &format!("mesh of {rows} rows"));
-            assert!(matches!(pipe, Pipe::MeshRefused(MeshRefusal::OverLimit)));
-            assert!(
-                t.shaders.refused.iter().any(|(why, _)| why.contains(&format!("mesh of {rows} rows: mesh outputs {bytes} bytes exceed"))),
-                "{:?}",
-                t.shaders.refused
-            );
-        }
+        let (rows, bytes) = (22, 128 * 368);
+        let l = linked(rows, false, 128);
+        assert_eq!(l.passes.len(), 1);
+        assert_eq!(metal_mesh_bytes(&l.passes[0].dxil), Some(bytes));
+        assert_eq!(l.fit, Fitted::TooLarge { from: bytes, bytes });
+        let pipe = t.render_pipe(&l.passes[0], l.pixel.as_deref(), &state, &format!("mesh of {rows} rows"));
+        assert!(matches!(pipe, Pipe::MeshRefused(MeshRefusal::OverLimit)));
+        assert!(
+            t.shaders.refused.iter().any(|(why, _)| why.contains(&format!("mesh of {rows} rows: mesh outputs {bytes} bytes exceed"))),
+            "{:?}",
+            t.shaders.refused
+        );
     }
 
     /// A mesh program's linked translation is kept per pixel partner: what it keeps of its
@@ -1414,7 +1412,7 @@ mod over_limit {
         let keys = [link_key(&ms, Some(&all)), link_key(&ms, Some(&few)), link_key(&ms, None)];
         assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
         assert_eq!(link_key(&ms, Some(&all)), keys[0]);
-        let (with_all, with_few) = (link(&ms, Some(&all), true).unwrap(), link(&ms, Some(&few), true).unwrap());
+        let (with_all, with_few) = (link(&ms, Some(&all)).unwrap(), link(&ms, Some(&few)).unwrap());
         assert_eq!((with_all.passes.len(), with_few.passes.len()), (4, 1));
         assert_eq!(with_few.fit, Fitted::AsLinked);
         assert_ne!(with_all.passes[0].dxil, with_few.passes[0].dxil);
@@ -1429,7 +1427,7 @@ mod over_limit {
     #[test]
     fn a_pipeline_of_passes_is_kept_by_all_its_passes() {
         let Some(mut t) = title() else { return };
-        let l = linked(16, false, 128, true);
+        let l = linked(16, false, 128);
         let passes: Vec<&HostShader> = l.passes.iter().map(|p| &**p).collect();
         let ps = l.pixel.as_deref().unwrap();
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
@@ -1743,16 +1741,21 @@ mod title_pairs {
                     None => continue,
                 },
             };
-            let as_linked = crate::pipeline::link(&ms, ps.as_deref(), false).unwrap();
-            let from = metal_mesh_bytes(&as_linked.passes[0].dxil).unwrap();
-            let fitted = crate::pipeline::link(&ms, ps.as_deref(), true).unwrap();
+            let (as_linked, _) = baremetal_shader::emit::translate_linked(
+                &ms,
+                ps.as_deref(),
+                crate::pipeline::linked_options(ps.as_deref()),
+            )
+            .unwrap();
+            let from = metal_mesh_bytes(&as_linked.dxil).unwrap();
+            let fitted = crate::pipeline::link(&ms, ps.as_deref()).unwrap();
             assert_eq!(
                 from > METAL_MESH_OUTPUT_BYTES,
                 fitted.fit != Fitted::AsLinked,
                 "{mesh} {pixel}: {from} bytes, {:?}",
                 fitted.fit
             );
-            let clip = clip_channels(&as_linked.passes[0].dxil);
+            let clip = clip_channels(&as_linked.dxil);
             for pass in &fitted.passes {
                 let bytes = metal_mesh_bytes(&pass.dxil).unwrap();
                 assert!(

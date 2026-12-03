@@ -444,8 +444,7 @@ A described vertex or pixel shader that reads title memory at an address it comp
 pipeline"): only compute, mesh and guessed pipelines were given the table. The draw path
 already binds it for either stage of any translated pipeline (`NativeHost::prepare`:
 `memory_args` for the vertex stage's argument block and again for the pixel stage's, the
-table's buffer kept with the submission's `Prep`), so the refusal is lifted
-(`shaders::gfx_page_table`). Tests: `native::tests::addr_tests::described_vertex_and_pixel_shaders_read_the_pool`
+table's buffer kept with the submission's `Prep`), so the refusal is lifted. Tests: `native::tests::addr_tests::described_vertex_and_pixel_shaders_read_the_pool`
 (both stages, and again after a remap) and
 `a_page_table_lasts_until_the_gpu_ran_the_draw_submitted_with_it`
 (`synthetic::memory_pair`).
