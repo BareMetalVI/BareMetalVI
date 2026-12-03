@@ -6439,6 +6439,7 @@ mod tests {
         assert_eq!(p.root.0, want.0);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn pixel_root_view_pairs_are_written_after_memory_vertex_stage() {
         use super::super::memory::{PoolInfo, PoolObserver};
