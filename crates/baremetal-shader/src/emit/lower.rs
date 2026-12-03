@@ -30,6 +30,17 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 type HashMap<K, V> = Map<K, V>;
 type HashSet<K> = Set<K>;
 
+#[derive(Default)]
+struct HostWaveProof {
+    lane_indices: Set<Value>,
+    masks: Map<(Value, Option<Value>), HostMaskProof>,
+}
+
+enum HostMaskProof {
+    Checking,
+    Checked(bool),
+}
+
 mod bvh;
 mod lds_prefix;
 mod halves;
@@ -6123,7 +6134,7 @@ impl<'a> Lower<'a> {
             // `s_bitset0(mask, s_ff1(mask))`, uniform all-0/all-1 masks).
             Atom::Opaque(v) if self.mask_data == MaskData::Host => {
                 let hi_val = self.pair_high(v);
-                if !self.is_host_wave_mask(v, hi_val, &mut Set::default()) {
+                if !self.is_host_wave_mask(v, hi_val, &mut HostWaveProof::default()) {
                     return Err("an opaque lane mask");
                 }
                 let lo = self.get(v)?;
@@ -6393,8 +6404,8 @@ impl<'a> Lower<'a> {
 
     /// Whether scalar `v` is a host-wave lane index (`s_ff1` or `W - 1 - s_flbit`
     /// of a host-wave mask).
-    fn is_host_lane_index(&self, v: Value, visited: &mut Set<Value>) -> bool {
-        if !visited.insert(v) {
+    fn is_host_lane_index(&self, v: Value, visited: &mut HostWaveProof) -> bool {
+        if !visited.lane_indices.insert(v) {
             return false;
         }
         let Some(def) = self.def_inst(v) else {
@@ -6404,7 +6415,7 @@ impl<'a> Lower<'a> {
             return false;
         };
         let wave64 = self.x.native.wave64;
-        let mask_arg = |op: Operand, wide: bool, visited: &mut Set<Value>| -> bool {
+        let mask_arg = |op: Operand, wide: bool, visited: &mut HostWaveProof| -> bool {
             let Operand::Scalar { code, .. } = op else {
                 return false;
             };
@@ -6424,7 +6435,7 @@ impl<'a> Lower<'a> {
             };
             self.is_host_wave_mask(lo, hi, visited)
         };
-        let flbit_of = |op: Operand, visited: &mut Set<Value>| -> bool {
+        let flbit_of = |op: Operand, visited: &mut HostWaveProof| -> bool {
             let Operand::Scalar { code, .. } = op else {
                 return false;
             };
@@ -6508,14 +6519,27 @@ impl<'a> Lower<'a> {
     /// Whether `(lo, hi)` is a host-wave-safe lane mask in `MaskData::Host`
     /// (produces the right per-lane boolean via `lane_bit` on both 32-lane and
     /// 64-lane host waves, without depending on console-wave64 lane layout).
-    fn is_host_wave_mask(&self, lo: Value, hi: Option<Value>, visited: &mut Set<Value>) -> bool {
-        let wave64 = self.x.native.wave64;
-        if wave64 && hi.is_none() {
+    fn is_host_wave_mask(&self, lo: Value, hi: Option<Value>, visited: &mut HostWaveProof) -> bool {
+        if self.x.native.wave64 && hi.is_none() {
             return false;
         }
-        if !visited.insert(lo) {
-            return true;
+        // The high word can differ even when the low SSA value is shared (#528).
+        let pair = (lo, hi);
+        if let Some(state) = visited.masks.get(&pair) {
+            return match state {
+                // A phi must still have an input outside the active cycle.
+                HostMaskProof::Checking => true,
+                HostMaskProof::Checked(valid) => *valid,
+            };
         }
+        visited.masks.insert(pair, HostMaskProof::Checking);
+        let valid = self.prove_host_wave_mask(lo, hi, visited);
+        visited.masks.insert(pair, HostMaskProof::Checked(valid));
+        valid
+    }
+
+    fn prove_host_wave_mask(&self, lo: Value, hi: Option<Value>, visited: &mut HostWaveProof) -> bool {
+        let wave64 = self.x.native.wave64;
         if self.x.st.masks.contains_key(&lo) {
             return !wave64 || hi.is_some_and(|h| self.x.st.highs.get(&h) == Some(&lo));
         }
@@ -6534,7 +6558,7 @@ impl<'a> Lower<'a> {
             let mut non_cycle = false;
             for (k, &alo) in lo_phi.args.iter().enumerate() {
                 let ahi = hi_phi.map(|hp| hp.args[k]);
-                if !visited.contains(&alo) {
+                if !matches!(visited.masks.get(&(alo, ahi)), Some(HostMaskProof::Checking)) {
                     non_cycle = true;
                 }
                 if !self.is_host_wave_mask(alo, ahi, visited) {
@@ -6552,7 +6576,7 @@ impl<'a> Lower<'a> {
             (Some(_), Some(hi_i)) => std::ptr::eq(lo_inst, hi_i),
             (Some(_), None) => false,
         };
-        let op_mask = |inst: &Inst, op: Operand, visited: &mut Set<Value>| -> bool {
+        let op_mask = |inst: &Inst, op: Operand, visited: &mut HostWaveProof| -> bool {
             if let Some(k) = scalar_constant(op) {
                 if k == 0 || k == u32::MAX {
                     return true;
@@ -6593,7 +6617,7 @@ impl<'a> Lower<'a> {
                     && code != NULL
                     && let Some(lv) = lo_inst.read(Reg::S(code))
                 {
-                    return self.is_host_lane_index(lv, &mut Set::default());
+                    return self.is_host_lane_index(lv, &mut HostWaveProof::default());
                 }
                 // No-op shift by 0 of a host-wave mask.
                 if s1.and_then(scalar_constant) == Some(0)
@@ -6617,7 +6641,7 @@ impl<'a> Lower<'a> {
                     return false;
                 };
                 return op_mask(lo_inst, d, visited)
-                    && self.is_host_lane_index(lv, &mut Set::default());
+                    && self.is_host_lane_index(lv, &mut HostWaveProof::default());
             }
             if name == (if wave64 { "s_ashr_i64" } else { "s_ashr_i32" }) {
                 let want = if wave64 { 63 } else { 31 };
@@ -6797,7 +6821,7 @@ impl<'a> Lower<'a> {
         }
         // Split 32-bit identical bitwise/move ops on matching halves of host masks.
         if lname == hname {
-            let pair_arg = |k: usize, visited: &mut Set<Value>| -> bool {
+            let pair_arg = |k: usize, visited: &mut HostWaveProof| -> bool {
                 let (Some(&la), Some(&ha)) = (lsrc.get(k), hsrc.get(k)) else {
                     return false;
                 };
@@ -6851,7 +6875,7 @@ impl<'a> Lower<'a> {
             "s_bitset0_b32" | "s_bitset0_b64" | "s_bitset1_b32" | "s_bitset1_b64" => {
                 // Only when toggling a host-wave lane index (e.g. `s_ff1`).
                 matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code != NULL
-                    && inst.read(Reg::S(code)).is_some_and(|v| self.is_host_lane_index(v, &mut Set::default())))
+                    && inst.read(Reg::S(code)).is_some_and(|v| self.is_host_lane_index(v, &mut HostWaveProof::default())))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let s0 = src.first().copied();
@@ -6897,10 +6921,10 @@ impl<'a> Lower<'a> {
     /// Whether a phi `v` (either dword in wave64) belongs to a host-wave mask.
     fn is_host_wave_mask_phi(&self, v: Value) -> bool {
         if !self.x.native.wave64 {
-            return self.is_host_wave_mask(v, None, &mut Set::default());
+            return self.is_host_wave_mask(v, None, &mut HostWaveProof::default());
         }
         if let Some(hi) = self.pair_high(v)
-            && self.is_host_wave_mask(v, Some(hi), &mut Set::default())
+            && self.is_host_wave_mask(v, Some(hi), &mut HostWaveProof::default())
         {
             return true;
         }
@@ -6913,7 +6937,7 @@ impl<'a> Lower<'a> {
                 .find(|q| q.reg == Reg::S(c - 1))
                 .map(|q| q.value)
         {
-            return self.is_host_wave_mask(lo, Some(v), &mut Set::default());
+            return self.is_host_wave_mask(lo, Some(v), &mut HostWaveProof::default());
         }
         false
     }
@@ -22961,6 +22985,18 @@ mod tests {
         lanes: u32,
         wave32_host: bool,
     ) -> Result<Lowered, crate::ShaderError> {
+        with_wave_parts(words, layout, used, wave64, lanes, wave32_host, lower)
+    }
+
+    fn with_wave_parts<T>(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        lanes: u32,
+        wave32_host: bool,
+        check: impl FnOnce(&Parts<'_>) -> Result<T, crate::ShaderError>,
+    ) -> Result<T, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -22980,7 +23016,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native).unwrap();
-        lower(&Parts {
+        check(&Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -23001,6 +23037,23 @@ mod tests {
             bvh_no_hit: false,
             view_marks: false,
         })
+    }
+
+    #[test]
+    fn wave64_mask_proof_checks_each_high_word_for_a_shared_low_word() {
+        let words = [0x7D8A_0480, S_ENDPGM]; // v_cmp_ne_u32 vcc, 0, v2
+        with_wave_parts(&words, vec![], vec![], true, 64, true, |parts| {
+            let (&hi, &lo) = parts.st.highs.iter().next().expect("a paired mask");
+            let bad = super::Map::default();
+            let lower = super::Lower::new(parts, &bad, false, false, None, false, false);
+            let mut visited = Default::default();
+            assert!(lower.is_host_wave_mask(lo, Some(hi), &mut visited));
+            assert!(!lower.is_host_wave_mask(lo, Some(lo), &mut visited));
+            assert!(!lower.is_host_wave_mask(lo, Some(lo), &mut visited));
+            assert!(lower.is_host_wave_mask(lo, Some(hi), &mut visited));
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.
