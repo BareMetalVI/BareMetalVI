@@ -6,7 +6,7 @@
 //! beside `containers` and `metal` so existing single-stage `translated` entries stay
 //! untouched while linked mesh pairs survive restarts and invalidate automatically
 //! whenever the translator, loop limit, translation switches, or this file's encoding
-//! changes.
+//! version changes.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -15,26 +15,18 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use baremetal_pipeline::{Cache, CacheKey, Converter};
+use baremetal_pipeline::{Cache, CacheKey, Converter, seal, unseal};
 use baremetal_shader::emit::{Fitted, FittedMesh, HostShader, StaticSampler, UserData};
 use baremetal_shader::{HwStage, RootType};
 
-const MAGIC: &[u8; 4] = b"VLK1";
-const REFUSED: &[u8; 4] = b"VLKE";
 const LAST_USED: &str = "last-used";
 const KEEP_BUILDS: usize = 3;
 const IN_USE: Duration = Duration::from_secs(60 * 60);
-const ENCODING: &[u8] = include_bytes!("linked_cache.rs");
-
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
+/// Encoding ID initialized with the checksum of this file at `ef37a6cc` to retain existing keys.
+/// Update it when the linked shader cache payload ceases to be compatible.
+const ENCODING_ID: [u8; 32] = [
+    0x51, 0xf0, 0x54, 0x8f, 0x78, 0xcd, 0xd2, 0xc7, 0x96, 0xc5, 0x2b, 0xe3, 0x7b, 0x88, 0x38, 0xe3,
+    0x6c, 0x9b, 0x11, 0xf7, 0x4e, 0x52, 0x74, 0xee, 0x28, 0xd5, 0x5d, 0x44, 0xec, 0x45, 0xe0, 0x08,
 ];
 
 static LINKED: OnceLock<Option<Cache>> = OnceLock::new();
@@ -71,17 +63,17 @@ fn build() -> &'static [u8; 32] {
     BUILD.get_or_init(|| {
         build_key(
             baremetal_shader::SOURCE_HASH,
-            ENCODING,
+            &ENCODING_ID,
             baremetal_shader::emit::loop_limit(),
             baremetal_shader::emit::translation_switches(),
         )
     })
 }
 
-fn build_key(translator: &str, encoding: &[u8], limit: u32, switches: &str) -> [u8; 32] {
+fn build_key(translator: &str, encoding: &[u8; 32], limit: u32, switches: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
-    h.update(blake3::hash(encoding).as_bytes());
+    h.update(encoding);
     h.update(&limit.to_le_bytes());
     h.update(switches.as_bytes());
     *h.finalize().as_bytes()
@@ -168,7 +160,7 @@ impl<F: Fn() -> Result<FittedMesh, String> + Send + Sync> Converter for LinkConv
     }
     fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        Ok(seal(encode(&(self.translate)())))
+        Ok(seal(&encode(&(self.translate)())))
     }
 }
 
@@ -236,14 +228,18 @@ fn prune_at(parent: &Path, current: &Path, keep: usize, now: SystemTime) {
     }
 }
 
-fn seal(encoding: Vec<u8>) -> Vec<u8> {
-    [blake3::hash(&encoding).as_bytes().as_slice(), &encoding].concat()
-}
-
-fn unseal(entry: &[u8]) -> Option<&[u8]> {
-    let (sum, encoding) = entry.split_at_checked(32)?;
-    (blake3::hash(encoding).as_bytes() == sum).then_some(encoding)
-}
+const MAGIC: &[u8; 4] = b"VLK1";
+const REFUSED: &[u8; 4] = b"VLKE";
+const STAGES: [HwStage; 8] = [
+    HwStage::Ls,
+    HwStage::Hs,
+    HwStage::Es,
+    HwStage::Gs,
+    HwStage::Vs,
+    HwStage::Ps,
+    HwStage::Ms,
+    HwStage::Cs,
+];
 
 fn root_code(r: RootType) -> u32 {
     match r {
@@ -524,6 +520,24 @@ fn decode(bytes: &[u8]) -> Option<Result<FittedMesh, String>> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn payload_codec_matches_encoding_id() {
+        crate::shader_cache::assert_payload_codec(
+            include_str!("linked_cache.rs"),
+            "223ac471f0cdf5a1bd2113df56491925e2d8a74dcd073af6dff92ac315c4d30b",
+        );
+    }
+
+    #[test]
+    fn linked_cache_key_matches_the_previous_encoding() {
+        let actual = build_key("test-translator", &ENCODING_ID, 0x1234, "debug=1\n");
+        let expected = "0797f7eee86d577d431f24fed9723e7a474c57febf4052fff3cc3d4c2e30feea";
+        assert_eq!(
+            blake3::Hash::from(actual),
+            blake3::Hash::from_hex(expected).unwrap()
+        );
+    }
 
     fn sample_shader(stage: HwStage, tag: &[u8]) -> HostShader {
         HostShader {
