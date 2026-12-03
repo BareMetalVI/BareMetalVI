@@ -5182,6 +5182,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.heap_all_writes = true;
                 }
             }
+                super::dispatch_trace::dispatch(
+                    &self.memory,
+                    self.submissions.get(),
+                    root,
+                    pso.binding.as_ref(),
+                    groups,
+                    p.heap.as_ref().or(heaps.0.as_ref()),
+                    &ranges[p.heap_ranges.0..p.heap_ranges.1],
+                );
                 #[cfg(target_os = "macos")]
                 drop(args_timer);
             },
