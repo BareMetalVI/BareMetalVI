@@ -149,6 +149,8 @@ super::switches! {
         "Logs the first 8 floats of each convolution DSP stream's own impulse response at activation";
     TRACE_DSTORAGE_FILES: Bool = "off", Hle, Diagnostic, Set,
         "Logs per source file the DirectStorage request count and bytes, at the first and each power of two";
+    TRACE_DSTORAGE_POLLS: Bool = "off", Hle, Diagnostic, Set,
+        "Every 3 s logs who polls a pending DirectStorage status entry: thread, guest call site, polls/s, array (#953, expires 2027-01-31)";
     TRACE_FILES: Bool = "off", Hle, Diagnostic, Set,
         "Logs each CreateFile path and access mask, and each ReadFile, on the macOS file host";
     TRACE_HANDLES: Bool = "off", Hle, Diagnostic, Set,

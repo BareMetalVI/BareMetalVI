@@ -162,6 +162,10 @@ u64 rt_import_bind(const RtImport *m) {
   return (u64)(imp_area + (size_t)i * 16);
 }
 const char *rt_current_import(void) { return rt_cur_imp ? rt_cur_imp->name : 0; }
+/* The guest return address of the import call this thread is inside: lifted code pushed it onto the
+ * guest stack before the dispatch, and `import_call` pops it once the import returns. 0 when no
+ * import is running. What a host function names its caller by (BAREMETAL_TRACE_DSTORAGE_POLLS, #953). */
+u64 rt_import_return(void) { return rt_cur ? ld64((u8 *)rt_cur->r[4]) : 0; }
 const char *rt_import_name(u64 t) {
   if (t < (u64)imp_area || t >= (u64)(imp_area + sizeof imp_area)) return 0;
   unsigned i = (unsigned)((t - (u64)imp_area) / 16);

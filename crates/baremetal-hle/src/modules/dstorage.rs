@@ -400,10 +400,15 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
+/// reads the result itself. While it loads, other title code also polls it
+/// with no sleep at all (#953); `BAREMETAL_TRACE_DSTORAGE_POLLS` names
+/// those pollers.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let pending = status_result(this, index) == E_PENDING;
     if pending {
+        if baremetal_core::switch_on!(baremetal_core::switches::TRACE_DSTORAGE_POLLS) {
+            trace_poll(this, index);
+        }
         // Debugging: a request polled this long is stuck; say where its queue's requests are.
         static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -412,6 +417,112 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     !pending
+}
+
+/// How long [`Pollers`] collects before its lines: the rate it prints is
+/// per this window.
+const TRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Who polled a pending status entry since the window began: per thread and
+/// call site, the polls and the array and entry last polled
+/// (`BAREMETAL_TRACE_DSTORAGE_POLLS`, #953). The array is its address, so the
+/// map is `Sync` for the static below.
+#[derive(Default)]
+struct Pollers {
+    polls: HashMap<(std::thread::ThreadId, u64), (u64, usize, u32)>,
+    since: Option<std::time::Instant>,
+}
+
+/// The pollers so far, and when their window began (BAREMETAL_TRACE_DSTORAGE_POLLS).
+static TRACE_POLLERS: Mutex<Option<Pollers>> = Mutex::new(None);
+
+/// Notes one pending poll for the trace, and every three seconds writes one
+/// line a thread and call site: its polls per second, and the array and entry
+/// it polled (#953). Called only with the switch on; the count it prints
+/// includes the trace's own per-poll cost.
+fn trace_poll(this: Array, index: u32) {
+    let (caller, base) = poll_caller();
+    let mut trace = TRACE_POLLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let pollers = trace.get_or_insert_default();
+    pollers.note(std::thread::current().id(), caller, this, index);
+    if pollers.due() {
+        for line in pollers.lines(std::time::Instant::now(), base) {
+            tracing::info!("{line}");
+        }
+    }
+}
+
+/// The guest return address of the host call this thread is inside — the call
+/// site `IsComplete` was reached from, named in the trace — and the base of
+/// the main image, to print it as an offset. Lifted hosts only.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn poll_caller() -> (u64, u64) {
+    (
+        baremetal_rt::import_return(),
+        baremetal_rt::image_base() as u64,
+    )
+}
+
+/// No lifted code runs on this host: the trace has no call site to name.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn poll_caller() -> (u64, u64) {
+    (0, 0)
+}
+
+impl Pollers {
+    /// One more poll of `array`/`index` by `thread` from call site `caller`.
+    fn note(&mut self, thread: std::thread::ThreadId, caller: u64, array: Array, index: u32) {
+        self.since.get_or_insert_with(std::time::Instant::now);
+        let entry = self
+            .polls
+            .entry((thread, caller))
+            .or_insert((0, array as usize, index));
+        entry.0 += 1;
+        (entry.1, entry.2) = (array as usize, index);
+    }
+
+    /// Whether the window is over and its lines are due.
+    fn due(&self) -> bool {
+        self.since.is_some_and(|s| s.elapsed() >= TRACE_WINDOW)
+    }
+
+    /// One line per thread and call site that polled in the window — its polls
+    /// per second, and the array and entry it last polled — sorted, so the log
+    /// and the tests can rely on the order. Closes the window.
+    fn lines(&mut self, now: std::time::Instant, base: u64) -> Vec<String> {
+        let since = self.since.replace(now).map_or(TRACE_WINDOW, |s| {
+            now.checked_duration_since(s)
+                .unwrap_or_default()
+                .max(std::time::Duration::from_millis(1))
+        });
+        let polls = std::mem::take(&mut self.polls);
+        let mut lines: Vec<_> = polls
+            .into_iter()
+            .map(|((thread, caller), (n, array, index))| {
+                format!(
+                    "dstorage: IsComplete poller thread {thread:?} polls/s {:.0} caller {} array {:#x} index {index}",
+                    n as f64 / since.as_secs_f64(),
+                    caller_text(caller, base),
+                    array
+                )
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+}
+
+/// The call site a poll came from: the guest return address of the
+/// `IsComplete` call, as `image+<rva>` in the main image, its raw guest
+/// address outside one, and "not lifted" when no lifted code called (#953).
+fn caller_text(caller: u64, base: u64) -> String {
+    if caller == 0 {
+        return "not lifted".into();
+    }
+    if base != 0 && caller >= base {
+        return format!("image+{:#x}", caller - base);
+    }
+    format!("{caller:#x}")
 }
 
 /// Logs the state of every lane (the scheduler's queue) for a status entry still pending.
@@ -2073,6 +2184,79 @@ mod tests {
         }
         l.finish(&job, Ok(()));
         assert!(running_reads(&l).is_empty());
+    }
+
+    /// The poll trace names its callers: a call site as `image+<rva>`, and one
+    /// line per thread and call site with its own polls per second and the
+    /// entry it polled (#953).
+    #[test]
+    fn the_poll_trace_names_threads_call_sites_and_rates() {
+        assert_eq!(caller_text(0x1400e8984, 0x140000000), "image+0xe8984");
+        assert_eq!(caller_text(0x1400e8984, 0), "0x1400e8984");
+        assert_eq!(caller_text(0, 0x140000000), "not lifted");
+
+        let here = std::thread::current().id();
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let array = 0x753af29d80 as Array;
+        let mut pollers = Pollers::default();
+        let start = Instant::now();
+        pollers.since = Some(start);
+        for _ in 0..3000 {
+            pollers.note(here, 0x1400e8984, array, 0);
+        }
+        for _ in 0..1000 {
+            pollers.note(other, 0x1400e8984, array, 1);
+        }
+        for _ in 0..30 {
+            pollers.note(here, 0x1428c9522, array, 2);
+        }
+        let lines = pollers.lines(start + Duration::from_secs(3), 0x140000000);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // One line per thread and call site: its own rate, the call site, and
+        // the entry each polled.
+        for (index, caller, rate) in [
+            (0, "image+0xe8984", "polls/s 1000"),
+            (1, "image+0xe8984", "polls/s 333"),
+            (2, "image+0x28c9522", "polls/s 10"),
+        ] {
+            let line = lines
+                .iter()
+                .find(|l| l.contains(&format!("index {index}")))
+                .unwrap_or_else(|| panic!("no line for index {index}: {lines:?}"));
+            for part in [
+                "dstorage: IsComplete poller",
+                "thread ThreadId(",
+                rate,
+                caller,
+                "array 0x753af29d80",
+            ] {
+                assert!(line.contains(part), "{part:?} in {line:?}");
+            }
+        }
+        // The window closed: no polls, no lines.
+        assert!(pollers.lines(start, 0x140000000).is_empty());
+    }
+
+    /// The poll trace is off unless its switch is set: a pending poll records
+    /// nothing and costs one read of the latched switch (#953).
+    #[test]
+    fn the_poll_trace_records_nothing_while_off() {
+        assert!(!baremetal_core::switches::TRACE_DSTORAGE_POLLS.is_set());
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+        let is_done: extern "system" fn(Array, u32) -> bool = call(array.cast(), 0x18);
+        assert!(!is_done(array, 0), "the entry stays pending");
+        assert!(
+            TRACE_POLLERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none(),
+            "a poll while the switch is off recorded something"
+        );
     }
 
     /// A request with an option `execute` refuses is named without reading its source, which need
