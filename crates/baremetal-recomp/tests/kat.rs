@@ -241,16 +241,20 @@ fn sse4a_insertq_extrq_known_answers() {
         (63, 1),
         (5, 17),
     ];
+    let seed_destination = |a: &mut CodeAssembler| {
+        a.movq(xmm0, rcx)?;
+        a.pinsrq(xmm0, rdx, 1)
+    };
     for (k, &(len, idx)) in shapes.iter().enumerate() {
         cases.push(case(
             "kat",
             format!("insq_imm{k}"),
             Kind::Int,
             move |a, _| {
-                a.movq(xmm0, rcx)?;
+                seed_destination(a)?;
                 a.movq(xmm1, rdx)?;
                 a.insertq_4(xmm0, xmm1, len as i32, idx as i32)?;
-                a.movq(qword_ptr(r8 + 64), xmm0)?;
+                a.movdqu(xmmword_ptr(r8 + 64), xmm0)?;
                 a.ret()
             },
         ));
@@ -259,12 +263,12 @@ fn sse4a_insertq_extrq_known_answers() {
             format!("insq_reg{k}"),
             Kind::Int,
             move |a, _| {
-                a.movq(xmm0, rcx)?;
+                seed_destination(a)?;
                 a.movq(xmm1, rdx)?;
                 a.mov(rax, (len as u64) | (idx as u64) << 8)?;
                 a.pinsrq(xmm1, rax, 1)?;
                 a.insertq(xmm0, xmm1)?;
-                a.movq(qword_ptr(r8 + 64), xmm0)?;
+                a.movdqu(xmmword_ptr(r8 + 64), xmm0)?;
                 a.ret()
             },
         ));
@@ -273,9 +277,9 @@ fn sse4a_insertq_extrq_known_answers() {
             format!("extq_imm{k}"),
             Kind::Int,
             move |a, _| {
-                a.movq(xmm0, rcx)?;
+                seed_destination(a)?;
                 a.extrq_3(xmm0, len as i32, idx as i32)?;
-                a.movq(qword_ptr(r8 + 64), xmm0)?;
+                a.movdqu(xmmword_ptr(r8 + 64), xmm0)?;
                 a.ret()
             },
         ));
@@ -284,16 +288,18 @@ fn sse4a_insertq_extrq_known_answers() {
             format!("extq_reg{k}"),
             Kind::Int,
             move |a, _| {
-                a.movq(xmm0, rcx)?;
+                seed_destination(a)?;
                 a.mov(rax, (len as u64) | (idx as u64) << 8)?;
                 a.movq(xmm1, rax)?;
                 a.extrq(xmm0, xmm1)?;
-                a.movq(qword_ptr(r8 + 64), xmm0)?;
+                a.movdqu(xmmword_ptr(r8 + 64), xmm0)?;
                 a.ret()
             },
         ));
     }
-    for l in run_arm_only("kat_sse4a", cases) {
+    let lines = run_arm_only("kat_sse4a", cases);
+    assert_eq!(lines.len(), 4 * shapes.len() * 300);
+    for l in lines {
         let k: usize = l.name[l.name.len() - 1..].parse().unwrap();
         let (len, idx) = shapes[k];
         let width = if len == 0 { 64 } else { len as u32 };
@@ -305,6 +311,7 @@ fn sse4a_insertq_extrq_known_answers() {
             (l.a >> idx) & low(width)
         };
         assert_eq!(l.w[8], want, "{} {:#x} {:#x}", l.name, l.a, l.b);
+        assert_eq!(l.w[9], 0, "{}: upper qword", l.name);
     }
     // Two hand-checked vectors, independent of the formula above.
     let insert = |dst: u64, src: u64, len: u32, idx: u32| {

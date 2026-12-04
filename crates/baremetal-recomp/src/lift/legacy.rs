@@ -246,6 +246,8 @@ impl L<'_> {
                 let w = self.wr(i, 0, &format!("(u64){f}(x{k})"))?;
                 self.emit(&w);
             }
+            // AMD specifies an undefined upper qword for INSERTQ and EXTRQ.
+            // Match SSE4a hardware by clearing it on writeback (#981).
             M::Insertq => {
                 let d = Self::xdst(i)?;
                 let s = i.op1_register().number();
@@ -260,6 +262,7 @@ impl L<'_> {
                         "x{d} = h_insertq(x{d}, x{s}, x{s}.q[1] & 63, (x{s}.q[1] >> 8) & 63);"
                     ));
                 }
+                self.emit(&format!("x{d}.q[1] = 0;"));
             }
             M::Extrq => {
                 let d = Self::xdst(i)?;
@@ -275,6 +278,7 @@ impl L<'_> {
                         "x{d} = h_extrq(x{d}, x{s}.q[0] & 63, (x{s}.q[0] >> 8) & 63);"
                     ));
                 }
+                self.emit(&format!("x{d}.q[1] = 0;"));
             }
             // Scalar compare with a predicate; the string instruction of the same name has no xmm operand.
             M::Cmpss | M::Cmpsd if i.op_count() == 3 => {
