@@ -78,6 +78,15 @@ pub trait DescriptorBackend: GraphicsBackend {
         }
     }
 
+    /// Raw coherent slot storage `(ptr, count)` when pool residency sets allow direct CPU writes
+    /// of single-pool buffer V# descriptors without routing through `GuestHeap`.
+    fn direct_pool_slots_ptr(&self, _heap: &Self::Heap) -> Option<(*mut [u64; 3], usize)> {
+        None
+    }
+
+    /// Clears a slot's backend guest-active bit after a direct CPU write overwrites a GPU-staged slot.
+    fn clear_guest_active(&self, _heap: &Self::Heap, _index: usize) {}
+
     /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
@@ -143,6 +152,12 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
         baremetal_metal::metal::Metal::release_entries(self, heap, indices);
+    }
+    fn direct_pool_slots_ptr(&self, heap: &Self::Heap) -> Option<(*mut [u64; 3], usize)> {
+        baremetal_metal::metal::Metal::direct_pool_slots_ptr(self, heap)
+    }
+    fn clear_guest_active(&self, heap: &Self::Heap, index: usize) {
+        baremetal_metal::metal::Metal::clear_guest_active(self, heap, index);
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
@@ -795,6 +810,7 @@ mod mirror_cache_map_tests {
                 fixed_null: false,
                 memory_independent: true,
                 quick_buffer: false,
+                direct_pool: false,
                 resources: None,
                 epoch: Cell::new(1),
             }),

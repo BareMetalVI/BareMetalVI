@@ -1697,6 +1697,16 @@ impl Metal {
         self.heap_entry_ref(heap, index, entry.words, entry.keep.as_ref(), entry.kind, entry.can_write);
     }
 
+    /// Coherent resource slot buffer when pool residency sets and dense ownership are active.
+    pub fn direct_pool_slots_ptr(&self, heap: &Heap) -> Option<(*mut [u64; 3], usize)> {
+        (self.residency_sets && heap.kind == HeapKind::Resource && heap.set.is_some() && heap.dense.is_some())
+            .then(|| (heap.contents_ptr(), heap.count))
+    }
+
+    pub fn clear_guest_active(&self, heap: &Heap, index: usize) {
+        if heap.guest.has_active() { heap.guest.clear_active(index); }
+    }
+
     /// Release dense/ref allocation ownership for entries that the GPU guest pass is about
     /// to overwrite, without zeroing argument words or touching `heap.guest.active`.
     pub fn release_entries(&self, heap: &Heap, indices: &[usize]) {

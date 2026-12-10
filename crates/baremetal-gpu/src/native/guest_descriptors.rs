@@ -179,7 +179,7 @@ impl GuestHeap {
         self.spatial_handles[index] = self.va_index.insert(start, end, index as u32);
     }
 
-    fn deactivate(&mut self, index: usize) -> bool {
+    pub(super) fn deactivate(&mut self, index: usize) -> bool {
         if self.active_count == 0 || !self.active.take(index) {
             return false;
         }
@@ -235,11 +235,16 @@ impl GuestHeap {
     }
 
     #[inline]
-    pub(super) fn claim_non_guest(&mut self, index: usize, tag: u32, mode: PrepMode) -> GuestClaim {
+    pub(super) fn clear_fallback(&mut self, index: usize) {
         if self.fallback_count != 0 && self.fallback_bits.take(index) {
             self.fallback_count -= 1;
             self.guest_fallback.remove(&index);
         }
+    }
+
+    #[inline]
+    pub(super) fn claim_non_guest(&mut self, index: usize, tag: u32, mode: PrepMode) -> GuestClaim {
+        self.clear_fallback(index);
         if self.promoted_count != 0 && self.promoted_bits.take(index) {
             self.promoted_count -= 1;
             self.promoted_slots.remove(&index);
@@ -528,7 +533,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[inline]
-    fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
+    pub(super) fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
         let ptr = (heap.start + index as u64 * 32) as *const u8;
         if readable {
             // Pair Acquire fence between header+check (bytes 0..16) and V# payload (bytes 16..32)
@@ -677,61 +682,66 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        if !need_cleanup.is_empty() {
-            let mut typed = heap.typed_pending.borrow_mut();
-            let mut images = heap.images.borrow_mut();
-            let mut spanned = heap.spanned.borrow_mut();
-            let mut unmapped = heap.unmapped.borrow_mut();
-            let mut own = heap.own_buffers.borrow_mut();
-            let mut uavs = heap.twin_uavs.borrow_mut();
-            let mut srvs = heap.twin_srvs.borrow_mut();
-            let mut depth = heap.depth_srvs.borrow_mut();
-            let mut slot_views = heap.slot_has_views.borrow_mut();
-            let has_views = !(spanned.is_empty()
-                && unmapped.is_empty()
-                && own.of.is_empty()
-                && uavs.is_empty()
-                && srvs.is_empty()
-                && depth.is_empty());
-            for &index in &need_cleanup {
-                let slot_had_view = has_views
-                    && slot_views.get_mut(index >> 6).is_some_and(|w| {
-                        let mask = 1u64 << (index & 63);
-                        if (*w & mask) != 0 {
-                            *w &= !mask;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                if slot_had_view {
-                    if !spanned.is_empty() {
-                        spanned.remove(&index);
-                    }
-                    if !unmapped.is_empty() {
-                        unmapped.remove(&index);
-                    }
-                    if !own.of.is_empty() {
-                        own.of.remove(&index);
-                    }
-                    if !uavs.is_empty() {
-                        uavs.remove(&index);
-                    }
-                    if !srvs.is_empty() {
-                        srvs.remove(&index);
-                    }
-                    if !depth.is_empty() {
-                        depth.remove(&index);
-                    }
-                }
-                if typed.has_slot_metadata(index) {
-                    typed.set(index, false, false);
-                }
-                images.of.remove(&index);
-            }
-        }
+        self.cleanup_overwritten_views(heap, &need_cleanup);
         if !released.is_empty() {
             self.backend.release_entries(&heap.heap, &released);
+        }
+    }
+
+    pub(super) fn cleanup_overwritten_views(&self, heap: &NativeHeap<B>, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut typed = heap.typed_pending.borrow_mut();
+        let mut images = heap.images.borrow_mut();
+        let mut spanned = heap.spanned.borrow_mut();
+        let mut unmapped = heap.unmapped.borrow_mut();
+        let mut own = heap.own_buffers.borrow_mut();
+        let mut uavs = heap.twin_uavs.borrow_mut();
+        let mut srvs = heap.twin_srvs.borrow_mut();
+        let mut depth = heap.depth_srvs.borrow_mut();
+        let mut slot_views = heap.slot_has_views.borrow_mut();
+        let has_views = !(spanned.is_empty()
+            && unmapped.is_empty()
+            && own.of.is_empty()
+            && uavs.is_empty()
+            && srvs.is_empty()
+            && depth.is_empty());
+        for &index in indices {
+            let slot_had_view = has_views
+                && slot_views.get_mut(index >> 6).is_some_and(|w| {
+                    let mask = 1u64 << (index & 63);
+                    if (*w & mask) != 0 {
+                        *w &= !mask;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if slot_had_view {
+                if !spanned.is_empty() {
+                    spanned.remove(&index);
+                }
+                if !unmapped.is_empty() {
+                    unmapped.remove(&index);
+                }
+                if !own.of.is_empty() {
+                    own.of.remove(&index);
+                }
+                if !uavs.is_empty() {
+                    uavs.remove(&index);
+                }
+                if !srvs.is_empty() {
+                    srvs.remove(&index);
+                }
+                if !depth.is_empty() {
+                    depth.remove(&index);
+                }
+            }
+            if typed.has_slot_metadata(index) {
+                typed.set(index, false, false);
+            }
+            images.of.remove(&index);
         }
     }
 
@@ -817,6 +827,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let heap = &heaps[hi];
             let readable = self.records_readable(heap);
             stale.clear();
+            if let Some((slots_ptr, slot_count)) = self.direct_pool_slots(heap) {
+                self.claim_direct_guest_handles_coherent(
+                    heap,
+                    &indices,
+                    readable,
+                    slots_ptr,
+                    slot_count,
+                    &mut candidates,
+                    &mut stale,
+                );
+                continue;
+            }
             if readable {
                 candidates.clear();
                 {

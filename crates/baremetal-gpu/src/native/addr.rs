@@ -125,7 +125,7 @@ impl Pairs {
         Self { keys: Vec::new(), epoch: 0, held: Vec::new(), limit }
     }
 
-    fn pair(&mut self, key: PairKey) -> Option<u32> {
+    pub(super) fn pair(&mut self, key: PairKey) -> Option<u32> {
         #[cfg(test)]
         SEARCHES.with(|n| n.set(n.get() + 1));
         let n = match self.keys.iter().rposition(|k| *k == Some(key)) {

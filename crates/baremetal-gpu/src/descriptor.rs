@@ -383,7 +383,7 @@ pub(super) fn note_freed_views(n: u64) {
 }
 
 #[cfg(target_os = "macos")]
-fn note_shader_visible_view_heap(start: u64, size: u64) {
+pub(crate) fn note_shader_visible_view_heap(start: u64, size: u64) {
     use std::sync::atomic::Ordering::Release;
     VIEW_HEAP_MIN.fetch_min(start, Release);
     VIEW_HEAP_MAX.fetch_max(start.saturating_add(size), Release);

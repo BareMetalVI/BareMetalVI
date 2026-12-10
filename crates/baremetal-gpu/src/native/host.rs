@@ -323,6 +323,8 @@ mod table_clean;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
+#[path = "direct_vsharp.rs"]
+mod direct_vsharp;
 #[path = "guest_check.rs"]
 mod guest_check;
 #[path = "guest_descriptors.rs"]
@@ -375,6 +377,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     guest_clear: RefCell<Vec<usize>>,
     #[cfg(target_os = "macos")]
     direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
+    direct_pool_mru: RefCell<direct_vsharp::DirectPoolMru>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -972,6 +975,8 @@ pub struct MirrorStamp {
     memory_independent: bool,
     /// The quick path cleared the slot's auxiliary view state when publishing this stamp.
     quick_buffer: bool,
+    /// Written directly into coherent pool slot storage without `Dense` ownership or aux state.
+    direct_pool: bool,
     /// The single key this view names and its version. None uses the global epoch instead
     /// (address-only views, samplers, and UAVs with a separate counter resource).
     resources: Option<(usize, u64)>,
@@ -1075,6 +1080,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_clear: RefCell::default(),
             #[cfg(target_os = "macos")]
             direct_typed_cache: RefCell::default(),
+            direct_pool_mru: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -2968,6 +2974,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: false,
             memory_independent: false,
             quick_buffer: false,
+            direct_pool: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
         }
@@ -2992,6 +2999,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.memory != memory {
             return false;
         }
+        if stamp.direct_pool { return true; }
         self.stamp_resources_current(stamp, epoch)
     }
 
@@ -3499,6 +3507,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 guest_state.sync_promoted_memory(memory);
             }
+            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
             let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
             stale.clear();
             let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
@@ -3553,7 +3562,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 if let Some(guest_state) = guest_state.as_deref_mut() {
                     let claim = match guest {
-                        Some(slot) => guest_state.claim_slot(*index, slot, self.guest_mode),
+                        Some(slot) => match direct_batch.as_mut() {
+                            Some(b) => match b.claim_loaded_slot(self, heap, *index, slot, guest_state, memory, epoch) {
+                                Some(c) => c,
+                                None => continue,
+                            },
+                            None => guest_state.claim_slot(*index, slot, self.guest_mode),
+                        },
                         None => {
                             let tag =
                                 u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
@@ -3587,6 +3602,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 surviving.push((op_idx, record, self.quick_mirrors(heap)));
             }
             drop(guest_state);
+            if let Some(batch) = direct_batch { batch.finish(self, heap); }
             for &index in &to_clear {
                 self.clear_guest_entry(heap, index);
             }
@@ -3978,6 +3994,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let mut guest_state = heap.guest.borrow_mut();
         guest_state.sync_promoted_memory(dependencies.memory);
+        let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
         let mut views = None;
         let mut stamps = mirrored.cursor();
         let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
@@ -4029,10 +4046,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
                 let claim = if is_guest {
                     let tail_ptr = (tile_base + i as u64 * 32 + 16) as *const u8;
-                    // SAFETY: `cursor + tile_len <= heap.count` and tile Acquire fence already ran.
-                    let tail = unsafe { read_volatile_16(tail_ptr) };
-                    guest_tail = Some(tail);
-                    guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
+                    if let Some(b) = direct_batch.as_mut() {
+                        let Some((c, tail)) = b.claim_tile_slot(
+                            self, heap, index, head, tail_ptr, stamps.get(index),
+                            has_pending && pending.contains_key(&index), &mut guest_state, dependencies,
+                        ) else { continue };
+                        guest_tail = tail;
+                        c
+                    } else {
+                        // SAFETY: `cursor + tile_len <= heap.count` and tile Acquire fence already ran.
+                        let tail = unsafe { read_volatile_16(tail_ptr) };
+                        guest_tail = Some(tail);
+                        guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
+                    }
                 } else if guest_state.has_active_or_fallback() {
                     let tag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
                     guest_state.claim_non_guest(index, tag, self.guest_mode)
@@ -4161,6 +4187,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cursor += tile_len;
         }
         drop((mirrored, pending, views, guest_state));
+        if let Some(batch) = direct_batch { batch.finish(self, heap); }
         for &index in &to_clear {
             self.clear_guest_entry(heap, index);
         }
