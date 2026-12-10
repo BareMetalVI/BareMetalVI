@@ -33,6 +33,11 @@ uint2 page_entry(device const uint *table, constant Params &p, ulong addr) {
 Entry translate_v(uint4 v, device const uint *table,
                   constant Params &p, device const Entry *heap,
                   thread uint &stride, thread uint &reason) {
+    if (v.x == 0u && v.y == 0u && v.z == 0u && v.w == CONSTANT_DWORD3) {
+        stride = 0u;
+        reason = 0u;
+        return {};
+    }
     uint element = (v.y >> 16) & 0x3fffu;
     bool cbv = v.w == CONSTANT_DWORD3, raw = ((v.w >> 28) & 3u) == 3u;
     stride = cbv || raw ? 4u : element;
@@ -82,7 +87,7 @@ kernel void translate_guest(device const JobEntry *job [[buffer(0)]],
     uint4 v = uint4(slot[4], slot[5], slot[6], slot[7]);
     uint reason = 0;
     Entry entry = translate_v(v, table, p, heap, stride, reason);
-    if (!entry.gpu) reject(feedback, id, reason);
+    if (!entry.gpu && reason != 0u) reject(feedback, id, reason);
     if (p.flags & 1u) {
         shadow[id] = entry;
     } else {
@@ -110,7 +115,7 @@ kernel void translate_guest_compact(device const CompactEntry *job [[buffer(0)]]
     uint4 v = uint4(job[id].v[0], job[id].v[1], job[id].v[2], job[id].v[3]);
     uint reason = 0;
     Entry entry = translate_v(v, table, p, heap, stride, reason);
-    if (!entry.gpu) reject(feedback, id, reason);
+    if (!entry.gpu && reason != 0u) reject(feedback, id, reason);
     heap[index] = entry;
     if (p.flags & 2u) {
         addresses[2 * index] = entry.gpu ? v : uint4(0);

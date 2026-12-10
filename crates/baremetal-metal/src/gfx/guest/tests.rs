@@ -734,3 +734,40 @@ fn pair_entries_follow_pool_chunks_switch() {
     assert_eq!(pair_entries_for(Some("2")), CHUNKED_PAIR_ENTRIES);
     assert_eq!(pair_entries_for(Some("3")), CHUNKED_PAIR_ENTRIES);
 }
+
+#[test]
+fn explicit_null_vsharp_writes_zero_entry_without_rejection() {
+    use baremetal_backend::guest_descriptor::{NULL_VSHARP, check_vsharp};
+    let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    with_reject_table(&metal, |heap, table, first| {
+        // Pre-populate slot 0 with a non-zero buffer entry so the GPU must actually overwrite it.
+        let (buf, ptr) = metal.host_buffer(64).unwrap();
+        metal.write_buffer(heap, 0, &buf, ptr, 64);
+        assert_ne!(heap.argument_words(0)[0], 0);
+
+        let entries = [
+            GuestCompactEntry { index: 0, v: NULL_VSHARP },
+            GuestCompactEntry { index: 1, v: buffer_words(0, 0, 64, buffer_dword3(true)) },
+        ];
+        let job = GuestCompactJob {
+            entries: &entries,
+            max_index: 1,
+            table: Some(table),
+            pairs_first: first,
+            addresses: None,
+            strides: None,
+        };
+        assert!(metal.translate_guest_compact(heap, &job).is_empty());
+        let feedback = run_staged_guest(&metal, heap);
+        assert_eq!(heap.argument_words(0), [0, 0, 0], "NULL_VSHARP must zero the GPU slot");
+        assert_eq!(
+            feedback.rejected_compact,
+            vec![(1, entries[1].v)],
+            "NULL_VSHARP must not reject while non-null addr==0 still rejects as Range"
+        );
+        assert_eq!(feedback.reasons, [1, 0, 0, 0, 0]);
+        assert_eq!(check_vsharp(NULL_VSHARP, first, first + 16, |_| (first, 0), |_| (0, 0)), Ok((0, 0)));
+    });
+}

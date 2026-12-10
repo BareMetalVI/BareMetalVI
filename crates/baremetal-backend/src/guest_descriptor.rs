@@ -3,7 +3,15 @@
 pub const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// The console constant-buffer format from the GDK reference.
 pub const CONSTANT_DWORD3: u32 = 0x0002_403C;
+/// Explicit null buffer/resource descriptor V# handled on the GPU without a range rejection.
+pub const NULL_VSHARP: [u32; 4] = [0, 0, 0, CONSTANT_DWORD3];
 pub type Slot = [u8; 32];
+
+/// Whether `v` is the explicit direct-guest null V# ([`NULL_VSHARP`]).
+#[inline]
+pub fn is_null_vsharp(v: [u32; 4]) -> bool {
+    v == NULL_VSHARP
+}
 
 pub fn buffer_dword3(raw: bool) -> u32 {
     // Guess (#46): the console uses 32-bit float format and identity channel selects here.
@@ -113,6 +121,9 @@ pub fn check_vsharp(
     mut page: impl FnMut(u64) -> (u32, u32),
     base: impl FnOnce(u32) -> (u64, u64),
 ) -> Result<(u64, u64), GuestReject> {
+    if is_null_vsharp(v) {
+        return Ok((0, 0));
+    }
     let (addr, size, _) = vsharp_range(v);
     if addr == 0 || size == 0 || size > u64::from(u32::MAX) || addr + size > 1 << 40 {
         return Err(GuestReject::Range);

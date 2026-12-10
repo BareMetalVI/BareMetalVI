@@ -170,11 +170,17 @@ impl GuestHeap {
         let (start, len) = view_range(slot);
         let end = start.saturating_add(len);
         if index >= self.spatial_handles.len() {
+            if len == 0 {
+                return;
+            }
             self.spatial_handles
                 .resize(index + 1, super::super::interval_index::SpatialHandle::default());
         } else {
             let old = std::mem::take(&mut self.spatial_handles[index]);
             self.va_index.remove(old);
+            if len == 0 {
+                return;
+            }
         }
         self.spatial_handles[index] = self.va_index.insert(start, end, index as u32);
     }

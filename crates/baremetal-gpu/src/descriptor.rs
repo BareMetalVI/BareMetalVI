@@ -335,6 +335,12 @@ pub(crate) fn direct_guest_view(slot: &[u8; 32]) -> Option<View> {
     if !is_direct_guest_record(&record) || !baremetal_backend::guest_descriptor::valid_slot(slot) {
         return None;
     }
+    let v: [u32; 4] = std::array::from_fn(|i| {
+        u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().expect("4 bytes"))
+    });
+    if baremetal_backend::guest_descriptor::is_null_vsharp(v) {
+        return Some(View::Constant(0, 0));
+    }
     let (addr, size) = baremetal_backend::guest_descriptor::view_range(slot);
     if addr == 0 || size == 0 || size > u64::from(u32::MAX) {
         return None;
@@ -571,6 +577,29 @@ pub(crate) enum DirectKind {
     PlacedUav,
 }
 
+/// Whether `view` is an explicit null view (zero address, zero count, or null resource object)
+/// that always mirrors to an all-zero entry with no Metal resource ownership.
+/// Excludes `ViewDimension::RaytracingAccelerationStructure` (11), which passes `r == 0` with the
+/// BVH address in the descriptor words.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn is_null_direct_view(view: &View) -> bool {
+    match view {
+        View::Constant(0, _) | View::Constant(_, 0) => true,
+        View::Shader(0, d) => d.as_ref().is_none_or(|d| d[1] != 11),
+        View::Shader(_, Some(d)) if d[1] == 1 && d[6] == 0 => true,
+        View::Unordered(0, 0, _) => true,
+        View::Unordered(_, 0, Some(d)) if d[1] == 1 && d[4] == 0 => true,
+        View::Placed(false, res, d) if res[0] == 1 && d[1] != 11 => {
+            (u64::from(d[10]) | u64::from(d[11]) << 32) == 0 || d[6] == 0
+        }
+        View::Placed(true, res, d) if res[0] == 1 => {
+            (u64::from(d[10]) | u64::from(d[11]) << 32) == 0 || d[4] == 0
+        }
+        _ => false,
+    }
+}
+
 /// The direct-path kind of `view`, if its kind may take the path at all. Resource-object UAVs
 /// (`View::Unordered`) and placed texture UAVs (`res[0] > 1`) stay on `VIEWS` so `note_written`
 /// can name the written resource. Placed buffer views (`res[0] == 1`) need no realization and are
@@ -579,8 +608,17 @@ pub(crate) enum DirectKind {
 pub(crate) fn direct_kind(view: &View) -> Option<DirectKind> {
     match view {
         View::Constant(..) => Some(DirectKind::Constant),
+        View::Shader(0, d) if d.as_ref().is_none_or(|d| d[1] != 11) => Some(DirectKind::ShaderBuffer),
+        View::Unordered(0, 0, _) => Some(DirectKind::ShaderBuffer),
+        View::Unordered(_, 0, Some(d)) if d[1] == 1 && d[4] == 0 => Some(DirectKind::ShaderBuffer),
         View::Shader(_, d) if d.as_ref().is_none_or(|d| d[1] == 1) => Some(DirectKind::ShaderBuffer),
         View::Placed(false, res, _) if res[0] == 1 => Some(DirectKind::Placed),
+        View::Placed(true, res, d)
+            if res[0] == 1
+                && ((u64::from(d[10]) | u64::from(d[11]) << 32) == 0 || d[4] == 0) =>
+        {
+            Some(DirectKind::Placed)
+        }
         View::Placed(true, res, _) if res[0] == 1 => Some(DirectKind::PlacedUav),
         _ => None,
     }
@@ -609,17 +647,22 @@ pub(crate) fn try_record_direct_guest_in(
     if HAS_NON_GUEST_VIEW_HEAP.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let Some(v) = crate::native::descriptors::guest_words(
-        view,
-        |r| crate::resource::buffer_base(r as This),
-        crate::resource::owned_buffer_address,
-    ) else {
-        return false;
+    let v = if is_null_direct_view(view) {
+        baremetal_backend::guest_descriptor::NULL_VSHARP
+    } else {
+        let Some(v) = crate::native::descriptors::guest_words(
+            view,
+            |r| crate::resource::buffer_base(r as This),
+            crate::resource::owned_buffer_address,
+        ) else {
+            return false;
+        };
+        let (addr, size) = guest_v_range(v);
+        if !single_pool_guest_resident(pools, addr, size) {
+            return false;
+        }
+        v
     };
-    let (addr, size) = guest_v_range(v);
-    if !single_pool_guest_resident(pools, addr, size) {
-        return false;
-    }
     let sentinel = if kind == DirectKind::PlacedUav {
         DIRECT_GUEST_UAV_INDEX
     } else {
@@ -2027,5 +2070,57 @@ pub(crate) mod tests {
         assert_eq!(view_records().get(rec), Ok(&typed_placed_uav));
 
         drain_direct_guest_handles(|_| {});
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_guest_handles_explicit_null_views_without_touching_views_table() {
+        let pools = crate::native::memory::PoolTable::default();
+        let mut slot = [0xAAu8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let views_before = with_views(|list, _| list.len());
+
+        let mut null_placed_desc = [0u32; 16];
+        null_placed_desc[1] = 1; // BUFFER
+        let mut zero_count_srv = [0u32; 10];
+        zero_count_srv[1] = 1; // BUFFER, d[6] == 0
+        let mut zero_count_uav = [0u32; 10];
+        zero_count_uav[1] = 1; // BUFFER, d[4] == 0
+        let mut res_buf = [0u32; 14];
+        res_buf[0] = 1; // BUFFER
+        for null_view in [
+            View::Constant(0, 0),
+            View::Constant(0, 256),
+            View::Constant(0x7000_0000, 0),
+            View::Shader(0, None),
+            View::Shader(0x1234, Some(zero_count_srv)),
+            View::Unordered(0, 0, None),
+            View::Unordered(0x1234, 0, Some(zero_count_uav)),
+            View::Placed(false, res_buf, null_placed_desc),
+            View::Placed(true, res_buf, null_placed_desc),
+        ] {
+            slot.fill(0xAA);
+            assert!(
+                try_record_direct_guest_in(handle, &null_view, &pools),
+                "null view {null_view:?} must take direct-guest fast path"
+            );
+            assert_eq!(
+                direct_guest_view(&slot),
+                Some(View::Constant(0, 0)),
+                "direct-guest null slot decodes to null CBV on CPU fallback"
+            );
+            let v: [u32; 4] = std::array::from_fn(|i| {
+                u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())
+            });
+            assert!(baremetal_backend::guest_descriptor::is_null_vsharp(v));
+        }
+        assert_eq!(with_views(|list, _| list.len()), views_before);
+
+        // Acceleration structure SRV passes r == 0 with BVH address in d[4..6]: must NOT be treated as null.
+        let mut bvh_desc = [0u32; 10];
+        bvh_desc[1] = 11; // ACCELERATION_STRUCTURE
+        bvh_desc[4] = 0x1000;
+        assert!(!is_null_direct_view(&View::Shader(0, Some(bvh_desc))));
+        assert!(!try_record_direct_guest_in(handle, &View::Shader(0, Some(bvh_desc)), &pools));
     }
 }
