@@ -4649,9 +4649,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        let uav_slots = note_written::uav_table_slot_mask(binding);
+        if uav_slots == Some(0) {
+            return;
+        }
         let mut written = std::mem::take(&mut *self.note_written_scratch.borrow_mut());
         written.clear();
         for (slot, r) in root.iter().enumerate() {
+            if let Some(mask) = uav_slots
+                && (slot >= 16 || mask & (1u16 << slot) == 0)
+            {
+                continue;
+            }
             let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
                 continue;

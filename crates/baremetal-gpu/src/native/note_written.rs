@@ -4,6 +4,34 @@ use crate::descriptor::{self, View};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Bitmask of `Root::Table` slots (`0..16`) the compute shader's metadata proves may be written.
+/// Returns `None` when writes may be unbounded or target an unmasked slot, meaning
+/// [`NativeHost::note_written`] must conservatively scan every bound resource table.
+pub(super) fn uav_table_slot_mask(binding: Option<&Binding>) -> Option<u16> {
+    let b = binding?;
+    if b.split_mesh || b.heap_access.unbounded_writes {
+        return None;
+    }
+    let mut mask = 0u16;
+    for &elem in &b.heap_access.bounded {
+        match elem {
+            StageHeapElem::Table { slot, writes: true, .. } => {
+                if slot >= 16 {
+                    return None;
+                }
+                mask |= 1u16 << slot;
+            }
+            StageHeapElem::Fixed { index, writes: true }
+                if index != baremetal_shader::emit::HEAP_VIEWS - 1 =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(mask)
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn append_table_written(
         &self,

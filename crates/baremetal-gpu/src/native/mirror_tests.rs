@@ -4938,6 +4938,120 @@ fn note_written_fast_skips_duplicate_clean_inserts_and_tracks_epoch() {
 }
 
 #[test]
+fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
+    use super::super::command_verify::PrepMode;
+    use super::super::list::{StageHeapAccess, StageHeapElem};
+    use crate::descriptor::{VIEW_LOCKS, View, record};
+
+    let mut h = NativeHost::new(Recording::default());
+    h.record_loads = true;
+    h.dense_entries = true;
+    h.note_written_memo = PrepMode::Off;
+    h.collect_written(true);
+
+    let mut slots = vec![[0u32; 8]; 32];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 32).unwrap();
+    let (uav0, uav1) = (0x5e00_a001, 0x5e00_b002);
+    record(start, View::Unordered(uav0, 0, None));
+    record(start + 16 * 32, View::Unordered(uav1, 0, None));
+    let root = [Some(Root::Table(heap.clone(), 0)), Some(Root::Table(heap.clone(), 16))];
+
+    // 1. Read-only compute shader: 0 table scans, 0 keys marked.
+    let ro = Binding {
+        heap_access: StageHeapAccess {
+            unbounded: false,
+            unbounded_writes: false,
+            bounded: vec![
+                StageHeapElem::Table { slot: 0, offset: 0, writes: false },
+                StageHeapElem::Table { slot: 1, offset: 0, writes: false },
+            ],
+        },
+        ..Binding::default()
+    };
+    VIEW_LOCKS.set(0);
+    h.note_written(&root, Some(&ro));
+    assert_eq!(VIEW_LOCKS.get(), 0, "read-only compute shader must not scan any table");
+    assert!(h.take_written().is_empty());
+
+    // 2. Unbounded reads with no table writes (only non-table writes + null sentinel): still skipped.
+    let ro_unbounded_reads = Binding {
+        heap_access: StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            bounded: vec![
+                StageHeapElem::Table { slot: 0, offset: 0, writes: false },
+                StageHeapElem::RootPair { dword: 0, writes: true },
+                StageHeapElem::Pairs { writes: true },
+                StageHeapElem::Fixed { index: baremetal_shader::emit::HEAP_VIEWS - 1, writes: true },
+            ],
+        },
+        ..Binding::default()
+    };
+    VIEW_LOCKS.set(0);
+    h.note_written(&root, Some(&ro_unbounded_reads));
+    assert_eq!(VIEW_LOCKS.get(), 0);
+    assert!(h.take_written().is_empty());
+
+    // 3. Bounded-UAV compute shader writing only root slot 1: scans slot 1 only, skips slot 0.
+    let uav_slot1 = Binding {
+        heap_access: StageHeapAccess {
+            unbounded: false,
+            unbounded_writes: false,
+            bounded: vec![
+                StageHeapElem::Table { slot: 0, offset: 0, writes: false },
+                StageHeapElem::Table { slot: 1, offset: 0, writes: true },
+            ],
+        },
+        ..Binding::default()
+    };
+    VIEW_LOCKS.set(0);
+    h.note_written(&root, Some(&uav_slot1));
+    assert_eq!(VIEW_LOCKS.get(), 1, "only UAV-bearing root slot 1 should be scanned");
+    assert_eq!(h.take_written(), [uav1]);
+
+    // 4. Conservative fallbacks: `unbounded_writes: true`, `None`, `split_mesh`, `slot >= 16`, and
+    //    non-null `Fixed { writes: true }` all scan every bound resource table.
+    let fallbacks = [
+        Some(Binding {
+            heap_access: StageHeapAccess {
+                unbounded: true,
+                unbounded_writes: true,
+                bounded: vec![StageHeapElem::Table { slot: 1, offset: 0, writes: true }],
+            },
+            ..Binding::default()
+        }),
+        None,
+        Some(Binding { split_mesh: true, ..ro.clone() }),
+        Some(Binding {
+            heap_access: StageHeapAccess {
+                unbounded: false,
+                unbounded_writes: false,
+                bounded: vec![StageHeapElem::Table { slot: 16, offset: 0, writes: true }],
+            },
+            ..Binding::default()
+        }),
+        Some(Binding {
+            heap_access: StageHeapAccess {
+                unbounded: false,
+                unbounded_writes: false,
+                bounded: vec![StageHeapElem::Fixed { index: 0, writes: true }],
+            },
+            ..Binding::default()
+        }),
+    ];
+    for binding in &fallbacks {
+        VIEW_LOCKS.set(0);
+        h.note_written(&root, binding.as_ref());
+        assert_eq!(VIEW_LOCKS.get(), 2, "conservative fallback must scan both tables");
+        let mut got = h.take_written();
+        got.sort_unstable();
+        assert_eq!(got, [uav0, uav1]);
+    }
+    drop(slots);
+}
+
+#[test]
 fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     let mut h = NativeHost::new(Recording::default());
     h.cache_mirrors = true;

@@ -502,6 +502,16 @@ struct PreparedDrain {
     batch: Option<PreparedBatch>,
 }
 
+/// True when `record` can never resolve to a `VIEWS` entry (`CreatedRealize::Nothing` is
+/// guaranteed): non-`vVIE` records (zero/null/sampler/foreign) and lock-free direct-guest buffer
+/// records (`DIRECT_GUEST_INDEX`).
+#[inline]
+fn is_non_realize_record(record: [u8; 12]) -> bool {
+    record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+        || u32::from_le_bytes([record[4], record[5], record[6], record[7]])
+            == crate::descriptor::DIRECT_GUEST_INDEX
+}
+
 /// Reusable coalescing scratch (used both off-lock before `TITLE` and for any in-lock tail).
 #[derive(Default)]
 struct CoalesceScratch {
@@ -627,7 +637,9 @@ impl CoalesceScratch {
                         skipped += 1;
                         continue;
                     }
-                    let (realize, placed_key) = if let Some((prev_rec, prev_realize, prev_key)) = last_copy_rec
+                    let (realize, placed_key) = if is_non_realize_record(record) {
+                        (crate::descriptor::CreatedRealize::Nothing, 0)
+                    } else if let Some((prev_rec, prev_realize, prev_key)) = last_copy_rec
                         && prev_rec == record
                     {
                         (prev_realize, prev_key)
@@ -4152,7 +4164,7 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
                 return;
             }
             enqueue_deferred(DeferredOp::Created { handle, record, realize, in_heap });
-        } else {
+        } else if in_heap || !is_non_realize_record(record) {
             enqueue_deferred(DeferredOp::Copied { handle, record, in_heap });
         }
         return;
@@ -4188,6 +4200,27 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
     if mirror_defer() && TITLE_READY.load(Ordering::Acquire) {
+        let read_record = |h: u64| {
+            if trusted_mapped {
+                // SAFETY: `descriptor::copy_range` just copied `count * step` bytes
+                // (`step >= 16`) into `start..` on this thread.
+                (h != 0).then(|| unsafe { (h as *const [u8; 12]).read_unaligned() })
+            } else {
+                slot_record(h)
+            }
+        };
+        if let &[(handle, 1, step)] = ranges {
+            let in_heap = heap_defined(handle);
+            if !in_heap && step == 16 {
+                return;
+            }
+            if let Some(record) = read_record(handle)
+                && (in_heap || !is_non_realize_record(record))
+            {
+                enqueue_deferred(DeferredOp::Copied { handle, record, in_heap });
+            }
+            return;
+        }
         let mut ops = Vec::new();
         {
             let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -4218,15 +4251,12 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
                     if !in_heap && step == 16 {
                         continue;
                     }
-                    let Some(record) = (if trusted_mapped {
-                        // SAFETY: `descriptor::copy_range` just copied `count * step` bytes
-                        // (`step >= 16`) into `start..` on this thread.
-                        (h != 0).then(|| unsafe { (h as *const [u8; 12]).read_unaligned() })
-                    } else {
-                        slot_record(h)
-                    }) else {
+                    let Some(record) = read_record(h) else {
                         continue;
                     };
+                    if !in_heap && is_non_realize_record(record) {
+                        continue;
+                    }
                     ops.push(DeferredOp::Copied { handle: h, record, in_heap });
                 }
             }
@@ -8930,4 +8960,92 @@ fn pending_drew_orders_submitted_and_cpu_written_targets() {
 
     PENDING_DREW.lock().unwrap_or_else(|e| e.into_inner()).clear();
     DREW.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+#[test]
+fn non_realize_record_skips_off_heap_deferred_copies_and_prepare_view_locks() {
+    use baremetal_backend::guest_descriptor::VIEW_TAG;
+    use crate::descriptor::{CreatedRealize, DIRECT_GUEST_INDEX, VIEW_LOCKS, View};
+
+    let tag = VIEW_TAG.to_le_bytes();
+    let direct_rec = [
+        tag[0], tag[1], tag[2], tag[3],
+        DIRECT_GUEST_INDEX.to_le_bytes()[0],
+        DIRECT_GUEST_INDEX.to_le_bytes()[1],
+        DIRECT_GUEST_INDEX.to_le_bytes()[2],
+        DIRECT_GUEST_INDEX.to_le_bytes()[3],
+        1, 0, 0, 0,
+    ];
+    let foreign_rec = *b"vSAM\x01\0\0\0\x02\0\0\0";
+    let real_rec = [tag[0], tag[1], tag[2], tag[3], 7, 0, 0, 0, 1, 0, 0, 0];
+
+    assert!(is_non_realize_record([0u8; 12]));
+    assert!(is_non_realize_record(foreign_rec));
+    assert!(is_non_realize_record(direct_rec));
+    assert!(!is_non_realize_record(real_rec));
+
+    // `CoalesceScratch::prepare` skips `view_records()` for surviving `in_heap` copies of
+    // non-realize records while keeping them for mirroring with `CreatedRealize::Nothing`.
+    let mut scratch = CoalesceScratch::default();
+    scratch.queued.push(DeferredOp::Copied { handle: 0x1000, record: [0u8; 12], in_heap: true });
+    scratch.queued.push(DeferredOp::Copied { handle: 0x1020, record: foreign_rec, in_heap: true });
+    scratch.queued.push(DeferredOp::Copied { handle: 0x1040, record: direct_rec, in_heap: true });
+    let mut prepared = Vec::new();
+    VIEW_LOCKS.set(0);
+    let (total, skipped) = scratch.prepare(&mut prepared);
+    assert_eq!(VIEW_LOCKS.get(), 0, "non-realize copies must not lock view_records()");
+    assert_eq!((total, skipped, prepared.len()), (3, 0, 3));
+    for op in &prepared {
+        assert!(matches!(
+            op,
+            PreparedDeferredOp::Copied { realize: CreatedRealize::Nothing, placed_key: 0, in_heap: true, .. }
+        ));
+    }
+
+    // Exercise `mirror_ranges` / `mirror_copied_ranges` on CPU-only staging slots (`!in_heap`).
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let _ = take_deferred();
+    let mut staging = vec![[0u8; 32]; 4];
+    let base = staging.as_mut_ptr() as u64;
+    staging[1][..12].copy_from_slice(&foreign_rec);
+    staging[2][..12].copy_from_slice(&direct_rec);
+    let tex_key = 0x5e00_9911usize;
+    crate::descriptor::record(base + 96, View::Shader(tex_key, None));
+    let srv_rec: [u8; 12] = staging[3][..12].try_into().unwrap();
+    assert!(!is_non_realize_record(srv_rec));
+
+    {
+        let _defer = TestDeferGuard::enter();
+        // Single-slot zero-alloc fast path: all three non-realize `!in_heap` copies are skipped.
+        mirror_copied_ranges(&[(base, 1, 32)]);
+        mirror_copied_ranges(&[(base + 32, 1, 32)]);
+        mirror_copied_ranges(&[(base + 64, 1, 32)]);
+        assert!(take_deferred().is_empty(), "single-slot !in_heap non-realize copies must enqueue nothing");
+
+        // Multi-slot path: non-realize `!in_heap` slots are skipped while the real SRV is enqueued.
+        mirror_copied_ranges(&[(base, 4, 32)]);
+        let ops = take_deferred();
+        assert_eq!(ops.len(), 1, "only the real SRV !in_heap copy should be enqueued");
+        assert!(matches!(
+            ops[0],
+            DeferredOp::Copied { handle, record, in_heap: false } if handle == base + 96 && record == srv_rec
+        ));
+
+        // Single-slot fast path still enqueues and realizes a real `!in_heap` texture SRV.
+        mirror_ranges(&[(base + 96, 1, 32)]);
+        let ops = take_deferred();
+        assert_eq!(ops.len(), 1);
+        scratch.queued = ops;
+        prepared.clear();
+        scratch.prepare(&mut prepared);
+        assert!(matches!(
+            prepared.as_slice(),
+            [PreparedDeferredOp::Copied { realize: CreatedRealize::Object(k), in_heap: false, .. }] if *k == tex_key
+        ));
+    }
+    drop(staging);
 }
