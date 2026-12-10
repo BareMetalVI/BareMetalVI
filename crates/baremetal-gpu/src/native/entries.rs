@@ -19,6 +19,8 @@ pub struct Entries<T> {
     version: u64,
     page_mode: PrepMode,
     page_live: Vec<u16>,
+    /// 1-bit-per-page summary over `page_live` so sparse full-table walks jump straight to live pages.
+    page_bits: Vec<u64>,
     /// 1-bit-per-slot occupancy bitset for dense indices (`0..slots`), letting `get`/`remove`
     /// reject empty slots in a single L1D bit test without dereferencing paged slot storage.
     slot_bits: Vec<u64>,
@@ -33,10 +35,11 @@ impl<T> Entries<T> {
 
     fn with_mode(count: usize, dense: bool, mode: PrepMode) -> Self {
         let page_mode = if dense { mode } else { PrepMode::Off };
-        let page_live = if page_mode == PrepMode::Off {
-            Vec::new()
+        let pages = count.div_ceil(PAGE);
+        let (page_live, page_bits) = if page_mode == PrepMode::Off {
+            (Vec::new(), Vec::new())
         } else {
-            vec![0; count.div_ceil(PAGE)]
+            (vec![0; pages], vec![0u64; pages.div_ceil(64)])
         };
         Self {
             dense: dense.then(|| Paged::new(count)),
@@ -46,6 +49,7 @@ impl<T> Entries<T> {
             version: 0,
             page_mode,
             page_live,
+            page_bits,
             slot_bits: if dense { vec![0; count.div_ceil(64)] } else { Vec::new() },
         }
     }
@@ -91,7 +95,12 @@ impl<T> Entries<T> {
                 let old = slot.replace(value);
                 if old.is_none() {
                     if !self.page_live.is_empty() {
-                        self.page_live[index / PAGE] += 1;
+                        let p = index / PAGE;
+                        let live = &mut self.page_live[p];
+                        if *live == 0 {
+                            self.page_bits[p >> 6] |= 1u64 << (p & 63);
+                        }
+                        *live += 1;
                     }
                     // SAFETY: `d.slot(index, true)` only returns `Some` for `index < self.slots`.
                     unsafe {
@@ -121,8 +130,14 @@ impl<T> Entries<T> {
                 }
                 *word &= !bit;
                 let old = d.slot(*index, false).and_then(Option::take);
-                if let Some(live) = self.page_live.get_mut(*index / PAGE) {
-                    *live -= u16::from(old.is_some());
+                if old.is_some()
+                    && let Some(live) = self.page_live.get_mut(*index / PAGE)
+                {
+                    *live -= 1;
+                    if *live == 0 {
+                        let p = *index / PAGE;
+                        self.page_bits[p >> 6] &= !(1u64 << (p & 63));
+                    }
                 }
                 old
             }
@@ -143,6 +158,7 @@ impl<T> Entries<T> {
         self.occupied = 0;
         self.version = self.version.wrapping_add(1);
         self.page_live.fill(0);
+        self.page_bits.fill(0);
         self.slot_bits.fill(0);
     }
 
@@ -165,6 +181,48 @@ impl<T> Entries<T> {
     }
 
     pub fn values(&self) -> impl Iterator<Item = &T> { self.iter().map(|(_, v)| v) }
+
+    /// Visits every held entry in index order without boxing an iterator, jumping straight to
+    /// occupied pages via `page_bits` when page tracking is enabled.
+    pub fn for_each(&self, mut f: impl FnMut(usize, &T)) {
+        if self.occupied == 0 {
+            return;
+        }
+        if let Some(d) = &self.dense {
+            if self.page_mode != PrepMode::Off && !self.page_bits.is_empty() {
+                for (w, &bits) in self.page_bits.iter().enumerate() {
+                    let mut mask = bits;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let p = (w << 6) + bit;
+                        if let Some((first, page)) = d.page_of(p * PAGE) {
+                            let w_start = first >> 6;
+                            let w_end = (first + page.len()).div_ceil(64);
+                            for (wi, &sbits) in self.slot_bits[w_start..w_end].iter().enumerate() {
+                                let mut smask = sbits;
+                                while smask != 0 {
+                                    let sbit = smask.trailing_zeros() as usize;
+                                    smask &= smask - 1;
+                                    let idx = ((w_start + wi) << 6) + sbit;
+                                    if let Some(v) = page.get(idx - first).and_then(Option::as_ref) {
+                                        f(idx, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (i, v) in d.iter() {
+                    f(i, v);
+                }
+            }
+        }
+        for (&i, v) in &self.sparse {
+            f(i, v);
+        }
+    }
 
     /// The held entries of `range` in index order (a bound table's span: no allocation).
     pub fn for_each_in(&self, range: Range<usize>, f: impl FnMut(usize, &T)) {
@@ -432,5 +490,38 @@ mod tests {
         assert!(!dirty.is_last(63, 0));
         dirty.clear_dirty();
         assert!(!dirty.is_last(64, 0));
+    }
+
+    #[test]
+    fn page_bits_for_each_matches_iter_across_sparse_mutations() {
+        const N: usize = PAGE * 130;
+        let mut e = Entries::with_mode(N, true, PrepMode::On);
+        let mut expected = Vec::new();
+        e.for_each(|i, v| expected.push((i, *v)));
+        assert!(expected.is_empty());
+
+        let samples = [0, 63, 64, PAGE - 1, PAGE, PAGE * 64 + 7, PAGE * 129 + 15, N + 5];
+        for (k, &idx) in samples.iter().enumerate() {
+            e.insert(idx, k as u32 + 1);
+        }
+        let mut got = Vec::new();
+        e.for_each(|i, v| got.push((i, *v)));
+        let via_iter: Vec<_> = e.iter().map(|(i, v)| (i, *v)).collect();
+        assert_eq!(got, via_iter);
+        assert_eq!(got.len(), samples.len());
+
+        // Removing the sole entry on a page clears its page_bits bit; removing one of two keeps it.
+        e.remove(&(PAGE * 64 + 7));
+        e.remove(&0);
+        got.clear();
+        e.for_each(|i, v| got.push((i, *v)));
+        let via_iter: Vec<_> = e.iter().map(|(i, v)| (i, *v)).collect();
+        assert_eq!(got, via_iter);
+        assert_eq!(got.len(), samples.len() - 2);
+
+        e.clear();
+        got.clear();
+        e.for_each(|i, v| got.push((i, *v)));
+        assert!(got.is_empty());
     }
 }

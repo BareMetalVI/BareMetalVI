@@ -253,6 +253,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The entries that show a depth texture itself (a shader resource view), with its key:
     /// what a use reads once the texture has a twin.
     pub depth_srvs: std::cell::RefCell<Entries<usize>>,
+    /// Cached sorted twin slot index reused across submissions while versions match.
+    pub(super) twin_index: std::cell::RefCell<super::twin::CachedTwinIndex>,
     /// 1-bit-per-slot conservative superset marking slots present in any of the six rare view
     /// maps (`spanned`, `unmapped`, `own_buffers`, `twin_uavs`, `twin_srvs`, `depth_srvs`).
     /// Lets `quick_run_prefix` skip all six BTreeMap removes in a single L1D bit test on 99%+ of slots.

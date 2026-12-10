@@ -455,6 +455,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
     /// its texture; `None` where the host could make none.
     twins: RefCell<CacheMap<usize, Option<Rc<Twin<B>>>>>,
+    twins_version: Cell<u64>,
     /// Depth keys whose colour SRVs were mirrored before their writable twin existed and must be
     /// re-mirrored once the current mirror or clear lookup releases `resources` (#230).
     twin_remirror: RefCell<Vec<usize>>,
@@ -1089,6 +1090,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
+            twins_version: Cell::new(0),
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
@@ -1114,7 +1116,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// access view of it shows a plane of a writable twin instead ([`super::twin`]).
     pub fn register_depth(&self, key: usize, texture: &Rc<B::Texture>, desc: &TextureDesc) {
         if super::twin::plane_formats(desc.format).is_some() {
-            self.twins.borrow_mut().remove(&key);
+            if self.twins.borrow_mut().remove(&key).is_some() {
+                self.twins_version.set(self.twins_version.get().wrapping_add(1));
+            }
             self.depths.borrow_mut().insert(key, (texture.clone(), *desc));
             self.resources_changed(key);
         }
@@ -1366,6 +1370,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let texture = twin.planes.get(plane as usize)?.texture.clone();
         self.twins.borrow_mut().insert(resource, Some(twin));
+        self.twins_version.set(self.twins_version.get().wrapping_add(1));
         Some((texture, format))
     }
 
@@ -2673,7 +2678,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A new texture at this key: the old one's twin goes ([`Self::register_depth`] follows
         // for a depth texture).
         self.depths.borrow_mut().remove(&key);
-        self.twins.borrow_mut().remove(&key);
+        if self.twins.borrow_mut().remove(&key).is_some() {
+            self.twins_version.set(self.twins_version.get().wrapping_add(1));
+        }
         self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
         // The entries cleared when the texture last at this address was released are checked
@@ -2730,6 +2737,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_uavs: RefCell::new(super::entries::Entries::new(count, false)),
             twin_srvs: RefCell::new(super::entries::Entries::new(count, false)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, false)),
+            twin_index: Default::default(),
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
             used: Default::default(),
             typed_pending: RefCell::new(super::list::PendingTyped::new(
@@ -2840,7 +2848,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resources.borrow_mut().remove(&key);
         self.resources_changed(key);
         self.depths.borrow_mut().remove(&key);
-        self.twins.borrow_mut().remove(&key);
+        if self.twins.borrow_mut().remove(&key).is_some() {
+            self.twins_version.set(self.twins_version.get().wrapping_add(1));
+        }
         self.clearable.borrow_mut().remove(&key);
     }
 
@@ -2999,7 +3009,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let texture = matches!(removed, Some(Res::Texture(_)));
         let buffer = matches!(removed, Some(Res::Buffer(..)));
         self.depths.borrow_mut().remove(&key);
-        self.twins.borrow_mut().remove(&key);
+        if self.twins.borrow_mut().remove(&key).is_some() {
+            self.twins_version.set(self.twins_version.get().wrapping_add(1));
+        }
         self.twin_remirror.borrow_mut().retain(|&k| k != key);
         self.clearable.borrow_mut().remove(&key);
         if buffer {
@@ -5797,6 +5809,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            twin_index: Default::default(),
             slot_has_views: RefCell::default(),
             used: Default::default(),
             typed_pending: Default::default(),
@@ -6557,24 +6570,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn twin_copies_before_fast(&self, cmds: &[&Cmd<B>], cut: &mut [bool], trace: bool) -> Vec<Vec<TwinCopy<B>>> {
-        struct HeapTwinIndex<B: GraphicsBackend> {
-            depth_srvs: Vec<(usize, Rc<Twin<B>>)>,
-            twin_srvs: Vec<(usize, Rc<Twin<B>>)>,
-            twin_uavs: Vec<(usize, Rc<Twin<B>>)>,
-            min_idx: usize,
-            max_idx: usize,
-        }
         let twins = self.twins.borrow();
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
         super::fast_trace::twin_fast_pass(cmds.len());
+        let host_twins_ver = self.twins_version.get();
         let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
-        let mut heap_cache: Vec<(usize, HeapTwinIndex<B>)> = Vec::with_capacity(2);
+        let mut validated_heaps: Vec<(usize, bool, usize, usize)> = Vec::with_capacity(2);
         let mut pre: Vec<Vec<TwinCopy<B>>> = vec![Vec::new(); cmds.len()];
-        let mut last_heap_ptr: usize = 0;
-        let mut last_heap_slot: usize = usize::MAX;
+        let mut last_heap: (usize, bool, usize, usize) = (0, false, usize::MAX, 0);
         let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -6656,64 +6662,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 }
                 let h_ptr = Rc::as_ptr(h) as usize;
-                let slot_idx = if h_ptr == last_heap_ptr && last_heap_slot != usize::MAX {
-                    last_heap_slot
+                let (has_any, min_slot, max_slot) = if h_ptr == last_heap.0 {
+                    (last_heap.1, last_heap.2, last_heap.3)
+                } else if let Some(&(_, any, lo, hi)) = validated_heaps.iter().find(|&&(p, ..)| p == h_ptr) {
+                    last_heap = (h_ptr, any, lo, hi);
+                    (any, lo, hi)
                 } else {
-                    let pos = if let Some(pos) = heap_cache.iter().position(|(p, _)| *p == h_ptr) {
-                        pos
+                    let depth = h.depth_srvs.borrow();
+                    let srv = h.twin_srvs.borrow();
+                    let uav = h.twin_uavs.borrow();
+                    let (any, lo, hi) = if h.twin_index.borrow().is_current(
+                        depth.version(),
+                        srv.version(),
+                        uav.version(),
+                        host_twins_ver,
+                    ) {
+                        let idx = h.twin_index.borrow();
+                        (idx.min_slot != usize::MAX, idx.min_slot, idx.max_slot)
                     } else {
-                        let collect = |entries: &super::entries::Entries<usize>| -> Vec<(usize, Rc<Twin<B>>)> {
-                            if entries.is_empty() {
-                                return Vec::new();
-                            }
-                            entries
-                                .iter()
-                                .filter_map(|(i, key)| twins.get(key).and_then(Option::as_ref).map(|t| (i, t.clone())))
-                                .collect()
-                        };
-                        let depth_srvs = collect(&h.depth_srvs.borrow());
-                        let twin_srvs = collect(&h.twin_srvs.borrow());
-                        let twin_uavs = collect(&h.twin_uavs.borrow());
-                        let mut min_idx = usize::MAX;
-                        let mut max_idx = 0usize;
-                        for vec in [&depth_srvs, &twin_srvs, &twin_uavs] {
-                            if let (Some(&(first, _)), Some(&(last, _))) = (vec.first(), vec.last()) {
-                                min_idx = min_idx.min(first);
-                                max_idx = max_idx.max(last + 1);
-                            }
-                        }
-                        let pos = heap_cache.len();
-                        heap_cache.push((
-                            h_ptr,
-                            HeapTwinIndex { depth_srvs, twin_srvs, twin_uavs, min_idx, max_idx },
-                        ));
-                        pos
+                        h.twin_index.borrow_mut().refresh(
+                            &depth,
+                            &srv,
+                            &uav,
+                            host_twins_ver,
+                            |key| twins.get(key).is_some_and(Option::is_some),
+                        )
                     };
-                    last_heap_ptr = h_ptr;
-                    last_heap_slot = pos;
-                    pos
+                    validated_heaps.push((h_ptr, any, lo, hi));
+                    last_heap = (h_ptr, any, lo, hi);
+                    (any, lo, hi)
                 };
-                let idx = &heap_cache[slot_idx].1;
-                if idx.min_idx == usize::MAX || *at >= idx.max_idx || end <= idx.min_idx {
+                if !has_any || *at >= max_slot || end <= min_slot {
                     continue;
                 }
-                let scan = |vec: &[(usize, Rc<Twin<B>>)], side: u8, writes: bool, need: &mut dyn FnMut(&Rc<Twin<B>>, u8, bool)| {
+                let idx = h.twin_index.borrow();
+                let mut scan = |vec: &[(usize, usize)], side: u8, writes: bool| {
                     if vec.is_empty() || *at > vec[vec.len() - 1].0 || end <= vec[0].0 {
                         return;
                     }
                     let start = vec.partition_point(|&(i, _)| i < *at);
-                    for &(i, ref t) in &vec[start..] {
+                    for &(i, key) in &vec[start..] {
                         if i >= end {
                             break;
                         }
-                        if !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
+                        if let Some(t) = twins.get(&key).and_then(Option::as_ref)
+                            && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
+                        {
                             need(t, side, writes);
                         }
                     }
                 };
-                scan(&idx.depth_srvs, twin::DEPTH, false, &mut need);
-                scan(&idx.twin_srvs, twin::TWIN, false, &mut need);
-                scan(&idx.twin_uavs, twin::TWIN, true, &mut need);
+                scan(&idx.depth_srvs, twin::DEPTH, false);
+                scan(&idx.twin_srvs, twin::TWIN, false);
+                scan(&idx.twin_uavs, twin::TWIN, true);
             }
             if !out.is_empty() {
                 if trace {
