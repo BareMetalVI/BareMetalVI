@@ -82,6 +82,8 @@ struct SettingsData: Codable {
     var captureEvery = 15
     var buildJobs = 6
     var dataDirectory: String?
+    var saveProfiles: [SaveProfile] = []
+    var selectedSaveID: UUID?
     var cacheDirectory: String?
     /// The chosen preset's id, or "custom" once a setting or switch is changed by hand.
     var presetID = "play"
@@ -107,6 +109,8 @@ struct SettingsData: Codable {
         return values.merging(switchValues) { _, own in own }
     }
 
+    private enum LegacySaveKeys: String, CodingKey { case saveDirectory }
+
     // Settings files from older launcher builds lack the newer keys: take the defaults for them.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -121,6 +125,16 @@ struct SettingsData: Codable {
         captureEvery = try c.decodeIfPresent(Int.self, forKey: .captureEvery) ?? d.captureEvery
         buildJobs = try c.decodeIfPresent(Int.self, forKey: .buildJobs) ?? d.buildJobs
         dataDirectory = try c.decodeIfPresent(String.self, forKey: .dataDirectory)
+        saveProfiles = try c.decodeIfPresent([SaveProfile].self, forKey: .saveProfiles) ?? []
+        selectedSaveID = try c.decodeIfPresent(UUID.self, forKey: .selectedSaveID)
+        if !c.contains(.saveProfiles),
+           let path = try decoder.container(keyedBy: LegacySaveKeys.self)
+               .decodeIfPresent(String.self, forKey: .saveDirectory), !path.isEmpty {
+            let folder = URL(fileURLWithPath: path, isDirectory: true)
+            let profile = SaveProfile(name: folder.lastPathComponent, path: path)
+            saveProfiles = [profile]
+            selectedSaveID = profile.id
+        }
         cacheDirectory = try c.decodeIfPresent(String.self, forKey: .cacheDirectory)
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? d.presetID
         switchValues = try c.decodeIfPresent([String: String].self, forKey: .switchValues) ?? [:]
@@ -197,6 +211,7 @@ final class SettingsStore {
     var gameFolder: URL? { data.gameFolder.map { URL(fileURLWithPath: $0) } }
     var cacheDirectory: URL { data.cacheDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultCacheDirectory }
     var dataDirectory: URL { data.dataDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultDataDirectory }
+    var selectedSaveProfile: SaveProfile? { data.saveProfiles.first { $0.id == data.selectedSaveID } }
 
     var shippedPresets: [LauncherPreset] = []
 
