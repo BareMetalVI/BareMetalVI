@@ -43,6 +43,7 @@ impl Metal {
                 DenseAlloc {
                     res: allocation.retain(),
                     alive: alive.clone(),
+                    is_texture: false,
                 }
             },
             None,
@@ -145,6 +146,7 @@ impl Metal {
                         DenseAlloc {
                             res: allocation.retain(),
                             alive: e.buffer.alive.clone(),
+                            is_texture: false,
                         }
                     },
                     None,

@@ -312,31 +312,54 @@ fn dispatch_va_aliases(d: &Dispatch<'_, Metal>, _heap: &Heap) -> bool {
     d.heap_access.va_aliases
 }
 
-/// Returns `true` when descriptor `index` holds a non-buffer-backed `MTLTexture` (or a child view
-/// whose root parent is an `MTLTexture`). Buffer-backed textures (`create_texture_over_memory`)
-/// track their backing `MTLBuffer` as the resident allocation, which answers `false` to
-/// `textureType` and stays conservative because it can alias compute pool buffers.
-fn is_non_buffer_texture(heap: &Heap, index: usize) -> bool {
-    use objc2_foundation::NSObjectProtocol;
-    if let Some(dense_cell) = &heap.dense {
-        let dense = dense_cell.borrow();
-        dense
-            .get(index)
-            .is_some_and(|(_, alloc, _)| alloc.res.respondsToSelector(objc2::sel!(textureType)))
-    } else {
-        heap.refs
-            .borrow()
-            .get(&index)
-            .is_some_and(|r| r.0.respondsToSelector(objc2::sel!(textureType)))
+/// Borrowed per-heap texture classification guard hoisted outside inner slot loops so
+/// dense heaps answer `is_non_buffer_texture` with a plain cached bool read (zero RefCell
+/// re-borrows and zero Objective-C `respondsToSelector` calls per slot).
+enum HeapTexLookup<'a> {
+    Dense(std::cell::Ref<'a, crate::dense::Dense<super::DenseAlloc, super::TextureObject>>),
+    Refs(std::cell::Ref<'a, super::FastMap<usize, std::rc::Rc<super::HeapRef>>>),
+}
+
+impl<'a> HeapTexLookup<'a> {
+    #[inline]
+    fn borrow(heap: &'a Heap) -> Self {
+        if let Some(dense_cell) = &heap.dense {
+            Self::Dense(dense_cell.borrow())
+        } else {
+            Self::Refs(heap.refs.borrow())
+        }
+    }
+
+    #[inline]
+    fn is_non_buffer_texture(&self, index: usize) -> bool {
+        match self {
+            Self::Dense(dense) => dense.get(index).is_some_and(|(_, alloc, _)| alloc.is_texture),
+            Self::Refs(refs) => {
+                use objc2_foundation::NSObjectProtocol;
+                refs.get(&index)
+                    .is_some_and(|r| r.0.respondsToSelector(objc2::sel!(textureType)))
+            }
+        }
     }
 }
 
 #[inline]
-fn slot_needs_tex_barrier(heap: &Heap, index: usize, gpu: u64, writes: bool) -> bool {
+fn slot_needs_tex_barrier_with<'a>(
+    heap: &'a Heap,
+    lookup: &mut Option<HeapTexLookup<'a>>,
+    index: usize,
+    gpu: u64,
+    writes: bool,
+) -> bool {
     // Typed buffer views (`gpu != 0, texture != 0`), writable textures (`writes`), and
     // buffer-backed textures (`create_texture_over_memory`) all touch Metal's texture cache
     // across buffer/texture aliases and require `MTLBarrierScope::Textures`.
-    gpu != 0 || writes || !is_non_buffer_texture(heap, index)
+    if gpu != 0 || writes {
+        return true;
+    }
+    !lookup
+        .get_or_insert_with(|| HeapTexLookup::borrow(heap))
+        .is_non_buffer_texture(index)
 }
 
 fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) -> bool {
@@ -350,6 +373,7 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
         return true;
     }
     if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) {
+        let mut lookup = None;
         for &(index, writes) in roots {
             if index >= heap.count {
                 return true;
@@ -357,7 +381,7 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
             let Some([gpu, texture, _]) = heap.effective_argument_words(index) else {
                 return true;
             };
-            if texture != 0 && slot_needs_tex_barrier(heap, index, gpu, writes) {
+            if texture != 0 && slot_needs_tex_barrier_with(heap, &mut lookup, index, gpu, writes) {
                 return true;
             }
         }
@@ -486,6 +510,7 @@ impl RangeMemo {
             return (resolved, false);
         }
         let mut needs_tex = false;
+        let mut lookup = None;
         if heap.guest.has_active() {
             let resolved = heap.guest.for_each_effective_range_one(
                 heap.buf(),
@@ -493,7 +518,7 @@ impl RangeMemo {
                 range,
                 record,
                 |index, start| {
-                    if slot_needs_tex_barrier(heap, index, start, range.writes) {
+                    if slot_needs_tex_barrier_with(heap, &mut lookup, index, start, range.writes) {
                         needs_tex = true;
                     }
                 },
@@ -504,7 +529,7 @@ impl RangeMemo {
         for index in range.start..range.end.min(heap.count) {
             // SAFETY: the slot is in the live coherent shared heap and the title excludes writes during submission.
             let [start, texture, metadata] = unsafe { entries.add(index).read() };
-            if texture != 0 && slot_needs_tex_barrier(heap, index, start, range.writes) {
+            if texture != 0 && slot_needs_tex_barrier_with(heap, &mut lookup, index, start, range.writes) {
                 needs_tex = true;
             }
             let size = u64::from(metadata as u32);
@@ -613,6 +638,7 @@ impl Wave {
             );
             Some(())
         };
+        let mut lookup = None;
         for (index, writes) in slots.chain(roots.iter().copied()) {
             let heap = d.heaps.resource.filter(|h| index < h.count)?;
             let [gpu, texture, metadata] = heap.effective_argument_words(index)?;
@@ -628,7 +654,11 @@ impl Wave {
                 // Read-only non-buffer-backed `MTLTexture` SRVs cannot alias compute pool buffers;
                 // writable textures and buffer-backed textures (`create_texture_over_memory`) stay
                 // conservative (`HEAP_UNKNOWN`).
-                if writes || !is_non_buffer_texture(heap, index) {
+                if writes
+                    || !lookup
+                        .get_or_insert_with(|| HeapTexLookup::borrow(heap))
+                        .is_non_buffer_texture(index)
+                {
                     return None;
                 }
             } else {
@@ -2545,5 +2575,56 @@ mod tests {
         let (planned_tb, _) = plan_with_mode(&metal, &tb, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
         assert_eq!(planned_tb.active[1].1, BarrierBefore::TitleBuffers);
         assert!(planned_tb.buffer_only_synthetic[1], "TitleBuffers narrows to MTLBarrierScope::Buffers when no texture writes/typed buffers");
+    }
+
+    #[test]
+    fn cached_dense_is_texture_matches_selector_across_buffers_textures_views_and_aliases() {
+        use baremetal_backend::resources::{
+            Format, HeapKind, ResourceBackend as _, TextureDesc, ViewDesc,
+        };
+        let metal = Metal::new().unwrap();
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let mut backing = vec![0u8; 65536];
+        let buf = metal.wrap_title_memory(backing.as_mut_ptr(), backing.len()).unwrap();
+        let tex = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
+        let child = metal
+            .create_texture_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Option::None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        let aliased = metal
+            .create_texture_over_memory(
+                &buf,
+                backing.as_ptr(),
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+
+        metal.write_buffer(&heap, 0, &buf, backing.as_ptr(), 256);
+        metal.write_texture(&heap, 1, &tex, 0.0);
+        metal.write_texture(&heap, 2, &child, 0.0);
+        metal.write_texture(&heap, 3, &aliased, 0.0);
+        // Also verify `write_descriptor` replay caches the same flag.
+        let cap_tex = heap.capture_descriptor(1);
+        let cap_aliased = heap.capture_descriptor(3);
+        metal.write_descriptor(&heap, 4, &cap_tex);
+        metal.write_descriptor(&heap, 5, &cap_aliased);
+
+        let lookup = HeapTexLookup::borrow(&heap);
+        assert!(!lookup.is_non_buffer_texture(0), "buffer must not be non-buffer texture");
+        assert!(lookup.is_non_buffer_texture(1), "standalone texture must be non-buffer texture");
+        assert!(lookup.is_non_buffer_texture(2), "child texture view must be non-buffer texture");
+        assert!(!lookup.is_non_buffer_texture(3), "buffer-backed texture must stay conservative");
+        assert!(lookup.is_non_buffer_texture(4), "replayed standalone texture descriptor must match");
+        assert!(!lookup.is_non_buffer_texture(5), "replayed buffer-backed texture descriptor must match");
+        assert!(!lookup.is_non_buffer_texture(6), "empty slot must return false");
     }
 }

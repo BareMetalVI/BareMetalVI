@@ -93,7 +93,11 @@ impl HeapWriteBatch<'_> {
                     },
                     || {
                         let r = keep.expect("key present");
-                        DenseAlloc { res: r.0.clone(), alive: r.2.clone() }
+                        let is_texture = objc2_foundation::NSObjectProtocol::respondsToSelector(
+                            &*r.0,
+                            objc2::sel!(textureType),
+                        );
+                        DenseAlloc { res: r.0.clone(), alive: r.2.clone(), is_texture }
                     },
                     || new_view.expect("view key present").clone(),
                     read_only,
@@ -185,6 +189,7 @@ impl HeapWriteBatch<'_> {
                 DenseAlloc {
                     res: allocation.retain(),
                     alive: buffer.alive.clone(),
+                    is_texture: false,
                 }
             },
             None,

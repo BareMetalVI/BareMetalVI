@@ -49,6 +49,9 @@ pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 pub(crate) struct DenseAlloc {
     pub(crate) res: Res,
     pub(crate) alive: crate::metal::Alive,
+    /// Cached `res.respondsToSelector(sel!(textureType))`: `true` for standalone or child
+    /// `MTLTexture` allocations, `false` for `MTLBuffer` and buffer-backed textures.
+    pub(crate) is_texture: bool,
 }
 
 impl crate::dense::StickyAlive for DenseAlloc {
@@ -1793,7 +1796,11 @@ impl Metal {
                 },
                 || {
                     let r = keep.expect("key present");
-                    DenseAlloc { res: r.0.clone(), alive: r.2.clone() }
+                    let is_texture = objc2_foundation::NSObjectProtocol::respondsToSelector(
+                        &*r.0,
+                        objc2::sel!(textureType),
+                    );
+                    DenseAlloc { res: r.0.clone(), alive: r.2.clone(), is_texture }
                 },
                 || new_view.expect("view key present").clone(),
                 read_only,
@@ -2579,7 +2586,7 @@ impl ResourceBackend for Metal {
             let change = dense.set_entry(
                 index,
                 Some(id),
-                || DenseAlloc { res: alloc_ref.retain(), alive: buffer.alive.clone() },
+                || DenseAlloc { res: alloc_ref.retain(), alive: buffer.alive.clone(), is_texture: false },
                 Some(tex),
                 false,
             );
@@ -2645,18 +2652,18 @@ impl ResourceBackend for Metal {
             // Buffer-backed textures track their backing MTLBuffer (#500); child texture views
             // track their root parent MTLTexture in `Dense.allocations` and hold the view in
             // `Slot.view` so parent residency covers child views without multiplying set entries.
-            let (new_id, res_keep, view_keep) = if let Some(b) = t.meta.is_buffer.then(|| t.tex.buffer()).flatten() {
+            let (new_id, res_keep, view_keep, is_texture) = if let Some(b) = t.meta.is_buffer.then(|| t.tex.buffer()).flatten() {
                 let r = ProtocolObject::from_retained(b);
                 let id = (&*r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-                (id, Some(r), Some(t.tex.clone()))
+                (id, Some(r), Some(t.tex.clone()), false)
             } else if let Some(parent) = t.meta.has_parent.then(|| root_parent_texture(&t.tex)).flatten() {
                 let r = ProtocolObject::from_retained(parent);
                 let id = (&*r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-                (id, Some(r), Some(t.tex.clone()))
+                (id, Some(r), Some(t.tex.clone()), true)
             } else {
                 let r = ProtocolObject::from_ref(&*t.tex).retain();
                 let id = (&*r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-                (id, Some(r), None)
+                (id, Some(r), None, true)
             };
             let was_ro = dense.is_read_only(index);
             let change = dense.set_entry(
@@ -2665,6 +2672,7 @@ impl ResourceBackend for Metal {
                 move || DenseAlloc {
                     res: res_keep.expect("populated above"),
                     alive: t.alive.clone(),
+                    is_texture,
                 },
                 view_keep,
                 read_only,
