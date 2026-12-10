@@ -72,6 +72,7 @@ pub(crate) mod ic_trace;
 pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
+pub(super) mod value_writes;
 pub mod memory;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]

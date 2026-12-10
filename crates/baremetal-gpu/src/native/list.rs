@@ -3101,7 +3101,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))
+        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))
     }
 
     pub fn barrier(&mut self) {
@@ -3153,11 +3153,14 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
-    /// rest of the list on the GPU (bottom-of-pipe value writes): byte fills.
+    /// rest of the list on the GPU (bottom-of-pipe value writes): 4- and 8-byte writes stay in
+    /// `value_writes` and materialize as one coalesced trailing blit pass at submission time so
+    /// mid-list hang breadcrumbs do not split compute/render encoders.
     pub fn write_value(&mut self, at: u64, value: u64, bytes: usize) {
         if bytes == 4 || bytes == 8 {
             let mask = if bytes == 4 { u64::from(u32::MAX) } else { u64::MAX };
             self.value_writes.push((at, bytes as u8, value & mask));
+            return;
         }
         for (i, b) in value.to_le_bytes().iter().take(bytes).enumerate() {
             self.fill(at + i as u64, 1, *b);
@@ -3351,9 +3354,29 @@ impl<B: GraphicsBackend> NativeList<B> {
         Ok(())
     }
 
+    /// Flushes any deferred `value_writes` overlapping `addr..addr+len` into `self.cmds` in order
+    /// before a subsequent copy/fill accesses the same memory range.
+    fn flush_overlapping_value_writes(&mut self, addr: u64, len: usize) {
+        if self.value_writes.is_empty() || len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len as u64);
+        if !self
+            .value_writes
+            .iter()
+            .any(|&(at, bytes, _)| at < end && addr < at.saturating_add(u64::from(bytes)))
+        {
+            return;
+        }
+        let flushed = std::mem::take(&mut self.value_writes);
+        self.cmds.extend(super::value_writes::materialize_value_write_entries(flushed));
+    }
+
     /// `CopyBufferRegion` between title addresses. Runs on the GPU, in order with the rest.
     pub fn copy_buffer_region(&mut self, dst: u64, src: u64, len: usize) {
         if len > 0 {
+            self.flush_overlapping_value_writes(dst, len);
+            self.flush_overlapping_value_writes(src, len);
             self.cmds.push(Cmd::Copy { dst, src, len });
         }
     }
@@ -3361,6 +3384,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// A byte fill of title memory (the console's `FillMemoryX`).
     pub fn fill(&mut self, dst: u64, len: usize, value: u8) {
         if len > 0 {
+            self.flush_overlapping_value_writes(dst, len);
             self.cmds.push(Cmd::Fill { dst, len, value });
         }
     }
@@ -3412,6 +3436,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if len == 0 || size.contains(&0) {
             return;
         }
+        self.flush_overlapping_value_writes(src, len);
         self.cmds.push(Cmd::CopyBufferToTexture {
             src,
             len,
@@ -3442,6 +3467,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if len == 0 || size.contains(&0) {
             return;
         }
+        self.flush_overlapping_value_writes(dst, len);
         self.cmds.push(Cmd::CopyTextureToBuffer {
             src: src.clone(),
             src_mip,

@@ -393,6 +393,11 @@ fn list_write_ranges<B: GraphicsBackend>(list: &NativeList<B>) -> Vec<(u64, u64)
             _ => {}
         }
     }
+    for &(dst, bytes, _) in &list.value_writes {
+        if bytes > 0 {
+            out.push((dst, u64::from(bytes)));
+        }
+    }
     out
 }
 
@@ -420,14 +425,13 @@ fn extract_trailing_value_writes<B: GraphicsBackend>(
         }
     }
     if !explicit.is_empty() {
-        // Count the expected 1-byte fills contributed by `explicit` so any extra overlapping
-        // `Cmd::Copy` or `Cmd::Fill` in `refs` conservatively marks the entry ambiguous.
+        // Explicit `value_writes` stay out of `list.cmds` until submission time, so any
+        // overlapping `Cmd::Copy` or `Cmd::Fill` in `refs` conservatively marks it ambiguous.
         for entry in &mut explicit {
             if entry.3 {
                 continue;
             }
             let (base, len) = (entry.0, u64::from(entry.1));
-            let mut byte_hits = 0u64;
             for list in refs {
                 for cmd in &list.cmds {
                     match *cmd {
@@ -440,12 +444,8 @@ fn extract_trailing_value_writes<B: GraphicsBackend>(
                         Cmd::Fill { dst, len: flen, .. }
                             if flen > 0 && ranges_overlap(dst, flen as u64, base, len) =>
                         {
-                            if flen == 1 && dst >= base && dst < base.saturating_add(len) {
-                                byte_hits += 1;
-                            } else {
-                                entry.3 = true;
-                                break;
-                            }
+                            entry.3 = true;
+                            break;
                         }
                         _ => {}
                     }
@@ -453,9 +453,6 @@ fn extract_trailing_value_writes<B: GraphicsBackend>(
                 if entry.3 {
                     break;
                 }
-            }
-            if byte_hits != len {
-                entry.3 = true;
             }
         }
         return explicit;
@@ -1828,7 +1825,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 for (dst, len) in list_write_ranges(list) {
                                     for cw in &mut l.committed_value_writes {
                                         if ranges_overlap(cw.address, u64::from(cw.bytes), dst, len) {
-                                            let covered_by_mono = len == 1
+                                            let covered_by_mono = (len == 1
+                                                || (dst == cw.address && len == u64::from(cw.bytes)))
                                                 && Rc::ptr_eq(&cw.producer_queue, &q)
                                                 && trailing_writes.iter().any(|&(wa, wb, wv, wa_amb)| {
                                                     !wa_amb

@@ -1884,7 +1884,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// work of theirs is in flight, and a waiter on one has no other way to go on (#80, #532).
     pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
         let mut paid = 0usize;
-        for c in lists.iter().flat_map(|l| &l.cmds) {
+        let trailing = super::value_writes::materialize_value_writes(lists);
+        for c in lists.iter().flat_map(|l| &l.cmds).chain(&trailing) {
             let Cmd::Fill { dst, len, value } = c else { continue };
             match self.resolve_or_alias(*dst, *len as u64) {
                 Ok((_, ptr)) => {
@@ -7366,12 +7367,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        let (per_list_value_fills, trailing_value_fills) =
+            super::value_writes::partition_value_writes(lists);
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
                 pending_barrier = BarrierBefore::Required;
             }
-            for (ci, c) in l.cmds.iter().enumerate() {
+            for (ci, c) in l
+                .cmds
+                .iter()
+                .chain(per_list_value_fills.get(li).into_iter().flatten())
+                .enumerate()
+            {
             if let Some(kind) = c.submit_barrier_kind() {
                 pending_barrier = pending_barrier.max(kind);
                 continue;
@@ -7534,6 +7542,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     dropped.push(c);
                 }
             }
+            }
+        }
+        for c in &trailing_value_fills {
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::Cmds, 1);
+            match self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check) {
+                Ok(mut p) => {
+                    arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
+                    arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
+                    let prep_idx = arena.prep.preps.len();
+                    cmds.push(c);
+                    arena.prep.slots.push(PrepSlot::base(prep_idx));
+                    arena.prep.prep_roots.push(std::mem::take(&mut p.root));
+                    arena.prep.prep_ps_roots.push(p.ps_root.take());
+                    arena.prep.preps.push(p);
+                    arena.prep.prep_uses.push(1);
+                }
+                Err(e) => {
+                    lost_fill(c, &e);
+                    dropped.push(c);
+                }
             }
         }
 
