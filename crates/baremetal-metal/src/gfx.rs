@@ -17,7 +17,7 @@ mod buffer_batch;
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
-mod compute_hazards;
+pub(crate) mod compute_hazards;
 pub(crate) mod frame_pace;
 pub(crate) use frame_pace::current_in_flight;
 pub use frame_pace::{

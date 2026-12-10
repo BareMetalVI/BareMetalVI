@@ -141,6 +141,8 @@ pub struct Metal {
     >,
     /// Persistent per-worker scratch, ring allocators, and fence pools for parallel Metal encoding.
     pub(crate) encode_workers: std::cell::RefCell<crate::encode_parallel::EncodeWorkerPool>,
+    /// Reusable per-pass scratch for compute buffer-hazard planning (`compute_hazards::plan_pass`).
+    pub(crate) hazard_scratch: std::cell::RefCell<crate::gfx::compute_hazards::PlanScratch>,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -747,6 +749,7 @@ impl Metal {
             encode_workers: std::cell::RefCell::new(crate::encode_parallel::EncodeWorkerPool::new(
                 gate_ring_opts,
             )),
+            hazard_scratch: Default::default(),
         })
     }
 

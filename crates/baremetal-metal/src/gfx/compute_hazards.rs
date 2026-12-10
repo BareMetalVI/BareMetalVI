@@ -257,6 +257,51 @@ struct RangeMemo {
     misses: usize,
 }
 
+impl RangeMemo {
+    #[inline]
+    fn clear_reuse(&mut self) {
+        self.entries.clear();
+        self.intervals.clear();
+        self.raw.clear();
+        self.scratch.clear();
+        #[cfg(test)]
+        {
+            self.hits = 0;
+            self.misses = 0;
+        }
+    }
+}
+
+/// Reusable per-pass scratch owned by `Metal` so `plan_pass` avoids allocating fresh `HashMap`
+/// and interval `Vec`s across every compute pass in a frame.
+#[derive(Default)]
+pub(crate) struct PlanScratch {
+    is_synthetic: Vec<bool>,
+    dispatch_needs_tex: Vec<bool>,
+    wave: IntervalSet,
+    next: IntervalSet,
+    merge_scratch: Vec<(u64, u64)>,
+    wave_raw: Vec<Access>,
+    next_raw: Vec<Access>,
+    memo: RangeMemo,
+    synthetic: Vec<(usize, u16)>,
+}
+
+impl PlanScratch {
+    #[inline]
+    fn clear_reuse(&mut self) {
+        self.is_synthetic.clear();
+        self.dispatch_needs_tex.clear();
+        self.wave.clear();
+        self.next.clear();
+        self.merge_scratch.clear();
+        self.wave_raw.clear();
+        self.next_raw.clear();
+        self.memo.clear_reuse();
+        self.synthetic.clear();
+    }
+}
+
 #[inline]
 fn dispatch_unbounded_buffers(d: &Dispatch<'_, Metal>) -> bool {
     d.heap_access.unbounded_buffers
@@ -641,7 +686,8 @@ pub(super) fn plan_pass<'d, 'r>(
     buffer_barriers: bool,
     enabled: bool,
 ) -> PlannedPass<'d, 'r> {
-    plan_with_mode(
+    let mut scratch = metal.hazard_scratch.borrow_mut();
+    plan_with_mode_scratch(
         metal,
         dispatches,
         buffer_barriers,
@@ -649,8 +695,8 @@ pub(super) fn plan_pass<'d, 'r>(
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
         |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
+        &mut scratch,
     )
-    .0
 }
 
 #[cfg(test)]
@@ -670,7 +716,8 @@ fn plan_with_memo<'d, 'r>(
     buffer_barriers: bool,
     enabled: bool,
 ) -> (Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>, RangeMemo) {
-    let (planned, memo) = plan_with_mode(
+    let mut scratch = PlanScratch::default();
+    let planned = plan_with_mode_scratch(
         metal,
         dispatches,
         buffer_barriers,
@@ -678,11 +725,37 @@ fn plan_with_memo<'d, 'r>(
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
         |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
+        &mut scratch,
     );
-    (planned.active, memo)
+    (planned.active, scratch.memo)
 }
 
+#[cfg(test)]
 fn plan_with_mode<'d, 'r>(
+    metal: &Metal,
+    dispatches: &'d [Dispatch<'r, Metal>],
+    buffer_barriers: bool,
+    enabled: bool,
+    mode: DependencyMode,
+    unbounded_buffers: impl FnMut(&Dispatch<'r, Metal>) -> bool,
+    resolve: impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+) -> (PlannedPass<'d, 'r>, RangeMemo) {
+    let mut scratch = PlanScratch::default();
+    let planned = plan_with_mode_scratch(
+        metal,
+        dispatches,
+        buffer_barriers,
+        enabled,
+        mode,
+        unbounded_buffers,
+        resolve,
+        &mut scratch,
+    );
+    (planned, scratch.memo)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with_mode_scratch<'d, 'r>(
     metal: &Metal,
     dispatches: &'d [Dispatch<'r, Metal>],
     buffer_barriers: bool,
@@ -690,20 +763,26 @@ fn plan_with_mode<'d, 'r>(
     mode: DependencyMode,
     mut unbounded_buffers: impl FnMut(&Dispatch<'r, Metal>) -> bool,
     resolve: impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
-) -> (PlannedPass<'d, 'r>, RangeMemo) {
+    scratch: &mut PlanScratch,
+) -> PlannedPass<'d, 'r> {
+    scratch.clear_reuse();
+    let PlanScratch {
+        is_synthetic,
+        dispatch_needs_tex,
+        wave,
+        next,
+        merge_scratch,
+        wave_raw,
+        next_raw,
+        memo,
+        synthetic,
+    } = scratch;
     let trace = enabled && buffer_barriers && frame_time::enabled();
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
         Vec::with_capacity(dispatches.len());
-    let mut is_synthetic: Vec<bool> = Vec::with_capacity(dispatches.len());
-    let mut dispatch_needs_tex: Vec<bool> = Vec::with_capacity(dispatches.len());
+    is_synthetic.reserve(dispatches.len());
+    dispatch_needs_tex.reserve(dispatches.len());
     let mut carry = BarrierBefore::None;
-    let mut wave = IntervalSet::default();
-    let mut next = IntervalSet::default();
-    let mut merge_scratch: Vec<(u64, u64)> = Vec::new();
-    let mut wave_raw: Vec<Access> = Vec::new();
-    let mut next_raw: Vec<Access> = Vec::new();
-    let mut memo = RangeMemo::default();
-    let mut synthetic = Vec::new();
     let mut previous_unknown = false;
     // Use the zero-lookup raw-V# title-VA fast path only pass-wide when every active dispatch
     // accesses non-aliased raw guest slots, so title-VA and GPU-VA intervals are never mixed.
@@ -745,7 +824,7 @@ fn plan_with_mode<'d, 'r>(
                 next_raw.clear();
             }
             let (resolved, range_tex) =
-                memo.decode_dispatch(d, use_title_va, trace, &mut next, &mut next_raw);
+                memo.decode_dispatch(d, use_title_va, trace, next, next_raw);
             range_needs_tex = range_tex;
             next.normalize();
             unknown = !resolved;
@@ -760,14 +839,14 @@ fn plan_with_mode<'d, 'r>(
             // Cross-pipeline overlapping UAV writes (`p1 != p2`, e.g., histogram clear -> atomic-add
             // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
             // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
-            if !barrier && !same_pipe && wave.conflicts_with(&next) {
+            if !barrier && !same_pipe && wave.conflicts_with(next) {
                 barrier = true;
                 synthetic_conflict = true;
                 if trace || mode != DependencyMode::Off {
                     let mut flags = 0;
                     if trace {
-                        for a in &wave_raw {
-                            for b in &next_raw {
+                        for a in wave_raw.iter() {
+                            for b in next_raw.iter() {
                                 flags |= a.classify(*b);
                             }
                         }
@@ -787,9 +866,9 @@ fn plan_with_mode<'d, 'r>(
                     wave_raw.clear();
                 }
             }
-            wave.extend_from_set(&next, &mut merge_scratch);
+            wave.extend_from_set(next, merge_scratch);
             if trace {
-                wave_raw.extend_from_slice(&next_raw);
+                wave_raw.extend_from_slice(next_raw);
             }
         }
         previous_unknown = unknown;
@@ -810,7 +889,7 @@ fn plan_with_mode<'d, 'r>(
                     .iter()
                     .any(|(d, _)| d.heap_access.ranges.iter().any(|r| r.pool_pairs))));
     let dropped = if need_plan_waves {
-        plan_waves(mode, &mut active, &synthetic, trace, |wave, d| {
+        plan_waves(mode, &mut active, synthetic, trace, |wave, d| {
             let ub = unbounded_buffers(d);
             wave.add(metal, d, ub, trace, &resolve);
         })
@@ -843,13 +922,10 @@ fn plan_with_mode<'d, 'r>(
             start = end;
         }
     }
-    (
-        PlannedPass {
-            active,
-            buffer_only_synthetic,
-        },
-        memo,
-    )
+    PlannedPass {
+        active,
+        buffer_only_synthetic,
+    }
 }
 
 #[derive(Default)]
