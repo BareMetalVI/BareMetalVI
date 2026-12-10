@@ -126,19 +126,22 @@ impl Metal {
             update_fences.push(uf);
         }
         let spawned_fences: Vec<MtlFence> = update_fences.iter().flatten().cloned().collect();
-        let (total_uses, first_err) = crate::encode_parallel::run_parallel_render_slices(
-            subs,
-            update_fences,
-            &slices,
-            &rp.draws,
-            gates,
-            gated,
-            &self.default_depth,
-            rt_size,
-            targetless,
-            set_on_queue,
-            encode_dedup(),
-        );
+        let (total_uses, first_err) = self.encode_workers.borrow_mut().with_threads(|pool| {
+            crate::encode_parallel::run_parallel_render_slices(
+                pool,
+                subs,
+                update_fences,
+                &slices,
+                &rp.draws,
+                gates,
+                gated,
+                &self.default_depth,
+                rt_size,
+                targetless,
+                set_on_queue,
+                encode_dedup(),
+            )
+        });
         if let Some(o) = order {
             if let Some((_, started)) = &o.single {
                 started.set(true);

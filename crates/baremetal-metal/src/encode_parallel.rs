@@ -265,7 +265,11 @@ impl ScopedPool {
             local();
             return;
         }
-        debug_assert!(count <= self.handles.len());
+        assert!(
+            count <= self.handles.len(),
+            "ScopedPool::run received {count} jobs for {} workers",
+            self.handles.len()
+        );
         struct WaitGuard<'s>(&'s (Mutex<PoolState>, Condvar, Condvar));
         impl Drop for WaitGuard<'_> {
             fn drop(&mut self) {
@@ -342,6 +346,14 @@ impl EncodeWorkerPool {
             .threads
             .get_or_insert_with(|| ScopedPool::new(PARALLEL_MAX_WORKERS.saturating_sub(1)));
         f(&mut self.workers[..count], threads)
+    }
+
+    /// Runs `f` with the persistent [`ScopedPool`] without allocating per-CB `EncodeContext`s.
+    pub(crate) fn with_threads<R>(&mut self, f: impl FnOnce(&ScopedPool) -> R) -> R {
+        let threads = self
+            .threads
+            .get_or_insert_with(|| ScopedPool::new(PARALLEL_MAX_WORKERS.saturating_sub(1)));
+        f(threads)
     }
 
     /// Retires ring slabs used across the active workers against `mark`.
@@ -751,6 +763,7 @@ pub(crate) fn encode_gate_core(
 /// `(total_use_resource, first_error)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_parallel_render_slices(
+    pool: &ScopedPool,
     mut subs: Vec<SendObj<dyn MTLRenderCommandEncoder>>,
     mut update_fences: Vec<Option<Retained<ProtocolObject<dyn MTLFence>>>>,
     slices: &[Range<usize>],
@@ -767,7 +780,8 @@ pub(crate) fn run_parallel_render_slices(
     let gated_send = gated.map(|(g, off)| (SendRef(g), off));
     let draws_ref = SendRef(draws);
     let gates_ref = SendRef(gates);
-    let mut results: Vec<Result<u64, String>> = vec![Ok(0); slices.len()];
+    let mut results: Vec<Result<u64, String>> =
+        vec![Err("parallel render worker panicked".to_string()); slices.len()];
     let last_idx = slices.len() - 1;
     let last_sub = subs.pop().unwrap();
     let last_uf = update_fences.pop().unwrap();
@@ -777,14 +791,15 @@ pub(crate) fn run_parallel_render_slices(
     let worker_fences: Vec<Option<SendObj<dyn MTLFence>>> =
         update_fences.into_iter().map(|f| f.map(SendObj)).collect();
 
-    std::thread::scope(|scope| {
-        for (((sub, uf), slice), res_slot) in subs
-            .into_iter()
-            .zip(worker_fences)
-            .zip(slices[..last_idx].iter().cloned())
-            .zip(worker_results.iter_mut())
-        {
-            scope.spawn(move || {
+    let jobs: Vec<_> = subs
+        .into_iter()
+        .zip(worker_fences)
+        .zip(slices[..last_idx].iter().cloned())
+        .zip(worker_results.iter_mut())
+        .map(|(((sub, uf), slice), res_slot)| {
+            let mut work = Some((sub, uf, slice, res_slot));
+            move || {
+                let Some((sub, uf, slice, res_slot)) = work.take() else { return };
                 let _pool = SubmitPool::push();
                 let enc = Encoding::new(sub.into_inner());
                 let mut uses = 0u64;
@@ -807,8 +822,11 @@ pub(crate) fn run_parallel_render_slices(
                 }
                 enc.end();
                 *res_slot = r.map(|()| uses);
-            });
-        }
+            }
+        })
+        .collect();
+
+    pool.dispatch(jobs, || {
         // Encode the last draw slice on the coordinator thread.
         let enc = Encoding::new(last_sub.into_inner());
         let mut uses = 0u64;
@@ -1666,5 +1684,50 @@ mod tests {
         // SAFETY: GPU finished (`fence2` reached 1); `ptr_b` holds `N` u32s.
         let out2 = unsafe { std::slice::from_raw_parts(ptr_b.cast::<u32>(), N) };
         assert_eq!(out2, &vec![0x0505_0505u32 + 4; N]);
+    }
+
+    #[test]
+    fn encode_worker_pool_with_threads_reuses_persistent_threads() {
+        let mut pool = EncodeWorkerPool::new(MTLResourceOptions::StorageModeShared);
+        let mut ids_first = [std::thread::current().id(); 3];
+        let mut ids_second = [std::thread::current().id(); 3];
+        pool.with_threads(|threads| {
+            let jobs: Vec<_> = ids_first
+                .iter_mut()
+                .map(|slot| move || *slot = std::thread::current().id())
+                .collect();
+            threads.dispatch(jobs, || {});
+        });
+        pool.with_threads(|threads| {
+            let jobs: Vec<_> = ids_second
+                .iter_mut()
+                .map(|slot| move || *slot = std::thread::current().id())
+                .collect();
+            threads.dispatch(jobs, || {});
+        });
+        assert_eq!(ids_first, ids_second);
+        for id in ids_first {
+            assert_ne!(id, std::thread::current().id());
+        }
+
+        // A panicking worker does not deadlock the coordinator, and pre-filled Err slots surface
+        // the panic instead of silently succeeding.
+        let mut outcomes: [Result<u64, &'static str>; 2] = [Err("panicked"), Err("panicked")];
+        pool.with_threads(|threads| {
+            let jobs: Vec<_> = outcomes
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, slot)| {
+                    move || {
+                        if idx == 0 {
+                            panic!("synthetic worker panic");
+                        }
+                        *slot = Ok(42);
+                    }
+                })
+                .collect();
+            threads.dispatch(jobs, || {});
+        });
+        assert_eq!(outcomes, [Err("panicked"), Ok(42)]);
     }
 }
