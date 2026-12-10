@@ -1612,8 +1612,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
         );
         let mut fast_verify = (fast_mode == FastMode::Verify)
             .then(|| HeapDrawScan::new_fast(t.host.memory(), true));
+        let mut seen_cmds: baremetal_core::fast_hash::HashSet<(usize, usize, usize, u32, bool)> =
+            baremetal_core::fast_hash::HashSet::default();
         lists.each(|l| {
-            let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::with_capacity(16);
             for (seg_list, _) in &l.done {
                 scan.visit_native_list(t, seg_list);
                 if let Some(fs) = fast_verify.as_mut() {
@@ -1624,7 +1625,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             if let Some(fs) = fast_verify.as_mut() {
                 fs.visit_native_list(t, &l.list);
             }
+            seen_cmds.clear();
             let mut last_seen: Option<(usize, usize, usize, u32, bool)> = None;
+            let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
             for (_, _, fcmd) in &l.fast.cmds {
                 let (b, roots, h_slot, indirect, dispatch) = match fcmd {
                     FastCmd::Draw {
@@ -1649,7 +1652,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 let r = roots.range();
                 if indirect.is_none() {
                     let sig = (std::ptr::from_ref(b) as usize, r.start, r.end, h_slot, dispatch);
-                    if last_seen == Some(sig) {
+                    if last_seen == Some(sig) || !seen_cmds.insert(sig) {
                         continue;
                     }
                     last_seen = Some(sig);
@@ -1657,30 +1660,48 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                     last_seen = None;
                 }
                 let heap = l.fast.heaps[h_slot as usize].get(t);
-                root_refs.clear();
-                for (slot, &entry) in l.fast.root_entries[r].iter().enumerate() {
-                    match entry {
-                        FastRootEntry::None => {}
-                        FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
-                        FastRootEntry::Table(th_slot, idx) => {
-                            let th = l.fast.heaps[th_slot as usize].get(t);
-                            root_refs.push((slot, RootRef::Table(th, idx)));
-                        }
-                        FastRootEntry::Constants(w) => {
-                            root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                if let Some(fs) = fast_verify.as_mut() {
+                    root_refs.clear();
+                    for (slot, &entry) in l.fast.root_entries[r].iter().enumerate() {
+                        match entry {
+                            FastRootEntry::None => {}
+                            FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
+                            FastRootEntry::Table(th_slot, idx) => {
+                                let th = l.fast.heaps[th_slot as usize].get(t);
+                                root_refs.push((slot, RootRef::Table(th, idx)));
+                            }
+                            FastRootEntry::Constants(w) => {
+                                root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                            }
                         }
                     }
-                }
-                let roots = root_refs.iter().copied();
-                if dispatch {
-                    scan.visit_dispatch(t, b, heap, roots.clone(), *indirect);
-                    if let Some(fs) = fast_verify.as_mut() {
+                    let roots = root_refs.iter().copied();
+                    if dispatch {
+                        scan.visit_dispatch(t, b, heap, roots.clone(), *indirect);
                         fs.visit_dispatch(t, b, heap, roots, *indirect);
+                    } else {
+                        scan.visit_draw(t, b, heap, roots.clone(), *indirect);
+                        fs.visit_draw(t, b, heap, roots, *indirect);
                     }
                 } else {
-                    scan.visit_draw(t, b, heap, roots.clone(), *indirect);
-                    if let Some(fs) = fast_verify.as_mut() {
-                        fs.visit_draw(t, b, heap, roots, *indirect);
+                    let heaps = &l.fast.heaps;
+                    let root_words = &l.fast.root_words;
+                    let roots = l.fast.root_entries[r].iter().enumerate().filter_map(|(slot, &entry)| {
+                        match entry {
+                            FastRootEntry::None => None,
+                            FastRootEntry::View(a) => Some((slot, RootRef::View(a))),
+                            FastRootEntry::Table(th_slot, idx) => {
+                                Some((slot, RootRef::Table(heaps[th_slot as usize].get(t), idx)))
+                            }
+                            FastRootEntry::Constants(w) => {
+                                Some((slot, RootRef::Constants(&root_words[w.range()])))
+                            }
+                        }
+                    });
+                    if dispatch {
+                        scan.visit_dispatch(t, b, heap, roots, *indirect);
+                    } else {
+                        scan.visit_draw(t, b, heap, roots, *indirect);
                     }
                 }
             }

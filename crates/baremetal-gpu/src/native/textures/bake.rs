@@ -1755,6 +1755,107 @@ fn scan_slice_words(bytes: &[u8], count: usize, indices: &mut Vec<usize>, seen_b
     }
 }
 
+#[derive(Default)]
+struct ScannedTableSlots {
+    cbv: Vec<u64>,
+    sbuf: Vec<u64>,
+    touched_cbv: Vec<u32>,
+    touched_sbuf: Vec<u32>,
+}
+
+impl ScannedTableSlots {
+    fn clear_reuse(&mut self) {
+        for &w in &self.touched_cbv {
+            if let Some(word) = self.cbv.get_mut(w as usize) {
+                *word = 0;
+            }
+        }
+        self.touched_cbv.clear();
+        for &w in &self.touched_sbuf {
+            if let Some(word) = self.sbuf.get_mut(w as usize) {
+                *word = 0;
+            }
+        }
+        self.touched_sbuf.clear();
+    }
+
+    /// Claims the `cbv_mask` offsets of up to 64 contiguous table slots `[at, end)` for CBV
+    /// scanning plus `sbuf_mask`
+    /// offsets for structured-buffer scanning. Returns the bitmask of offsets `k = e - at`
+    /// that still need scanning (`0` when every slot in `[at, end)` was already scanned for
+    /// both CBVs and any requested `sbuf_mask` offsets).
+    #[inline]
+    fn claim_span(&mut self, at: usize, end: usize, cbv_mask: u64, sbuf_mask: u64) -> u64 {
+        let len = end.saturating_sub(at);
+        if len == 0 || len > 64 {
+            return u64::MAX;
+        }
+        let all_mask = (if len == 64 { u64::MAX } else { (1u64 << len) - 1 }) & cbv_mask;
+        let need_words = (end + 63) >> 6;
+        if self.cbv.len() < need_words {
+            self.cbv.resize(need_words, 0);
+        }
+        if sbuf_mask != 0 && self.sbuf.len() < need_words {
+            self.sbuf.resize(need_words, 0);
+        }
+        let w0 = at >> 6;
+        let shift = at & 63;
+        let mut need = 0u64;
+        // Word 0 covers `min(len, 64 - shift)` slots starting at `at`.
+        let lo_bits = all_mask << shift;
+        let prev_cbv0 = self.cbv[w0];
+        let new_cbv0 = lo_bits & !prev_cbv0;
+        if new_cbv0 != 0 {
+            if prev_cbv0 == 0 {
+                self.touched_cbv.push(w0 as u32);
+            }
+            self.cbv[w0] = prev_cbv0 | new_cbv0;
+            need |= new_cbv0 >> shift;
+        }
+        if sbuf_mask != 0 {
+            let sbuf_lo = sbuf_mask << shift;
+            let prev_sb0 = self.sbuf[w0];
+            let new_sb0 = sbuf_lo & !prev_sb0;
+            if new_sb0 != 0 {
+                if prev_sb0 == 0 {
+                    self.touched_sbuf.push(w0 as u32);
+                }
+                self.sbuf[w0] = prev_sb0 | new_sb0;
+                need |= new_sb0 >> shift;
+            }
+        }
+        // Word 1 covers any spill across a 64-slot word boundary.
+        let spill = shift + len;
+        if spill > 64 {
+            let w1 = w0 + 1;
+            let hi_shift = 64 - shift;
+            let hi_bits = all_mask >> hi_shift;
+            let prev_cbv1 = self.cbv[w1];
+            let new_cbv1 = hi_bits & !prev_cbv1;
+            if new_cbv1 != 0 {
+                if prev_cbv1 == 0 {
+                    self.touched_cbv.push(w1 as u32);
+                }
+                self.cbv[w1] = prev_cbv1 | new_cbv1;
+                need |= new_cbv1 << hi_shift;
+            }
+            if sbuf_mask != 0 {
+                let sbuf_hi = sbuf_mask >> hi_shift;
+                let prev_sb1 = self.sbuf[w1];
+                let new_sb1 = sbuf_hi & !prev_sb1;
+                if new_sb1 != 0 {
+                    if prev_sb1 == 0 {
+                        self.touched_sbuf.push(w1 as u32);
+                    }
+                    self.sbuf[w1] = prev_sb1 | new_sb1;
+                    need |= new_sb1 << hi_shift;
+                }
+            }
+        }
+        need
+    }
+}
+
 /// What one kind of heap-indexing work named in a scan: the buffers, words, tables and indices
 /// seen, and the candidate indices by heap (its first entry's address).
 struct ScanPart<B: PresentBackend + DescriptorBackend> {
@@ -1763,8 +1864,8 @@ struct ScanPart<B: PresentBackend + DescriptorBackend> {
     seen_buffers: HashSet<(u64, u64, usize)>,
     seen_texture_words: HashSet<(u64, u64)>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
-    /// Fast scan of a span of up to 64 entries: the sbuf offsets already scanned.
-    seen_fast_tables: HashMap<(u64, u64, usize, usize), (u64, u64)>,
+    /// Per-(bindless heap, table heap) slot bitsets so overlapping/subrange tables never rescan slots.
+    seen_table_slots: HashMap<(u64, u64), ScannedTableSlots>,
     seen_indices: HashSet<(u64, usize)>,
     seen_bits_by_heap: HashMap<u64, Vec<u64>>,
     by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>,
@@ -1778,7 +1879,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
             seen_buffers: HashSet::default(),
             seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
-            seen_fast_tables: HashMap::default(),
+            seen_table_slots: HashMap::default(),
             seen_indices: HashSet::default(),
             seen_bits_by_heap: HashMap::default(),
             by_heap: HashMap::default(),
@@ -1795,7 +1896,9 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
         }
         self.seen_texture_words.clear();
         self.seen_tables.clear();
-        self.seen_fast_tables.clear();
+        for slots in self.seen_table_slots.values_mut() {
+            slots.clear_reuse();
+        }
         self.seen_indices.clear();
         for (heap_start, (_, indices, _, _)) in self.by_heap.drain() {
             if let Some(bits) = self.seen_bits_by_heap.get_mut(&heap_start) {
@@ -2038,7 +2141,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             seen_buffers,
             seen_texture_words,
             seen_tables,
-            seen_fast_tables,
+            seen_table_slots,
             seen_indices,
             seen_bits_by_heap,
             by_heap,
@@ -2329,16 +2432,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             continue;
                         }
                         if deps.is_none() {
-                            let want_sbuf = sbuf_mask & want_cbv;
-                            let done = seen_fast_tables
-                                .entry((heap_start, th.start, at, end))
-                                .or_insert((0, 0));
-                            let need = (want_cbv & !done.0) | (want_sbuf & !done.1);
+                            let need = seen_table_slots
+                                .entry((heap_start, th.start))
+                                .or_default()
+                                .claim_span(at, end, want_cbv, sbuf_mask & want_cbv);
                             if need == 0 {
                                 continue;
                             }
-                            done.0 |= want_cbv;
-                            done.1 |= want_sbuf;
                             if need != all_mask {
                                 only = Some(need);
                             }
@@ -5237,5 +5337,23 @@ mod tests {
         let deps_narrow = held_scan.deps.take().expect("deps set");
         assert_eq!(deps_narrow.records.len(), 1);
         assert_eq!((deps_narrow.records[0].1, deps_narrow.records[0].2), (0, 1));
+    }
+
+    #[test]
+    fn scanned_table_slots_dedups_overlaps_word_crossings_and_sbuf_promotions() {
+        let mut s = ScannedTableSlots::default();
+        // Cross-64-boundary span [56..72) (len 16) with sbuf at offset 2 (slot 58) and 10 (slot 66).
+        assert_eq!(s.claim_span(56, 72, u64::MAX, (1 << 2) | (1 << 10)), (1u64 << 16) - 1);
+        // Subrange [58..68) with already-scanned sbuf bit at offset 0 (slot 58): 0 slots needed.
+        assert_eq!(s.claim_span(58, 68, u64::MAX, 1 << 0), 0);
+        // Overlapping span [60..80) (len 20): slots 60..72 already CBV-scanned, only 72..80 (offsets 12..20) needed.
+        assert_eq!(s.claim_span(60, 80, u64::MAX, 0), 0xFF << 12);
+        // Re-visiting [56..72) requesting a NEW sbuf at offset 5 (slot 61) and 11 (slot 67): only those 2 bits!
+        assert_eq!(s.claim_span(56, 72, u64::MAX, (1 << 2) | (1 << 5) | (1 << 10) | (1 << 11)), (1 << 5) | (1 << 11));
+        // Second time with the same sbuf mask: 0 slots needed.
+        assert_eq!(s.claim_span(56, 72, u64::MAX, (1 << 5) | (1 << 11)), 0);
+        // `clear_reuse` zeroes all touched words so the next submission scans fresh.
+        s.clear_reuse();
+        assert_eq!(s.claim_span(56, 72, u64::MAX, 0), (1u64 << 16) - 1);
     }
 }
