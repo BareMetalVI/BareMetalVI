@@ -805,15 +805,14 @@ impl<B: ComputeBackend> Pages<B> {
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) == words }
     }
 
-    /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
-    /// dword old or new (one aligned store a dword), not the words all old or all new.
+    /// dword old or new (one aligned store a dword, coalesced into aligned 64/128-bit stores on
+    /// little-endian targets), not the words all old or all new.
+    #[inline]
     pub fn write_at(&self, at: usize, words: &[u32]) {
         assert!((at + words.len()) * 4 <= self.len);
-        for (i, &w) in words.iter().enumerate() {
-            // SAFETY: inside the buffer `buf` keeps, which is dword aligned.
-            unsafe { self.ptr.cast::<u32>().add(at + i).write_volatile(w) };
-        }
+        // SAFETY: `(at + words.len()) * 4 <= self.len` inside the dword-aligned buffer `self.buf`.
+        unsafe { write_words_volatile(self.ptr.cast::<u32>().add(at), words) };
     }
 
     /// Writes `words` from the start.
@@ -830,6 +829,54 @@ impl<B: ComputeBackend> Pages<B> {
         unsafe {
             std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast::<u32>().add(at), words.len());
         }
+    }
+}
+
+/// Coalesced volatile dword writes into coherent shared GPU buffers.
+///
+/// # Safety
+/// `dst..dst.add(words.len())` must be live, writable, and 4-byte aligned.
+#[inline]
+unsafe fn write_words_volatile(dst: *mut u32, words: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        let align = dst as usize;
+        if words.len() == 8 && align & 15 == 0 {
+            let mut lanes = [0u128; 2];
+            for (k, slot) in lanes.iter_mut().enumerate() {
+                let b = k * 4;
+                *slot = u128::from(words[b])
+                    | (u128::from(words[b + 1]) << 32)
+                    | (u128::from(words[b + 2]) << 64)
+                    | (u128::from(words[b + 3]) << 96);
+            }
+            let p = dst.cast::<u128>();
+            // SAFETY: `dst` is 16-byte aligned and covers 32 bytes (`8 * 4`).
+            unsafe {
+                p.write_volatile(lanes[0]);
+                p.add(1).write_volatile(lanes[1]);
+            }
+            return;
+        }
+        if words.len() == 8 && align & 7 == 0 {
+            let p = dst.cast::<u64>();
+            for k in 0..4 {
+                let q = u64::from(words[k * 2]) | (u64::from(words[k * 2 + 1]) << 32);
+                // SAFETY: `dst` is 8-byte aligned and covers 32 bytes.
+                unsafe { p.add(k).write_volatile(q) };
+            }
+            return;
+        }
+        if words.len() == 2 && align & 7 == 0 {
+            let q = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            // SAFETY: `dst` is 8-byte aligned and covers 8 bytes.
+            unsafe { dst.cast::<u64>().write_volatile(q) };
+            return;
+        }
+    }
+    for (i, &w) in words.iter().enumerate() {
+        // SAFETY: caller guarantees `dst..dst.add(words.len())` is live and 4-byte aligned.
+        unsafe { dst.add(i).write_volatile(w) };
     }
 }
 
@@ -1386,5 +1433,33 @@ mod tests {
         }
         assert_eq!(def.keys.len(), PAIRS - 1);
         assert_eq!(chunked.keys.len(), PAIRS);
+    }
+
+    #[test]
+    fn write_at_coalesced_matches_scalar_for_2_8_and_unaligned_words() {
+        let mut backing = vec![0u128; 16]; // 256 bytes, 16-byte aligned
+        let base = backing.as_mut_ptr().cast::<u32>();
+        let w8 = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00, 1, 2, 3, 4];
+        let w2 = [0xDEAD_BEEF, 0xCAFE_BABE];
+        // SAFETY: `backing` is 64 live dwords (16-byte aligned).
+        unsafe {
+            // 16-byte aligned 8-dword write (at = 0)
+            write_words_volatile(base, &w8);
+            // 8-byte (not 16-byte) aligned 8-dword write (at = 10 -> byte 40)
+            write_words_volatile(base.add(10), &w8);
+            // 4-byte (not 8-byte) aligned 8-dword write (at = 21 -> byte 84)
+            write_words_volatile(base.add(21), &w8);
+            // 8-byte aligned 2-dword write (at = 32 -> byte 128)
+            write_words_volatile(base.add(32), &w2);
+            // 4-byte aligned 2-dword write (at = 35 -> byte 140)
+            write_words_volatile(base.add(35), &w2);
+        }
+        // SAFETY: `backing` is 256 bytes = 64 dwords.
+        let got = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u32>(), 64) };
+        assert_eq!(&got[0..8], &w8);
+        assert_eq!(&got[10..18], &w8);
+        assert_eq!(&got[21..29], &w8);
+        assert_eq!(&got[32..34], &w2);
+        assert_eq!(&got[35..37], &w2);
     }
 }

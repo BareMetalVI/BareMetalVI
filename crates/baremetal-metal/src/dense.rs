@@ -25,14 +25,15 @@ static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn pages_live() -> (usize, usize) {
     (PAGES.load(Relaxed), PAGE_BYTES.load(Relaxed))
 }
-/// Direct-mapped Fibonacci cache of allocation keys -> slab ids: 256 slots (4 KiB L1D-resident)
-/// eliminates `HashMap` lookups across both pool buffers and hot textures on ring-heap rewrites.
-const DIRECT_SLOTS: usize = 256;
+/// Direct-mapped Fibonacci cache of allocation keys -> slab ids: 2048 slots (32 KiB L1D-resident
+/// on Apple Silicon) eliminates `HashMap` lookups across both pool buffers and ~1,500+ hot
+/// working-set textures on ring-heap rewrites.
+const DIRECT_SLOTS: usize = 2048;
 const DIRECT_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
 
 #[inline(always)]
 fn direct_slot(key: usize) -> usize {
-    ((key as u64).wrapping_mul(DIRECT_FIB_MULT) >> 56) as usize
+    ((key as u64).wrapping_mul(DIRECT_FIB_MULT) >> 53) as usize
 }
 
 const VIEW_RO_BIT: u32 = 1 << 31;
@@ -287,7 +288,7 @@ impl<R, V> Dense<R, V> {
     #[inline]
     fn id(&mut self, key: usize, make: impl FnOnce() -> R) -> u32 {
         let slot = direct_slot(key);
-        // SAFETY: `slot < DIRECT_SLOTS` (256, top 8 bits of u64).
+        // SAFETY: `slot < DIRECT_SLOTS` (2048, top 11 bits of u64).
         let (k, id) = unsafe { *self.direct.get_unchecked(slot) };
         if id != 0 && k == key as u64 {
             return id;
@@ -333,7 +334,7 @@ impl<R, V> Dense<R, V> {
     #[inline]
     fn view_id(&mut self, key: usize, make: impl FnOnce() -> V) -> u32 {
         let slot = direct_slot(key);
-        // SAFETY: `slot < DIRECT_SLOTS` (256, top 8 bits of u64).
+        // SAFETY: `slot < DIRECT_SLOTS` (2048, top 11 bits of u64).
         let (k, id) = unsafe { *self.view_direct.get_unchecked(slot) };
         if id != 0 && k == key as u64 {
             return id;
@@ -420,6 +421,87 @@ impl<R, V> Dense<R, V> {
         v.view
     }
 
+    /// Updates allocation refcounts when a slot transitions from `old_id` to `new_id` (`old_id != new_id`).
+    /// Fast-paths steady-state ring-heap rewrites where both allocations stay live (`count >= 1`)
+    /// with a single lookup per allocation and zero residency transitions.
+    #[inline(always)]
+    fn update_allocation_counts(&mut self, old_id: u32, new_id: u32) -> Change
+    where
+        R: StickyAlive,
+    {
+        if old_id != 0 && new_id != 0 {
+            let (lo, hi, old_is_lo) = if old_id < new_id {
+                (old_id as usize, new_id as usize, true)
+            } else {
+                (new_id as usize, old_id as usize, false)
+            };
+            let (head, tail) = self.allocations.split_at_mut(hi);
+            let (old_slot, new_slot) = if old_is_lo {
+                (&mut head[lo], &mut tail[0])
+            } else {
+                (&mut tail[0], &mut head[lo])
+            };
+            if let (Some(old_a), Some(new_a)) = (old_slot.as_mut(), new_slot.as_mut())
+                && new_a.count != 0
+                && old_a.count > 1
+            {
+                new_a.count += 1;
+                old_a.count -= 1;
+                return Change::default();
+            }
+        }
+        self.update_allocation_counts_slow(old_id, new_id)
+    }
+
+    #[cold]
+    fn update_allocation_counts_slow(&mut self, old_id: u32, new_id: u32) -> Change
+    where
+        R: StickyAlive,
+    {
+        let mut change = Change::default();
+        if new_id != 0 {
+            let a = self.allocations[new_id as usize].as_mut().expect("named allocation");
+            if a.count == 0 {
+                self.retired -= 1;
+                self.live += 1;
+                change.added = true;
+                if a.committed {
+                    self.sticky_count -= 1;
+                } else {
+                    change.needs_add = true;
+                    if self.keep_retired && !a.dirty {
+                        a.dirty = true;
+                        self.dirty_ids.push(new_id);
+                    }
+                }
+            }
+            a.count += 1;
+        }
+        if old_id != 0 {
+            let a = self.allocations[old_id as usize].as_mut().expect("counted allocation");
+            a.count -= 1;
+            if a.count == 0 {
+                self.retired += 1;
+                self.live -= 1;
+                change.retired = true;
+                if a.committed {
+                    change.was_committed = true;
+                    change.retired_dead = !a.resource.is_alive();
+                    self.sticky_count += 1;
+                    if self.keep_retired && !a.sticky {
+                        a.sticky = true;
+                        self.sticky_ids.push(old_id);
+                    }
+                } else if self.keep_retired && !a.dirty {
+                    a.dirty = true;
+                    self.dirty_ids.push(old_id);
+                }
+            }
+        }
+        self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
+        change
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub fn set(&mut self, index: usize, key: Option<usize>, make: impl FnOnce() -> R, view: Option<V>) -> Change
@@ -498,49 +580,11 @@ impl<R, V> Dense<R, V> {
         } else {
             view_key.map_or(0, |vk| self.view_id(vk, make_view))
         };
-        let mut change = Change::default();
-        if old_id != new_id {
-            if new_id != 0 {
-                let a = self.allocations[new_id as usize].as_mut().expect("named allocation");
-                if a.count == 0 {
-                    self.retired -= 1;
-                    self.live += 1;
-                    change.added = true;
-                    if a.committed {
-                        self.sticky_count -= 1;
-                    } else {
-                        change.needs_add = true;
-                        if self.keep_retired && !a.dirty {
-                            a.dirty = true;
-                            self.dirty_ids.push(new_id);
-                        }
-                    }
-                }
-                a.count += 1;
-            }
-            if old_id != 0 {
-                let a = self.allocations[old_id as usize].as_mut().expect("counted allocation");
-                a.count -= 1;
-                if a.count == 0 {
-                    self.retired += 1;
-                    self.live -= 1;
-                    change.retired = true;
-                    if a.committed {
-                        change.was_committed = true;
-                        change.retired_dead = !a.resource.is_alive();
-                        self.sticky_count += 1;
-                        if self.keep_retired && !a.sticky {
-                            a.sticky = true;
-                            self.sticky_ids.push(old_id);
-                        }
-                    } else if self.keep_retired && !a.dirty {
-                        a.dirty = true;
-                        self.dirty_ids.push(old_id);
-                    }
-                }
-            }
-            self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
-        }
+        let change = if old_id != new_id {
+            self.update_allocation_counts(old_id, new_id)
+        } else {
+            Change::default()
+        };
         let view_retired = self.update_view_counts(old_view_id, new_view_id);
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
@@ -594,49 +638,11 @@ impl<R, V> Dense<R, V> {
             }
             None => 0,
         };
-        let mut change = Change::default();
-        if old_id != new_id {
-            if new_id != 0 {
-                let a = self.allocations[new_id as usize].as_mut().expect("named allocation");
-                if a.count == 0 {
-                    self.retired -= 1;
-                    self.live += 1;
-                    change.added = true;
-                    if a.committed {
-                        self.sticky_count -= 1;
-                    } else {
-                        change.needs_add = true;
-                        if self.keep_retired && !a.dirty {
-                            a.dirty = true;
-                            self.dirty_ids.push(new_id);
-                        }
-                    }
-                }
-                a.count += 1;
-            }
-            if old_id != 0 {
-                let a = self.allocations[old_id as usize].as_mut().expect("counted allocation");
-                a.count -= 1;
-                if a.count == 0 {
-                    self.retired += 1;
-                    self.live -= 1;
-                    change.retired = true;
-                    if a.committed {
-                        change.was_committed = true;
-                        change.retired_dead = !a.resource.is_alive();
-                        self.sticky_count += 1;
-                        if self.keep_retired && !a.sticky {
-                            a.sticky = true;
-                            self.sticky_ids.push(old_id);
-                        }
-                    } else if self.keep_retired && !a.dirty {
-                        a.dirty = true;
-                        self.dirty_ids.push(old_id);
-                    }
-                }
-            }
-            self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
-        }
+        let change = if old_id != new_id {
+            self.update_allocation_counts(old_id, new_id)
+        } else {
+            Change::default()
+        };
         self.update_view_counts(old_view_id, new_view_id);
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
@@ -1058,5 +1064,57 @@ mod tests {
         assert!(!r5.2);
         assert_eq!(dense.retired_views(), 0);
         assert!(dense.take_retired_views().is_empty());
+    }
+
+    #[test]
+    fn direct_cache_2048_and_steady_state_ring_rewrites_preserve_residency() {
+        const PERSISTENT: usize = 1500;
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(PERSISTENT + 256, true);
+        let resources: Vec<Rc<usize>> = (1..=PERSISTENT).map(Rc::new).collect();
+        for (i, r) in resources.iter().enumerate() {
+            let key = (i + 1) * 64;
+            let c = dense.set_entry(i, Some(key), || r.clone(), None, true);
+            assert!(c.added && c.needs_add);
+        }
+        assert_eq!(dense.reconcile(|_| {}, |_| unreachable!()), (PERSISTENT as u64, 0));
+        dense.finish_commit();
+
+        // Populate a ring slot once (transitions key 64 count 1 -> 2), then rotate across all 1500
+        // persistent allocations via write_entry_fused: every rewrite stays on the steady-state
+        // path with zero residency changes and exact entry/live counts.
+        let ring_slot = PERSISTENT + 7;
+        let first = dense
+            .write_entry_fused(
+                ring_slot,
+                Some(64),
+                None,
+                || false,
+                || {},
+                || panic!("already resident"),
+                || unreachable!(),
+                true,
+            )
+            .expect("initial ring write");
+        assert_eq!(first, (Change::default(), true, false));
+        for i in 1..PERSISTENT {
+            let key = (i + 1) * 64;
+            let res = dense
+                .write_entry_fused(
+                    ring_slot,
+                    Some(key),
+                    None,
+                    || false,
+                    || {},
+                    || panic!("already resident"),
+                    || unreachable!(),
+                    true,
+                )
+                .expect("ring rewrite");
+            assert_eq!(res, (Change::default(), false, false));
+        }
+        assert_eq!(dense.entries(), PERSISTENT + 1);
+        assert_eq!(dense.live(), PERSISTENT);
+        assert_eq!(dense.retired(), 0);
+        assert_eq!(dense.reconcile(|_| unreachable!(), |_| unreachable!()), (0, 0));
     }
 }
