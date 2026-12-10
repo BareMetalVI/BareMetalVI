@@ -96,6 +96,7 @@ pub(crate) mod twin;
 pub(crate) mod uav_clear;
 #[cfg(target_os = "macos")]
 mod uav_clear_regions;
+mod value_waits;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;

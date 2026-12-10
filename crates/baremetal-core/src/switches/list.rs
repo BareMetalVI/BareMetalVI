@@ -263,6 +263,8 @@ super::switches! {
         "0: read-only buffer views go through record_with_guest instead of the lock-free direct guest path (#148)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
+    GPU_VALUE_WAITS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: a memory-value wait whose value submitted GPU work writes waits on the GPU, not on the CPU (#1068, expires 14 days after merge)";
     GUEST_DESCRIPTORS: Enum = "1", Gpu, Stable, Value,
         "1: buffer views carry their console descriptor in the heap slot; 0: CPU mirror only; verify: compare both (#46, #173)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,

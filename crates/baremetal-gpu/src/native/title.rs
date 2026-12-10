@@ -786,6 +786,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
     /// Bounded, error-safe intra-frame GPU `encodeWaitForEvent` lowering state.
     lower: std::cell::RefCell<GpuWaitLowering<B>>,
+    /// `BAREMETAL_GPU_VALUE_WAITS` (#1068): the words value waits read, as fences, and the waits
+    /// made on them on the GPU.
+    value_waits: super::value_waits::ValueWaits<B::Fence>,
     /// What the backend could not make yet (#486).
     unmade: Unmade,
     /// Backend fences of ghost keys ([`GHOST`]): not title fences, so not in `fences`.
@@ -928,6 +931,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             requested: Default::default(),
             waiting: Default::default(),
             lower: std::cell::RefCell::new(GpuWaitLowering::default()),
+            value_waits: Default::default(),
             unmade: Unmade::default(),
             ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
@@ -1136,6 +1140,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
+            if super::value_waits::on() {
+                let memory = self.host.memory();
+                for w in &waits {
+                    let now = read_title(&memory, w.address, w.bytes);
+                    self.value_waits.note(w, now, |value| self.host.backend.create_fence(value).ok());
+                }
+            }
             let seg = Rc::new(list);
             let ptr = Rc::as_ptr(&seg) as usize;
             if !waits.is_empty() {
@@ -1384,11 +1395,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            value_waits,
             ..
         } = self;
         let memory = host.memory();
         let error_safe = host.backend.supports_error_safe_event_wait();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        // BAREMETAL_GPU_VALUE_WAITS (#1068): the CPU side of the GPU value waits, then the slots, for
+        // the hold queue's GPU test and for `run`, which writes them.
+        let gpu_values = super::value_waits::on();
+        if gpu_values {
+            value_waits.check(&read, |f| host.backend.completed(f), |f, v| host.backend.signal(f, v));
+        }
+        let value_waits_cell = std::cell::RefCell::new(std::mem::take(value_waits));
         let fence_of =
             |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>, unmade: &Unmade| {
                 wait_fence(&host.backend, waiting, unmade, token)
@@ -1738,7 +1757,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
         let mut execute_piece = |queue: usize,
                                  lists: Vec<Rc<NativeList<B>>>,
-                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>| {
+                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>,
+                                 value_signals: Vec<(Rc<B::Fence>, u64)>| {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
@@ -1810,6 +1830,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &value_sig {
                 signals.push((&**f, *v));
             }
+            signals.extend(value_signals.iter().map(|(f, v)| (&**f, *v)));
             match host.execute(&q, &refs, &wait_refs, &signals) {
                 Ok(()) => {
                     back.submitted(host, textures, ours);
@@ -1934,7 +1955,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             }
         };
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, _gpu_waits: Vec<ValueWait>| {
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, value_gpu_waits: Vec<ValueWait>| {
             let mut cur_waits: Vec<(Rc<B::Fence>, u64)>;
             let mut per_seg_waits: Vec<(Rc<NativeList<B>>, Vec<(Rc<B::Fence>, u64)>)> =
                 Vec::with_capacity(lists.len());
@@ -1973,20 +1994,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     per_seg_waits.push((seg, seg_gpu_waits));
                 }
             }
+            // #1068: the memory-value waits the hold queue gave to the GPU, for the first piece.
+            if !value_gpu_waits.is_empty() {
+                cur_waits.extend(value_waits_cell.borrow_mut().gpu_waits(&value_gpu_waits));
+            }
             // Split the piece at any later segment that carries lowered GPU waits so earlier
             // segments in the same piece never wait on a later segment's event.
             let mut cur_lists: Vec<Rc<NativeList<B>>> = Vec::new();
+            let mut cur_signals: Vec<(Rc<B::Fence>, u64)> = Vec::new();
             for (seg, seg_waits) in per_seg_waits {
                 if !cur_lists.is_empty() && !seg_waits.is_empty() {
                     let piece = std::mem::take(&mut cur_lists);
                     let waits = std::mem::take(&mut cur_waits);
-                    execute_piece(queue, piece, waits);
+                    execute_piece(queue, piece, waits, std::mem::take(&mut cur_signals));
                 }
                 cur_waits.extend(seg_waits);
+                // #1068: a list that writes a waited word ends its piece, so the word's fence is
+                // signalled when that list is done, not after the lists queued behind it.
+                let writes = if gpu_values { value_waits_cell.borrow_mut().writes(&seg.value_writes) } else { Vec::new() };
                 cur_lists.push(seg);
+                if !writes.is_empty() {
+                    cur_signals.extend(writes);
+                    let piece = std::mem::take(&mut cur_lists);
+                    execute_piece(queue, piece, std::mem::take(&mut cur_waits), std::mem::take(&mut cur_signals));
+                }
             }
             if !cur_lists.is_empty() {
-                execute_piece(queue, cur_lists, cur_waits);
+                execute_piece(queue, cur_lists, cur_waits, cur_signals);
             }
         };
         let mut signal = |n: usize, _: u64| {
@@ -2070,13 +2104,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
+        let mut gpu_serve = |w: &ValueWait| value_waits_cell.borrow().can_wait_on_gpu(w, |f| host.backend.completed(f));
         let done = held.pump(&mut World {
             read: &pump_read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
-            gpu: None,
+            gpu: if gpu_values { Some(&mut gpu_serve) } else { None },
         });
+        *value_waits = value_waits_cell.into_inner();
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
         for (_, kind, held_for) in &done.released {
