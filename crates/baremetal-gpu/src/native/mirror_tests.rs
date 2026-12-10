@@ -6187,3 +6187,47 @@ fn memory_table_ring_absorbs_streaming_burst_without_evicting_inflight_slots() {
         "expanded ring must reuse warmed slots with zero new allocations"
     );
 }
+
+#[test]
+fn classify_changes_hits_entry_cache_without_locking_views_and_invalidates_on_forget() {
+    use crate::descriptor::{VIEW_LOCKS, View, forget, record};
+    const PAGE: usize = 65536;
+    const VA: usize = 0x7320_0000;
+    const RES: usize = 0x5e00_e7c2;
+    let pool = PoolInfo { id: 7, base: 0x1000_0000, len: 4 * PAGE, memory_entry: None };
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = false;
+    h.record_loads = true;
+    h.dense_entries = true;
+    h.entry_mode.set(EntryMode::On);
+    h.memory.mapped(VA, PAGE, &pool, 0);
+    h.register_buffer(RES, VA as u64, 4096);
+    let step = NativeHost::<Recording>::step(HeapKind::Resource) as usize;
+    let records = [0u32; 64];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let at = |i: usize| start + (i * step) as u64;
+    let mut desc = [0u32; 10];
+    // Plain structured buffer SRV: dimension=1, first=0, count=64, stride=24 (non-typed).
+    (desc[1], desc[6], desc[7]) = (1, 64, 24);
+    record(at(0), View::Shader(RES, Some(desc)));
+    // Populate entry_cache via remirror_tables on slot 0.
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+    assert_eq!(h.entry_hits.get(), 0);
+    let first = heap.heap.borrow()[&0];
+    // Copy the same ticket into slot 1: classify_changes must answer from entry_cache with 0 VIEW_LOCKS.
+    unsafe { (at(1) as *mut [u8; 12]).write_unaligned((at(0) as *const [u8; 12]).read_unaligned()) };
+    VIEW_LOCKS.set(0);
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+    assert_eq!(VIEW_LOCKS.get(), 0, "entry_cache hit in classify_changes must not lock VIEWS");
+    assert_eq!(heap.heap.borrow()[&1], first);
+    // Releasing the resource frees the view in VIEWS and bumps freed_views(): slot 2 must NOT hit entry_cache.
+    forget(RES);
+    unsafe { (at(2) as *mut [u8; 12]).write_unaligned((at(0) as *const [u8; 12]).read_unaligned()) };
+    VIEW_LOCKS.set(0);
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+    assert!(VIEW_LOCKS.get() >= 1, "freed view must invalidate entry_cache and re-check VIEWS");
+    assert!(!heap.heap.borrow().contains_key(&2), "stale view must not be mirrored");
+    h.drop_heap(start);
+    let _ = records;
+}

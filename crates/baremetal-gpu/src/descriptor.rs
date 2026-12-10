@@ -365,6 +365,23 @@ static VIEW_HEAP_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 #[cfg(target_os = "macos")]
 static VIEW_HEAP_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Monotonic count of views removed from [`VIEWS`] (by resource release or reclaim sweep),
+/// incremented under the `VIEWS` lock before release so readers pairing with `Acquire` see any
+/// invalidation before observing a freed ticket.
+static FREED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn freed_views() -> u64 {
+    FREED_VIEWS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn note_freed_views(n: u64) {
+    if n > 0 {
+        FREED_VIEWS.fetch_add(n, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn note_shader_visible_view_heap(start: u64, size: u64) {
     use std::sync::atomic::Ordering::Release;
@@ -936,6 +953,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut freed = 0u64;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -948,7 +966,9 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        freed += 1;
     }
+    note_freed_views(freed);
 }
 
 /// `f` over the view table's entries and its count of free ones, under its lock (the memory

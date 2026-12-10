@@ -151,6 +151,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_chunks = self.pool_chunks.borrow_buffers();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let mut writer = self.backend.begin_heap_writes(&heap.heap);
+        let freed_views = crate::descriptor::freed_views();
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
         #[cfg(target_os = "macos")]
@@ -273,7 +274,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ..
                 } => {
                     let Some(buffer) =
-                        self.quick_buffer(record, addr, size, &pool, pool_chunks.as_deref(), cache.as_deref())
+                        self.quick_buffer(record, addr, size, &pool, pool_chunks.as_deref(), cache.as_deref(), freed_views)
                     else {
                         // Let the ordered path drain releases or resolve a new pool or span
                         // once these borrows have been dropped.
@@ -440,6 +441,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pool: &PoolHits<B::Buffer>,
         pool_chunks: Option<&baremetal_core::fast_hash::HashMap<(usize, usize, usize), Rc<B::Buffer>>>,
         cache: Option<&EntryCache<B::Buffer>>,
+        freed_views: u64,
     ) -> Option<Buffer<B::Buffer>> {
         if self.entry_mode.get() == EntryMode::Verify
             || self.quick_buffer_cleanup == PrepMode::Verify
@@ -450,7 +452,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if generation != self.release_generation.get() {
             return None;
         }
-        if cache.is_some_and(|c| c.generation != generation || c.map.len() >= ENTRY_CACHE_LIMIT) {
+        if cache.is_some_and(|c| {
+            c.generation != generation
+                || c.freed_views != freed_views
+                || c.map.len() >= ENTRY_CACHE_LIMIT
+        }) {
             return None;
         }
 
@@ -594,6 +600,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     &self.last_pool.borrow(),
                     pool_chunks.as_deref(),
                     cache.as_deref(),
+                    crate::descriptor::freed_views(),
                 )?;
                 let words = b
                     .words

@@ -228,6 +228,10 @@ enum EntryMode { Off, On, Verify }
 struct EntryHit<Buf> {
     addr: u64,
     size: u32,
+    key: Option<usize>,
+    constant: bool,
+    table_words: Option<([u32; 8], u32)>,
+    resources_epoch: u64,
     /// Weak: the cache never keeps a pool buffer alive.
     buf: std::rc::Weak<Buf>,
     ptr: *const u8,
@@ -239,10 +243,21 @@ struct EntryHit<Buf> {
 /// signatures, mappings and buffers they came from change with the pool table's generation.
 struct EntryCache<Buf> {
     generation: u64,
+    freed_views: u64,
     map: CacheMap<u64, EntryHit<Buf>>,
 }
 impl<Buf> Default for EntryCache<Buf> {
-    fn default() -> Self { Self { generation: u64::MAX, map: CacheMap::default() } }
+    fn default() -> Self { Self { generation: u64::MAX, freed_views: 0, map: CacheMap::default() } }
+}
+impl<Buf> EntryCache<Buf> {
+    #[inline]
+    fn classify_quick(&self, record: [u8; 12], deps: table_clean::Dependencies, freed_views: u64) -> Option<Quick> {
+        if self.generation != deps.memory || self.freed_views != freed_views { return None; }
+        let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
+        let h = self.map.get(&ticket)?;
+        ((h.key.is_none() || h.resources_epoch == deps.resources) && h.buf.strong_count() > 0)
+            .then_some(Quick::Buffer { addr: h.addr, size: h.size, key: h.key, constant: h.constant, words: h.table_words })
+    }
 }
 /// Resolutions kept at most; a full cache starts over.
 const ENTRY_CACHE_LIMIT: usize = 1 << 18;
@@ -3778,6 +3793,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pending = heap.pending_mirror.borrow();
         let resources = self.resources.borrow();
         let mirror_cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
+        let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+        let freed_views = crate::descriptor::freed_views();
         let spans = self.cache_mirrors.then(|| self.spans.borrow());
         let images = self.keep_placed_srv.then(|| heap.images.borrow());
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
@@ -3904,6 +3921,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let hit_idx = hits.len() as u32;
                         hits.push(Rc::clone(c));
                         Quick::Cached(hit_idx)
+                    } else if let Some(hit) = entry_cache.as_deref().and_then(|ec| ec.classify_quick(record, dependencies, freed_views)) {
+                        hit
                     } else {
                         let views = views.get_or_insert_with(crate::descriptor::view_records);
                         let view = views.get(record);
@@ -3952,6 +3971,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pending = heap.pending_mirror.borrow();
         let resources = self.resources.borrow();
         let mirror_cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
+        let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+        let freed_views = crate::descriptor::freed_views();
         let spans = self.cache_mirrors.then(|| self.spans.borrow());
         let images = self.keep_placed_srv.then(|| heap.images.borrow());
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
@@ -4121,6 +4142,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let hit_idx = cached_hits.len() as u32;
                         cached_hits.push(Rc::clone(c));
                         Quick::Cached(hit_idx)
+                    } else if let Some(hit) = entry_cache.as_deref().and_then(|ec| ec.classify_quick(record, dependencies, freed_views)) {
+                        hit
                     } else {
                         let views = views.get_or_insert_with(crate::descriptor::view_records);
                         let view = views.get(record);
@@ -4199,7 +4222,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             Quick::Buffer { addr, size, key, constant, words } => {
                 self.forget_released();
-                let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
+                let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size, key, constant, words, epoch)?;
                 let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
                 // The stamp is replaced below: nothing between here and there can fail.
                 if !skip_cleanup { Self::forget_views(heap, index); }
@@ -4230,8 +4253,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// checked against the range; the generation is read before any resolution, so a change
     /// during one leaves the result under a generation that is dropped at the next look.
     /// Everything else a mirror does to the entry (side tables, stamp, residency) still runs.
-    #[allow(clippy::type_complexity)]
-    fn resolve_entry(&self, record: [u8; 12], addr: u64, size: u32) -> Option<(Rc<B::Buffer>, *const u8, Option<u64>, Option<[u64; 3]>)> {
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn resolve_entry(
+        &self,
+        record: [u8; 12],
+        addr: u64,
+        size: u32,
+        key: Option<usize>,
+        constant: bool,
+        table_words: Option<([u32; 8], u32)>,
+        resources_epoch: u64,
+    ) -> Option<(Rc<B::Buffer>, *const u8, Option<u64>, Option<[u64; 3]>)> {
         let mode = self.entry_mode.get();
         let len = u64::from(size);
         if mode == EntryMode::Off {
@@ -4239,12 +4271,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Some((buf, ptr, sig, None));
         }
         let generation = self.memory.generation();
+        let freed_views = crate::descriptor::freed_views();
         let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
         let kept = {
             let mut cache = self.entry_cache.borrow_mut();
-            if cache.generation != generation || cache.map.len() >= ENTRY_CACHE_LIMIT {
+            if cache.generation != generation || cache.freed_views != freed_views || cache.map.len() >= ENTRY_CACHE_LIMIT {
                 cache.map.clear();
                 cache.generation = generation;
+                cache.freed_views = freed_views;
             }
             cache.map.get(&ticket).filter(|h| h.addr == addr && h.size == size).and_then(|h| Some((h.buf.upgrade()?, h.ptr, h.sig, h.words)))
         };
@@ -4272,7 +4306,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (buf, ptr, sig) = self.resolve_pool_followed(addr, len).ok().flatten()?;
         let words = self.backend.buffer_words(&buf, ptr, size);
         if let Some(words) = words {
-            self.entry_cache.borrow_mut().map.insert(ticket, EntryHit { addr, size, buf: Rc::downgrade(&buf), ptr, sig, words });
+            self.entry_cache.borrow_mut().map.insert(
+                ticket,
+                EntryHit { addr, size, key, constant, table_words, resources_epoch, buf: Rc::downgrade(&buf), ptr, sig, words },
+            );
         }
         // Verify mode writes as the cache-off path does.
         Some((buf, ptr, sig, if mode == EntryMode::On { words } else { None }))

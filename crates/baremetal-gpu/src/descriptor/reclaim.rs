@@ -588,6 +588,7 @@ impl Pass {
             at[i] = passes;
             freed += 1;
         }
+        super::note_freed_views(freed as u64);
         self.freed += freed as u64;
         self.at < views.list.len()
     }
