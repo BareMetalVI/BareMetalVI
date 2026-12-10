@@ -12,7 +12,9 @@
 //! another caller's work or could not be started; the caller then does the work its own way.
 
 #[cfg(target_os = "macos")]
-use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
+use super::{
+    MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_glyph_one, probe_one,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
@@ -193,20 +195,25 @@ pub(super) fn spread_round(
     let next = AtomicUsize::new(0);
     let samples = std::sync::Mutex::new(Vec::with_capacity(entries.len()));
     let work = || {
-        let mut scratch = Vec::new();
-        let mut mine = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Relaxed);
-            let Some(job) = entries.get(i) else { break };
-            if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
-                break;
-            }
-            mine.push((i, probe_one(memory, round, job, &mut scratch)));
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(mine);
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut mine = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(job) = entries.get(i) else { break };
+                if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
+                    break;
+                }
+                mine.push((i, probe_one(memory, round, job, &mut scratch)));
+            }
+            samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(mine);
+        });
     };
     if !run(&work) {
         return None;
@@ -220,6 +227,47 @@ pub(super) fn spread_round(
         .count();
     samples.truncate(prefix);
     Some(samples.into_iter().map(|(_, s)| s).collect())
+}
+
+/// Whole-texture glyph probes spread over the kept helpers and the calling thread in order.
+#[cfg(target_os = "macos")]
+pub(super) fn spread_glyphs(
+    memory: &PoolTable,
+    entries: &[ProbeJob],
+) -> Option<(Vec<ProbeSample>, [std::time::Duration; 2])> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<ProbeSample>> = (0..entries.len()).map(|_| OnceLock::new()).collect();
+    let started = std::time::Instant::now();
+    let work = || {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(job) = entries.get(i) else { break };
+                let _ = slots[i].set(probe_glyph_one(memory, job, &mut scratch));
+            }
+        });
+    };
+    if !run(&work) {
+        return None;
+    }
+    let wall = started.elapsed();
+    let samples: Vec<ProbeSample> = slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("glyph probe written once"))
+        .collect();
+    let any_blank = entries.iter().any(|j| j.blank);
+    let any_whole = entries.iter().any(|j| !j.blank);
+    let elapsed = match (any_whole, any_blank) {
+        (true, false) => [wall, std::time::Duration::ZERO],
+        (false, true) => [std::time::Duration::ZERO, wall],
+        _ => [wall / 2, wall / 2],
+    };
+    Some((samples, elapsed))
 }
 
 #[cfg(test)]
@@ -435,6 +483,26 @@ mod tests {
             let kept = summary(prepare_with(&jobs, true));
             assert_eq!(own.len(), jobs.len());
             assert_eq!(kept, own);
+        }
+
+        #[test]
+        fn spread_glyphs_matches_serial_glyph_probes() {
+            let memory = memory();
+            let make = || {
+                let mut jobs = probe_jobs(&memory, std::time::Duration::from_secs(5));
+                jobs.glyphs = jobs.rounds[0].drain(..12).enumerate().map(|(i, mut j)| {
+                    j.blank = i % 2 == 1;
+                    j
+                }).collect();
+                jobs.rounds = [Vec::new(), Vec::new()];
+                jobs
+            };
+            let serial = read_probes_with(make(), false);
+            let parallel = read_probes_with(make(), true);
+            let summary = |r: ProbeResults| -> Vec<_> {
+                r.glyphs.into_iter().map(|(j, s)| (j.key, s)).collect()
+            };
+            assert_eq!(summary(parallel), summary(serial));
         }
     }
 }

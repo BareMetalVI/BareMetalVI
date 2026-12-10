@@ -5399,7 +5399,7 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
 /// Hot and blank rounds at least this long are spread over the kept helpers
 /// (`BAREMETAL_TEXTURE_HELPERS`); shorter ones are not worth waking them.
 #[cfg(target_os = "macos")]
-const SPREAD_PROBES: usize = 64;
+const SPREAD_PROBES: usize = 8;
 
 /// One probe of a hot (`round` 0) or blank (`round` 1) texture.
 #[cfg(target_os = "macos")]
@@ -5411,27 +5411,40 @@ fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec
     }
 }
 
+/// One whole-texture glyph probe.
+#[cfg(target_os = "macos")]
+fn probe_glyph_one(memory: &PoolTable, job: &ProbeJob, scratch: &mut Vec<u8>) -> ProbeSample {
+    if job.blank {
+        ProbeSample::Blank(probe_nonzero_whole(Some(memory), job.at, job.size, job.partial, scratch))
+    } else {
+        WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WHOLE_PROBES[1].fetch_add(job.size as u64, std::sync::atomic::Ordering::Relaxed);
+        ProbeSample::Whole(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), true, job.partial, scratch))
+    }
+}
+
 /// [`read_probes`], its rounds spread over the kept helpers or not.
 #[cfg(target_os = "macos")]
 fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut scratch = Vec::new();
-    let mut glyphs = Vec::with_capacity(jobs.glyphs.len());
     let mut elapsed = [std::time::Duration::ZERO; 2];
-    for job in jobs.glyphs {
-        let t0 = std::time::Instant::now();
-        let sample = if job.blank {
-            let written = probe_nonzero_whole(Some(&jobs.memory), job.at, job.size, job.partial, &mut scratch);
-            elapsed[1] += t0.elapsed();
-            ProbeSample::Blank(written)
-        } else {
-            WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE_PROBES[1].fetch_add(job.size as u64, std::sync::atomic::Ordering::Relaxed);
-            let hash = probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), true, job.partial, &mut scratch);
-            elapsed[0] += t0.elapsed();
-            ProbeSample::Whole(hash)
-        };
-        glyphs.push((job, sample));
-    }
+    let glyphs: Vec<(ProbeJob, ProbeSample)> = if spread
+        && jobs.glyphs.len() >= 2
+        && let Some((samples, g_elapsed)) = helpers::spread_glyphs(&jobs.memory, &jobs.glyphs)
+    {
+        elapsed[0] += g_elapsed[0];
+        elapsed[1] += g_elapsed[1];
+        jobs.glyphs.into_iter().zip(samples).collect()
+    } else {
+        let mut out = Vec::with_capacity(jobs.glyphs.len());
+        for job in jobs.glyphs {
+            let t0 = std::time::Instant::now();
+            let sample = probe_glyph_one(&jobs.memory, &job, &mut scratch);
+            elapsed[usize::from(job.blank)] += t0.elapsed();
+            out.push((job, sample));
+        }
+        out
+    };
     #[cfg(target_os = "macos")]
     if !glyphs.is_empty() {
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, glyphs.len() as u64);
