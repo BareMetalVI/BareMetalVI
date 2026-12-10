@@ -385,7 +385,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
     #[cfg(target_os = "macos")]
     cache_working: RefCell<(u64, baremetal_core::fast_hash::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<CacheMap<[u8; 12], Rc<mirror_cache::CachedMirror<B::Descriptor>>>>,
+    mirror_cache: RefCell<mirror_cache::MirrorCacheMap<B::Descriptor>>,
     mirror_cache_index: RefCell<mirror_cache::MirrorCacheIndex>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,

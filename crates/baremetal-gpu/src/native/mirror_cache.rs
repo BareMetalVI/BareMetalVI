@@ -222,6 +222,184 @@ impl MirrorCacheIndex {
     }
 }
 
+enum DirectSlot<E> {
+    Vacant,
+    Removed,
+    Live(u32, Rc<CachedMirror<E>>),
+}
+
+/// Direct-indexed mirror cache keyed by `[VIEW_TAG, view_index, generation]` for O(1) lookups.
+///
+/// Almost every cached descriptor record carries `VIEW_TAG` and a dense `view_index` well below
+/// `DIRECT_LIMIT` (strictly below `DIRECT_GUEST_UAV_INDEX = 0xFFFF_FFFD`). Storing those entries
+/// in a flat `Vec` indexed by `view_index` replaces per-entry 12-byte hashing with one bounds
+/// check and one `u32` generation compare, falling back to `overflow` only for sentinel indices
+/// or generation collisions.
+pub(super) struct MirrorCacheMap<E> {
+    direct: Vec<DirectSlot<E>>,
+    live_direct: Vec<u32>,
+    direct_len: usize,
+    overflow: CacheMap<[u8; 12], Rc<CachedMirror<E>>>,
+}
+
+impl<E> Default for MirrorCacheMap<E> {
+    fn default() -> Self {
+        Self {
+            direct: Vec::new(),
+            live_direct: Vec::new(),
+            direct_len: 0,
+            overflow: CacheMap::default(),
+        }
+    }
+}
+
+impl<E> MirrorCacheMap<E> {
+    /// Upper bound on direct-indexed view slots (strictly below `DIRECT_GUEST_UAV_INDEX = 0xFFFF_FFFD`).
+    const DIRECT_LIMIT: usize = 262_144;
+    const TAG_BYTES: [u8; 4] = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+
+    #[inline(always)]
+    fn direct_key(record: &[u8; 12]) -> Option<(usize, u32)> {
+        if record[0..4] != Self::TAG_BYTES {
+            return None;
+        }
+        let idx = u32::from_le_bytes([record[4], record[5], record[6], record[7]]) as usize;
+        if idx >= Self::DIRECT_LIMIT {
+            return None;
+        }
+        let ver = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
+        Some((idx, ver))
+    }
+
+    #[inline(always)]
+    fn make_record(idx: u32, ver: u32) -> [u8; 12] {
+        let mut r = [0u8; 12];
+        r[0..4].copy_from_slice(&Self::TAG_BYTES);
+        r[4..8].copy_from_slice(&idx.to_le_bytes());
+        r[8..12].copy_from_slice(&ver.to_le_bytes());
+        r
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.direct_len + self.overflow.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.direct_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, record: &[u8; 12]) -> Option<&Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(record) {
+            if let Some(DirectSlot::Live(g, v)) = self.direct.get(idx)
+                && *g == ver
+            {
+                return Some(v);
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+        }
+        self.overflow.get(record)
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, record: &[u8; 12]) -> Option<&mut Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(record) {
+            if matches!(self.direct.get(idx), Some(DirectSlot::Live(g, _)) if *g == ver) {
+                return match &mut self.direct[idx] {
+                    DirectSlot::Live(_, v) => Some(v),
+                    _ => unreachable!(),
+                };
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+        }
+        self.overflow.get_mut(record)
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, record: &[u8; 12]) -> bool {
+        self.get(record).is_some()
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        record: [u8; 12],
+        value: Rc<CachedMirror<E>>,
+    ) -> Option<Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(&record) {
+            if idx >= self.direct.len() {
+                let next_len = (idx + 1).next_power_of_two().clamp(1024, Self::DIRECT_LIMIT);
+                self.direct.resize_with(next_len, || DirectSlot::Vacant);
+            }
+            match &mut self.direct[idx] {
+                DirectSlot::Live(g, slot) if *g == ver => {
+                    return Some(std::mem::replace(slot, value));
+                }
+                slot @ DirectSlot::Live(..) => {
+                    let prev = std::mem::replace(slot, DirectSlot::Live(ver, value));
+                    let DirectSlot::Live(old_ver, old_val) = prev else { unreachable!() };
+                    self.overflow.insert(Self::make_record(idx as u32, old_ver), old_val);
+                    return self.overflow.remove(&record);
+                }
+                slot @ DirectSlot::Removed => {
+                    *slot = DirectSlot::Live(ver, value);
+                    self.direct_len += 1;
+                    return self.overflow.remove(&record);
+                }
+                slot @ DirectSlot::Vacant => {
+                    *slot = DirectSlot::Live(ver, value);
+                    self.live_direct.push(idx as u32);
+                    self.direct_len += 1;
+                    return self.overflow.remove(&record);
+                }
+            }
+        }
+        self.overflow.insert(record, value)
+    }
+
+    pub(super) fn remove(&mut self, record: &[u8; 12]) -> Option<Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(record) {
+            if matches!(self.direct.get(idx), Some(DirectSlot::Live(g, _)) if *g == ver) {
+                let prev = std::mem::replace(&mut self.direct[idx], DirectSlot::Removed);
+                self.direct_len -= 1;
+                let DirectSlot::Live(_, v) = prev else { unreachable!() };
+                return Some(v);
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+        }
+        self.overflow.remove(record)
+    }
+
+    pub(super) fn clear(&mut self) {
+        for idx in self.live_direct.drain(..) {
+            if let Some(slot) = self.direct.get_mut(idx as usize) {
+                *slot = DirectSlot::Vacant;
+            }
+        }
+        self.direct_len = 0;
+        self.overflow.clear();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn keys_vec(&self) -> Vec<[u8; 12]> {
+        let mut out = Vec::with_capacity(self.len());
+        for &idx in &self.live_direct {
+            if let Some(DirectSlot::Live(g, _)) = self.direct.get(idx as usize) {
+                out.push(Self::make_record(idx, *g));
+            }
+        }
+        out.extend(self.overflow.keys().copied());
+        out
+    }
+}
+
 pub(super) struct CachedMirror<E> {
     pub(super) stamp: Rc<MirrorStamp>,
     /// Latest pool-table generation this cached entry is known valid for. Updated in place by
@@ -534,7 +712,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             if self.trace_mirrors {
                 frame_time::count(Metric::CacheEvictions, cache.len() as u64);
-                self.mirror_misses.borrow_mut().extend(cache.keys().map(|r| (*r, Miss::Evicted)));
+                self.mirror_misses.borrow_mut().extend(cache.keys_vec().into_iter().map(|r| (r, Miss::Evicted)));
             }
             cache.clear();
             idx.clear();
@@ -602,5 +780,78 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow().get(&record) {
             let _ = c.typed.set((self.backend.capture_descriptor(&heap.heap, index), typed));
         }
+    }
+}
+
+#[cfg(test)]
+mod mirror_cache_map_tests {
+    use super::*;
+
+    fn dummy_entry(record: [u8; 12], tag: u32) -> Rc<CachedMirror<u32>> {
+        Rc::new(CachedMirror {
+            stamp: Rc::new(MirrorStamp {
+                record,
+                memory: 1,
+                fixed_null: false,
+                memory_independent: true,
+                quick_buffer: false,
+                resources: None,
+                epoch: Cell::new(1),
+            }),
+            memory: Cell::new(1),
+            kind: HeapKind::Resource,
+            entry: tag,
+            typed: std::cell::OnceCell::new(),
+            pending: (false, false),
+            span: None,
+            title: None,
+            image: None,
+            twin_uav: None,
+            twin_srv: None,
+            depth_srv: None,
+            stride: 0,
+            image_word: 0,
+            address: [0; 8],
+        })
+    }
+
+    #[test]
+    fn direct_index_handles_dense_views_gen_collisions_sentinels_and_clear() {
+        let mut map = MirrorCacheMap::<u32>::default();
+        let r1 = MirrorCacheMap::<u32>::make_record(42, 1);
+        let r1_gen2 = MirrorCacheMap::<u32>::make_record(42, 2);
+        let sentinel = MirrorCacheMap::<u32>::make_record(0xFFFF_FFFD, 1);
+        let foreign = [0xAA; 12];
+
+        assert!(map.is_empty());
+        map.insert(r1, dummy_entry(r1, 10));
+        map.insert(sentinel, dummy_entry(sentinel, 20));
+        map.insert(foreign, dummy_entry(foreign, 30));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&r1).unwrap().entry, 10);
+        assert_eq!(map.get(&sentinel).unwrap().entry, 20);
+        assert_eq!(map.get(&foreign).unwrap().entry, 30);
+
+        // Generation collision on same view_index keeps both live without losing older entry.
+        map.insert(r1_gen2, dummy_entry(r1_gen2, 11));
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(&r1).unwrap().entry, 10);
+        assert_eq!(map.get(&r1_gen2).unwrap().entry, 11);
+
+        // Repeated remove + re-insert on the same index must not grow `live_direct`.
+        let live_before = map.live_direct.len();
+        for g in 3..10u32 {
+            let rec = MirrorCacheMap::<u32>::make_record(42, g);
+            assert!(map.remove(&MirrorCacheMap::<u32>::make_record(42, g - 1)).is_some());
+            map.insert(rec, dummy_entry(rec, g));
+        }
+        assert_eq!(map.live_direct.len(), live_before);
+        assert_eq!(map.len(), 4);
+
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert!(map.get(&r1).is_none());
+        assert!(map.get(&sentinel).is_none());
     }
 }
