@@ -247,6 +247,7 @@ pub mod host;
 mod lockstep;
 #[cfg(test)]
 mod lockstep_tests;
+mod heap_access;
 mod lower;
 mod rect;
 mod unroll;
@@ -296,6 +297,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use heap_access::{StageHeapAccess, classify_heap_access};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
@@ -447,6 +449,24 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// Classifies this shader's unbounded resource-heap accesses into textures (`ResourceKind`
+    /// `1..=9`) vs buffers/non-textures (`10..=16` or unknown/unannotated), keeping the legacy
+    /// combined `unbounded` flag for backward compatibility.
+    pub fn stage_heap_access(&self) -> StageHeapAccess {
+        classify_heap_access(&self.dxil, &self.user_data)
+    }
+
+    /// Whether this shader has any dynamically-indexed (unbounded) texture resource-heap handle.
+    pub fn unbounded_textures(&self) -> bool {
+        self.stage_heap_access().unbounded_textures
+    }
+
+    /// Whether this shader has any dynamically-indexed (unbounded) buffer/non-texture
+    /// resource-heap handle.
+    pub fn unbounded_buffers(&self) -> bool {
+        self.stage_heap_access().unbounded_buffers
     }
 }
 
@@ -883,11 +903,307 @@ pub fn emit_with(
     emit_kept(c, native, p, st, io, res, options, None, MeshFit::default()).map_err(|failure| failure.error)
 }
 
+/// Cheap O(N) pre-check before `SHADER_OPT` / lockstep / retry passes: detects provably
+/// irrecoverable reads of a sampler-heap descriptor dword as data (flowing directly without
+/// intervening PHIs, 3-XOR swaps, conditional selects, or spills into an effect instruction or
+/// scalar branch in a reachable non-discard block).
+///
+/// Returns `None` whenever a sampler dword crosses a PHI join, spill, 3-XOR swap, or select so
+/// valid shaders saved by `DEAD_LANES` or `SAMPLER_SWAPS` are never falsely rejected.
+fn early_sampler_dword_refusal(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    res: &resource::Resources,
+) -> Option<ShaderError> {
+    use crate::gfx10::{Fields, Operand};
+    use crate::ir::{EXEC, Reg};
+    use std::collections::{HashMap, HashSet};
+
+    if !st.discards.is_empty() {
+        return None;
+    }
+
+    let mut tainted: HashMap<ir::Value, u32> = HashMap::new();
+    let mut scalar_sites: HashSet<(usize, usize)> = HashSet::new();
+    for &(site, addr) in &res.scalar {
+        scalar_sites.insert(site);
+        if native.layout.get(addr.param).map(|rp| rp.root) != Some(RootType::SamplerHeap) {
+            continue;
+        }
+        let inst = &p.blocks[site.0].insts[site.1];
+        if inst.name().starts_with("s_buffer_load_dword") {
+            continue;
+        }
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code, .. }),
+            ..
+        } = inst.fields
+        else {
+            continue;
+        };
+        for k in 0..16u8 {
+            if let Some(v) = inst.write(Reg::S(code + k)) {
+                tainted.insert(v, (addr.offset / 4 + u32::from(k)) % 4);
+            }
+        }
+    }
+    if tainted.is_empty() {
+        return None;
+    }
+
+    let mut def_inst_at: HashMap<ir::Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def_inst_at.insert(v, (b, i));
+            }
+        }
+    }
+    let def_of = |v: ir::Value| def_inst_at.get(&v).map(|&(b, i)| &p.blocks[b].insts[i]);
+    let has_xor_swap = p.blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| {
+            let halves = match inst.name() {
+                "s_xor_b32" => 1,
+                "s_xor_b64" => 2,
+                _ => return false,
+            };
+            (0..halves).any(|h| structure::xored_back(inst, h, def_of).is_some())
+        })
+    });
+
+    // Reverse post-order of blocks reachable from entry (excluding statically unreachable blocks).
+    let mut visited = vec![false; p.blocks.len()];
+    let mut post = Vec::with_capacity(p.blocks.len());
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((b, done)) = stack.pop() {
+        if done {
+            post.push(b);
+            continue;
+        }
+        if visited[b] || st.reach.get(b).copied() == Some(structure::Bool::FALSE) {
+            continue;
+        }
+        visited[b] = true;
+        stack.push((b, true));
+        for succ in p.blocks[b].exit.successors().into_iter().rev() {
+            if !visited[succ] {
+                stack.push((succ, false));
+            }
+        }
+    }
+    post.reverse();
+
+    let reg_in_op = |op: &Operand, reg: Reg| -> bool {
+        match (*op, reg) {
+            (Operand::Scalar { code, dwords }, Reg::S(r)) => r >= code && r < code.saturating_add(dwords),
+            (Operand::Vector { reg: v, dwords }, Reg::V(r)) => r >= v && r < v.saturating_add(dwords),
+            _ => false,
+        }
+    };
+    let is_const_zero_or_all_ones = |op: &Operand| {
+        matches!(
+            *op,
+            Operand::Const(0x80 | 0xC1) | Operand::Literal(0 | u32::MAX)
+        )
+    };
+
+    for &b in &post {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if res.waterfall.compares.contains(&(b, i)) {
+                continue;
+            }
+            let name = inst.name();
+            if matches!(name, "v_writelane_b32" | "v_readlane_b32") {
+                continue;
+            }
+            let effect = matches!(inst.fields, Fields::Exp { .. })
+                || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
+                || name.contains("store")
+                || name.contains("atomic")
+                || name == "s_barrier"
+                || matches!(inst.fields, Fields::Ds { .. })
+                    && !(name.starts_with("ds_read")
+                        || name.starts_with("ds_swizzle")
+                        || name.contains("permute"));
+
+            // `s_mov_b64` lowers dword-by-dword (`lower.rs:8667`, `8280-8301`), so a clean half
+            // beside a dead sampler dword stays usable (`Val::I32`). Propagate taint strictly
+            // per-half and never into EXEC or mask registers.
+            if name == "s_mov_b64" {
+                if let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                    && let Some(&Operand::Scalar { code: s, .. }) = src.first()
+                    && s != crate::gfx10::NULL
+                {
+                    for h in 0..2u8 {
+                        if let Some(src_v) = inst.read(Reg::S(s + h))
+                            && let Some(&dw) = tainted.get(&src_v)
+                            && let Some(w) = inst.write(Reg::S(d + h))
+                            && !matches!(Reg::S(d + h), Reg::S(c) if c == EXEC || c == EXEC + 1)
+                            && !st.masks.contains_key(&w)
+                            && !st.highs.contains_key(&w)
+                        {
+                            tainted.insert(w, dw);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Find any data (non-descriptor, non-EXEC) read of a tainted sampler dword.
+            let tainted_dword = inst.reads.iter().find_map(|&(reg, val)| {
+                if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    return None;
+                }
+                let descriptor_op = match &inst.fields {
+                    Fields::Image { rsrc, sampler, .. } => {
+                        reg_in_op(rsrc, reg) || sampler.as_ref().is_some_and(|s| reg_in_op(s, reg))
+                    }
+                    Fields::Buffer { rsrc, .. } => reg_in_op(rsrc, reg),
+                    Fields::Smem { base, .. }
+                        if name.starts_with("s_buffer_") || scalar_sites.contains(&(b, i)) =>
+                    {
+                        reg_in_op(base, reg)
+                    }
+                    _ => false,
+                };
+                if descriptor_op {
+                    return None;
+                }
+                tainted.get(&val).copied()
+            });
+
+            let Some(dword) = tainted_dword else { continue };
+
+            if effect || matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1") {
+                return Some(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: lower::SAMPLER_WORDS[dword as usize],
+                });
+            }
+
+            // Instructions that write EXEC or a tracked lane mask take the mask-lowering path
+            // (`lower.rs:8303-8334`), where SCC comes from mask ops rather than data evaluation.
+            let writes_exec_or_mask = inst.writes.iter().any(|&(reg, w)| {
+                matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    || st.masks.contains_key(&w)
+                    || st.highs.contains_key(&w)
+            });
+
+            // Propagate conservatively through pure single-flow ALU ops (never selects/cmovs,
+            // never 3-XOR swap chains, never masking with constant 0/-1, never EXEC/mask writers).
+            let skip_prop = writes_exec_or_mask
+                || matches!(
+                    name,
+                    "v_cndmask_b32"
+                        | "s_cselect_b32"
+                        | "s_cselect_b64"
+                        | "s_cmov_b32"
+                        | "s_cmov_b64"
+                )
+                || (has_xor_swap && matches!(name, "s_xor_b32" | "s_xor_b64"))
+                || match &inst.fields {
+                    Fields::Sop { src, .. }
+                        if name.starts_with("s_and") || name.starts_with("s_or") =>
+                    {
+                        src.iter().any(is_const_zero_or_all_ones)
+                    }
+                    Fields::Valu(v)
+                        if name.starts_with("v_and") || name.starts_with("v_or") =>
+                    {
+                        v.src.iter().any(is_const_zero_or_all_ones)
+                    }
+                    Fields::Sop { .. } | Fields::Valu(_) | Fields::Vintrp { .. } => false,
+                    _ => true,
+                };
+            if !skip_prop {
+                for &(_, w) in &inst.writes {
+                    tainted.insert(w, dword);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Features of `p` that decide whether sampler-specific retry passes can have any effect.
+#[derive(Clone, Copy)]
+struct SamplerRetryHints {
+    has_writelane: bool,
+    has_xor_swap: bool,
+    try_data_joins: bool,
+}
+
+impl SamplerRetryHints {
+    #[cfg(test)]
+    const fn all() -> Self {
+        Self {
+            has_writelane: true,
+            has_xor_swap: true,
+            try_data_joins: true,
+        }
+    }
+
+    fn of(p: &ir::Program) -> Self {
+        let mut has_writelane = false;
+        let mut has_xor = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                match inst.name() {
+                    "v_writelane_b32" => has_writelane = true,
+                    "s_xor_b32" | "s_xor_b64" => has_xor = true,
+                    _ => {}
+                }
+            }
+        }
+        let has_xor_swap = if has_xor {
+            let mut defs = std::collections::HashMap::new();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    for &(_, v) in &inst.writes {
+                        defs.insert(v, (b, i));
+                    }
+                }
+            }
+            let def_of = |v: ir::Value| defs.get(&v).map(|&(b, i)| &p.blocks[b].insts[i]);
+            p.blocks.iter().any(|block| {
+                block.insts.iter().any(|inst| {
+                    let halves = match inst.name() {
+                        "s_xor_b32" => 1,
+                        "s_xor_b64" => 2,
+                        _ => return false,
+                    };
+                    (0..halves).any(|h| structure::xored_back(inst, h, def_of).is_some())
+                })
+            })
+        } else {
+            false
+        };
+        Self {
+            has_writelane,
+            has_xor_swap,
+            // `Lower::sampler_edge` unconditionally returns `false` since #130, so
+            // `SAMPLER_DATA_JOINS` is a guaranteed no-op during real translation.
+            try_data_joins: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    // Fail fast on provably irrecoverable sampler-dword data reads BEFORE running expensive
+    // `SHADER_OPT` (bit 512), paired-wave, or multi-round lockstep retry passes.
+    if let Some(err) = early_sampler_dword_refusal(native, p, st, res) {
+        return Err(EmitFailure::from(err));
+    }
+
     let local_atlas = options.particle_local_waves && options.wave32_host && is_particle_light_atlas(native);
     let options = Options {
         shadow_occlusion: options.bvh_no_hit
@@ -903,21 +1219,31 @@ fn emit_kept(
             return Ok(shader);
         }
     }
+    let mut lockstep_cache = lockstep::Cache::default();
     // `BAREMETAL_SHADER_OPT` bit 512 (`lower::lockstep_first`): one split console wave with LDS
     // in lockstep where that writes fewer group barriers than the chain below (`paired_first`
-    // takes only groups of several waves, so the chain is `emit_retried`). Lockstep's guards and
-    // exchanges cost barriers of their own: of the 63 corpus programs whose output the rule
-    // changed, 15 had more in lockstep (#745). Equal or uncounted: the chain's, as before.
+    // takes only groups of several waves, so the chain is `emit_retried`). Run the chain first so
+    // refused shaders fail without paying for an extra lockstep pass; when the chain succeeds,
+    // compare against lockstep (reusing `lockstep_cache`) and keep whichever wrote fewer barriers.
     if lower::lockstep_first(native, p) && lockstep::fits(native, st, &options) {
-        let (lock, lock_barriers) = counting_barriers(|| lockstep::retry(c, native, p, io, res, options, false));
-        if let Ok(lock) = lock {
-            let (chain, chain_barriers) =
-                counting_barriers(|| emit_retried(c, native, p, st, io, res, options, keep, fit));
-            let wins = chain.is_ok() && lockstep_wins(lock_barriers, chain_barriers);
-            // The count of the program returned, for a caller counting around this one.
-            MADE_BARRIERS.set(if wins { lock_barriers } else { chain_barriers });
-            return if wins { Ok(lock) } else { chain };
+        let (chain, chain_barriers) = counting_barriers(|| {
+            emit_retried(&mut lockstep_cache, c, native, p, st, io, res, options, keep, fit)
+        });
+        if chain.is_err() {
+            MADE_BARRIERS.set(chain_barriers);
+            return chain;
         }
+        let (lock, lock_barriers) = counting_barriers(|| {
+            lockstep::retry_cached(&mut lockstep_cache, c, native, p, io, res, options, false)
+        });
+        if let Ok(lock) = lock
+            && lockstep_wins(lock_barriers, chain_barriers)
+        {
+            MADE_BARRIERS.set(lock_barriers);
+            return Ok(lock);
+        }
+        MADE_BARRIERS.set(chain_barriers);
+        return chain;
     }
     if paired_first(native, p, st, &options) {
         // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
@@ -928,14 +1254,16 @@ fn emit_kept(
         match emit_fast(c, native, p, st, io, res, paired, keep, fit) {
             Ok(s) => return Ok(s),
             Err(ShaderError::Unsupported { .. }) => {
-                if let Ok(s) = lockstep::retry(c, native, p, io, res, paired, false) {
+                if let Ok(s) =
+                    lockstep::retry_cached(&mut lockstep_cache, c, native, p, io, res, paired, false)
+                {
                     return Ok(s);
                 }
             }
             Err(_) => {}
         }
     }
-    emit_retried(c, native, p, st, io, res, options, keep, fit)
+    emit_retried(&mut lockstep_cache, c, native, p, st, io, res, options, keep, fit)
 }
 
 thread_local! {
@@ -989,33 +1317,90 @@ fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structu
 /// [`emit_kept`] with `options` as they are: [`emit_plain`], then lockstep's swap retry.
 #[allow(clippy::too_many_arguments)]
 fn emit_retried(
+    lockstep_cache: &mut lockstep::Cache,
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
-    let tries = || {
-        let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
+    let hints = SamplerRetryHints::of(p);
+    let mut tries = || {
+        let r = emit_plain(lockstep_cache, c, native, p, st, io, res, options, keep, fit);
         // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where
         // every other way refuses, so what translated without it keeps its output (#221's
         // review). Still refused: the earlier reason.
         match r {
             Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-                lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+                lockstep::retry_cached(lockstep_cache, c, native, p, io, res, options, true).map_err(|_| e)
             }
             r => r,
         }
     };
-    retry_dead_lanes(tries)
+    retry_dead_lanes_with(hints, &mut tries)
 }
 
-fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
+/// Whether `e` is the refusal of a lane-mask join whose data a host lane has no bit of.
+fn host_lanes(e: &ShaderError) -> bool {
+    matches!(e, ShaderError::Unsupported { what, .. } if *what == lower::HOST_LANES)
+}
+
+#[cfg(test)]
+fn retry_dead_lanes(mut emit: impl FnMut() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
+    retry_dead_lanes_with(SamplerRetryHints::all(), &mut emit)
+}
+
+fn retry_dead_lanes_with(
+    hints: SamplerRetryHints,
+    emit: &mut dyn FnMut() -> Result<HostShader, ShaderError>,
+) -> Result<HostShader, EmitFailure> {
     match emit() {
+        // Refused for a lane-mask join whose data a host lane does not know its bit of: once more
+        // with the demanded-lanes proof taking wave64 and lane branches (`lower::HOST_LANE_JOINS`),
+        // so what translated keeps its output (#102). Still refused: the first reason.
+        Err(e @ ShaderError::Unsupported { what, .. }) if what == lower::HOST_LANES && !lower::DEAD_LANES.get() => {
+            let _dead = Raised::new(&lower::DEAD_LANES);
+            let _joins = Raised::new(&lower::HOST_LANE_JOINS);
+            emit().map_err(|_| EmitFailure::from(e))
+        }
         // Refused for a descriptor dword with no host value: everything again with the
         // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
         // output. Still refused: the earlier reason.
         Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
-            lower::DEAD_LANES.set(true);
-            let r = emit();
-            lower::DEAD_LANES.set(false);
+            let _dead = Raised::new(&lower::DEAD_LANES);
+            let mut r = emit();
+            // Still refused, and for a sampler's dword: run only the sampler retries whose
+            // relevant instructions exist in the program (`hints`).
+            if let Err(ShaderError::Unsupported { what: later, .. }) = r
+                && [what, later]
+                    .iter()
+                    .any(|w| lower::SAMPLER_WORDS.contains(w))
+            {
+                let _samplers = Raised::new(&lower::SAMPLER_JOINS);
+                if hints.has_writelane {
+                    r = emit().or(r);
+                }
+                if r.is_err() {
+                    let _data = Raised::new(&lower::SAMPLER_DATA_JOINS);
+                    if hints.try_data_joins {
+                        r = emit().or(r);
+                    }
+                    if r.is_err() {
+                        let _swaps = Raised::new(&lower::SAMPLER_SWAPS);
+                        let last = if hints.has_xor_swap { Some(emit()) } else { None };
+                        let sampler = match &last {
+                            Some(res) => matches!(res, Err(ShaderError::Unsupported { what, .. })
+                                if lower::SAMPLER_WORDS.contains(what)),
+                            None => matches!(&r, Err(ShaderError::Unsupported { what, .. })
+                                if lower::SAMPLER_WORDS.contains(what)),
+                        };
+                        if let Some(last) = last {
+                            r = last.or(r);
+                        }
+                        if r.is_err() && sampler && hints.has_writelane {
+                            let _spills = Raised::new(&lower::SAMPLER_SPILL_JOINS);
+                            r = emit().or(r);
+                        }
+                    }
+                }
+            }
             r.map_err(|later| EmitFailure {
                 // Keep the first diagnostic if mesh spill proof cannot finish the translation.
                 unmade_mask_join: is_unmade_mask_join(&later),
@@ -1026,15 +1411,33 @@ fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Resul
     }
 }
 
+/// A thread-local switch raised until dropped, so a panic in a try (the corpus sweep catches
+/// them) does not leave it on for the next program.
+struct Raised(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+
+impl Raised {
+    fn new(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 /// [`emit_retried`] without its swap retry: the fast path, lockstep, and the barrier fallbacks.
 #[allow(clippy::too_many_arguments)]
 fn emit_plain(
+    lockstep_cache: &mut lockstep::Cache,
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
     let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
-            let r = lockstep::retry(c, native, p, io, res, options, false);
+            let r = lockstep::retry_cached(lockstep_cache, c, native, p, io, res, options, false);
             if r.is_err() && what == lower::SCALAR_LANE_JOIN {
                 // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
                 // is not the console's; until lockstep takes these programs it is what they had.
@@ -1063,7 +1466,7 @@ fn emit_plain(
                         return r;
                     }
                     lockstep::GROUP_LOOPS.set(true);
-                    let looped = lockstep::retry(c, native, p, io, res, options, false);
+                    let looped = lockstep::retry_cached(lockstep_cache, c, native, p, io, res, options, false);
                     lockstep::GROUP_LOOPS.set(false);
                     // Once all the barriers are proved, report any remaining lowering
                     // failure at its own instruction. Keep the first unproved barrier otherwise.
@@ -1093,7 +1496,8 @@ fn unrolled(
     let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory).ok()?;
     let io = io::raise_graphics(&p, &native, graphics::is_guessed(c)).ok()?;
     // The swap retry stays `emit_kept`'s last step, after this and #273's loop rule.
-    emit_plain(c, &native, &p, &st, &io, &res, options, keep, fit).ok()
+    let mut cache = lockstep::Cache::default();
+    emit_plain(&mut cache, c, &native, &p, &st, &io, &res, options, keep, fit).ok()
 }
 
 /// [`emit_with`] without the lockstep fallback, preserving linked signatures.
@@ -1257,12 +1661,22 @@ fn emit_fast(
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
-        Err(_) if !st.discards.is_empty() => {
+        Err(first) if !st.discards.is_empty() => {
             let st = structure::killing(p)?;
             let res = resource::track_graphics(
                 p, &native.layout, native.stage, Some(&st), guessed && options.zero_copy_memory,
             )?;
-            lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, options)?
+            match lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, options) {
+                // A descriptor or sampler dword: its own retries (`retry_dead_lanes`, the
+                // `SAMPLER_*` chain) may still translate the killing form, so it stays the error.
+                l @ Err(ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) => l?,
+                // Both forms refused, the first at a host-lanes join: that refusal, so its retry
+                // (`retry_dead_lanes`, `lower::HOST_LANE_JOINS`) runs on the first form, as for a
+                // program with no discard. Only once both refused, so what translated keeps its
+                // output (#102).
+                Err(_) if host_lanes(&first) && !lower::DEAD_LANES.get() => return Err(first),
+                l => l?,
+            }
         }
         l => l?,
     };
@@ -2101,6 +2515,386 @@ mod tests {
             assert_eq!(failure.error, first());
             assert_eq!(failure.unmade_mask_join, unmade_mask_join);
         }
+    }
+
+    /// A program refused for a lane-mask join whose data a host lane has no bit of gets one more
+    /// try with `lower::DEAD_LANES` and `lower::HOST_LANE_JOINS` up, never earlier, and both down
+    /// after; refused again, it keeps the first reason (#102). It is the last try: the sampler
+    /// tries (`SAMPLER_JOINS`, `SAMPLER_DATA_JOINS`, `SAMPLER_SWAPS`, `SAMPLER_SPILL_JOINS`) stay
+    /// down, even when that try refuses for a sampler's dword.
+    #[test]
+    fn a_host_lanes_join_gets_a_retry_with_wave64_lane_branches() {
+        let shader = triangle_mesh(TRIANGLE).unwrap();
+        let first = || ShaderError::Unsupported { offset: 4, what: lower::HOST_LANES };
+        for made in [true, false] {
+            let attempts = std::cell::Cell::new(0);
+            let r = retry_dead_lanes(|| {
+                attempts.set(attempts.get() + 1);
+                let samplers = lower::SAMPLER_JOINS.get()
+                    || lower::SAMPLER_DATA_JOINS.get()
+                    || lower::SAMPLER_SWAPS.get()
+                    || lower::SAMPLER_SPILL_JOINS.get();
+                match (attempts.get(), lower::DEAD_LANES.get(), lower::HOST_LANE_JOINS.get(), samplers) {
+                    (1, false, false, false) => Err(first()),
+                    (2, true, true, false) if made => Ok(shader.clone()),
+                    (2, true, true, false) => Err(ShaderError::Unsupported { offset: 8, what: lower::SAMPLER_WORDS[0] }),
+                    tried => panic!("try {tried:?}"),
+                }
+            });
+            assert_eq!(attempts.get(), 2);
+            assert!(!lower::DEAD_LANES.get() && !lower::HOST_LANE_JOINS.get());
+            match r {
+                Ok(s) => assert!(made && s == shader),
+                Err(failure) => assert!(!made && failure.error == first()),
+            }
+        }
+    }
+
+    /// A program the demanded-lanes retry still refuses for a sampler's dword gets a third try
+    /// with `lower::SAMPLER_JOINS` (and `DEAD_LANES`) up, and, refused again, a fourth with
+    /// `lower::SAMPLER_DATA_JOINS` up too, then a fifth with `lower::SAMPLER_SWAPS` up too, and,
+    /// if the fifth refuses for a sampler's dword, a sixth with `lower::SAMPLER_SPILL_JOINS` up
+    /// too, never earlier: each try sees the later switches down, so what it translates keeps its
+    /// output (#102). All are down after, and later tries that fail too leave the earlier errors.
+    /// The host-lanes retry (`lower::HOST_LANE_JOINS`) is never one of them, even when a try
+    /// refuses for a host-lanes join: each chain follows from its own first refusal, so the tries
+    /// end.
+    #[test]
+    fn a_sampler_dword_the_retry_refuses_gets_up_to_four_more_tries() {
+        let shader = triangle_mesh(TRIANGLE).unwrap();
+        let refused = |offset, what| ShaderError::Unsupported { offset, what };
+        // The try that translates (3 to 6, or none), and what the tries that fail refuse for.
+        for (made_by, why) in [
+            (3, lower::SAMPLER_WORDS[1]),
+            (4, lower::SAMPLER_WORDS[1]),
+            (5, lower::SAMPLER_WORDS[1]),
+            (6, lower::SAMPLER_WORDS[1]),
+            (0, lower::SAMPLER_WORDS[1]),
+            (0, UNMADE_MASK_JOIN),
+        ] {
+            let attempts = std::cell::Cell::new(0);
+            let r = retry_dead_lanes(|| {
+                attempts.set(attempts.get() + 1);
+                assert!(!lower::HOST_LANE_JOINS.get());
+                let switches = (
+                    lower::DEAD_LANES.get(),
+                    lower::SAMPLER_JOINS.get(),
+                    lower::SAMPLER_DATA_JOINS.get(),
+                    lower::SAMPLER_SWAPS.get(),
+                    lower::SAMPLER_SPILL_JOINS.get(),
+                );
+                match (attempts.get(), switches) {
+                    (1, (false, false, false, false, false)) => {
+                        Err(refused(4, lower::SAMPLER_WORDS[0]))
+                    }
+                    (2, (true, false, false, false, false)) => Err(refused(8, lower::HOST_LANES)),
+                    (3, (true, true, false, false, false))
+                    | (4, (true, true, true, false, false))
+                    | (5, (true, true, true, true, false))
+                    | (6, (true, true, true, true, true))
+                        if attempts.get() == made_by =>
+                    {
+                        Ok(shader.clone())
+                    }
+                    (3, (true, true, false, false, false))
+                    | (4, (true, true, true, false, false))
+                    | (5, (true, true, true, true, false))
+                    | (6, (true, true, true, true, true)) => Err(refused(16, why)),
+                    tried => panic!("try {tried:?}"),
+                }
+            });
+            // A fifth try refused for anything but a sampler's dword gets no sixth.
+            let tries = match (made_by, why) {
+                (0, UNMADE_MASK_JOIN) => 5,
+                (0, _) => 6,
+                _ => made_by,
+            };
+            assert_eq!(attempts.get(), tries);
+            assert!(
+                !lower::DEAD_LANES.get()
+                    && !lower::SAMPLER_JOINS.get()
+                    && !lower::SAMPLER_DATA_JOINS.get()
+                    && !lower::SAMPLER_SWAPS.get()
+                    && !lower::SAMPLER_SPILL_JOINS.get()
+            );
+            match r {
+                Ok(made) => assert!(made_by != 0 && made == shader),
+                Err(failure) => {
+                    assert_eq!(made_by, 0);
+                    assert_eq!(failure.error, refused(4, lower::SAMPLER_WORDS[0]));
+                    // The retry's error, not a later try's.
+                    assert!(!failure.unmade_mask_join);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_sampler_dword_data_read_refuses_before_shader_opt_and_lockstep_passes() {
+        use crate::native::tests::{fspx, fspx_resource};
+
+        let bytes_of = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let options = Options {
+            wave32_host: true,
+            ..Default::default()
+        };
+
+        for dword in 0..4u32 {
+            let r = 24 + dword;
+            // Wave64 64-lane compute shader with LDS (eligible for `SHADER_OPT` bit 512
+            // `lockstep_first` and `lockstep::fits`) that samples with `s[24:27]` and then reads
+            // sampler dword `s<r>` directly as data into `buffer_store_dword`.
+            let code = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+                0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+                0xBE8D_0380, // s_mov_b32 s13, 0
+                0xF40C_0406,
+                0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+                0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+                0xBE8F_0380, // s_mov_b32 s15, 0
+                0xF408_0607,
+                0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xF09C_0F08,
+                0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+                0x7E04_0200 | r, // v_mov_b32 v2, s<r> (direct sampler-dword data read)
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+                0x0604_0504, // v_add_f32 v2, v4, v2
+                0xE070_0000,
+                0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+                0xBF81_0000, // s_endpgm
+            ];
+            // Declare 256 bytes of LDS (PGM_RSRC2 bits [23:15] = 1) so `SHADER_OPT` bit 512
+            // (`lockstep_first`) is armed.
+            let part = fspx(
+                &bytes_of(&code),
+                (8 << 1) | (1 << 15),
+                [64, 1, 1],
+                false,
+                &[fspx_resource(3, 3, 0, 0, 4, 0)],
+            );
+            let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+
+            lower::SHADER_OPT_BITS.set(Some(64 | 128 | 512 | 1024));
+            lockstep::RETRY_CALLS.set(0);
+            let err = translate_with(&container, options).err();
+            let lockstep_calls = lockstep::RETRY_CALLS.get();
+            lower::SHADER_OPT_BITS.set(None);
+
+            assert!(
+                matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword as usize]),
+                "dword {dword}: {err:?}"
+            );
+            assert_eq!(
+                lockstep_calls, 0,
+                "dword {dword}: refused sampler-dword data read must fail fast before SHADER_OPT/lockstep passes"
+            );
+        }
+    }
+
+    #[test]
+    fn large_refused_sampler_dword_compute_shader_fails_fast() {
+        use crate::native::tests::{fspx, fspx_resource};
+
+        let bytes_of = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+            0x7E04_021A, // v_mov_b32 v2, s26 (sampler dword 2 read as data)
+        ];
+        // Pad to ~32 KiB of real VALU work (8,000 instructions) so running multiple lowering/lockstep
+        // retries would be visibly expensive, while fail-fast returns immediately.
+        code.extend(std::iter::repeat_n(0x0604_0504, 8_000)); // v_add_f32 v2, v4, v2
+        code.extend([
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [64, 1, 1],
+            false,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        let options = Options {
+            wave32_host: true,
+            ..Default::default()
+        };
+
+        lower::SHADER_OPT_BITS.set(Some(64 | 128 | 512 | 1024));
+        lockstep::RETRY_CALLS.set(0);
+        let err = translate_with(&container, options).err();
+        let lockstep_calls = lockstep::RETRY_CALLS.get();
+        lower::SHADER_OPT_BITS.set(None);
+
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[2]),
+            "{err:?}"
+        );
+        assert_eq!(lockstep_calls, 0);
+    }
+
+    #[test]
+    fn s_mov_b64_with_clean_half_beside_sampler_dword_translates_cleanly() {
+        use crate::native::tests::{fspx, fspx_resource};
+
+        let bytes_of = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let options = Options {
+            wave32_host: true,
+            ..Default::default()
+        };
+
+        let build = |overwrite_reg: u32, read_copied_reg: u32| {
+            // Sample with s[24:27], overwrite one half of s[24:25] with constant 1, copy the
+            // 64-bit pair via `s_mov_b64 s[28:29], s[24:25]`, and store `read_copied_reg`.
+            let code = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+                0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+                0xBE8D_0380, // s_mov_b32 s13, 0
+                0xF40C_0406,
+                0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+                0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+                0xBE8F_0380, // s_mov_b32 s15, 0
+                0xF408_0607,
+                0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xF09C_0F08,
+                0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+                0xBE80_0381 | (overwrite_reg << 16), // s_mov_b32 s<overwrite_reg>, 1
+                0xBE9C_0418, // s_mov_b64 s[28:29], s[24:25]
+                0x7E04_0200 | read_copied_reg, // v_mov_b32 v2, s<read_copied_reg>
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+                0x0604_0504, // v_add_f32 v2, v4, v2
+                0xE070_0000,
+                0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+                0xBF81_0000, // s_endpgm
+            ];
+            let part = fspx(
+                &bytes_of(&code),
+                8 << 1,
+                [32, 1, 1],
+                true,
+                &[fspx_resource(3, 3, 0, 0, 4, 0)],
+            );
+            crate::dxbc::build(&[(FourCC::ACCC, &part)])
+        };
+
+        // Low half clean (s24 = 1), high half dead sampler dword 1 (s25): reading s28 succeeds.
+        let low_clean = translate_with(&build(24, 28), options);
+        assert!(low_clean.is_ok(), "clean low half must translate: {:?}", low_clean.err());
+
+        // High half clean (s25 = 1), low half dead sampler dword 0 (s24): reading s29 succeeds.
+        let high_clean = translate_with(&build(25, 29), options);
+        assert!(high_clean.is_ok(), "clean high half must translate: {:?}", high_clean.err());
+
+        // Reading the still-tainted half (s29 when s25 held sampler dword 1) still fails fast.
+        lockstep::RETRY_CALLS.set(0);
+        let tainted_half = translate_with(&build(24, 29), options).err();
+        assert!(
+            matches!(tainted_half, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[1]),
+            "tainted high half must fail fast with dword 1: {tainted_half:?}"
+        );
+        assert_eq!(lockstep::RETRY_CALLS.get(), 0);
+    }
+
+    #[test]
+    fn translated_bindless_compute_shaders_split_unbounded_textures_and_buffers() {
+        use crate::native::tests::{fspx, fspx_resource};
+
+        let bytes_of = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let options = Options {
+            wave32_host: true,
+            ..Default::default()
+        };
+
+        // (1) Dynamically-indexed bindless texture SRV only (output to bounded table UAV).
+        let tex_only_code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (table UAV)
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0 (dynamic index)
+            0x8E0C_850C, // s_lshl_b32 s12, s12, 5 (index * 32)
+            0x800C_0C06, // s_add_u32 s12, s6, s12 (resource heap + dynamic offset)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0 (bindless texture SRV)
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0 (sampler)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let tex_part = fspx(
+            &bytes_of(&tex_only_code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        let tex_shader = translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &tex_part)]), options)
+            .expect("bindless texture-only shader should translate");
+        let tex_access = tex_shader.stage_heap_access();
+        assert!(tex_access.unbounded, "{tex_access:?}");
+        assert!(tex_shader.unbounded_textures(), "{tex_access:?}");
+        assert!(!tex_shader.unbounded_buffers(), "{tex_access:?}");
+
+        // (2) Dynamically-indexed bindless raw buffer SRV (output to bounded table UAV).
+        let buf_only_code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (table UAV)
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0 (dynamic index)
+            0x8E0C_850C, // s_lshl_b32 s12, s12, 5 (index * 32)
+            0x800C_0C06, // s_add_u32 s12, s6, s12 (resource heap + dynamic offset)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF408_0406,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0 (bindless buffer SRV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_0000,
+            0x8004_0400, // buffer_load_dword v4, off, s[16:19], 0
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let buf_part = fspx(
+            &bytes_of(&buf_only_code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        let buf_shader = translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &buf_part)]), options)
+            .expect("bindless buffer-only shader should translate");
+        let buf_access = buf_shader.stage_heap_access();
+        assert!(buf_access.unbounded, "{buf_access:?}");
+        assert!(!buf_shader.unbounded_textures(), "{buf_access:?}");
+        assert!(buf_shader.unbounded_buffers(), "{buf_access:?}");
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.

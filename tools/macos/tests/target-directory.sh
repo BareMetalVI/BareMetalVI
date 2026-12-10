@@ -732,6 +732,16 @@ test_lift_settings_key() {
   [[ "$a" == "$b" ]] || fail "equal patches got different lift folders"
   b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=0.75 BAREMETAL_UPSCALER=7 default_lift_dir "$input")
   [[ "$a" != "$b" ]] || fail "another render scale reused the lift folder"
+  # The frame delta clamp: the title's own (or none) keeps the key, each patching value has its own.
+  a=$(source "$repo/tools/macos/native-binary.sh" && default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=0.0667 default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "the title's own frame delta changed the lift folder"
+  a=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=' 0.2' default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "a frame delta of 0.2 reused the lift folder"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=0.13333 default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "two frame deltas shared a lift folder"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=.2 default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "0.2 and .2 got different lift folders"
 }
 
 # Optional names allow the central regression to be checked against old scripts.

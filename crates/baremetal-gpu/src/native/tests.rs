@@ -180,8 +180,19 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// A pool of `pages` pages that the title sees at `alias`; GPU buffers wrap `primary`.
+/// Unregisters itself from its [`PoolTable`] before `mem` is unmapped so `BAREMETAL_PLAIN_READS`
+/// never sees a dangling `pool.base` after a test's pool drops.
 struct Pool {
     mem: Alias,
+    release: Option<(std::sync::Arc<crate::native::memory::PoolTable>, PoolInfo)>,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let Some((pools, info)) = self.release.take() {
+            pools.pool_released(&info);
+        }
+    }
 }
 
 /// Takes `id` for a test's pool in the title's pool table (`glue::pool_observer`), which the
@@ -206,7 +217,7 @@ impl Pool {
         };
         h.memory().pool_created(&info);
         h.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-        Pool { mem }
+        Pool { mem, release: Some((h.memory(), info)) }
     }
 
     /// The title's address of byte `at`.
@@ -1983,7 +1994,7 @@ fn a_released_pool_leaves_the_residency_set() {
         };
         h.memory().pool_created(&info);
         h.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-        Pool { mem }
+        Pool { mem, release: Some((h.memory(), info)) }
     };
     second.write(0, &(0..64u32).collect::<Vec<_>>());
     dispatch(&second);

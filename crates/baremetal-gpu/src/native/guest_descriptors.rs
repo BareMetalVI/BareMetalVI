@@ -5,7 +5,8 @@ use super::*;
 use baremetal_backend::guest_descriptor::GuestDifferenceKind;
 pub(in crate::native) use baremetal_backend::guest_descriptor::Slot;
 use baremetal_backend::guest_descriptor::{
-    GuestCompactEntry, GuestCompactJob, GuestEntry, VIEW_TAG, check_word, view_range,
+    CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestEntry, VIEW_TAG, slot_check,
+    valid_slot, view_range,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -78,6 +79,8 @@ pub(in crate::native) struct GuestHeap {
     guest_dirty: Bits,
     dirty_list: Vec<u32>,
     last: Vec<Slot>,
+    spatial_handles: Vec<super::super::interval_index::SpatialHandle>,
+    va_index: super::super::interval_index::IntervalIndex,
     entries: Vec<GuestEntry>,
     compact_entries: Vec<GuestCompactEntry>,
     guest_fallback: HashMap<usize, Slot>,
@@ -96,6 +99,20 @@ impl GuestHeap {
         }
     }
 
+    #[inline]
+    fn set_spatial_range(&mut self, index: usize, slot: &Slot) {
+        let (start, len) = view_range(slot);
+        let end = start.saturating_add(len);
+        if index >= self.spatial_handles.len() {
+            self.spatial_handles
+                .resize(index + 1, super::super::interval_index::SpatialHandle::default());
+        } else {
+            let old = std::mem::take(&mut self.spatial_handles[index]);
+            self.va_index.remove(old);
+        }
+        self.spatial_handles[index] = self.va_index.insert(start, end, index as u32);
+    }
+
     fn deactivate(&mut self, index: usize) -> bool {
         if self.active_count == 0 || !self.active.take(index) {
             return false;
@@ -103,6 +120,10 @@ impl GuestHeap {
         self.active_count -= 1;
         self.guest_dirty.take(index);
         self.last[index] = [0; 32];
+        if index < self.spatial_handles.len() {
+            let old = std::mem::take(&mut self.spatial_handles[index]);
+            self.va_index.remove(old);
+        }
         true
     }
 
@@ -130,57 +151,79 @@ impl GuestHeap {
         if changed.is_empty() || self.active_count == 0 {
             return;
         }
-        let min_start = changed[0].0 as u64;
-        let max_end = changed.iter().map(|&(_, e)| e as u64).max().unwrap_or(0);
-        for index in self.active.indices() {
-            let idx = index as usize;
-            let (start, len) = view_range(&self.last[idx]);
-            let end = start.saturating_add(len);
-            if end <= min_start || start >= max_end {
-                continue;
+        let guest_dirty = &mut self.guest_dirty;
+        let dirty_list = &mut self.dirty_list;
+        self.va_index.for_each_overlapping(changed, |index| {
+            if guest_dirty.set(index as usize) {
+                dirty_list.push(index);
             }
-            let i = changed.partition_point(|&(_, e)| e <= start as usize);
-            if changed
-                .get(i)
-                .is_some_and(|&(s, _)| (s as u64) < end)
-                && self.guest_dirty.set(idx)
-            {
-                self.dirty_list.push(index);
-            }
-        }
+        });
     }
 
     #[inline]
     pub(super) fn claim_slot(&mut self, index: usize, slot: Slot, mode: PrepMode) -> GuestClaim {
-        let tag = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
-        let check = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
+        let head: [u8; 16] = slot[..16].try_into().expect("16 bytes");
+        let tail: [u8; 16] = slot[16..].try_into().expect("16 bytes");
+        self.claim_slot_parts(index, head, tail, mode)
+    }
+
+    /// Split-half version of [`Self::claim_slot`] used by the 512-slot tiled hoisted-fence scan:
+    /// checks unchanged active slots directly against `last[index]` without assembling a 32-byte
+    /// stack copy unless the slot actually changed.
+    #[inline]
+    pub(super) fn claim_slot_parts(
+        &mut self,
+        index: usize,
+        head: [u8; 16],
+        tail: [u8; 16],
+        mode: PrepMode,
+    ) -> GuestClaim {
+        let tag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
         if tag != VIEW_TAG || check == 0 {
             return self.claim_non_guest(index, tag, mode);
         }
         if self.fallback_count != 0 && self.fallback_bits.contains(index) {
-            if self.guest_fallback.get(&index) == Some(&slot) {
+            if self
+                .guest_fallback
+                .get(&index)
+                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+            {
                 return GuestClaim::Cpu;
             }
             self.fallback_count -= 1;
             self.guest_fallback.remove(&index);
             self.fallback_bits.take(index);
         }
-        if self.active.contains(index) && self.last.get(index) == Some(&slot) {
+        if self.active.contains(index)
+            && self
+                .last
+                .get(index)
+                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+        {
             return if mode == PrepMode::On {
                 GuestClaim::Guest
             } else {
                 GuestClaim::Cpu
             };
         }
-        if check == check_word(&slot[16..]) {
+        if check == slot_check(&head[4..12], &tail) {
+            let was_active = self.active.contains(index);
+            let old_range = was_active.then(|| view_range(&self.last[index]));
             if index >= self.last.len() {
                 self.last.resize(index + 1, [0; 32]);
             }
-            self.last[index] = slot;
+            let dst = &mut self.last[index];
+            dst[..16].copy_from_slice(&head);
+            dst[16..].copy_from_slice(&tail);
+            let new_slot = *dst;
+            if !was_active || old_range != Some(view_range(&new_slot)) {
+                self.set_spatial_range(index, &new_slot);
+            }
             if self.guest_dirty.set(index) {
                 self.dirty_list.push(index as u32);
             }
-            if self.active.set(index) {
+            if !was_active && self.active.set(index) {
                 self.active_count += 1;
             }
             return if mode == PrepMode::On {
@@ -191,6 +234,127 @@ impl GuestHeap {
         }
         self.deactivate(index);
         GuestClaim::Cpu
+    }
+
+    #[inline]
+    pub(super) fn has_active_or_fallback(&self) -> bool {
+        self.active_count != 0 || self.fallback_count != 0
+    }
+
+    /// Fast path of [`Self::claim_slot_parts`] when the caller already verified `tag == VIEW_TAG`,
+    /// `check != 0`, and `check == slot_check(&head[4..12], &tail)` (or unchanged active slot).
+    #[inline]
+    pub(super) fn claim_verified_slot_parts(
+        &mut self,
+        index: usize,
+        head: [u8; 16],
+        tail: [u8; 16],
+        mode: PrepMode,
+    ) -> GuestClaim {
+        if self.fallback_count != 0 && self.fallback_bits.contains(index) {
+            if self
+                .guest_fallback
+                .get(&index)
+                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+            {
+                return GuestClaim::Cpu;
+            }
+            self.fallback_count -= 1;
+            self.guest_fallback.remove(&index);
+            self.fallback_bits.take(index);
+        }
+        if self.active.contains(index)
+            && self
+                .last
+                .get(index)
+                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+        {
+            return if mode == PrepMode::On {
+                GuestClaim::Guest
+            } else {
+                GuestClaim::Cpu
+            };
+        }
+        let was_active = self.active.contains(index);
+        let old_range = was_active.then(|| view_range(&self.last[index]));
+        if index >= self.last.len() {
+            self.last.resize(index + 1, [0; 32]);
+        }
+        let dst = &mut self.last[index];
+        dst[..16].copy_from_slice(&head);
+        dst[16..].copy_from_slice(&tail);
+        let new_slot = *dst;
+        if !was_active || old_range != Some(view_range(&new_slot)) {
+            self.set_spatial_range(index, &new_slot);
+        }
+        if self.guest_dirty.set(index) {
+            self.dirty_list.push(index as u32);
+        }
+        if !was_active && self.active.set(index) {
+            self.active_count += 1;
+        }
+        if mode == PrepMode::On {
+            GuestClaim::Guest
+        } else {
+            GuestClaim::Cpu
+        }
+    }
+
+    /// Copies all active, validated dirty slots out of `self.last` into a sorted, deduplicated
+    /// immutable staging `Vec<GuestCompactEntry>` (reusing `self.compact_entries` capacity).
+    /// Never references live ring-heap memory; returns `(entries, max_index)`.
+    pub(super) fn take_compact_snapshot(&mut self) -> (Vec<GuestCompactEntry>, u32) {
+        let mut dirty_list = std::mem::take(&mut self.dirty_list);
+        let mut compact = std::mem::take(&mut self.compact_entries);
+        compact.clear();
+        for index in dirty_list.drain(..) {
+            let idx = index as usize;
+            if !self.guest_dirty.take(idx) || !self.active.contains(idx) {
+                continue;
+            }
+            let Some(slot) = self.last.get(idx) else {
+                continue;
+            };
+            // `self.last[idx]` is only written after `check == slot_check(&head[4..12], &tail)` succeeded and
+            // `self.active` is cleared on `deactivate`, so re-hashing here is unnecessary.
+            let w = |i: usize| {
+                u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())
+            };
+            compact.push(GuestCompactEntry {
+                index,
+                v: [w(0), w(1), w(2), w(3)],
+            });
+        }
+        self.dirty_list = dirty_list;
+        compact.sort_unstable_by_key(|e| e.index);
+        let max_index = compact.last().map_or(0, |e| e.index);
+        (compact, max_index)
+    }
+
+    /// Copies all active, validated dirty slots out of `self.last` into a sorted, deduplicated
+    /// immutable staging `Vec<GuestEntry>` (reusing `self.entries` capacity).
+    pub(super) fn take_entry_snapshot(&mut self) -> Vec<GuestEntry> {
+        let mut dirty_list = std::mem::take(&mut self.dirty_list);
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.clear();
+        if !dirty_list.is_empty() {
+            dirty_list.sort_unstable();
+            for index in dirty_list.drain(..) {
+                let idx = index as usize;
+                if !self.guest_dirty.take(idx) || !self.active.contains(idx) {
+                    continue;
+                }
+                let Some(&slot) = self.last.get(idx) else {
+                    continue;
+                };
+                if !valid_slot(&slot) {
+                    continue;
+                }
+                entries.push(GuestEntry { index, slot });
+            }
+        }
+        self.dirty_list = dirty_list;
+        entries
     }
 }
 
@@ -219,13 +383,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
-        let ptr = (heap.start + index as u64 * 32) as *const Slot;
+        let ptr = (heap.start + index as u64 * 32) as *const u8;
         if readable {
+            // Pair Acquire fence between header+check (bytes 0..16) and V# payload (bytes 16..32)
+            // with the Release fence in `descriptor::try_record_direct_guest_in` on ARM64.
             // SAFETY: the caller checked readability of the live heap containing this index.
-            Some(unsafe { ptr.read_volatile() })
+            let head = unsafe { super::read_volatile_16(ptr) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: bytes 16..32 lie in the same live 32-byte slot.
+            let tail = unsafe { super::read_volatile_16(ptr.add(16)) };
+            let mut slot = [0u8; 32];
+            slot[..16].copy_from_slice(&head);
+            slot[16..].copy_from_slice(&tail);
+            Some(slot)
         } else {
             let mut slot = [0; 32];
-            super::super::safe_read(ptr.cast(), &mut slot).then_some(slot)
+            super::super::safe_read(ptr, &mut slot).then_some(slot)
         }
     }
 
@@ -252,11 +425,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if loads {
                 // Read header + check word (16 bytes) first; read V# (bytes 16..32) only for guest slots.
                 // SAFETY: caller verified the live heap's readability and `index < heap.count`.
-                let head = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
+                let head = unsafe { super::read_volatile_16(ptr) };
                 let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
                 let slot = (head[..4] == VIEW_TAG.to_le_bytes() && head[12..16] != [0; 4]).then(|| {
+                    // Pair Acquire fence with Release fence in `descriptor::try_record_direct_guest_in`.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     // SAFETY: `index < heap.count` guarantees bytes 16..32 are within the same live slot.
-                    let tail = unsafe { ptr.cast::<[u8; 16]>().add(1).read_volatile() };
+                    let tail = unsafe { super::read_volatile_16(ptr.add(16)) };
                     let mut slot = [0u8; 32];
                     slot[..16].copy_from_slice(&head);
                     slot[16..].copy_from_slice(&tail);
@@ -364,6 +539,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut uavs = heap.twin_uavs.borrow_mut();
             let mut srvs = heap.twin_srvs.borrow_mut();
             let mut depth = heap.depth_srvs.borrow_mut();
+            let mut slot_views = heap.slot_has_views.borrow_mut();
             let has_views = !(spanned.is_empty()
                 && unmapped.is_empty()
                 && own.of.is_empty()
@@ -371,7 +547,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && srvs.is_empty()
                 && depth.is_empty());
             for &index in &need_cleanup {
-                if has_views {
+                let slot_had_view = has_views
+                    && slot_views.get_mut(index >> 6).is_some_and(|w| {
+                        let mask = 1u64 << (index & 63);
+                        if (*w & mask) != 0 {
+                            *w &= !mask;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if slot_had_view {
                     if !spanned.is_empty() {
                         spanned.remove(&index);
                     }
@@ -415,12 +601,166 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.guest_mode == PrepMode::Off {
             return;
         }
+        let heaps = self.heaps.borrow().clone();
+        #[cfg(target_os = "macos")]
+        if self.guest_mode == PrepMode::On && crate::descriptor::gd_direct() {
+            self.claim_direct_guest_handles(&heaps);
+        }
         let generation = self.memory.generation();
-        for heap in self.heaps.borrow().clone() {
+        for heap in heaps {
             if self.guest_heap(&heap) {
                 self.translate_guest_heap(&heap, generation);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn claim_direct_guest_handles(&self, heaps: &[Rc<NativeHeap<B>>]) {
+        // Batched, hoisted-fence drain of lock-free direct-guest handles:
+        // 1. Resolve handles to `(heap_idx, index)` with a 1-entry MRU heap check.
+        // 2. Pass 1 reads 16-byte headers across the heap's batch, then issues ONE Acquire fence.
+        // 3. Pass 2 verifies payload tails under ONE borrow of `guest`/`mirrored`/`pending` and
+        //    calls `forget_guest_stamps` ONCE per heap instead of once per handle.
+        let mut per_heap: Vec<Vec<usize>> = Vec::new();
+        let mut last_heap: Option<(usize, u64, u64)> = None;
+        crate::descriptor::drain_direct_guest_handles(|handle| {
+            if let Some((hi, start, end)) = last_heap
+                && handle >= start
+                && handle < end
+            {
+                let offset = handle - start;
+                if offset & 31 == 0 {
+                    per_heap[hi].push((offset >> 5) as usize);
+                }
+                return;
+            }
+            for (hi, heap) in heaps.iter().enumerate() {
+                if !self.guest_heap(heap) {
+                    continue;
+                }
+                let Some(offset) = handle.checked_sub(heap.start) else {
+                    continue;
+                };
+                if offset & 31 != 0 {
+                    continue;
+                }
+                let index = (offset >> 5) as usize;
+                if index >= heap.count {
+                    continue;
+                }
+                if per_heap.is_empty() {
+                    per_heap.resize_with(heaps.len(), Vec::new);
+                }
+                let end = heap.start.saturating_add((heap.count as u64) * 32);
+                last_heap = Some((hi, heap.start, end));
+                per_heap[hi].push(index);
+                return;
+            }
+        });
+        if per_heap.is_empty() {
+            return;
+        }
+        let view_tag = VIEW_TAG.to_le_bytes();
+        let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
+        let mut candidates: Vec<(usize, [u8; 16])> = Vec::new();
+        for (hi, indices) in per_heap.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let heap = &heaps[hi];
+            let readable = self.records_readable(heap);
+            stale.clear();
+            if readable {
+                candidates.clear();
+                {
+                    let guest = heap.guest.borrow();
+                    for index in indices {
+                        if guest.guest_dirty.contains(index) {
+                            continue;
+                        }
+                        let ptr = (heap.start + index as u64 * 32) as *const u8;
+                        // SAFETY: `readable` covers `0..heap.count` and `index < heap.count`.
+                        let head = unsafe { super::read_volatile_16(ptr) };
+                        if head[..4] == view_tag && head[12..16] != [0; 4] {
+                            candidates.push((index, head));
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+                // ONE Acquire fence for the entire heap batch!
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                {
+                    let mut guest = heap.guest.borrow_mut();
+                    let mirrored = heap.mirrored.borrow();
+                    let pending = heap.pending_mirror.borrow();
+                    let mut stamps = mirrored.cursor();
+                    let has_pending = !pending.is_empty();
+                    for &(index, head) in &candidates {
+                        if guest.guest_dirty.contains(index) {
+                            continue;
+                        }
+                        let tail_ptr = (heap.start + index as u64 * 32 + 16) as *const u8;
+                        // SAFETY: `readable` covers the 32-byte slot and batch Acquire fence ran.
+                        let tail = unsafe { super::read_volatile_16(tail_ptr) };
+                        let unchanged = guest.active.contains(index)
+                            && guest
+                                .last
+                                .get(index)
+                                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail);
+                        if !unchanged {
+                            let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+                            if check != slot_check(&head[4..12], &tail) {
+                                continue;
+                            }
+                        }
+                        if guest.claim_verified_slot_parts(index, head, tail, PrepMode::On)
+                            == GuestClaim::Guest
+                        {
+                            if stamps.get(index).is_some() {
+                                guest.mark_dirty(index);
+                                stale.push(index);
+                            } else if has_pending && pending.get(&index).is_some() {
+                                stale.push(index);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut guest = heap.guest.borrow_mut();
+                let mirrored = heap.mirrored.borrow();
+                let pending = heap.pending_mirror.borrow();
+                let mut stamps = mirrored.cursor();
+                let has_pending = !pending.is_empty();
+                for index in indices {
+                    if guest.guest_dirty.contains(index) {
+                        continue;
+                    }
+                    let Some(slot) = self.read_guest_slot(heap, index, false) else {
+                        continue;
+                    };
+                    if !valid_slot(&slot) {
+                        continue;
+                    }
+                    let head: [u8; 16] = slot[..16].try_into().expect("16 bytes");
+                    let tail: [u8; 16] = slot[16..].try_into().expect("16 bytes");
+                    if guest.claim_verified_slot_parts(index, head, tail, PrepMode::On)
+                        == GuestClaim::Guest
+                    {
+                        if stamps.get(index).is_some() {
+                            guest.mark_dirty(index);
+                            stale.push(index);
+                        } else if has_pending && pending.get(&index).is_some() {
+                            stale.push(index);
+                        }
+                    }
+                }
+            }
+            self.forget_guest_stamps(heap, &stale);
+        }
+        stale.clear();
+        *self.guest_stale.borrow_mut() = stale;
     }
 
     fn translate_guest_heap(&self, heap: &NativeHeap<B>, generation: u64) {
@@ -445,26 +785,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             guest.mappings_changed(self.memory.changed_since(seen).as_deref());
         }
-        let mut dirty_list = std::mem::take(&mut guest.dirty_list);
         if self.guest_mode == PrepMode::On {
-            let mut compact = std::mem::take(&mut guest.compact_entries);
-            compact.clear();
-            let mut max_index = 0u32;
-            for index in dirty_list.drain(..) {
-                let idx = index as usize;
-                if guest.guest_dirty.take(idx) {
-                    max_index = max_index.max(index);
-                    let slot = &guest.last[idx];
-                    let w = |i: usize| {
-                        u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())
-                    };
-                    compact.push(GuestCompactEntry {
-                        index,
-                        v: [w(0), w(1), w(2), w(3)],
-                    });
-                }
-            }
-            guest.dirty_list = dirty_list;
+            // Snapshot bound/dirty slots into an immutable per-submission staging slice before
+            // submitting to the backend so the GPU never reads live ring-heap memory.
+            let (mut compact, max_index) = guest.take_compact_snapshot();
             #[cfg(target_os = "macos")]
             let slots = compact.len() as u64;
             #[cfg(target_os = "macos")]
@@ -479,6 +803,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .ok()
             };
             let pairs_first = addr::pair_index(heap.count as u32, 0);
+            let refused = match &table {
+                Some(table) => self.refuse_guest_slots(heap, table, &mut compact, &guest.last),
+                None => Vec::new(),
+            };
             let compact_fallback = if compact.is_empty() {
                 self.backend.translate_guest_compact(
                     &heap.heap,
@@ -518,23 +846,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .filter_map(|index| Some((index, *guest.last.get(index as usize)?)))
                     .collect();
                 drop(guest);
-                if !fallback_slots.is_empty() {
-                    self.mirror_guest_fallback(heap, fallback_slots, readable());
+                if !fallback_slots.is_empty() || !refused.is_empty() {
+                    self.mirror_guest_fallback(heap, refused.into_iter().chain(fallback_slots), readable());
                 }
                 heap.guest.borrow_mut().compact_entries = compact;
                 return;
             }
             // Mock backends (e.g. Recording in unit tests) don't implement translate_guest_compact:
-            // reuse the full GuestEntry path.
+            // reuse the full GuestEntry path (`compact` is already sorted by `index`).
             let mut entries = std::mem::take(&mut guest.entries);
             entries.clear();
             entries.extend(compact.iter().map(|c| GuestEntry {
                 index: c.index,
                 slot: guest.last[c.index as usize],
             }));
-            entries.sort_unstable_by_key(|e| e.index);
             guest.compact_entries = compact;
             drop(guest);
+            if !refused.is_empty() {
+                self.mirror_guest_fallback(heap, refused, readable());
+            }
             let fallback = if entries.is_empty() {
                 self.backend.translate_guest(
                     &heap.heap,
@@ -582,21 +912,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
 
-        let mut entries = std::mem::take(&mut guest.entries);
-        entries.clear();
-        if !dirty_list.is_empty() {
-            dirty_list.sort_unstable();
-            for index in dirty_list.drain(..) {
-                let idx = index as usize;
-                if guest.guest_dirty.take(idx) {
-                    entries.push(GuestEntry {
-                        index,
-                        slot: guest.last[idx],
-                    });
-                }
-            }
-        }
-        guest.dirty_list = dirty_list;
+        let entries = guest.take_entry_snapshot();
         #[cfg(target_os = "macos")]
         let slots = entries.len() as u64;
         #[cfg(target_os = "macos")]
@@ -655,6 +971,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
             );
         }
         heap.guest.borrow_mut().entries = entries;
+    }
+
+    /// Takes out of `compact` every slot the translation kernel would refuse, by its own rule
+    /// over the table and pair entries this job stages with, and returns them for the CPU to
+    /// mirror before this submission's draws. A refused slot in the job would be an empty entry
+    /// for the draws, repaired one execute late, and never for a slot rewritten every frame.
+    fn refuse_guest_slots(
+        &self,
+        heap: &NativeHeap<B>,
+        table: &addr::Pages<B>,
+        compact: &mut Vec<GuestCompactEntry>,
+        last: &[Slot],
+    ) -> Vec<(u32, Slot)> {
+        // SAFETY: the host wrote all of the table's words; the GPU only reads them.
+        let words = unsafe {
+            std::slice::from_raw_parts(table.ptr().cast::<u32>().cast_const(), table.byte_len() / 4)
+        };
+        let first = addr::pair_index(heap.count as u32, 0);
+        let mut check = super::guest_check::GuestCheck::new(words, first, first + addr::RESERVED as u32);
+        // A backend without entry words (none translates on the GPU) keeps the kernel's verdict.
+        let base = |pair: u32| {
+            self.backend
+                .argument_words(&heap.heap, pair as usize)
+                .map_or((1, u64::MAX), |[gpu, _, size]| (gpu, u64::from(size as u32)))
+        };
+        let mut refused = Vec::new();
+        compact.retain(|entry| {
+            let Err(reason) = check.check(entry.v, base) else {
+                return true;
+            };
+            #[cfg(target_os = "macos")]
+            baremetal_metal::guest_reject::note(entry.index, entry.v, Some(reason), false);
+            #[cfg(not(target_os = "macos"))]
+            let _ = reason;
+            refused.push((entry.index, last[entry.index as usize]));
+            false
+        });
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::GuestFallback, refused.len() as u64);
+        refused
     }
 
     #[cfg(target_os = "macos")]
@@ -738,11 +1094,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest.deactivate(index);
             drop(guest);
             self.clean_tables.invalidate(heap.start, index, index + 1);
-            let record = slot[..12].try_into().expect("record");
-            let (memory, epoch) = (self.memory.generation(), self.resources_epoch.get());
-            if !self.mirror_current(heap, index, record, memory, epoch) {
-                let _ = self.mirror_record(heap, index, record, memory, epoch);
-            }
+            self.mirror_guest_fallback_slot(heap, index, slot);
         }
     }
 
@@ -764,7 +1116,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 v[3].to_le_bytes(),
             ];
             let expected: [u8; 16] = std::array::from_fn(|i| v_bytes[i / 4][i % 4]);
-            if slot[16..32] != expected {
+            if !valid_slot(&slot) || slot[16..32] != expected {
                 continue;
             }
             let mut guest = heap.guest.borrow_mut();
@@ -777,11 +1129,338 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest.deactivate(index);
             drop(guest);
             self.clean_tables.invalidate(heap.start, index, index + 1);
-            let record = slot[..12].try_into().expect("record");
-            let (memory, epoch) = (self.memory.generation(), self.resources_epoch.get());
-            if !self.mirror_current(heap, index, record, memory, epoch) {
-                let _ = self.mirror_record(heap, index, record, memory, epoch);
+            self.mirror_guest_fallback_slot(heap, index, slot);
+        }
+    }
+
+    fn mirror_guest_fallback_slot(&self, heap: &NativeHeap<B>, index: usize, slot: Slot) {
+        let record: [u8; 12] = slot[..12].try_into().expect("record");
+        let (memory, epoch) = (self.memory.generation(), self.resources_epoch.get());
+        #[cfg(target_os = "macos")]
+        if crate::descriptor::is_direct_guest_record(&record) {
+            self.mirror_direct_guest_fallback(heap, index, record, slot, memory, epoch);
+            return;
+        }
+        if !self.mirror_current(heap, index, record, memory, epoch) {
+            let _ = self.mirror_record(heap, index, record, memory, epoch);
+        }
+    }
+
+    /// Mirrors a lock-free direct guest buffer slot (`DIRECT_GUEST_INDEX`) directly from its
+    /// embedded 16-byte V# words without consulting `VIEWS` if a pool remap or backend fallback
+    /// ever returns it to CPU.
+    #[cfg(target_os = "macos")]
+    fn mirror_direct_guest_fallback(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        slot: Slot,
+        memory: u64,
+        epoch: u64,
+    ) {
+        let v: [u32; 4] = std::array::from_fn(|i| {
+            u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())
+        });
+        let (addr, size) = view_range(&slot);
+        let size_u32 = size.min(u64::from(u32::MAX)) as u32;
+        let cbv = v[3] == CONSTANT_DWORD3;
+        let raw = ((v[3] >> 28) & 3) == 3;
+        let stride = if cbv || raw { 4 } else { (v[1] >> 16) & 0x3fff };
+        let quick = Quick::Buffer {
+            addr,
+            size: size_u32,
+            key: None,
+            constant: cbv,
+            words: Some(([v[0], v[1], v[2], v[3], 0, 0, 0, 0], stride)),
+        };
+        if self.mirror_quick(heap, index, record, quick, memory, epoch).is_some() {
+            return;
+        }
+        if let Ok(view) = self.resolve_view(addr, u64::from(size_u32)) {
+            self.backend
+                .write_buffer(&heap.heap, index, &view.buf, view.ptr, size_u32);
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, stride, 0);
+            }
+            heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, None));
+            return;
+        }
+        self.clear_guest_entry(heap, index);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use super::super::mirror_tests::{RecordedBuffer, RecordedEntry, Recording};
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
+    use baremetal_backend::resources::{Format, ResourceBackend, SamplerDesc, TextureDesc, ViewDesc};
+
+    /// Wraps [`Recording`] and implements `translate_guest_compact` so unit tests can assert on
+    /// exact immutable `GuestCompactEntry` slices staged for submission.
+    #[derive(Default)]
+    struct CompactRecording {
+        inner: Recording,
+        compact_calls: RefCell<Vec<(Vec<GuestCompactEntry>, u32, u32)>>,
+        compact_feedback: RefCell<Option<Vec<(u32, [u32; 4])>>>,
+        reject_compact: Cell<bool>,
+    }
+
+    impl ComputeBackend for CompactRecording {
+        type Queue = ();
+        type Fence = std::cell::Cell<u64>;
+        type Buffer = RecordedBuffer;
+        type Pipeline = ();
+        type Heap = RefCell<HashMap<usize, (usize, u32)>>;
+        fn create_queue(&self) -> Result<(), String> { self.inner.create_queue() }
+        fn create_fence(&self, v: u64) -> Result<Self::Fence, String> { self.inner.create_fence(v) }
+        fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
+            self.inner.wrap_title_memory(p, n)
+        }
+        fn wrap_title_memory_tracked(
+            &self,
+            p: *mut u8,
+            n: usize,
+            released: Arc<AtomicBool>,
+        ) -> Result<RecordedBuffer, String> {
+            self.inner.wrap_title_memory_tracked(p, n, released)
+        }
+        fn wrap_title_span(
+            &self,
+            n: usize,
+            pieces: &[(usize, *mut u8, usize)],
+        ) -> Result<(RecordedBuffer, *mut u8), String> {
+            self.inner.wrap_title_span(n, pieces)
+        }
+        fn host_buffer(&self, n: usize) -> Result<(RecordedBuffer, *mut u8), String> {
+            self.inner.host_buffer(n)
+        }
+        fn gpu_address(&self, b: &RecordedBuffer, p: *const u8) -> u64 {
+            self.inner.gpu_address(b, p)
+        }
+        fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> { unreachable!() }
+        fn create_compute_pipeline_with(&self, _: &[u8], _: &RootLayout) -> Result<(), String> {
+            unreachable!()
+        }
+        fn submit(&self, _: &(), _: &Submission<'_, Self>) -> Result<(), String> { Ok(()) }
+        fn signal(&self, f: &Self::Fence, v: u64) { self.inner.signal(f, v) }
+        fn completed(&self, f: &Self::Fence) -> u64 { self.inner.completed(f) }
+        fn wait(&self, f: &Self::Fence, v: u64, timeout: u64) -> bool {
+            self.inner.wait(f, v, timeout)
+        }
+    }
+
+    impl ResourceBackend for CompactRecording {
+        type Texture = usize;
+        type Sampler = SamplerDesc;
+        fn create_heap(&self, k: HeapKind, n: usize) -> Result<Self::Heap, String> {
+            self.inner.create_heap(k, n)
+        }
+        fn heap_address(&self, h: &Self::Heap, i: usize) -> u64 {
+            self.inner.heap_address(h, i)
+        }
+        fn write_buffer(&self, h: &Self::Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
+            self.inner.write_buffer(h, i, b, p, n)
+        }
+        fn buffer_words(&self, b: &RecordedBuffer, p: *const u8, n: u32) -> Option<[u64; 3]> {
+            self.inner.buffer_words(b, p, n)
+        }
+        fn write_buffer_words(&self, h: &Self::Heap, i: usize, b: &RecordedBuffer, w: [u64; 3], n: u32) {
+            self.inner.write_buffer_words(h, i, b, w, n)
+        }
+        fn write_typed_buffer(
+            &self,
+            h: &Self::Heap,
+            i: usize,
+            b: &RecordedBuffer,
+            p: *const u8,
+            n: u32,
+            f: Format,
+            writable: bool,
+        ) -> bool {
+            self.inner.write_typed_buffer(h, i, b, p, n, f, writable)
+        }
+        fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, lod: f32) {
+            self.inner.write_texture(h, i, t, lod)
+        }
+        fn write_sampler(&self, h: &Self::Heap, i: usize, s: &SamplerDesc, bias: f32) {
+            self.inner.write_sampler(h, i, s, bias)
+        }
+        fn clear_entry(&self, h: &Self::Heap, i: usize) {
+            self.inner.clear_entry(h, i)
+        }
+        fn flush_heap(&self, h: &Self::Heap) {
+            self.inner.flush_heap(h)
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> Result<usize, String> {
+            self.inner.create_texture(desc)
+        }
+        fn create_texture_view(&self, t: &usize, view: &ViewDesc) -> Result<usize, String> {
+            self.inner.create_texture_view(t, view)
+        }
+        fn create_texture_over_memory(
+            &self,
+            b: &RecordedBuffer,
+            p: *const u8,
+            d: &TextureDesc,
+            r: usize,
+        ) -> Result<usize, String> {
+            self.inner.create_texture_over_memory(b, p, d, r)
+        }
+        fn linear_alignment(&self, f: Format) -> usize { self.inner.linear_alignment(f) }
+        fn upload_texture(&self, t: &usize, mip: usize, slice: usize, texels: &[u8], r: usize, s: usize) {
+            self.inner.upload_texture(t, mip, slice, texels, r, s)
+        }
+        fn read_texture(&self, t: &usize, m: usize, s: usize, out: &mut [u8], r: usize, sl: usize) {
+            self.inner.read_texture(t, m, s, out, r, sl)
+        }
+        fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerDesc, String> {
+            self.inner.create_sampler(desc)
+        }
+    }
+
+    impl GraphicsBackend for CompactRecording {
+        type RenderPipeline = ();
+        fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
+            unreachable!()
+        }
+        fn submit_passes(&self, _: &(), _: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+            Ok(())
+        }
+    }
+
+    impl DescriptorBackend for CompactRecording {
+        type Descriptor = RecordedEntry;
+        fn take_guest_feedback(&self, _: &Self::Heap) -> GuestFeedback {
+            GuestFeedback {
+                rejected_compact: self.compact_feedback.borrow_mut().take().unwrap_or_default(),
+                ..GuestFeedback::default()
             }
         }
+        fn translate_guest_compact(
+            &self,
+            _: &Self::Heap,
+            job: &GuestCompactJob<'_, RecordedBuffer>,
+        ) -> Option<Vec<u32>> {
+            self.compact_calls.borrow_mut().push((
+                job.entries.to_vec(),
+                job.max_index,
+                job.pairs_first,
+            ));
+            Some(if self.reject_compact.get() {
+                job.entries.iter().map(|e| e.index).collect()
+            } else {
+                Vec::new()
+            })
+        }
+        fn argument_words(&self, h: &Self::Heap, i: usize) -> Option<[u64; 3]> {
+            self.inner.argument_words(h, i)
+        }
+        fn capture_descriptor(&self, h: &Self::Heap, i: usize) -> Self::Descriptor {
+            self.inner.capture_descriptor(h, i)
+        }
+        fn write_descriptor(&self, h: &Self::Heap, i: usize, e: &Self::Descriptor) {
+            self.inner.write_descriptor(h, i, e)
+        }
+    }
+
+    fn compact_test_host(records: &mut [[u32; 8]]) -> (NativeHost<CompactRecording>, Rc<NativeHeap<CompactRecording>>) {
+        let mut host = NativeHost::new(CompactRecording::default());
+        host.guest_mode = PrepMode::On;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let heap = host
+            .heap(HeapKind::Resource, records.as_mut_ptr() as u64, records.len())
+            .unwrap();
+        (host, heap)
+    }
+
+    #[test]
+    fn compact_snapshot_copies_immutable_dirty_slots_isolated_from_live_ring_overwrites() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+
+        // Write three single-pool CBVs out-of-order (11, 3, 7) via the lock-free direct guest path.
+        for &(slot_idx, offset) in &[(11usize, 0x300u64), (3, 0x100), (7, 0x200)] {
+            let handle = heap.start + slot_idx as u64 * 32;
+            assert!(crate::descriptor::try_record_direct_guest_in(
+                handle,
+                &crate::descriptor::View::Constant(0x7000_0000 + offset, 256),
+                &host.memory,
+            ));
+        }
+        let expected_v: Vec<[u32; 4]> = [3, 7, 11]
+            .into_iter()
+            .map(|i| [records[i][4], records[i][5], records[i][6], records[i][7]])
+            .collect();
+
+        // Bind table and claim slots (snapshots into GuestHeap::last).
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        host.remirror_tables(&roots, None);
+
+        // Overwrite the live ring heap memory BEFORE translate_guests() runs (simulating CPU
+        // ring-heap reuse while previous submission's compact job is being staged).
+        for i in [3, 7, 11] {
+            records[i] = [0xDEAD_BEEF; 8];
+        }
+
+        host.translate_guests();
+        let calls = host.backend.compact_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let (ref entries, max_index, pairs_first) = calls[0];
+        assert_eq!(pairs_first, 16);
+        assert_eq!(max_index, 11);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], GuestCompactEntry { index: 3, v: expected_v[0] });
+        assert_eq!(entries[1], GuestCompactEntry { index: 7, v: expected_v[1] });
+        assert_eq!(entries[2], GuestCompactEntry { index: 11, v: expected_v[2] });
+    }
+
+    #[test]
+    fn direct_guest_slot_compact_fallback_mirrors_from_v_words_and_ignores_corrupted_live_slot() {
+        let mut records = [[0u32; 8]; 8];
+        let (host, heap) = compact_test_host(&mut records);
+
+        let handle = heap.start + 2 * 32;
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            handle,
+            &crate::descriptor::View::Constant(0x7000_0400, 128),
+            &host.memory,
+        ));
+        let v = [records[2][4], records[2][5], records[2][6], records[2][7]];
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        host.remirror_tables(&roots, None);
+        host.translate_guests();
+        assert!(!heap.mirrored.borrow().contains_key(&2));
+
+        // Corrupt bytes 0..16 of slot 2 (half-overwritten live ring slot with old V# still in 16..32):
+        // compact feedback must ignore it because `valid_slot` fails.
+        let saved_head = [records[2][0], records[2][1], records[2][2], records[2][3]];
+        records[2][3] ^= 0x10; // corrupt check word
+        *host.backend.compact_feedback.borrow_mut() = Some(vec![(2, v)]);
+        host.translate_guests();
+        assert!(!heap.mirrored.borrow().contains_key(&2), "corrupted live slot must not trigger fallback");
+
+        // Restore valid header and deliver compact rejection: direct guest slot must mirror
+        // cleanly from its V# words without needing any entry in VIEWS.
+        records[2][..4].copy_from_slice(&saved_head);
+        *host.backend.compact_feedback.borrow_mut() = Some(vec![(2, v)]);
+        host.translate_guests();
+        assert!(heap.mirrored.borrow().contains_key(&2));
+        assert_eq!(heap.heap.borrow()[&2], (0x3000_0400, 128));
     }
 }

@@ -9,8 +9,11 @@
 //! visible to the CPU as they land, there is no copy); everything else goes to the GPU at once and
 //! is never waited for. Fence signals that need no CPU decision are encoded on the GPU
 //! (`MTLSharedEvent`); behind held work they are held too, so that they stay in order. Fence
-//! waits stay on the CPU until the backend reports completion. A committed producer can be
-//! delayed or fail asynchronously; submission is not proof that an event will be signalled.
+//! waits stay on the CPU by default. When the backend reports error-safe event signaling
+//! (`ComputeBackend::supports_error_safe_event_wait`), committed intra-frame fence waits and
+//! uniquely matched bottom-of-pipe value waits whose producer queue backlog is bounded
+//! (`queue_in_flight <= 2`) may lower to GPU `encodeWaitForEvent` while all other waits remain
+//! CPU-held with prep-ahead.
 
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
@@ -251,13 +254,287 @@ pub struct Guessed<B: GraphicsBackend> {
 
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
-    Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
+    Signal(usize, Rc<B::Queue>, Rc<B::Fence>, u64),
     /// A Signal whose title queue or fence the backend could not make yet: title queue, title
     /// fence (or a ghost key: [`GHOST`]), the fence's initial value, the value. Held until
     /// [`Title::make_unmade`] makes both, it holds its queue as a refused Signal does, and is never
     /// dropped: every waiter on the value would wait forever (#486, #532).
     Unmade(usize, usize, u64, u64),
-    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
+    Present(usize, Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
+}
+
+/// Conservative total-queue backlog cap when a backend only exposes `queue_in_flight`.
+const MAX_GPU_WAIT_IN_FLIGHT: u64 = 2;
+/// Exact per-signal backlog cap when a backend exposes monotonic `(committed, completed)` sequence
+/// progress (`ahead = sig_cseq.saturating_sub(completed) <= MAX_GPU_WAIT_AHEAD`), keeping
+/// worst-case GPU wait well below Metal's 5 s timeout without blocking on later producer CBs.
+const MAX_GPU_WAIT_AHEAD: u64 = 8;
+/// Global across-all-queues CB cap below Apple AGX's ~64-CB scheduling saturation cliff.
+const MAX_GLOBAL_GPU_WAIT_FLIGHTS: u64 = 48;
+
+/// Returns whether a producer signal committed at `commit_seq` is within the safe GPU-wait budget.
+#[inline]
+fn producer_within_wait_budget<B: baremetal_backend::backend::ComputeBackend>(
+    backend: &B,
+    queue: &B::Queue,
+    commit_seq: Option<u64>,
+) -> bool {
+    if backend.global_in_flight() >= MAX_GLOBAL_GPU_WAIT_FLIGHTS {
+        return false;
+    }
+    if let Some(sig_cseq) = commit_seq
+        && let Some((_, completed)) = backend.queue_commit_progress(queue)
+    {
+        return sig_cseq.saturating_sub(completed) <= MAX_GPU_WAIT_AHEAD;
+    }
+    backend.queue_in_flight(queue) <= MAX_GPU_WAIT_IN_FLIGHT
+}
+
+/// A queue `Signal` already committed to the backend, eligible for bounded GPU wait lowering
+/// while its producer backlog stays within [`producer_within_wait_budget`].
+struct CommittedSignal<B: PresentBackend + super::host::DescriptorBackend> {
+    fence: std::rc::Weak<B::Fence>,
+    producer_queue: Rc<B::Queue>,
+    producer_commit_seq: Option<u64>,
+    value: u64,
+}
+
+/// A trailing `Write32/64BitValueBottomOfPipeX` already committed to the backend with a
+/// host-internal event signal, eligible for bounded GPU wait lowering when uniquely matched
+/// and free of ambiguous GPU/CPU writes.
+struct CommittedValueWrite<B: PresentBackend + super::host::DescriptorBackend> {
+    address: u64,
+    bytes: u8,
+    value: u64,
+    observed_at_commit: Option<u64>,
+    producer_queue_id: usize,
+    producer_queue: Rc<B::Queue>,
+    producer_commit_seq: Option<u64>,
+    fence: Rc<B::Fence>,
+    fence_value: u64,
+    ambiguous: bool,
+    /// True when multiple strictly-monotonic writes to `(address, bytes)` are in flight on the
+    /// same FIFO producer queue (eligible for full-width `GREATER_EQUAL` lowering only).
+    monotonic_chain: bool,
+}
+
+/// Per-queue mirror of items currently in [`Title::held`] so [`Title::pump`] can tell whether a
+/// `FenceWait` is strictly at its queue's head with consumer work behind it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueItem {
+    Segment(usize),
+    Action(usize),
+    FenceWait(usize),
+}
+
+/// State used to track committed producers and lower bounded, error-safe intra-frame waits to
+/// GPU `encodeWaitForEvent`.
+struct GpuWaitLowering<B: PresentBackend + super::host::DescriptorBackend> {
+    /// Committed queue `Signal`s keyed by `Rc::as_ptr(&fence) as usize`.
+    committed_signals: HashMap<usize, CommittedSignal<B>>,
+    /// In-flight committed trailing `Write32/64BitValueBottomOfPipeX` entries.
+    committed_value_writes: Vec<CommittedValueWrite<B>>,
+    /// Host-only fence + monotonic sequence for committed bottom-of-pipe value writes (never
+    /// added to `Title::fences`, so never surfaced via `completed()`).
+    value_fence: Option<(Rc<B::Fence>, u64)>,
+    /// Per-queue FIFO mirror of `Title::held`.
+    queue_items: HashMap<usize, VecDeque<QueueItem>>,
+    /// Per-wait-token `(consumer_queue, target_value)`.
+    wait_meta: HashMap<usize, (usize, u64)>,
+    /// Per-segment `ValueWait`s keyed by `Rc::as_ptr(&seg) as usize` (only for waiting segments).
+    segment_waits: HashMap<usize, Vec<ValueWait>>,
+    /// Lowered GPU waits queued for the next execution on each consumer queue.
+    pending_gpu_waits: HashMap<usize, Vec<(Rc<B::Fence>, u64)>>,
+    /// Byte ranges written by `Cmd::Fill`/`Cmd::Copy` in currently held segments, keyed by segment ptr.
+    held_write_ranges: HashMap<usize, Vec<(u64, u64)>>,
+    /// Explicit `NativeList::value_writes` carried by currently held segments, keyed by segment ptr.
+    held_value_writes: HashMap<usize, Vec<(u64, u8, u64)>>,
+}
+
+impl<B: PresentBackend + super::host::DescriptorBackend> Default for GpuWaitLowering<B> {
+    fn default() -> Self {
+        Self {
+            committed_signals: Default::default(),
+            committed_value_writes: Vec::new(),
+            value_fence: None,
+            queue_items: Default::default(),
+            wait_meta: Default::default(),
+            segment_waits: Default::default(),
+            pending_gpu_waits: Default::default(),
+            held_write_ranges: Default::default(),
+            held_value_writes: Default::default(),
+        }
+    }
+}
+
+#[inline]
+fn is_full_ge_wait(w: &ValueWait) -> bool {
+    const GREATER_EQUAL: u32 = 7;
+    let full_mask = if w.bytes == 4 { u64::from(u32::MAX) } else { u64::MAX };
+    w.comparison == GREATER_EQUAL && w.mask == full_mask
+}
+
+#[inline]
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
+
+/// Collects `(dst, len)` byte ranges of every `Cmd::Fill` and `Cmd::Copy` in `list`.
+fn list_write_ranges<B: GraphicsBackend>(list: &NativeList<B>) -> Vec<(u64, u64)> {
+    use super::list::Cmd;
+    let mut out = Vec::new();
+    for cmd in &list.cmds {
+        match *cmd {
+            Cmd::Fill { dst, len, .. } | Cmd::Copy { dst, len, .. } if len > 0 => {
+                out.push((dst, len as u64));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extracts `Write32BitValueBottomOfPipeX` / `Write64BitValueBottomOfPipeX` writes from `refs`,
+/// returning `(address, bytes, value, ambiguous)` tuples. Prefers the explicit `value_writes`
+/// recorded by `NativeList::write_value` (preserving adjacent 8-byte semaphore slots and mid-list
+/// bottom-of-pipe writes), and falls back to scanning trailing 1-byte `Cmd::Fill`s when none were
+/// recorded explicitly. Any write overlapped by another `value_write` or by a `Cmd::Copy` /
+/// non-value `Cmd::Fill` in `refs` is marked `ambiguous = true`.
+fn extract_trailing_value_writes<B: GraphicsBackend>(
+    refs: &[&NativeList<B>],
+) -> Vec<(u64, u8, u64, bool)> {
+    use super::list::Cmd;
+    let mut explicit: Vec<(u64, u8, u64, bool)> = Vec::new();
+    for list in refs {
+        for &(address, bytes, value) in &list.value_writes {
+            let mut ambiguous = false;
+            for prev in &mut explicit {
+                if ranges_overlap(prev.0, u64::from(prev.1), address, u64::from(bytes)) {
+                    prev.3 = true;
+                    ambiguous = true;
+                }
+            }
+            explicit.push((address, bytes, value, ambiguous));
+        }
+    }
+    if !explicit.is_empty() {
+        // Count the expected 1-byte fills contributed by `explicit` so any extra overlapping
+        // `Cmd::Copy` or `Cmd::Fill` in `refs` conservatively marks the entry ambiguous.
+        for entry in &mut explicit {
+            if entry.3 {
+                continue;
+            }
+            let (base, len) = (entry.0, u64::from(entry.1));
+            let mut byte_hits = 0u64;
+            for list in refs {
+                for cmd in &list.cmds {
+                    match *cmd {
+                        Cmd::Copy { dst, len: clen, .. }
+                            if clen > 0 && ranges_overlap(dst, clen as u64, base, len) =>
+                        {
+                            entry.3 = true;
+                            break;
+                        }
+                        Cmd::Fill { dst, len: flen, .. }
+                            if flen > 0 && ranges_overlap(dst, flen as u64, base, len) =>
+                        {
+                            if flen == 1 && dst >= base && dst < base.saturating_add(len) {
+                                byte_hits += 1;
+                            } else {
+                                entry.3 = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if entry.3 {
+                    break;
+                }
+            }
+            if byte_hits != len {
+                entry.3 = true;
+            }
+        }
+        return explicit;
+    }
+
+    let mut tail_rev: Vec<(u64, u8)> = Vec::new();
+    'outer: for list in refs.iter().rev() {
+        for cmd in list.cmds.iter().rev() {
+            match *cmd {
+                Cmd::Fill { dst, len: 1, value } => tail_rev.push((dst, value)),
+                Cmd::Barrier => continue,
+                _ => break 'outer,
+            }
+        }
+    }
+    if tail_rev.len() < 4 {
+        return Vec::new();
+    }
+    tail_rev.reverse();
+
+    let mut runs: Vec<(u64, u8, u64, bool)> = Vec::new();
+    let mut i = 0;
+    while i < tail_rev.len() {
+        let base = tail_rev[i].0;
+        let mut len = 1usize;
+        while i + len < tail_rev.len()
+            && len < 8
+            && tail_rev[i + len].0 == base.saturating_add(len as u64)
+        {
+            len += 1;
+        }
+        if i + len < tail_rev.len() && tail_rev[i + len].0 == base.saturating_add(len as u64) {
+            let mut total = len;
+            while i + total < tail_rev.len()
+                && tail_rev[i + total].0 == base.saturating_add(total as u64)
+            {
+                total += 1;
+            }
+            i += total;
+            continue;
+        }
+        if len == 4 || len == 8 {
+            let mut bytes = [0u8; 8];
+            for k in 0..len {
+                bytes[k] = tail_rev[i + k].1;
+            }
+            let val = u64::from_le_bytes(bytes);
+            let mut ambiguous = false;
+            for prev in &mut runs {
+                if ranges_overlap(prev.0, u64::from(prev.1), base, len as u64) {
+                    prev.3 = true;
+                    ambiguous = true;
+                }
+            }
+            runs.push((base, len as u8, val, ambiguous));
+        }
+        i += len;
+    }
+    runs
+}
+
+/// Drops already-satisfied GPU waits and merges duplicate fence entries (keeping the max value).
+fn normalize_gpu_waits<B: PresentBackend + super::host::DescriptorBackend>(
+    backend: &B,
+    waits: &mut Vec<(Rc<B::Fence>, u64)>,
+) {
+    waits.retain(|(f, v)| backend.completed(f) < *v);
+    if waits.len() <= 1 {
+        return;
+    }
+    let mut dedup: Vec<(Rc<B::Fence>, u64)> = Vec::with_capacity(waits.len());
+    for (f, v) in waits.drain(..) {
+        if let Some((_, existing)) = dedup.iter_mut().find(|(ef, _)| Rc::ptr_eq(ef, &f)) {
+            *existing = (*existing).max(v);
+        } else {
+            dedup.push((f, v));
+        }
+    }
+    *waits = dedup;
 }
 
 /// Queue Signals and Waits, and CPU Signals, whose queue or fence the backend could not make
@@ -387,7 +664,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     #[cfg(target_os = "macos")]
     pub(super) ensure_memo: HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
     #[cfg(target_os = "macos")]
-    pub(super) ensure_dense: baremetal_core::fast_hash::HashMap<u64, Vec<super::textures::bake::EnsureFastSlot>>,
+    pub(super) ensure_dense: baremetal_core::fast_hash::HashMap<u64, super::textures::bake::EnsureSlotMap>,
     #[cfg(target_os = "macos")]
     pub(super) ensure_slow_scratch: Vec<(usize, [u8; 12])>,
     #[cfg(target_os = "macos")]
@@ -497,6 +774,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     #[cfg(target_os = "macos")]
     internal_fence: Option<Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
+    /// Held segments already pre-prepared at `(pool_generation, resources_epoch)`, keyed by
+    /// `Rc::as_ptr` with a `Weak` guard so reused addresses cannot falsely hit.
+    prepared_held: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, u64)>,
     #[cfg(target_os = "macos")]
     timer_pump_handoff: super::timer_wake::PumpHandoff,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
@@ -507,6 +787,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Unique wait tokens retain fence instances independently of title address reuse, with the
     /// title fence key they were made for (diagnostics).
     waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
+    /// Bounded, error-safe intra-frame GPU `encodeWaitForEvent` lowering state.
+    lower: std::cell::RefCell<GpuWaitLowering<B>>,
     /// What the backend could not make yet (#486).
     unmade: Unmade,
     /// Backend fences of ghost keys ([`GHOST`]): not title fences, so not in `fences`.
@@ -648,10 +930,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             internal_fence: None,
             requested: Default::default(),
             waiting: Default::default(),
+            lower: std::cell::RefCell::new(GpuWaitLowering::default()),
             unmade: Unmade::default(),
             ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
+            prepared_held: Default::default(),
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
             actions: Default::default(),
@@ -690,7 +974,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.make_unmade(false);
             self.ghost(key);
         }
-        self.fences.remove(&key);
+        if let Some(f) = self.fences.remove(&key) {
+            self.lower.borrow_mut().committed_signals.remove(&(Rc::as_ptr(&f) as usize));
+        }
         self.requested.remove(&key);
         // A CPU Signal kept for it and not moved to a ghost: a new fence at the address has none.
         self.unmade.cpu.remove(&key);
@@ -796,7 +1082,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
     pub fn signal_cpu(&mut self, key: usize, initial: u64, value: u64) {
         match self.fence(key, initial) {
-            Ok(f) => self.host.backend.signal(&f, value),
+            Ok(f) => {
+                self.host.backend.signal(&f, value);
+                let ptr = Rc::as_ptr(&f) as usize;
+                let mut lower = self.lower.borrow_mut();
+                if lower.committed_signals.get(&ptr).is_some_and(|s| value < s.value) {
+                    lower.committed_signals.remove(&ptr);
+                }
+                for waits in lower.pending_gpu_waits.values_mut() {
+                    waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, &f) || value >= *wv);
+                }
+                lower.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
+            }
             // Kept: the title reads it back, Waits for it go on, the fence is made at it (#486).
             Err(e) => {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -838,15 +1135,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
-            self.held.push(queue, Item::Segment(Rc::new(list), waits));
+            let seg = Rc::new(list);
+            let ptr = Rc::as_ptr(&seg) as usize;
+            if !waits.is_empty() {
+                lower.segment_waits.insert(ptr, waits.clone());
+            }
+            let write_ranges = list_write_ranges(&seg);
+            if !write_ranges.is_empty() {
+                lower.held_write_ranges.insert(ptr, write_ranges);
+            }
+            if !seg.value_writes.is_empty() {
+                lower.held_value_writes.insert(ptr, seg.value_writes.clone());
+            }
+            lower.queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
+            self.held.push(queue, Item::Segment(seg, waits));
         }
+        drop(lower);
         // After the lists: what they wrote into objects that placed views of other formats read.
         if let Some(copies) = self.alias_copy_list() {
             self.stats.segments += 1;
-            self.held.push(queue, Item::Segment(Rc::new(copies), Vec::new()));
+            let seg = Rc::new(copies);
+            let ptr = Rc::as_ptr(&seg) as usize;
+            self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
+            self.held.push(queue, Item::Segment(seg, Vec::new()));
         }
         self.pump();
     }
@@ -863,7 +1178,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // One the backend cannot make now is held in its place and made at a later pump: dropped,
         // the title waits for the value until its watchdog ends the run (#486).
         let action = match (self.queue(queue), self.fence(fence, initial)) {
-            (Ok(q), Ok(f)) => QueuedAction::Signal(q, f, value),
+            (Ok(q), Ok(f)) => QueuedAction::Signal(queue, q, f, value),
             (Err(e), _) | (_, Err(e)) => {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 let what = "a queue Signal's queue or fence could not be made; held until made";
@@ -875,6 +1190,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         };
         self.actions.insert(n, action);
+        self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
     }
@@ -894,7 +1210,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let n = self.next_action;
         self.next_action += 1;
-        self.actions.insert(n, QueuedAction::Signal(q, f, value));
+        self.actions.insert(n, QueuedAction::Signal(queue, q, f, value));
+        self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
         Ok(())
@@ -909,7 +1226,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .map_or(0, |f| self.host.backend.completed(f))
     }
 
-    /// Queue waits remain on the CPU until completion, including committed producers.
+    /// Queue waits remain on the CPU unless the backend supports error-safe event waits and a
+    /// bounded committed producer can safely satisfy them on the GPU (evaluated in [`Self::pump`]).
     pub fn wait_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         // A fence the backend cannot make now is at its initial value: the wait is held as usual
         // and its fence made at a later pump (#486).
@@ -937,6 +1255,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 self.unmade.waits.insert(token, w);
             }
+            {
+                let mut lower = self.lower.borrow_mut();
+                lower.wait_meta.insert(token, (queue, value));
+                lower.queue_items.entry(queue).or_default().push_back(QueueItem::FenceWait(token));
+            }
             self.held.push(queue, Item::FenceWait(token, value));
         }
         self.pump();
@@ -951,14 +1274,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             else {
                 continue;
             };
-            let queue = match create {
+            let made_q = match create {
                 true => self.queue(queue).ok(),
                 false => self.queues.get(&queue).cloned(),
             };
-            let made = (queue, self.unmade_fence(fence, initial, create));
+            let made = (made_q, self.unmade_fence(fence, initial, create));
             match made {
                 (Some(q), Some(f)) => {
-                    self.actions.insert(n, QueuedAction::Signal(q, f, value));
+                    self.actions.insert(n, QueuedAction::Signal(queue, q, f, value));
                 }
                 _ => self.unmade.signals.push(n),
             }
@@ -1029,6 +1352,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
         if self.held.is_empty() {
+            if !self.prepared_held.is_empty() {
+                self.prepared_held.clear();
+            }
             return;
         }
         if !self.unmade.signals.is_empty()
@@ -1046,6 +1372,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             host,
             queues,
             waiting,
+            lower,
             unmade,
             held,
             hold_limit,
@@ -1063,6 +1390,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ..
         } = self;
         let memory = host.memory();
+        let error_safe = host.backend.supports_error_safe_event_wait();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
         let fence_of =
             |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>, unmade: &Unmade| {
@@ -1085,22 +1413,335 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     b.items,
                     hold_text(&b.kind, &read, &|t| fence_of(t, waiting, unmade))
                 );
-                if let HoldKind::Fence { token, .. } = b.kind {
-                    waiting.remove(&token);
-                    unmade.waits.remove(&token);
+                let mut l = lower.borrow_mut();
+                match b.kind {
+                    HoldKind::Fence { token, .. } => {
+                        waiting.remove(&token);
+                        unmade.waits.remove(&token);
+                        l.wait_meta.remove(&token);
+                        if let Some(items) = l.queue_items.get_mut(&b.queue)
+                            && items.front() == Some(&QueueItem::FenceWait(token))
+                        {
+                            items.pop_front();
+                        }
+                    }
+                    HoldKind::Value(_) => {
+                        if let Some(QueueItem::Segment(ptr)) =
+                            l.queue_items.get(&b.queue).and_then(|items| items.front())
+                        {
+                            let ptr = *ptr;
+                            l.segment_waits.remove(&ptr);
+                        }
+                    }
+                    HoldKind::Action { .. } => {}
                 }
             }
         }
-        let fence = |f: usize| match waiting.get(&f) {
-            Some((_, fence)) => host.backend.completed(fence),
+        {
+            let mut l = lower.borrow_mut();
+            l.committed_signals.retain(|_, s| s.fence.strong_count() > 0);
+            l.committed_value_writes
+                .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
+        }
+        let pump_read_with = |l: &GpuWaitLowering<B>, address: u64, bytes: u8| -> Option<u64> {
+            let actual = read(address, bytes);
+            if !error_safe || l.committed_value_writes.is_empty() {
+                return actual;
+            }
+            // Collect all in-flight committed GPU writers overlapping `(address, bytes)`.
+            let mut single: Option<&CommittedValueWrite<B>> = None;
+            let mut chain_count = 0usize;
+            let mut is_monotonic_chain = false;
+            let mut chain_producer_q: Option<usize> = None;
+            for cw in &l.committed_value_writes {
+                if ranges_overlap(cw.address, u64::from(cw.bytes), address, u64::from(bytes)) {
+                    if cw.ambiguous
+                        || cw.address != address
+                        || cw.bytes != bytes
+                        || host.backend.completed(&cw.fence) >= cw.fence_value
+                    {
+                        return actual;
+                    }
+                    if chain_count == 0 {
+                        single = Some(cw);
+                        is_monotonic_chain = cw.monotonic_chain;
+                        chain_producer_q = Some(cw.producer_queue_id);
+                    } else {
+                        if !cw.monotonic_chain || !is_monotonic_chain {
+                            return actual;
+                        }
+                        if chain_producer_q != Some(cw.producer_queue_id) {
+                            return actual;
+                        }
+                    }
+                    chain_count += 1;
+                }
+            }
+            let Some(first_cw) = single else {
+                return actual;
+            };
+            // Check whether every waiting segment on `(address, bytes)` uses full-width
+            // `GREATER_EQUAL` (`cmp == 7`), which is strictly preserved across monotonic same-queue
+            // FIFO chains (while `EQUAL` / partial-mask waits require a unique in-flight writer).
+            let mut all_waits_full_ge = true;
+            let mut any_wait_here = false;
+            for waits in l.segment_waits.values() {
+                for w in waits {
+                    if w.address == address && w.bytes == bytes {
+                        any_wait_here = true;
+                        if !is_full_ge_wait(w) {
+                            all_waits_full_ge = false;
+                        }
+                    }
+                }
+            }
+            if !any_wait_here {
+                return actual;
+            }
+            let cw = if chain_count > 1 || is_monotonic_chain {
+                if !all_waits_full_ge {
+                    return actual;
+                }
+                let Some(cur) = actual else {
+                    return actual;
+                };
+                // Pick the highest in-flight monotonic write within producer wait budget whose
+                // pre-commit memory invariant still holds (`obs <= cur < cw.value`).
+                let mut best: Option<&CommittedValueWrite<B>> = None;
+                for c in &l.committed_value_writes {
+                    if c.address == address
+                        && c.bytes == bytes
+                        && !c.ambiguous
+                        && host.backend.completed(&c.fence) < c.fence_value
+                        && c.observed_at_commit.is_some_and(|obs| cur >= obs && cur < c.value)
+                        && producer_within_wait_budget(
+                            &host.backend,
+                            &c.producer_queue,
+                            c.producer_commit_seq,
+                        )
+                    {
+                        best = Some(c);
+                    }
+                }
+                let Some(chosen) = best else {
+                    return actual;
+                };
+                chosen
+            } else {
+                let c = first_cw;
+                let mem_ok = match (actual, c.observed_at_commit) {
+                    (Some(cur), Some(obs)) => {
+                        cur == obs || (all_waits_full_ge && cur >= obs && cur < c.value)
+                    }
+                    _ => false,
+                };
+                if !mem_ok
+                    || !producer_within_wait_budget(
+                        &host.backend,
+                        &c.producer_queue,
+                        c.producer_commit_seq,
+                    )
+                {
+                    return actual;
+                }
+                c
+            };
+            // No uncommitted held segment that can execute before this wait may write an
+            // overlapping byte range. A segment waiting on `(address, bytes)` (and anything behind
+            // it in the same FIFO queue) cannot run until the wait is satisfied, so its own
+            // post-wait writes (e.g. ping-pong `Wait(addr == N)` -> `Write(addr = N+1)`) do not
+            // conflict with the in-flight producer write. Likewise, for full-width `GREATER_EQUAL`
+            // waits, a later monotonic `WriteValue` on the SAME FIFO producer queue can only raise
+            // the counter further after `cw` completes and cannot falsify `>= ref`.
+            let held_conflict = l.queue_items.iter().any(|(&q_id, items)| {
+                for &item in items {
+                    let QueueItem::Segment(seg_ptr) = item else {
+                        continue;
+                    };
+                    if l.segment_waits.get(&seg_ptr).is_some_and(|waits| {
+                        waits.iter().any(|w| w.address == address && w.bytes == bytes)
+                    }) {
+                        break;
+                    }
+                    if l.held_write_ranges.get(&seg_ptr).is_some_and(|ranges| {
+                        ranges
+                            .iter()
+                            .any(|&(dst, len)| ranges_overlap(dst, len, address, u64::from(bytes)))
+                    }) {
+                        if all_waits_full_ge
+                            && q_id == cw.producer_queue_id
+                            && l.held_value_writes.get(&seg_ptr).is_some_and(|vws| {
+                                let mut matched_mono = false;
+                                let mut bad_vw = false;
+                                for &(va, vb, vv) in vws {
+                                    if ranges_overlap(va, u64::from(vb), address, u64::from(bytes)) {
+                                        if va == address && vb == bytes && vv > cw.value {
+                                            matched_mono = true;
+                                        } else {
+                                            bad_vw = true;
+                                        }
+                                    }
+                                }
+                                if !matched_mono || bad_vw {
+                                    return false;
+                                }
+                                // Confirm every overlapping write range in this segment is just
+                                // the 1-byte fills of that exact `(address, bytes)` write.
+                                let total_overlap_bytes: u64 = l
+                                    .held_write_ranges
+                                    .get(&seg_ptr)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|&&(dst, len)| {
+                                        ranges_overlap(dst, len, address, u64::from(bytes))
+                                    })
+                                    .map(|&(_, len)| len)
+                                    .sum();
+                                total_overlap_bytes == u64::from(bytes)
+                            })
+                        {
+                            continue;
+                        }
+                        return true;
+                    }
+                }
+                false
+            });
+            if held_conflict {
+                return actual;
+            }
+            let mut any_needs_lower = false;
+            for waits in l.segment_waits.values() {
+                for w in waits {
+                    if w.address == address && w.bytes == bytes {
+                        let holds_now = w.holds(&|_, _| actual) == Some(true);
+                        let holds_after = w.holds(&|_, _| Some(cw.value)) == Some(true);
+                        if holds_now && !holds_after {
+                            return actual;
+                        }
+                        if !holds_now && holds_after {
+                            any_needs_lower = true;
+                        }
+                    }
+                }
+            }
+            if any_needs_lower { Some(cw.value) } else { actual }
+        };
+        let pump_read = |address: u64, bytes: u8| -> Option<u64> {
+            pump_read_with(&lower.borrow(), address, bytes)
+        };
+        let fence = |token: usize| match waiting.get(&token) {
+            Some((_, f)) => {
+                let completed = host.backend.completed(f);
+                let mut l = lower.borrow_mut();
+                if let Some(&(consumer_queue, target)) = l.wait_meta.get(&token) {
+                    if completed >= target {
+                        if let Some(items) = l.queue_items.get_mut(&consumer_queue) {
+                            items.retain(|it| *it != QueueItem::FenceWait(token));
+                        }
+                        return completed;
+                    }
+                    // Lower to GPU `encodeWaitForEvent` strictly when:
+                    // 1. `supports_error_safe_event_wait() == true`
+                    // 2. producer CB is already committed (`committed_signals` hit matching `Rc` + `>= target`)
+                    // 3. producer queue backlog is bounded (`queue_in_flight <= 2`)
+                    // 4. wait is at consumer queue's head (no preceding segment in `piece`), every
+                    //    leading `FenceWait` before the next `Segment`/`Action` is satisfied or
+                    //    safely lowerable now, and that next `Segment`/`Action` is immediately
+                    //    runnable now — so `pending_gpu_waits` drains in this same `pump()` pass
+                    //    and never leaves orphaned waits across later pumps or rewinds.
+                    if error_safe {
+                        let can_lower_now = |tok: usize, l: &GpuWaitLowering<B>| -> bool {
+                            let Some(&(_, want)) = l.wait_meta.get(&tok) else {
+                                return false;
+                            };
+                            match waiting.get(&tok) {
+                                Some((_, wf)) => {
+                                    if host.backend.completed(wf) >= want {
+                                        return true;
+                                    }
+                                    let ptr = Rc::as_ptr(wf) as usize;
+                                    l.committed_signals.get(&ptr).is_some_and(|sig| {
+                                        sig.fence.ptr_eq(&Rc::downgrade(wf))
+                                            && sig.value >= want
+                                            && producer_within_wait_budget(
+                                                &host.backend,
+                                                &sig.producer_queue,
+                                                sig.producer_commit_seq,
+                                            )
+                                    })
+                                }
+                                None => unmade
+                                    .waits
+                                    .get(&tok)
+                                    .is_some_and(|w| unmade.value(w) >= want),
+                            }
+                        };
+                        let runnable_prefix = l.queue_items.get(&consumer_queue).is_some_and(|items| {
+                            if items.front() != Some(&QueueItem::FenceWait(token)) {
+                                return false;
+                            }
+                            let mut next_non_wait = None;
+                            for &it in items.iter() {
+                                match it {
+                                    QueueItem::FenceWait(tok) => {
+                                        if !can_lower_now(tok, &l) {
+                                            return false;
+                                        }
+                                    }
+                                    other => {
+                                        next_non_wait = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            match next_non_wait {
+                                Some(QueueItem::Segment(seg_ptr)) => {
+                                    l.segment_waits.get(&seg_ptr).is_none_or(|waits| {
+                                        let r = |a: u64, b: u8| pump_read_with(&l, a, b);
+                                        waits.iter().all(|w| w.holds(&r) != Some(false))
+                                    })
+                                }
+                                Some(QueueItem::Action(action_id)) => {
+                                    !unmade.signals.contains(&action_id)
+                                }
+                                _ => false,
+                            }
+                        });
+                        if runnable_prefix {
+                            if let Some(items) = l.queue_items.get_mut(&consumer_queue) {
+                                items.pop_front();
+                            }
+                            l.pending_gpu_waits
+                                .entry(consumer_queue)
+                                .or_default()
+                                .push((f.clone(), target));
+                            return target;
+                        }
+                    }
+                }
+                completed
+            }
             // Not made yet ([`Unmade`]): at its initial value or a CPU Signal's.
-            None => unmade.waits.get(&f).map_or(0, |w| unmade.value(w)),
+            None => {
+                let val = unmade.waits.get(&token).map_or(0, |w| unmade.value(w));
+                let mut l = lower.borrow_mut();
+                if let Some(&(consumer_queue, target)) = l.wait_meta.get(&token)
+                    && val >= target
+                    && let Some(items) = l.queue_items.get_mut(&consumer_queue)
+                {
+                    items.retain(|it| *it != QueueItem::FenceWait(token));
+                }
+                val
+            }
         };
         #[cfg(target_os = "macos")]
         let trace_heap = super::textures::bake::tracing_heap_draws();
         #[cfg(target_os = "macos")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        let mut execute_piece = |queue: usize,
+                                 lists: Vec<Rc<NativeList<B>>>,
+                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>| {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
@@ -1119,6 +1760,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 },
             };
+            normalize_gpu_waits(&host.backend, &mut gpu_waits);
+            let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
+                gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let track_epochs = *cold_heap_evict && budget.limit > 0;
             let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
@@ -1137,13 +1781,117 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else {
                 None
             };
+            let trailing_writes = if error_safe {
+                extract_trailing_value_writes(&refs)
+            } else {
+                Vec::new()
+            };
+            // Snapshot pre-commit memory values before `host.execute` submits the CB to the GPU
+            // so a fast GPU completion never races with `observed_at_commit`.
+            let pre_commit_observed: Vec<Option<u64>> = trailing_writes
+                .iter()
+                .map(|&(address, bytes, _, _)| read_title(&memory, address, bytes))
+                .collect();
+            let value_sig = if !trailing_writes.is_empty() {
+                let mut l = lower.borrow_mut();
+                if l.value_fence.is_none()
+                    && let Ok(f) = host.backend.create_fence(0)
+                {
+                    l.value_fence = Some((Rc::new(f), 0));
+                }
+                l.value_fence.as_mut().map(|(f, seq)| {
+                    *seq += 1;
+                    (f.clone(), *seq)
+                })
+            } else {
+                None
+            };
             let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            match host.execute(&q, &refs, &[], &signals) {
+            if let Some((f, v)) = &value_sig {
+                signals.push((&**f, *v));
+            }
+            match host.execute(&q, &refs, &wait_refs, &signals) {
                 Ok(()) => {
                     back.submitted(host, textures, ours);
+                    if error_safe {
+                        let mut l = lower.borrow_mut();
+                        l.committed_value_writes
+                            .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
+                        // Any Fill/Copy in this piece overlapping an earlier in-flight value write
+                        // marks that earlier write ambiguous, EXCEPT when this piece is a clean
+                        // strictly-monotonic same-queue `WriteValue` to the exact same slot.
+                        if !l.committed_value_writes.is_empty() {
+                            for list in &refs {
+                                for (dst, len) in list_write_ranges(list) {
+                                    for cw in &mut l.committed_value_writes {
+                                        if ranges_overlap(cw.address, u64::from(cw.bytes), dst, len) {
+                                            let covered_by_mono = len == 1
+                                                && Rc::ptr_eq(&cw.producer_queue, &q)
+                                                && trailing_writes.iter().any(|&(wa, wb, wv, wa_amb)| {
+                                                    !wa_amb
+                                                        && wa == cw.address
+                                                        && wb == cw.bytes
+                                                        && wv > cw.value
+                                                        && dst >= wa
+                                                        && dst < wa.saturating_add(u64::from(wb))
+                                                });
+                                            if !covered_by_mono {
+                                                cw.ambiguous = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((vf, seq)) = value_sig {
+                            let producer_commit_seq =
+                                host.backend.queue_commit_progress(&q).map(|(c, _)| c);
+                            for ((address, bytes, value, write_ambig), observed_at_commit) in
+                                trailing_writes.into_iter().zip(pre_commit_observed)
+                            {
+                                let mut overlaps_existing = false;
+                                let mut monotonic_chain = false;
+                                for cw in &mut l.committed_value_writes {
+                                    if ranges_overlap(
+                                        cw.address,
+                                        u64::from(cw.bytes),
+                                        address,
+                                        u64::from(bytes),
+                                    ) {
+                                        if !write_ambig
+                                            && !cw.ambiguous
+                                            && cw.address == address
+                                            && cw.bytes == bytes
+                                            && Rc::ptr_eq(&cw.producer_queue, &q)
+                                            && value > cw.value
+                                        {
+                                            cw.monotonic_chain = true;
+                                            monotonic_chain = true;
+                                        } else {
+                                            cw.ambiguous = true;
+                                            overlaps_existing = true;
+                                        }
+                                    }
+                                }
+                                l.committed_value_writes.push(CommittedValueWrite {
+                                    address,
+                                    bytes,
+                                    value,
+                                    observed_at_commit,
+                                    producer_queue_id: queue,
+                                    producer_queue: q.clone(),
+                                    producer_commit_seq,
+                                    fence: vf.clone(),
+                                    fence_value: seq,
+                                    ambiguous: write_ambig || overlaps_existing,
+                                    monotonic_chain,
+                                });
+                            }
+                        }
+                    }
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
                         let epoch = *gpu_epoch;
@@ -1182,23 +1930,140 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if let Some((f, v)) = &epoch_sig {
                         host.backend.signal(f, *v);
                     }
+                    if let Some((f, v)) = &value_sig {
+                        host.backend.signal(f, *v);
+                    }
                 }
+            }
+        };
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+            let mut cur_waits: Vec<(Rc<B::Fence>, u64)>;
+            let mut per_seg_waits: Vec<(Rc<NativeList<B>>, Vec<(Rc<B::Fence>, u64)>)> =
+                Vec::with_capacity(lists.len());
+            {
+                let mut l = lower.borrow_mut();
+                cur_waits = l.pending_gpu_waits.remove(&queue).unwrap_or_default();
+                for seg in lists {
+                    let ptr = Rc::as_ptr(&seg) as usize;
+                    l.held_write_ranges.remove(&ptr);
+                    l.held_value_writes.remove(&ptr);
+                    if let Some(items) = l.queue_items.get_mut(&queue) {
+                        if items.front() == Some(&QueueItem::Segment(ptr)) {
+                            items.pop_front();
+                        } else {
+                            items.retain(|it| *it != QueueItem::Segment(ptr));
+                        }
+                    }
+                    let mut seg_gpu_waits = Vec::new();
+                    if let Some(waits) = l.segment_waits.remove(&ptr)
+                        && error_safe
+                    {
+                        for w in waits {
+                            if w.holds(&read) == Some(false)
+                                && let Some(cw) = l.committed_value_writes.iter().find(|cw| {
+                                    !cw.ambiguous
+                                        && cw.address == w.address
+                                        && cw.bytes == w.bytes
+                                        && host.backend.completed(&cw.fence) < cw.fence_value
+                                        && w.holds(&|_, _| Some(cw.value)) == Some(true)
+                                })
+                            {
+                                seg_gpu_waits.push((cw.fence.clone(), cw.fence_value));
+                            }
+                        }
+                    }
+                    per_seg_waits.push((seg, seg_gpu_waits));
+                }
+            }
+            // Split the piece at any later segment that carries lowered GPU waits so earlier
+            // segments in the same piece never wait on a later segment's event.
+            let mut cur_lists: Vec<Rc<NativeList<B>>> = Vec::new();
+            for (seg, seg_waits) in per_seg_waits {
+                if !cur_lists.is_empty() && !seg_waits.is_empty() {
+                    let piece = std::mem::take(&mut cur_lists);
+                    let waits = std::mem::take(&mut cur_waits);
+                    execute_piece(queue, piece, waits);
+                }
+                cur_waits.extend(seg_waits);
+                cur_lists.push(seg);
+            }
+            if !cur_lists.is_empty() {
+                execute_piece(queue, cur_lists, cur_waits);
             }
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
-                Some(QueuedAction::Signal(q, f, value)) => {
-                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
+                Some(QueuedAction::Signal(q_key, q, f, value)) => {
+                    let mut gpu_waits = lower
+                        .borrow_mut()
+                        .pending_gpu_waits
+                        .remove(q_key)
+                        .unwrap_or_default();
+                    normalize_gpu_waits(&host.backend, &mut gpu_waits);
+                    let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
+                        gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
+                    if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
+                        if !gpu_waits.is_empty() {
+                            lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
+                        }
                         tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
                         return false;
                     }
+                    let mut l = lower.borrow_mut();
+                    let ptr = Rc::as_ptr(f) as usize;
+                    let weak = Rc::downgrade(f);
+                    if l.committed_signals
+                        .get(&ptr)
+                        .is_some_and(|s| s.fence.ptr_eq(&weak) && *value < s.value)
+                    {
+                        // A GPU rewind invalidates the earlier higher committed signal and any
+                        // queued GPU wait above the rewound value.
+                        l.committed_signals.remove(&ptr);
+                        for waits in l.pending_gpu_waits.values_mut() {
+                            waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, f) || *value >= *wv);
+                        }
+                        l.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
+                    } else {
+                        let producer_commit_seq =
+                            host.backend.queue_commit_progress(q).map(|(c, _)| c);
+                        l.committed_signals.insert(
+                            ptr,
+                            CommittedSignal {
+                                fence: weak,
+                                producer_queue: q.clone(),
+                                producer_commit_seq,
+                                value: *value,
+                            },
+                        );
+                    }
+                    if let Some(items) = l.queue_items.get_mut(q_key) {
+                        items.retain(|it| *it != QueueItem::Action(n));
+                    }
                 }
-                Some(QueuedAction::Present(queue, surface, planes)) => {
+                Some(QueuedAction::Present(q_key, queue, surface, planes)) => {
+                    let mut gpu_waits = lower
+                        .borrow_mut()
+                        .pending_gpu_waits
+                        .remove(q_key)
+                        .unwrap_or_default();
+                    normalize_gpu_waits(&host.backend, &mut gpu_waits);
+                    if !gpu_waits.is_empty() {
+                        let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
+                            gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
+                        if let Err(e) = host.execute(queue, &[], &wait_refs, &[]) {
+                            lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
+                            tracing::warn!(error = %e, "a held present wait was not queued; retaining it for retry");
+                            return false;
+                        }
+                    }
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
                     match host.backend.try_present(queue, surface, &planes) {
                         Ok(false) => return false,
                         Ok(true) => {}
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                    }
+                    if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
+                        items.retain(|it| *it != QueueItem::Action(n));
                     }
                 }
                 Some(QueuedAction::Unmade(..)) => return false,
@@ -1208,7 +2073,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             true
         };
         let done = held.pump(&mut World {
-            read: &read,
+            read: &pump_read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
@@ -1240,14 +2105,161 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 tracing::info!("hold: queue {queue:#x} released after {held_for:.1?} ({what})");
             }
         }
-        for token in done.retired_waits {
-            waiting.remove(&token);
-            unmade.waits.remove(&token);
+        {
+            let mut l = lower.borrow_mut();
+            for token in done.retired_waits {
+                waiting.remove(&token);
+                unmade.waits.remove(&token);
+                if let Some((q, _)) = l.wait_meta.remove(&token)
+                    && let Some(items) = l.queue_items.get_mut(&q)
+                {
+                    items.retain(|it| *it != QueueItem::FenceWait(token));
+                }
+            }
+            l.queue_items.retain(|_, items| !items.is_empty());
+            l.committed_signals.retain(|_, s| s.fence.strong_count() > 0);
+            l.committed_value_writes
+                .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
         }
         #[cfg(target_os = "macos")]
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
         }
+        if self.held.is_empty() {
+            if !self.prepared_held.is_empty() {
+                self.prepared_held.clear();
+            }
+        } else {
+            self.prepare_held_segments();
+        }
+    }
+
+    /// Pre-prepares host-side tables and pool buffer wraps for segments currently held behind an
+    /// unsatisfied fence or memory-value wait, so release only triggers encode and commit.
+    /// Strictly read-only on `self.held`: never reorders, pops, or submits GPU work ahead of its
+    /// queue FIFO or places an unsatisfied wait on Metal.
+    pub(super) fn prepare_held_segments(&mut self) -> usize {
+        use super::list::{Cmd, NativeHeap, Root};
+        use baremetal_backend::resources::HeapKind;
+
+        const PREP_AHEAD_PER_PUMP: usize = 8;
+
+        self.prepared_held.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+        if self.held.is_empty() {
+            return 0;
+        }
+        let memory = self.host.memory();
+        let mem_gen = memory.generation();
+        let res_epoch = self.host.resources_epoch();
+        let mut prepared_heaps: Vec<*const NativeHeap<B>> = Vec::new();
+        let mut prepared_addrs: Vec<u64> = Vec::new();
+        let mut prepared = 0usize;
+
+        for seg in self.held.segments() {
+            if prepared >= PREP_AHEAD_PER_PUMP {
+                break;
+            }
+            let key = Rc::as_ptr(seg) as usize;
+            if self.prepared_held.get(&key).is_some_and(|(weak, g, e)| {
+                weak.ptr_eq(&Rc::downgrade(seg)) && *g == mem_gen && *e == res_epoch
+            }) {
+                continue;
+            }
+            let mut needs_locks = false;
+            let mut prep_heap = |h: &Rc<NativeHeap<B>>| {
+                if h.kind != HeapKind::Resource {
+                    return;
+                }
+                let ptr = Rc::as_ptr(h);
+                if prepared_heaps.contains(&ptr) {
+                    return;
+                }
+                prepared_heaps.push(ptr);
+                let _ = self.host.memory_table(h);
+                let _ = self.host.write_pairs(h);
+            };
+            let mut warm_pool_addr = |addr: u64| {
+                if addr == 0 {
+                    return;
+                }
+                let page = addr & !0xFFF;
+                if prepared_addrs.contains(&page) {
+                    return;
+                }
+                prepared_addrs.push(page);
+                // Only warm addresses backed by a live pool so prep-ahead never creates stray
+                // host-owned span buffers for unmapped or non-pool addresses.
+                if memory.resolve(addr, 1).is_some() {
+                    let _ = self.host.resolve(addr, 1);
+                }
+            };
+            for cmd in &seg.cmds {
+                match cmd {
+                    Cmd::Dispatch { pso, root, heaps, indirect, count, .. } => {
+                        if let Some(h) = &heaps.0 {
+                            prep_heap(h);
+                        }
+                        if pso.binding.as_ref().is_some_and(|b| b.atomic_locks) {
+                            needs_locks = true;
+                        }
+                        for r in root {
+                            match r {
+                                Some(Root::Table(h, _)) => prep_heap(h),
+                                Some(Root::View(addr)) => warm_pool_addr(*addr),
+                                _ => {}
+                            }
+                        }
+                        if let Some(addr) = indirect {
+                            warm_pool_addr(*addr);
+                        }
+                        if let Some((addr, _)) = count {
+                            warm_pool_addr(*addr);
+                        }
+                    }
+                    Cmd::Draw { binding, root, heaps, vertex, index, indirect, count, .. } => {
+                        if let Some(h) = &heaps.0 {
+                            prep_heap(h);
+                        }
+                        if binding.as_deref().is_some_and(|b| b.atomic_locks) {
+                            needs_locks = true;
+                        }
+                        for r in root {
+                            match r {
+                                Some(Root::Table(h, _)) => prep_heap(h),
+                                Some(Root::View(addr)) => warm_pool_addr(*addr),
+                                _ => {}
+                            }
+                        }
+                        for &(_, addr, _) in vertex {
+                            warm_pool_addr(addr);
+                        }
+                        if let Some((addr, _, _)) = index {
+                            warm_pool_addr(*addr);
+                        }
+                        if let Some(addr) = indirect {
+                            warm_pool_addr(*addr);
+                        }
+                        if let Some((addr, _)) = count {
+                            warm_pool_addr(*addr);
+                        }
+                    }
+                    Cmd::Copy { dst, src, .. } => {
+                        warm_pool_addr(*dst);
+                        warm_pool_addr(*src);
+                    }
+                    Cmd::Fill { dst, .. } => warm_pool_addr(*dst),
+                    Cmd::CopyBufferToTexture { src, .. } => warm_pool_addr(*src),
+                    Cmd::CopyTextureToBuffer { dst, .. } => warm_pool_addr(*dst),
+                    _ => {}
+                }
+            }
+            if needs_locks {
+                let _ = self.host.lock_words();
+            }
+            self.prepared_held.insert(key, (Rc::downgrade(seg), mem_gen, res_epoch));
+            prepared += 1;
+        }
+        prepared
     }
 
     /// The backend queue of each title queue made so far.
@@ -1312,7 +2324,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(surface) = &self.surface {
             let n = self.next_action;
             self.next_action += 1;
-            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex));
+            self.actions.insert(n, QueuedAction::Present(queue, q, surface.clone(), tex));
+            self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
             self.held.push(queue, Item::Signal(n, 0));
         }
         self.pump();
@@ -1340,18 +2353,52 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn ensure_queue(&mut self, key: usize) -> Result<(), String> {
         self.queue(key).map(|_| ())
     }
+
+    /// Whether `key` is still in `pending` (the exact condition under which `realize(key)` can do work).
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn has_pending_texture(&self, key: usize) -> bool {
+        !self.pending.is_empty() && self.pending.contains_key(&key)
+    }
 }
 
-/// The value a wait tests: from the pool when the address lies in one, else read from the
-/// process's own memory (which may fault-free fail: the read is checked by the kernel).
+/// The value a wait tests: from the pool via an aligned atomic load when the address lies in a
+/// live pool mapping (zero syscalls), else read from the process's own memory through `safe_read`
+/// (which may fault-free fail: the read is checked by the kernel).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
-    let at = match memory.resolve(address, n as u64) {
-        Some((_, p)) => p,
-        None => address as *const u8,
-    };
+    if n == 0 {
+        return Some(0);
+    }
+    if let Some(Some(val)) = memory.with_linear_mapping(address, n as u64, |pool, ptr, _| {
+        (pool.base != 0).then(|| read_pool_atomic(ptr, n))
+    }) {
+        return Some(val);
+    }
     let mut v = [0u8; 8];
-    crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
+    crate::native::safe_read(address as *const u8, &mut v[..n]).then(|| u64::from_le_bytes(v))
+}
+
+/// Reads `n` (1..=8) little-endian bytes from a live pool mapping without a kernel syscall.
+/// Uses an aligned `AtomicU64`/`AtomicU32` `Acquire` load for 8- and 4-byte waits, and byte-wise
+/// `AtomicU8` `Acquire` loads for unaligned or narrower widths.
+fn read_pool_atomic(ptr: *const u8, n: usize) -> u64 {
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+    // SAFETY: `with_linear_mapping` holds `PoolTable::inner` over `PoolInfo::base`, which stays
+    // mapped read-write until `let_go_of_pool` after `take_released` under `TITLE`.
+    unsafe {
+        if n == 8 && (ptr as usize).is_multiple_of(8) {
+            return (&*ptr.cast::<AtomicU64>()).load(Ordering::Acquire);
+        }
+        if n == 4 && (ptr as usize).is_multiple_of(4) {
+            return u64::from((&*ptr.cast::<AtomicU32>()).load(Ordering::Acquire));
+        }
+        let mut v = [0u8; 8];
+        for (i, dst) in v.iter_mut().take(n).enumerate() {
+            *dst = (&*ptr.add(i).cast::<AtomicU8>()).load(Ordering::Acquire);
+        }
+        u64::from_le_bytes(v)
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1739,5 +2786,865 @@ mod timer_cpu_tests {
         assert_eq!(parse_hold_limit(Some("0")), None);
         assert_eq!(parse_hold_limit(Some("soon")), None);
         assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn pool_read_title_uses_atomic_load_for_aligned_and_unaligned_pool_waits() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        #[repr(align(16))]
+        struct AlignedPool([u8; 64]);
+
+        let backing = Box::new(AlignedPool([0u8; 64]));
+        let base = backing.0.as_ptr() as usize;
+        let va: usize = 0x2000_0000;
+        let memory = PoolTable::default();
+        let info = PoolInfo { id: 7, base, len: backing.0.len(), memory_entry: None };
+        memory.pool_created(&info);
+        memory.mapped(va, backing.0.len(), &info, 0);
+
+        // Aligned 8-byte atomic store -> 8-byte pool read.
+        unsafe { (&*(base as *const AtomicU64)).store(0x0123_4567_89AB_CDEF, Ordering::Release) };
+        assert_eq!(read_title(&memory, va as u64, 8), Some(0x0123_4567_89AB_CDEF));
+        assert_eq!(read_title(&memory, va as u64, 4), Some(0x89AB_CDEF));
+
+        // Aligned 4-byte atomic store at +8 -> 4-byte pool read.
+        unsafe { (&*((base + 8) as *const AtomicU32)).store(0xCAFE_BABE, Ordering::Release) };
+        assert_eq!(read_title(&memory, (va + 8) as u64, 4), Some(0xCAFE_BABE));
+
+        // Unaligned offset (+2, 4 bytes) falls back cleanly to byte-wise atomic loads.
+        assert_eq!(read_title(&memory, (va + 2) as u64, 4), Some(0x4567_89AB));
+        // Zero-width wait returns Some(0).
+        assert_eq!(read_title(&memory, va as u64, 0), Some(0));
+
+        drop(backing);
+    }
+
+    #[test]
+    fn read_title_falls_back_to_safe_read_outside_pools() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let memory = PoolTable::default();
+        let word: u64 = 0xDEAD_BEEF_1234_5678;
+        let addr = (&word as *const u64) as u64;
+        assert_eq!(read_title(&memory, addr, 8), Some(word));
+        assert_eq!(read_title(&memory, addr, 4), Some(0x1234_5678));
+        // Null/unmapped address must fail cleanly without faulting.
+        assert_eq!(read_title(&memory, 0, 8), None);
+        assert_eq!(read_title(&memory, 0x1000, 4), None);
+
+        // A pool without its own host mapping (`base == 0`) must not dereference `0 + offset`,
+        // falling through to `safe_read` instead.
+        let null_pool = PoolInfo { id: 99, base: 0, len: 4096, memory_entry: None };
+        memory.pool_created(&null_pool);
+        memory.mapped(addr as usize, 64, &null_pool, 0);
+        assert_eq!(read_title(&memory, addr, 8), Some(word));
+        memory.mapped(0x1000, 64, &null_pool, 0);
+        assert_eq!(read_title(&memory, 0x1000, 4), None);
+    }
+
+    #[test]
+    fn held_segment_prep_ahead_warms_tables_and_preserves_strict_fifo() {
+        use crate::native::list::{Cmd, ComputePso, Root};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_backend::resources::HeapKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[repr(align(16))]
+        struct AlignedPool([u8; 4096]);
+
+        let backing = Box::new(AlignedPool([0u8; 4096]));
+        let base = backing.0.as_ptr() as usize;
+        let va: usize = 0x4000_0000;
+        let memory = Arc::new(PoolTable::default());
+        let info = PoolInfo { id: 11, base, len: backing.0.len(), memory_entry: None };
+        memory.pool_created(&info);
+        memory.mapped(va, backing.0.len(), &info, 0);
+
+        let mut t = Title::new(Recording::default(), memory.clone());
+        t.set_texture_back(false);
+        t.hold_limit = None;
+
+        let heap = t.host.heap(HeapKind::Resource, 0x5000_0000, 1024).unwrap();
+        assert!(heap.table.borrow().is_none(), "page table not built yet");
+        assert_eq!(heap.pairs.get().1, 0, "pairs not written yet");
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            binding: None,
+            threads: [64, 1, 1],
+        });
+        let mut consumer_list = NativeList::default();
+        consumer_list.cmds.push(Cmd::Dispatch {
+            pso,
+            root: vec![Some(Root::Table(heap.clone(), 0)), Some(Root::View(va as u64))],
+            heaps: (Some(heap.clone()), None),
+            groups: [1, 1, 1],
+            threads: [u32::MAX; 3],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        });
+        let mut second_list = NativeList::default();
+        second_list.fill((va + 64) as u64, 4, 0xAB);
+
+        // Hold queue 2 behind an unsatisfied fence wait, followed by two segments (the second
+        // also gated on a pool ValueWait).
+        t.wait_queue(2, 10, 0, 1);
+        let value_wait = Wait {
+            address: (va + 16) as u64,
+            bytes: 8,
+            comparison: 7, // GREATER_EQUAL
+            reference: 42,
+            mask: u64::MAX,
+        };
+        t.submit_synced(2, vec![(consumer_list, vec![]), (second_list, vec![value_wait])]);
+
+        assert!(t.held.holds_work(2), "queue 2 must stay held behind unsatisfied fence");
+        assert_eq!(t.stats.pieces, 0, "no piece submitted ahead of fence wait");
+        assert!(heap.table.borrow().is_some(), "prep-ahead built resource heap page table while held");
+        assert!(heap.pairs.get().1 > 0, "prep-ahead wrote pool pairs while held");
+        assert_eq!(t.prepared_held.len(), 2, "both held segments cached as prepared");
+        assert_eq!(t.prepare_held_segments(), 0, "unchanged held segments are not re-prepared");
+
+        // Satisfying only the pool ValueWait must NOT bypass the earlier FenceWait (strict FIFO).
+        unsafe { (&*((base + 16) as *const AtomicU64)).store(42, Ordering::Release) };
+        t.pump();
+        assert!(t.held.holds_work(2), "ValueWait satisfaction must not overtake FenceWait");
+        assert_eq!(t.stats.pieces, 0);
+
+        // Now satisfy the fence: both segments release in strict FIFO order and clear prepared_held.
+        t.signal_cpu(10, 0, 1);
+        assert!(!t.held.holds_work(2));
+        assert_eq!(t.stats.pieces, 1);
+        assert!(t.prepared_held.is_empty(), "prepared_held cleared once held queues drain");
+
+        drop(backing);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod gpu_wait_lowering_tests {
+    use super::*;
+    use crate::native::host::DescriptorBackend;
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
+    use baremetal_backend::resources::{
+        Format, GraphicsBackend, HeapKind, PassSubmission, PresentBackend, RenderPipelineDesc,
+        ResourceBackend, SamplerDesc, SubmitFailure, TextureDesc, ViewDesc,
+    };
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedSubmit {
+        queue: usize,
+        waits: Vec<(usize, u64)>,
+        signals: Vec<(usize, u64)>,
+        passes: usize,
+    }
+
+    #[derive(Default)]
+    struct EventWaitBackend {
+        error_safe: Cell<bool>,
+        refuse_fences: Cell<bool>,
+        next_queue: Cell<usize>,
+        next_fence: Cell<usize>,
+        in_flight: RefCell<HashMap<usize, u64>>,
+        progress: RefCell<HashMap<usize, (u64, u64)>>,
+        submits: RefCell<Vec<RecordedSubmit>>,
+    }
+
+    impl EventWaitBackend {
+        fn new(error_safe: bool) -> Self {
+            Self {
+                error_safe: Cell::new(error_safe),
+                ..Self::default()
+            }
+        }
+
+        fn set_in_flight(&self, q: usize, n: u64) {
+            self.in_flight.borrow_mut().insert(q, n);
+        }
+
+        fn set_progress(&self, q: usize, committed: u64, completed: u64) {
+            self.progress.borrow_mut().insert(q, (committed, completed));
+        }
+
+        fn take_submits(&self) -> Vec<RecordedSubmit> {
+            std::mem::take(&mut *self.submits.borrow_mut())
+        }
+    }
+
+    impl DescriptorBackend for EventWaitBackend {
+        type Descriptor = ();
+        fn capture_descriptor(&self, _: &(), _: usize) {}
+        fn write_descriptor(&self, _: &(), _: usize, _: &()) {}
+    }
+
+    impl ComputeBackend for EventWaitBackend {
+        type Queue = usize;
+        type Fence = (usize, Cell<u64>);
+        type Buffer = ();
+        type Pipeline = ();
+        type Heap = ();
+
+        fn create_queue(&self) -> Result<usize, String> {
+            let id = self.next_queue.get() + 1;
+            self.next_queue.set(id);
+            Ok(id)
+        }
+        fn create_fence(&self, initial: u64) -> Result<(usize, Cell<u64>), String> {
+            if self.refuse_fences.get() {
+                return Err("no fence for test".into());
+            }
+            let id = self.next_fence.get() + 1;
+            self.next_fence.set(id);
+            Ok((id, Cell::new(initial)))
+        }
+        fn wrap_title_memory(&self, _: *mut u8, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn host_buffer(&self, len: usize) -> Result<((), *mut u8), String> {
+            let mem = Box::leak(vec![0u8; len.max(1)].into_boxed_slice());
+            Ok(((), mem.as_mut_ptr()))
+        }
+        fn gpu_address(&self, _: &(), p: *const u8) -> u64 {
+            p as u64
+        }
+        fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn create_compute_pipeline_with(&self, _: &[u8], _: &RootLayout) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&self, _: &usize, _: &Submission<'_, Self>) -> Result<(), String> {
+            unreachable!()
+        }
+        fn signal(&self, f: &(usize, Cell<u64>), v: u64) {
+            f.1.set(v);
+        }
+        fn completed(&self, f: &(usize, Cell<u64>)) -> u64 {
+            f.1.get()
+        }
+        fn wait(&self, f: &(usize, Cell<u64>), v: u64, _: u64) -> bool {
+            f.1.get() >= v
+        }
+        fn queue_in_flight(&self, q: &usize) -> u64 {
+            self.in_flight.borrow().get(q).copied().unwrap_or(0)
+        }
+        fn queue_commit_progress(&self, q: &usize) -> Option<(u64, u64)> {
+            self.progress.borrow().get(q).copied()
+        }
+        fn supports_error_safe_event_wait(&self) -> bool {
+            self.error_safe.get()
+        }
+    }
+
+    impl ResourceBackend for EventWaitBackend {
+        type Texture = usize;
+        type Sampler = ();
+        fn create_heap(&self, _: HeapKind, _: usize) -> Result<(), String> { Ok(()) }
+        fn heap_address(&self, _: &(), _: usize) -> u64 { 0 }
+        fn write_buffer(&self, _: &(), _: usize, _: &(), _: *const u8, _: u32) {}
+        fn write_texture(&self, _: &(), _: usize, _: &usize, _: f32) {}
+        fn write_sampler(&self, _: &(), _: usize, _: &(), _: f32) {}
+        fn clear_entry(&self, _: &(), _: usize) {}
+        fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> { Ok(1) }
+        fn create_texture_view(&self, t: &usize, _: &ViewDesc) -> Result<usize, String> { Ok(*t) }
+        fn create_texture_over_memory(&self, _: &(), _: *const u8, _: &TextureDesc, _: usize) -> Result<usize, String> { Ok(1) }
+        fn linear_alignment(&self, _: Format) -> usize { 256 }
+        fn upload_texture(&self, _: &usize, _: usize, _: usize, _: &[u8], _: usize, _: usize) {}
+        fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {}
+        fn create_sampler(&self, _: &SamplerDesc) -> Result<(), String> { Ok(()) }
+    }
+
+    impl GraphicsBackend for EventWaitBackend {
+        type RenderPipeline = ();
+        fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> { Ok(()) }
+        fn submit_passes(&self, q: &usize, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+            self.submits.borrow_mut().push(RecordedSubmit {
+                queue: *q,
+                waits: work.waits.iter().map(|(f, v)| (f.0, *v)).collect(),
+                signals: work.signals.iter().map(|(f, v)| (f.0, *v)).collect(),
+                passes: work.passes.len(),
+            });
+            Ok(())
+        }
+    }
+
+    impl PresentBackend for EventWaitBackend {
+        type Surface = ();
+        fn create_surface(&self, _: *mut std::ffi::c_void) -> Result<(), String> { Ok(()) }
+        fn present(&self, _: &usize, _: &(), _: &[&usize]) -> Result<(), String> { Ok(()) }
+    }
+
+    #[repr(align(16))]
+    struct AlignedPool([u8; 4096]);
+
+    fn test_pool(id: usize, va: usize) -> (Box<AlignedPool>, Arc<PoolTable>) {
+        let backing = Box::new(AlignedPool([0u8; 4096]));
+        let base = backing.0.as_ptr() as usize;
+        let memory = Arc::new(PoolTable::default());
+        let info = PoolInfo { id, base, len: backing.0.len(), memory_entry: None };
+        memory.pool_created(&info);
+        memory.mapped(va, backing.0.len(), &info, 0);
+        (backing, memory)
+    }
+
+    fn fill_list(va: u64, byte: u8) -> NativeList<EventWaitBackend> {
+        let mut l = NativeList::default();
+        l.fill(va, 4, byte);
+        l
+    }
+
+    #[test]
+    fn bounded_committed_fence_wait_lowers_to_gpu_event_wait() {
+        let va: usize = 0x5000_0000;
+        let (_backing, memory) = test_pool(301, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let f20 = t.fence(20, 0).unwrap();
+        let f20_id = f20.0;
+
+        // Producer commits signal(20, 7) with bounded backlog (in_flight == 2 <= 2).
+        t.host.backend.set_in_flight(q1, 2);
+        t.signal_queue(1, 20, 0, 7);
+        let prod_submits = t.host.backend.take_submits();
+        assert_eq!(prod_submits.len(), 1);
+        assert_eq!(prod_submits[0].signals, vec![(f20_id, 7)]);
+
+        // Standalone wait_queue without consumer work stays held (no empty wait-only CB).
+        t.wait_queue(2, 20, 0, 7);
+        assert!(t.held.holds_work(2), "standalone FenceWait must not emit an empty CB");
+        assert!(t.host.backend.take_submits().is_empty());
+
+        // Submitting consumer work behind the wait lowers it immediately to GPU encodeWaitForEvent.
+        t.submit_synced(2, vec![(fill_list(va as u64, 0x11), vec![])]);
+        assert!(!t.held.holds_work(2), "bounded committed FenceWait must lower to GPU");
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].queue, q2);
+        assert_eq!(subs[0].waits, vec![(f20_id, 7)]);
+
+        // Ordering check: [seg1, FenceWait(21, 3), seg2] on queue 2 must execute seg1 WITHOUT
+        // waiting on fence 21, and seg2 WITH waits=[(f21, 3)].
+        let f21 = t.fence(21, 0).unwrap();
+        let f21_id = f21.0;
+        t.host.backend.set_in_flight(q1, 1);
+        t.signal_queue(1, 21, 0, 3);
+        let _ = t.host.backend.take_submits();
+
+        // Hold queue 2 momentarily behind an unsatisfied fence 99 so seg1, FenceWait(21,3), seg2
+        // all sit in queue 2 before releasing fence 99.
+        t.wait_queue(2, 99, 0, 1);
+        t.submit_synced(2, vec![(fill_list((va + 16) as u64, 0x22), vec![])]);
+        t.wait_queue(2, 21, 0, 3);
+        t.submit_synced(2, vec![(fill_list((va + 32) as u64, 0x33), vec![])]);
+        assert!(t.held.holds_work(2));
+        assert!(t.host.backend.take_submits().is_empty());
+
+        t.signal_cpu(99, 0, 1);
+        assert!(!t.held.holds_work(2));
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 2, "seg1 must flush before FenceWait(21,3) lowers for seg2");
+        assert_eq!(subs[0].waits, vec![], "seg1 must not wait for a later FenceWait");
+        assert_eq!(subs[1].waits, vec![(f21_id, 3)], "seg2 carries lowered GPU wait");
+    }
+
+    #[test]
+    fn matched_committed_bottom_of_pipe_value_wait_lowers_to_gpu_event_wait() {
+        let va: usize = 0x5100_0000;
+        let (_backing, memory) = test_pool(302, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let q3 = *t.queue(3).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+
+        // 1. Producer commits a 32-bit bottom-of-pipe write (flag32 = 1).
+        let flag32 = (va + 64) as u64;
+        let mut prod = NativeList::default();
+        prod.fill(va as u64, 16, 0xAA);
+        prod.write_value(flag32, 1, 4);
+        t.submit_synced(1, vec![(prod, vec![])]);
+        let prod_subs = t.host.backend.take_submits();
+        assert_eq!(prod_subs.len(), 1);
+        assert_eq!(prod_subs[0].signals.len(), 1, "producer CB must carry internal value_fence signal");
+        let (vf_id, vf_seq1) = prod_subs[0].signals[0];
+        assert!(t.completed().is_empty(), "internal value_fence must never appear in completed()");
+
+        // Two consumer queues both wait on flag32 == 1: both lower to GPU wait (vf_id, vf_seq1).
+        let wait32 = Wait { address: flag32, bytes: 4, comparison: 3, reference: 1, mask: u32::MAX as u64 };
+        t.submit_synced(2, vec![(fill_list((va + 128) as u64, 0x10), vec![wait32])]);
+        t.submit_synced(3, vec![(fill_list((va + 192) as u64, 0x20), vec![wait32])]);
+        assert!(!t.held.holds_work(2));
+        assert!(!t.held.holds_work(3));
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 2);
+        assert_eq!((subs[0].queue, &subs[0].waits), (q2, &vec![(vf_id, vf_seq1)]));
+        assert_eq!((subs[1].queue, &subs[1].waits), (q3, &vec![(vf_id, vf_seq1)]));
+
+        // 2. 64-bit bottom-of-pipe write + multi-segment list [seg_pre (no wait), seg_post (wait64)]:
+        // seg_pre runs with waits=[], seg_post runs with waits=[(vf_id, vf_seq2)].
+        let flag64 = (va + 256) as u64;
+        let target64 = 0x1122_3344_5566_7788u64;
+        let mut prod64 = NativeList::default();
+        prod64.write_value(flag64, target64, 8);
+        t.submit_synced(1, vec![(prod64, vec![])]);
+        let prod64_subs = t.host.backend.take_submits();
+        assert_eq!(prod64_subs.len(), 1);
+        let (vf_id2, vf_seq2) = prod64_subs[0].signals[0];
+        assert_eq!(vf_id2, vf_id);
+        assert_eq!(vf_seq2, vf_seq1 + 1);
+
+        let wait64 = Wait { address: flag64, bytes: 8, comparison: 7, reference: target64, mask: u64::MAX };
+        t.submit_synced(
+            2,
+            vec![
+                (fill_list((va + 320) as u64, 0x30), vec![]),
+                (fill_list((va + 384) as u64, 0x40), vec![wait64]),
+            ],
+        );
+        assert!(!t.held.holds_work(2));
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 2, "seg_pre and seg_post must split so seg_pre never waits on seg_post");
+        assert_eq!(subs[0].waits, vec![]);
+        assert_eq!(subs[1].waits, vec![(vf_id, vf_seq2)]);
+    }
+
+    #[test]
+    fn unsafe_unbounded_uncommitted_or_ambiguous_waits_stay_cpu_held() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let va: usize = 0x5200_0000;
+        let (backing, memory) = test_pool(303, va);
+        let base = backing.0.as_ptr() as usize;
+
+        // (a) Backend without error-safe event wait (`supports_error_safe_event_wait() == false`)
+        // MUST keep committed fence waits and value waits on the CPU-held path.
+        {
+            let mut t = Title::new(EventWaitBackend::new(false), memory.clone());
+            t.set_texture_back(false);
+            let q1 = *t.queue(1).unwrap();
+            t.host.backend.set_in_flight(q1, 1);
+            t.signal_queue(1, 20, 0, 5);
+            let _ = t.host.backend.take_submits();
+            t.wait_queue(2, 20, 0, 5);
+            t.submit_synced(2, vec![(fill_list(va as u64, 1), vec![])]);
+            assert!(t.held.holds_work(2), "must stay CPU-held when supports_error_safe_event_wait() == false");
+            assert!(t.host.backend.take_submits().is_empty());
+        }
+
+        // (b) High backlog (`queue_in_flight > MAX_GPU_WAIT_IN_FLIGHT`) MUST stay CPU-held until backlog drops <= cap.
+        {
+            let mut t = Title::new(EventWaitBackend::new(true), memory.clone());
+            t.set_texture_back(false);
+            let q1 = *t.queue(1).unwrap();
+            t.host.backend.set_in_flight(q1, MAX_GPU_WAIT_IN_FLIGHT + 1);
+            t.signal_queue(1, 20, 0, 5);
+            let _ = t.host.backend.take_submits();
+            t.wait_queue(2, 20, 0, 5);
+            t.submit_synced(2, vec![(fill_list(va as u64, 2), vec![])]);
+            assert!(t.held.holds_work(2), "backlog > MAX_GPU_WAIT_IN_FLIGHT must stay CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+
+            // Once backlog drops to cap, pump() lowers cleanly to GPU.
+            t.host.backend.set_in_flight(q1, MAX_GPU_WAIT_IN_FLIGHT);
+            t.pump();
+            assert!(!t.held.holds_work(2), "backlog == MAX_GPU_WAIT_IN_FLIGHT lowers cleanly");
+            assert_eq!(t.host.backend.take_submits().len(), 1);
+        }
+
+        // (c) Uncommitted producer (held behind an unmet wait on queue 1) MUST stay CPU-held.
+        {
+            let mut t = Title::new(EventWaitBackend::new(true), memory.clone());
+            t.set_texture_back(false);
+            let q1 = *t.queue(1).unwrap();
+            t.host.backend.set_in_flight(q1, 0);
+            t.wait_queue(1, 99, 0, 1); // blocks queue 1
+            t.signal_queue(1, 20, 0, 5); // NOT committed yet!
+            t.wait_queue(2, 20, 0, 5);
+            t.submit_synced(2, vec![(fill_list(va as u64, 3), vec![])]);
+            assert!(t.held.holds_work(1));
+            assert!(t.held.holds_work(2), "uncommitted producer must keep consumer CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+        }
+
+        // (d) Fence rewind invalidates earlier committed GPU signal.
+        {
+            let mut t = Title::new(EventWaitBackend::new(true), memory.clone());
+            t.set_texture_back(false);
+            let q1 = *t.queue(1).unwrap();
+            t.host.backend.set_in_flight(q1, 1);
+            t.signal_queue(1, 20, 0, 5);
+            t.signal_cpu(20, 0, 0); // rewind!
+            let _ = t.host.backend.take_submits();
+            t.wait_queue(2, 20, 0, 5);
+            t.submit_synced(2, vec![(fill_list(va as u64, 4), vec![])]);
+            assert!(t.held.holds_work(2), "CPU rewind must invalidate committed GPU signal");
+            assert!(t.host.backend.take_submits().is_empty());
+        }
+
+        // (e) Ambiguous value-waits: CPU write after commit, two in-flight GPU writers,
+        // uncommitted held writer, and completed-yet-unmatched memory all stay CPU-held.
+        {
+            let mut t = Title::new(EventWaitBackend::new(true), memory.clone());
+            t.set_texture_back(false);
+            let q1 = *t.queue(1).unwrap();
+            t.host.backend.set_in_flight(q1, 1);
+
+            // e1: CPU modifies the address after producer commits -> ambiguous CPU write!
+            let flag_cpu = (va + 64) as u64;
+            let mut prod = NativeList::default();
+            prod.write_value(flag_cpu, 7, 4);
+            t.submit_synced(1, vec![(prod, vec![])]);
+            let _ = t.host.backend.take_submits();
+            // CPU writes 3 (neither 0 nor 7) to flag_cpu!
+            unsafe { (&*((base + 64) as *const AtomicU32)).store(3, Ordering::Release) };
+            let wait_cpu = Wait { address: flag_cpu, bytes: 4, comparison: 3, reference: 7, mask: u32::MAX as u64 };
+            t.submit_synced(2, vec![(fill_list((va + 128) as u64, 5), vec![wait_cpu])]);
+            assert!(t.held.holds_work(2), "CPU write after commit must stay CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+
+            // e2: Two concurrent in-flight GPU writers to the same address -> ambiguous!
+            let flag_two = (va + 192) as u64;
+            let mut p_a = NativeList::default();
+            p_a.write_value(flag_two, 1, 4);
+            let mut p_b = NativeList::default();
+            p_b.write_value(flag_two, 2, 4);
+            t.submit_synced(1, vec![(p_a, vec![])]);
+            t.submit_synced(1, vec![(p_b, vec![])]);
+            let _ = t.host.backend.take_submits();
+            let wait_two = Wait { address: flag_two, bytes: 4, comparison: 3, reference: 2, mask: u32::MAX as u64 };
+            t.submit_synced(3, vec![(fill_list((va + 256) as u64, 6), vec![wait_two])]);
+            assert!(t.held.holds_work(3), "multiple in-flight GPU writers must stay CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+
+            // e3: Uncommitted held segment also writing the address -> ambiguous!
+            let flag_held = (va + 320) as u64;
+            let mut p_ok = NativeList::default();
+            p_ok.write_value(flag_held, 1, 4);
+            t.submit_synced(1, vec![(p_ok, vec![])]);
+            let _ = t.host.backend.take_submits();
+            // Queue 4 holds an uncommitted writer to flag_held.
+            t.wait_queue(4, 77, 0, 1);
+            let mut p_held = NativeList::default();
+            p_held.write_value(flag_held, 9, 4);
+            t.submit_synced(4, vec![(p_held, vec![])]);
+            let wait_held = Wait { address: flag_held, bytes: 4, comparison: 3, reference: 1, mask: u32::MAX as u64 };
+            t.submit_synced(5, vec![(fill_list((va + 384) as u64, 7), vec![wait_held])]);
+            assert!(t.held.holds_work(5), "uncommitted held writer to same address must stay CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+
+            // e4: Wrong width (8-byte wait vs 4-byte write) or non-matching value -> CPU-held!
+            let flag_mismatch = (va + 448) as u64;
+            let mut p_m = NativeList::default();
+            p_m.write_value(flag_mismatch, 1, 4);
+            t.submit_synced(1, vec![(p_m, vec![])]);
+            let _ = t.host.backend.take_submits();
+            let wait_w8 = Wait { address: flag_mismatch, bytes: 8, comparison: 3, reference: 1, mask: u64::MAX };
+            let wait_v9 = Wait { address: flag_mismatch, bytes: 4, comparison: 3, reference: 9, mask: u32::MAX as u64 };
+            t.submit_synced(6, vec![(fill_list((va + 512) as u64, 8), vec![wait_w8])]);
+            t.submit_synced(7, vec![(fill_list((va + 576) as u64, 9), vec![wait_v9])]);
+            assert!(t.held.holds_work(6), "width mismatch must stay CPU-held");
+            assert!(t.held.holds_work(7), "value mismatch must stay CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+
+            // e5: Producer CB already completed (`value_fence >= seq`), yet memory still reads 0
+            // (e.g., CPU overwrote back to 0): must NOT lower to GPU wait!
+            let flag_done = (va + 640) as u64;
+            let mut p_done = NativeList::default();
+            p_done.write_value(flag_done, 1, 4);
+            t.submit_synced(1, vec![(p_done, vec![])]);
+            let _ = t.host.backend.take_submits();
+            if let Some((vf, seq)) = t.lower.borrow().value_fence.clone() {
+                t.host.backend.signal(&vf, seq);
+            }
+            let wait_done = Wait { address: flag_done, bytes: 4, comparison: 3, reference: 1, mask: u32::MAX as u64 };
+            t.submit_synced(8, vec![(fill_list((va + 704) as u64, 10), vec![wait_done])]);
+            assert!(t.held.holds_work(8), "completed producer without matching memory must stay CPU-held");
+            assert!(t.host.backend.take_submits().is_empty());
+
+            // e6: GPU fence rewind (`signal_queue` to a lower value) invalidates earlier committed signal.
+            t.signal_queue(1, 30, 0, 10);
+            t.signal_queue(1, 30, 0, 2); // GPU rewind!
+            let _ = t.host.backend.take_submits();
+            t.wait_queue(9, 30, 0, 10);
+            t.submit_synced(9, vec![(fill_list((va + 768) as u64, 11), vec![])]);
+            assert!(t.held.holds_work(9), "GPU fence rewind must invalidate earlier committed signal");
+            assert!(t.host.backend.take_submits().is_empty());
+        }
+
+        drop(backing);
+    }
+
+    #[test]
+    fn committed_fence_wait_does_not_lower_ahead_of_blocked_successor_or_survive_rewind() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let va: usize = 0x5300_0000;
+        let (backing, memory) = test_pool(304, va);
+        let base = backing.0.as_ptr() as usize;
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+
+        // Case A: [FenceWait(committed F1=5), FenceWait(uncommitted F2=1), Seg].
+        // F1 must NOT retire into pending_gpu_waits while F2 blocks the queue; rewinding F1 and
+        // later satisfying F2 must keep Seg CPU-held on F1 (never emitting a stale rewound wait).
+        t.signal_queue(1, 10, 0, 5);
+        let _ = t.host.backend.take_submits();
+        t.wait_queue(2, 10, 0, 5);
+        t.wait_queue(2, 11, 0, 1);
+        t.submit_synced(2, vec![(fill_list(va as u64, 1), vec![])]);
+        assert!(t.held.holds_work(2));
+        assert!(
+            t.lower.borrow().pending_gpu_waits.is_empty(),
+            "committed FenceWait behind blocked FenceWait must not park in pending_gpu_waits"
+        );
+        assert!(t.host.backend.take_submits().is_empty());
+        t.signal_cpu(10, 0, 0); // rewind F1
+        t.signal_cpu(11, 0, 1); // satisfy F2
+        assert!(t.held.holds_work(2), "rewound F1 must still hold queue 2 on CPU");
+        assert!(t.host.backend.take_submits().is_empty());
+
+        // Case B: [FenceWait(committed F3=5), Seg(unsatisfied ValueWait)].
+        // F3 must NOT retire into pending_gpu_waits while Seg's ValueWait is unmet; rewinding F3
+        // and later satisfying the ValueWait in memory must keep Seg CPU-held on F3.
+        t.signal_queue(1, 12, 0, 5);
+        let _ = t.host.backend.take_submits();
+        t.wait_queue(3, 12, 0, 5);
+        let val_wait = Wait {
+            address: (va + 64) as u64,
+            bytes: 4,
+            comparison: 3,
+            reference: 1,
+            mask: u32::MAX as u64,
+        };
+        t.submit_synced(3, vec![(fill_list((va + 128) as u64, 2), vec![val_wait])]);
+        assert!(t.held.holds_work(3));
+        assert!(
+            t.lower.borrow().pending_gpu_waits.is_empty(),
+            "committed FenceWait before Segment with unsatisfied ValueWait must not park in pending_gpu_waits"
+        );
+        t.signal_cpu(12, 0, 0); // rewind F3
+        unsafe { (&*((base + 64) as *const AtomicU32)).store(1, Ordering::Release) };
+        t.pump();
+        assert!(t.held.holds_work(3), "rewound F3 must still hold queue 3 after ValueWait resolves");
+        assert!(t.host.backend.take_submits().is_empty());
+
+        // Case C: [FenceWait(committed F4=5), Action(Unmade)].
+        t.signal_queue(1, 13, 0, 5);
+        let _ = t.host.backend.take_submits();
+        t.wait_queue(4, 13, 0, 5);
+        t.host.backend.refuse_fences.set(true);
+        t.signal_queue(4, 14, 0, 1); // creates QueuedAction::Unmade
+        assert!(t.held.holds_work(4));
+        assert!(
+            t.lower.borrow().pending_gpu_waits.is_empty(),
+            "committed FenceWait before Unmade action must not park in pending_gpu_waits"
+        );
+        t.host.backend.refuse_fences.set(false);
+        drop(backing);
+    }
+
+    #[test]
+    fn unmade_fence_wait_retirement_does_not_block_later_gpu_wait_lowering() {
+        let va: usize = 0x5400_0000;
+        let (_backing, memory) = test_pool(305, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        // Queue an Unmade FenceWait on queue 2 and retire it via CPU signal while fences fail.
+        t.host.backend.refuse_fences.set(true);
+        t.wait_queue(2, 50, 0, 1);
+        assert!(t.held.holds_work(2));
+        t.signal_cpu(50, 0, 1);
+        assert!(!t.held.holds_work(2), "Unmade FenceWait retired via CPU signal");
+        assert!(
+            !t.lower.borrow().queue_items.contains_key(&2),
+            "retired Unmade FenceWait must not leave a zombie entry in queue_items"
+        );
+
+        // Now enable fences and verify a later committed FenceWait on queue 2 lowers cleanly.
+        t.host.backend.refuse_fences.set(false);
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let f20 = t.fence(20, 0).unwrap();
+        let f20_id = f20.0;
+        t.host.backend.set_in_flight(q1, 1);
+        t.signal_queue(1, 20, 0, 7);
+        let _ = t.host.backend.take_submits();
+
+        t.wait_queue(2, 20, 0, 7);
+        t.submit_synced(2, vec![(fill_list(va as u64, 0x77), vec![])]);
+        assert!(!t.held.holds_work(2), "later committed FenceWait must lower to GPU");
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].queue, q2);
+        assert_eq!(subs[0].waits, vec![(f20_id, 7)]);
+    }
+
+    #[test]
+    fn trailing_barrier_and_ping_pong_self_write_allow_value_wait_lowering() {
+        let va: usize = 0x5500_0000;
+        let (_backing, memory) = test_pool(306, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+
+        // Producer writes 1 at `va` then ends with a trailing `Cmd::Barrier`.
+        let mut prod = NativeList::default();
+        prod.write_value(va as u64, 1, 4);
+        prod.barrier();
+        t.submit_synced(1, vec![(prod, vec![])]);
+        let prod_subs = t.host.backend.take_submits();
+        assert_eq!(prod_subs.len(), 1);
+        assert_eq!(
+            prod_subs[0].signals.len(),
+            1,
+            "trailing Cmd::Barrier must not prevent extracting BottomOfPipe value write"
+        );
+        let (val_fence, val_seq) = prod_subs[0].signals[0];
+
+        // Consumer waits for `va == 1`, then writes `va = 2` (ping-pong reuse of the same address).
+        let mut cons = NativeList::default();
+        cons.write_value(va as u64, 2, 4);
+        let wait = Wait {
+            address: va as u64,
+            bytes: 4,
+            comparison: 3, // EQUAL
+            reference: 1,
+            mask: u32::MAX as u64,
+        };
+        t.submit_synced(2, vec![(cons, vec![wait])]);
+        assert!(
+            !t.held.holds_work(2),
+            "consumer ping-pong write after its own wait must not self-block GPU wait lowering"
+        );
+        let cons_subs = t.host.backend.take_submits();
+        assert_eq!(cons_subs.len(), 1);
+        assert_eq!(cons_subs[0].queue, q2);
+        assert_eq!(cons_subs[0].waits, vec![(val_fence, val_seq)]);
+    }
+
+    #[test]
+    fn exact_commit_progress_measures_ahead_of_signal_not_total_queue_depth() {
+        let va: usize = 0x5600_0000;
+        let (_backing, memory) = test_pool(307, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let f30 = t.fence(30, 0).unwrap();
+        let f30_id = f30.0;
+
+        let sig_seq = MAX_GPU_WAIT_AHEAD + 2;
+        // Producer commits signal at `sig_seq` with completed=0 (`ahead > MAX_GPU_WAIT_AHEAD` -> stay held).
+        t.host.backend.set_in_flight(q1, sig_seq + 20);
+        t.host.backend.set_progress(q1, sig_seq, 0);
+        t.signal_queue(1, 30, 0, 1);
+        let _ = t.host.backend.take_submits();
+
+        // Even after 12 more producer CBs are committed, `ahead` is measured against `sig_seq`.
+        t.host.backend.set_progress(q1, sig_seq + 12, 1);
+        t.wait_queue(2, 30, 0, 1);
+        t.submit_synced(2, vec![(fill_list(va as u64, 0xaa), vec![])]);
+        assert!(t.held.holds_work(2), "ahead == MAX_GPU_WAIT_AHEAD + 1 must stay CPU-held");
+        assert!(t.host.backend.take_submits().is_empty());
+
+        // Advance completed by 1 -> `ahead == MAX_GPU_WAIT_AHEAD`, even while total committed is higher.
+        t.host.backend.set_progress(q1, sig_seq + 12, 2);
+        t.pump();
+        assert!(
+            !t.held.holds_work(2),
+            "ahead == MAX_GPU_WAIT_AHEAD must lower cleanly despite additional CBs in flight"
+        );
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].queue, q2);
+        assert_eq!(subs[0].waits, vec![(f30_id, 1)]);
+    }
+
+    #[test]
+    fn pipelined_monotonic_and_adjacent_value_writes_lower_to_earliest_gpu_event() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let va: usize = 0x5700_0000;
+        let (backing, memory) = test_pool(308, va);
+        let base = backing.0.as_ptr() as usize;
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let q3 = *t.queue(3).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+
+        // 1. Adjacent 8-byte semaphore slots (`sem_a` and `sem_b = sem_a + 8`) + mid-list write
+        // followed by a non-overlapping fill MUST both extract and lower cleanly.
+        let sem_a = (va + 0x100) as u64;
+        let sem_b = (va + 0x108) as u64;
+        let other = (va + 0x200) as u64;
+        unsafe {
+            (&*((base + 0x100) as *const AtomicU64)).store(7067, Ordering::Release);
+            (&*((base + 0x108) as *const AtomicU64)).store(7067, Ordering::Release);
+        }
+        let mut f1 = NativeList::default();
+        f1.write_value(sem_a, 7068, 8);
+        f1.write_value(sem_b, 7068, 8);
+        f1.fill(other, 4, 0xaa);
+        t.submit_synced(1, vec![(f1, vec![])]);
+        let s1 = t.host.backend.take_submits();
+        assert_eq!(s1.len(), 1);
+        let (vf, seq1) = *s1[0].signals.last().expect("value_sig on frame 1");
+
+        // 2. Pipelined frame 2 writes monotonic `7069` to `sem_a` on the SAME queue while frame 1
+        // is still in flight.
+        let mut f2 = NativeList::default();
+        f2.write_value(sem_a, 7069, 8);
+        t.submit_synced(1, vec![(f2, vec![])]);
+        let s2 = t.host.backend.take_submits();
+        assert_eq!(s2.len(), 1);
+        let (vf2, seq2) = *s2[0].signals.last().expect("value_sig on frame 2");
+        assert_eq!(vf, vf2);
+        assert!(seq2 > seq1);
+
+        // 3. Consumer on q2 waiting on `sem_a >= 7068` AND `sem_b >= 7068` lowers to `seq1`
+        // (earliest matching signal, NOT blocked by frame 2's in-flight `7069`!).
+        let w_a_68 = Wait { address: sem_a, bytes: 8, comparison: 7, reference: 7068, mask: u64::MAX };
+        let w_b_68 = Wait { address: sem_b, bytes: 8, comparison: 7, reference: 7068, mask: u64::MAX };
+        t.submit_synced(2, vec![(fill_list((va + 0x300) as u64, 1), vec![w_a_68, w_b_68])]);
+        assert!(!t.held.holds_work(2), "adjacent + pipelined GREATER_EQUAL must lower");
+        let c2 = t.host.backend.take_submits();
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].queue, q2);
+        assert_eq!(c2[0].waits, vec![(vf, seq1)]);
+
+        // 4. Even after frame 1 completes on GPU (advancing memory 7067 -> 7068), consumer on q3
+        // waiting on `sem_a >= 7069` still lowers cleanly to `seq2`!
+        unsafe { (&*((base + 0x100) as *const AtomicU64)).store(7068, Ordering::Release) };
+        if let Some((f, _)) = t.lower.borrow().value_fence.clone() {
+            t.host.backend.signal(&f, seq1);
+        }
+        let w_a_69 = Wait { address: sem_a, bytes: 8, comparison: 7, reference: 7069, mask: u64::MAX };
+        t.submit_synced(3, vec![(fill_list((va + 0x400) as u64, 2), vec![w_a_69])]);
+        assert!(!t.held.holds_work(3), "pipelined frame 2 GREATER_EQUAL must lower after frame 1 completes");
+        let c3 = t.host.backend.take_submits();
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].queue, q3);
+        assert_eq!(c3[0].waits, vec![(vf, seq2)]);
     }
 }

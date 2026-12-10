@@ -24,7 +24,95 @@ pub(crate) struct Ambient {
     refused: std::collections::HashSet<&'static str>,
 }
 
+const PRECOMPILE_PIPELINES: [(&str, bool); 13] = [
+    ("scale_alpha_light", false),
+    ("keep_radiance", false),
+    ("update_mean", false),
+    ("place_cells", false),
+    ("place_cells", true),
+    ("gather_light", false),
+    ("gather_light", true),
+    ("raise_light", false),
+    ("raise_light", true),
+    ("bound_air", false),
+    ("hold_reflections", false),
+    ("constant_light", false),
+    ("constant_light", true),
+];
+
+fn compile_ambient_library(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    depth: bool,
+) -> Result<Library, String> {
+    let source = NSString::from_str(&format!(
+        "#define AMBIENT_DEPTH {}\n{SOURCE}",
+        u8::from(depth)
+    ));
+    let options = MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    dev.newLibraryWithSource_options_error(&source, Some(&options))
+        .map_err(|e| e.localizedDescription().to_string())
+}
+
+fn compile_ambient_pipeline(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    name: &'static str,
+) -> Result<State, String> {
+    let function = library
+        .newFunctionWithName(&NSString::from_str(name))
+        .ok_or_else(|| format!("missing ambient kernel {name}"))?;
+    dev.newComputePipelineStateWithFunction_error(&function)
+        .map_err(|e| e.localizedDescription().to_string())
+}
+
+type CachedAmbient = (
+    [Result<Library, String>; 2],
+    std::collections::HashMap<(&'static str, bool), Result<State, String>>,
+);
+
 impl Ambient {
+    /// Pre-compiles both `AMBIENT_DEPTH` MSL libraries and all ambient compute pipelines
+    /// eagerly during `Metal::new()` (cached per `MTLDevice::registryID()` so repeated
+    /// `Metal::new()` calls in tests pay the compile once).
+    pub(crate) fn precompile(dev: &ProtocolObject<dyn MTLDevice>) -> Self {
+        use std::sync::Mutex;
+        static CACHE: Mutex<Option<std::collections::HashMap<u64, crate::archive::Sendable<CachedAmbient>>>> =
+            Mutex::new(None);
+        let reg_id = dev.registryID();
+        let (libraries, pipelines) = {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
+            if let Some(cached) = map.get(&reg_id) {
+                (cached.0.0.clone(), cached.0.1.clone())
+            } else {
+                drop(guard);
+                let lib0 = compile_ambient_library(dev, false);
+                let lib1 = compile_ambient_library(dev, true);
+                let libs = [lib0, lib1];
+                let mut pipes = std::collections::HashMap::with_capacity(PRECOMPILE_PIPELINES.len());
+                for &(name, depth) in &PRECOMPILE_PIPELINES {
+                    let res = match &libs[usize::from(depth)] {
+                        Ok(lib) => compile_ambient_pipeline(dev, lib, name),
+                        Err(e) => Err(e.clone()),
+                    };
+                    pipes.insert((name, depth), res);
+                }
+                let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let map = guard.get_or_insert_with(Default::default);
+                map.insert(reg_id, crate::archive::Sendable((libs.clone(), pipes.clone())));
+                (libs, pipes)
+            }
+        };
+        let [lib0, lib1] = libraries;
+        Self {
+            libraries: [Some(lib0), Some(lib1)],
+            pipelines,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn note_refused(&mut self, stage: AmbientStage, error: &str) {
         if self.refused.insert(stage.label()) {
             tracing::warn!(stage = stage.label(), %error, "native ambient pass skipped");
@@ -39,32 +127,12 @@ impl Ambient {
     ) -> Result<State, String> {
         let library = &mut self.libraries[usize::from(depth)];
         let library = library
-            .get_or_insert_with(|| {
-                let source = NSString::from_str(&format!(
-                    "#define AMBIENT_DEPTH {}\n{SOURCE}",
-                    u8::from(depth)
-                ));
-                let options = MTLCompileOptions::new();
-                #[allow(deprecated)]
-                options.setFastMathEnabled(false);
-                metal
-                    .dev
-                    .newLibraryWithSource_options_error(&source, Some(&options))
-                    .map_err(|e| e.localizedDescription().to_string())
-            })
+            .get_or_insert_with(|| compile_ambient_library(&metal.dev, depth))
             .as_ref()
             .map_err(Clone::clone)?;
         self.pipelines
             .entry((name, depth))
-            .or_insert_with(|| {
-                let function = library
-                    .newFunctionWithName(&NSString::from_str(name))
-                    .ok_or_else(|| format!("missing ambient kernel {name}"))?;
-                metal
-                    .dev
-                    .newComputePipelineStateWithFunction_error(&function)
-                    .map_err(|e| e.localizedDescription().to_string())
-            })
+            .or_insert_with(|| compile_ambient_pipeline(&metal.dev, library, name))
             .clone()
     }
 
@@ -565,5 +633,19 @@ mod tests {
             [0.5; 3],
             "kept light capped at twice the stand-in"
         );
+    }
+
+    #[test]
+    fn ambient_pipelines_are_precompiled_in_metal_new() {
+        let metal = Metal::new().unwrap();
+        let ambient = metal.ambient.borrow();
+        assert!(ambient.libraries[0].as_ref().is_some_and(Result::is_ok));
+        assert!(ambient.libraries[1].as_ref().is_some_and(Result::is_ok));
+        for &(name, depth) in &PRECOMPILE_PIPELINES {
+            assert!(
+                ambient.pipelines.get(&(name, depth)).is_some_and(Result::is_ok),
+                "ambient pipeline ({name}, depth={depth}) was not precompiled"
+            );
+        }
     }
 }

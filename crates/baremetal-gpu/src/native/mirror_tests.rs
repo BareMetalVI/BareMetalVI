@@ -11,7 +11,14 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
     guest_calls: RefCell<Vec<(Vec<GuestEntry>, u32, bool)>>,
+    /// Runs when the host wraps a pool: what a title thread does meanwhile.
+    on_wrap: RefCell<Option<Box<dyn Fn()>>>,
     accept_guest: Cell<bool>,
+    /// Translate guest jobs as the Metal kernel does (`guest_kernel`).
+    kernel: Cell<bool>,
+    /// With `kernel`: queue the jobs, run by `run_guest_jobs` (the GPU runs them later).
+    kernel_late: Cell<bool>,
+    late_jobs: RefCell<Vec<(Vec<GuestEntry>, Vec<u32>, u32)>>,
     guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
     host_buffers: Cell<usize>,
     writes: std::cell::Cell<u64>,
@@ -43,6 +50,64 @@ pub(in crate::native) struct Recording {
     /// that carried passes are counted in `passes_submitted`.
     pub(in crate::native) complete_on_submit: Cell<bool>,
     pub(in crate::native) passes_submitted: Cell<usize>,
+    /// Captured `HeapAccess` summaries from submitted compute dispatches and render draws.
+    captured_heap_access: RefCell<Vec<CapturedHeapAccess>>,
+    /// Captured full pass sequences when `capture_passes` is enabled (for arena parity tests).
+    capture_passes: Cell<bool>,
+    captured_passes: RefCell<Vec<CapturedPass>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CapturedPass {
+    Compute(Vec<CapturedDispatch>),
+    Render {
+        color: Vec<(usize, Option<[u64; 4]>)>,
+        depth: Option<usize>,
+        barrier_before: bool,
+        draws: Vec<CapturedDraw>,
+    },
+    Blit(Vec<CapturedBlit>),
+    ClearColorRects {
+        target: usize,
+        color: [u64; 4],
+        rects: Vec<[i32; 4]>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapturedDispatch {
+    root: Vec<u8>,
+    resources_len: usize,
+    groups: [usize; 3],
+    threads_per_group: [usize; 3],
+    indirect_ptr: Option<usize>,
+    count: Option<(usize, u32)>,
+    barrier_before: BarrierBefore,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapturedDraw {
+    root: Vec<u8>,
+    fragment_root: Option<Vec<u8>>,
+    resources_len: usize,
+    vertex_buffers: Vec<(usize, usize)>,
+    index_ptr: Option<usize>,
+    indirect_ptr: Option<usize>,
+    count: Option<(usize, u32)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CapturedBlit {
+    Copy { src: usize, dst: usize, len: usize },
+    Fill { dst: usize, len: usize, value: u8 },
+    Other,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapturedHeapAccess {
+    all_stages: u8,
+    all_writes: bool,
+    ranges: Vec<HeapRange>,
+    ranges_complete: bool,
+    guest_descriptors: bool,
+    buffer_only: bool,
+    unbounded_buffers: bool,
+    va_aliases: bool,
 }
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
@@ -88,6 +153,16 @@ impl Recording {
     }
 }
 
+impl Recording {
+    /// Runs the queued guest jobs against the pair entries `heap` holds now, as the GPU does.
+    fn run_guest_jobs(&self, heap: &Heap) {
+        for (entries, table, first) in self.late_jobs.take() {
+            let rejected = guest_kernel(heap, &entries, &table, first);
+            self.guest_feedback.borrow_mut().get_or_insert_default().extend(rejected);
+        }
+    }
+}
+
 impl DescriptorBackend for Recording {
     type Descriptor = RecordedEntry;
     fn take_guest_feedback(&self, _: &Heap) -> GuestFeedback {
@@ -97,8 +172,17 @@ impl DescriptorBackend for Recording {
         }
     }
 
-    fn translate_guest(&self, _: &Heap, job: &GuestJob<'_, RecordedBuffer>) -> Vec<u32> {
+    fn translate_guest(&self, heap: &Heap, job: &GuestJob<'_, RecordedBuffer>) -> Vec<u32> {
         self.guest_calls.borrow_mut().push((job.entries.to_vec(), job.pairs_first, job.verify));
+        if self.kernel.get() && let Some(table) = job.table.and_then(|t| t._memory.as_deref()) {
+            if self.kernel_late.get() {
+                self.late_jobs.borrow_mut().push((job.entries.to_vec(), table.to_vec(), job.pairs_first));
+                return Vec::new();
+            }
+            let rejected = guest_kernel(heap, job.entries, table, job.pairs_first);
+            self.guest_feedback.borrow_mut().get_or_insert_default().extend(rejected);
+            return Vec::new();
+        }
         if self.accept_guest.get() {
             Vec::new()
         } else {
@@ -149,6 +233,9 @@ impl ComputeBackend for Recording {
         Ok(v.into())
     }
     fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
+        if let Some(remap) = &*self.on_wrap.borrow() {
+            remap();
+        }
         self.wraps.borrow_mut().push((p as usize, n));
         Ok(RecordedBuffer { _memory: None, release: None })
     }
@@ -331,6 +418,121 @@ impl GraphicsBackend for Recording {
         }
         if self.complete_on_submit.get() && !work.passes.is_empty() {
             self.passes_submitted.set(self.passes_submitted.get() + 1);
+        }
+        let mut captured = self.captured_heap_access.borrow_mut();
+        for pass in work.passes {
+            match pass {
+                Pass::Compute(dispatches) => {
+                    for d in *dispatches {
+                        let ha = d.heap_access;
+                        captured.push(CapturedHeapAccess {
+                            all_stages: ha.all_stages,
+                            all_writes: ha.all_writes,
+                            ranges: ha.ranges.to_vec(),
+                            ranges_complete: ha.ranges_complete,
+                            guest_descriptors: ha.guest_descriptors,
+                            buffer_only: ha.buffer_only,
+                            unbounded_buffers: ha.unbounded_buffers,
+                            va_aliases: ha.va_aliases,
+                        });
+                    }
+                }
+                Pass::Render(render) => {
+                    for d in &render.draws {
+                        let ha = d.heap_access;
+                        captured.push(CapturedHeapAccess {
+                            all_stages: ha.all_stages,
+                            all_writes: ha.all_writes,
+                            ranges: ha.ranges.to_vec(),
+                            ranges_complete: ha.ranges_complete,
+                            guest_descriptors: ha.guest_descriptors,
+                            buffer_only: ha.buffer_only,
+                            unbounded_buffers: ha.unbounded_buffers,
+                            va_aliases: ha.va_aliases,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.capture_passes.get() {
+            let mut out = self.captured_passes.borrow_mut();
+            for pass in work.passes {
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        out.push(CapturedPass::Compute(
+                            dispatches
+                                .iter()
+                                .map(|d| CapturedDispatch {
+                                    root: d.root.0.clone(),
+                                    resources_len: d.resources.len(),
+                                    groups: d.groups,
+                                    threads_per_group: d.threads_per_group,
+                                    indirect_ptr: d.indirect.map(|(_, p)| p as usize),
+                                    count: d.count.map(|(_, p, idx)| (p as usize, idx)),
+                                    barrier_before: d.barrier_before,
+                                })
+                                .collect(),
+                        ));
+                    }
+                    Pass::Render(render) => {
+                        out.push(CapturedPass::Render {
+                            color: render
+                                .color
+                                .iter()
+                                .map(|c| (*c.texture, c.clear.map(|a| a.map(f64::to_bits))))
+                                .collect(),
+                            depth: render.depth.as_ref().map(|d| *d.texture),
+                            barrier_before: render.barrier_before,
+                            draws: render
+                                .draws
+                                .iter()
+                                .map(|d| CapturedDraw {
+                                    root: d.root.0.clone(),
+                                    fragment_root: d.fragment_root.as_ref().map(|r| r.0.clone()),
+                                    resources_len: d.resources.len(),
+                                    vertex_buffers: d
+                                        .vertex_buffers
+                                        .iter()
+                                        .map(|&(slot, _, p)| (slot, p as usize))
+                                        .collect(),
+                                    index_ptr: d.index_buffer.map(|(_, p)| p as usize),
+                                    indirect_ptr: d.indirect.map(|(_, p)| p as usize),
+                                    count: d.count.map(|(_, p, idx)| (p as usize, idx)),
+                                })
+                                .collect(),
+                        });
+                    }
+                    Pass::Blit(ops) => {
+                        out.push(CapturedPass::Blit(
+                            ops.iter()
+                                .map(|op| match op {
+                                    BlitOp::Copy { src, dst, len } => CapturedBlit::Copy {
+                                        src: src.1 as usize,
+                                        dst: dst.1 as usize,
+                                        len: *len,
+                                    },
+                                    BlitOp::Fill { dst, len, value } => CapturedBlit::Fill {
+                                        dst: dst.1 as usize,
+                                        len: *len,
+                                        value: *value,
+                                    },
+                                    _ => CapturedBlit::Other,
+                                })
+                                .collect(),
+                        ));
+                    }
+                    Pass::ClearColorRects { target, color, rects } => {
+                        out.push(CapturedPass::ClearColorRects {
+                            target: **target,
+                            color: color.map(f64::to_bits),
+                            rects: rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect(),
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    Pass::Ambient(_) | Pass::Upscale(_) => {}
+                }
+            }
         }
         Ok(())
     }
@@ -1287,8 +1489,10 @@ fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
     let submitted = first.buf.clone();
     let wrapper = Rc::downgrade(&first);
     drop(first);
-    for _ in 0..12 {
-        h.memory.unmapped(0x7000_0000, 65536);
+    // Each new mapping changes the table, with or without `BAREMETAL_MEMORY_TABLE_FAST`.
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    for i in 0..12 {
+        h.memory.mapped(0x7000_0000 + i * 65536, 65536, &pool, 0);
         h.memory_table(&heap).unwrap();
     }
     assert!(
@@ -1453,6 +1657,38 @@ fn a_pool_run_view_is_followed_by_the_quick_and_the_general_mirror_alike() {
         h.follow_title_pages();
         assert_eq!(heap.heap.borrow()[&0].0, at + 2 * PAGE, "dense {dense}: the entry kept the old pool page");
         assert_eq!(heap.title_views.borrow().get(&0).unwrap().2, h.alias_signature((VA + 256) as u64, 256));
+        h.drop_heap(start);
+    }
+}
+
+/// The title maps another pool page under a view while the host mirrors it (here: as the host
+/// wraps the pool; in a run, a title thread at any time). The entry shows the page it resolved,
+/// so the signature it is followed with must be of the mappings no later than that resolution:
+/// one taken after it is already the new page's, and following never mirrors the entry again
+/// (#46: verify found entries one remap behind, their stamps many generations old).
+#[test]
+fn a_remap_while_a_view_is_mirrored_is_followed() {
+    const PAGE: usize = 65536;
+    const VA: usize = 0x7200_0000;
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 4 * PAGE, memory_entry: None };
+    for dense in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.dense_entries = dense;
+        h.memory.mapped(VA, PAGE, &pool, 0);
+        let records = [0u32; 8];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8], view[10]) = (1, 64, 1, (VA + 0x380) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start);
+        let (memory, moved) = (h.memory(), pool.clone());
+        *h.backend.on_wrap.borrow_mut() = Some(Box::new(move || memory.mapped(VA, PAGE, &moved, 2 * PAGE)));
+        assert!(h.mirror(start).unwrap());
+        h.backend.on_wrap.borrow_mut().take();
+        h.follow_title_pages();
+        assert_eq!(heap.heap.borrow()[&0].0, pool.base + 2 * PAGE + 0x380, "dense {dense}: the entry kept the page before the remap");
         h.drop_heap(start);
     }
 }
@@ -1705,15 +1941,16 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     (view[1], view[6], view[8], view[10], view[11]) = (1, 64, 1, 0x3450_0000, 0x12);
     crate::descriptor::create_placed_srv(std::ptr::null(), &buffer, &view, start + 32);
     let mut p = Prep {
-        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
-        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0),
+        index: None, blit: (0, 0), indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
-        heap_ranges_complete: true,
+        heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
     };
-    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let mut bufs = Vec::new();
+    h.view_address_args(Some(&heap), &mut p, &mut bufs).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     assert_eq!(p.root.0, (table.ptr() as u64).to_le_bytes());
-    assert!(Rc::ptr_eq(&p.bufs[0], &table.buf), "the submission retains the address table");
+    assert!(Rc::ptr_eq(&bufs[0], &table.buf), "the submission retains the address table");
     // SAFETY: the table owns two 32-byte entries and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 16).to_vec() };
     // #545's entries: the texture's address (placed at 0) and texture bit, size and array fields;
@@ -1745,12 +1982,13 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
     (srv[1], srv[4], srv[5]) = (11, 0x8e48_0100, 0x1234_000a);
     crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
     let mut p = Prep {
-        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
-        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0),
+        index: None, blit: (0, 0), indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
-        heap_ranges_complete: true,
+        heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
     };
-    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let mut bufs = Vec::new();
+    h.view_address_args(Some(&heap), &mut p, &mut bufs).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     // SAFETY: the table owns one 32-byte entry and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
@@ -1801,7 +2039,9 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 // Force the initial heap walk through dispatch preparation, before any mirror.
                 *heap.addresses.borrow_mut() = None;
                 crate::descriptor::record(start, view.clone());
-                let prepared = h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
+                let mut prep_arena = arena::PrepArena::default();
+                let mut pass_slabs = arena::PassSlabs::default();
+                let prepared = h.prep(&list.cmds[0], &mut prep_arena, &mut pass_slabs, &mut descriptor_batch::Check::default()).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
                 assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
                 // SAFETY: the CPU backend owns eight initialized dwords; no GPU work is run.
@@ -1809,7 +2049,6 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 assert_eq!(words(), [0; 8], "an opaque key has no Resource description");
                 crate::descriptor::record(start, View::Placed(false, resource, placed));
                 let _ = h.mirror(start); // No native texture registered for this placed record.
-                eprintln!("DBG placed w={} -> {:x?}", resource[4], words());
                 assert_eq!(words(), image_words, "placed records supply their own description");
                 crate::descriptor::record(start, view);
                 let _ = h.mirror(start);
@@ -2132,9 +2371,14 @@ fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
 
     t.budget.serial += 1;
     let second = t.names_for_frame(1, Mode::On, |_| panic!("same frame rescanned"));
-    assert!(second.contains(&old));
+    // With `BAREMETAL_BAKE_SCAN_FAST` (on by default) a reused frame returns no names; `=0` pins them again.
+    if super::super::textures::bake::scan_fast_mode() == super::super::textures::bake::FastMode::On {
+        assert!(second.is_empty());
+    } else {
+        assert!(second.contains(&old));
+        assert_eq!(t.textures[&old].used, t.budget.serial);
+    }
     assert_eq!(t.name_pins(old), 1);
-    assert_eq!(t.textures[&old].used, t.budget.serial);
     t.finish_submission_names(second);
     assert_eq!(t.name_pins(old), 0);
     let next = t.names_for_frame(2, Mode::On, |_| Default::default());
@@ -2298,6 +2542,119 @@ fn guest_test_heap(records: &mut [[u32; 8]]) -> (NativeHost<Recording>, Rc<Nativ
     host.backend.accept_guest.set(true);
     let heap = host.heap(HeapKind::Resource, records.as_mut_ptr() as u64, records.len()).unwrap();
     (host, heap)
+}
+
+/// A stand-in for the Metal translation kernel: its rule over the staged table and the pairs in
+/// `heap`. A refused slot gets an empty entry and is returned, as the kernel's feedback is.
+fn guest_kernel(heap: &Heap, entries: &[GuestEntry], table: &[u32], first: u32) -> Vec<(u32, GuestSlot)> {
+    use baremetal_backend::guest_descriptor::{check_vsharp, table_page};
+    let mut rejected = Vec::new();
+    for entry in entries {
+        let v = std::array::from_fn(|i| u32::from_le_bytes(entry.slot[16 + 4 * i..20 + 4 * i].try_into().unwrap()));
+        let base = |pair: u32| {
+            let (p, n) = heap.borrow().get(&(pair as usize)).copied().unwrap_or_default();
+            (p as u64, u64::from(n))
+        };
+        let got = check_vsharp(v, first, first + addr::RESERVED as u32, |a| table_page(table, first, a), base);
+        let (p, n) = got.map_or((0, 0), |(gpu, size)| (gpu as usize, size as u32));
+        heap.borrow_mut().insert(entry.index as usize, (p, n));
+        if got.is_err() {
+            rejected.push((entry.index, entry.slot));
+        }
+    }
+    rejected
+}
+
+/// Slot 0 of a guest heap over pool 1 (0x7000_0000) and pool 2 right after it (0x7001_0000),
+/// translated by [`guest_kernel`].
+#[cfg(target_os = "macos")]
+fn two_pool_guest_heap(records: &mut [[u32; 8]]) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>) {
+    let (host, heap) = guest_test_heap(records);
+    host.memory.mapped(0x7001_0000, 65536, &PoolInfo {
+        id: 2, base: 0x5000_0000, len: 65536, memory_entry: None,
+    }, 0);
+    host.backend.kernel.set(true);
+    (host, heap)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_ring_slot_rewritten_each_frame_is_never_null() {
+    use crate::descriptor::record_with_guest;
+    let mut records = [[0; 8]; 4];
+    let (host, heap) = two_pool_guest_heap(&mut records);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let null_frames: Vec<u64> = (0..3u64)
+        .filter(|frame| {
+            // A view over both pools, another one each frame; the kernel refuses it (mixed
+            // pairs), and its feedback of frame N arrives in frame N + 1.
+            record_with_guest(heap.start, guest_test_view(0x7000_ffe0 - 8 * frame), true);
+            host.remirror_tables(&roots, None);
+            host.translate_guests();
+            let (address, size) = heap.heap.borrow().get(&0).copied().unwrap_or_default();
+            address == 0 || size != 64
+        })
+        .collect();
+    assert_eq!(null_frames, [], "frames whose submission saw slot 0 null");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_view_over_two_pools_is_mirrored_by_the_cpu_before_its_submission() {
+    use crate::descriptor::record_with_guest;
+    let mut records = [[0; 8]; 4];
+    let (host, heap) = two_pool_guest_heap(&mut records);
+    record_with_guest(heap.start, guest_test_view(0x7000_0100), true);
+    record_with_guest(heap.start + 32, guest_test_view(0x7000_ffe0), true);
+    host.remirror_tables(&[Some(Root::Table(heap.clone(), 0)), Some(Root::Table(heap.clone(), 1))], None);
+    host.translate_guests();
+    assert_eq!(guest_indices(&host), [(vec![0], 4, false)], "only the view in one pool goes to the GPU");
+    assert_eq!(heap.heap.borrow()[&0], (0x3000_0100, 64));
+    assert_eq!(heap.heap.borrow()[&1].1, 64, "the CPU mirrored the other in the same call");
+    assert!(heap.mirrored.borrow().contains_key(&1));
+    assert!(host.backend.guest_feedback.borrow().as_ref().is_none_or(Vec::is_empty));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_job_staged_before_a_pair_epoch_change_resolves_with_the_old_pairs() {
+    use crate::descriptor::record_with_guest;
+    let mut records = [[0; 8]; 4];
+    let (host, heap) = guest_test_heap(&mut records);
+    host.backend.kernel.set(true);
+    host.backend.kernel_late.set(true);
+    // Submitted work has not finished.
+    host.backend.work.set(Some((1, 0)));
+    let roots = [Some(Root::Table(heap.clone(), 0)), Some(Root::Table(heap.clone(), 1))];
+    record_with_guest(heap.start, guest_test_view(0x7000_0100), true);
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+
+    // Before the GPU runs that job, pool 1 goes and pool 2 comes; a job of the new epoch.
+    host.memory.pool_released(&PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None });
+    host.forget_released();
+    host.memory.mapped(0x7100_0000, 65536, &PoolInfo {
+        id: 2, base: 0x5000_0000, len: 65536, memory_entry: None,
+    }, 0);
+    record_with_guest(heap.start + 32, guest_test_view(0x7100_0100), true);
+    host.remirror_tables(&roots, None);
+    host.translate_guests();
+    host.backend.run_guest_jobs(&heap.heap);
+    let entry = |i| heap.heap.borrow().get(&i).copied().unwrap_or_default();
+    assert_eq!(entry(1), (0x5000_0100, 64));
+    // The first job's view is in the released pool: its old pair or an empty entry, never pool 2.
+    assert!(entry(0).0 < 0x5000_0000 || entry(0).0 >= 0x5001_0000, "slot 0 resolved into pool 2: {:#x?}", entry(0));
+
+    // Once that work is done, a further pool may take the freed pair.
+    host.backend.work.set(Some((2, 2)));
+    let pairs = host.contract.borrow().pairs.keys.len();
+    host.memory.mapped(0x7200_0000, 65536, &PoolInfo {
+        id: 3, base: 0x6000_0000, len: 65536, memory_entry: None,
+    }, 0);
+    record_with_guest(heap.start + 64, guest_test_view(0x7200_0100), true);
+    host.remirror_tables(&[Some(Root::Table(heap.clone(), 2))], None);
+    host.translate_guests();
+    assert_eq!(host.contract.borrow().pairs.keys.len(), pairs);
 }
 
 #[cfg(target_os = "macos")]
@@ -2556,7 +2913,9 @@ fn mapping_change_retranslates_only_overlapping_slots() {
         id, base: 0x4000_0000 + id as usize * 65536, len: 65536, memory_entry: None,
     }, 0);
     map(0x7001_0000, 2);
-    for (i, addr) in [0x7000_0100, 0x7000_ffc0, 0x7000_ffe0, 0x7001_0100].into_iter().enumerate() {
+    // Slot 1 ends where the remapped range starts, slot 2 starts there. (A view over both pools
+    // would stay on the CPU, #46.)
+    for (i, addr) in [0x7000_0100, 0x7000_ffc0, 0x7001_0000, 0x7001_0100].into_iter().enumerate() {
         let handle = heap.start + i as u64 * 32;
         crate::descriptor::record_with_guest(handle, guest_test_view(addr), true);
         assert!(host.mirror(handle).unwrap());
@@ -3010,6 +3369,7 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
 fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     use crate::descriptor::{View, record};
     let mut host = NativeHost::new(Recording::default());
+    host.guest_mode = PrepMode::Off;
     host.enable_descriptor_batch_for_test();
     let mut slots = [0u32; 8 * 32];
     let heap = constant_views(&host, &mut slots);
@@ -3053,6 +3413,7 @@ fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
 fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     use crate::descriptor::{View, record};
     let mut host = NativeHost::new(Recording::default());
+    host.guest_mode = PrepMode::Off;
     host.descriptor_batch = descriptor_batch::Mode::Check;
     // Kept ranges would skip the overlap the rewrite is in: this test is about whole-table reads.
     host.table_ranges = false;
@@ -3086,6 +3447,7 @@ fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
 
     for mode in [descriptor_batch::Mode::On, descriptor_batch::Mode::Check] {
         let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::Off;
         host.descriptor_batch = mode;
         host.backend.capture_details.set(true);
         let mut slots = [0u32; 8 * 32];
@@ -3748,8 +4110,10 @@ fn prepared_dispatches_and_draws_feed_the_trace_their_tables_and_heap_reads() {
         list.draw_instanced(3, 1, 0, 0).unwrap();
         let c = capture(|| {
             let _submission = Submission;
+            let mut prep_arena = arena::PrepArena::default();
+            let mut pass_slabs = arena::PassSlabs::default();
             for cmd in &list.cmds {
-                h.prep(cmd, &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
+                h.prep(cmd, &mut prep_arena, &mut pass_slabs, &mut descriptor_batch::Check::default()).unwrap();
             }
         });
         assert_eq!(
@@ -4607,15 +4971,17 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     let sampler_span = ((0x5_0000_0000 + 2 * STRIDE) as usize, STRIDE as usize);
     let sampler_version = h.spans.borrow()[&sampler_span].version;
     sampler_heap.spanned.borrow_mut().insert(0, (sampler_span, sampler_version));
+    sampler_heap.mark_slot_has_view(0);
 
     // Span TOTAL - 1 is touched in the current submission (now == 2), so it is not idle yet.
     h.submissions.set(2);
     h.resolve(0x5_0000_0000 + (TOTAL - 1) as u64 * STRIDE, 0x2_0000).unwrap();
     h.backend.work.set(Some((1, 0)));
 
-    assert!(!h.span_prune, "idle span pruning is off by default");
+    assert!(h.span_prune, "idle span pruning is on by default");
+    h.span_prune = false;
     h.refresh_spans();
-    assert_eq!(h.spans.borrow().len(), TOTAL, "default-off switch skips pruning");
+    assert_eq!(h.spans.borrow().len(), TOTAL, "disabling switch skips pruning");
 
     h.span_prune = true;
     h.refresh_spans();
@@ -4654,11 +5020,17 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None }));
     list.set_compute_root_view(0, START as u64);
     list.dispatch(1, 1, 1).unwrap();
-    let prepare = || h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
-    let prepared = prepare();
+    let prepare = || {
+        let mut prep_arena = arena::PrepArena::default();
+        let mut pass_slabs = arena::PassSlabs::default();
+        let prepared = h.prep(&list.cmds[0], &mut prep_arena, &mut pass_slabs, &mut descriptor_batch::Check::default()).unwrap();
+        let first_buf = prep_arena.prep_bufs[prepared.bufs.0].clone();
+        (prepared, first_buf)
+    };
+    let (prepared, first_buf) = prepare();
     let span = Rc::downgrade(&h.spans.borrow()[&(START, STRIDE)].buf);
     assert_eq!(prepared.root.0, (first.base as u64).to_le_bytes());
-    assert!(!Rc::ptr_eq(&prepared.bufs[0], &span.upgrade().unwrap()));
+    assert!(!Rc::ptr_eq(&first_buf, &span.upgrade().unwrap()));
 
     h.backend.work.set(Some((1, 0)));
     h.submissions.set(1);
@@ -4670,9 +5042,9 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     assert!(span.upgrade().is_none());
 
     h.memory.mapped(START, PAGE, &second, 0);
-    let prepared_again = prepare();
+    let (prepared_again, second_buf) = prepare();
     assert_eq!(prepared_again.root.0, (second.base as u64).to_le_bytes());
-    assert!(!Rc::ptr_eq(&prepared.bufs[0], &prepared_again.bufs[0]));
+    assert!(!Rc::ptr_eq(&first_buf, &second_buf));
 }
 
 #[test]
@@ -4764,4 +5136,842 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
     assert_eq!(addr_words, &[0; 8]);
+}
+
+#[test]
+fn memory_table_incremental_l2_patching_reuses_triple_buffered_ring() {
+    let mut h = NativeHost::new(Recording::default());
+    h.memory_table_fast = super::super::command_verify::PrepMode::On;
+    let heap = h.host_heap().unwrap();
+    let pool_a = PoolInfo { id: 1, base: 0x3000_0000, len: 1024 * 1024, memory_entry: None };
+    let pool_b = PoolInfo { id: 2, base: 0x4000_0000, len: 1024 * 1024, memory_entry: None };
+    let base_a = 0x7000_0000usize;
+    let base_b = 0x8000_0000usize;
+    h.memory.mapped(base_a, 65536, &pool_a, 0);
+    h.memory.mapped(base_b, 65536, &pool_b, 0);
+
+    let verify_table_matches_full_build = |table: &Rc<Pages<Recording>>, probes: &[u64]| {
+        let maps = h.memory.mappings_addr().1;
+        let expected = addr::build(&maps, &mut h.contract.borrow_mut().pairs, heap.count as u32);
+        let actual_len = table.byte_len() / 4;
+        // SAFETY: `table.ptr()` owns `actual_len` u32 words initialized by `Pages`.
+        let actual = unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), actual_len) };
+        for &va in probes {
+            assert_eq!(
+                addr::lookup(actual, va),
+                addr::lookup(&expected, va),
+                "lookup mismatch at VA {va:#x}"
+            );
+        }
+    };
+
+    let t0 = h.memory_table(&heap).unwrap();
+    let initial_bufs = h.backend.host_buffers.get();
+    verify_table_matches_full_build(
+        &t0,
+        &[base_a as u64, (base_a + 65536) as u64, base_b as u64, 0x9000_0000],
+    );
+    drop(t0);
+
+    // No-op pool_created bumps generation without changing any mapping: must return the exact
+    // same `Rc<Pages>` without allocating a new host buffer.
+    let before_noop = h.memory_table(&heap).unwrap();
+    h.memory.pool_created(&pool_a);
+    let after_noop = h.memory_table(&heap).unwrap();
+    assert!(Rc::ptr_eq(&before_noop, &after_noop), "no-op generation bump must reuse current table");
+    assert_eq!(h.backend.host_buffers.get(), initial_bufs);
+    drop((before_noop, after_noop));
+
+    // Stream 6 remaps in L1 region `base_a` while advancing submissions & GPU work completion so
+    // the triple-buffered ring warms up and then reuses idle slots via partial L2 patches.
+    let mut probes = vec![base_a as u64, base_b as u64, 0x9000_0000];
+    for step in 1usize..=6 {
+        h.submissions.set(step as u64);
+        h.backend.work.set(Some((step as u64, (step as u64).saturating_sub(2))));
+        let va = base_a + step * 65536;
+        probes.push(va as u64);
+        let pool_off = (step * 65536) % pool_a.len;
+        h.memory.mapped(va, 65536, &pool_a, pool_off);
+        let table = h.memory_table(&heap).unwrap();
+        verify_table_matches_full_build(&table, &probes);
+        drop(table);
+    }
+    let after_streaming = h.backend.host_buffers.get();
+    assert!(
+        after_streaming <= initial_bufs + 3,
+        "triple-buffered ring should stop allocating after warm-up (initial={initial_bufs}, after={after_streaming})"
+    );
+
+    // Pool release + unmap forces a clean full rebuild that still matches `addr::build`.
+    h.submissions.set(7);
+    h.backend.work.set(Some((7, 7)));
+    h.memory.unmapped(base_b, 65536);
+    h.memory.pool_released(&pool_b);
+    h.contract.borrow_mut().pairs.release(pool_b.id);
+    let rebuilt = h.memory_table(&heap).unwrap();
+    verify_table_matches_full_build(&rebuilt, &probes);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn entry_buffer_and_entry_view_of_decode_direct_guest_slots_lock_free() {
+    use crate::descriptor::View;
+    let mut h = NativeHost::new(Recording::default());
+    h.guest_mode = super::super::command_verify::PrepMode::Verify;
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let pool_mem = vec![0u8; 65536];
+    let pool = PoolInfo {
+        id: 1,
+        base: pool_mem.as_ptr() as usize,
+        len: pool_mem.len(),
+        memory_entry: None,
+    };
+    let va_cbv = 0x7000_0000u64;
+    let va_srv = 0x7000_1000u64;
+    h.memory.mapped(va_cbv as usize, pool.len, &pool, 0);
+
+    // Write direct-guest CBV (slot 0) and raw Placed SRV (slot 1) without locking `VIEWS`.
+    let cbv = View::Constant(va_cbv, 512);
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let mut desc = [0u32; 16];
+    // Raw R32_TYPELESS buffer: format 39 (R32_TYPELESS), dimension 1 (BUFFER), 64 dwords (256 B), flags=1 (RAW).
+    (desc[0], desc[1], desc[6], desc[8]) = (39, 1, 64, 1);
+    (desc[10], desc[11]) = (va_srv as u32, (va_srv >> 32) as u32);
+    let placed_srv = View::Placed(false, res, desc);
+
+    assert!(crate::descriptor::try_record_direct_guest_in(start, &cbv, &h.memory));
+    assert!(crate::descriptor::try_record_direct_guest_in(start + 32, &placed_srv, &h.memory));
+    assert!(crate::descriptor::is_direct_guest_record(&record_at(start)));
+    assert!(crate::descriptor::is_direct_guest_record(&record_at(start + 32)));
+
+    let locks_before = crate::descriptor::VIEW_LOCKS.with(|n| n.get());
+    assert_eq!(h.entry_buffer(&heap, 0), Some((va_cbv, 512)));
+    assert_eq!(h.entry_buffer(&heap, 1), Some((va_srv, 256)));
+    let decoded_cbv = h.entry_view_of(&heap, 0).expect("direct-guest CBV view");
+    assert_eq!(h.view_buffer(&decoded_cbv), Some((va_cbv, 512)));
+    let decoded_srv = h.entry_view_of(&heap, 1).expect("direct-guest SRV view");
+    assert_eq!(h.view_buffer(&decoded_srv), Some((va_srv, 256)));
+
+    // Mirroring under `PrepMode::Verify` must also decode direct-guest slots without touching `VIEWS`.
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, 2)], ..Binding::default() };
+    h.remirror_tables(&roots, Some(&binding));
+    let locks_after = crate::descriptor::VIEW_LOCKS.with(|n| n.get());
+    assert_eq!(locks_after, locks_before, "direct-guest decode & mirror must take 0 VIEW_LOCKS");
+    assert_eq!(heap.heap.borrow()[&0], (pool.base, 512));
+    assert_eq!(heap.heap.borrow()[&1], (pool.base + 0x1000, 256));
+
+    // Corrupting slot 0's check word invalidates the direct-guest slot cleanly.
+    // SAFETY: `records` is live on stack for the duration of this test.
+    unsafe {
+        let p = (start as *mut u32).add(3);
+        p.write_volatile(p.read_volatile() ^ 1);
+    }
+    assert_eq!(h.entry_buffer(&heap, 0), None);
+    assert!(h.entry_view_of(&heap, 0).is_none());
+    let _ = &records;
+    crate::descriptor::drain_direct_guest_handles(|_| {});
+}
+
+/// A copied direct guest slot the guest pass does not claim is mirrored from its V#, and when
+/// the title rewrites the slot with another direct view, the record check sees the change
+/// instead of keeping the first view's mirror.
+#[cfg(target_os = "macos")]
+#[test]
+fn batch_mirror_follows_a_rewritten_direct_guest_slot() {
+    use crate::descriptor::View;
+    for quick in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.dense_entries, h.fast_buffers) = (quick, quick);
+        let mut records = [[0u32; 8]; 2];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+        let pool_mem = vec![0u8; 65536];
+        let pool = PoolInfo { id: 1, base: pool_mem.as_ptr() as usize, len: pool_mem.len(), memory_entry: None };
+        let va = 0x7000_0000u64;
+        h.memory.mapped(va as usize, pool.len, &pool, 0);
+
+        assert!(crate::descriptor::try_record_direct_guest_in(start, &View::Constant(va, 512), &h.memory));
+        let first = record_at(start);
+        assert!(h.mirror_expected_batch(&[(heap.clone(), 0, start, true, first)]).is_empty());
+        assert_eq!(heap.heap.borrow()[&0], (pool.base, 512), "quick {quick}: the first view");
+
+        assert!(crate::descriptor::try_record_direct_guest_in(start, &View::Constant(va + 0x1000, 512), &h.memory));
+        let second = record_at(start);
+        assert!(h.mirror_expected_batch(&[(heap.clone(), 0, start, true, second)]).is_empty());
+        assert_eq!(heap.heap.borrow()[&0], (pool.base + 0x1000, 512), "quick {quick}: the rewritten view");
+        let _ = &records;
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+}
+
+#[test]
+fn materialize_typed_buffers_uses_inline_metadata_without_view_locks() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_details.set(true);
+    let records = [[0u32; 8]; 4];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let mut srv_desc = [0u32; 16];
+    // R32G32B32A32_FLOAT (2) typed buffer SRV, 8 elements.
+    (srv_desc[0], srv_desc[1], srv_desc[6]) = (2, 1, 8);
+    (srv_desc[10], srv_desc[11]) = (0x7000_0000, 0);
+    let mut uav_desc = [0u32; 16];
+    // R32_UINT (42) typed buffer UAV, 16 elements.
+    (uav_desc[0], uav_desc[1], uav_desc[6]) = (42, 1, 16);
+    (uav_desc[10], uav_desc[11]) = (0x7000_0400, 0);
+
+    crate::descriptor::record(start, View::Placed(false, res, srv_desc));
+    crate::descriptor::record(start + 32, View::Placed(true, res, uav_desc));
+    assert!(h.mirror(start).unwrap());
+    assert!(h.mirror(start + 32).unwrap());
+    assert_eq!(heap.typed_pending.borrow().count(), 2);
+
+    let binding_typed = Binding {
+        table_entries: vec![(0, 2)],
+        typed_buffers: true,
+        ..Binding::default()
+    };
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let locks_before = crate::descriptor::VIEW_LOCKS.with(|n| n.get());
+    h.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+    let locks_after = crate::descriptor::VIEW_LOCKS.with(|n| n.get());
+    assert_eq!(locks_after, locks_before, "inline metadata must avoid VIEWS mutex lock");
+    assert!(heap.typed_pending.borrow().is_empty());
+    assert_eq!(h.typed_views(), 2);
+    let hid = std::ptr::from_ref(&heap.heap) as usize;
+    assert_eq!(h.backend.details.borrow()[&(hid, 0)], EntryDetail::Buffer(Some((Format::Rgba32Float, false))));
+    assert_eq!(h.backend.details.borrow()[&(hid, 1)], EntryDetail::Buffer(Some((Format::R32Uint, true))));
+
+    // Second call hits the O(1) `typed_pending.is_empty()` fast exit with zero writes and zero locks.
+    let writes_before = h.backend.writes.get();
+    h.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+    assert_eq!(h.backend.writes.get(), writes_before);
+    assert_eq!(crate::descriptor::VIEW_LOCKS.with(|n| n.get()), locks_after);
+}
+
+#[test]
+fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
+    let h = NativeHost::new(Recording::default());
+    let records = [[0u32; 8]; 8];
+    let heap = h.heap(HeapKind::Resource, records.as_ptr() as u64, 8).unwrap();
+    // 4 pool pairs occupy slots [8, 16).
+    heap.pairs.set((1, 4));
+    let empty_prep = || Prep::<Recording> {
+        root: RootArgs::default(),
+        ps_root: None,
+        bufs: (0, 0),
+        vertex: (0, 0),
+        index: None,
+        blit: (0, 0),
+        indirect: None,
+        count: None,
+        heap: None,
+        heap_all_stages: 0,
+        heap_all_writes: false,
+        heap_ranges: (0, 0),
+        heap_ranges_complete: true,
+        untracked_resources: false,
+        root_cbv_reads: (0, 0),
+    };
+
+    // Exact compute RootPair at user-data dword 2 -> slot 11.
+    let stage = StageHeapAccess {
+        unbounded: false,
+        unbounded_writes: false,
+        bounded: vec![StageHeapElem::RootPair { dword: 2, writes: true }],
+    };
+    let mut prep = empty_prep();
+    prep.root = RootArgs::default().constants(&[0, 0, 11, 0]);
+    let mut ranges = Vec::new();
+    push_stage_heap_ranges(&stage, false, &[], Some(&heap), &mut prep, 0, &mut ranges);
+    assert_eq!(
+        ranges,
+        vec![HeapRange {
+            start: 11,
+            end: 12,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }]
+    );
+    assert!(prep.heap_ranges_complete);
+
+    // Exact fragment RootPair resolves from `ps_root` with `fragment: true`.
+    let ps_stage = StageHeapAccess {
+        unbounded: false,
+        unbounded_writes: false,
+        bounded: vec![StageHeapElem::RootPair { dword: 1, writes: false }],
+    };
+    prep.ps_root = Some(RootArgs::default().constants(&[0, 14]));
+    ranges.clear();
+    push_stage_heap_ranges(&ps_stage, true, &[], Some(&heap), &mut prep, 0, &mut ranges);
+    assert_eq!(
+        ranges,
+        vec![HeapRange {
+            start: 14,
+            end: 15,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }]
+    );
+    assert!(prep.heap_ranges_complete);
+
+    // Out-of-range RootPair falls back conservatively to whole pool-pair span + incomplete flag.
+    let mut oob_prep = empty_prep();
+    oob_prep.root = RootArgs::default().constants(&[0, 0, 99, 0]);
+    ranges.clear();
+    push_stage_heap_ranges(&stage, false, &[], Some(&heap), &mut oob_prep, 0, &mut ranges);
+    assert_eq!(
+        ranges,
+        vec![HeapRange {
+            start: 8,
+            end: 16,
+            writes: true,
+            fragment: false,
+            pool_pairs: true,
+        }]
+    );
+    assert!(!oob_prep.heap_ranges_complete);
+
+    // Out-of-range read-only RootPair followed by out-of-range writable RootPair (or writable
+    // Pairs) must preserve `writes: true` on the whole-pool fallback.
+    let mixed_fail_stage = StageHeapAccess {
+        unbounded: false,
+        unbounded_writes: false,
+        bounded: vec![
+            StageHeapElem::RootPair { dword: 0, writes: false },
+            StageHeapElem::RootPair { dword: 1, writes: true },
+        ],
+    };
+    let mut mixed_fail_prep = empty_prep();
+    mixed_fail_prep.root = RootArgs::default().constants(&[99, 100]);
+    ranges.clear();
+    push_stage_heap_ranges(&mixed_fail_stage, false, &[], Some(&heap), &mut mixed_fail_prep, 0, &mut ranges);
+    assert_eq!(
+        ranges,
+        vec![HeapRange {
+            start: 8,
+            end: 16,
+            writes: true,
+            fragment: false,
+            pool_pairs: true,
+        }]
+    );
+    assert!(!mixed_fail_prep.heap_ranges_complete);
+
+    let ro_fail_plus_pairs_stage = StageHeapAccess {
+        unbounded: false,
+        unbounded_writes: false,
+        bounded: vec![
+            StageHeapElem::RootPair { dword: 0, writes: false },
+            StageHeapElem::Pairs { writes: true },
+        ],
+    };
+    let mut ro_fail_pairs_prep = empty_prep();
+    ro_fail_pairs_prep.root = RootArgs::default().constants(&[99]);
+    ranges.clear();
+    push_stage_heap_ranges(
+        &ro_fail_plus_pairs_stage,
+        false,
+        &[],
+        Some(&heap),
+        &mut ro_fail_pairs_prep,
+        0,
+        &mut ranges,
+    );
+    assert_eq!(
+        ranges,
+        vec![HeapRange {
+            start: 8,
+            end: 16,
+            writes: true,
+            fragment: false,
+            pool_pairs: true,
+        }]
+    );
+    assert!(!ro_fail_pairs_prep.heap_ranges_complete);
+
+    // General `StageHeapElem::Pairs` continues emitting whole pool-pair span with `pool_pairs: true`.
+    let pairs_stage = StageHeapAccess {
+        unbounded: false,
+        unbounded_writes: false,
+        bounded: vec![StageHeapElem::Pairs { writes: true }],
+    };
+    let mut pairs_prep = empty_prep();
+    ranges.clear();
+    push_stage_heap_ranges(&pairs_stage, false, &[], Some(&heap), &mut pairs_prep, 0, &mut ranges);
+    assert_eq!(
+        ranges,
+        vec![HeapRange {
+            start: 8,
+            end: 16,
+            writes: true,
+            fragment: false,
+            pool_pairs: true,
+        }]
+    );
+    assert!(pairs_prep.heap_ranges_complete);
+}
+
+#[test]
+fn heap_access_propagates_unbounded_buffers_and_va_aliases() {
+    let h = NativeHost::new(Recording::default());
+    let queue = h.backend.create_queue().unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+
+    let submit_dispatch = |binding: Binding| {
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1, 1, 1],
+            binding: Some(binding),
+        });
+        let mut list = NativeList::default();
+        list.set_compute_pipeline(&pso);
+        list.dispatch(1, 1, 1).unwrap();
+        h.backend.captured_heap_access.borrow_mut().clear();
+        h.execute(&queue, &[&list], &[], &[]).unwrap();
+        h.backend.captured_heap_access.borrow()[0].clone()
+    };
+
+    // (a) Bindless texture-only compute shader: `unbounded_buffers == false`, `va_aliases == false`.
+    let tex_only = Binding {
+        heap_access: StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            bounded: Vec::new(),
+        },
+        unbounded_textures: true,
+        unbounded_buffers: false,
+        ..Binding::default()
+    };
+    let ha = submit_dispatch(tex_only.clone());
+    assert_eq!(ha.all_stages, STAGE_FIRST);
+    assert!(!ha.unbounded_buffers);
+    assert!(!ha.va_aliases);
+
+    // (b) Bindless buffer compute shader: `unbounded_buffers == true`.
+    let buf_unbounded = Binding {
+        heap_access: StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: true,
+            bounded: Vec::new(),
+        },
+        unbounded_textures: false,
+        unbounded_buffers: true,
+        ..Binding::default()
+    };
+    let ha = submit_dispatch(buf_unbounded);
+    assert_eq!(ha.all_stages, STAGE_FIRST);
+    assert!(ha.unbounded_buffers);
+    assert!(!ha.va_aliases);
+
+    // (c) Render draw: VS texture-only + PS texture-only => `unbounded_buffers == false`;
+    //     VS texture-only + PS buffer-unbounded => `unbounded_buffers == true`.
+    let submit_draw = |vs_binding: Binding| {
+        let rt = Rc::new(1usize);
+        let mut list = NativeList::default();
+        list.cmds.push(Cmd::Draw {
+            pso: Rc::new(()),
+            binding: Some(Rc::new(vs_binding)),
+            topology: Topology::Triangles,
+            root: vec![],
+            heaps: (None, None),
+            targets: Targets { color: Rc::from([rt]), depth: None },
+            vertex: vec![],
+            index: None,
+            state: DrawState::default(),
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        });
+        h.backend.captured_heap_access.borrow_mut().clear();
+        h.execute(&queue, &[&list], &[], &[]).unwrap();
+        h.backend.captured_heap_access.borrow()[0].clone()
+    };
+    let mut draw_tex_only = tex_only.clone();
+    draw_tex_only.ps = Some(Rc::new(tex_only.clone()));
+    let ha_draw_tex = submit_draw(draw_tex_only);
+    assert_eq!(ha_draw_tex.all_stages, STAGE_FIRST | STAGE_FRAGMENT);
+    assert!(!ha_draw_tex.unbounded_buffers);
+
+    let mut draw_ps_buf = tex_only.clone();
+    draw_ps_buf.ps = Some(Rc::new(Binding {
+        heap_access: StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            bounded: Vec::new(),
+        },
+        unbounded_textures: false,
+        unbounded_buffers: true,
+        ..Binding::default()
+    }));
+    let ha_draw_buf = submit_draw(draw_ps_buf);
+    assert_eq!(ha_draw_buf.all_stages, STAGE_FIRST | STAGE_FRAGMENT);
+    assert!(ha_draw_buf.unbounded_buffers);
+
+    // (d) VA alias tracking: mapping a second VA to the same pool page flips `va_aliases` to true,
+    //     and unmapping the alias restores `va_aliases` to false.
+    h.memory.mapped(0x7100_0000, 65536, &pool, 0);
+    assert!(h.memory.has_va_aliases());
+    assert!(submit_dispatch(tex_only.clone()).va_aliases);
+
+    h.memory.unmapped(0x7100_0000, 65536);
+    assert!(!h.memory.has_va_aliases());
+    assert!(!submit_dispatch(tex_only).va_aliases);
+}
+
+#[test]
+fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences() {
+    use baremetal_backend::resources::ClearRect;
+    use baremetal_shader::emit::UserData;
+    use baremetal_shader::RootType;
+
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_passes.set(true);
+    let queue = h.backend.create_queue().unwrap();
+    let pool_mem = vec![0u8; 256 * 1024];
+    let pool = PoolInfo {
+        id: 1,
+        base: pool_mem.as_ptr() as usize,
+        len: pool_mem.len(),
+        memory_entry: None,
+    };
+    let va_base = 0x7000_0000usize;
+    h.memory.mapped(va_base, pool.len, &pool, 0);
+
+    let compute_binding = Binding {
+        dwords: 4,
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
+        views: vec![(1, super::super::list::View::Cbv)],
+        heap_access: StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() },
+        ..Binding::default()
+    };
+    let ps_binding = Binding {
+        dwords: 4,
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 1 }],
+        heap_access: StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() },
+        ..Binding::default()
+    };
+    let vs_binding = Binding {
+        dwords: 4,
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
+        views: vec![(1, super::super::list::View::Cbv)],
+        ps: Some(Rc::new(ps_binding)),
+        heap_access: StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() },
+        ..Binding::default()
+    };
+    let pso = Rc::new(ComputePso {
+        pso: (),
+        threads: [8, 8, 1],
+        binding: Some(compute_binding),
+    });
+    let rt = Rc::new(7usize);
+    let depth = Rc::new(8usize);
+
+    let mut list = NativeList::default();
+    // 1) Compute pass: direct dispatch + multi-record ExecuteIndirect with count buffer.
+    list.cmds.push(Cmd::Dispatch {
+        pso: pso.clone(),
+        root: vec![
+            Some(Root::Constants(vec![0x1122_3344, 0x5566_7788])),
+            Some(Root::View(va_base as u64 + 0x100)),
+        ],
+        heaps: (None, None),
+        groups: [4, 2, 1],
+        threads: [u32::MAX; 3],
+        indirect: None,
+        count: None,
+        records: (0, 1),
+    });
+    list.cmds.push(Cmd::Dispatch {
+        pso,
+        root: vec![
+            Some(Root::Constants(vec![0xAABB_CCDD, 0xEEFF_0011])),
+            Some(Root::View(va_base as u64 + 0x200)),
+        ],
+        heaps: (None, None),
+        groups: [1, 1, 1],
+        threads: [u32::MAX; 3],
+        indirect: Some(va_base as u64 + 0x1000),
+        count: Some((va_base as u64 + 0x2000, 0)),
+        records: (16, 3),
+    });
+    // 2) Blit pass: Copy + Fill.
+    list.cmds.push(Cmd::Copy {
+        src: va_base as u64 + 0x3000,
+        dst: va_base as u64 + 0x4000,
+        len: 256,
+    });
+    list.cmds.push(Cmd::Fill {
+        dst: va_base as u64 + 0x5000,
+        len: 128,
+        value: 0x5A,
+    });
+    // 3) Render pass: indexed direct draw + multi-record ExecuteIndirect draw with VS & PS roots.
+    list.cmds.push(Cmd::Draw {
+        pso: Rc::new(()),
+        binding: Some(Rc::new(vs_binding.clone())),
+        topology: Topology::Triangles,
+        root: vec![
+            Some(Root::Constants(vec![0x1010_2020, 0x3030_4040])),
+            Some(Root::View(va_base as u64 + 0x300)),
+        ],
+        heaps: (None, None),
+        targets: Targets { color: Rc::from([rt.clone()]), depth: Some(depth.clone()) },
+        vertex: vec![(0, va_base as u64 + 0x6000, 1024)],
+        index: Some((va_base as u64 + 0x7000, 512, false)),
+        state: DrawState::default(),
+        call: DrawCall::Indexed {
+            index_count: 36,
+            instance_count: 2,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            wide: false,
+        },
+        indirect: None,
+        count: None,
+        records: (0, 1),
+    });
+    list.cmds.push(Cmd::Draw {
+        pso: Rc::new(()),
+        binding: Some(Rc::new(vs_binding)),
+        topology: Topology::Triangles,
+        root: vec![
+            Some(Root::Constants(vec![0x9988_7766, 0x5544_3322])),
+            Some(Root::View(va_base as u64 + 0x400)),
+        ],
+        heaps: (None, None),
+        targets: Targets { color: Rc::from([rt.clone()]), depth: Some(depth) },
+        vertex: vec![(0, va_base as u64 + 0x6000, 1024)],
+        index: Some((va_base as u64 + 0x7000, 512, false)),
+        state: DrawState::default(),
+        call: DrawCall::Indexed {
+            index_count: 0,
+            instance_count: 0,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            wide: false,
+        },
+        indirect: Some(va_base as u64 + 0x8000),
+        count: Some((va_base as u64 + 0x9000, 1)),
+        records: (24, 2),
+    });
+    // 4) ClearColorRects pass (Arc<[ClearRect]>).
+    list.clear_render_target_rects(
+        &rt,
+        [0.25, 0.5, 0.75, 1.0],
+        &[ClearRect { left: 0, top: 0, right: 64, bottom: 32 }],
+    );
+
+    // Warm-up submission populates arena slabs and pools.
+    h.execute(&queue, &[&list], &[], &[]).unwrap();
+    let baseline = h.backend.captured_passes.borrow().clone();
+    assert_eq!(baseline.len(), 4, "expected Compute, Blit, Render, ClearColorRects passes");
+    let CapturedPass::Compute(ref dispatches) = baseline[0] else { panic!("expected Compute") };
+    assert_eq!(dispatches.len(), 4, "1 direct + 3 indirect compute records");
+    let CapturedPass::Render { ref draws, .. } = baseline[2] else { panic!("expected Render") };
+    assert_eq!(draws.len(), 3, "1 direct + 2 indirect draw records");
+    let allocs_after_warm = h.submit_arena_slab_allocs();
+    assert!(allocs_after_warm > 0, "warm-up must allocate initial arena slabs");
+
+    // Repeated steady-state submissions must produce bit-identical passes with 0 new slab allocs.
+    for run in 0..6 {
+        h.backend.captured_passes.borrow_mut().clear();
+        h.execute(&queue, &[&list], &[], &[]).unwrap();
+        assert_eq!(
+            *h.backend.captured_passes.borrow(),
+            baseline,
+            "pass sequence diverged on steady-state submission {run}"
+        );
+        assert_eq!(
+            h.submit_arena_slab_allocs(),
+            allocs_after_warm,
+            "steady-state submission {run} must not grow or reallocate any arena slab"
+        );
+    }
+}
+
+#[test]
+fn shared_arc_metadata_and_list_reset_retain_capacity() {
+    let h = NativeHost::new(Recording::default());
+    let records = [[0u32; 8]; 16];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    assert_eq!(heap.meta.start, start);
+    assert_eq!(heap.meta.count, 16);
+    assert_eq!(heap.meta.step, 32);
+    assert_eq!(heap.meta.end, start + 16 * 32);
+    assert_eq!(heap.meta.kind, HeapKind::Resource);
+
+    let binding = Binding {
+        dwords: 8,
+        table_entries: vec![(0, 12), (2, 4)],
+        rect_strip: true,
+        unbounded_textures: true,
+        unbounded_buffers: false,
+        ..Binding::default()
+    };
+    let meta1 = binding.shared_meta();
+    let meta2 = binding.shared_meta();
+    assert!(Arc::ptr_eq(&meta1, &meta2), "shared_meta must cache a single Arc<BindingMeta>");
+    assert_eq!(meta1.dwords, 8);
+    assert_eq!(&*meta1.table_entries, &[(0, 12), (2, 4)]);
+    assert!(meta1.rect_strip);
+    assert!(meta1.unbounded_textures);
+    assert!(!meta1.unbounded_buffers);
+
+    // `NativeList::reset` clears recorded commands while preserving `cmds` Vec capacity.
+    let mut list = NativeList::<Recording>::default();
+    for _ in 0..32 {
+        list.barrier();
+    }
+    let cap_before = list.cmds.capacity();
+    let ptr_before = list.cmds.as_ptr();
+    assert!(cap_before >= 32);
+    list.reset();
+    assert!(list.cmds.is_empty());
+    assert_eq!(list.cmds.capacity(), cap_before);
+    assert_eq!(list.cmds.as_ptr(), ptr_before);
+}
+
+#[test]
+fn image_stamp_and_foreign_pending_survive_unrelated_pool_generation_bumps() {
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 4];
+    // Slot 1 holds non-`VVIE` foreign descriptor bytes.
+    records[1][0] = 0xDEAD_BEEF;
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let tex_key = 0xA001usize;
+    let tex = h
+        .backend
+        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8))
+        .unwrap();
+    h.register_texture(tex_key, &Rc::new(tex));
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), tex_key as crate::object::This, &srv, start);
+
+    // First remirror: mirrors slot 0 (texture) and records slot 1 (foreign) in pending_mirror.
+    let root = [Some(Root::Table(heap.clone(), 0))];
+    // Sync span_generation to the initial mapping (as `execute()` does before `remirror_tables()`).
+    h.refresh_spans();
+    h.remirror_tables(&root, None);
+    let writes_after_first = h.backend.writes.get();
+    assert!(writes_after_first >= 1);
+
+    // Bump pool-table memory generation via an unrelated mapping.
+    let backing = vec![0u8; 0x1_0000].into_boxed_slice();
+    let pool = PoolInfo {
+        id: 777,
+        base: backing.as_ptr() as usize,
+        len: backing.len(),
+        memory_entry: None,
+    };
+    h.memory.mapped(0x6000_0000, 0x1_0000, &pool, 0);
+
+    // Second remirror: `mirror_cache` retains the texture entry across unrelated pool generation
+    // bumps (`refresh_spans` does not evict it), and the foreign slot (slot 1) is skipped in O(1).
+    let gen_before = h.memory.generation();
+    let res_before = h.resources_epoch.get();
+    h.refresh_spans();
+    assert!(
+        h.mirror_cache.borrow().contains_key(&record_at(start)),
+        "refresh_spans must retain memory-independent texture mirror_cache entries across pool bumps"
+    );
+    h.remirror_tables(&root, None);
+    assert_ne!(
+        heap.pending_mirror.borrow().get(&1).map(|&(_, m, _)| m),
+        Some(gen_before),
+        "foreign pending slot must be skipped without rewriting pending_mirror on pool bump"
+    );
+
+    // Replacing the texture bumps resource_version and evicts/re-mirrors slot 0 cleanly.
+    let writes_before_replace = h.backend.writes.get();
+    let tex2 = h
+        .backend
+        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8))
+        .unwrap();
+    h.register_texture(tex_key, &Rc::new(tex2));
+    assert_ne!(h.resources_epoch.get(), res_before);
+    h.remirror_tables(&root, None);
+    assert!(
+        h.backend.writes.get() > writes_before_replace,
+        "texture replacement must invalidate the image stamp and re-mirror"
+    );
+}
+
+#[test]
+fn untouched_buffer_mirror_cache_survives_unrelated_pool_bump_and_evicts_when_touched() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let backing_a = vec![0u8; 0x2_0000].into_boxed_slice();
+    let pool_a = PoolInfo {
+        id: 801,
+        base: backing_a.as_ptr() as usize,
+        len: backing_a.len(),
+        memory_entry: None,
+    };
+    h.memory.mapped(0x5000_0000, 0x1_0000, &pool_a, 0);
+
+    let slots = vec![0u32; 16].into_boxed_slice();
+    let start = slots.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    // Placed typed buffer SRV (R32G32B32A32_FLOAT = 2, dimension Buffer = 1, 8 elements) -> cached.
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let mut desc = [0u32; 16];
+    (desc[0], desc[1], desc[6]) = (2, 1, 8);
+    (desc[10], desc[11]) = (0x5000_0100, 0);
+    crate::descriptor::record(start, View::Placed(false, res, desc));
+
+    let root = [Some(Root::Table(heap.clone(), 0))];
+    // Sync span_generation to the initial mapping (as `execute()` does before `remirror_tables()`).
+    h.refresh_spans();
+    h.remirror_tables(&root, None);
+    let rec = record_at(start);
+    assert!(
+        h.mirror_cache.borrow().contains_key(&rec),
+        "typed buffer mirror should populate mirror_cache"
+    );
+
+    // Map an UNRELATED page at 0x6000_0000 -> `refresh_spans` revalidates the untouched entry.
+    h.memory.mapped(0x6000_0000, 0x1_0000, &pool_a, 0x1_0000);
+    h.refresh_spans();
+    assert!(
+        h.mirror_cache.borrow().contains_key(&rec),
+        "untouched buffer entry must survive unrelated pool_gen bump in mirror_cache"
+    );
+    // Replay via `Quick::Cached` in `quick_run_prefix` succeeds and updates the slot's stamp memory gen.
+    let gen_after = h.memory.generation();
+    h.remirror_tables(&root, None);
+    assert_eq!(heap.mirrored.borrow().get(&0).map(|s| s.memory), Some(gen_after));
+
+    // Now remap the TOUCHED page at 0x5000_0000 -> `refresh_spans` MUST evict the entry!
+    h.memory.unmapped(0x5000_0000, 0x1_0000);
+    h.refresh_spans();
+    assert!(
+        !h.mirror_cache.borrow().contains_key(&rec),
+        "touched buffer entry must be evicted from mirror_cache when its page changes"
+    );
 }

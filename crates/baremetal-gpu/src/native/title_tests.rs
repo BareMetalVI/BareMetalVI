@@ -33,7 +33,7 @@ fn pool(id: usize, pages: usize) -> Pool {
     let observer = glue::pool_observer();
     observer.pool_created(&info);
     observer.mapped(mem.alias as usize, mem.len, &info, 0);
-    Pool { mem }
+    Pool { mem, release: Some((std::sync::Arc::clone(glue::pools()), info)) }
 }
 
 use crate::native::memory::PoolObserver as _;

@@ -31,7 +31,7 @@ use crate::native::host::DescriptorBackend;
 use crate::native::list::{
     Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex, TEXTURE_INDEX_SLOTS,
 };
-use crate::native::memory::PoolTable;
+use crate::native::memory::{PoolTable, PoolTlb};
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
 use baremetal_core::fast_hash::{HashMap, HashSet};
@@ -53,10 +53,15 @@ pub(crate) enum FastMode {
 }
 
 impl FastMode {
+    /// The switch's value, else its registry default (`1`).
     fn read(switch: &baremetal_core::switches::Switch) -> Self {
-        match switch.var().as_deref() {
-            Ok("1") => Self::On,
-            Ok("verify") => Self::Verify,
+        Self::from_value(&switch.value())
+    }
+
+    fn from_value(value: &str) -> Self {
+        match value {
+            "1" => Self::On,
+            "verify" => Self::Verify,
             _ => Self::Off,
         }
     }
@@ -76,11 +81,203 @@ pub(crate) fn ensure_fast_mode() -> FastMode {
 pub(crate) enum EnsureFastSlot {
     #[default]
     Empty,
-    Texture { record: [u8; 12], key: usize, version: u64, rv_epoch: u64, serial: u64 },
+    /// Valid while `record` matches title memory, `images.of[index] == Some(key)`,
+    /// `mirrored[index].carries(&record, key, version)`, and `(rv_epoch == rv_epoch_now ||
+    /// resource_versions[key] == version)`. When `images_ver == images.of.version()` and
+    /// `mirrored_ver == mirrored.version()` and `rv_epoch == rv_epoch_now`, neither paged map
+    /// nor `resource_versions` has mutated since this slot was verified, enabling a single O(1)
+    /// flat check with zero ABA risk.
+    Texture { record: [u8; 12], key: usize, version: u64, rv_epoch: u64, images_ver: u64, mirrored_ver: u64 },
     /// Immutable non-texture record (`Constant`, `Unordered`, non-texture `Placed`, `Sampler`).
     NonTextureRecord { record: [u8; 12] },
     /// Live `View::Shader(r, _)` that is a registered non-texture buffer resource at `object_epoch`.
     NonTextureObj { record: [u8; 12], object_epoch: u64 },
+}
+
+const EMPTY_ENSURE_KEY: usize = usize::MAX;
+const ENSURE_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[derive(Clone, Copy)]
+struct EnsureMapEntry {
+    key: usize,
+    slot: EnsureFastSlot,
+}
+
+impl Default for EnsureMapEntry {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            key: EMPTY_ENSURE_KEY,
+            slot: EnsureFastSlot::Empty,
+        }
+    }
+}
+
+/// Compact L2-resident Fibonacci-hashed slot memo (`EMPTY_ENSURE_KEY` sentinel, Knuth Algorithm R
+/// backward-shift deletion, zero tombstones, zero extra occupancy byte) replacing an 800k-slot
+/// (~44 MiB) dense `Vec`.
+#[derive(Default)]
+pub(crate) struct EnsureSlotMap {
+    heap_count: usize,
+    entries: Vec<EnsureMapEntry>,
+    occupied: usize,
+    shift: u32,
+}
+
+impl EnsureSlotMap {
+    #[inline(always)]
+    fn fib_index(key: usize, shift: u32) -> usize {
+        ((key as u64).wrapping_mul(ENSURE_FIB_MULT) >> shift) as usize
+    }
+
+    #[inline]
+    pub(crate) fn ensure_count(&mut self, count: usize) {
+        if self.heap_count != count {
+            if self.occupied != 0 {
+                self.entries.fill(EnsureMapEntry::default());
+                self.occupied = 0;
+            }
+            self.heap_count = count;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.heap_count
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = if self.entries.is_empty() {
+            256
+        } else {
+            self.entries.len() * 2
+        };
+        let old = std::mem::replace(&mut self.entries, vec![EnsureMapEntry::default(); new_cap]);
+        self.shift = 64 - new_cap.trailing_zeros();
+        let mask = new_cap - 1;
+        for e in old {
+            if e.key != EMPTY_ENSURE_KEY {
+                let mut i = Self::fib_index(e.key, self.shift);
+                while self.entries[i].key != EMPTY_ENSURE_KEY {
+                    i = (i + 1) & mask;
+                }
+                self.entries[i] = e;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> EnsureFastSlot {
+        if self.occupied == 0 {
+            return EnsureFastSlot::Empty;
+        }
+        let mask = self.entries.len() - 1;
+        let mut i = Self::fib_index(index, self.shift);
+        loop {
+            // SAFETY: `i <= mask < self.entries.len()` when `self.occupied > 0`.
+            let e = unsafe { *self.entries.get_unchecked(i) };
+            if e.key == EMPTY_ENSURE_KEY {
+                return EnsureFastSlot::Empty;
+            }
+            if e.key == index {
+                return e.slot;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut EnsureFastSlot> {
+        if self.occupied == 0 {
+            return None;
+        }
+        let mask = self.entries.len() - 1;
+        let mut i = Self::fib_index(index, self.shift);
+        loop {
+            // SAFETY: `i <= mask < self.entries.len()` when `self.occupied > 0`.
+            let k = unsafe { self.entries.get_unchecked(i).key };
+            if k == EMPTY_ENSURE_KEY {
+                return None;
+            }
+            if k == index {
+                // SAFETY: `i <= mask < self.entries.len()`.
+                return Some(unsafe { &mut self.entries.get_unchecked_mut(i).slot });
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) {
+        if self.occupied == 0 {
+            return;
+        }
+        let mask = self.entries.len() - 1;
+        let mut i = Self::fib_index(index, self.shift);
+        loop {
+            // SAFETY: `i <= mask < self.entries.len()`.
+            let k = unsafe { self.entries.get_unchecked(i).key };
+            if k == EMPTY_ENSURE_KEY {
+                return;
+            }
+            if k == index {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        let mut hole = i;
+        let mut curr = (hole + 1) & mask;
+        loop {
+            // SAFETY: `curr <= mask < self.entries.len()`.
+            let e = unsafe { *self.entries.get_unchecked(curr) };
+            if e.key == EMPTY_ENSURE_KEY {
+                break;
+            }
+            let home = Self::fib_index(e.key, self.shift);
+            if (hole.wrapping_sub(home) & mask) < (curr.wrapping_sub(home) & mask) {
+                // SAFETY: `hole <= mask < self.entries.len()`.
+                unsafe {
+                    *self.entries.get_unchecked_mut(hole) = e;
+                }
+                hole = curr;
+            }
+            curr = (curr + 1) & mask;
+        }
+        // SAFETY: `hole <= mask < self.entries.len()`.
+        unsafe {
+            *self.entries.get_unchecked_mut(hole) = EnsureMapEntry::default();
+        }
+        self.occupied -= 1;
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, index: usize, slot: EnsureFastSlot) {
+        if matches!(slot, EnsureFastSlot::Empty) {
+            self.remove(index);
+            return;
+        }
+        debug_assert!(index != EMPTY_ENSURE_KEY);
+        if self.entries.is_empty() || (self.occupied + 1) * 10 >= self.entries.len() * 7 {
+            self.grow();
+        }
+        let mask = self.entries.len() - 1;
+        let mut i = Self::fib_index(index, self.shift);
+        loop {
+            // SAFETY: `i <= mask < self.entries.len()`.
+            let e = unsafe { self.entries.get_unchecked_mut(i) };
+            if e.key == EMPTY_ENSURE_KEY {
+                *e = EnsureMapEntry { key: index, slot };
+                self.occupied += 1;
+                return;
+            }
+            if e.key == index {
+                e.slot = slot;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
 }
 
 pub(crate) enum RootRef<'a, B: GraphicsBackend> {
@@ -165,19 +362,12 @@ fn ensure_memo_mode() -> Option<bool> {
     })
 }
 
-/// Submissions a held segment's cached scan is trusted for with `BAREMETAL_BAKE_HELD_ONCE`.
-const HELD_ONCE_KEEP: u64 = 64;
-/// Submissions an entry's memo is trusted for: well inside [`super::HEAP_READ_KEEP`], which the
-/// full pass's stamp lasts for, so the entry's texture is not given up meanwhile.
-const MEMO_KEEP: u64 = 16;
-
 /// What the last full pass over one heap entry left, for `BAREMETAL_ENSURE_MEMO`: the title's
-/// record, the texture it showed with the version it was mirrored at (`None`: it names no
-/// texture), and the submission.
+/// record and the texture it showed with the version it was mirrored at (`None`: it names no
+/// texture). Invalidated on record, resource version, or mirror changes rather than submission age.
 pub(crate) struct EnsureMemo {
     record: [u8; 12],
     shown: Option<(usize, u64)>,
-    serial: u64,
 }
 
 /// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
@@ -283,10 +473,15 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
         let entry = start.checked_add(entry as usize)?;
         let record = host.entry_record(table, entry);
         if let Some(d) = deps {
-            d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&record))));
+            let dep_rec = dep_record(host, table, entry, record, None, None);
+            d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&dep_rec))));
+        }
+        if is_direct_guest(&record) {
+            let (address, size, is_cbv) = read_direct_guest_buf(host, table, entry, None)?;
+            return (!is_cbv || constant).then_some((address, size));
         }
         // Read in place (#13): `view_buffer` takes no lock of the view table.
-        match crate::descriptor::view_records().get(record).ok()? {
+        match crate::descriptor::view_records().used(record, table.start, entry as u64, "texture index source").ok()? {
             &View::Constant(address, size) if constant && address != 0 && size != 0 => Some((address, size)),
             view @ (View::Shader(..) | View::Placed(false, ..)) => host.view_buffer(view),
             _ => None,
@@ -325,30 +520,150 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
 }
 
 #[inline]
+fn is_direct_guest(record: &[u8; 12]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::descriptor::is_direct_guest_record(record)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = record;
+        false
+    }
+}
+
+/// Decodes a lock-free direct-guest 32-byte resource descriptor slot into `(addr, size, is_cbv)`
+/// via `descriptor::direct_guest_view` without acquiring the global view table lock.
+#[inline]
+fn read_direct_guest_buf<B: DescriptorBackend>(
+    host: &crate::native::host::NativeHost<B>,
+    heap: &NativeHeap<B>,
+    entry: usize,
+    readable: Option<bool>,
+) -> Option<(u64, u32, bool)> {
+    #[cfg(target_os = "macos")]
+    {
+        if heap.kind != HeapKind::Resource || entry >= heap.count {
+            return None;
+        }
+        let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
+        let handle = heap.start.checked_add(entry as u64 * step)?;
+        if handle == 0 {
+            return None;
+        }
+        let mut slot = [0u8; 32];
+        let is_readable = readable.unwrap_or_else(|| host.records_readable_heap(heap));
+        if is_readable {
+            let ptr = handle as *const u8;
+            // Pair Acquire fence between header and payload reads with Release fence in
+            // `descriptor::try_record_direct_guest_in` so ARM64 never observes a torn pair.
+            // SAFETY: `is_readable` guarantees the full 32-byte resource heap slot is mapped.
+            let head = unsafe { crate::native::host::read_volatile_16(ptr) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: bytes 16..32 lie in the same 32-byte resource descriptor slot.
+            let tail = unsafe { crate::native::host::read_volatile_16(ptr.add(16)) };
+            slot[..16].copy_from_slice(&head);
+            slot[16..].copy_from_slice(&tail);
+        } else if !crate::native::safe_read(handle as *const u8, &mut slot) {
+            return None;
+        }
+        let View::Constant(addr, size) = crate::descriptor::direct_guest_view(&slot)? else {
+            return None;
+        };
+        let dword3 = u32::from_le_bytes([slot[28], slot[29], slot[30], slot[31]]);
+        let is_cbv = dword3 == baremetal_backend::guest_descriptor::CONSTANT_DWORD3;
+        Some((addr, size, is_cbv))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (host, heap, entry, readable);
+        None
+    }
+}
+
+/// Returns the 12-byte fingerprint record hashed by `HeldDeps::records`. For lock-free
+/// direct-guest slots (which share the sentinel bytes 4..8; 8..12 hash the V#), substitutes the 4-byte FNV
+/// check word at bytes 12..16 into bytes 4..8 so in-place buffer view overwrites invalidate
+/// held scans. Non-direct-guest records are returned unchanged with no extra reads.
+#[inline]
+fn dep_record<B: DescriptorBackend>(
+    host: &crate::native::host::NativeHost<B>,
+    heap: &NativeHeap<B>,
+    entry: usize,
+    rec: [u8; 12],
+    head_check: Option<u32>,
+    readable: Option<bool>,
+) -> [u8; 12] {
+    if !is_direct_guest(&rec) {
+        return rec;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let check = if let Some(c) = head_check {
+            c
+        } else if heap.kind == HeapKind::Resource && entry < heap.count {
+            let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
+            if let Some(handle) = heap.start.checked_add(entry as u64 * step).filter(|&h| h != 0) {
+                let is_readable = readable.unwrap_or_else(|| host.records_readable_heap(heap));
+                if is_readable {
+                    // SAFETY: `is_readable` covers bytes 0..32 of the resource heap slot.
+                    u32::from_le(unsafe { ((handle + 12) as *const u32).read_volatile() })
+                } else {
+                    let mut b = [0u8; 4];
+                    if crate::native::safe_read((handle + 12) as *const u8, &mut b) {
+                        u32::from_le_bytes(b)
+                    } else {
+                        0
+                    }
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let c = check.to_le_bytes();
+        [rec[0], rec[1], rec[2], rec[3], c[0], c[1], c[2], c[3], rec[8], rec[9], rec[10], rec[11]]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (host, heap, entry, head_check, readable);
+        rec
+    }
+}
+
+#[inline]
 fn vvie_ticket(rec: &[u8; 12]) -> Option<u64> {
     (rec[0..4] == *b"vVIE").then(|| u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes")))
 }
 
 #[inline]
 unsafe fn load_vvie_head(handle: u64) -> Option<([u8; 12], u32)> {
-    // SAFETY: caller guarantees `handle..handle + 12` is a slot of a readable heap.
-    let rec = unsafe { crate::native::host::record_loaded(handle) };
-    if &rec[..4] != b"vVIE" {
+    // SAFETY: caller guarantees `handle..handle + 16` is mapped readable in the 32-byte slot.
+    let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+    if &head[..4] != b"vVIE" {
         return None;
     }
-    // SAFETY: caller guarantees `handle + 12..handle + 16` is mapped readable in the 32-byte slot.
-    let check = u32::from_le(unsafe { ((handle + 12) as *const u32).read_volatile() });
+    let rec: [u8; 12] = [
+        head[0], head[1], head[2], head[3], head[4], head[5],
+        head[6], head[7], head[8], head[9], head[10], head[11],
+    ];
+    let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
     Some((rec, check))
 }
 
 #[inline]
-unsafe fn decode_guest_buf(handle: u64, check: u32) -> Option<(u64, u64, bool)> {
+unsafe fn decode_guest_buf_body(handle: u64, record_id: &[u8], check: u32, fenced: bool) -> Option<(u64, u64, bool)> {
     if check == 0 {
         return None;
     }
+    if !fenced {
+        // Pair Acquire fence with Release fence in `descriptor::try_record_direct_guest_in`.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    }
     // SAFETY: caller guarantees `handle + 16..handle + 32` is mapped readable in the 32-byte resource slot.
-    let v = unsafe { ((handle + 16) as *const [u8; 16]).read_volatile() };
-    if check != baremetal_backend::guest_descriptor::check_word(&v) {
+    let v = unsafe { crate::native::host::read_volatile_16((handle + 16) as *const u8) };
+    if check != baremetal_backend::guest_descriptor::slot_check(record_id, &v) {
         return None;
     }
     let lo = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
@@ -368,6 +683,12 @@ unsafe fn decode_guest_buf(handle: u64, check: u32) -> Option<(u64, u64, bool)> 
     Some((addr, size, is_cbv))
 }
 
+#[inline]
+unsafe fn decode_guest_buf(handle: u64, record_id: &[u8], check: u32) -> Option<(u64, u64, bool)> {
+    // SAFETY: forwarded from caller.
+    unsafe { decode_guest_buf_body(handle, record_id, check, false) }
+}
+
 /// A decoded guest V# by slot address; the check word stands in for the V# bytes, so a hit
 /// skips the second 16-byte load and its checksum.
 type GuestBufCache = HashMap<u64, (u32, u64, u64, bool)>;
@@ -377,14 +698,14 @@ type GuestBufCache = HashMap<u64, (u32, u64, u64, bool)>;
 /// # Safety
 /// As [`decode_guest_buf`].
 #[inline]
-unsafe fn decode_guest_buf_cached(cache: &mut GuestBufCache, handle: u64, check: u32) -> Option<(u64, u64, bool)> {
+unsafe fn decode_guest_buf_cached(cache: &mut GuestBufCache, handle: u64, record_id: &[u8], check: u32) -> Option<(u64, u64, bool)> {
     if let Some(&(c, addr, size, cbv)) = cache.get(&handle)
         && c == check
     {
         return Some((addr, size, cbv));
     }
     // SAFETY: forwarded from the caller.
-    let (addr, size, cbv) = unsafe { decode_guest_buf(handle, check) }?;
+    let (addr, size, cbv) = unsafe { decode_guest_buf(handle, record_id, check) }?;
     cache.insert(handle, (check, addr, size, cbv));
     Some((addr, size, cbv))
 }
@@ -395,8 +716,7 @@ unsafe fn decode_guest_buf_cached(cache: &mut GuestBufCache, handle: u64, check:
 fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
     memory: &PoolTable,
-    maps: &[crate::native::addr::Mapping],
-    map_cache: &mut [(u64, u64, usize, usize, u64, u64); 4],
+    map_cache: &mut MapCache,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, RootRef<'a, B>)> + Clone,
     mut deps: Option<&mut HeldDeps<B>>,
@@ -429,15 +749,24 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             return cached.resolved;
         }
         let record = host.entry_record(table, entry);
-        let rec_hash = deps
-            .as_ref()
-            .map_or(HeldHash::default(), |d| d.hash_mode.records(std::slice::from_ref(&record)));
+        let rec_hash = deps.as_ref().map_or(HeldHash::default(), |d| {
+            let dep_rec = dep_record(host, table, entry, record, None, None);
+            d.hash_mode.records(std::slice::from_ref(&dep_rec))
+        });
         if let Some(d) = deps.as_mut()
             && seen_dep_records
                 .as_deref_mut()
                 .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
         {
             d.records.push((table.clone(), entry, entry + 1, rec_hash));
+        }
+        if is_direct_guest(&record) {
+            let resolved = read_direct_guest_buf(host, table, entry, None)
+                .and_then(|(address, size, is_cbv)| (!is_cbv || constant).then_some((address, size)));
+            if let Some(cache) = raw_view_cache.as_deref_mut() {
+                cache.insert((table.start, entry, constant), CachedRawView { resolved, rec_hash });
+            }
+            return resolved;
         }
         let Some(ticket) = vvie_ticket(&record) else {
             if let Some(cache) = raw_view_cache.as_deref_mut() {
@@ -460,7 +789,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             return res;
         }
         let views = crate::descriptor::view_records();
-        let Ok(view) = views.get(record) else {
+        let Ok(view) = views.used(record, table.start, entry as u64, "texture index source (cached)") else {
             if let Some(cache) = raw_view_cache.as_deref_mut() {
                 cache.insert((table.start, entry, constant), CachedRawView { resolved: None, rec_hash });
             }
@@ -503,9 +832,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 return None;
             }
             let address = address.checked_add(u64::from(at))?;
-            let (word, read) = if !maps.is_empty()
-                && let Some((_, ptr)) = resolve_linear(maps, map_cache, address, 4)
-            {
+            let (word, read) = if let Some((_, ptr)) = resolve_linear(memory, map_cache, address, 4) {
                 // SAFETY: `ptr..ptr+4` is linearly mapped in this pool for the duration of the scan.
                 (unsafe { ptr.cast::<[u8; 4]>().read_volatile() }, true)
             } else {
@@ -697,17 +1024,33 @@ fn hash_ptr_fast(ptr: *const u8, len: usize) -> HeldHash {
     let mut h2 = 0u64;
     let mut h3 = 0u64;
     let blocks = len / 32;
-    for i in 0..blocks {
-        // SAFETY: `ptr..ptr+len` is valid/mapped; `[u8; 8]` has alignment 1.
-        let p = unsafe { ptr.add(i * 32) };
-        let q0 = unsafe { p.cast::<[u8; 8]>().read_volatile() };
-        let q1 = unsafe { p.add(8).cast::<[u8; 8]>().read_volatile() };
-        let q2 = unsafe { p.add(16).cast::<[u8; 8]>().read_volatile() };
-        let q3 = unsafe { p.add(24).cast::<[u8; 8]>().read_volatile() };
-        h0 = fold(h0, u64::from_le_bytes(q0));
-        h1 = fold(h1, u64::from_le_bytes(q1));
-        h2 = fold(h2, u64::from_le_bytes(q2));
-        h3 = fold(h3, u64::from_le_bytes(q3));
+    if (ptr as usize) & 7 == 0 {
+        let p = ptr.cast::<u64>();
+        for i in 0..blocks {
+            // SAFETY: `ptr..ptr+len` is valid/mapped and 8-byte aligned.
+            let base = i * 4;
+            let q0 = unsafe { p.add(base).read_volatile() };
+            let q1 = unsafe { p.add(base + 1).read_volatile() };
+            let q2 = unsafe { p.add(base + 2).read_volatile() };
+            let q3 = unsafe { p.add(base + 3).read_volatile() };
+            h0 = fold(h0, u64::from_le(q0));
+            h1 = fold(h1, u64::from_le(q1));
+            h2 = fold(h2, u64::from_le(q2));
+            h3 = fold(h3, u64::from_le(q3));
+        }
+    } else {
+        for i in 0..blocks {
+            // SAFETY: `ptr..ptr+len` is valid/mapped; `[u8; 8]` has alignment 1.
+            let p = unsafe { ptr.add(i * 32) };
+            let q0 = unsafe { p.cast::<[u8; 8]>().read_volatile() };
+            let q1 = unsafe { p.add(8).cast::<[u8; 8]>().read_volatile() };
+            let q2 = unsafe { p.add(16).cast::<[u8; 8]>().read_volatile() };
+            let q3 = unsafe { p.add(24).cast::<[u8; 8]>().read_volatile() };
+            h0 = fold(h0, u64::from_le_bytes(q0));
+            h1 = fold(h1, u64::from_le_bytes(q1));
+            h2 = fold(h2, u64::from_le_bytes(q2));
+            h3 = fold(h3, u64::from_le_bytes(q3));
+        }
     }
     let mut h = fold(fold(h0, h1 ^ 0x9e37_79b9_7f4a_7c15), fold(h2, h3 ^ 0xc2b2_ae3d_27d4_eb4f));
     let mut off = blocks * 32;
@@ -738,6 +1081,7 @@ pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     records_hashed: HashMap<(u64, usize, usize), HeldHash>,
     scratch: Vec<u8>,
     readable_heaps: HashMap<u64, bool>,
+    reval_tlb: MapCache,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
@@ -748,6 +1092,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
             records_hashed: HashMap::default(),
             scratch: Vec::with_capacity(CBV_BYTES),
             readable_heaps: HashMap::default(),
+            reval_tlb: MapCache::default(),
         }
     }
 }
@@ -928,6 +1273,7 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
+    pool_gen: u64,
 }
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
@@ -942,7 +1288,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0 };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -991,38 +1337,18 @@ fn push_bit_index(idx: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>
     }
 }
 
+/// 4,096-entry direct-mapped lock-free software TLB backed by a delta-synced `FlatPageMap`
+/// (`PoolTlb`), replacing the 8-entry linear cache for zero-lock VA translation in bake scans.
+type MapCache = PoolTlb;
+
 #[inline]
 fn resolve_linear(
-    maps: &[crate::native::addr::Mapping],
-    cache: &mut [(u64, u64, usize, usize, u64, u64); 4],
+    memory: &PoolTable,
+    cache: &mut MapCache,
     addr: u64,
     len: u64,
 ) -> Option<(usize, *const u8)> {
-    if len == 0 {
-        return None;
-    }
-    for &(at, end, base, pool, offset, pool_len) in cache.iter() {
-        if addr >= at && addr < end && len <= end - addr {
-            let pool_off = offset + (addr - at);
-            if pool_off.saturating_add(len) <= pool_len {
-                return Some((pool, (base + pool_off as usize) as *const u8));
-            }
-        }
-    }
-    let idx = maps.partition_point(|m| m.at <= addr);
-    let m = maps.get(idx.checked_sub(1)?)?;
-    let rel = addr.checked_sub(m.at)?;
-    if len > m.len.saturating_sub(rel) {
-        return None;
-    }
-    let pool_off = m.offset.checked_add(rel)?;
-    if pool_off.checked_add(len)? > m.pool_len {
-        return None;
-    }
-    let entry = (m.at, m.at.saturating_add(m.len), m.base, m.pool, m.offset, m.pool_len);
-    cache.copy_within(0..3, 1);
-    cache[0] = entry;
-    Some((m.pool, (m.base + pool_off as usize) as *const u8))
+    cache.resolve_linear(memory, addr, len)
 }
 
 #[inline]
@@ -1046,12 +1372,33 @@ fn scan_ptr_words(ptr: *const u8, len: usize, count: usize, indices: &mut Vec<us
             let ones = vdupq_n_u32(1);
             let vlim = vdupq_n_u32(limit);
             let chunks = len / 32;
+            let aligned16 = (ptr as usize) & 15 == 0;
             for i in 0..chunks {
                 let base = i * 32;
-                let raw0 = ptr.add(base).cast::<[u8; 16]>().read_volatile();
-                let raw1 = ptr.add(base + 16).cast::<[u8; 16]>().read_volatile();
-                let v0 = vreinterpretq_u32_u8(std::mem::transmute::<[u8; 16], uint8x16_t>(raw0));
-                let v1 = vreinterpretq_u32_u8(std::mem::transmute::<[u8; 16], uint8x16_t>(raw1));
+                let (v0, v1, raw0, raw1) = if aligned16 {
+                    let q0 = ptr.add(base).cast::<uint8x16_t>().read_volatile();
+                    let q1 = ptr.add(base + 16).cast::<uint8x16_t>().read_volatile();
+                    (
+                        vreinterpretq_u32_u8(q0),
+                        vreinterpretq_u32_u8(q1),
+                        std::mem::transmute::<uint8x16_t, [u8; 16]>(q0),
+                        std::mem::transmute::<uint8x16_t, [u8; 16]>(q1),
+                    )
+                } else {
+                    let r0 = crate::native::host::read_volatile_16(ptr.add(base));
+                    let r1 = crate::native::host::read_volatile_16(ptr.add(base + 16));
+                    (
+                        vreinterpretq_u32_u8(std::mem::transmute::<[u8; 16], uint8x16_t>(r0)),
+                        vreinterpretq_u32_u8(std::mem::transmute::<[u8; 16], uint8x16_t>(r1)),
+                        r0,
+                        r1,
+                    )
+                };
+                // 32-byte zero-skip: constant buffers are mostly zero padding, and 0 is never a
+                // candidate index (`0u32.wrapping_sub(1) == u32::MAX >= limit`).
+                if vmaxvq_u32(vorrq_u32(v0, v1)) == 0 {
+                    continue;
+                }
                 let m0 = vcltq_u32(vsubq_u32(v0, ones), vlim);
                 let m1 = vcltq_u32(vsubq_u32(v1, ones), vlim);
                 if vmaxvq_u32(vorrq_u32(m0, m1)) != 0 {
@@ -1062,8 +1409,10 @@ fn scan_ptr_words(ptr: *const u8, len: usize, count: usize, indices: &mut Vec<us
                                 let idx = w as usize;
                                 let word = idx >> 6;
                                 let mask = 1u64 << (idx & 63);
-                                if (seen_bits[word] & mask) == 0 {
-                                    seen_bits[word] |= mask;
+                                // SAFETY: `w - 1 < limit < count` implies `word < count.div_ceil(64) <= seen_bits.len()`.
+                                let bits = seen_bits.get_unchecked_mut(word);
+                                if (*bits & mask) == 0 {
+                                    *bits |= mask;
                                     indices.push(idx);
                                 }
                             }
@@ -1202,15 +1551,31 @@ fn scan_ptr_words_and_fast_hash(
         unsafe {
             let ones = vdupq_n_u32(1);
             let vlim = vdupq_n_u32(limit);
+            let aligned16 = (ptr as usize) & 15 == 0;
             for i in 0..blocks {
                 let base = i * 32;
-                let raw0 = ptr.add(base).cast::<[u8; 16]>().read_volatile();
-                let raw1 = ptr.add(base + 16).cast::<[u8; 16]>().read_volatile();
-                h0 = fold(h0, u64::from_le_bytes(raw0[0..8].try_into().expect("8 bytes")));
-                h1 = fold(h1, u64::from_le_bytes(raw0[8..16].try_into().expect("8 bytes")));
-                h2 = fold(h2, u64::from_le_bytes(raw1[0..8].try_into().expect("8 bytes")));
-                h3 = fold(h3, u64::from_le_bytes(raw1[8..16].try_into().expect("8 bytes")));
-                if limit != 0 {
+                let (raw0, raw1) = if aligned16 {
+                    let q0 = ptr.add(base).cast::<uint8x16_t>().read_volatile();
+                    let q1 = ptr.add(base + 16).cast::<uint8x16_t>().read_volatile();
+                    (
+                        std::mem::transmute::<uint8x16_t, [u8; 16]>(q0),
+                        std::mem::transmute::<uint8x16_t, [u8; 16]>(q1),
+                    )
+                } else {
+                    (
+                        crate::native::host::read_volatile_16(ptr.add(base)),
+                        crate::native::host::read_volatile_16(ptr.add(base + 16)),
+                    )
+                };
+                let q0 = u64::from_le_bytes(raw0[0..8].try_into().expect("8 bytes"));
+                let q1 = u64::from_le_bytes(raw0[8..16].try_into().expect("8 bytes"));
+                let q2 = u64::from_le_bytes(raw1[0..8].try_into().expect("8 bytes"));
+                let q3 = u64::from_le_bytes(raw1[8..16].try_into().expect("8 bytes"));
+                h0 = fold(h0, q0);
+                h1 = fold(h1, q1);
+                h2 = fold(h2, q2);
+                h3 = fold(h3, q3);
+                if limit != 0 && (q0 | q1 | q2 | q3) != 0 {
                     let v0 = vreinterpretq_u32_u8(std::mem::transmute::<[u8; 16], uint8x16_t>(raw0));
                     let v1 = vreinterpretq_u32_u8(std::mem::transmute::<[u8; 16], uint8x16_t>(raw1));
                     let m0 = vcltq_u32(vsubq_u32(v0, ones), vlim);
@@ -1223,8 +1588,10 @@ fn scan_ptr_words_and_fast_hash(
                                     let idx = w as usize;
                                     let word = idx >> 6;
                                     let mask = 1u64 << (idx & 63);
-                                    if (seen_bits[word] & mask) == 0 {
-                                        seen_bits[word] |= mask;
+                                    // SAFETY: `w - 1 < limit < count` implies `word < count.div_ceil(64) <= seen_bits.len()`.
+                                    let bits = seen_bits.get_unchecked_mut(word);
+                                    if (*bits & mask) == 0 {
+                                        *bits |= mask;
                                         indices.push(idx);
                                     }
                                 }
@@ -1332,23 +1699,49 @@ fn scan_slice_words(bytes: &[u8], count: usize, indices: &mut Vec<usize>, seen_b
     if seen_bits.len() < need {
         seen_bits.resize(need, 0);
     }
-    for c in bytes.as_chunks::<4>().0 {
-        let w = u32::from_le_bytes(*c);
+    #[inline(always)]
+    fn push_word(w: u32, limit: u32, indices: &mut Vec<usize>, seen_bits: &mut [u64]) {
         if w.wrapping_sub(1) < limit {
             let idx = w as usize;
             let word = idx >> 6;
             let mask = 1u64 << (idx & 63);
-            if (seen_bits[word] & mask) == 0 {
-                seen_bits[word] |= mask;
+            // SAFETY: `w - 1 < limit < count` implies `word < count.div_ceil(64) <= seen_bits.len()`.
+            let bits = unsafe { seen_bits.get_unchecked_mut(word) };
+            if (*bits & mask) == 0 {
+                *bits |= mask;
                 indices.push(idx);
             }
         }
+    }
+    // 32-byte (4 x u64) zero-skip scan matching Challenge #3: constant buffers are mostly zero padding.
+    let (chunks32, rem) = bytes.as_chunks::<32>();
+    for chunk in chunks32 {
+        let q0 = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
+        let q1 = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
+        let q2 = u64::from_le_bytes(chunk[16..24].try_into().expect("8 bytes"));
+        let q3 = u64::from_le_bytes(chunk[24..32].try_into().expect("8 bytes"));
+        if (q0 | q1 | q2 | q3) == 0 {
+            continue;
+        }
+        push_word(q0 as u32, limit, indices, seen_bits);
+        push_word((q0 >> 32) as u32, limit, indices, seen_bits);
+        push_word(q1 as u32, limit, indices, seen_bits);
+        push_word((q1 >> 32) as u32, limit, indices, seen_bits);
+        push_word(q2 as u32, limit, indices, seen_bits);
+        push_word((q2 >> 32) as u32, limit, indices, seen_bits);
+        push_word(q3 as u32, limit, indices, seen_bits);
+        push_word((q3 >> 32) as u32, limit, indices, seen_bits);
+    }
+    for c in rem.as_chunks::<4>().0 {
+        push_word(u32::from_le_bytes(*c), limit, indices, seen_bits);
     }
 }
 
 /// What one kind of heap-indexing work named in a scan: the buffers, words, tables and indices
 /// seen, and the candidate indices by heap (its first entry's address).
 struct ScanPart<B: PresentBackend + DescriptorBackend> {
+    last_buffer: Option<(u64, u64, usize)>,
+    seen_buffers_inline: Vec<(u64, u64, usize)>,
     seen_buffers: HashSet<(u64, u64, usize)>,
     seen_texture_words: HashSet<(u64, u64)>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
@@ -1362,6 +1755,8 @@ struct ScanPart<B: PresentBackend + DescriptorBackend> {
 impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
     fn default() -> Self {
         Self {
+            last_buffer: None,
+            seen_buffers_inline: Vec::with_capacity(32),
             seen_buffers: HashSet::default(),
             seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
@@ -1375,7 +1770,11 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
 
 impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
     fn clear_reuse(&mut self) {
-        self.seen_buffers.clear();
+        self.last_buffer = None;
+        self.seen_buffers_inline.clear();
+        if !self.seen_buffers.is_empty() {
+            self.seen_buffers.clear();
+        }
         self.seen_texture_words.clear();
         self.seen_tables.clear();
         self.seen_fast_tables.clear();
@@ -1398,8 +1797,7 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
 
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
-    maps: Rc<[crate::native::addr::Mapping]>,
-    map_cache: [(u64, u64, usize, usize, u64, u64); 4],
+    map_cache: MapCache,
     buf: Vec<u8>,
     /// Scratch of a bound table's span: its records and the buffers they name.
     records: Vec<[u8; 12]>,
@@ -1443,22 +1841,13 @@ pub(crate) struct BufRec {
 
 impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     pub(crate) fn new(memory: std::sync::Arc<PoolTable>) -> Self {
-        Self::new_fast_with_maps(memory, false, Rc::from([]))
+        Self::new_fast(memory, false)
     }
 
     pub(crate) fn new_fast(memory: std::sync::Arc<PoolTable>, fast: bool) -> Self {
-        Self::new_fast_with_maps(memory, fast, Rc::from([]))
-    }
-
-    pub(crate) fn new_fast_with_maps(
-        memory: std::sync::Arc<PoolTable>,
-        fast: bool,
-        maps: Rc<[crate::native::addr::Mapping]>,
-    ) -> Self {
         Self {
             memory,
-            maps,
-            map_cache: [(0, 0, 0, 0, 0, 0); 4],
+            map_cache: MapCache::default(),
             buf: Vec::new(),
             records: Vec::new(),
             vvie_records: Vec::new(),
@@ -1482,18 +1871,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn clear_reuse(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
-        self.clear_reuse_with_maps(memory, fast, Rc::from([]));
-    }
-
-    pub(crate) fn clear_reuse_with_maps(
-        &mut self,
-        memory: std::sync::Arc<PoolTable>,
-        fast: bool,
-        maps: Rc<[crate::native::addr::Mapping]>,
-    ) {
         self.memory = memory;
-        self.maps = maps;
-        self.map_cache = [(0, 0, 0, 0, 0, 0); 4];
+        // Keep `self.map_cache` (`PoolTlb`) warm across submissions: `PoolTlb::sync` validates
+        // `pt_id` + `generation()` in one atomic load and delta-invalidates only changed 64 KiB pages.
         self.buf.clear();
         self.records.clear();
         self.vvie_records.clear();
@@ -1518,6 +1898,20 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.bufs = None;
         self.deps = None;
         self.since = None;
+    }
+
+    /// Lightweight reset when taking back a scratch scan that was already cleared on restore.
+    pub(crate) fn prepare_reused(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
+        self.memory = memory;
+        self.fast = fast;
+        let epoch = crate::resource::object_epoch();
+        if self.record_buf_cache_epoch != epoch || self.record_buf_cache.len() > 32_768 {
+            self.record_buf_cache.clear();
+            self.record_buf_cache_epoch = epoch;
+        }
+        if self.guest_buf_cache.len() > 32_768 {
+            self.guest_buf_cache.clear();
+        }
     }
 
     fn flush_counts(&mut self) {
@@ -1591,7 +1985,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
         let Self {
             memory,
-            maps,
             map_cache,
             buf,
             records,
@@ -1613,6 +2006,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             ..
         } = self;
         let ScanPart {
+            last_buffer,
+            seen_buffers_inline,
             seen_buffers,
             seen_texture_words,
             seen_tables,
@@ -1657,7 +2052,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     let Some((base, table_addr, table_size)) = resolve_texture_index_source(
                         &title.host,
                         memory,
-                        maps,
                         map_cache,
                         s,
                         roots.clone(),
@@ -1716,15 +2110,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 push_bit_index(index, &mut entry.1, seen_bits, count);
                             }
                         };
-                        if !maps.is_empty()
-                            && let Some((_, ptr)) = resolve_linear(maps, map_cache, first_addr, u64::from(span_len))
-                        {
+                        if let Some((_, ptr)) = resolve_linear(memory, map_cache, first_addr, u64::from(span_len)) {
                             read_span(ptr);
                             true
                         } else {
-                            memory
-                                .with_linear_mapping(first_addr, u64::from(span_len), |_, ptr, _| read_span(ptr))
-                                .is_some()
+                            false
                         }
                     } else {
                         false
@@ -1793,24 +2183,31 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                               max_len: usize,
                               fallback_256: bool,
                               src: &'static str| {
-            if addr == 0 || max_len == 0 || !seen_buffers.insert((heap_start, addr, max_len)) {
+            let key = (heap_start, addr, max_len);
+            if addr == 0 || max_len == 0 || *last_buffer == Some(key) {
                 return;
+            }
+            *last_buffer = Some(key);
+            if seen_buffers_inline.len() < 32 {
+                if seen_buffers_inline.contains(&key) {
+                    return;
+                }
+                seen_buffers_inline.push(key);
+            } else {
+                if seen_buffers.is_empty() {
+                    for &prev in seen_buffers_inline.iter() {
+                        seen_buffers.insert(prev);
+                    }
+                }
+                if !seen_buffers.insert(key) {
+                    return;
+                }
             }
             if fast && !probe_only {
                 *fast_bufs += 1;
                 if bufs.is_none() {
-                    if !maps.is_empty()
-                        && let Some((_, ptr)) = resolve_linear(maps, map_cache, addr, max_len as u64)
-                    {
+                    if let Some((_, ptr)) = resolve_linear(memory, map_cache, addr, max_len as u64) {
                         scan_ptr_words(ptr, max_len, count, indices, seen_bits);
-                        return;
-                    }
-                    let done = memory
-                        .with_linear_mapping(addr, max_len as u64, |_, ptr, _| {
-                            scan_ptr_words(ptr, max_len, count, indices, seen_bits);
-                        })
-                        .is_some();
-                    if done {
                         return;
                     }
                     let n = read_buffer(memory, buf, addr, max_len, fallback_256);
@@ -1818,9 +2215,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     return;
                 }
                 if hash_mode == HeldHashMode::Legacy || hash_mode == HeldHashMode::Fast {
-                    let rec = if !maps.is_empty()
-                        && let Some((pool, ptr)) = resolve_linear(maps, map_cache, addr, max_len as u64)
-                    {
+                    let rec = if let Some((pool, ptr)) = resolve_linear(memory, map_cache, addr, max_len as u64) {
                         let hash = if hash_mode == HeldHashMode::Fast {
                             scan_ptr_words_and_fast_hash(ptr, max_len, count, indices, seen_bits)
                         } else {
@@ -1828,15 +2223,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         };
                         Some(BufRec { addr, len: max_len, fallback: fallback_256, hash, src, pool: Some(pool) })
                     } else {
-                        memory
-                            .with_linear_mapping(addr, max_len as u64, |pool, ptr, _| {
-                                let hash = if hash_mode == HeldHashMode::Fast {
-                                    scan_ptr_words_and_fast_hash(ptr, max_len, count, indices, seen_bits)
-                                } else {
-                                    scan_ptr_words_and_legacy_hash(ptr, max_len, count, indices, seen_bits)
-                                };
-                                BufRec { addr, len: max_len, fallback: fallback_256, hash, src, pool: Some(pool.id) }
-                            })
+                        None
                     };
                     if let Some(rec) = rec {
                         if let Some(bufs) = bufs.as_mut() {
@@ -1949,26 +2336,27 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     for e in at..end {
                                         let handle = th.start + e as u64 * step;
                                         // SAFETY: `readable` came from `records_readable` over the whole heap.
-                                        let head = unsafe { (handle as *const [u8; 16]).read_volatile() };
+                                        let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
                                         let rec: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                                        let check = u32::from_le_bytes(head[12..16].try_into().expect("4 bytes"));
+                                        let dep_rec = dep_record(host, th, e, rec, Some(check), Some(true));
                                         if fold_fp {
-                                            fp_val = fold_record(fp_val, &rec);
+                                            fp_val = fold_record(fp_val, &dep_rec);
                                         }
                                         rec_hash = match d.hash_mode {
-                                            HeldHashMode::Legacy => HeldHash::new(fold_record(rec_hash.used, &rec)),
-                                            HeldHashMode::Wide => HeldHash::new(fold_record_wide(rec_hash.used, &rec)),
-                                            HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &rec)),
-                                            HeldHashMode::Verify => fold_record_verify(rec_hash, &rec),
+                                            HeldHashMode::Legacy => HeldHash::new(fold_record(rec_hash.used, &dep_rec)),
+                                            HeldHashMode::Wide => HeldHash::new(fold_record_wide(rec_hash.used, &dep_rec)),
+                                            HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &dep_rec)),
+                                            HeldHashMode::Verify => fold_record_verify(rec_hash, &dep_rec),
                                         };
                                         if &rec[..4] != b"vVIE" {
                                             continue;
                                         }
                                         if guest_on {
-                                            let check = u32::from_le_bytes(head[12..16].try_into().expect("4 bytes"));
                                             if check != 0
                                                 && let Some((addr, size, is_cbv)) =
                                                     // SAFETY: `readable` covers the whole 32-byte slot.
-                                                    unsafe { decode_guest_buf_cached(guest_buf_cache, handle, check) }
+                                                    unsafe { decode_guest_buf_cached(guest_buf_cache, handle, &rec[4..12], check) }
                                             {
                                                 if addr != 0 && size != 0 {
                                                     if is_cbv {
@@ -1986,6 +2374,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 continue;
                                             }
                                         }
+                                        if is_direct_guest(&rec) {
+                                            if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(true)) {
+                                                if is_cbv {
+                                                    cached_push(e - at, CachedViewBuf::Constant(addr, size));
+                                                } else if (size as usize) <= SBUF_BYTES {
+                                                    cached_push(e - at, CachedViewBuf::Buffer { addr, size, srv: true });
+                                                }
+                                            }
+                                            continue;
+                                        }
                                         let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
                                         if let Some(&cached) = record_buf_cache.get(&ticket) {
                                             cached_push(e - at, cached);
@@ -1996,16 +2394,25 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 } else {
                                     for e in at..end {
                                         let rec = crate::native::host::record_at(th.start + e as u64 * step);
+                                        let dep_rec = dep_record(host, th, e, rec, None, Some(false));
                                         if fold_fp {
-                                            fp_val = fold_record(fp_val, &rec);
+                                            fp_val = fold_record(fp_val, &dep_rec);
                                         }
                                         rec_hash = match d.hash_mode {
-                                            HeldHashMode::Legacy => HeldHash::new(fold_record(rec_hash.used, &rec)),
-                                            HeldHashMode::Wide => HeldHash::new(fold_record_wide(rec_hash.used, &rec)),
-                                            HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &rec)),
-                                            HeldHashMode::Verify => fold_record_verify(rec_hash, &rec),
+                                            HeldHashMode::Legacy => HeldHash::new(fold_record(rec_hash.used, &dep_rec)),
+                                            HeldHashMode::Wide => HeldHash::new(fold_record_wide(rec_hash.used, &dep_rec)),
+                                            HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &dep_rec)),
+                                            HeldHashMode::Verify => fold_record_verify(rec_hash, &dep_rec),
                                         };
-                                        if let Some(ticket) = vvie_ticket(&rec) {
+                                        if is_direct_guest(&rec) {
+                                            if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(false)) {
+                                                if is_cbv {
+                                                    cached_push(e - at, CachedViewBuf::Constant(addr, size));
+                                                } else if (size as usize) <= SBUF_BYTES {
+                                                    cached_push(e - at, CachedViewBuf::Buffer { addr, size, srv: true });
+                                                }
+                                            }
+                                        } else if let Some(ticket) = vvie_ticket(&rec) {
                                             if let Some(&cached) = record_buf_cache.get(&ticket) {
                                                 cached_push(e - at, cached);
                                             } else {
@@ -2021,41 +2428,102 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     d.records.push((th.clone(), at, end, rec_hash));
                                 }
                             } else if readable {
-                                for e in at..end {
-                                    if skip(e) {
-                                        continue;
+                                // 2-pass tiled hoisted-fence scan for direct-guest table slots:
+                                // reads all 16-byte headers first, serving `guest_buf_cache` hits
+                                // directly in Pass 1 (zero fence, single hash probe) and issuing
+                                // at most ONE ARM64 `fence(Acquire)` per 64-slot tile on misses.
+                                const SCAN_TILE: usize = 64;
+                                let mut heads = [const { std::mem::MaybeUninit::<(usize, [u8; 12], u32)>::uninit() }; SCAN_TILE];
+                                let mut cursor = at;
+                                while cursor < end {
+                                    let tile_end = (cursor + SCAN_TILE).min(end);
+                                    let mut n_vvie = 0usize;
+                                    let mut any_guest_miss = false;
+                                    for e in cursor..tile_end {
+                                        if skip(e) {
+                                            continue;
+                                        }
+                                        let handle = th.start + e as u64 * step;
+                                        // SAFETY: `readable` came from `records_readable` over the whole heap.
+                                        let Some((rec, check)) = (unsafe { load_vvie_head(handle) }) else {
+                                            continue;
+                                        };
+                                        if guest_on && check != 0 {
+                                            if let Some(&(c, addr, size, is_cbv)) = guest_buf_cache.get(&handle)
+                                                && c == check
+                                            {
+                                                if addr != 0 && size != 0 {
+                                                    if is_cbv {
+                                                        cached_push(
+                                                            e - at,
+                                                            CachedViewBuf::Constant(addr, size.min(CBV_BYTES as u64) as u32),
+                                                        );
+                                                    } else if size <= SBUF_BYTES as u64 {
+                                                        cached_push(
+                                                            e - at,
+                                                            CachedViewBuf::Buffer { addr, size: size as u32, srv: true },
+                                                        );
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            any_guest_miss = true;
+                                        } else if is_direct_guest(&rec) {
+                                            any_guest_miss = true;
+                                        }
+                                        // SAFETY: `n_vvie < tile_end - cursor <= SCAN_TILE`.
+                                        unsafe { heads.get_unchecked_mut(n_vvie).write((e, rec, check)); }
+                                        n_vvie += 1;
                                     }
-                                    let handle = th.start + e as u64 * step;
-                                    // SAFETY: `readable` came from `records_readable` over the whole heap.
-                                    let Some((rec, check)) = (unsafe { load_vvie_head(handle) }) else {
-                                        continue;
-                                    };
-                                    if guest_on && check != 0
-                                        && let Some((addr, size, is_cbv)) =
-                                            // SAFETY: `readable` covers the whole 32-byte slot.
-                                            unsafe { decode_guest_buf_cached(guest_buf_cache, handle, check) }
-                                    {
-                                        if addr != 0 && size != 0 {
-                                            if is_cbv {
-                                                cached_push(
-                                                    e - at,
-                                                    CachedViewBuf::Constant(addr, size.min(CBV_BYTES as u64) as u32),
-                                                );
-                                            } else if size <= SBUF_BYTES as u64 {
-                                                cached_push(
-                                                    e - at,
-                                                    CachedViewBuf::Buffer { addr, size: size as u32, srv: true },
-                                                );
+                                    if n_vvie != 0 {
+                                        if any_guest_miss {
+                                            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                                        }
+                                        for slot_i in 0..n_vvie {
+                                            // SAFETY: Pass 1 initialized `heads[0..n_vvie]`.
+                                            let (e, rec, check) = unsafe { heads.get_unchecked(slot_i).assume_init() };
+                                            let handle = th.start + e as u64 * step;
+                                            if guest_on
+                                                && check != 0
+                                                && let Some((addr, size, is_cbv)) =
+                                                    // SAFETY: `readable` covers the 32-byte slot and tile fence ran on miss.
+                                                    unsafe { decode_guest_buf_body(handle, &rec[4..12], check, true) }
+                                            {
+                                                guest_buf_cache.insert(handle, (check, addr, size, is_cbv));
+                                                if addr != 0 && size != 0 {
+                                                    if is_cbv {
+                                                        cached_push(
+                                                            e - at,
+                                                            CachedViewBuf::Constant(addr, size.min(CBV_BYTES as u64) as u32),
+                                                        );
+                                                    } else if size <= SBUF_BYTES as u64 {
+                                                        cached_push(
+                                                            e - at,
+                                                            CachedViewBuf::Buffer { addr, size: size as u32, srv: true },
+                                                        );
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            if is_direct_guest(&rec) {
+                                                if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(true)) {
+                                                    if is_cbv {
+                                                        cached_push(e - at, CachedViewBuf::Constant(addr, size));
+                                                    } else if (size as usize) <= SBUF_BYTES {
+                                                        cached_push(e - at, CachedViewBuf::Buffer { addr, size, srv: true });
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
+                                            if let Some(&cached) = record_buf_cache.get(&ticket) {
+                                                cached_push(e - at, cached);
+                                            } else {
+                                                vvie_records.push((e - at, rec));
                                             }
                                         }
-                                        continue;
                                     }
-                                    let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
-                                    if let Some(&cached) = record_buf_cache.get(&ticket) {
-                                        cached_push(e - at, cached);
-                                    } else {
-                                        vvie_records.push((e - at, rec));
-                                    }
+                                    cursor = tile_end;
                                 }
                             } else {
                                 for e in at..end {
@@ -2063,7 +2531,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         continue;
                                     }
                                     let rec = crate::native::host::record_at(th.start + e as u64 * step);
-                                    if let Some(ticket) = vvie_ticket(&rec) {
+                                    if is_direct_guest(&rec) {
+                                        if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(false)) {
+                                            if is_cbv {
+                                                cached_push(e - at, CachedViewBuf::Constant(addr, size));
+                                            } else if (size as usize) <= SBUF_BYTES {
+                                                cached_push(e - at, CachedViewBuf::Buffer { addr, size, srv: true });
+                                            }
+                                        }
+                                    } else if let Some(ticket) = vvie_ticket(&rec) {
                                         if let Some(&cached) = record_buf_cache.get(&ticket) {
                                             cached_push(e - at, cached);
                                         } else {
@@ -2103,6 +2579,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             }
                         } else {
                             let mut any_vvie = !fast;
+                            let mut any_direct = false;
                             if fast {
                                 let readable = host.records_readable_heap(th);
                                 let step = crate::native::host::NativeHost::<B>::step_bytes(th.kind);
@@ -2111,42 +2588,82 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         // SAFETY: `readable` came from `records_readable` over the whole heap.
                                         let rec = unsafe { crate::native::host::record_loaded(th.start + e as u64 * step) };
                                         any_vvie |= &rec[..4] == b"vVIE";
+                                        any_direct |= is_direct_guest(&rec);
                                         records.push(rec);
                                     }
                                 } else {
                                     for e in at..end {
                                         let rec = crate::native::host::record_at(th.start + e as u64 * step);
                                         any_vvie |= &rec[..4] == b"vVIE";
+                                        any_direct |= is_direct_guest(&rec);
                                         records.push(rec);
                                     }
                                 }
                             } else {
-                                records.extend((at..end).map(|e| host.entry_record(th, e)));
+                                records.extend((at..end).map(|e| {
+                                    let rec = host.entry_record(th, e);
+                                    any_direct |= is_direct_guest(&rec);
+                                    rec
+                                }));
                             }
+                            let dep_records_for_hash = |records: &[[u8; 12]], any_direct: bool| {
+                                if !any_direct {
+                                    None
+                                } else {
+                                    Some(
+                                        records
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(k, &rec)| dep_record(host, th, at + k, rec, None, None))
+                                            .collect::<Vec<_>>(),
+                                    )
+                                }
+                            };
+                            let dep_override = dep_records_for_hash(records, any_direct);
+                            let hash_slice = dep_override.as_deref().unwrap_or(records);
                             // Held-once uses the dependencies below. The age probe uses this fingerprint.
                             if hash_mode == HeldHashMode::Legacy && (probe_only || has_bufs || !fast) {
-                                fp.set(records.iter().fold(fp.get(), fold_record));
+                                fp.set(hash_slice.iter().fold(fp.get(), fold_record));
                             }
                             if let Some(d) = deps.as_mut()
                                 && seen_dep_records.insert((th.start, at, end))
                             {
-                                d.records.push((th.clone(), at, end, d.hash_mode.records(records)));
+                                d.records.push((th.clone(), at, end, d.hash_mode.records(hash_slice)));
                             }
                             if any_vvie {
-                                let views = crate::descriptor::view_records();
+                                let mut need_views = false;
                                 for (k, rec) in records.iter().enumerate() {
                                     if fast && &rec[..4] != b"vVIE" {
                                         continue;
                                     }
-                                    let Ok(view) = views.get(*rec) else { continue };
-                                    match view {
-                                        View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
-                                            found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
+                                    if is_direct_guest(rec) {
+                                        if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, at + k, None) {
+                                            if is_cbv {
+                                                found.push(TableSource::Constant(addr, (size as usize).min(CBV_BYTES)));
+                                            } else if is_sbuf_offset(b, slot, k, sbuf_mask) && (size as usize) <= SBUF_BYTES {
+                                                found.push(TableSource::ParametersBuf(addr, size));
+                                            }
                                         }
-                                        _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
-                                            found.push(TableSource::Parameters(view.clone()));
+                                    } else {
+                                        need_views = true;
+                                    }
+                                }
+                                if need_views {
+                                    let views = crate::descriptor::view_records();
+                                    for (k, rec) in records.iter().enumerate() {
+                                        if (fast && &rec[..4] != b"vVIE") || is_direct_guest(rec) {
+                                            continue;
                                         }
-                                        _ => {}
+                                        let Ok(view) = views.get(*rec) else { continue };
+                                        match view {
+                                            View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
+                                                found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
+                                            }
+                                            _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
+                                                found.push(TableSource::Parameters(view.clone()));
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
                             }
@@ -2207,8 +2724,14 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             parts.iter().flat_map(|p| p.by_heap.values()).flat_map(|e| e.1.iter().copied()).collect();
         indices.sort_unstable();
         indices.dedup();
-        let mut buffers: Vec<(u64, usize)> =
-            parts.iter().flat_map(|p| &p.seen_buffers).map(|&(_, a, n)| (a, n)).collect();
+        let mut buffers: Vec<(u64, usize)> = Vec::new();
+        for p in parts {
+            if p.seen_buffers.is_empty() {
+                buffers.extend(p.seen_buffers_inline.iter().map(|&(_, a, n)| (a, n)));
+            } else {
+                buffers.extend(p.seen_buffers.iter().map(|&(_, a, n)| (a, n)));
+            }
+        }
         buffers.sort_unstable();
         buffers.dedup();
         (indices, buffers)
@@ -2315,18 +2838,297 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             }
         }
     }
+
+    /// Feeds pre-deduplicated bindless hints collected during command-list recording directly into
+    /// this scan without re-walking every draw/dispatch command at submission time.
+    #[allow(dead_code)]
+    pub(crate) fn visit_hints(&mut self, title: &Title<B>, hints: &BindlessHints<B>) {
+        if hints.is_empty() {
+            return;
+        }
+        if self.since.is_none() {
+            self.since = Some(std::time::Instant::now());
+            title.host.begin_mirror_scope();
+        }
+        let Self {
+            memory,
+            map_cache,
+            buf,
+            records,
+            vvie_records,
+            record_buf_cache,
+            draws,
+            dispatches,
+            fast,
+            ..
+        } = self;
+        let fast = *fast;
+        let scan_cbv = |part: &mut ScanPart<B>,
+                        heap: &Rc<NativeHeap<B>>,
+                        addr: u64,
+                        max_len: usize,
+                        buf: &mut Vec<u8>,
+                        map_cache: &mut MapCache| {
+            let key = (heap.start, addr, max_len);
+            if addr == 0 || max_len == 0 || part.last_buffer == Some(key) {
+                return;
+            }
+            part.last_buffer = Some(key);
+            if part.seen_buffers_inline.len() < 32 {
+                if part.seen_buffers_inline.contains(&key) {
+                    return;
+                }
+                part.seen_buffers_inline.push(key);
+            } else {
+                if part.seen_buffers.is_empty() {
+                    for &prev in &part.seen_buffers_inline {
+                        part.seen_buffers.insert(prev);
+                    }
+                }
+                if !part.seen_buffers.insert(key) {
+                    return;
+                }
+            }
+            let entry = part
+                .by_heap
+                .entry(heap.start)
+                .or_insert_with(|| (heap.clone(), Vec::new(), Rc::from("hints"), 0));
+            entry.3 += 1;
+            let count = heap.count;
+            let bits = part.seen_bits_by_heap.entry(heap.start).or_default();
+            if fast {
+                let need = count.div_ceil(64);
+                if bits.len() < need {
+                    bits.resize(need, 0);
+                }
+                if let Some((_, ptr)) = resolve_linear(memory, map_cache, addr, max_len as u64) {
+                    scan_ptr_words(ptr, max_len, count, &mut entry.1, bits);
+                    return;
+                }
+                let n = read_buffer(memory, buf, addr, max_len, true);
+                if n > 0 {
+                    scan_slice_words(&buf[..n], count, &mut entry.1, bits);
+                }
+            } else {
+                let n = read_buffer(memory, buf, addr, max_len, true);
+                for &chunk in buf[..n].as_chunks::<4>().0 {
+                    let idx = u32::from_le_bytes(chunk) as usize;
+                    if idx < count && part.seen_indices.insert((heap.start, idx)) {
+                        entry.1.push(idx);
+                    }
+                }
+            }
+        };
+
+        for (heap, idx, work) in &hints.indices {
+            if *idx >= heap.count {
+                continue;
+            }
+            let part = if *work == Work::Draws { &mut *draws } else { &mut *dispatches };
+            let entry = part
+                .by_heap
+                .entry(heap.start)
+                .or_insert_with(|| (heap.clone(), Vec::new(), Rc::from("hints"), 0));
+            entry.3 += 1;
+            if fast {
+                let bits = part.seen_bits_by_heap.entry(heap.start).or_default();
+                let need = heap.count.div_ceil(64);
+                if bits.len() < need {
+                    bits.resize(need, 0);
+                }
+                push_bit_index(*idx, &mut entry.1, bits, heap.count);
+            } else if part.seen_indices.insert((heap.start, *idx)) {
+                entry.1.push(*idx);
+            }
+        }
+
+        for &(ref heap, addr, max_len, work) in &hints.cbv_addrs {
+            let part = if work == Work::Draws { &mut *draws } else { &mut *dispatches };
+            scan_cbv(part, heap, addr, max_len, buf, map_cache);
+        }
+
+        for &(ref heap, ref table_heap, start, len, work) in &hints.table_ranges {
+            let end = start.saturating_add(len).min(table_heap.count);
+            if start >= end {
+                continue;
+            }
+            let part = if work == Work::Draws { &mut *draws } else { &mut *dispatches };
+            if !part.seen_tables.insert((heap.start, table_heap.start, start, end, 0)) {
+                continue;
+            }
+            records.clear();
+            vvie_records.clear();
+            let readable = title.host.records_readable_heap(table_heap);
+            let step = crate::native::host::NativeHost::<B>::step_bytes(table_heap.kind);
+            for slot in start..end {
+                let rec = if readable {
+                    // SAFETY: `readable` came from `records_readable_heap` over `0..table_heap.count` and `slot < end <= table_heap.count`.
+                    unsafe { crate::native::host::record_loaded(table_heap.start + slot as u64 * step) }
+                } else {
+                    title.host.entry_record(table_heap, slot)
+                };
+                if &rec[..4] == b"vVIE" {
+                    vvie_records.push((slot, rec));
+                }
+            }
+            if vvie_records.is_empty() {
+                continue;
+            }
+            let mut to_scan: Vec<(u64, usize)> = Vec::new();
+            let mut misses: Vec<[u8; 12]> = Vec::new();
+            for &(slot, rec) in vvie_records.iter() {
+                if is_direct_guest(&rec) {
+                    if let Some((addr, size, is_cbv)) = read_direct_guest_buf(&title.host, table_heap, slot, Some(readable)) {
+                        if is_cbv {
+                            to_scan.push((addr, (size as usize).min(CBV_BYTES)));
+                        } else if (size as usize) <= SBUF_BYTES {
+                            to_scan.push((addr, size as usize));
+                        }
+                    }
+                    continue;
+                }
+                if let Some(ticket) = vvie_ticket(&rec)
+                    && let Some(&cached) = record_buf_cache.get(&ticket)
+                {
+                    match cached {
+                        CachedViewBuf::Constant(cb_addr, cb_size) => {
+                            to_scan.push((cb_addr, (cb_size as usize).min(CBV_BYTES)));
+                        }
+                        CachedViewBuf::Buffer { addr, size, srv: true } if (size as usize) <= SBUF_BYTES => {
+                            to_scan.push((addr, size as usize));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    misses.push(rec);
+                }
+            }
+            if !misses.is_empty() {
+                let views = crate::descriptor::view_records();
+                let resources = title.host.resources_borrow();
+                for rec in misses {
+                    let Ok(view) = views.get(rec) else { continue };
+                    let cached = match view {
+                        View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
+                            to_scan.push((*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
+                            CachedViewBuf::Constant(*cb_addr, *cb_size)
+                        }
+                        _ => {
+                            let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
+                            match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
+                                Some((sb_addr, sb_size)) => {
+                                    if srv && (sb_size as usize) <= SBUF_BYTES {
+                                        to_scan.push((sb_addr, sb_size as usize));
+                                    }
+                                    CachedViewBuf::Buffer { addr: sb_addr, size: sb_size, srv }
+                                }
+                                None => CachedViewBuf::Neither,
+                            }
+                        }
+                    };
+                    if let Some(ticket) = vvie_ticket(&rec) {
+                        record_buf_cache.insert(ticket, cached);
+                    }
+                }
+            }
+            for (addr, max_len) in to_scan {
+                scan_cbv(part, heap, addr, max_len, buf, map_cache);
+            }
+        }
+    }
+}
+
+type TableRangeHint<B> = (Rc<NativeHeap<B>>, Rc<NativeHeap<B>>, usize, usize, Work);
+
+/// Pre-deduplicated bindless sources collected at command-list recording time so submission sync
+/// can feed `(cbv_addr, max_bytes)` and `(table_heap, range)` hints directly into [`HeapDrawScan`]
+/// without re-walking every draw/dispatch command.
+#[allow(dead_code)]
+pub(crate) struct BindlessHints<B: GraphicsBackend> {
+    cbv_addrs: Vec<(Rc<NativeHeap<B>>, u64, usize, Work)>,
+    table_ranges: Vec<TableRangeHint<B>>,
+    indices: Vec<(Rc<NativeHeap<B>>, usize, Work)>,
+    seen_cbvs: HashSet<(u64, u64, usize, bool)>,
+    seen_tables: HashSet<(u64, u64, usize, usize, bool)>,
+    seen_indices: HashSet<(u64, usize, bool)>,
+}
+
+impl<B: GraphicsBackend> Default for BindlessHints<B> {
+    fn default() -> Self {
+        Self {
+            cbv_addrs: Vec::new(),
+            table_ranges: Vec::new(),
+            indices: Vec::new(),
+            seen_cbvs: HashSet::default(),
+            seen_tables: HashSet::default(),
+            seen_indices: HashSet::default(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<B: GraphicsBackend> BindlessHints<B> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cbv_addrs.is_empty() && self.table_ranges.is_empty() && self.indices.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.cbv_addrs.clear();
+        self.table_ranges.clear();
+        self.indices.clear();
+        self.seen_cbvs.clear();
+        self.seen_tables.clear();
+        self.seen_indices.clear();
+    }
+
+    pub(crate) fn push_cbv(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        addr: u64,
+        max_bytes: usize,
+        work: Work,
+    ) {
+        let len = max_bytes.min(CBV_BYTES);
+        if addr != 0 && len != 0 && self.seen_cbvs.insert((heap.start, addr, len, work == Work::Dispatches)) {
+            self.cbv_addrs.push((heap.clone(), addr, len, work));
+        }
+    }
+
+    pub(crate) fn push_table_range(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        table_heap: &Rc<NativeHeap<B>>,
+        start: usize,
+        count: usize,
+        work: Work,
+    ) {
+        if count != 0
+            && self
+                .seen_tables
+                .insert((heap.start, table_heap.start, start, count, work == Work::Dispatches))
+        {
+            self.table_ranges.push((heap.clone(), table_heap.clone(), start, count, work));
+        }
+    }
+
+    pub(crate) fn push_index(&mut self, heap: &Rc<NativeHeap<B>>, index: usize, work: Work) {
+        if index < heap.count
+            && self.seen_indices.insert((heap.start, index, work == Work::Dispatches))
+        {
+            self.indices.push((heap.clone(), index, work));
+        }
+    }
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn take_bake_scan_scratch(&mut self, fast: bool) -> HeapDrawScan<B> {
         let memory = self.host.memory();
-        let maps = if fast { self.host.mapping_list().1 } else { Rc::from([]) };
         match self.bake_scan_scratch.take() {
             Some(mut s) => {
-                s.clear_reuse_with_maps(memory, fast, maps);
+                s.prepare_reused(memory, fast);
                 s
             }
-            None => HeapDrawScan::new_fast_with_maps(memory, fast, maps),
+            None => HeapDrawScan::new_fast(memory, fast),
         }
     }
 
@@ -2393,11 +3195,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let _list_scan = ft::Timer::new(Metric::SyncNamedListScan);
             if fast_mode == FastMode::Verify {
                 let collected: Vec<&NativeList<B>> = lists.collect();
-                let mut fast_scan = HeapDrawScan::new_fast_with_maps(
-                    self.host.memory(),
-                    true,
-                    self.host.mapping_list().1,
-                );
+                let mut fast_scan = HeapDrawScan::new_fast(self.host.memory(), true);
                 for &list in &collected {
                     scan.visit_native_list(self, list);
                     fast_scan.visit_native_list(self, list);
@@ -2432,6 +3230,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.finish_heap_draw_scan(scan);
     }
 
+    /// Submission-sync pass accepting pre-deduplicated recording-time [`BindlessHints`] so callers
+    /// that track `(cbv_addr, table_range)` sets during recording avoid re-walking draws at submit.
+    #[allow(dead_code)]
+    pub(crate) fn keep_heap_draw_sources_with_hints(&mut self, hints: &BindlessHints<B>) {
+        if !super::switch::on(super::switch::BAKE_SOURCES) {
+            return;
+        }
+        let mut scan = self.take_bake_scan_scratch(scan_fast_mode() == FastMode::On);
+        {
+            let _list_scan = ft::Timer::new(Metric::SyncNamedListScan);
+            scan.visit_hints(self, hints);
+        }
+        self.scan_held(&mut scan);
+        self.finish_heap_draw_scan(scan);
+    }
+
     /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE=N` a segment scanned
     /// within the last `N` submissions is not read again (its constant buffers are what the scan
     /// reads, and the title does not rewrite those while the GPU still has the list); the heap
@@ -2443,7 +3257,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// [`Self::scan_held`] in the given modes. `BAREMETAL_BAKE_HELD_ONCE` keeps a segment's
-    /// result for up to [`HELD_ONCE_KEEP`] submissions while its dependencies match.
+    /// result across submissions until `pool_gen`, the segment, or its dependencies change.
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
@@ -2452,7 +3266,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         rs.held.extend(self.held.segments().cloned());
         let probe = once.is_none();
         let hash_mode = if probe { HeldHashMode::Legacy } else { hash_mode };
-        let Some((age, verify)) = once.map(|verify| (HELD_ONCE_KEEP - 1, verify)).or(age) else {
+        let Some((age, verify)) = once.map(|verify| (u64::MAX, verify)).or(age) else {
             for list in &rs.held {
                 scan.visit_native_list(self, list);
             }
@@ -2461,10 +3275,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         };
         let serial = self.sync_serial;
+        let pool_gen = self.host.memory().generation();
         let mut cache = std::mem::take(&mut self.held_scanned);
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
-        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps } = &mut rs;
+        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb } = &mut rs;
         hashed.clear();
         records_hashed.clear();
         readable_heaps.clear();
@@ -2477,12 +3292,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .held_scan_scratch
             .take()
             .unwrap_or_else(|| HeapDrawScan::new_fast(self.host.memory(), false));
-        let sub_fast = scan_fast_mode() == FastMode::On;
-        let sub_maps = if sub_fast { self.host.mapping_list().1 } else { Rc::from([]) };
+        let sub_fast = scan.fast;
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
-        sub.clear_reuse_with_maps(self.host.memory(), sub_fast, sub_maps.clone());
-        let mut reval_map_cache = [(0u64, 0u64, 0usize, 0usize, 0u64, 0u64); 4];
+        sub.clear_reuse(self.host.memory(), sub_fast);
         for (n, list) in held.iter().enumerate() {
             if !list.has_heap_work() {
                 continue;
@@ -2500,8 +3313,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 twice_missed += d;
             }
             let key = Rc::as_ptr(list) as usize;
-            // Kept only while its table records and buffer bytes still hash as they did.
-            let hit = match cache.get(&key).filter(|e| e.6.hash_mode == hash_mode && serial.saturating_sub(e.1) <= age) {
+            // Kept only while `pool_gen`, table records, and buffer bytes still match.
+            let hit = match cache.get(&key).filter(|e| {
+                e.6.hash_mode == hash_mode
+                    && e.6.pool_gen == pool_gen
+                    && serial.saturating_sub(e.1) <= age
+            }) {
                 Some(e) if !probe => {
                     if self.held_unchanged(
                         &e.4,
@@ -2510,8 +3327,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         records_hashed,
                         scratch,
                         sub_fast,
-                        &sub_maps,
-                        &mut reval_map_cache,
+                        reval_tlb,
                         readable_heaps,
                     ) {
                         revalidated += 1;
@@ -2522,7 +3338,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                 }
                 Some(e) => (self.probe_fp(list) == e.3).then_some(&e.2),
-                None => None,
+                None => {
+                    if cache.contains_key(&key) {
+                        changed += 1;
+                    }
+                    None
+                }
             };
             if let Some(found) = hit {
                 skipped += 1;
@@ -2580,6 +3401,36 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fresh_found_for_tests(
+        &self,
+        list: &NativeList<B>,
+        hash_mode: HeldHashMode,
+    ) -> (Vec<BufRec>, HeldDeps<B>) {
+        let mut sub = HeapDrawScan::new_fast(self.host.memory(), true);
+        let (_, _, bufs, deps) = self.fresh_found(&mut sub, list, hash_mode);
+        (bufs, deps)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_unchanged_for_tests(&self, bufs: &[BufRec], deps: &HeldDeps<B>) -> bool {
+        let mut hashed = HashMap::default();
+        let mut records_hashed = HashMap::default();
+        let mut scratch = Vec::new();
+        let mut map_cache = MapCache::default();
+        let mut readable_heaps = HashMap::default();
+        self.held_unchanged(
+            bufs,
+            deps,
+            &mut hashed,
+            &mut records_hashed,
+            &mut scratch,
+            true,
+            &mut map_cache,
+            &mut readable_heaps,
+        )
+    }
+
     /// What one segment's draws and dispatches name, scanned on its own using `sub` scratch.
     fn fresh_found(
         &self,
@@ -2589,7 +3440,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     ) -> (HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>) {
         sub.clear_reuse_keep_caches();
         sub.bufs = Some(Vec::new());
-        sub.deps = Some(HeldDeps { records: Vec::new(), words: Vec::new(), hash_mode });
+        sub.deps = Some(HeldDeps {
+            records: Vec::new(),
+            words: Vec::new(),
+            hash_mode,
+            pool_gen: self.host.memory().generation(),
+        });
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
         sub.visit_native_list(self, list);
@@ -2611,8 +3467,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         records_hashed: &mut HashMap<(u64, usize, usize), HeldHash>,
         scratch: &mut Vec<u8>,
         sub_fast: bool,
-        sub_maps: &[crate::native::addr::Mapping],
-        map_cache: &mut [(u64, u64, usize, usize, u64, u64); 4],
+        map_cache: &mut MapCache,
         readable_heaps: &mut HashMap<u64, bool>,
     ) -> bool {
         let memory = self.host.memory();
@@ -2629,25 +3484,54 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             .or_insert_with(|| self.host.records_readable_heap(heap))
                     {
                         let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
-                        let mut acc = HeldHash::default();
-                        for index in *at..*end {
+                        let load_dep = |index: usize| -> [u8; 12] {
+                            let handle = heap.start + index as u64 * step;
                             // SAFETY: `readable_heaps` confirmed `0..heap.count` is readable and `*end <= heap.count`.
-                            let r = unsafe { crate::native::host::record_loaded(heap.start + index as u64 * step) };
-                            acc = match mode {
+                            let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+                            let mut r: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                            if is_direct_guest(&r) && heap.kind == HeapKind::Resource {
+                                r[4..8].copy_from_slice(&head[12..16]);
+                            }
+                            r
+                        };
+                        match mode {
+                            HeldHashMode::Fast | HeldHashMode::Wide => {
+                                let mut h = 0u64;
+                                for index in *at..*end {
+                                    let r = load_dep(index);
+                                    h = fold_record_wide(h, &r);
+                                }
+                                HeldHash::new(h)
+                            }
+                            HeldHashMode::Legacy => {
+                                let mut h = 0u64;
+                                for index in *at..*end {
+                                    let r = load_dep(index);
+                                    h = fold_record(h, &r);
+                                }
+                                HeldHash::new(h)
+                            }
+                            HeldHashMode::Verify => {
+                                let mut acc = HeldHash::default();
+                                for index in *at..*end {
+                                    let r = load_dep(index);
+                                    acc = fold_record_verify(acc, &r);
+                                }
+                                acc
+                            }
+                        }
+                    } else {
+                        let mut index = *at;
+                        self.host.fold_entry_records(heap, *at, *end, HeldHash::default(), |acc, raw| {
+                            let r = dep_record(&self.host, heap, index, *raw, None, None);
+                            index += 1;
+                            match mode {
                                 HeldHashMode::Legacy => HeldHash::new(fold_record(acc.used, &r)),
                                 HeldHashMode::Wide => HeldHash::new(fold_record_wide(acc.used, &r)),
                                 HeldHashMode::Fast => HeldHash::new(fold_record_fast(acc.used, &r)),
                                 HeldHashMode::Verify => fold_record_verify(acc, &r),
-                            };
-                        }
-                        acc
-                    } else {
-                        match mode {
-                            HeldHashMode::Legacy => HeldHash::new(self.host.fold_entry_records(heap, *at, *end, 0, fold_record)),
-                            HeldHashMode::Wide => HeldHash::new(self.host.fold_entry_records(heap, *at, *end, 0, fold_record_wide)),
-                            HeldHashMode::Fast => HeldHash::new(self.host.fold_entry_records(heap, *at, *end, 0, fold_record_fast)),
-                            HeldHashMode::Verify => self.host.fold_entry_records(heap, *at, *end, HeldHash::default(), fold_record_verify),
-                        }
+                            }
+                        })
                     }
                 });
                 if !mode.matches(*hash, now, Metric::HeldHashRecordDisagreements) {
@@ -2658,8 +3542,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             let _t = ft::Timer::new(Metric::HeldRevalWords);
             for &(addr, was) in &deps.words {
-                let current = if sub_fast && !sub_maps.is_empty()
-                    && let Some((_, ptr)) = resolve_linear(sub_maps, map_cache, addr, 4)
+                let current = if sub_fast
+                    && let Some((_, ptr)) = resolve_linear(&memory, map_cache, addr, 4)
                 {
                     // SAFETY: `ptr..ptr+4` is linearly mapped in this pool.
                     Some(unsafe { ptr.cast::<[u8; 4]>().read_volatile() })
@@ -2680,8 +3564,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     ft::count(Metric::HeldRevalBytes, b.len as u64);
                     if sub_fast
                         && (mode == HeldHashMode::Legacy || mode == HeldHashMode::Fast)
-                        && !sub_maps.is_empty()
-                        && let Some((_, ptr)) = resolve_linear(sub_maps, map_cache, b.addr, b.len as u64)
+                        && let Some((_, ptr)) = resolve_linear(&memory, map_cache, b.addr, b.len as u64)
                     {
                         if mode == HeldHashMode::Fast {
                             hash_ptr_fast(ptr, b.len)
@@ -2763,7 +3646,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.probe_only = true;
         // The texture-index records and words (#797's base view among them) are not in the
         // buffers' hash: fold them in as `fresh_found` does.
-        sub.deps = Some(HeldDeps { records: Vec::new(), words: Vec::new(), hash_mode: HeldHashMode::Legacy });
+        sub.deps = Some(HeldDeps {
+            records: Vec::new(),
+            words: Vec::new(),
+            hash_mode: HeldHashMode::Legacy,
+            pool_gen: self.host.memory().generation(),
+        });
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
     }
@@ -2824,15 +3712,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if verify_fast {
             let readable = self.host.records_readable_heap(heap);
             let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
-            let sync_serial = self.sync_serial;
             let rv_epoch_now = self.host.resources_epoch();
-            let dense = self.ensure_dense.entry(heap.start).or_default();
-            if dense.len() != heap.count {
-                dense.clear();
-                dense.resize(heap.count, EnsureFastSlot::Empty);
-            }
             let images = heap.images.borrow();
             let mirrored = heap.mirrored.borrow();
+            let mut images_cur = images.of.cursor();
+            let mut mirrored_cur = mirrored.cursor();
+            let dense = self.ensure_dense.entry(heap.start).or_default();
+            dense.ensure_count(heap.count);
             let resource_versions = self.host.resource_versions_borrow();
             let (mut non_vvie, mut neg_hits, mut tex_hits) = (0u64, 0u64, 0u64);
             for &index in indices {
@@ -2847,7 +3733,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     fast_skips.insert(index, (record, None));
                     continue;
                 }
-                match dense[index] {
+                match dense.get(index) {
                     EnsureFastSlot::NonTextureRecord { record: r } if crate::native::host::same_record(&r, &record) => {
                         neg_hits += 1;
                         fast_skips.insert(index, (record, None));
@@ -2856,12 +3742,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         neg_hits += 1;
                         fast_skips.insert(index, (record, None));
                     }
-                    EnsureFastSlot::Texture { record: r, key, version, rv_epoch, serial }
+                    EnsureFastSlot::Texture { record: r, key, version, rv_epoch, .. }
                         if crate::native::host::same_record(&r, &record)
-                            && sync_serial.saturating_sub(serial) < MEMO_KEEP
-                            && images.of.get(&index) == Some(&key)
+                            && images_cur.get(index) == Some(&key)
                             && (rv_epoch == rv_epoch_now || resource_versions.get(&key).copied().unwrap_or(0) == version)
-                            && mirrored.get(&index).is_some_and(|st| st.carries(&record, key, version)) =>
+                            && mirrored_cur.get(index).is_some_and(|st| st.carries(&record, key, version)) =>
                     {
                         tex_hits += 1;
                         fast_skips.insert(index, (record, Some((key, version))));
@@ -2890,13 +3775,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for &index in indices {
             let record = self.host.entry_record(heap, index);
             // The full pass below ends with the texture shown and nothing queued, and stamps it
-            // heap-read: while the stamp is [`MEMO_KEEP`] old and nothing it read changed, a
-            // repeat of the pass changes nothing.
+            // heap-read: while nothing it read changed, a repeat of the pass changes nothing.
             let mut memoed = false;
             if memo.is_some() {
                 memoed = self.ensure_memo.get(&(heap.start, index)).is_some_and(|m| {
                     m.record == record
-                        && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
                         && m.shown.is_none_or(|(key, version)| {
                             heap.shows_at(index) == Some(key)
                                 && self.host.resource_version(key) == version
@@ -2921,14 +3804,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         // Decode pass (#13): only the collected view-record misses, decoded in chunks per lock of
         // the view table. The make pass below takes no lock of it: nothing there records or
-        // forgets a view, and the title does not rewrite these slots meanwhile.
+        // forgets a view. The title may rewrite these slots meanwhile (#46): the dense memo below
+        // keeps the record that was decoded, never a re-read one (#31).
         let shown = crate::native::host::NativeHost::<B>::records_shown(&miss_records);
-        for ((index, memoed), shown) in misses.into_iter().zip(shown) {
+        #[cfg(test)]
+        tests::AFTER_MISS_DECODE.with(|f| f.borrow_mut().as_mut().map(|f| f()));
+        for (((index, memoed), shown), rec) in misses.into_iter().zip(shown).zip(miss_records) {
             // No "no texture" memo: that answer also depends on the object behind the record, which
             // can turn into a texture with the record unchanged.
             let Some((key, placed)) = shown.and_then(crate::native::host::NativeHost::<B>::shown_texture) else {
                 if verify_fast {
-                    let rec = self.host.entry_record(heap, index);
                     if let Some((p1_rec, Some((fkey, _)))) = fast_skips.get(&index)
                         && crate::native::host::same_record(p1_rec, &rec)
                         && crate::resource::object_epoch() == object_epoch
@@ -2946,11 +3831,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 EnsureFastSlot::Empty
                             }
                         }
-                        _ if crate::descriptor::view_record(rec).is_some() => EnsureFastSlot::NonTextureRecord { record: rec },
+                        _ if is_direct_guest(&rec) || crate::descriptor::view_record(rec).is_some() => {
+                            EnsureFastSlot::NonTextureRecord { record: rec }
+                        }
                         _ => EnsureFastSlot::Empty,
                     };
                     if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
-                        dense[index] = slot;
+                        dense.set(index, slot);
                     }
                 }
                 memo_missed += u64::from(memoed);
@@ -3020,6 +3907,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let mut queue_upload = false;
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
+                self.budget.touch_lru(owner, serial);
                 let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                 if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                     queue_upload = true;
@@ -3056,18 +3944,27 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     && self.host.mirror_carries(heap, index, &record, key, version);
                 if memo.is_some() {
                     if stored {
-                        let serial = self.sync_serial;
-                        self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: Some((key, version)), serial });
+                        self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: Some((key, version)) });
                     } else {
                         self.ensure_memo.remove(&(heap.start, index));
                     }
                 }
                 if verify_fast && let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
-                    dense[index] = if stored {
-                        EnsureFastSlot::Texture { record, key, version, rv_epoch: self.host.resources_epoch(), serial: self.sync_serial }
-                    } else {
-                        EnsureFastSlot::Empty
-                    };
+                    dense.set(
+                        index,
+                        if stored {
+                            EnsureFastSlot::Texture {
+                                record,
+                                key,
+                                version,
+                                rv_epoch: self.host.resources_epoch(),
+                                images_ver: heap.images.borrow().of.version(),
+                                mirrored_ver: heap.mirrored.borrow().version(),
+                            }
+                        } else {
+                            EnsureFastSlot::Empty
+                        },
+                    );
                 }
             }
             if memoed {
@@ -3137,19 +4034,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
         let object_epoch = crate::resource::object_epoch();
         let rv_epoch_now = self.host.resources_epoch();
-        let sync_serial = self.sync_serial;
+        let has_covered = !self.covered.is_empty();
+        let cold_heap_evict = self.cold_heap_evict;
         let mut slow = std::mem::take(&mut self.ensure_slow_scratch);
         slow.clear();
-        let mut refresh: Vec<(usize, [u8; 12], usize)> = Vec::new();
+        let mut touch_covered = std::mem::take(&mut self.budget.ensure_touch_scratch);
+        touch_covered.clear();
 
         {
-            let dense = self.ensure_dense.entry(heap.start).or_default();
-            if dense.len() != heap.count {
-                dense.clear();
-                dense.resize(heap.count, EnsureFastSlot::Empty);
-            }
             let images = heap.images.borrow();
             let mirrored = heap.mirrored.borrow();
+            let images_ver_now = images.of.version();
+            let mirrored_ver_now = mirrored.version();
+            let mut images_cur = images.of.cursor();
+            let mut mirrored_cur = mirrored.cursor();
+            let dense = self.ensure_dense.entry(heap.start).or_default();
+            dense.ensure_count(heap.count);
             let resource_versions = self.host.resource_versions_borrow();
             let (mut non_vvie, mut neg_hits) = (0u64, 0u64);
             for &index in indices {
@@ -3161,9 +4061,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     // SAFETY: `readable` came from `records_readable` over the whole heap.
                     let Some((rec, chk)) = (unsafe { load_vvie_head(handle) }) else {
                         non_vvie += 1;
-                        if !matches!(dense[index], EnsureFastSlot::Empty) {
-                            dense[index] = EnsureFastSlot::Empty;
-                        }
+                        dense.set(index, EnsureFastSlot::Empty);
                         continue;
                     };
                     (rec, chk)
@@ -3171,42 +4069,69 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let r = crate::native::host::record_at(handle);
                     if &r[..4] != b"vVIE" {
                         non_vvie += 1;
-                        if !matches!(dense[index], EnsureFastSlot::Empty) {
-                            dense[index] = EnsureFastSlot::Empty;
-                        }
+                        dense.set(index, EnsureFastSlot::Empty);
                         continue;
                     }
                     (r, 0)
                 };
-                match &mut dense[index] {
-                    EnsureFastSlot::NonTextureRecord { record: r } if crate::native::host::same_record(r, &record) => {
+                match dense.get_mut(index) {
+                    Some(EnsureFastSlot::NonTextureRecord { record: r })
+                        if crate::native::host::same_record(r, &record) =>
+                    {
                         neg_hits += 1;
                     }
-                    EnsureFastSlot::NonTextureObj { record: r, object_epoch: ep }
+                    Some(EnsureFastSlot::NonTextureObj { record: r, object_epoch: ep })
                         if crate::native::host::same_record(r, &record) && *ep == object_epoch =>
                     {
                         neg_hits += 1;
                     }
-                    EnsureFastSlot::Texture { record: r, key, version, rv_epoch, serial }
-                        if crate::native::host::same_record(r, &record)
-                            && images.of.get(&index) == Some(key)
-                            && (*rv_epoch == rv_epoch_now
-                                || resource_versions.get(key).copied().unwrap_or(0) == *version)
-                            && mirrored.get(&index).is_some_and(|st| st.carries(&record, *key, *version)) =>
-                    {
-                        if *rv_epoch != rv_epoch_now {
-                            *rv_epoch = rv_epoch_now;
-                        }
-                        if sync_serial.saturating_sub(*serial) < MEMO_KEEP {
+                    Some(EnsureFastSlot::Texture {
+                        record: r,
+                        key,
+                        version,
+                        rv_epoch,
+                        images_ver,
+                        mirrored_ver,
+                    }) if crate::native::host::same_record(r, &record) => {
+                        // Fast path (O(1) flat check, zero paged-cursor or HashMap probes):
+                        // if neither `heap.images.of`, `heap.mirrored`, nor any resource version
+                        // has mutated since this slot was verified, the mirror is guaranteed live
+                        // and ABA-safe.
+                        let still_valid = if *images_ver == images_ver_now
+                            && *mirrored_ver == mirrored_ver_now
+                            && *rv_epoch == rv_epoch_now
+                        {
+                            true
+                        } else {
+                            let ok = images_cur.get(index) == Some(key)
+                                && (*rv_epoch == rv_epoch_now
+                                    || resource_versions.get(key).copied().unwrap_or(0) == *version)
+                                && mirrored_cur
+                                    .get(index)
+                                    .is_some_and(|st| st.carries(&record, *key, *version));
+                            if ok {
+                                *images_ver = images_ver_now;
+                                *mirrored_ver = mirrored_ver_now;
+                                *rv_epoch = rv_epoch_now;
+                            }
+                            ok
+                        };
+                        if still_valid {
+                            if (has_covered && self.covered.contains_key(key)) || cold_heap_evict {
+                                touch_covered.push(*key);
+                            }
                             found.memo_hits += 1;
                             found.textures += 1;
                         } else {
-                            refresh.push((index, record, *key));
+                            slow.push((index, record));
                         }
                     }
-                    slot => {
-                        if guest_on && check != 0 && unsafe { decode_guest_buf(handle, check) }.is_some() {
-                            *slot = EnsureFastSlot::NonTextureObj { record, object_epoch };
+                    _ => {
+                        if is_direct_guest(&record) {
+                            dense.set(index, EnsureFastSlot::NonTextureRecord { record });
+                            neg_hits += 1;
+                        } else if guest_on && check != 0 && unsafe { decode_guest_buf(handle, &record[4..12], check) }.is_some() {
+                            dense.set(index, EnsureFastSlot::NonTextureObj { record, object_epoch });
                             neg_hits += 1;
                         } else {
                             slow.push((index, record));
@@ -3219,55 +4144,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             ft::count(Metric::EnsureFastHits, non_vvie + neg_hits + found.memo_hits as u64);
         }
 
-        if !refresh.is_empty() {
-            let mut refreshed = 0u64;
-            for (index, record, key) in refresh {
-                if self.host.texture_at(key).is_none() {
-                    slow.push((index, record));
-                    continue;
-                }
-                found.textures += 1;
+        if !touch_covered.is_empty() {
+            let stamp = self.sync_serial.saturating_add(1);
+            let used_serial = self.budget.serial.saturating_add(1);
+            for &key in &touch_covered {
                 let owner = self.owner_of(key);
                 let owner = self.sharing_object(owner).unwrap_or(owner);
-                let stamp = self.sync_serial.saturating_add(1);
                 self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
-                let serial = self.budget.serial.saturating_add(1);
-                let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {
-                    t.used = serial;
-                    let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
-                    if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
-                        queue_upload = true;
-                        found.not_uploaded += 1;
-                        let n = bake[3].fetch_add(1, Relaxed);
-                        if n < 64 || n.is_power_of_two() {
-                            tracing::warn!(
-                                pipeline,
-                                index,
-                                key = format!("{key:#x}"),
-                                not_uploaded = n + 1,
-                                "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
-                            );
-                        }
-                    }
+                    t.used = used_serial;
+                    self.budget.touch_lru(owner, used_serial);
                 }
-                if queue_upload {
-                    self.unloaded.insert(owner);
-                }
-                if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
-                    if queue_upload {
-                        dense[index] = EnsureFastSlot::Empty;
-                    } else if let EnsureFastSlot::Texture { rv_epoch, serial, .. } = &mut dense[index] {
-                        *rv_epoch = rv_epoch_now;
-                        *serial = self.sync_serial;
-                    }
-                }
-                refreshed += 1;
             }
-            #[cfg(target_os = "macos")]
-            ft::count(Metric::EnsureFastRefreshed, refreshed);
+            touch_covered.clear();
         }
+        self.budget.ensure_touch_scratch = touch_covered;
 
         if !slow.is_empty() {
             let mut tex_slow = std::mem::take(&mut self.ensure_tex_scratch);
@@ -3279,14 +4171,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let views = crate::descriptor::view_records();
                     slow.iter()
                         .map(|&(index, record)| {
-                            let shown = match views.get(record) {
+                            let view = views.get(record);
+                            let named = view.is_ok();
+                            let shown = match view {
                                 Ok(View::Shader(r, _)) => Some(Err(*r)),
                                 Ok(View::Placed(false, res, d)) if res[0] > 1 => {
                                     Some(Ok((u64::from(d[10]) | u64::from(d[11]) << 32, *res)))
                                 }
                                 _ => None,
                             };
-                            (index, record, shown, views.get(record).is_ok())
+                            (index, record, shown, named)
                         })
                         .collect()
                 };
@@ -3299,17 +4193,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 if crate::resource::is_texture_described(r_obj) {
                                     tex_slow.push((index, record, r, None));
                                 } else {
-                                    dense[index] = EnsureFastSlot::NonTextureObj { record, object_epoch };
+                                    dense.set(index, EnsureFastSlot::NonTextureObj { record, object_epoch });
                                 }
                             } else {
-                                dense[index] = EnsureFastSlot::Empty;
+                                dense.set(index, EnsureFastSlot::Empty);
                             }
                         }
                         Some(Ok((address, res))) => {
                             tex_slow.push((index, record, super::placed_key(address, &res), Some((address, res))));
                         }
-                        None if named => dense[index] = EnsureFastSlot::NonTextureRecord { record },
-                        None => dense[index] = EnsureFastSlot::Empty,
+                        None if named => dense.set(index, EnsureFastSlot::NonTextureRecord { record }),
+                        None => dense.set(index, EnsureFastSlot::Empty),
                     }
                 }
             }
@@ -3365,6 +4259,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = serial;
+                    self.budget.touch_lru(owner, serial);
                     let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                     if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                         queue_upload = true;
@@ -3390,11 +4285,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
                 if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
-                    dense[index] = if stored {
-                        EnsureFastSlot::Texture { record, key, version, rv_epoch: rv_epoch_now, serial: self.sync_serial }
-                    } else {
-                        EnsureFastSlot::Empty
-                    };
+                    dense.set(
+                        index,
+                        if stored {
+                            EnsureFastSlot::Texture {
+                                record,
+                                key,
+                                version,
+                                rv_epoch: self.host.resources_epoch(),
+                                images_ver: heap.images.borrow().of.version(),
+                                mirrored_ver: heap.mirrored.borrow().version(),
+                            }
+                        } else {
+                            EnsureFastSlot::Empty
+                        },
+                    );
                 }
             }
             self.ensure_tex_scratch = tex_slow;
@@ -3603,10 +4508,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                         words.push((format!("tbl{slot}.{k}"), e, false));
                                     }
                                     let (rec, _) = self.host.entry_mirror_status(th, e, None);
+                                    let direct = is_direct_guest(&rec)
+                                        .then(|| read_direct_guest_buf(&self.host, th, e, None))
+                                        .flatten();
                                     // Copied out: the view table's lock ends with this statement (#13).
-                                    let cbv = match crate::descriptor::view_records().get(rec) {
-                                        Ok(&View::Constant(cb_addr, cb_size)) => Some((cb_addr, cb_size)),
-                                        _ => None,
+                                    let cbv = match direct {
+                                        Some((addr, size, true)) => Some((addr, size)),
+                                        Some((_, _, false)) => None,
+                                        None => match crate::descriptor::view_records().get(rec) {
+                                            Ok(&View::Constant(cb_addr, cb_size)) => Some((cb_addr, cb_size)),
+                                            _ => None,
+                                        },
                                     };
                                     if let Some((cb_addr, cb_size)) = cbv
                                         && cb_addr != 0
@@ -3632,7 +4544,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                             }
                                         }
                                     } else if is_ps_bounded_table_sbuf(b, slot, k)
-                                        && let Some((sb_addr, sb_size)) = self.host.entry_buffer(th, e)
+                                        && let Some((sb_addr, sb_size)) = direct
+                                            .and_then(|(a, s, is_cbv)| (!is_cbv).then_some((a, s)))
+                                            .or_else(|| self.host.entry_buffer(th, e))
                                         && (sb_size as usize) <= SBUF_BYTES
                                     {
                                         let len = sb_size as usize;
@@ -3746,6 +4660,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             let (rec, _) = self.host.entry_mirror_status(heap, idx, None);
                             let kind = if rec == [0; 12] {
                                 "zero"
+                            } else if is_direct_guest(&rec) {
+                                match read_direct_guest_buf(&self.host, heap, idx, None) {
+                                    Some((_, _, true)) => "cbv",
+                                    Some((_, _, false)) => "buf_or_uav",
+                                    None => "stale_vvie",
+                                }
                             } else if &rec[..4] == b"vVIE" {
                                 match crate::descriptor::view_records().get(rec) {
                                     Err(_) => "stale_vvie",
@@ -3847,13 +4767,87 @@ fn should_log_named_draw(name: &str, frame: u64) -> bool {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Runs between the decode of the collected misses and their make pass in
+        /// [`Title::ensure_sources_with_fast`]: a test stands in for the title rewriting a slot there.
+        pub(super) static AFTER_MISS_DECODE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// `ENSURE_FAST=verify` (#31, #97): a slot read as a non-texture and rewritten by the title to a
+    /// texture view before the dense memo is stored must not be memoed as a non-texture under the
+    /// new bytes, or the next fast lookup skips that texture.
+    #[test]
+    fn a_slot_rewritten_to_a_texture_after_the_decode_is_not_memoed_as_a_non_texture() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+        let mut t = Title::new(Recording::default(), Default::default());
+        let memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let texture = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        assert!(crate::resource::is_texture_described(texture), "fixture is a texture");
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let (index, handle) = (3usize, start + 3 * 32);
+        // The texture view's record, made in a scratch slot: the title copies records as bytes.
+        let scratch = [0u32; 8];
+        crate::descriptor::record(scratch.as_ptr() as u64, View::Shader(texture as usize, None));
+        let texture_record = crate::native::host::record_at(scratch.as_ptr() as u64);
+        crate::descriptor::record(handle, View::Constant(base + 0x100, 256));
+        let constant_record = crate::native::host::record_at(handle);
+        assert_ne!(constant_record, texture_record);
+
+        AFTER_MISS_DECODE.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move || {
+                // SAFETY: `handle` is a live 32-byte slot of `slots`.
+                unsafe { (handle as *mut [u8; 12]).write_volatile(texture_record) };
+            }))
+        });
+        t.ensure_sources_with_fast(&heap, &[index], "test", 1, Work::Draws, None, FastMode::Verify);
+        AFTER_MISS_DECODE.with(|f| *f.borrow_mut() = None);
+        assert_eq!(crate::native::host::record_at(handle), texture_record, "the slot was rewritten");
+
+        let memoed = t.ensure_dense[&heap.start].get(index);
+        assert!(
+            !matches!(memoed, EnsureFastSlot::NonTextureRecord { record } | EnsureFastSlot::NonTextureObj { record, .. }
+                if crate::native::host::same_record(&record, &texture_record)),
+            "the texture record now in the slot is memoed as a non-texture"
+        );
+        // The next lookup through the dense memo finds the texture.
+        let next = t.ensure_sources_with_fast(&heap, &[index], "test", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(next.textures, 1, "the next fast lookup skipped the texture");
+        drop((memory, slots, scratch));
+    }
+
+    /// The CPU fast-path switches of #1 are on with nothing set, off with `0`, and keep `verify`.
+    #[test]
+    fn fast_modes_default_on_zero_off_verify_kept() {
+        use super::super::super::command_verify::PrepMode;
+        use baremetal_core::switches::{
+            BAKE_SCAN_FAST, ENSURE_FAST, MEMORY_TABLE_FAST, NOTE_WRITTEN_FAST, POOL_MAP_SIGNATURE,
+            QUICK_BUFFER_CLEANUP,
+        };
+        for s in [BAKE_SCAN_FAST, ENSURE_FAST] {
+            assert_eq!(FastMode::from_value(s.default), FastMode::On, "{}", s.name);
+        }
+        assert_eq!(FastMode::from_value("0"), FastMode::Off);
+        assert_eq!(FastMode::from_value("verify"), FastMode::Verify);
+        for s in [MEMORY_TABLE_FAST, NOTE_WRITTEN_FAST, POOL_MAP_SIGNATURE, QUICK_BUFFER_CLEANUP] {
+            assert_eq!(PrepMode::from_value(s.default), PrepMode::On, "{}", s.name);
+        }
+        assert_eq!(PrepMode::from_value("0"), PrepMode::Off);
+        assert_eq!(PrepMode::from_value("verify"), PrepMode::Verify);
+    }
+
     /// A guest V# is decoded once per slot and check word; a rewritten slot is decoded again.
     #[test]
     fn a_guest_vsharp_is_cached_by_slot_and_check_word() {
         use baremetal_backend::guest_descriptor::{CONSTANT_DWORD3, checked_words};
         let slot = |lo: u32, records: u32| {
-            let w = checked_words([lo, 0, records, CONSTANT_DWORD3]);
+            let w = checked_words([1, 1], [lo, 0, records, CONSTANT_DWORD3]);
             let mut s = [0u8; 32];
+            s[4..8].copy_from_slice(&1u32.to_le_bytes());
+            s[8..12].copy_from_slice(&1u32.to_le_bytes());
             s[12..16].copy_from_slice(&w[0].to_le_bytes());
             for (i, word) in w[1..].iter().enumerate() {
                 s[16 + i * 4..20 + i * 4].copy_from_slice(&word.to_le_bytes());
@@ -3864,15 +4858,15 @@ mod tests {
         let (mut mem, check) = slot(0x1000, 4);
         let handle = mem.as_ptr() as u64;
         // SAFETY: `mem` is a live 32-byte slot.
-        let first = unsafe { decode_guest_buf_cached(&mut cache, handle, check) };
+        let first = unsafe { decode_guest_buf_cached(&mut cache, handle, &mem[4..12], check) };
         assert_eq!(first, Some((0x1000, 64, true)));
         assert_eq!(cache.len(), 1);
         // SAFETY: as above.
-        assert_eq!(unsafe { decode_guest_buf_cached(&mut cache, handle, check) }, first);
+        assert_eq!(unsafe { decode_guest_buf_cached(&mut cache, handle, &mem[4..12], check) }, first);
         let (new, new_check) = slot(0x2000, 2);
         mem.copy_from_slice(&new);
         // SAFETY: as above.
-        assert_eq!(unsafe { decode_guest_buf_cached(&mut cache, handle, new_check) }, Some((0x2000, 32, true)));
+        assert_eq!(unsafe { decode_guest_buf_cached(&mut cache, handle, &mem[4..12], new_check) }, Some((0x2000, 32, true)));
         assert_eq!(cache.len(), 1);
     }
 
@@ -3905,5 +4899,96 @@ mod tests {
         }
         assert!(is_sbuf_offset(&b, 0, 90, ps_sbuf_mask_for_slot(&b, 0, 100)));
         assert!(!is_sbuf_offset(&b, 0, 4, ps_sbuf_mask_for_slot(&b, 0, 16)), "a written table entry is not a parameter buffer");
+    }
+
+    #[test]
+    fn scan_slice_words_32b_zero_skip_matches_scalar_and_dedups() {
+        let count = 4096usize;
+        for len in [0usize, 3, 4, 8, 28, 31, 32, 36, 63, 64, 96, 131] {
+            let mut bytes = vec![0u8; len];
+            // Leave one 32-byte block all-zero when `len >= 64` to exercise the zero-skip path.
+            for off in (0..len.saturating_sub(3)).step_by(4) {
+                if (32..64).contains(&off) {
+                    continue;
+                }
+                let val: u32 = match (off / 4) % 5 {
+                    0 => 0,
+                    1 => ((off * 7) % (count - 1) + 1) as u32,
+                    2 => 17, // repeated candidate to test dedup
+                    3 => (count as u32) + 5, // out of bounds
+                    _ => (count - 1) as u32,
+                };
+                bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            let mut got = Vec::new();
+            let mut bits = Vec::new();
+            scan_slice_words(&bytes, count, &mut got, &mut bits);
+            let mut expected = Vec::new();
+            for c in bytes.as_chunks::<4>().0 {
+                let w = u32::from_le_bytes(*c) as usize;
+                if w > 0 && w < count && !expected.contains(&w) {
+                    expected.push(w);
+                }
+            }
+            assert_eq!(got, expected, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn ensure_slot_map_backward_shift_churn_and_clear_reuse_keeps_tlb_warm() {
+        let mut map = EnsureSlotMap::default();
+        map.ensure_count(10_000);
+        let mut ref_map = std::collections::BTreeMap::<usize, [u8; 12]>::new();
+        for i in 0..1500usize {
+            let rec = [(i as u8), (i >> 8) as u8, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            let slot = EnsureFastSlot::NonTextureRecord { record: rec };
+            map.set(i * 3, slot);
+            ref_map.insert(i * 3, rec);
+        }
+        // Delete half via `EnsureFastSlot::Empty` (Knuth Algorithm R backward-shift) and verify all survivors.
+        for i in (0..1500usize).step_by(2) {
+            map.set(i * 3, EnsureFastSlot::Empty);
+            ref_map.remove(&(i * 3));
+        }
+        for i in 0..1500usize {
+            let k = i * 3;
+            match ref_map.get(&k) {
+                Some(&expected) => assert!(
+                    matches!(map.get(k), EnsureFastSlot::NonTextureRecord { record } if record == expected),
+                    "missing surviving entry {k}"
+                ),
+                None => assert!(matches!(map.get(k), EnsureFastSlot::Empty), "ghost entry {k}"),
+            }
+        }
+
+        // Verify `HeapDrawScan::clear_reuse` keeps `PoolTlb` warm across submissions.
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::PoolObserver;
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 0x10_0000,
+            memory_entry: None,
+        };
+        mem.pool_created(&pool);
+        mem.mapped(0x2000_0000, 0x2_0000, &pool, 0);
+        let mut scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        let before = resolve_linear(&mem, &mut scan.map_cache, 0x2000_0100, 256);
+        assert_eq!(before, Some((1, (pool.base + 0x100) as *const u8)));
+        let gen_before = scan.map_cache.synced_gen();
+        assert_eq!(gen_before, mem.generation());
+        scan.clear_reuse(mem.clone(), true);
+        assert_eq!(
+            scan.map_cache.synced_gen(),
+            gen_before,
+            "clear_reuse must NOT wipe warm PoolTlb across submissions"
+        );
+        // Remapping still delta-invalidates cleanly on next lookup.
+        mem.mapped(0x2000_0000, 0x1_0000, &pool, 0x4_0000);
+        assert_eq!(
+            resolve_linear(&mem, &mut scan.map_cache, 0x2000_0100, 256),
+            Some((1, (pool.base + 0x4_0100) as *const u8))
+        );
     }
 }

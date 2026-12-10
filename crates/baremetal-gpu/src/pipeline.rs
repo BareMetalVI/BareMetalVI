@@ -512,6 +512,11 @@ impl Shader {
         self.native.get().is_some() || self.ahead.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether [`Self::native`] is already populated in memory (including a cached refusal).
+    pub(crate) fn native_in_memory(&self) -> bool {
+        self.native.get().is_some()
+    }
+
     /// The prewarm pool's work on this shader: its translation made, and kept
     /// ([`keeps_translation`]) or only put in the disk cache. Returns the DXIL bytes kept.
     fn warm(&self) -> usize {
@@ -727,20 +732,68 @@ pub(crate) fn native_stages(
     Some((stages, p.graphics.as_deref().cloned()))
 }
 
-/// The owned stages of a described mesh pipeline whose linked result still needs preparation.
+/// Off-lock shader work needed before a mesh dispatch acquires `TITLE`: either linking a
+/// described `(mesh, optional pixel)` pair or translating the cold `vertex`/`pixel` stages of a
+/// guessed mesh pipeline.
 #[cfg(target_os = "macos")]
-pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+pub(crate) enum ColdMeshStages {
+    Link(Arc<Shader>, Option<Arc<Shader>>),
+    Translate(Vec<Arc<Shader>>),
+}
+
+/// The owned stages of a described or guessed mesh pipeline that still need off-lock preparation.
+#[cfg(target_os = "macos")]
+pub(crate) fn cold_mesh_stages(this: This) -> Option<ColdMeshStages> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    p.graphics.as_ref()?;
-    if p.shaders.iter().any(|stage| !matches!(stage.stage, "mesh" | "pixel")) {
-        return None;
+    let graphics = p.graphics.as_ref()?;
+    if let Some(mesh) = p.shaders.iter().find(|stage| stage.stage == "mesh") {
+        if p.shaders.iter().any(|stage| !matches!(stage.stage, "mesh" | "pixel")) {
+            return None;
+        }
+        let pixel = p.shaders.iter().find(|stage| stage.stage == "pixel");
+        return (!mesh.linked_in_memory(pixel.map(Arc::as_ref)))
+            .then(|| ColdMeshStages::Link(mesh.clone(), pixel.cloned()));
     }
-    let mesh = p.shaders.iter().find(|stage| stage.stage == "mesh")?;
-    let pixel = p.shaders.iter().find(|stage| stage.stage == "pixel");
-    (!mesh.linked_in_memory(pixel.map(Arc::as_ref))).then(|| (mesh.clone(), pixel.cloned()))
+    if graphics.is_guessed() {
+        let cold: Vec<Arc<Shader>> = p
+            .shaders
+            .iter()
+            .filter(|stage| matches!(stage.stage, "vertex" | "pixel") && !stage.native_in_memory())
+            .cloned()
+            .collect();
+        if !cold.is_empty() {
+            return Some(ColdMeshStages::Translate(cold));
+        }
+    }
+    None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn cold_mesh_stages_detects_guessed_vertex_and_pixel_stages() {
+    let vs = Arc::new(Shader::for_test("vertex", b"off-lock guessed mesh vertex, non-container"));
+    let ps = Arc::new(Shader::for_test("pixel", b"off-lock guessed mesh pixel, non-container"));
+    let pipe = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders: vec![vs.clone(), ps.clone()],
+        builder: false,
+        builder_copy: false,
+        bound: std::sync::atomic::AtomicBool::new(false),
+        graphics: Some(Box::new(crate::native::state::Graphics::guess_base())),
+    });
+    let ptr = (&*pipe as *const Pipeline).cast::<Object>();
+    let Some(ColdMeshStages::Translate(cold)) = cold_mesh_stages(ptr) else {
+        panic!("expected cold vertex+pixel stages for guessed mesh pipeline");
+    };
+    assert_eq!(cold.len(), 2);
+    for shader in cold {
+        let _ = shader.native();
+    }
+    assert!(cold_mesh_stages(ptr).is_none(), "warmed stages must not repeat off-lock translation");
 }
 
 #[cfg(all(test, target_os = "macos"))]

@@ -25,12 +25,20 @@ static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn pages_live() -> (usize, usize) {
     (PAGES.load(Relaxed), PAGE_BYTES.load(Relaxed))
 }
-/// Allocations remembered without hashing: the pools a ring heap's fresh entries alternate over.
-const RECENT: usize = 4;
+/// Direct-mapped Fibonacci cache of allocation keys -> slab ids: 256 slots (4 KiB L1D-resident)
+/// eliminates `HashMap` lookups across both pool buffers and hot textures on ring-heap rewrites.
+const DIRECT_SLOTS: usize = 256;
+const DIRECT_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline(always)]
+fn direct_slot(key: usize) -> usize {
+    ((key as u64).wrapping_mul(DIRECT_FIB_MULT) >> 56) as usize
+}
 
 struct Slot<V> {
     /// Index into `allocations`; 0 names nothing.
     allocation: u32,
+    read_only: bool,
     view: Option<V>,
 }
 
@@ -41,7 +49,23 @@ struct Allocation<R> {
     count: usize,
     /// Whether the residency set holds it as of the last reconciliation.
     committed: bool,
+    /// Already queued in `Dense::dirty_ids` for the next reconciliation.
+    dirty: bool,
+    /// Already queued in `Dense::sticky_ids` (was `committed && count == 0`).
+    sticky: bool,
 }
+
+/// Whether a resource held by [`Dense`] is still live outside the heap (for sticky residency).
+/// Resources that have already been destroyed/evicted outside the heap return `false` so
+/// retiring their last descriptor slot marks the heap dirty immediately.
+pub(crate) trait StickyAlive {
+    #[inline]
+    fn is_alive(&self) -> bool {
+        true
+    }
+}
+
+impl<T> StickyAlive for std::rc::Rc<T> {}
 
 /// What one entry write changed, for the heap's dirty flag and typed-view count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,6 +74,12 @@ pub(crate) struct Change {
     pub added: bool,
     /// An allocation lost its last entry.
     pub retired: bool,
+    /// An allocation went from no entries to one and is not yet committed in the residency set.
+    pub needs_add: bool,
+    /// An allocation lost its last entry and is currently committed in the residency set.
+    pub was_committed: bool,
+    /// An allocation lost its last entry while already dead outside the heap.
+    pub retired_dead: bool,
 }
 
 pub(crate) struct Dense<R, V> {
@@ -59,13 +89,21 @@ pub(crate) struct Dense<R, V> {
     allocations: Vec<Option<Allocation<R>>>,
     free: Vec<u32>,
     ids: HashMap<usize, u32>,
-    recent: [u32; RECENT],
+    direct: Box<[(u64, u32); DIRECT_SLOTS]>,
     entries: usize,
     typed: usize,
     /// Allocations with entries (the old `alloc_counts.len()`).
     live: usize,
-    /// Allocations with no entry, still owned for a pending reconciliation.
+    /// Allocations with no entry, still owned for a pending reconciliation or sticky residency.
     retired: usize,
+    /// Subset of `retired` that remain committed in Metal's residency set (`committed && count == 0`).
+    sticky_count: usize,
+    /// Uncommitted allocation ids whose membership changed since the last reconciliation.
+    dirty_ids: Vec<u32>,
+    /// Committed allocation ids that dropped to `count == 0` (candidates for lazy/sticky removal).
+    sticky_ids: Vec<u32>,
+    /// Allocation ids confirmed non-resident by reconciliation, waiting for [`Self::finish_commit`].
+    retired_ids: Vec<u32>,
     /// Views of overwritten or cleared entries waiting for a commit, owned until [`Self::finish_commit`].
     views: Vec<V>,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
@@ -89,11 +127,15 @@ impl<R, V> Dense<R, V> {
             allocations: vec![None],
             free: Vec::new(),
             ids: HashMap::default(),
-            recent: [0; RECENT],
+            direct: Box::new([(0, 0); DIRECT_SLOTS]),
             entries: 0,
             typed: 0,
             live: 0,
             retired: 0,
+            sticky_count: 0,
+            dirty_ids: Vec::new(),
+            sticky_ids: Vec::new(),
+            retired_ids: Vec::new(),
             views: Vec::new(),
             keep_retired,
         }
@@ -116,8 +158,27 @@ impl<R, V> Dense<R, V> {
     #[inline]
     pub fn is_raw(&self, index: usize, key: usize) -> bool {
         self.slot(index).is_some_and(|slot| {
-            slot.view.is_none() && self.allocations[slot.allocation as usize].as_ref().is_some_and(|a| a.key == key)
+            slot.view.is_none()
+                && !slot.read_only
+                && self.allocations[slot.allocation as usize].as_ref().is_some_and(|a| a.key == key)
         })
+    }
+
+    #[inline]
+    pub fn is_read_only(&self, index: usize) -> bool {
+        self.slot(index).is_some_and(|slot| slot.read_only)
+    }
+
+    #[inline]
+    pub fn set_read_only(&mut self, index: usize, read_only: bool) -> bool {
+        if let Some(page) = self.pages.get_mut(index / PAGE).and_then(|p| p.as_mut()) {
+            let slot = &mut page[index % PAGE];
+            let changed = slot.read_only != read_only;
+            slot.read_only = read_only;
+            changed
+        } else {
+            false
+        }
     }
 
     /// Every entry that names an allocation, in index order.
@@ -142,7 +203,18 @@ impl<R, V> Dense<R, V> {
     pub fn typed(&self) -> usize { self.typed }
     pub fn live(&self) -> usize { self.live }
     pub fn retired(&self) -> usize { self.retired }
+    pub fn sticky_retired(&self) -> usize { self.sticky_count }
+    pub fn uncommitted_retired(&self) -> usize { self.retired.saturating_sub(self.sticky_count) }
     pub fn retired_views(&self) -> usize { self.views.len() }
+
+    /// Whether any sticky-retired allocation (`committed && count == 0`) satisfies `pred`.
+    pub fn has_sticky_matching(&self, mut pred: impl FnMut(usize, &R) -> bool) -> bool {
+        self.sticky_ids.iter().any(|&id| {
+            self.allocations[id as usize]
+                .as_ref()
+                .is_some_and(|a| a.committed && a.count == 0 && pred(a.key, &a.resource))
+        })
+    }
 
     /// The keys the residency set holds as of the last reconciliation.
     #[cfg(test)]
@@ -153,22 +225,28 @@ impl<R, V> Dense<R, V> {
     /// The slab id of allocation `key`, made (with no entries yet) if the heap does not hold it.
     #[inline]
     fn id(&mut self, key: usize, make: impl FnOnce() -> R) -> u32 {
-        for i in 0..RECENT {
-            let id = self.recent[i];
-            if id != 0 && self.allocations[id as usize].as_ref().is_some_and(|a| a.key == key) {
-                if i != 0 { self.recent.swap(0, i); }
-                return id;
-            }
+        let slot = direct_slot(key);
+        // SAFETY: `slot < DIRECT_SLOTS` (256, top 8 bits of u64).
+        let (k, id) = unsafe { *self.direct.get_unchecked(slot) };
+        if id != 0 && k == key as u64 {
+            return id;
         }
-        self.id_slow(key, make)
+        self.id_slow(key, slot, make)
     }
 
     #[cold]
-    fn id_slow(&mut self, key: usize, make: impl FnOnce() -> R) -> u32 {
+    fn id_slow(&mut self, key: usize, slot: usize, make: impl FnOnce() -> R) -> u32 {
         let id = match self.ids.get(&key) {
             Some(id) => *id,
             None => {
-                let a = Some(Allocation { key, resource: make(), count: 0, committed: false });
+                let a = Some(Allocation {
+                    key,
+                    resource: make(),
+                    count: 0,
+                    committed: false,
+                    dirty: false,
+                    sticky: false,
+                });
                 let id = match self.free.pop() {
                     Some(id) => {
                         self.allocations[id as usize] = a;
@@ -186,22 +264,171 @@ impl<R, V> Dense<R, V> {
                 id
             }
         };
-        self.recent.rotate_right(1);
-        self.recent[0] = id;
+        // SAFETY: `slot < DIRECT_SLOTS`.
+        unsafe { *self.direct.get_unchecked_mut(slot) = (key as u64, id) };
         id
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub fn set(&mut self, index: usize, key: Option<usize>, make: impl FnOnce() -> R, view: Option<V>) -> Change
+    where
+        R: StickyAlive,
+    {
+        self.set_entry(index, key, make, view, false)
+    }
+
+    /// Combined check + update for `Metal::heap_entry_ref`: inspects `pages[index / PAGE][index % PAGE]`
+    /// once instead of 2–3 times (`get` + `is_read_only` + `set_entry`). Returns `None` when the
+    /// slot already holds the exact `(key, view_ptr, words)` (no write performed); otherwise writes
+    /// `words` via `write_words` and returns `Some((change, ro_changed, view_changed))`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_entry_fused(
+        &mut self,
+        index: usize,
+        key: Option<usize>,
+        same_view_fn: impl FnOnce(Option<&V>) -> bool,
+        words_equal: impl FnOnce() -> bool,
+        write_words: impl FnOnce(),
+        make: impl FnOnce() -> R,
+        view: impl FnOnce() -> Option<V>,
+        read_only: bool,
+    ) -> Option<(Change, bool, bool)>
+    where
+        R: StickyAlive,
+    {
+        assert!(index < self.len, "descriptor index {index} out of {}", self.len);
+        let page_idx = index / PAGE;
+        let slot_idx = index % PAGE;
+        let (old_id, old_key, same_view, had_old_view, was_ro) =
+            if let Some(page) = self.pages[page_idx].as_deref() {
+                let s = &page[slot_idx];
+                let old_id = s.allocation;
+                let old_key = self.allocations[old_id as usize].as_ref().map(|a| a.key);
+                let sv = same_view_fn(s.view.as_ref());
+                (old_id, old_key, sv, s.view.is_some(), s.read_only)
+            } else {
+                let sv = same_view_fn(None);
+                (0, None, sv, false, false)
+            };
+        if old_key == key && same_view && words_equal() {
+            return None;
+        }
+        write_words();
+        let new_ro = key.is_some() && read_only;
+        if old_key == key && same_view {
+            let ro_changed = if let Some(page) = self.pages[page_idx].as_deref_mut() {
+                let s = &mut page[slot_idx];
+                let ch = s.read_only != new_ro;
+                s.read_only = new_ro;
+                ch
+            } else {
+                false
+            };
+            return Some((Change::default(), ro_changed, false));
+        }
+        let new_view = view();
+        let has_new_view = new_view.is_some();
+        if self.pages[page_idx].is_none() {
+            if key.is_none() {
+                return Some((Change::default(), false, false));
+            }
+            let first = index - slot_idx;
+            let made: Box<[Slot<V>]> = (0..PAGE.min(self.len - first))
+                .map(|_| Slot { allocation: 0, read_only: false, view: None })
+                .collect();
+            PAGES.fetch_add(1, Relaxed);
+            PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
+            self.pages[page_idx] = Some(made);
+        }
+        let new_id = if old_key == key {
+            old_id
+        } else {
+            key.map_or(0, |k| self.id(k, make))
+        };
+        let mut change = Change::default();
+        if old_id != new_id {
+            if new_id != 0 {
+                let a = self.allocations[new_id as usize].as_mut().expect("named allocation");
+                if a.count == 0 {
+                    self.retired -= 1;
+                    self.live += 1;
+                    change.added = true;
+                    if a.committed {
+                        self.sticky_count -= 1;
+                    } else {
+                        change.needs_add = true;
+                        if self.keep_retired && !a.dirty {
+                            a.dirty = true;
+                            self.dirty_ids.push(new_id);
+                        }
+                    }
+                }
+                a.count += 1;
+            }
+            if old_id != 0 {
+                let a = self.allocations[old_id as usize].as_mut().expect("counted allocation");
+                a.count -= 1;
+                if a.count == 0 {
+                    self.retired += 1;
+                    self.live -= 1;
+                    change.retired = true;
+                    if a.committed {
+                        change.was_committed = true;
+                        change.retired_dead = !a.resource.is_alive();
+                        self.sticky_count += 1;
+                        if self.keep_retired && !a.sticky {
+                            a.sticky = true;
+                            self.sticky_ids.push(old_id);
+                        }
+                    } else if self.keep_retired && !a.dirty {
+                        a.dirty = true;
+                        self.dirty_ids.push(old_id);
+                    }
+                }
+            }
+            self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
+        }
+        let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
+        slot.allocation = new_id;
+        slot.read_only = new_id != 0 && read_only;
+        if had_old_view || has_new_view {
+            self.typed = self.typed + usize::from(has_new_view) - usize::from(had_old_view);
+            let old_view = std::mem::replace(&mut slot.view, new_view);
+            if self.keep_retired && let Some(old_view) = old_view {
+                self.views.push(old_view);
+            }
+        }
+        if change.retired && !self.keep_retired {
+            drop(self.release(old_id));
+        }
+        Some((change, was_ro != (new_id != 0 && read_only), had_old_view || has_new_view))
     }
 
     /// Entry `index` now names allocation `key` (none: nothing) through `view`. `make` produces
     /// the owned resource only when the heap does not hold `key` yet (a retired allocation not
     /// yet reconciled is still held, so naming it again cancels its removal).
     #[inline]
-    pub fn set(&mut self, index: usize, key: Option<usize>, make: impl FnOnce() -> R, view: Option<V>) -> Change {
+    pub fn set_entry(
+        &mut self,
+        index: usize,
+        key: Option<usize>,
+        make: impl FnOnce() -> R,
+        view: Option<V>,
+        read_only: bool,
+    ) -> Change
+    where
+        R: StickyAlive,
+    {
         assert!(index < self.len, "descriptor index {index} out of {}", self.len);
         let page = &mut self.pages[index / PAGE];
         if page.is_none() {
             if key.is_none() { return Change::default(); }
             let first = index - index % PAGE;
-            let made: Box<[Slot<V>]> = (0..PAGE.min(self.len - first)).map(|_| Slot { allocation: 0, view: None }).collect();
+            let made: Box<[Slot<V>]> = (0..PAGE.min(self.len - first))
+                .map(|_| Slot { allocation: 0, read_only: false, view: None })
+                .collect();
             PAGES.fetch_add(1, Relaxed);
             PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
             *page = Some(made);
@@ -217,6 +444,15 @@ impl<R, V> Dense<R, V> {
                     self.retired -= 1;
                     self.live += 1;
                     change.added = true;
+                    if a.committed {
+                        self.sticky_count -= 1;
+                    } else {
+                        change.needs_add = true;
+                        if self.keep_retired && !a.dirty {
+                            a.dirty = true;
+                            self.dirty_ids.push(new_id);
+                        }
+                    }
                 }
                 a.count += 1;
             }
@@ -227,12 +463,25 @@ impl<R, V> Dense<R, V> {
                     self.retired += 1;
                     self.live -= 1;
                     change.retired = true;
+                    if a.committed {
+                        change.was_committed = true;
+                        change.retired_dead = !a.resource.is_alive();
+                        self.sticky_count += 1;
+                        if self.keep_retired && !a.sticky {
+                            a.sticky = true;
+                            self.sticky_ids.push(old_id);
+                        }
+                    } else if self.keep_retired && !a.dirty {
+                        a.dirty = true;
+                        self.dirty_ids.push(old_id);
+                    }
                 }
             }
             self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
         }
         let slot = &mut self.pages[index / PAGE].as_mut().expect("made")[index % PAGE];
         slot.allocation = new_id;
+        slot.read_only = new_id != 0 && read_only;
         if slot.view.is_some() || view.is_some() {
             self.typed = self.typed + usize::from(view.is_some()) - usize::from(slot.view.is_some());
             let old_view = std::mem::replace(&mut slot.view, view);
@@ -253,47 +502,101 @@ impl<R, V> Dense<R, V> {
         self.ids.remove(&a.key);
         self.free.push(id);
         self.retired -= 1;
-        for recent in &mut self.recent {
-            if *recent == id { *recent = 0; }
+        let slot = direct_slot(a.key);
+        if self.direct[slot].1 == id {
+            self.direct[slot] = (0, 0);
         }
         a.resource
     }
 
-    /// Brings Metal's membership to the desired one: one `add` for each allocation with entries
-    /// the set does not hold, one `remove` for each it holds that has none. The caller publishes
-    /// the set (if either count is not 0) and only then calls [`Self::finish_commit`].
-    pub fn reconcile(&mut self, mut add: impl FnMut(&R), mut remove: impl FnMut(&R)) -> (u64, u64) {
+    /// Brings Metal's membership to the exact desired one in O(changed) time: one `add` for each
+    /// allocation with entries the set does not hold, one `remove` for each it holds that has none.
+    /// The caller publishes the set (if either count is not 0) and only then calls [`Self::finish_commit`].
+    pub fn reconcile(&mut self, add: impl FnMut(&R), remove: impl FnMut(&R)) -> (u64, u64) {
+        self.reconcile_sticky(add, remove, |_, _| true)
+    }
+
+    /// Brings Metal's membership up to date in O(changed + sticky) time, removing a committed
+    /// `count == 0` allocation only when `should_remove(key, resource)` returns `true`.
+    /// Live allocations where `should_remove` returns `false` remain committed and owned so
+    /// ring-heap `1 -> 0 -> 1` overwrites trigger zero residency-set commits.
+    pub fn reconcile_sticky(
+        &mut self,
+        mut add: impl FnMut(&R),
+        mut remove: impl FnMut(&R),
+        mut should_remove: impl FnMut(usize, &R) -> bool,
+    ) -> (u64, u64) {
         let (mut adds, mut removes) = (0, 0);
-        for a in self.allocations.iter_mut().flatten() {
+        for id in self.dirty_ids.drain(..) {
+            let Some(a) = self.allocations[id as usize].as_mut() else { continue };
+            a.dirty = false;
             match (a.committed, a.count != 0) {
                 (false, true) => {
                     add(&a.resource);
                     adds += 1;
+                    a.committed = true;
+                }
+                (false, false) => {
+                    self.retired_ids.push(id);
                 }
                 (true, false) => {
-                    remove(&a.resource);
-                    removes += 1;
+                    if should_remove(a.key, &a.resource) {
+                        remove(&a.resource);
+                        removes += 1;
+                        a.committed = false;
+                        self.sticky_count -= 1;
+                        self.retired_ids.push(id);
+                    } else if !a.sticky {
+                        a.sticky = true;
+                        self.sticky_ids.push(id);
+                    }
                 }
-                _ => {}
+                (true, true) => {}
             }
-            a.committed = a.count != 0;
+        }
+        let mut i = 0;
+        while i < self.sticky_ids.len() {
+            let id = self.sticky_ids[i];
+            let Some(a) = self.allocations[id as usize].as_mut() else {
+                self.sticky_ids.swap_remove(i);
+                continue;
+            };
+            if a.count != 0 {
+                // Re-used while still resident: leave committed, drop from sticky list.
+                a.sticky = false;
+                self.sticky_ids.swap_remove(i);
+            } else if !a.committed {
+                a.sticky = false;
+                self.retired_ids.push(id);
+                self.sticky_ids.swap_remove(i);
+            } else if should_remove(a.key, &a.resource) {
+                remove(&a.resource);
+                removes += 1;
+                a.committed = false;
+                a.sticky = false;
+                self.sticky_count -= 1;
+                self.retired_ids.push(id);
+                self.sticky_ids.swap_remove(i);
+            } else {
+                i += 1;
+            }
         }
         (adds, removes)
     }
 
     /// The reconciled membership is published (or had no difference): the heap lets its retired
-    /// objects and their views go, and returns them. Work submitted before may still read them
-    /// (the caller keeps them until it has finished).
+    /// non-committed objects and their views go, and returns them. Work submitted before may still
+    /// read them (the caller keeps them until it has finished).
     pub fn finish_commit(&mut self) -> (Vec<R>, Vec<V>) {
         let mut gone = Vec::new();
-        if self.retired != 0 {
-            for id in 1..self.allocations.len() {
-                if self.allocations[id].as_ref().is_some_and(|a| a.count == 0) {
-                    gone.push(self.release(id as u32));
-                }
+        let mut retired = std::mem::take(&mut self.retired_ids);
+        for id in retired.drain(..) {
+            if self.allocations[id as usize].as_ref().is_some_and(|a| a.count == 0 && !a.committed) {
+                gone.push(self.release(id));
             }
         }
-        debug_assert_eq!(self.retired, 0);
+        self.retired_ids = retired;
+        debug_assert_eq!(self.retired, self.sticky_count);
         (gone, std::mem::take(&mut self.views))
     }
 
@@ -308,7 +611,7 @@ impl<R, V> Dense<R, V> {
 mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
-    use std::{collections::{HashMap, HashSet}, rc::Rc};
+    use std::{collections::HashSet, rc::Rc};
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.
@@ -322,6 +625,7 @@ mod tests {
 
     #[test]
     fn random_sequences_match_old_maps_and_retain_through_commit() {
+        use std::collections::HashMap;
         const SLOTS: usize = 8195;
         let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(SLOTS, true);
         let mut slots: Vec<Option<(usize, bool)>> = vec![None; SLOTS];
@@ -345,7 +649,7 @@ mod tests {
             if let Some((id, r)) = gone { retired.insert(id, r); }
             let made = std::cell::Cell::new(false);
             let change = dense.set(i, key, || { made.set(true); resource.clone().expect("a key") }, typed.then(|| Rc::new(n)));
-            assert_eq!(change, Change { added, retired: old_retired });
+            assert_eq!((change.added, change.retired), (added, old_retired));
             if made.get() { assert!(added, "an object is taken only for an allocation the heap did not hold"); }
             slots[i] = key.map(|k| (k, typed));
             assert_eq!(dense.get(i).map(|(k, r, v)| (k, **r, v.is_some())), key.map(|k| (k, k, typed)));
@@ -395,10 +699,10 @@ mod tests {
         dense.finish_commit();
         drop(resource);
         dense.set(4096, None, || unreachable!(), None);
-        assert_eq!(dense.set(8194, None, || unreachable!(), None), Change { added: false, retired: true });
+        assert_eq!(dense.set(8194, None, || unreachable!(), None), Change { added: false, retired: true, needs_add: false, was_committed: true, retired_dead: false });
         assert!(weak.upgrade().is_some(), "owned until the removal is committed");
         // Named again before the commit: the removal is cancelled, with the object the heap kept.
-        assert_eq!(dense.set(0, Some(7), || panic!("retired allocation reused"), None), Change { added: true, retired: false });
+        assert_eq!(dense.set(0, Some(7), || panic!("retired allocation reused"), None), Change { added: true, retired: false, needs_add: false, was_committed: false, retired_dead: false });
         assert_eq!(dense.reconcile(|_| unreachable!(), |_| unreachable!()), (0, 0));
         dense.finish_commit();
         dense.set(0, None, || unreachable!(), None);
@@ -470,5 +774,75 @@ mod tests {
         dense.reconcile(|_| unreachable!(), |_| unreachable!());
         dense.finish_commit();
         assert_eq!((dense.retired_views(), Rc::strong_count(&view1), Rc::strong_count(&view2)), (0, 1, 1));
+    }
+
+    #[test]
+    fn read_only_flags_track_live_entries() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(16, true);
+        dense.set_entry(0, Some(1), || Rc::new(1), None, true);
+        dense.set_entry(1, Some(2), || Rc::new(2), None, false);
+        assert!(dense.is_read_only(0));
+        assert!(!dense.is_read_only(1));
+
+        assert_eq!(dense.reconcile(|_| {}, |_| {}), (2, 0));
+        dense.finish_commit();
+
+        dense.set_entry(0, None, || unreachable!(), None, false);
+        dense.set_entry(1, None, || unreachable!(), None, false);
+        assert_eq!(dense.reconcile(|_| unreachable!(), |_| {}), (0, 2));
+        dense.finish_commit();
+        assert_eq!(dense.retired(), 0);
+    }
+
+    #[test]
+    fn sticky_reconcile_keeps_live_allocations_and_removes_only_evicted_or_swept() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(16, true);
+        let live_tex = Rc::new(10);
+        let dead_tex = Rc::new(20);
+        let c1 = dense.set_entry(0, Some(10), || live_tex.clone(), None, true);
+        let c2 = dense.set_entry(1, Some(20), || dead_tex.clone(), None, true);
+        assert!(c1.needs_add && c2.needs_add);
+        assert_eq!(dense.reconcile_sticky(|_| {}, |_| unreachable!(), |_, _| false), (2, 0));
+        dense.finish_commit();
+        assert_eq!(dense.sticky_retired(), 0);
+
+        // Both drop 1 -> 0 on ring-heap overwrite.
+        let r1 = dense.set_entry(0, None, || unreachable!(), None, false);
+        let r2 = dense.set_entry(1, None, || unreachable!(), None, false);
+        assert!(r1.retired && r1.was_committed);
+        assert!(r2.retired && r2.was_committed);
+        assert_eq!(dense.sticky_retired(), 2);
+
+        // Reconcile while only key 20 is evicted (dead): key 10 stays sticky-resident!
+        let mut removed = Vec::new();
+        let (adds, removes) = dense.reconcile_sticky(
+            |_| unreachable!(),
+            |r| removed.push(**r),
+            |key, _| key == 20,
+        );
+        assert_eq!((adds, removes), (0, 1));
+        assert_eq!(removed, [20]);
+        let (gone, _) = dense.finish_commit();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(*gone[0], 20);
+        assert_eq!(dense.sticky_retired(), 1);
+        assert_eq!(dense.membership(), HashSet::from([10]));
+
+        // Ring heap re-binds key 10: zero clone, zero needs_add, zero commit!
+        let readd = dense.set_entry(2, Some(10), || panic!("still owned by sticky dense"), None, true);
+        assert!(readd.added && !readd.needs_add);
+        assert_eq!(dense.sticky_retired(), 0);
+        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| unreachable!(), |_, _| true), (0, 0));
+        dense.finish_commit();
+        assert_eq!(dense.membership(), HashSet::from([10]));
+
+        // Clear key 10 again and sweep it via eager reconcile.
+        dense.set_entry(2, None, || unreachable!(), None, false);
+        assert_eq!(dense.sticky_retired(), 1);
+        assert_eq!(dense.reconcile(|_| unreachable!(), |_| {}), (0, 1));
+        let (gone, _) = dense.finish_commit();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(dense.sticky_retired(), 0);
+        assert!(dense.membership().is_empty());
     }
 }

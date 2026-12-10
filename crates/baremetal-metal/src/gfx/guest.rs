@@ -3,7 +3,7 @@
 use super::*;
 use baremetal_backend::guest_descriptor::{
     CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestDifference, GuestDifferenceKind,
-    GuestEntry, GuestFeedback, GuestJob, VIEW_TAG, valid_slot,
+    GuestEntry, GuestFeedback, GuestJob, GuestReject, VIEW_TAG, check_vsharp, table_page, valid_slot, vsharp_range,
 };
 use baremetal_shader::emit::HEAP_VIEWS;
 use objc2_foundation::NSString;
@@ -91,6 +91,11 @@ impl GuestSlots {
             };
         }
         let v = self.chunks[index >> CHUNK_SHIFT].as_ref()?[index & CHUNK_MASK];
+        if decode_vsharp_title_va(v).is_none() {
+            self.resolved[word] |= bit;
+            self.chunks[index >> CHUNK_SHIFT].as_mut().unwrap()[index & CHUNK_MASK] = [0, 0, 0, 0];
+            return Some(Some((0, 0)));
+        }
         let Some((table_buf, first_pair, pair_end)) = self.table.as_ref() else {
             return Some(None);
         };
@@ -102,15 +107,18 @@ impl GuestSlots {
             )
         };
         let heap_entries = heap_buf.contents().as_ptr().cast::<[u64; 3]>();
-        let (gpu, size) = resolve_guest_vsharp(
+        let Some((gpu, size)) = resolve_guest_vsharp(
             v,
             table_words,
             heap_entries,
             *first_pair,
             *pair_end,
             mru,
-        )
-        .unwrap_or((0, 0));
+        ) else {
+            self.resolved[word] |= bit;
+            self.chunks[index >> CHUNK_SHIFT].as_mut().unwrap()[index & CHUNK_MASK] = [0, 0, 0, 1];
+            return Some(None);
+        };
         self.resolved[word] |= bit;
         self.chunks[index >> CHUNK_SHIFT].as_mut().unwrap()[index & CHUNK_MASK] =
             [gpu as u32, (gpu >> 32) as u32, size, 0];
@@ -118,18 +126,44 @@ impl GuestSlots {
     }
 }
 
-#[derive(Default)]
 pub(super) struct HeapState {
     pub(super) pairs: Cell<Option<(usize, usize)>>,
     feedback: OnceCell<Sink>,
     has_active: Cell<bool>,
+    /// Conservative default (`true`): set to `false` when `PoolTable::has_va_aliases == false`
+    /// to enable zero-lookup raw-V# title-VA interval decoding for compute hazard planning.
+    has_va_aliases: Cell<bool>,
     state: RefCell<GuestSlots>,
+}
+
+impl Default for HeapState {
+    fn default() -> Self {
+        Self {
+            pairs: Cell::new(None),
+            feedback: OnceCell::new(),
+            has_active: Cell::new(false),
+            has_va_aliases: Cell::new(true),
+            state: RefCell::new(GuestSlots::default()),
+        }
+    }
 }
 
 impl HeapState {
     #[inline]
     pub(super) fn has_active(&self) -> bool {
         self.has_active.get()
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn has_va_aliases(&self) -> bool {
+        self.has_va_aliases.get()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(super) fn set_va_aliases(&self, has_aliases: bool) {
+        self.has_va_aliases.set(has_aliases);
     }
 
     #[inline]
@@ -239,37 +273,125 @@ impl HeapState {
         state.resolve_index(heap_buf, index, &mut mru)
     }
 
-    pub(super) fn for_each_effective_range(
+    /// Returns `true` when `va_aliases == false` and every slot across `ranges` is an active
+    /// raw-V# guest slot (not yet rewritten to GPU VA), so hazard planning can decode title-VA
+    /// intervals directly with zero page-table lookups and zero Metal heap reads.
+    pub(super) fn can_decode_title_va_ranges(
         &self,
-        heap_buf: &MtlBuffer,
         heap_count: usize,
         ranges: &[crate::backend::HeapRange],
-        mut visit: impl FnMut(u64, u64, bool, bool),
+        va_aliases: bool,
     ) -> bool {
-        let mut state = self.state.borrow_mut();
-        let mut mru = [PageMru::default(); 4];
-        let entries = heap_buf.contents().as_ptr().cast::<[u64; 3]>();
+        if va_aliases || !self.has_active.get() {
+            return false;
+        }
+        let state = self.state.borrow();
         for range in ranges {
             for index in range.start..range.end.min(heap_count) {
-                let [start, _, metadata] = match state.resolve_index(heap_buf, index, &mut mru) {
-                    Some(Some((gpu, size))) => [gpu, 0, u64::from(size)],
-                    Some(None) => return false,
-                    // SAFETY: `index < heap_count` is within the live shared heap buffer.
-                    None => unsafe { entries.add(index).read_volatile() },
-                };
-                let size = u64::from(metadata as u32);
-                if start != 0 && size != 0 {
-                    visit(
-                        start,
-                        start.saturating_add(size),
-                        range.writes,
-                        range.pool_pairs,
-                    );
+                let word = index >> 6;
+                let bit = 1u64 << (index & 63);
+                let active = state.active.get(word).is_some_and(|&w| w & bit != 0);
+                let resolved = state.resolved.get(word).is_some_and(|&w| w & bit != 0);
+                if !active || resolved {
+                    return false;
                 }
             }
         }
         true
     }
+
+    /// Decodes a single `HeapRange` directly into half-open `(title_va, title_va + size)` intervals
+    /// from raw 16-byte V# words (2 shifts + 1 multiply; zero page-table lookups, zero heap reads).
+    /// Returns `None` if any slot is not an active raw-V# guest slot or if `va_aliases == true`.
+    pub(super) fn try_for_each_title_va_range(
+        &self,
+        heap_count: usize,
+        range: crate::backend::HeapRange,
+        va_aliases: bool,
+        mut visit: impl FnMut(u64, u64, bool, bool),
+    ) -> Option<bool> {
+        if va_aliases || !self.has_active.get() {
+            return None;
+        }
+        let state = self.state.borrow();
+        let end = range.end.min(heap_count);
+        for index in range.start..end {
+            let word = index >> 6;
+            let bit = 1u64 << (index & 63);
+            let active = state.active.get(word).is_some_and(|&w| w & bit != 0);
+            let resolved = state.resolved.get(word).is_some_and(|&w| w & bit != 0);
+            if !active || resolved {
+                return None;
+            }
+            let chunk = state.chunks.get(index >> CHUNK_SHIFT)?.as_ref()?;
+            let v = chunk[index & CHUNK_MASK];
+            if let Some((start, stop)) = decode_vsharp_title_va(v) {
+                visit(start, stop, range.writes, range.pool_pairs);
+            }
+        }
+        Some(true)
+    }
+
+    pub(super) fn for_each_effective_range_one(
+        &self,
+        heap_buf: &MtlBuffer,
+        heap_count: usize,
+        range: crate::backend::HeapRange,
+        mut visit: impl FnMut(u64, u64, bool, bool),
+        mut visit_tex: impl FnMut(usize, u64),
+    ) -> bool {
+        let mut state = self.state.borrow_mut();
+        let mut mru = [PageMru::default(); 4];
+        let entries = heap_buf.contents().as_ptr().cast::<[u64; 3]>();
+        for index in range.start..range.end.min(heap_count) {
+            let [start, texture, metadata] = match state.resolve_index(heap_buf, index, &mut mru) {
+                Some(Some((gpu, size))) => [gpu, 0, u64::from(size)],
+                Some(None) => return false,
+                // SAFETY: `index < heap_count` is within the live coherent shared heap buffer.
+                None => unsafe { entries.add(index).read() },
+            };
+            if texture != 0 {
+                visit_tex(index, start);
+            }
+            let size = u64::from(metadata as u32);
+            if start != 0 && size != 0 {
+                visit(
+                    start,
+                    start.saturating_add(size),
+                    range.writes,
+                    range.pool_pairs,
+                );
+            }
+        }
+        true
+    }
+}
+
+/// Decodes a raw 16-byte GFX10 buffer descriptor (`V#`) directly into its half-open title
+/// virtual-address interval `(title_va, title_va + size)` using 2 shifts + 1 multiply, with
+/// zero page-table lookups and zero Metal heap reads.
+///
+/// Sound for buffer-hazard overlap checks when `PoolTable::has_va_aliases == false` and all
+/// compared intervals are in title-VA space.
+#[inline]
+pub(super) fn decode_vsharp_title_va(v: [u32; 4]) -> Option<(u64, u64)> {
+    let addr = (u64::from(v[1] & 0xffff) << 32) | u64::from(v[0]);
+    let element = (v[1] >> 16) & 0x3fff;
+    let cbv = v[3] == CONSTANT_DWORD3;
+    let raw = ((v[3] >> 28) & 3) == 3;
+    let unit = if raw {
+        1
+    } else if cbv {
+        16
+    } else {
+        element
+    };
+    let size = u64::from(v[2]) * u64::from(unit);
+    let end = addr.checked_add(size)?;
+    if addr == 0 || size == 0 || size > u64::from(u32::MAX) || end > (1u64 << 40) {
+        return None;
+    }
+    Some((addr, end))
 }
 
 fn resolve_guest_vsharp(
@@ -280,21 +402,10 @@ fn resolve_guest_vsharp(
     pair_end: u32,
     mru: &mut [PageMru; 4],
 ) -> Option<(u64, u32)> {
-    let element = (v[1] >> 16) & 0x3fff;
-    let cbv = v[3] == CONSTANT_DWORD3;
-    let raw = ((v[3] >> 28) & 3) == 3;
-    let addr = (u64::from(v[1] & 0xffff) << 32) | u64::from(v[0]);
-    let unit = if raw { 1 } else if cbv { 16 } else { element };
-    let size = u64::from(v[2]) * u64::from(unit);
-    if addr == 0 || size == 0 || size > u64::from(u32::MAX) || addr + size > (1u64 << 40) {
-        return None;
-    }
+    let (addr, size, _) = vsharp_range(v);
     let first = addr >> 16;
-    let last = (addr + size - 1) >> 16;
-    if last - first >= 2048 {
-        return None;
-    }
-    if first == last {
+    let one_page = addr != 0 && size != 0 && size <= u64::from(u32::MAX) && (addr + size - 1) >> 16 == first;
+    if one_page && addr + size <= 1 << 40 {
         let slot = &mru[(first as usize) & 3];
         if slot.page == first {
             let offset = (addr as u32).wrapping_sub(slot.pair_y);
@@ -304,44 +415,28 @@ fn resolve_guest_vsharp(
             return None;
         }
     }
-    let page_entry = |a: u64| -> (u32, u32) {
-        let lo = a as u32;
-        let hi = (a >> 32) as u32;
-        let block = table[((hi << 4) | (lo >> 28)) as usize];
-        let at = 4096 + 2 * (((block as usize) << 12) | (((lo >> 16) as usize) & 0xfff));
-        if at + 1 >= table.len() {
-            (first_pair, 0)
-        } else {
-            (table[at], table[at + 1])
-        }
+    let (mut pair_y, mut base) = (0, (0, 0));
+    let page = |a: u64| {
+        let entry = table_page(table, first_pair, a);
+        pair_y = entry.1;
+        entry
     };
-    let pair = page_entry(addr);
-    if pair.0 <= first_pair || pair.0 >= pair_end || ((pair.0 - first_pair) & 1) != 0 {
-        return None;
-    }
-    for page in (first + 1)..=last {
-        if page_entry(page << 16) != pair {
-            return None;
-        }
-    }
-    // SAFETY: `pair.0 < pair_end <= heap.count` is within the live shared heap buffer.
-    let [base_gpu, _, base_size] = unsafe { heap_entries.add(pair.0 as usize).read_volatile() };
-    if base_gpu == 0 {
-        return None;
-    }
-    if first == last {
+    let read = |pair: u32| {
+        // SAFETY: `pair < pair_end <= heap.count` is within the live shared heap buffer.
+        let [gpu, _, size] = unsafe { heap_entries.add(pair as usize).read_volatile() };
+        base = (gpu, size);
+        base
+    };
+    let got = check_vsharp(v, first_pair, pair_end, page, read);
+    if one_page && base.0 != 0 {
         mru[(first as usize) & 3] = PageMru {
             page: first,
-            pair_y: pair.1,
-            base_gpu,
-            base_size,
+            pair_y,
+            base_gpu: base.0,
+            base_size: base.1,
         };
     }
-    let offset = (addr as u32).wrapping_sub(pair.1);
-    if u64::from(offset) + size > base_size {
-        return None;
-    }
-    Some((base_gpu + u64::from(offset), size as u32))
+    got.ok().map(|(gpu, size)| (gpu, size as u32))
 }
 
 #[repr(C)]
@@ -560,6 +655,9 @@ impl Metal {
         }
         self.guest.kernels(self)?;
         let count = job.entries.len();
+        if count >> GuestReject::SHIFT != 0 {
+            return Err("guest descriptor job too long for its feedback ids");
+        }
         let pool = &self.guest.pool;
         let entries = pool.take(self, std::mem::size_of_val(job.entries), false)?;
         let feedback = pool.take(
@@ -567,10 +665,23 @@ impl Metal {
             size_of::<FeedbackHeader>() + count * size_of::<u32>(),
             false,
         )?;
+        // Verify: translation writes shadow[0..count]; shadow[count + id] holds entry id's CPU
+        // heap entry as staged now, the compare's reference. The live heap is no reference: the
+        // mirror rewrites fixed slots for later submissions before the GPU runs this job (#46).
+        // `execute` stages after this submission's mirrors, under the title lock that the
+        // deferred mirrors also need.
         let shadow = job
             .verify
-            .then(|| pool.take(self, count * ENTRY, true))
+            .then(|| pool.take(self, 2 * count * ENTRY, false))
             .transpose()?;
+        if let Some(shadow) = &shadow {
+            let cpu = shadow.buffer().contents().cast::<[u64; 3]>().as_ptr();
+            for (id, entry) in job.entries.iter().enumerate() {
+                let words = heap.argument_words(entry.index as usize);
+                // SAFETY: the shared shadow is exclusive until this job finishes and holds 2 * count.
+                unsafe { cpu.add(count + id).write(words) };
+            }
+        }
         // SAFETY: both shared buffers are exclusive until this job finishes and hold the writes.
         unsafe {
             entries
@@ -651,6 +762,9 @@ impl Metal {
         }
         self.guest.kernels(self)?;
         let count = job.entries.len();
+        if count >> GuestReject::SHIFT != 0 {
+            return Err("guest descriptor job too long for its feedback ids");
+        }
         let pool = &self.guest.pool;
         let entries = pool.take(self, std::mem::size_of_val(job.entries), false)?;
         let feedback = pool.take(
@@ -853,6 +967,29 @@ impl Pending {
         }
     }
 
+    /// Job entry ids of the kernel's rejection list; counts and logs each reason.
+    fn rejected_ids(&self, raw: &[u32], reasons: &mut [u64; 5]) -> Vec<usize> {
+        raw.iter()
+            .map(|&raw| {
+                let (id, reason) = crate::guest_reject::split(raw);
+                let (index, v) = if self.compact {
+                    let e = self.compact_entries()[id as usize];
+                    (e.index, e.v)
+                } else {
+                    let e = self.entries()[id as usize];
+                    (e.index, std::array::from_fn(|i| {
+                        u32::from_le_bytes(e.slot[16 + 4 * i..20 + 4 * i].try_into().unwrap())
+                    }))
+                };
+                if let Some(reason) = reason {
+                    reasons[reason as usize] += 1;
+                }
+                crate::guest_reject::note(index, v, reason, true);
+                id as usize
+            })
+            .collect()
+    }
+
     fn read_feedback(&mut self) {
         self.reported = true;
         let p = self
@@ -868,17 +1005,20 @@ impl Pending {
         let ids = p.wrapping_add(1).cast::<u32>();
         // SAFETY: the kernel appends rejected IDs at the start and pending IDs at the end.
         // Each thread writes at most one ID, so the initialized ranges cannot overlap.
-        let rejected = unsafe { std::slice::from_raw_parts(ids, fallback as usize) };
+        let raw = unsafe { std::slice::from_raw_parts(ids, fallback as usize) };
+        let mut reasons = [0; 5];
+        let rejected = self.rejected_ids(raw, &mut reasons);
         if self.compact {
             let entries = self.compact_entries();
             if !rejected.is_empty() {
                 let mut report = self.sink.lock().unwrap();
-                report.rejected_compact.extend(rejected.iter().map(|&id| {
-                    let e = entries[id as usize];
-                    (e.index, e.v)
-                }));
+                report
+                    .rejected_compact
+                    .extend(rejected.iter().map(|&id| (entries[id].index, entries[id].v)));
+                add_reasons(&mut report, reasons);
             }
             frame_time::count(Metric::GuestFallback, fallback);
+            frame_time::count(Metric::GuestLateFallback, fallback);
             return;
         }
         let pending_ids = unsafe {
@@ -889,7 +1029,8 @@ impl Pending {
         let mut report = self.sink.lock().unwrap();
         report
             .rejected
-            .extend(rejected.iter().map(entry_at).map(|e| (e.index, e.slot)));
+            .extend(rejected.iter().map(|&id| (entries[id].index, entries[id].slot)));
+        add_reasons(&mut report, reasons);
         report.matched += matched;
         report.gpu_differs += gpu;
         report.size_differs += size;
@@ -922,6 +1063,13 @@ impl Pending {
         frame_time::count(Metric::GuestCpuPending, pending);
         frame_time::count(Metric::GuestMismatch, gpu + size + pending);
         frame_time::count(Metric::GuestFallback, fallback);
+        frame_time::count(Metric::GuestLateFallback, fallback);
+    }
+}
+
+fn add_reasons(report: &mut GuestFeedback, reasons: [u64; 5]) {
+    for (total, n) in report.reasons.iter_mut().zip(reasons) {
+        *total += n;
     }
 }
 
@@ -943,6 +1091,7 @@ impl Drop for Pending {
             }
             drop(report);
             frame_time::count(Metric::GuestFallback, u64::from(self.params.count));
+            frame_time::count(Metric::GuestLateFallback, u64::from(self.params.count));
         }
     }
 }

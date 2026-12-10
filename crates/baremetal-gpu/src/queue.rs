@@ -296,6 +296,12 @@ impl Written {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Frames presented so far ([`FRAMES`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn frames() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 /// Bytes of this process's memory, false if they cannot be read.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_bytes(at: usize, out: &mut [u8]) -> bool {

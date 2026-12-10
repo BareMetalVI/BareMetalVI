@@ -11,7 +11,11 @@ pub(crate) enum PrepMode {
 
 impl PrepMode {
     pub(crate) fn read(switch: &baremetal_core::switches::Switch) -> Self {
-        match switch.value().as_str() {
+        Self::from_value(&switch.value())
+    }
+
+    pub(crate) fn from_value(value: &str) -> Self {
+        match value {
             "1" => Self::On,
             "verify" => Self::Verify,
             _ => Self::Off,

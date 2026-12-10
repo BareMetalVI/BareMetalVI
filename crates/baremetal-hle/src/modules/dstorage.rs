@@ -360,16 +360,31 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
+/// The title polls this in a tight loop and never reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let pending = status_result(this, index) == E_PENDING;
     if pending {
-        // Debugging: a request polled this long is stuck; say where its queue's requests are.
+        std::hint::spin_loop();
+        // Debugging: log at most once every 5 s of wall time (never per-5000 tight spin polls,
+        // which starved the dstorage scheduler mutex and flooded logs once lifted calls got fast).
         static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(5000) {
-            log_pending(this, index, n);
+        if (n & 0xFFFF) == 0 {
+            static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            static LAST_LOG_MS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now_ms = ORIGIN
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis() as u64;
+            let last = LAST_LOG_MS.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last) >= 5_000
+                && LAST_LOG_MS
+                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                log_pending(this, index, n);
+            }
         }
     }
     !pending

@@ -1693,7 +1693,7 @@ mod tests {
         assert!(a1.pending.lock().unwrap().is_empty());
         assert!(a1.path.exists());
 
-        // Reload the converted metallib from a fresh temporary URL (as a second run does)
+        // Load the converted metallib again from memory (as a second run does)
         // and verify FailOnBinaryArchiveMiss hits on the reopened archive.
         let l2 = crate::metal::load_library(&m.dev, &lib).unwrap();
         let name2 = l2.functionNames().iter().next().unwrap();

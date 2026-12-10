@@ -188,7 +188,7 @@ pub fn find(name: &str) -> Option<&'static Switch> {
 /// The owner's approved default-on switches of 2 December (#824, #944, foxhound water fixes): each
 /// is on with nothing set and off with `=0`. The weekly kill-switch sweep (#56) turns each off in turn.
 pub const APPROVED: &[&Switch] = &[
-    &list::SUBMIT_THREAD, &list::PROBES_ASYNC, &list::AMBIENT_FAST, &list::HANDLES_RWLOCK,
+    &list::SUBMIT_THREAD, &list::AMBIENT_FAST, &list::HANDLES_RWLOCK,
     &list::ENSURE_MEMO, &list::BAKE_HELD_ONCE, &list::COMPUTE_HAZARD_SAME_PIPE_FREE, &list::QUICK_RUN,
     &list::ENTRIES_PAGE_LIVE, &list::NOTE_WRITTEN_MEMO, &list::FAST_HASH, &list::NAMES_ONCE_A_FRAME,
     &list::TEXTURE_BACK, &list::LDS_FIRST_INIT, &list::SHADER_WIDE_LOOP_EXITS,
@@ -234,8 +234,8 @@ mod tests {
     #[test]
     fn approved_switches_are_on_by_default_and_zero_turns_them_off() {
         use list::*;
-        let on_off: [&Switch; 8] = [
-            &SUBMIT_THREAD, &PROBES_ASYNC, &AMBIENT_FAST, &HANDLES_RWLOCK,
+        let on_off: [&Switch; 7] = [
+            &SUBMIT_THREAD, &AMBIENT_FAST, &HANDLES_RWLOCK,
             &COMPUTE_HAZARD_SAME_PIPE_FREE, &LDS_FIRST_INIT, &SHADER_WIDE_LOOP_EXITS,
             &SHADER_WATER_TILE_LIGHTING,
         ];
@@ -260,6 +260,49 @@ mod tests {
         tested.sort_unstable();
         approved.sort_unstable();
         assert_eq!(approved, tested, "APPROVED lists exactly the switches checked here");
+    }
+
+    /// `PROBES_ASYNC` left the approved set: its worker's probe results can land a frame after the
+    /// submission they belong to, which shows as double images in the intro, and turning it off
+    /// costs nothing measurable (#171). Off with nothing set, on with `1`.
+    #[test]
+    fn probes_async_is_off_by_default_and_one_turns_it_on() {
+        let s = &list::PROBES_ASYNC;
+        assert_eq!(s.rule, Rule::SetNotZero, "{}", s.name);
+        assert!(!s.on_for(None), "{}", s.name);
+        assert!(s.on_for(Some(OsStr::new("1"))) && !s.on_for(Some(OsStr::new("0"))), "{}", s.name);
+        assert!(!APPROVED.iter().any(|a| a.name == s.name), "{}", s.name);
+    }
+
+    /// #148 lands with guest descriptors and its direct path on (house: 121 -> 82.5 ms); `0` turns each off.
+    #[test]
+    fn guest_descriptors_and_the_direct_path_are_on_by_default() {
+        let gd = &list::GUEST_DESCRIPTORS;
+        assert_eq!((gd.kind, gd.rule, gd.default, gd.status), (Kind::Enum, Rule::Value, "1", Status::Stable), "{}", gd.name);
+        let direct = &list::GD_DIRECT;
+        assert_eq!((direct.rule, direct.default, direct.status), (Rule::UnlessZero, "on", Status::KillSwitch), "{}", direct.name);
+        assert!(direct.on_for(None) && !direct.on_for(Some(OsStr::new("0"))), "{}", direct.name);
+    }
+
+    /// The measured CPU fast paths of #1: on with nothing set, off with `=0`. The enum ones take
+    /// `1` as their default; their read sites map `0` to off and keep `verify`.
+    #[test]
+    fn cpu_fast_path_switches_default_on_and_zero_turns_them_off() {
+        use list::*;
+        let zero = Some(OsStr::new("0"));
+        for s in [
+            &ARGS_MEMO, &ENCODE_DEDUP, &TIMER_COMPLETION_WAKE, &TIMER_COALESCE_PUMP,
+            &TEXTURE_SUBRESOURCE_SYNC, &COMPUTE_COMPILE_OFFLOCK,
+        ] {
+            assert_eq!(s.rule, Rule::UnlessZero, "{}", s.name);
+            assert!(s.on_for(None) && !s.on_for(zero), "{}", s.name);
+        }
+        for s in [
+            &BAKE_SCAN_FAST, &ENSURE_FAST, &DRAIN_DEFERRED_FAST, &MEMORY_TABLE_FAST,
+            &NOTE_WRITTEN_FAST, &POOL_MAP_SIGNATURE, &QUICK_BUFFER_CLEANUP, &RESOURCE_REGISTRY,
+        ] {
+            assert_eq!((s.rule, s.default), (Rule::Value, "1"), "{}", s.name);
+        }
     }
 
     #[test]

@@ -13,11 +13,11 @@ pub(super) enum Mode {
 impl Mode {
     pub(super) fn from_switch() -> Self {
         match baremetal_core::switches::DESCRIPTOR_BATCH_SYNC
-            .var()
-            .as_deref()
+            .value()
+            .as_str()
         {
-            Ok("1") => Self::On,
-            Ok("check") => Self::Check,
+            "1" => Self::On,
+            "check" => Self::Check,
             _ => Self::Off,
         }
     }
@@ -194,23 +194,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let dependencies = self.batch_dependencies();
         let checking = self.descriptor_batch == Mode::Check;
         check.dependencies = checking.then_some(dependencies);
-        let mut heaps = CacheMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::default();
+        let mut heaps: Vec<(*const (), &NativeHeap<B>, Vec<Range<usize>>)> = Vec::new();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
-                Cmd::Dispatch {
-                    root,
-                    pso,
-                    indirect: None,
-                    count: None,
-                    ..
-                } => (root, pso.binding.as_ref()),
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
                 Cmd::Draw {
                     root,
                     binding,
                     targets,
                     pso,
-                    indirect: None,
-                    count: None,
                     ..
                 } if !targets.color.is_empty()
                     || targets.depth.is_some()
@@ -229,16 +221,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && self.quick_mirrors(heap)
                     && !matches!(heap.records.get(), super::super::list::Records::Released)
                 {
-                    heaps
-                        .entry(Rc::as_ptr(heap).cast())
-                        .or_insert_with(|| (heap, Vec::new()))
-                        .1
-                        .push(span);
+                    let ptr = Rc::as_ptr(heap).cast::<()>();
+                    if let Some((_, _, list)) = heaps.iter_mut().find(|(p, _, _)| *p == ptr) {
+                        list.push(span);
+                    } else {
+                        heaps.push((ptr, heap, vec![span]));
+                    }
                 }
             }
         }
 
-        for (identity, (heap, mut spans)) in heaps {
+        for (identity, heap, mut spans) in heaps {
             // Inaccessible and partially readable heaps keep the ordered kernel-read path.
             if !self.records_readable(heap) {
                 continue;
@@ -258,7 +251,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
+                self.classify_changes(heap, span, dependencies, &mut quick, None, None, |index| {
                     // SAFETY: records_readable covers the whole heap, including this slot.
                     (unsafe { record_loaded(heap.start + index as u64 * step) }, true, None)
                 });
@@ -391,5 +384,101 @@ mod tests {
         }
         assert_eq!(check.invalidated, 60);
         assert_eq!(check.results(), (0, 0));
+    }
+
+    #[test]
+    fn indirect_dispatch_and_draw_participate_in_batch_tables() {
+        use super::super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        for mode in [Mode::On, Mode::Check] {
+            let mut host = NativeHost::new(Recording::default());
+            host.guest_mode = PrepMode::Off;
+            host.descriptor_batch = mode;
+            host.memory.mapped(
+                0x7000_0000,
+                65536,
+                &PoolInfo {
+                    id: 1,
+                    base: 0x3000_0000,
+                    len: 65536,
+                    memory_entry: None,
+                },
+                0,
+            );
+            let mut slots = [0u32; 8 * 40];
+            let heap = host
+                .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 40)
+                .unwrap();
+            for i in 0..40 {
+                record(
+                    heap.start + i as u64 * 32,
+                    View::Constant(0x7000_0000 + i as u64 * 256, 256),
+                );
+            }
+
+            let mut list = NativeList::default();
+            let compute_pso = Rc::new(ComputePso {
+                pso: (),
+                threads: [1; 3],
+                binding: None,
+            });
+            list.set_compute_pipeline(&compute_pso);
+            // ExecuteIndirect dispatch without count buffer (span 0..16)
+            list.set_compute_root_table(0, &heap, 0);
+            list.dispatch_indirect(0x7000_4000).unwrap();
+            // ExecuteIndirect dispatch with count buffer (span 8..24)
+            list.set_compute_root_table(0, &heap, 8);
+            list.dispatch_indirect_counted(0x7000_4100, 0x7000_4200, 0)
+                .unwrap();
+
+            // ExecuteIndirect draw without count buffer (span 16..32) and with count buffer (span 24..40)
+            let rt = Rc::new(1usize);
+            list.set_render_targets(&[rt], None);
+            list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+            list.set_graphics_root_table(0, &heap, 16);
+            list.draw_indirect(0x7000_4300, false).unwrap();
+            list.set_graphics_root_table(0, &heap, 24);
+            list.draw_indirect_counted(0x7000_4400, false, 0x7000_4500, 1)
+                .unwrap();
+
+            let _scope = host.clean_tables.begin(true);
+            let mut check = host.batch_tables(&[&list]);
+            let deps = host.batch_dependencies();
+            let id = Rc::as_ptr(&heap).cast();
+
+            if mode == Mode::On {
+                for (start, end) in [(0, 16), (8, 24), (16, 32), (24, 40)] {
+                    assert!(
+                        host.clean_tables
+                            .contains((heap.start, id, start, end), deps),
+                        "indirect span {start}..{end} must be batched and marked clean"
+                    );
+                }
+                let mirrored = heap.heap.borrow();
+                assert_eq!(mirrored.len(), 40);
+                for i in 0..40 {
+                    assert_eq!(mirrored[&i], (0x3000_0000 + i * 256, 256));
+                }
+            } else {
+                for cmd in &list.cmds {
+                    match cmd {
+                        Cmd::Dispatch { root, pso, .. } => {
+                            check.sync_tables(&host, root, pso.binding.as_ref());
+                        }
+                        Cmd::Draw { root, binding, .. } => {
+                            check.sync_tables(&host, root, binding.as_deref());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(
+                    check.results(),
+                    (64, 0),
+                    "all 4 indirect 16-slot tables compared cleanly"
+                );
+            }
+        }
     }
 }

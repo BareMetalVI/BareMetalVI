@@ -422,7 +422,9 @@ pub fn run(
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;
     let layer = layer.as_ptr();
     // Debugging aid: BAREMETAL_FRAME_DUMP=<seconds>,<file.ppm> saves the last frame presented and
-    // logs the frame count and the shader work refused so far, once.
+    // logs the frame count and the shader work refused so far, once. With
+    // BAREMETAL_PRESENT_INTERPOLATION=check or on, the next generated midpoint is also saved, as
+    // <file>.interp.ppm with the real pictures around it (<file>.interp-prev.ppm, -next.ppm).
     if let Some((secs, path)) = baremetal_core::switches::FRAME_DUMP.var()
         .ok()
         .and_then(|v| {
@@ -444,6 +446,7 @@ pub fn run(
                 let _ = std::fs::write(&path, out);
                 tracing::warn!(w, h, path, "frame saved");
             }
+            baremetal_gpu::dump_next_generated(path.into());
         });
     }
     let engagement_menu = known

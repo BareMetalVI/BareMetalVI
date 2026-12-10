@@ -59,20 +59,30 @@ thread_local! {
     /// alike, and blocks reached alike beyond one every wave runs once (#273). Off, it takes what
     /// it took before, so a loop the unroller takes stays unrolled.
     pub(super) static GROUP_LOOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only counter of lockstep preparation/retry calls to verify fail-fast refusal skips them.
+    #[cfg(test)]
+    pub(super) static RETRY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The lockstep translation of `p` (see the module); with `swaps`, of [`structure::lockstep_swaps`].
-pub(super) fn retry(
-    c: &Container,
+/// Memoized lockstep CFG rewrite (`branches`), structurization (`structure::lockstep` /
+/// `structure::lockstep_swaps`), and uniformity checks for one `(native, p, res)` program.
+/// Avoids recomputing expensive lockstep structurization across `lockstep_first`, `paired_first`,
+/// and `retry_dead_lanes` retries on large shaders.
+#[derive(Default)]
+pub(super) struct Cache {
+    branched: Option<Program>,
+    // Indexed by `[swaps as usize][group_loops as usize]`.
+    plans: [[Option<Result<Structured, ShaderError>>; 2]; 2],
+}
+
+fn prepare(
     native: &NativeProgram,
-    p: &Program,
-    io: &Io,
+    q: &Program,
     res: &Resources,
-    options: Options,
     swaps: bool,
-) -> Result<HostShader, ShaderError> {
-    let q = branches(p);
-    let mut st = if swaps { structure::lockstep_swaps(&q)? } else { structure::lockstep(&q)? };
+    group_loops: bool,
+) -> Result<Structured, ShaderError> {
+    let mut st = if swaps { structure::lockstep_swaps(q)? } else { structure::lockstep(q)? };
     if let StageIo::Cs(cs) = &native.io
         && cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
     {
@@ -80,8 +90,8 @@ pub(super) fn retry(
         // wave is one host wave already. Each wave follows its own program counter, so a title
         // barrier is safe only where every thread arrives once.
         st.paired = native.wave64;
-        let once = super::lower::once_blocks(&q);
-        let alike = group_blocks(&q, &st, cs, &once);
+        let once = super::lower::once_blocks(q);
+        let alike = group_blocks(q, &st, cs, &once);
         if let Some(offset) = (0..q.blocks.len()).find_map(|b| {
             let at = q.blocks[b].insts.iter().find(|i| i.name() == "s_barrier")?;
             (!once[b] && !alike[b]).then_some(at.machine.offset)
@@ -92,21 +102,60 @@ pub(super) fn retry(
             // form: each console wave on host waves of its own, every wave arriving at the
             // barrier as on the console, where each wave follows its own program counter.
             // A wave32 group is that form already and still refuses.
-            if !native.wave64 || !GROUP_LOOPS.get() {
+            if !native.wave64 || !group_loops {
                 return Err(ShaderError::Unsupported { offset, what: UNEVEN_BARRIER });
             }
             st.paired = false;
         }
     }
-    if let Some(offset) = divergent(&q, &st) {
+    if let Some(offset) = divergent(q, &st) {
         return Err(ShaderError::Unsupported { offset, what: NOT_UNIFORM });
     }
     // The fast path's resources: `q` keeps `p`'s values and sites (it only adds a compare before
     // a branch), and a waterfall loop is proved on `p`'s own `s_cbranch_execnz`.
-    if let Some((offset, what)) = split_branch(&q, &st, &res.waterfall.reads) {
+    if let Some((offset, what)) = split_branch(q, &st, &res.waterfall.reads) {
         return Err(ShaderError::Unsupported { offset, what });
     }
-    emit_fast(c, native, &q, &st, io, res, options, None, super::MeshFit::default())
+    Ok(st)
+}
+
+/// The lockstep translation of `p` (see the module), reusing memoized structurization in `cache`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn retry_cached(
+    cache: &mut Cache,
+    c: &Container,
+    native: &NativeProgram,
+    p: &Program,
+    io: &Io,
+    res: &Resources,
+    options: Options,
+    swaps: bool,
+) -> Result<HostShader, ShaderError> {
+    #[cfg(test)]
+    RETRY_CALLS.set(RETRY_CALLS.get() + 1);
+    let gl = GROUP_LOOPS.get();
+    let q = cache.branched.get_or_insert_with(|| branches(p));
+    let plan = cache.plans[usize::from(swaps)][usize::from(gl)]
+        .get_or_insert_with(|| prepare(native, q, res, swaps, gl));
+    let st = match plan {
+        Ok(st) => st,
+        Err(e) => return Err(e.clone()),
+    };
+    emit_fast(c, native, q, st, io, res, options, None, super::MeshFit::default())
+}
+
+/// The lockstep translation of `p` (see the module); with `swaps`, of [`structure::lockstep_swaps`].
+#[cfg(test)]
+pub(super) fn retry(
+    c: &Container,
+    native: &NativeProgram,
+    p: &Program,
+    io: &Io,
+    res: &Resources,
+    options: Options,
+    swaps: bool,
+) -> Result<HostShader, ShaderError> {
+    retry_cached(&mut Cache::default(), c, native, p, io, res, options, swaps)
 }
 
 /// Whether `inst` is a uniform scalar memory load (`s_load_*` or `s_buffer_load_*`): per-wave

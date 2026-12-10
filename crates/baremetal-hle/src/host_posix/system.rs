@@ -1347,10 +1347,10 @@ pub extern "system" fn CreateMutexExW(
 }
 
 pub extern "system" fn ReleaseMutex(handle: *mut c_void) -> i32 {
-    let mutex = match super::handles_exclusive().get(&(handle as usize)) {
+    let mutex = super::handle_get(handle, |o| match o {
         Some(Object::Mutex(m)) => Some(m.clone()),
         _ => None,
-    };
+    });
     let Some(mutex) = mutex else {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -1498,10 +1498,10 @@ fn until(due: i64) -> Duration {
 }
 
 fn timer_of(handle: *mut c_void) -> Option<Arc<TimerObject>> {
-    match super::handles_exclusive().get(&(handle as usize)) {
+    super::handle_get(handle, |o| match o {
         Some(Object::Timer(t)) => Some(t.clone()),
         _ => None,
-    }
+    })
 }
 
 // shortcut: the completion routine of `SetWaitableTimer` never runs (it

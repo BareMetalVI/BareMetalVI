@@ -140,6 +140,8 @@ fn guest_descriptors_translate_and_verify() {
         );
     }
 
+    // The CPU entry the compare sees is the one staged with the job (#46).
+    metal.write_buffer(&heap, 1, &b, b.base.wrapping_add(64), 256);
     assert!(
         metal
             .translate_guest(
@@ -151,7 +153,6 @@ fn guest_descriptors_translate_and_verify() {
             )
             .is_empty()
     );
-    metal.write_buffer(&heap, 1, &b, b.base.wrapping_add(64), 256);
     metal
         .submit_passes(
             &queue,
@@ -180,7 +181,7 @@ fn guest_descriptors_translate_and_verify() {
 }
 
 fn entry(index: u32, words: [u32; 4]) -> GuestEntry {
-    let [check, lo, hi, count, kind] = checked_words(words);
+    let [check, lo, hi, count, kind] = checked_words([index, 1], words);
     let words = [VIEW_TAG, index, 1, check, lo, hi, count, kind];
     let mut slot = [0; 32];
     for (bytes, word) in slot.chunks_exact_mut(4).zip(words) {
@@ -208,7 +209,12 @@ fn poll_feedback(
     }
 }
 
-fn with_verify_job(metal: &Metal, test: impl FnOnce(&Heap, &GuestJob<'_, Buffer>)) {
+/// `test` gets the heap, a verify job, and a writer that points heap entry 1 at a pool offset
+/// (size 64), as a CPU mirror does. Entry 1's V# names offset 64; the setup points it at 256.
+fn with_verify_job(
+    metal: &Metal,
+    test: impl FnOnce(&Heap, &GuestJob<'_, Buffer>, &dyn Fn(usize)),
+) {
     const FIRST: u32 = 8;
     const PAGE: usize = 1 << 16;
     let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
@@ -225,6 +231,8 @@ fn with_verify_job(metal: &Metal, test: impl FnOnce(&Heap, &GuestJob<'_, Buffer>
         entry(0, buffer_words(32, 0, 64, buffer_dword3(true))),
         entry(1, buffer_words(64, 0, 64, buffer_dword3(true))),
     ];
+    let point_entry_1 =
+        |offset: usize| metal.write_buffer(&heap, 1, &pool, base.wrapping_add(offset), 64);
     test(
         &heap,
         &GuestJob {
@@ -235,14 +243,20 @@ fn with_verify_job(metal: &Metal, test: impl FnOnce(&Heap, &GuestJob<'_, Buffer>
             strides: None,
             verify: true,
         },
+        &point_entry_1,
     );
 }
 
 fn submit_guest(metal: &Metal, heap: &Heap, job: &GuestJob<'_, Buffer>) -> GuestFeedback {
+    assert!(metal.translate_guest(heap, job).is_empty());
+    run_staged_guest(metal, heap)
+}
+
+/// Encodes and runs the staged guest jobs, then returns their feedback.
+fn run_staged_guest(metal: &Metal, heap: &Heap) -> GuestFeedback {
     let queue = metal.create_queue().unwrap();
     let cb = queue.0.commandBuffer().unwrap();
     let order = Order::new(&metal.dev, false);
-    assert!(metal.translate_guest(heap, job).is_empty());
     metal
         .encode_guest(&cb, Some(&order), metal.guest.pending.take())
         .unwrap();
@@ -257,7 +271,7 @@ fn feedback_counts_each_reason() {
     let Some(metal) = crate::msc::test_resource(Metal::new()) else {
         return;
     };
-    with_verify_job(&metal, |heap, job| {
+    with_verify_job(&metal, |heap, job, _| {
         let feedback = submit_guest(&metal, heap, job);
         assert_eq!(feedback.matched, 0);
         assert_eq!(feedback.gpu_differs, 1);
@@ -280,11 +294,27 @@ fn feedback_counts_each_reason() {
 }
 
 #[test]
+fn verify_compares_the_cpu_entry_staged_with_the_job() {
+    let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    with_verify_job(&metal, |heap, job, point_entry_1| {
+        // This submission's mirror agrees with the V#.
+        point_entry_1(64);
+        assert!(metal.translate_guest(heap, job).is_empty());
+        // The next submission's mirror rewrites the slot before the GPU runs this job (#46).
+        point_entry_1(256);
+        let feedback = run_staged_guest(&metal, heap);
+        assert_eq!((feedback.matched, feedback.gpu_differs), (1, 0));
+    });
+}
+
+#[test]
 fn second_job_allocates_no_buffers() {
     let Some(metal) = crate::msc::test_resource(Metal::new()) else {
         return;
     };
-    with_verify_job(&metal, |heap, job| {
+    with_verify_job(&metal, |heap, job, _| {
         let allocated = || {
             metal
                 .guest
@@ -533,4 +563,165 @@ fn release_entries_drops_dense_allocations_without_zeroing_words() {
     assert_eq!(heap.named_entries(), 0);
     assert_eq!(heap.argument_words(1), words1);
     assert_eq!(heap.argument_words(3), words3);
+}
+
+/// Pairs 10 (pool A, 256 bytes), 12 (pool B) and 14 (never written) over pages 0, 1 and 2;
+/// page 3 has no pair. `test` gets the heap and the table.
+fn with_reject_table(metal: &Metal, test: impl FnOnce(&Heap, &Buffer, u32)) {
+    const FIRST: u32 = 8;
+    const PAGE: usize = 1 << 16;
+    let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+    let (a, a_ptr) = metal.host_buffer(PAGE).unwrap();
+    let (b, b_ptr) = metal.host_buffer(PAGE).unwrap();
+    metal.write_buffer(&heap, (FIRST + 2) as usize, &a, a_ptr, 256);
+    metal.write_buffer(&heap, (FIRST + 4) as usize, &b, b_ptr, PAGE as u32);
+    let mut words = vec![0u32; 4096 + 8192];
+    for entry in words[4096..].chunks_exact_mut(2) {
+        entry[0] = FIRST;
+    }
+    for (page, pair) in [(0usize, FIRST + 2), (1, FIRST + 4), (2, FIRST + 6)] {
+        words[4096 + 2 * page..4098 + 2 * page].copy_from_slice(&[pair, (page << 16) as u32]);
+    }
+    let (table, ptr) = metal.host_buffer(words.len() * 4).unwrap();
+    // SAFETY: the table buffer is new and holds all words.
+    unsafe { ptr.cast::<u32>().copy_from_nonoverlapping(words.as_ptr(), words.len()) };
+    test(&heap, &table, FIRST);
+}
+
+#[test]
+fn each_rejection_rule_reports_its_reason() {
+    let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    with_reject_table(&metal, |heap, table, first| {
+        let raw = |addr: u64, size: u32| buffer_words(addr, 0, size, buffer_dword3(true));
+        let views = [
+            (0, raw(32, 64)),
+            (1, raw(0, 64)),
+            (2, raw(0x3_0040, 64)),
+            (3, raw(0xff00, 0x200)),
+            (4, raw(0x2_0040, 64)),
+            (5, raw(128, 256)),
+        ];
+        let entries = views.map(|(index, v)| GuestCompactEntry { index, v });
+        let job = GuestCompactJob {
+            entries: &entries,
+            max_index: 5,
+            table: Some(table),
+            pairs_first: first,
+            addresses: None,
+            strides: None,
+        };
+        assert!(metal.translate_guest_compact(heap, &job).is_empty());
+        let feedback = run_staged_guest(&metal, heap);
+        let mut rejected = feedback.rejected_compact.clone();
+        rejected.sort_unstable_by_key(|&(index, _)| index);
+        assert_eq!(rejected, views[1..]);
+        assert_eq!(feedback.reasons, [1; 5], "range, no pair, mixed, null pair, past end");
+        assert_ne!(heap.argument_words(0)[0], 0);
+    });
+}
+
+#[test]
+fn the_kernel_rejects_exactly_what_the_cpu_rule_rejects() {
+    use baremetal_backend::guest_descriptor::{check_vsharp, table_page};
+    let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    const N: u32 = 4096;
+    const FIRST: u32 = N;
+    const PAGE: u32 = 1 << 16;
+    let heap = metal.create_heap(HeapKind::Resource, (N + 16) as usize).unwrap();
+    // Pair 2: 4 pages; pair 4: 3 pages and 100 bytes (short); pair 6: never written (null);
+    // pair 8: 1 page.
+    let (pool, pool_ptr) = metal.host_buffer(8 * PAGE as usize).unwrap();
+    for (pair, size) in [(2, 4 * PAGE), (4, 3 * PAGE + 100), (8, PAGE)] {
+        let at = pool_ptr.wrapping_add((pair as usize) << 16);
+        metal.write_buffer(&heap, (FIRST + pair) as usize, &pool, at, size);
+    }
+    let mut words = vec![0u32; 4096 + 8192];
+    for entry in words[4096..].chunks_exact_mut(2) {
+        entry[0] = FIRST;
+    }
+    // Pages 0-3 pair 2, 4-7 pair 4, 8 pair 6, 9 none, 10 and 11 pair 8 at two starts (mixed),
+    // 12 an odd index, 13 past the pairs, 14-15 pair 2 again at its own start.
+    let pages: [(u32, u32); 16] = std::array::from_fn(|page| {
+        let page = page as u32;
+        match page {
+            0..4 => (FIRST + 2, 0),
+            4..8 => (FIRST + 4, 4 * PAGE),
+            8 => (FIRST + 6, 8 * PAGE),
+            9 => (FIRST, 0),
+            10 | 11 => (FIRST + 8, page * PAGE),
+            12 => (FIRST + 3, 12 * PAGE),
+            13 => (FIRST + 600, 13 * PAGE),
+            _ => (FIRST + 2, 14 * PAGE),
+        }
+    });
+    for (page, (pair, start)) in pages.into_iter().enumerate() {
+        words[4096 + 2 * page..4098 + 2 * page].copy_from_slice(&[pair, start]);
+    }
+    let (table, table_ptr) = metal.host_buffer(words.len() * 4).unwrap();
+    // SAFETY: the table buffer is new and holds all words.
+    unsafe { table_ptr.cast::<u32>().copy_from_nonoverlapping(words.as_ptr(), words.len()) };
+
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let entries: Vec<_> = (0..N)
+        .map(|index| {
+            let addr = match next(16) {
+                0 => 0,
+                1 => 0xff_0000_0000 + next(1 << 20),
+                _ => next(17 * u64::from(PAGE)),
+            };
+            let size = match next(4) {
+                0 => next(64) as u32,
+                1 => next(u64::from(PAGE)) as u32,
+                _ => next(5 * u64::from(PAGE)) as u32,
+            };
+            let v = match next(3) {
+                0 => buffer_words(addr, 0, size, buffer_dword3(true)),
+                1 => buffer_words(addr, 16, size / 16, buffer_dword3(false)),
+                _ => buffer_words(addr, 0, size / 16, CONSTANT_DWORD3),
+            };
+            GuestCompactEntry { index, v }
+        })
+        .collect();
+    let job = GuestCompactJob {
+        entries: &entries,
+        max_index: N - 1,
+        table: Some(&table),
+        pairs_first: FIRST,
+        addresses: None,
+        strides: None,
+    };
+    assert!(metal.translate_guest_compact(&heap, &job).is_empty());
+    let feedback = run_staged_guest(&metal, &heap);
+
+    let mut reasons = [0u64; 5];
+    let mut cpu_refused = Vec::new();
+    for entry in &entries {
+        let base = |pair: u32| {
+            let [gpu, _, size] = heap.argument_words(pair as usize);
+            (gpu, size)
+        };
+        let page = |a| table_page(&words, FIRST, a);
+        match check_vsharp(entry.v, FIRST, FIRST + 16, page, base) {
+            Ok((gpu, size)) => assert_eq!(heap.argument_words(entry.index as usize), [gpu, 0, size]),
+            Err(reason) => {
+                reasons[reason as usize] += 1;
+                cpu_refused.push((entry.index, entry.v));
+            }
+        }
+    }
+    let mut gpu_refused = feedback.rejected_compact.clone();
+    gpu_refused.sort_unstable_by_key(|&(index, _)| index);
+    assert_eq!(gpu_refused, cpu_refused);
+    assert_eq!(feedback.reasons, reasons);
+    assert!(reasons.iter().all(|&n| n > 0), "every rule is exercised: {reasons:?}");
 }

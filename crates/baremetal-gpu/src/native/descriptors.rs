@@ -170,7 +170,7 @@ pub(crate) fn guest_words(
     view: &View,
     base: impl FnOnce(usize) -> Option<(u64, u64, bool)>,
     owned: impl Fn(u64) -> bool,
-) -> [u32; 5] {
+) -> Option<[u32; 4]> {
     let buffer = match view {
         View::Shader(r, d) if d.as_ref().is_none_or(|d| d[1] == BUFFER) => base(*r),
         View::Unordered(r, 0, d) if d.as_ref().is_none_or(|d| d[1] == BUFFER) => base(*r),
@@ -178,21 +178,21 @@ pub(crate) fn guest_words(
         View::Constant(addr, size) if size % 16 == 0 && !owned(*addr) => None,
         View::Placed(_, res, d) if res[0] == BUFFER && d[1] != ACCELERATION_STRUCTURE
             && !owned(u64::from(d[10]) | u64::from(d[11]) << 32) => None,
-        _ => return [0; 5],
+        _ => return None,
     };
     let lookup = |_| buffer.filter(|&(addr, _, own)| addr != 0 && !own).map(|(addr, width, _)| (addr, width));
-    let Some(words @ [lo, hi, count, _]) = buffer_words(view, lookup) else { return [0; 5] };
+    let words @ [lo, hi, count, _] = buffer_words(view, lookup)?;
     if let Some((format, stride, flags, writable)) = buffer_format(view, |r| lookup(r).is_some())
         && (stride != (hi >> 16) & 0x3fff
             || (flags & FLAG_RAW == 0
                 && (stride == 0 || typed_buffer_format(format, stride, flags, writable).is_some())))
     {
-        return [0; 5];
+        return None;
     }
     if (lo == 0 && hi & 0xffff == 0) || count == 0 {
-        return [0; 5];
+        return None;
     }
-    baremetal_backend::guest_descriptor::checked_words(words)
+    Some(words)
 }
 
 /// The DXGI formats of textures the native host knows.
@@ -809,7 +809,7 @@ mod tests {
         use crate::descriptor::{View, record_with_guest};
         use crate::resource::{buffer_base, test_buffer, test_buffer_at};
         use super::{BUFFER, FLAG_RAW, buffer_words};
-        use baremetal_backend::guest_descriptor::check_word;
+        use baremetal_backend::guest_descriptor::{slot_check, valid_slot};
 
         const BASE: u64 = 0x1234_5678_0000;
         const WIDTH: u64 = 4096;
@@ -847,7 +847,18 @@ mod tests {
                 out.copy_from_slice(&word.to_le_bytes());
             }
             assert_eq!(&slot[4..], &expected);
-            assert_eq!(slot[3], check_word(&bytes));
+            let mut id_bytes = [0; 8];
+            id_bytes[..4].copy_from_slice(&slot[1].to_le_bytes());
+            id_bytes[4..].copy_from_slice(&slot[2].to_le_bytes());
+            assert_eq!(slot[3], slot_check(&id_bytes, &bytes));
+            let mut raw_slot = [0u8; 32];
+            for (dst, word) in raw_slot.chunks_exact_mut(4).zip(slot) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            assert!(valid_slot(&raw_slot));
+            // A torn slot (old record id + new V# and check) must be rejected.
+            raw_slot[4] ^= 1;
+            assert!(!valid_slot(&raw_slot));
         }
 
         let mut typed = raw;

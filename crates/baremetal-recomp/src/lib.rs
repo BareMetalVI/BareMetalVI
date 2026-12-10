@@ -18,6 +18,41 @@ use image::{Func, Image};
 
 type Tables = BTreeMap<u64, Vec<u64>>;
 
+/// Immutable non-IAT virtual address ranges (`[begin, end)`) covered by non-writable PE sections.
+fn ro_data_ranges(img: &Image) -> Vec<(u64, u64)> {
+    let base = img.info.image_base;
+    let iat = baremetal_pe::layout::data_directory_offset(img.data, baremetal_pe::layout::dir::IAT)
+        .and_then(|at| {
+            let rva = baremetal_pe::layout::read_u32(img.data, at)?;
+            let sz = baremetal_pe::layout::read_u32(img.data, at + 4)?;
+            (rva != 0 && sz != 0).then(|| (base + u64::from(rva), base + u64::from(rva + sz)))
+        });
+    let mut ranges = Vec::new();
+    for sec in &img.info.sections {
+        if sec.characteristics & image::SCN_WRITE != 0 {
+            continue;
+        }
+        let len = u64::from(sec.virtual_size.max(sec.file_size));
+        if len == 0 {
+            continue;
+        }
+        let start = base + u64::from(sec.rva);
+        let end = start + len;
+        match iat {
+            Some((ib, ie)) if ib < end && ie > start => {
+                if ib > start {
+                    ranges.push((start, ib));
+                }
+                if ie < end {
+                    ranges.push((ie, end));
+                }
+            }
+            _ => ranges.push((start, end)),
+        }
+    }
+    ranges
+}
+
 fn tables_for(img: &Image, f: &Func, ins: &[iced_x86::Instruction]) -> Tables {
     let base = img.info.image_base;
     // A jump can have several tables (an interpreter's alternative handler tables): its cases are all of theirs.
@@ -354,10 +389,13 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let ro_ranges = ro_data_ranges(img);
+    let is_ro = |va: u64| ro_ranges.iter().any(|&(b, e)| va >= b && va < e);
     let mut unit = lift::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
+            is_ro_data: Some(&is_ro),
         },
         &fins,
     );
@@ -428,9 +466,12 @@ pub fn lift_image_split(
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let ro_ranges = ro_data_ranges(img);
+    let is_ro = |va: u64| ro_ranges.iter().any(|&(b, e)| va >= b && va < e);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        is_ro_data: Some(&is_ro),
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
@@ -542,9 +583,12 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
+    let ro_ranges = ro_data_ranges(img);
+    let is_ro = |va: u64| ro_ranges.iter().any(|&(b, e)| va >= b && va < e);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        is_ro_data: Some(&is_ro),
     };
     let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
@@ -763,7 +807,7 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     for &t in extra.iter().filter(|&&t| !is_func(base + t as u64)) {
         r.hard.push((t, "runtime seed with no function or entry".into()));
     }
-    let ctx = lift::Ctx { image_base: base, is_func: &is_func };
+    let ctx = lift::Ctx { image_base: base, is_func: &is_func, is_ro_data: None };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();
     for w in extents.windows(2) {

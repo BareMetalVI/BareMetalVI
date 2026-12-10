@@ -229,7 +229,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -262,20 +262,412 @@ pub(crate) enum View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: baremetal_core::fast_hash::HashMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: baremetal_core::fast_hash::HashMap<usize, Vec<u32>>,
     free: Vec<u32>,
     reclaim: reclaim::Marks,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    reclaim: reclaim::Marks::new(),
+static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(Views {
+        list: Vec::new(),
+        index: Default::default(),
+        by_resource: Default::default(),
+        free: Vec::new(),
+        reclaim: reclaim::Marks::new(),
+    })
 });
+
+/// Sentinel index in bytes 4..8 of a 32-byte descriptor slot for a lock-free single-pool guest
+/// buffer view that bypassed `VIEWS` and `DEFERRED`. The view table never grows to `u32::MAX`
+/// entries, so the index never collides with a live view-table record.
+#[cfg(target_os = "macos")]
+pub(crate) const DIRECT_GUEST_INDEX: u32 = u32::MAX;
+
+/// The generation word (bytes 8..12) of a direct guest record: a hash of its V#. Every check that
+/// compares only the 12-byte record (mirror stamps, `mirror_current`, pending retries, the
+/// note-written memo, copy coalescing) then tells two direct views apart, as it tells two `VIEWS`
+/// entries apart; rewriting a slot with the same V# keeps the same record.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn direct_guest_gen(v: [u32; 4]) -> u32 {
+    let mut bytes = [0u8; 16];
+    for (i, w) in v.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    baremetal_backend::guest_descriptor::fnv32(&bytes)
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn is_direct_guest_record(record: &[u8; 12]) -> bool {
+    u32::from_le_bytes([record[0], record[1], record[2], record[3]]) == VIEW_TAG
+        && u32::from_le_bytes([record[4], record[5], record[6], record[7]]) == DIRECT_GUEST_INDEX
+}
+
+/// Set when any shader-visible view heap exceeds `addr::fits(count)` so `host.guest_heap` is
+/// false for that heap and direct-guest records cannot be used safely.
+#[cfg(target_os = "macos")]
+static HAS_NON_GUEST_VIEW_HEAP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Decodes a lock-free direct-guest 32-byte descriptor slot into `View::Constant(addr, size)`
+/// (validating `VIEW_TAG`, the sentinel index `DIRECT_GUEST_INDEX`, and the FNV check word).
+/// Used by `descriptor::view`, `descriptor::with_view`, and Wave 2 host/bake CBV inspection.
+#[cfg(target_os = "macos")]
+pub(crate) fn direct_guest_view(slot: &[u8; 32]) -> Option<View> {
+    let record: [u8; 12] = slot[..12].try_into().ok()?;
+    if !is_direct_guest_record(&record) || !baremetal_backend::guest_descriptor::valid_slot(slot) {
+        return None;
+    }
+    let (addr, size) = baremetal_backend::guest_descriptor::view_range(slot);
+    if addr == 0 || size == 0 || size > u64::from(u32::MAX) {
+        return None;
+    }
+    Some(View::Constant(addr, size as u32))
+}
+
+#[cfg(target_os = "macos")]
+fn read_direct_guest_view_at(handle: u64) -> Option<View> {
+    let ptr = handle as *const [u8; 16];
+    // Pair Acquire fence between header and payload reads with Release fence in
+    // `try_record_direct_guest_in` so ARM64 never observes a torn header/V# pair.
+    // SAFETY: `handle` is a 32-byte resource descriptor slot passed back by the title.
+    let head = unsafe { ptr.read_volatile() };
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: bytes 16..32 lie in the same 32-byte resource descriptor slot.
+    let tail = unsafe { ptr.add(1).read_volatile() };
+    let mut slot = [0u8; 32];
+    slot[..16].copy_from_slice(&head);
+    slot[16..].copy_from_slice(&tail);
+    direct_guest_view(&slot)
+}
+
+/// Lock-free address hull covering every shader-visible view heap created so far.
+/// Writes outside this hull target CPU-only staging heaps and need no direct-dirty notification.
+#[cfg(target_os = "macos")]
+static VIEW_HEAP_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(target_os = "macos")]
+static VIEW_HEAP_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+fn note_shader_visible_view_heap(start: u64, size: u64) {
+    use std::sync::atomic::Ordering::Release;
+    VIEW_HEAP_MIN.fetch_min(start, Release);
+    VIEW_HEAP_MAX.fetch_max(start.saturating_add(size), Release);
+}
+
+#[cfg(target_os = "macos")]
+const DIRECT_RING_LEN: usize = 32_768;
+#[cfg(target_os = "macos")]
+const DIRECT_RING_MASK: usize = DIRECT_RING_LEN - 1;
+
+/// Lock-free bounded MPSC ring notifying `guest_descriptors` of lock-free single-pool buffer view
+/// writes into shader-visible view heaps (so bindless / heap-indexed slots are discovered without
+/// pushing a `DeferredOp` or acquiring `VIEWS`). Uses only Acquire/Release atomics (no `SeqCst`).
+#[cfg(target_os = "macos")]
+struct DirectGuestRing {
+    head: std::sync::atomic::AtomicUsize,
+    tail: std::sync::atomic::AtomicUsize,
+    slots: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+#[cfg(target_os = "macos")]
+impl DirectGuestRing {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(DIRECT_RING_LEN);
+        slots.resize_with(DIRECT_RING_LEN, || std::sync::atomic::AtomicU64::new(0));
+        Self {
+            head: std::sync::atomic::AtomicUsize::new(0),
+            tail: std::sync::atomic::AtomicUsize::new(0),
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    /// Enqueues `handle` if it lies within any shader-visible view heap's address hull.
+    /// Returns `false` only if the ring is full, signaling the caller to fall back to `VIEWS`/`DEFERRED`.
+    #[inline]
+    fn push(&self, handle: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if handle < VIEW_HEAP_MIN.load(Acquire) || handle >= VIEW_HEAP_MAX.load(Acquire) {
+            return true;
+        }
+        self.push_unfiltered(handle)
+    }
+
+    #[inline]
+    fn push_unfiltered(&self, handle: u64) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let mut tail = self.tail.load(Relaxed);
+        loop {
+            let head = self.head.load(Acquire);
+            if tail.wrapping_sub(head) >= DIRECT_RING_LEN {
+                return false;
+            }
+            match self.tail.compare_exchange_weak(tail, tail.wrapping_add(1), Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => tail = actual,
+            }
+        }
+        self.slots[tail & DIRECT_RING_MASK].store(handle, Release);
+        true
+    }
+
+    /// Drains all currently queued direct-guest handles on the single submit consumer thread.
+    fn drain(&self, mut f: impl FnMut(u64)) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let mut head = self.head.load(Relaxed);
+        let tail = self.tail.load(Acquire);
+        if head == tail {
+            return;
+        }
+        while head != tail {
+            let slot = &self.slots[head & DIRECT_RING_MASK];
+            let mut handle = slot.load(Acquire);
+            if handle == 0 {
+                // Producer reserved `head` and is one instruction away from storing `handle`.
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                    handle = slot.load(Acquire);
+                    if handle != 0 {
+                        break;
+                    }
+                }
+                while handle == 0 {
+                    std::thread::yield_now();
+                    handle = slot.load(Acquire);
+                }
+            }
+            slot.store(0, Relaxed);
+            head = head.wrapping_add(1);
+            f(handle);
+        }
+        self.head.store(head, Release);
+    }
+}
+
+#[cfg(target_os = "macos")]
+static DIRECT_GUEST_RING: std::sync::LazyLock<DirectGuestRing> =
+    std::sync::LazyLock::new(DirectGuestRing::new);
+
+/// Drains handles written by the lock-free single-pool guest buffer fast path since the last call.
+#[cfg(target_os = "macos")]
+pub(crate) fn drain_direct_guest_handles(f: impl FnMut(u64)) {
+    DIRECT_GUEST_RING.drain(f);
+}
+
+/// Validates that `[addr, addr + size)` satisfies every invariant of the GPU `translate_v` kernel:
+/// non-zero 40-bit address, non-zero u32 byte length, fewer than 2048 64 KiB pages, and the full
+/// 64 KiB page-aligned span maps linearly inside a single pool and a single 2 GiB view chunk.
+///
+/// Guarantees zero 1-frame-late GPU fallbacks for views accepted on the lock-free fast path.
+#[cfg(target_os = "macos")]
+pub(crate) fn single_pool_guest_resident(
+    pools: &crate::native::memory::PoolTable,
+    addr: u64,
+    size: u64,
+) -> bool {
+    const PAGE: u64 = crate::native::addr::PAGE;
+    const CHUNK: u64 = crate::native::addr::CHUNK;
+    const MAX_PAGES: u64 = 2048;
+    if addr == 0 || size == 0 || size > u64::from(u32::MAX) {
+        return false;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    if end > (1u64 << 40) {
+        return false;
+    }
+    let first_page = addr >> 16;
+    let last_page = (end - 1) >> 16;
+    if last_page - first_page >= MAX_PAGES {
+        return false;
+    }
+    let aligned_start = first_page << 16;
+    let aligned_len = (last_page - first_page + 1) << 16;
+    let Some((pool, ptr)) = pools.resolve(aligned_start, aligned_len) else {
+        return false;
+    };
+    let pool_offset = (ptr as usize).wrapping_sub(pool.base) as u64;
+    let Some(pool_end) = pool_offset.checked_add(aligned_len) else {
+        return false;
+    };
+    if pool_end > pool.len as u64 {
+        return false;
+    }
+    let first_chunk = pool_offset / CHUNK;
+    let last_chunk = (pool_end - PAGE) / CHUNK;
+    first_chunk == last_chunk
+}
+
+/// Decodes `(addr, size)` directly from the four console V# buffer words.
+#[cfg(target_os = "macos")]
+#[inline]
+fn guest_v_range(v: [u32; 4]) -> (u64, u64) {
+    let unit = if v[3] == baremetal_backend::guest_descriptor::CONSTANT_DWORD3 {
+        16
+    } else if (v[3] >> 28) & 3 == 3 {
+        1
+    } else {
+        (v[1] >> 16) & 0x3fff
+    };
+    (
+        u64::from(v[1] & 0xffff) << 32 | u64::from(v[0]),
+        u64::from(v[2]) * u64::from(unit),
+    )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    /// Direct guest records this thread wrote and handed to `DIRECT_GUEST_RING`.
+    static DIRECT_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The kinds of view the lock-free direct guest path takes.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectKind {
+    /// A constant buffer view.
+    Constant,
+    /// A raw or structured buffer shader resource view of a resource object.
+    ShaderBuffer,
+    /// A read-only view of placed buffer memory (no resource object; never realized).
+    Placed,
+}
+
+/// The direct-path kind of `view`, if its kind may take the path at all. Unordered access views
+/// (of an object or of placed memory) stay on `VIEWS`: `note_written` reads the resource a
+/// dispatch writes from their `VIEWS` record, and a direct record names none, so the host would
+/// keep treating GPU output (skinning, compute) as title data. Placed buffer views need no
+/// realization (`view_realize` makes nothing of them), so the read-only ones keep the path.
+#[cfg(target_os = "macos")]
+pub(crate) fn direct_kind(view: &View) -> Option<DirectKind> {
+    match view {
+        View::Constant(..) => Some(DirectKind::Constant),
+        View::Shader(_, d) if d.as_ref().is_none_or(|d| d[1] == 1) => Some(DirectKind::ShaderBuffer),
+        View::Placed(false, res, _) if res[0] == 1 => Some(DirectKind::Placed),
+        _ => None,
+    }
+}
+
+/// Lock-free fast path for single-pool read-only buffer views (CBV / SRV / placed SRV buffer).
+///
+/// Validates GPU guest-descriptor eligibility and single-pool 64 KiB page residency via a
+/// read-only range check against `pools`, then writes `[VIEW_TAG, DIRECT_GUEST_INDEX, gen, check,
+/// v0, v1, v2, v3]` (`gen`: [`direct_guest_gen`]) directly into `handle` without acquiring
+/// `VIEWS` or issuing `fence(SeqCst)`. Returns `false` for unordered access views
+/// ([`direct_kind`]), textures, samplers, typed buffers, host-owned buffers, multi-pool spans,
+/// cross-chunk buffers, and unmapped ranges so they stay on `VIEWS`/`DEFERRED`.
+#[cfg(target_os = "macos")]
+pub(crate) fn try_record_direct_guest_in(
+    handle: u64,
+    view: &View,
+    pools: &crate::native::memory::PoolTable,
+) -> bool {
+    let Some(kind) = direct_kind(view) else {
+        return false;
+    };
+    if handle == 0 {
+        return true;
+    }
+    if HAS_NON_GUEST_VIEW_HEAP.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let Some(v) = crate::native::descriptors::guest_words(
+        view,
+        |r| crate::resource::buffer_base(r as This),
+        crate::resource::owned_buffer_address,
+    ) else {
+        return false;
+    };
+    let (addr, size) = guest_v_range(v);
+    if !single_pool_guest_resident(pools, addr, size) {
+        return false;
+    }
+    let generation = direct_guest_gen(v);
+    let [check, ..] =
+        baremetal_backend::guest_descriptor::checked_words([DIRECT_GUEST_INDEX, generation], v);
+    // Same order as `write_slot_ordered` (#151): clear the check word, write the record and the
+    // V#, then publish the check, so a reader pairing with Acquire never takes a torn slot.
+    // SAFETY: `handle` is a 32-byte resource descriptor slot (samplers have no V#).
+    unsafe {
+        use std::sync::atomic::{Ordering, fence};
+        let base = handle as *mut u32;
+        base.add(3).write_unaligned(0);
+        fence(Ordering::Release);
+        base.cast::<[u32; 3]>()
+            .write_unaligned([VIEW_TAG, DIRECT_GUEST_INDEX, generation]);
+        base.add(4).cast::<[u32; 4]>().write_unaligned(v);
+        fence(Ordering::Release);
+        base.add(3).write_unaligned(check);
+    }
+    #[cfg(test)]
+    DIRECT_RECORDS.with(|n| n.set(n.get() + 1));
+    {
+        use baremetal_metal::frame_time::{Metric, count};
+        count(
+            match kind {
+                DirectKind::Constant => Metric::GdDirectConstant,
+                DirectKind::ShaderBuffer => Metric::GdDirectShader,
+                DirectKind::Placed => Metric::GdDirectPlaced,
+            },
+            1,
+        );
+    }
+    DIRECT_GUEST_RING.push(handle)
+}
+
+impl Views {
+    /// The entry of `view`, made if it is new: its index, its generation and whether it was
+    /// made. `swept` marks the entry written, for `reclaim`.
+    fn intern(&mut self, view: View, swept: bool) -> (u32, u32, bool) {
+        let (i, new) = match self.index.get(&view) {
+            Some(&i) => (i, false),
+            None => {
+                let i = match self.free.pop() {
+                    Some(i) => {
+                        self.reclaim.reused(i);
+                        self.list[i as usize].0 = view.clone();
+                        i
+                    }
+                    None => {
+                        self.list.push((view.clone(), 1));
+                        self.list.len() as u32 - 1
+                    }
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    self.by_resource.entry(r).or_default().push(i);
+                }
+                self.index.insert(view, i);
+                (i, true)
+            }
+        };
+        if swept {
+            self.reclaim.touch(i);
+        }
+        (i, self.list[i as usize].1, new)
+    }
+
+    /// The view `record` (tag, index, generation) names, if it is current.
+    #[inline]
+    fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
+        let [tag, i, generation] = std::array::from_fn(|n| {
+            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+        });
+        if tag != VIEW_TAG {
+            return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
+        }
+        let (view, current) = self.list.get(i as usize).ok_or(RecordError::Stale)?;
+        if *current != generation {
+            self.reclaim.stale(i, generation, *current);
+            return Err(RecordError::Stale);
+        }
+        Ok(view)
+    }
+}
+
 impl View {
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
@@ -312,37 +704,151 @@ pub(crate) fn view_realize(view: &View) -> CreatedRealize {
 #[cfg(target_os = "macos")]
 pub(crate) fn guest_mode() -> crate::native::GuestMode {
     static MODE: std::sync::OnceLock<crate::native::GuestMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| crate::native::GuestMode::read(&baremetal_core::switches::GUEST_DESCRIPTORS))
+    *MODE.get_or_init(|| {
+        let switch = &baremetal_core::switches::GUEST_DESCRIPTORS;
+        // Unit tests keep main's default (Off) unless the switch is set: their mirror checks
+        // assume CPU-mirrored views. Tests of the guest paths pick their mode themselves.
+        if cfg!(test) && std::env::var_os(switch.name).is_none() {
+            return crate::native::GuestMode::Off;
+        }
+        crate::native::GuestMode::read(switch)
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn write_guest_words(handle: u64, view: &View, enabled: bool) {
+fn guest_vsharp(view: &View, enabled: bool) -> (bool, Option<[u32; 4]>) {
     if !enabled {
-        return;
+        return (false, None);
     }
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
-    let words = crate::native::descriptors::guest_words(
-        view,
-        |r| crate::resource::buffer_base(r as This),
-        crate::resource::owned_buffer_address,
-    );
+    let vsharp = if sampler {
+        None
+    } else {
+        crate::native::descriptors::guest_words(
+            view,
+            |r| crate::resource::buffer_base(r as This),
+            crate::resource::owned_buffer_address,
+        )
+    };
+    (sampler, vsharp)
+}
+
+#[cfg(target_os = "macos")]
+fn write_slot_ordered(handle: u64, words: [u32; 3], guest: bool, sampler: bool, vsharp: Option<[u32; 4]>) {
+    if !guest {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        return;
+    }
+    use std::sync::atomic::{Ordering, fence};
+    // Clear check word first so a concurrent scanner never pairs old record[0..12] with new V#.
+    // SAFETY: the caller's slot holds 32 bytes for views and 16 bytes for samplers.
+    unsafe {
+        (handle as *mut u8).add(12).cast::<u32>().write_unaligned(0);
+        fence(Ordering::Release);
+        (handle as *mut [u32; 3]).write_unaligned(words);
+        if sampler {
+            return;
+        }
+        let v = vsharp.unwrap_or([0; 4]);
+        (handle as *mut u8).add(16).cast::<[u32; 4]>().write_unaligned(v);
+        if vsharp.is_some() {
+            let [check, ..] = baremetal_backend::guest_descriptor::checked_words([words[1], words[2]], v);
+            fence(Ordering::Release);
+            (handle as *mut u8).add(12).cast::<u32>().write_unaligned(check);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_guest_words(handle: u64, view: &View) {
+    let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     // SAFETY: the caller's slot holds 32 bytes for views and 16 bytes for samplers.
     unsafe {
         let tail = (handle as *mut u8).add(12);
         if sampler {
             tail.cast::<u32>().write_unaligned(0);
         } else {
-            tail.cast::<[u32; 5]>().write_unaligned(words);
+            tail.cast::<[u32; 5]>().write_unaligned([0; 5]);
         }
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    /// [`gd_direct`] forced on or off on this thread by a test ([`force_gd_direct`]).
+    static GD_DIRECT_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces [`gd_direct`] on this thread until the guard drops (unit tests).
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn force_gd_direct(on: bool) -> impl Drop {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GD_DIRECT_FORCED.with(|f| f.set(self.0));
+        }
+    }
+    Restore(GD_DIRECT_FORCED.with(|f| f.replace(Some(on))))
+}
+
+/// `BAREMETAL_GD_DIRECT`: with the guest mode On, buffer views take the lock-free direct guest
+/// path ([`try_record_direct_guest_in`], #148) and the submission claims them from
+/// `DIRECT_GUEST_RING`. Off: `record_with_guest` as on main (`VIEWS` entries, deferred mirrors).
+#[cfg(target_os = "macos")]
+pub(crate) fn gd_direct() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GD_DIRECT_FORCED.with(std::cell::Cell::get) {
+        return on;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::GD_DIRECT)
+}
+
 pub(crate) fn record(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
     #[cfg(target_os = "macos")]
-    let guest = guest_mode() != crate::native::GuestMode::Off;
+    record_in_mode(handle, view, guest_mode(), crate::native::glue::pools());
     #[cfg(not(target_os = "macos"))]
-    let guest = false;
-    record_with_guest(handle, view, guest);
+    record_with_guest(handle, view, false);
+}
+
+/// [`record`] under guest mode `mode`, resolving direct guest views against `pools`.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_in_mode(
+    handle: u64,
+    view: View,
+    mode: crate::native::GuestMode,
+    pools: &crate::native::memory::PoolTable,
+) {
+    if mode == crate::native::GuestMode::On && gd_direct() {
+        if crate::kit::on() {
+            kit_view(&view);
+        }
+        if direct_kind(&view).is_none() {
+            // Unordered access views, textures and samplers: exactly as with the switch off, so
+            // a UAV keeps its `VIEWS` record (`note_written`) and its V#.
+            if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+                baremetal_metal::frame_time::count(
+                    baremetal_metal::frame_time::Metric::GdDirectUavKept,
+                    1,
+                );
+            }
+            record_in_views(handle, view, true);
+            return;
+        }
+        if try_record_direct_guest_in(handle, &view, pools) {
+            return;
+        }
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::GdDirectRejected, 1);
+        // Non-eligible buffer view (typed buffer, multi-pool/unmapped span):
+        // clear bytes 12..32 so a previously-direct slot never stays claimed on GPU.
+        clear_guest_words(handle, &view);
+        record_in_views(handle, view, false);
+        return;
+    }
+    record_with_guest(handle, view, mode != crate::native::GuestMode::Off);
 }
 
 pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
@@ -354,43 +860,30 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     if crate::kit::on() {
         kit_view(&view);
     }
+    record_in_views(handle, view, guest);
+}
+
+/// [`record_with_guest`] without the kit hook: interns `view` and writes the slot's record (and,
+/// with `guest`, its console V#).
+fn record_in_views(handle: u64, view: View, guest: bool) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = guest;
     #[cfg(target_os = "macos")]
-    let realize = {
-        write_guest_words(handle, &view, guest);
-        view_realize(&view)
+    let (realize, guest_sampler, guest_vsharp) = {
+        let (sampler, vsharp) = guest_vsharp(&view, guest);
+        (view_realize(&view), sampler, vsharp)
     };
     let swept = reclaim::on() && reclaim::reclaimable(&view);
     if swept {
         reclaim::note_handle(handle);
     }
-    let mut due = false;
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
-        None => {
-            let i = match views.free.pop() {
-                Some(i) => {
-                    views.list[i as usize].0 = view.clone();
-                    i
-                }
-                None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
-                }
-            };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
-                views.by_resource.entry(r).or_default().push(i);
-            }
-            due = swept && reclaim::made();
-            views.index.insert(view, i);
-            i
-        }
-    };
-    if swept {
-        views.reclaim.touch(i);
-    }
-    let generation = views.list[i as usize].1;
+    let (i, generation, new) = views.intern(view, swept);
+    let due = new && swept && reclaim::made();
     let words = [VIEW_TAG, i, generation];
+    #[cfg(target_os = "macos")]
+    write_slot_ordered(handle, words, guest, guest_sampler, guest_vsharp);
+    #[cfg(not(target_os = "macos"))]
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
@@ -403,7 +896,7 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
         crate::native::glue::mirror_created(handle, record, realize);
     }
     if due {
-        reclaim::sweep();
+        reclaim::request();
     }
 }
 
@@ -444,14 +937,35 @@ pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
     f(&views.list, views.free.len())
 }
 
-/// The view recorded at `handle`, if one is (and its resource is alive).
+/// The view recorded at `handle`, if one is (and its resource is alive). The host uses
+/// [`view_used`].
+#[cfg(test)]
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    #[cfg(target_os = "macos")]
+    if is_direct_guest_record(&record) {
+        return read_direct_guest_view_at(handle);
+    }
     view_record(record)
+}
+
+/// [`view`] of a slot a clear uses: a stale record is counted at `site` ([`ViewRecords::used`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn view_used(handle: u64, site: &str) -> Option<View> {
+    if handle == 0 {
+        return None;
+    }
+    let (heap, entry) = reclaim::locate(handle);
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    if is_direct_guest_record(&record) {
+        return read_direct_guest_view_at(handle);
+    }
+    view_records().used(record, heap, entry, site).ok().cloned()
 }
 
 /// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
@@ -463,6 +977,10 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    if is_direct_guest_record(&record) {
+        let decoded = read_direct_guest_view_at(handle);
+        return f(decoded.as_ref());
+    }
     f(view_records().get(record).ok())
 }
 
@@ -496,17 +1014,19 @@ thread_local! {
 impl ViewRecords {
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
-        let [tag, i, generation] = std::array::from_fn(|n| {
-            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
-        });
-        if tag != VIEW_TAG {
-            return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
+        self.0.get(record)
+    }
+
+    /// [`get`](Self::get) of a record a draw or clear uses, entry `entry` of the heap at `heap`
+    /// (0: not known): a stale one is counted and the first ones logged at `site` (#53).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn used(&self, record: [u8; 12], heap: u64, entry: u64, site: &str) -> Result<&View, RecordError> {
+        let got = self.0.get(record);
+        // A direct guest record (#148) is never in the table: not a dead view.
+        if got == Err(RecordError::Stale) && !is_direct_guest_record(&record) {
+            reclaim::dead_view_used(&self.0, record, heap, entry, site);
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
-        if *current != generation {
-            return Err(RecordError::Stale);
-        }
-        Ok(view)
+        got
     }
 }
 
@@ -765,6 +1285,12 @@ pub(crate) extern "system" fn create_heap(
     });
     #[cfg(target_os = "macos")]
     if visible {
+        if desc.kind == VIEWS_KIND {
+            if !crate::native::addr::fits(desc.count as usize) {
+                HAS_NON_GUEST_VIEW_HEAP.store(true, std::sync::atomic::Ordering::Release);
+            }
+            note_shader_visible_view_heap(start, size);
+        }
         crate::native::glue::heap_created(start, desc.kind == SAMPLERS, desc.count as usize, !placed);
     }
     #[cfg(not(target_os = "macos"))]
@@ -1124,5 +1650,246 @@ pub(crate) mod tests {
         (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, 8, 1, u32::MAX);
         let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
         assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
+    }
+
+    /// One 1 MiB pool mapped at title address 0x7100_0000 and a single-pool CBV inside it, which
+    /// the direct guest path accepts.
+    #[cfg(target_os = "macos")]
+    fn gd_direct_pools() -> (crate::native::memory::PoolTable, View) {
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        let pools = PoolTable::default();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 0x10_0000, memory_entry: None };
+        pools.pool_created(&pool);
+        pools.mapped(0x7100_0000, 0x2_0000, &pool, 0);
+        (pools, View::Constant(0x7100_0100, 256))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gd_direct_off_records_an_eligible_buffer_view_with_guest_in_views() {
+        use baremetal_backend::guest_descriptor::valid_slot;
+        let _off = force_gd_direct(false);
+        let (pools, cbv) = gd_direct_pools();
+        assert!(try_record_direct_guest_in(0, &cbv, &pools), "the view is eligible for the direct path");
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let pushes = DIRECT_RECORDS.with(std::cell::Cell::get);
+        record_in_mode(handle, cbv.clone(), crate::native::GuestMode::On, &pools);
+        let record: [u8; 12] = slot[..12].try_into().unwrap();
+        assert!(!is_direct_guest_record(&record), "no direct record with BAREMETAL_GD_DIRECT off");
+        assert_eq!(DIRECT_RECORDS.with(std::cell::Cell::get), pushes, "no direct ring push");
+        assert_eq!(view_records().get(record), Ok(&cbv), "record_with_guest made a VIEWS entry");
+        assert!(valid_slot(&slot), "record_with_guest wrote the V# for the GPU pass");
+        assert_eq!(view(handle), Some(cbv));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gd_direct_on_records_an_eligible_buffer_view_on_the_direct_path() {
+        let _on = force_gd_direct(true);
+        let (pools, cbv) = gd_direct_pools();
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let pushes = DIRECT_RECORDS.with(std::cell::Cell::get);
+        record_in_mode(handle, cbv.clone(), crate::native::GuestMode::On, &pools);
+        let record: [u8; 12] = slot[..12].try_into().unwrap();
+        assert!(is_direct_guest_record(&record), "BAREMETAL_GD_DIRECT on takes the direct path");
+        assert_eq!(DIRECT_RECORDS.with(std::cell::Cell::get), pushes + 1, "one direct ring push");
+        assert_eq!(view_records().get(record), Err(RecordError::Stale), "no VIEWS entry");
+        assert_eq!(direct_guest_view(&slot), Some(cbv));
+    }
+
+    /// A buffer UAV recorded with the direct path on keeps its `VIEWS` record (and its V#), so
+    /// `note_written` can name the resource a dispatch writes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gd_direct_keeps_unordered_access_views_in_views() {
+        use baremetal_backend::guest_descriptor::valid_slot;
+        let _on = force_gd_direct(true);
+        let (pools, _) = gd_direct_pools();
+        let buffer = crate::resource::test_buffer_at(0x7100_0000, 0x1000) as usize;
+        // Structured UAV: format 0, dimension BUFFER, 8 elements of 32 bytes.
+        let mut desc = [0u32; 10];
+        (desc[0], desc[1], desc[4], desc[5]) = (0, 1, 8, 32);
+        let uav = View::Unordered(buffer, 0, Some(desc));
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let pushes = DIRECT_RECORDS.with(std::cell::Cell::get);
+        record_in_mode(handle, uav.clone(), crate::native::GuestMode::On, &pools);
+        let record: [u8; 12] = slot[..12].try_into().unwrap();
+        assert!(!is_direct_guest_record(&record), "a UAV never takes the direct path");
+        assert_eq!(DIRECT_RECORDS.with(std::cell::Cell::get), pushes, "no direct ring push");
+        assert_eq!(view_records().get(record), Ok(&uav), "the UAV has a VIEWS entry");
+        assert!(valid_slot(&slot), "and its V# for the GPU pass, as with the switch off");
+    }
+
+    /// Two direct records of different views differ in their 12 bytes, so checks that compare
+    /// only the record see a rewritten slot; the same view gives the same record.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_guest_records_differ_per_view() {
+        let (pools, _) = gd_direct_pools();
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        let mut c = [0u8; 32];
+        assert!(try_record_direct_guest_in(a.as_mut_ptr() as u64, &View::Constant(0x7100_0100, 256), &pools));
+        assert!(try_record_direct_guest_in(b.as_mut_ptr() as u64, &View::Constant(0x7100_0200, 256), &pools));
+        assert!(try_record_direct_guest_in(c.as_mut_ptr() as u64, &View::Constant(0x7100_0100, 256), &pools));
+        drain_direct_guest_handles(|_| {});
+        let rec = |s: &[u8; 32]| -> [u8; 12] { s[..12].try_into().unwrap() };
+        assert!(is_direct_guest_record(&rec(&a)) && is_direct_guest_record(&rec(&b)));
+        assert_ne!(rec(&a), rec(&b), "another V#, another record");
+        assert_eq!(rec(&a), rec(&c), "the same V#, the same record");
+        assert!(baremetal_backend::guest_descriptor::valid_slot(&b));
+        assert_eq!(direct_guest_view(&b), Some(View::Constant(0x7100_0200, 256)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lock_free_single_pool_guest_view_bypasses_views_mutex_and_rejects_spans_and_textures() {
+        use crate::native::addr::CHUNK;
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        use baremetal_backend::guest_descriptor::{valid_slot, view_range};
+
+        let pools = PoolTable::default();
+        let p1 = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 0x10_0000, // 1 MiB
+            memory_entry: None,
+        };
+        let p2 = PoolInfo {
+            id: 2,
+            base: 0x4000_0000,
+            len: 0x10_0000,
+            memory_entry: None,
+        };
+        let p_big = PoolInfo {
+            id: 3,
+            base: 0x5000_0000,
+            len: (2 * CHUNK) as usize, // 4 GiB
+            memory_entry: None,
+        };
+        pools.pool_created(&p1);
+        pools.pool_created(&p2);
+        pools.pool_created(&p_big);
+        // Contiguous 128 KiB single-pool mapping at 0x7000_0000 (two adjacent 64 KiB mappings).
+        pools.mapped(0x7000_0000, 0x1_0000, &p1, 0);
+        pools.mapped(0x7001_0000, 0x1_0000, &p1, 0x1_0000);
+        // Second pool immediately after: [0x7001_8000..0x7002_8000) crosses p1 -> p2!
+        pools.mapped(0x7002_0000, 0x1_0000, &p2, 0);
+        // Partial 64 KiB page mapping (16 KiB aligned, not covering a full 64 KiB page).
+        pools.mapped(0x7003_4000, 0x4000, &p1, 0x2_0000);
+        // Mapping crossing a 2 GiB chunk boundary in p_big.
+        pools.mapped(0x8000_0000, 0x2_0000, &p_big, (CHUNK - 0x1_0000) as usize);
+        // Mapping spanning 2048 64 KiB pages (128 MiB) inside one chunk of p_big.
+        pools.mapped(0x9000_0000, 2049 * 0x1_0000, &p_big, 0);
+
+        let views_before = with_views(|list, _| list.len());
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+
+        // 1. Single-pool CBV (16-byte aligned size) takes lock-free fast path without touching VIEWS.
+        let cbv = View::Constant(0x7000_0100, 256);
+        assert!(try_record_direct_guest_in(handle, &cbv, &pools));
+        assert_eq!(with_views(|list, _| list.len()), views_before, "VIEWS not touched");
+        assert!(valid_slot(&slot));
+        assert!(is_direct_guest_record(&slot[..12].try_into().unwrap()));
+        assert_eq!(view_range(&slot), (0x7000_0100, 256));
+        assert_eq!(direct_guest_view(&slot), Some(View::Constant(0x7000_0100, 256)));
+        assert_eq!(view(handle), Some(View::Constant(0x7000_0100, 256)));
+        assert_eq!(with_view(handle, |v| v.cloned()), Some(View::Constant(0x7000_0100, 256)));
+        assert_eq!(
+            view_records().get(slot[..12].try_into().unwrap()),
+            Err(RecordError::Stale),
+            "the sentinel index never collides with VIEWS"
+        );
+
+        // 2. Single-pool placed raw SRV and structured UAV across adjacent linear pages of p1.
+        let mut res_buf = [0u32; 14];
+        res_buf[0] = 1; // BUFFER
+        let mut srv_desc = [0u32; 16];
+        (srv_desc[0], srv_desc[1], srv_desc[6], srv_desc[8]) = (39, 1, 64, 1); // raw 64*4=256B
+        (srv_desc[10], srv_desc[11]) = (0x7000_FF80, 0);
+        let placed_srv = View::Placed(false, res_buf, srv_desc);
+        assert!(try_record_direct_guest_in(handle, &placed_srv, &pools));
+        assert!(valid_slot(&slot));
+        assert_eq!(view_range(&slot), (0x7000_FF80, 256));
+        assert_eq!(view(handle), Some(View::Constant(0x7000_FF80, 256)));
+
+        let mut uav_desc = [0u32; 16];
+        // Structured UAV: format=0, dim=1 (BUFFER), count=8, stride=32 (not 4/8/16 typed-eligible)
+        (uav_desc[0], uav_desc[1], uav_desc[4], uav_desc[5]) = (0, 1, 8, 32);
+        (uav_desc[10], uav_desc[11]) = (0x7000_0200, 0);
+        let placed_uav = View::Placed(true, res_buf, uav_desc);
+        let before_uav = slot;
+        assert!(
+            !try_record_direct_guest_in(handle, &placed_uav, &pools),
+            "unordered access views stay on VIEWS (note_written)"
+        );
+        assert_eq!(slot, before_uav, "a refused view leaves the slot alone");
+        assert_eq!(with_views(|list, _| list.len()), views_before);
+
+        // Corrupted direct-guest check word must return None from view()/direct_guest_view().
+        let mut corrupted = slot;
+        corrupted[12] ^= 0x10;
+        assert_eq!(direct_guest_view(&corrupted), None);
+        assert_eq!(view(corrupted.as_ptr() as u64), None);
+
+        // Oversized non-guest view heap guard disables the direct-guest fast path cleanly.
+        HAS_NON_GUEST_VIEW_HEAP.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!try_record_direct_guest_in(handle, &cbv, &pools));
+        HAS_NON_GUEST_VIEW_HEAP.store(false, std::sync::atomic::Ordering::Release);
+
+        // 3. Multi-pool span (p1 -> p2) must be rejected so it stays on VIEWS/DEFERRED.
+        assert!(!try_record_direct_guest_in(handle, &View::Constant(0x7001_FF00, 512), &pools));
+        // 4. Unmapped address must be rejected.
+        assert!(!try_record_direct_guest_in(handle, &View::Constant(0x6000_0000, 256), &pools));
+        // 5. Partial 64 KiB page mapping must be rejected (page table omits partial pages).
+        assert!(!try_record_direct_guest_in(handle, &View::Constant(0x7003_4000, 256), &pools));
+        // 6. Cross-2GiB-chunk range must be rejected.
+        assert!(!try_record_direct_guest_in(handle, &View::Constant(0x8000_FF00, 512), &pools));
+        // 7. Range spanning >= 2048 64 KiB pages (shader.rs limit) must be rejected.
+        assert!(!try_record_direct_guest_in(
+            handle,
+            &View::Constant(0x9000_0000, 2049 * 0x1_0000),
+            &pools,
+        ));
+        // 8. Non-16B-aligned CBV must be rejected.
+        assert!(!try_record_direct_guest_in(handle, &View::Constant(0x7000_0100, 20), &pools));
+        // 9. Samplers and textures must be rejected.
+        assert!(!try_record_direct_guest_in(handle, &View::Sampler([0; 13]), &pools));
+        let mut res_tex = [0u32; 14];
+        res_tex[0] = 3; // TEXTURE2D
+        assert!(!try_record_direct_guest_in(
+            handle,
+            &View::Placed(false, res_tex, srv_desc),
+            &pools,
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_guest_ring_handles_concurrent_producers_without_loss() {
+        let ring = DirectGuestRing::new();
+        let producers = 4usize;
+        let per_thread = 1000usize;
+        std::thread::scope(|s| {
+            for t in 0..producers {
+                let ring = &ring;
+                s.spawn(move || {
+                    for i in 0..per_thread {
+                        let h = 0x1_0000_0000 + ((t * per_thread + i) as u64) * 32;
+                        assert!(ring.push_unfiltered(h));
+                    }
+                });
+            }
+        });
+        let mut got = Vec::new();
+        ring.drain(|h| got.push(h));
+        assert_eq!(got.len(), producers * per_thread);
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), producers * per_thread);
     }
 }

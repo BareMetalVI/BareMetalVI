@@ -25,52 +25,49 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 3 December 2026.
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 8 December 2026.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
 | Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
 | System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
-| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
-| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
-| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
-| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
-| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `███░░░░░░░` | 30% | About 8.5 fps in the heaviest stretch of the world on an M5 Pro with the experimental CPU cuts in #98, up from about 7.5 fps. The CPU is still the limit: one host thread holds the title lock for about 110 ms of a 117 ms frame (#23). See [Speed](#speed-where-the-frame-goes) below |
-| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
+| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain; keyboard taps can get lost at very low frame rates |
+| Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
+| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#102). Translating does not prove a shader is correct |
+| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame; pipeline builds can starve the frame |
+| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry, objects black in some runs, missing bodies and hair, some draws dropped |
+| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#102), and bounced light needs the structure builder, which crashes during loading |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain and 16 GB Macs run out of GPU memory |
+| Frame rate in the world | `███░░░░░░░` | 30% | About 12 fps (82.5 ms per frame) in the house scene on an M5 Max with the reference command, up from about 121 ms before #180. The submit thread is still the frame's critical path (#86). See [Speed](#speed) below |
+| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed. Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs. Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down |
 | **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
 
-### Speed: where the frame goes
+### Speed
 
-Measured on an M5 Pro (48 GB, 20 GPU cores), native arm64, Series X, in the heaviest stretch of the opening world. These are our own queued runs on one Mac, not `bench.sh` numbers yet.
+Measured on an M5 Max, native arm64, headless, with the reference command from step 3 (Series X, 1080p output at render scale 0.6667, 480 s), in the house scene. The frame time is the median from 60 to 200 s after the first world frame, two runs each. These are our own runs on one Mac, not `bench.sh` numbers yet. We have no current figures for other Macs.
 
 | | Frame time | fps |
 | --- | --- | --- |
-| Before the latest CPU cuts | about 134 ms | about 7.5 |
-| With the experimental CPU cuts in #98 | about 117 ms | about 8.5 |
-| The GPU's own work per frame (the floor today) | 56 to 59 ms | about 17 |
+| `main` before #180 | about 121 ms | about 8 |
+| #180 with `BAREMETAL_GUEST_DESCRIPTORS=0` | about 101 ms | about 10 |
+| #180 with `BAREMETAL_GD_DIRECT=0` | about 94 ms | about 11 |
+| **`main` now (defaults)** | **82.5 ms** (p95 about 106 to 113 ms) | **about 12** |
 
-The GPU finishes its share of a frame in under 60 ms, so the GPU is not what holds the frame rate down. The CPU is: one host thread holds the title lock for about 110 ms of each 117 ms frame. Where that time goes:
+#180 landed the CPU roadmap work from #148 (see [docs/cpu-perf-roadmap.md](docs/cpu-perf-roadmap.md)) and a fixed lock-free direct path for guest descriptors. `BAREMETAL_GUEST_DESCRIPTORS=1` and `BAREMETAL_GD_DIRECT` are on by default; `=0` turns each off.
 
-| Part of the frame | Time | What we are doing about it |
-| --- | --- | --- |
-| Copying descriptors into Metal (remirror) | about 32 ms | Translate them on the GPU, reading title memory directly, since Apple Silicon shares memory between CPU and GPU like the console does (#46) |
-| Texture sync | about 27 ms | Cut the held-texture and list scans (#14, #83, #71) |
-| Encoding commands | about 12 ms | Metal 4 command paths (#37, #80, #84, #85, #87, #90, #93) |
-| Other submission prep (arguments, typed buffers) | about 10 ms | Per-table caches in #98 |
+**Recently merged:**
 
-**Expected peak.** If all the CPU work came off the critical path, the frame would be bound by the GPU's 56 to 59 ms: about **17 fps** at Series X settings, before any GPU work is cut. Moving descriptor translation to the GPU (#46) is the largest single step toward that: about a quarter of the frame, aiming at roughly 11 to 12 fps on its own. These are estimates from the measured breakdown, not measurements.
+- **Guest descriptors and the direct path (#180):** buffer views carry their console descriptor in the heap slot, and constant buffers and read-only buffer views skip the `VIEWS` lock. Earlier fixes for the same path: #151, #155 to #157, #168.
+- **CPU fast paths on by default (#146):** 14 measured fast paths, about 15 ms off the house frame. Each can be turned off with `=0`.
+- **One frame of submit lookahead instead of two (#169):** about 4.4 ms off the house frame.
+- **Release build with fat LTO and one codegen unit (#150).**
+- **Cold compute pipeline compiles off the lock (#98; `BAREMETAL_COMPUTE_COMPILE_OFFLOCK=0` turns it off):** a first-time compute pipeline compile no longer freezes the title for seconds.
+- **Shader refusal fixes (#123 to #131, under #102).**
+- **Frame generation (#153, landed in #158 to #165):** MetalFX frame interpolation at present. It is off by default; set `BAREMETAL_PRESENT_INTERPOLATION=on` to try it.
+- **`BAREMETAL_PROBES_ASYNC` is off by default (#172):** with it on, the intro showed double images.
+- **Tried and dropped:** a range cache for buffer views (#47, no gain outdoors), reusing clean table blocks (no hits), and a fast twin-copy path (slower by about 17 ms).
 
-**What landed or is in review this week:**
-
-- **CPU fast paths (#98, experimental switches, off by default):** a resource registry and a read-mostly view registry, a NEON scan of held textures, reused table pools, a faster deferred drain, and cached raw views. Together they took about 17 ms off the heavy frame.
-- **Cold compute pipeline compiles off the lock (#97, `BAREMETAL_COMPUTE_COMPILE_OFFLOCK=1`):** a first-time compute pipeline compile used to freeze the title for up to 2.9 s. It now waits with the locks released: the longest lock hold dropped to 23 ms, and frames over one second went from 9 to 4 in a drive.
-- **Tried and dropped, with the numbers on their issues:** a range cache for buffer views (#47, no gain outdoors), reusing clean table blocks (#86, no hits), and a fast twin-copy path (slower by about 17 ms).
-- **In review from contributors:** Metal 4 compute and render paths (#80, #84, #85, #87, #90, #93), thinner view locks (#76, #82), faster hashing (#74, #79), a per-thread pipeline lookup copy (#81), pooled fences (#69), and texture sync by changed subresource (#71, #83).
-
-Trying 1440p upscaled to 4K on Series S settings ran at about 7.5 fps with the same GPU time, which confirms that the CPU, not the resolution, sets the frame rate today.
+**Open drafts:** Metal 4 compute and render paths (#80, #84, #85, #87, #90, #93), private storage for GPU-only targets (#119), exact compute hazards (#120), Arc fence and queue handles (#152), more shader paths proven safe (#142), and a bench.sh launcher preset (#88). The list of who is on what is in #1.
 
 ### What works
 
@@ -80,20 +77,20 @@ Trying 1440p upscaled to 4K on Series S settings ran at about 7.5 fps with the s
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
+- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs.
 
 ### What is broken
 
 The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
 
-1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
-2. **Frame rate** in the world (#23).
-3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
-4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
-5. **Dropped work:** some world draws have no pipeline (#13).
-6. **Slow loading:** minutes to the first world frame (#19).
-7. **16 GB Macs** run out of GPU memory in the world (#8).
-8. **Input prompts:** the on-screen controls still show controller buttons (#611).
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles; character hair and missing bodies; objects textured in one run and black in the next.
+2. **Frame rate** in the world (#86).
+3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#102); bounced light needs the ray-tracing structure builder, which crashes during loading when on.
+4. **Crashes, freezes and GPU time-outs** in the world.
+5. **Dropped work:** some world draws have no pipeline.
+6. **Slow loading:** minutes to the first world frame.
+7. **16 GB Macs** run out of GPU memory in the world.
+8. **Input prompts:** the on-screen controls still show controller buttons.
 
 ## How it is built
 
@@ -141,7 +138,7 @@ A window opens. The script presses Enter for you to get past the start screen. T
 
 The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
 
-**3. Run into the lit world.** The speed and water fixes are on by default: a plain build gets them with no switches. Each one can be turned off with `=0` (for example `BAREMETAL_SUBMIT_THREAD=0`) to check whether it causes a problem; the list is the `approved_switches_are_on_by_default_and_zero_turns_them_off` test in `crates/baremetal-core/src/switches/mod.rs`. The reference command, which gives about 14 fps headless on an M5 Pro (48 GB, 20 GPU cores):
+**3. Run into the lit world.** The speed and water fixes are on by default: a plain build gets them with no switches. Each one can be turned off with `=0` (for example `BAREMETAL_SUBMIT_THREAD=0`) to check whether it causes a problem; the list is the `approved_switches_are_on_by_default_and_zero_turns_them_off` test in `crates/baremetal-core/src/switches/mod.rs`. The reference command, which gives about 12 fps (82.5 ms per frame) headless in the house scene on an M5 Max (see [Speed](#speed)):
 
 ```bash
 BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=0 BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-x --seconds 480 /path/to/your/title/folder
@@ -199,7 +196,7 @@ Click inside the focused game window to capture the mouse. Press Escape or switc
 Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
 A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
 
-For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
+For testing the separate mouse device, set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
 
 ## How we work
 

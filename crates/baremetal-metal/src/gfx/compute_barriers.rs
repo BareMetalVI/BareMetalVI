@@ -28,9 +28,9 @@ pub(super) fn dependency_mode() -> DependencyMode {
 
 pub(super) fn exact_hazard_mode() -> DependencyMode {
     static MODE: OnceLock<DependencyMode> = OnceLock::new();
-    *MODE.get_or_init(|| match switches::COMPUTE_EXACT_HAZARDS.var().as_deref() {
-        Ok("1") => DependencyMode::Elide,
-        Ok("verify") => DependencyMode::Verify,
+    *MODE.get_or_init(|| match switches::COMPUTE_EXACT_HAZARDS.value().as_str() {
+        "1" => DependencyMode::Elide,
+        "verify" => DependencyMode::Verify,
         _ => DependencyMode::Off,
     })
 }

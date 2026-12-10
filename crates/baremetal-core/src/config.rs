@@ -100,7 +100,7 @@ impl Config {
             cache_dir,
             data_dir,
             test_titles,
-            fidelityfx_dir: env_path(crate::switches::FIDELITYFX_DIR.name).or(file.fidelityfx_dir),
+            fidelityfx_dir: file.fidelityfx_dir,
             source,
         })
     }

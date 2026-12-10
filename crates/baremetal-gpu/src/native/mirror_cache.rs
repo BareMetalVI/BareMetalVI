@@ -108,27 +108,94 @@ impl Drop for MissCounter {
     }
 }
 
+#[derive(Default)]
+pub(super) struct MirrorCacheIndex {
+    /// Resource key -> cached records whose single dependency is that key.
+    by_res: CacheMap<usize, Vec<[u8; 12]>>,
+    /// Non-`fixed_null` cached records with `stamp.resources == None` (global epoch / samplers / address-only).
+    multi: Vec<[u8; 12]>,
+    /// Cached records carrying `c.span.is_some()`.
+    spanned: Vec<[u8; 12]>,
+    /// Cached records depending on pool-table mappings (`!fixed_null && !memory_independent`).
+    mem_dep: Vec<[u8; 12]>,
+}
+
+impl MirrorCacheIndex {
+    fn clear(&mut self) {
+        self.by_res.clear();
+        self.multi.clear();
+        self.spanned.clear();
+        self.mem_dep.clear();
+    }
+
+    fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>) {
+        if !c.stamp.fixed_null {
+            match c.stamp.resources {
+                Some((r, _)) => self.by_res.entry(r).or_default().push(record),
+                None => self.multi.push(record),
+            }
+            if !c.stamp.memory_independent {
+                self.mem_dep.push(record);
+            }
+        }
+        if c.span.is_some() {
+            self.spanned.push(record);
+        }
+    }
+}
+
 pub(super) struct CachedMirror<E> {
-    stamp: Rc<MirrorStamp>,
-    kind: HeapKind,
-    entry: E,
-    typed: Option<(E, bool)>,
-    pending: (bool, bool),
-    span: Option<SpanRef>,
-    title: Option<super::super::list::TitleView>,
-    image: Option<usize>,
-    twin_uav: Option<usize>,
-    twin_srv: Option<usize>,
-    depth_srv: Option<usize>,
-    stride: u32,
+    pub(super) stamp: Rc<MirrorStamp>,
+    /// Latest pool-table generation this cached entry is known valid for. Updated in place by
+    /// `refresh_spans` when an unrelated pool remap leaves this entry's backing range untouched.
+    pub(super) memory: Cell<u64>,
+    pub(super) kind: HeapKind,
+    pub(super) entry: E,
+    pub(super) typed: std::cell::OnceCell<(E, bool)>,
+    pub(super) pending: (bool, bool),
+    pub(super) span: Option<SpanRef>,
+    pub(super) title: Option<super::super::list::TitleView>,
+    pub(super) image: Option<usize>,
+    pub(super) twin_uav: Option<usize>,
+    pub(super) twin_srv: Option<usize>,
+    pub(super) depth_srv: Option<usize>,
+    pub(super) stride: u32,
     /// The image metadata word (`descriptors::image_word`).
-    image_word: u32,
-    address: [u32; 8],
+    pub(super) image_word: u32,
+    pub(super) address: [u32; 8],
 }
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
-        self.stamp.fixed_null || self.stamp.memory == memory
+        self.stamp.fixed_null || self.stamp.memory_independent || self.memory.get() == memory
+    }
+
+    pub(super) fn revalidate_memory(
+        &self,
+        memory: u64,
+        own_same: bool,
+        pool_touched: impl Fn(&(u64, u64)) -> bool,
+    ) -> bool {
+        if self.stamp.fixed_null || self.stamp.memory_independent || self.memory.get() == memory {
+            return true;
+        }
+        if !own_same {
+            return false;
+        }
+        if let Some(((addr, len), _)) = self.span {
+            if !pool_touched(&(addr as u64, len as u64)) {
+                self.memory.set(memory);
+                return true;
+            }
+            return false;
+        }
+        if let Some((addr, len, _)) = self.title
+            && !pool_touched(&(addr, len))
+        {
+            self.memory.set(memory);
+            return true;
+        }
+        false
     }
 }
 
@@ -193,21 +260,91 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Eviction/release must let cached allocations go too, even if the record is never read
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(r, _)| r != key);
-            self.note_cache_removal(*record, keep);
-            keep
-        });
+        let mut cache = self.mirror_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let mut idx = self.mirror_cache_index.borrow_mut();
+        if let Some(records) = idx.by_res.remove(&key) {
+            for record in records {
+                if cache.remove(&record).is_some() {
+                    self.note_cache_removal(record, false);
+                }
+            }
+        }
+        for record in idx.multi.drain(..) {
+            if cache.remove(&record).is_some() {
+                self.note_cache_removal(record, false);
+            }
+        }
     }
 
     pub(super) fn forget_stale_spans(&self) {
+        let mut cache = self.mirror_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
         let spans = self.spans.borrow();
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = !c.span.is_some_and(|(key, version)| {
-                spans.get(&key).is_none_or(|s| s.version != version)
-            });
-            self.note_cache_removal(*record, keep);
-            keep
+        let mut idx = self.mirror_cache_index.borrow_mut();
+        idx.spanned.retain(|&record| {
+            let Some(c) = cache.get(&record) else {
+                return false;
+            };
+            let stale = c
+                .span
+                .is_some_and(|(key, version)| spans.get(&key).is_none_or(|s| s.version != version));
+            if stale {
+                cache.remove(&record);
+                self.note_cache_removal(record, false);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(super) fn revalidate_memory_cache(
+        &self,
+        generation: u64,
+        own_same: bool,
+        pool_touched: impl Fn(&(u64, u64)) -> bool,
+    ) {
+        let mut cache = self.mirror_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let mut idx = self.mirror_cache_index.borrow_mut();
+        idx.mem_dep.retain(|&record| {
+            let Some(c) = cache.get(&record) else {
+                return false;
+            };
+            if c.revalidate_memory(generation, own_same, &pool_touched) {
+                true
+            } else {
+                cache.remove(&record);
+                self.note_cache_removal(record, false);
+                false
+            }
+        });
+    }
+
+    pub(super) fn purge_memory_cache(&self, generation: u64) {
+        let mut cache = self.mirror_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let mut idx = self.mirror_cache_index.borrow_mut();
+        idx.mem_dep.retain(|&record| {
+            let Some(c) = cache.get(&record) else {
+                return false;
+            };
+            if c.current_memory(generation) {
+                true
+            } else {
+                cache.remove(&record);
+                self.note_cache_removal(record, false);
+                false
+            }
         });
     }
 
@@ -225,7 +362,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(c) = cache.get_mut(&record) else {
             return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
         };
-        if c.kind != heap.kind || !self.stamp_current(&c.stamp, memory, epoch)
+        if c.kind != heap.kind || !self.cached_entry_current(c, memory, epoch)
             || c.span.is_some_and(|(key, version)| self.spans.borrow().get(&key).is_none_or(|s| s.version != version))
         {
             self.note_cache_removal(record, false);
@@ -233,7 +370,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cache_record(record);
-        let direct_typed = if promote_typed && let Some((entry, typed)) = &c.typed {
+        let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
             true
@@ -247,16 +384,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
-        if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
+        let mut any_view = false;
+        if let Some(span) = c.span {
+            heap.spanned.borrow_mut().insert(index, span);
+            any_view = true;
+        }
         if let Some(title) = c.title {
             heap.title_views.borrow_mut().insert(index, title);
         } else {
             let mut title = heap.title_views.borrow_mut();
             if !title.is_empty() { title.remove(&index); }
         }
-        if let Some(key) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); }
+        if let Some(key) = c.twin_uav {
+            heap.twin_uavs.borrow_mut().insert(index, key);
+            any_view = true;
+        }
+        if let Some(key) = c.twin_srv {
+            heap.twin_srvs.borrow_mut().insert(index, key);
+            any_view = true;
+        }
+        if let Some(key) = c.depth_srv {
+            heap.depth_srvs.borrow_mut().insert(index, key);
+            any_view = true;
+        }
+        if any_view {
+            heap.mark_slot_has_view(index);
+        }
         heap.shows(index, c.image);
         {
             let mut tp = heap.typed_pending.borrow_mut();
@@ -266,7 +419,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tp.set(index, false, false);
             }
         }
-        heap.mark_mirrored(index, (*c.stamp).clone());
+        let mut st = (*c.stamp).clone();
+        st.memory = memory;
+        heap.mark_mirrored(index, st);
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         Ok(())
@@ -276,11 +431,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.cache_mirrors { return; }
         self.observe_cache_record(stamp.record);
         let pending = heap.typed_pending.borrow();
-        let c = CachedMirror {
+        let c = Rc::new(CachedMirror {
+            memory: Cell::new(stamp.memory),
             stamp: stamp.clone(),
             kind: heap.kind,
             entry: self.backend.capture_descriptor(&heap.heap, index),
-            typed: None,
+            typed: std::cell::OnceCell::new(),
             pending: (pending.contains(index), pending.is_explicit(index)),
             span: heap.spanned.borrow().get(&index).copied(),
             title: heap.title_views.borrow().get(&index).copied(),
@@ -291,8 +447,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             stride: self.stride_word(Some(view)),
             image_word: self.image_word(view),
             address: self.address_words(Some(view)),
-        };
+        });
         let mut cache = self.mirror_cache.borrow_mut();
+        let mut idx = self.mirror_cache_index.borrow_mut();
         // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow
         // avoids a second hash lookup / LRU mutation on every hit.
         if cache.len() >= self.mirror_cache_limit {
@@ -302,14 +459,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.mirror_misses.borrow_mut().extend(cache.keys().map(|r| (*r, Miss::Evicted)));
             }
             cache.clear();
+            idx.clear();
         }
         self.mirror_misses.borrow_mut().remove(&stamp.record);
+        idx.record_entry(stamp.record, &c);
         cache.insert(stamp.record, c);
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }
 
-    fn observe_cache_record(&self, record: [u8; 12]) {
+    pub(super) fn observe_cache_record(&self, record: [u8; 12]) {
         #[cfg(target_os = "macos")]
         if self.trace_mirrors {
             let frame = crate::frame::current();
@@ -350,10 +509,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn cached_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
         if !self.cache_mirrors { return false; }
-        let mut cache = self.mirror_cache.borrow_mut();
-        let Some(c) = cache.get_mut(&record) else { return false };
-        if !self.stamp_current(&c.stamp, memory, epoch) { return false; }
-        let Some((entry, typed)) = &c.typed else { return false };
+        let cache = self.mirror_cache.borrow();
+        let Some(c) = cache.get(&record) else { return false };
+        if !self.cached_entry_current(c, memory, epoch) { return false; }
+        let Some((entry, typed)) = c.typed.get() else { return false };
         self.backend.write_descriptor(&heap.heap, index, entry);
         self.typed_views.set(self.typed_views.get() + u64::from(*typed));
         #[cfg(target_os = "macos")]
@@ -362,8 +521,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
-        if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow_mut().get_mut(&record) {
-            c.typed = Some((self.backend.capture_descriptor(&heap.heap, index), typed));
+        if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow().get(&record) {
+            let _ = c.typed.set((self.backend.capture_descriptor(&heap.heap, index), typed));
         }
     }
 }

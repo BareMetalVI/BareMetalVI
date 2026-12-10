@@ -138,6 +138,7 @@ struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
+    pcm_scratch: Vec<f32>,
     commands: u32,
     dequeued: u32,
 }
@@ -211,6 +212,7 @@ pub extern "system" fn XApuConnect(
             streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
             results: VecDeque::new(),
+            pcm_scratch: Vec::new(),
             commands: 0,
             dequeued: 0,
         }),
@@ -252,11 +254,12 @@ pub extern "system" fn XApuEnqueueCommand(
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let mut state = lock(connection);
+    let State { streams, queued, results, pcm_scratch, commands, .. } = &mut *state;
     let stream = id.stream as usize;
-    if stream >= state.streams.len() {
+    if stream >= streams.len() {
         return INVALID_STREAM;
     }
-    if state.queued[stream] >= connection.per_stream {
+    if queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
     let mut result = ApuResult {
@@ -272,7 +275,7 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -303,19 +306,20 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, connection.options, &command, pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
         _ => return INVALID_COMMAND,
     }
-    state.queued[stream] += 1;
-    state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    queued[stream] += 1;
+    *commands = commands.wrapping_add(1);
+    results.push_back(result);
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(state.commands) };
+        unsafe { total.write(*commands) };
     }
+    drop(state);
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
@@ -325,7 +329,13 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    pcm_scratch: &mut Vec<f32>,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -338,8 +348,13 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let need = MAX_FRAMES * channels;
+    if pcm_scratch.len() < need {
+        pcm_scratch.resize(need, 0.0);
+    }
+    let pcm = &mut pcm_scratch[..need];
+    pcm.fill(0.0);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;

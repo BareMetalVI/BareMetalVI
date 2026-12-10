@@ -14,7 +14,7 @@ use baremetal_core::fast_hash::HashMap;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
@@ -99,9 +99,11 @@ enum Retired {
 unsafe impl Send for Retired {}
 
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
+static RETIRED_ANY: AtomicBool = AtomicBool::new(false);
 
 fn retire(item: Retired) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+    RETIRED_ANY.store(true, Ordering::Release);
 }
 
 fn retire_heap(rc: Rc<NativeHeap<Metal>>) {
@@ -127,12 +129,17 @@ pub(super) fn retire_root(root: Root<Metal>) {
 
 /// Drops all retired `Rc`-bearing objects. Caller MUST hold `TITLE`.
 pub(super) fn drain_retired() {
+    if !RETIRED_ANY.load(Ordering::Acquire) {
+        return;
+    }
     loop {
         let batch = {
             let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
+                RETIRED_ANY.store(false, Ordering::Release);
                 break;
             }
+            RETIRED_ANY.store(false, Ordering::Release);
             std::mem::take(&mut *q)
         };
         drop(batch);
@@ -181,10 +188,7 @@ impl<T> Drop for TitleOwned<T> {
 }
 
 struct PublishedHeap {
-    start: u64,
-    end: u64,
-    step: u64,
-    sampler: bool,
+    meta: Arc<super::list::HeapMeta>,
     heap: Arc<TitleOwned<NativeHeap<Metal>>>,
 }
 
@@ -201,12 +205,29 @@ pub(super) fn publish_heap(
     heap: &Rc<NativeHeap<Metal>>,
 ) {
     let mut heaps = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    heaps.retain(|h| h.start != start);
+    heaps.retain(|h| h.meta.start != start);
+    let kind = if sampler {
+        baremetal_backend::resources::HeapKind::Sampler
+    } else {
+        baremetal_backend::resources::HeapKind::Resource
+    };
+    let meta = if heap.meta.start == start
+        && heap.meta.end == end
+        && heap.meta.step == step
+        && heap.meta.kind == kind
+    {
+        heap.meta.clone()
+    } else {
+        Arc::new(super::list::HeapMeta {
+            kind,
+            start,
+            end,
+            step,
+            count: ((end.saturating_sub(start)) / step.max(1)) as usize,
+        })
+    };
     heaps.push(PublishedHeap {
-        start,
-        end,
-        step,
-        sampler,
+        meta,
         heap: TitleOwned::new(t, heap.clone(), retire_heap),
     });
     PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
@@ -217,7 +238,7 @@ pub(super) fn ensure_published_heap(t: &MetalTitle, heap: &Rc<NativeHeap<Metal>>
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|h| h.start == heap.start);
+        .any(|h| h.meta.start == heap.start);
     if !exists {
         let sampler = heap.kind == baremetal_backend::resources::HeapKind::Sampler;
         let step = if sampler { 16 } else { 32 };
@@ -227,7 +248,7 @@ pub(super) fn ensure_published_heap(t: &MetalTitle, heap: &Rc<NativeHeap<Metal>>
 
 pub(super) fn forget_heap(start: u64) {
     let mut heaps = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    heaps.retain(|h| h.start != start);
+    heaps.retain(|h| h.meta.start != start);
     PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
 }
 
@@ -314,7 +335,8 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
             pso: TitleOwned::new(t, pso.clone(), retire_compute),
         },
         Pipe::Render(pso, binding) => {
-            let rect_strip = binding.as_ref().is_some_and(|b| b.rect_strip);
+            let meta = binding.as_ref().map(|b| b.shared_meta());
+            let rect_strip = meta.as_ref().is_some_and(|m| m.rect_strip);
             PublishedPipe::Render {
                 is_mesh: pso.mesh_threads().is_some(),
                 mesh_split: pso.mesh_passes() > 1,
@@ -331,6 +353,116 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct TargetMeta {
+    own_format: Format,
+    dxgi_format: u32,
+    dimension: baremetal_formats::texture::Dimension,
+    depth_or_layers: u32,
+    mips: usize,
+    samples: u32,
+}
+
+impl TargetMeta {
+    fn from_info(info: &super::textures::TextureInfo) -> Option<Self> {
+        let desc = info.desc()?;
+        Some(Self {
+            own_format: desc.format,
+            dxgi_format: info.format,
+            dimension: info.dimension,
+            depth_or_layers: info.depth_or_layers,
+            mips: desc.mips,
+            samples: info.layout.desc.samples,
+        })
+    }
+}
+
+const TARGET_META_CAP: usize = 65_536;
+static PUBLISHED_TARGETS: RwLock<Option<HashMap<usize, Option<TargetMeta>>>> = RwLock::new(None);
+
+pub(super) fn publish_target_meta(key: usize, info: &super::textures::TextureInfo) {
+    let meta = TargetMeta::from_info(info);
+    let mut guard = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    if map.len() >= TARGET_META_CAP {
+        map.clear();
+    }
+    map.insert(key, meta);
+}
+
+pub(super) fn forget_resource(key: usize) {
+    let mut guard = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&key);
+    }
+}
+
+fn target_meta(resource: This) -> Option<TargetMeta> {
+    if resource.is_null() {
+        return None;
+    }
+    let key = resource as usize;
+    {
+        let guard = PUBLISHED_TARGETS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return cached;
+        }
+    }
+    if !crate::resource::is_resource(resource) {
+        return None;
+    }
+    let meta = crate::resource::texture_info(resource).and_then(|info| TargetMeta::from_info(&info));
+    let mut guard = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    if map.len() >= TARGET_META_CAP {
+        map.clear();
+    }
+    map.insert(key, meta);
+    meta
+}
+
+fn srgb_twin(f: Format) -> Option<Format> {
+    Some(match f {
+        Format::Rgba8Unorm => Format::Rgba8UnormSrgb,
+        Format::Rgba8UnormSrgb => Format::Rgba8Unorm,
+        Format::Bgra8Unorm => Format::Bgra8UnormSrgb,
+        Format::Bgra8UnormSrgb => Format::Bgra8Unorm,
+        _ => return None,
+    })
+}
+
+fn rtv_format_for(record: crate::descriptor::RtvRecord) -> Option<Format> {
+    let meta = target_meta(record.resource)?;
+    record.native_rtv_subresource(meta.dimension, meta.depth_or_layers, meta.mips, meta.samples)?;
+    let own = meta.own_format;
+    let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
+    let requested = crate::resource::pc_format(record.format());
+    let twin = super::descriptors::format(requested).filter(|&f| {
+        srgb_twin(own) == Some(f)
+            || (extended
+                && own != f
+                && own.color_castable(f)
+                && crate::resource::family(crate::resource::pc_format(meta.dxgi_format))
+                    == crate::resource::family(requested))
+    });
+    Some(twin.unwrap_or(own))
+}
+
+fn dsv_format_for(record: crate::descriptor::RtvRecord, subresources: bool) -> Option<Format> {
+    let meta = target_meta(record.resource)?;
+    if !subresources {
+        return Some(meta.own_format);
+    }
+    if !meta.own_format.is_depth()
+        || (record.format() != 0
+            && super::descriptors::format(record.format()) != Some(meta.own_format))
+    {
+        return None;
+    }
+    record.native_dsv_subresource(meta.dimension, meta.depth_or_layers, meta.mips, meta.samples)?;
+    Some(meta.own_format)
+}
+
 pub(super) fn reset_all() {
     {
         let mut heaps = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -341,6 +473,10 @@ pub(super) fn reset_all() {
         let mut pipes = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
         *pipes = None;
         PUBLISHED_PIPES_GEN.fetch_add(1, Ordering::Release);
+    }
+    {
+        let mut targets = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+        *targets = None;
     }
 }
 
@@ -486,6 +622,155 @@ enum FastRootEntry {
 /// The interned compute pipeline slot and root-entry span an ambient pass after a dispatch reads.
 type AmbientCompute = (u32, Span);
 
+#[derive(Clone, Copy)]
+struct RawTargets {
+    color_len: u8,
+    color: [Option<crate::descriptor::RtvRecord>; MAX_COLOR_TARGETS],
+    depth: Option<crate::descriptor::RtvRecord>,
+    subresources: bool,
+    drop_depth: bool,
+}
+
+enum FastTargets<B: GraphicsBackend> {
+    Resolved(Targets<B>),
+    Pending(u32),
+}
+
+struct InlineVertexSlots {
+    slots: [(u64, u32); MAX_VERTEX_SLOTS],
+    mask: u32,
+    synced_mask: u32,
+    overflow: BTreeMap<usize, (u64, u32)>,
+    synced_overflow: bool,
+    epoch: u64,
+    list_gen: u64,
+    dirty_list: bool,
+}
+
+impl Default for InlineVertexSlots {
+    fn default() -> Self {
+        Self {
+            slots: [(0, 0); MAX_VERTEX_SLOTS],
+            mask: 0,
+            synced_mask: 0,
+            overflow: BTreeMap::new(),
+            synced_overflow: false,
+            epoch: 1,
+            list_gen: 0,
+            dirty_list: false,
+        }
+    }
+}
+
+impl InlineVertexSlots {
+    fn is_empty(&self) -> bool {
+        self.mask == 0 && self.overflow.is_empty()
+    }
+
+    fn set(&mut self, slot: usize, address: u64, size: u32) {
+        if slot < MAX_VERTEX_SLOTS {
+            let bit = 1u32 << slot;
+            if address == 0 || size == 0 {
+                if self.mask & bit != 0 {
+                    self.mask &= !bit;
+                    self.slots[slot] = (0, 0);
+                    self.epoch += 1;
+                    self.dirty_list = true;
+                }
+            } else if self.mask & bit == 0 || self.slots[slot] != (address, size) {
+                self.mask |= bit;
+                self.slots[slot] = (address, size);
+                self.epoch += 1;
+                self.dirty_list = true;
+            }
+            return;
+        }
+        let changed = if address == 0 || size == 0 {
+            self.overflow.remove(&slot).is_some()
+        } else {
+            self.overflow.insert(slot, (address, size)) != Some((address, size))
+        };
+        if changed {
+            self.epoch += 1;
+            self.dirty_list = true;
+        }
+    }
+
+    fn push_into(&self, out: &mut Vec<(usize, u64, u32)>) -> usize {
+        let before = out.len();
+        let mut bits = self.mask;
+        while bits != 0 {
+            let slot = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let (addr, size) = self.slots[slot];
+            out.push((slot, addr, size));
+        }
+        if !self.overflow.is_empty() {
+            out.extend(self.overflow.iter().map(|(&slot, &(addr, size))| (slot, addr, size)));
+        }
+        out.len() - before
+    }
+
+    fn sync_to_list<B: GraphicsBackend>(&mut self, list: &mut super::list::NativeList<B>) {
+        if !self.dirty_list {
+            return;
+        }
+        let mut bits = self.mask | self.synced_mask;
+        while bits != 0 {
+            let slot = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.mask & (1u32 << slot) != 0 {
+                let (addr, size) = self.slots[slot];
+                list.set_vertex_buffer_sized(slot, addr, size);
+            } else {
+                list.set_vertex_buffer_sized(slot, 0, 0);
+            }
+        }
+        self.synced_mask = self.mask;
+        if self.synced_overflow || !self.overflow.is_empty() {
+            let stale: Vec<usize> = list
+                .vertex_state()
+                .0
+                .keys()
+                .copied()
+                .filter(|&slot| slot >= MAX_VERTEX_SLOTS && !self.overflow.contains_key(&slot))
+                .collect();
+            for slot in stale {
+                list.set_vertex_buffer_sized(slot, 0, 0);
+            }
+            for (&slot, &(addr, size)) in &self.overflow {
+                list.set_vertex_buffer_sized(slot, addr, size);
+            }
+            self.synced_overflow = !self.overflow.is_empty();
+        }
+        self.list_gen = list.vertex_state().1;
+        self.dirty_list = false;
+    }
+
+    fn sync_from_list<B: GraphicsBackend>(&mut self, list: &super::list::NativeList<B>) {
+        let (v_map, v_gen) = list.vertex_state();
+        if v_gen == self.list_gen && !self.dirty_list {
+            return;
+        }
+        self.mask = 0;
+        self.slots = [(0, 0); MAX_VERTEX_SLOTS];
+        self.overflow.clear();
+        for (&slot, &(addr, size)) in v_map {
+            if slot < MAX_VERTEX_SLOTS {
+                self.mask |= 1u32 << slot;
+                self.slots[slot] = (addr, size);
+            } else {
+                self.overflow.insert(slot, (addr, size));
+            }
+        }
+        self.synced_mask = self.mask;
+        self.synced_overflow = !self.overflow.is_empty();
+        self.list_gen = v_gen;
+        self.dirty_list = false;
+        self.epoch += 1;
+    }
+}
+
 enum FastCmd {
     Dispatch {
         pso: u32,
@@ -510,6 +795,18 @@ enum FastCmd {
         indirect: Option<u64>,
         count: Option<(u64, u32)>,
         records: (u32, u32),
+    },
+    ClearRtv {
+        record: crate::descriptor::RtvRecord,
+        color: [f32; 4],
+        rects: Span,
+    },
+    ClearDsv {
+        record: crate::descriptor::RtvRecord,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        subresources: bool,
     },
     /// Ambient pass after the dispatch or draw recorded just before (`ambient::after`), decided
     /// at record time; the request is built under `TITLE` (it reads the pipeline's table slots).
@@ -540,11 +837,16 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     root_entries: Vec<FastRootEntry>,
     root_words: Vec<u32>,
     vertex_entries: Vec<(usize, u64, u32)>,
+    clear_rects: Vec<crate::list::Rect>,
+    vertex_slots: InlineVertexSlots,
     last_compute_roots: Option<(u64, u64, Span)>,
     last_graphics_roots: Option<(u64, u64, Span)>,
     last_vertex: Option<(u64, Span)>,
-    target_sets: Vec<Targets<B>>,
+    target_sets: Vec<FastTargets<B>>,
+    raw_targets: Vec<RawTargets>,
     current_targets: u32,
+    pending_targets: Option<u32>,
+    targets_marked: bool,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd)>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
@@ -572,11 +874,16 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             root_entries: Vec::new(),
             root_words: Vec::new(),
             vertex_entries: Vec::new(),
+            clear_rects: Vec::new(),
+            vertex_slots: InlineVertexSlots::default(),
             last_compute_roots: None,
             last_graphics_roots: None,
             last_vertex: None,
             target_sets: Vec::new(),
+            raw_targets: Vec::new(),
             current_targets: u32::MAX,
+            pending_targets: None,
+            targets_marked: false,
             cmds: Vec::new(),
             taken: false,
         }
@@ -703,26 +1010,38 @@ impl<B: GraphicsBackend> FastState<B> {
         span
     }
 
-    fn record_vertex(&mut self, mesh: bool, vertex: &BTreeMap<usize, (u64, u32)>, vertex_gen: u64) -> Span {
-        if mesh || vertex.is_empty() {
+    fn record_vertex(&mut self, mesh: bool) -> Span {
+        if mesh || self.vertex_slots.is_empty() {
             return Span::default();
         }
+        let vertex_gen = self.vertex_slots.epoch;
         if let Some((vg, span)) = self.last_vertex
             && vg == vertex_gen
         {
             return span;
         }
         let start = self.vertex_entries.len() as u32;
-        self.vertex_entries.extend(vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)));
-        let span = Span { start, len: vertex.len().min(usize::from(u16::MAX)) as u16 };
+        let count = self.vertex_slots.push_into(&mut self.vertex_entries);
+        let span = Span { start, len: count.min(usize::from(u16::MAX)) as u16 };
         self.last_vertex = Some((vertex_gen, span));
         span
+    }
+
+    fn record_clear_rects(&mut self, rects: &[crate::list::Rect]) -> Span {
+        if rects.is_empty() {
+            return Span::default();
+        }
+        let start = self.clear_rects.len() as u32;
+        let len = rects.len().min(usize::from(u16::MAX));
+        self.clear_rects.extend_from_slice(&rects[..len]);
+        Span { start, len: len as u16 }
     }
 
     fn clear_arenas(&mut self) {
         self.root_entries.clear();
         self.root_words.clear();
         self.vertex_entries.clear();
+        self.clear_rects.clear();
         self.last_compute_roots = None;
         self.last_graphics_roots = None;
         self.last_vertex = None;
@@ -747,9 +1066,15 @@ impl FastState<Metal> {
             self.heap_ranges.clear();
             self.heaps_gen = locked_gen;
         }
-        let found = heaps.iter().find(|h| (h.start..h.end).contains(&handle))?;
-        let (start, end, step, sampler, heap) =
-            (found.start, found.end, found.step, found.sampler, found.heap.clone());
+        let found = heaps.iter().find(|h| (h.meta.start..h.meta.end).contains(&handle))?;
+        let meta = found.meta.as_ref();
+        let (start, end, step, sampler, heap) = (
+            meta.start,
+            meta.end,
+            meta.step,
+            meta.kind == baremetal_backend::resources::HeapKind::Sampler,
+            found.heap.clone(),
+        );
         drop(heaps);
         let slot = self.intern_heap(heap);
         if !self.heap_ranges.iter().any(|r| r.start == start) {
@@ -892,6 +1217,9 @@ impl FastState<Metal> {
     }
 
     fn resolve_roots_span(&self, t: &MetalTitle, span: Span) -> Vec<Option<Root<Metal>>> {
+        if span.len == 0 {
+            return Vec::new();
+        }
         let entries = &self.root_entries[span.range()];
         let mut out = Vec::with_capacity(entries.len());
         for &entry in entries {
@@ -931,8 +1259,61 @@ impl FastState<Metal> {
     }
 }
 
+fn resolve_raw_targets(
+    t: &mut MetalTitle,
+    raw: &RawTargets,
+) -> Option<(Targets<Metal>, TargetFormats, Vec<usize>)> {
+    let views = &raw.color[..usize::from(raw.color_len)];
+    let depth_key = raw.depth.map(|r| r.resource as usize);
+    let depth = if raw.subresources {
+        raw.depth.and_then(|record| t.depth_target_of(record))
+    } else {
+        depth_key.and_then(|key| t.texture_of(key).zip(t.format_of(key)))
+    };
+    let made: Option<Vec<_>> = views.iter().map(|slot| slot.and_then(|r| t.target_of(r))).collect();
+    let made = made.filter(|_| !raw.subresources || raw.depth.is_none() || depth.is_some())?;
+    let keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
+    let formats = TargetFormats {
+        color: made.iter().map(|(_, format)| *format).collect(),
+        depth: depth.as_ref().filter(|_| !raw.drop_depth).map(|(_, format)| *format),
+    };
+    let targets = Targets {
+        color: made.into_iter().map(|(texture, _)| texture).collect(),
+        depth: depth.filter(|_| !raw.drop_depth).map(|(texture, _)| texture),
+    };
+    Some((targets, formats, keys))
+}
+
+fn resolve_target_set<'a>(
+    fast: &FastState<Metal>,
+    t: &mut MetalTitle,
+    cache: &'a mut [Option<Option<Targets<Metal>>>],
+    index: u32,
+) -> Option<&'a Targets<Metal>> {
+    let idx = index as usize;
+    if idx >= fast.target_sets.len() {
+        return None;
+    }
+    if cache[idx].is_none() {
+        let resolved = match &fast.target_sets[idx] {
+            FastTargets::Resolved(targets) => Some(targets.clone()),
+            FastTargets::Pending(raw_idx) => {
+                resolve_raw_targets(t, &fast.raw_targets[*raw_idx as usize])
+                    .map(|(targets, _, _)| targets)
+            }
+        };
+        cache[idx] = Some(resolved);
+    }
+    cache[idx].as_ref().and_then(Option::as_ref)
+}
+
 impl FastCmd {
-    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Option<Cmd<Metal>> {
+    fn to_cmd(
+        &self,
+        fast: &FastState<Metal>,
+        t: &mut MetalTitle,
+        targets_cache: &mut [Option<Option<Targets<Metal>>>],
+    ) -> Option<Cmd<Metal>> {
         Some(match self {
             FastCmd::Dispatch {
                 pso,
@@ -967,6 +1348,11 @@ impl FastCmd {
                 count,
                 records,
             } => {
+                let resolved_targets = if *targets == u32::MAX {
+                    Targets { color: Rc::from([]), depth: None }
+                } else {
+                    resolve_target_set(fast, t, targets_cache, *targets)?.clone()
+                };
                 let (pso, binding) = &fast.render_pipes[*pipe as usize];
                 Cmd::Draw {
                     pso: pso.get(t).clone(),
@@ -974,11 +1360,7 @@ impl FastCmd {
                     topology: *topology,
                     root: fast.resolve_roots_span(t, *roots),
                     heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
-                    targets: if *targets == u32::MAX {
-                        Targets { color: Vec::new(), depth: None }
-                    } else {
-                        fast.target_sets[*targets as usize].clone()
-                    },
+                    targets: resolved_targets,
                     vertex: fast.resolve_vertex_span(*vertex),
                     index: *index,
                     state: *state,
@@ -988,8 +1370,38 @@ impl FastCmd {
                     records: *records,
                 }
             }
+            FastCmd::ClearRtv { record, color, rects } => {
+                let (texture, _) = t.target_of(*record)?;
+                let rects = if rects.len == 0 {
+                    None
+                } else {
+                    Some(Arc::from(&fast.clear_rects[rects.range()]))
+                };
+                Cmd::Clear {
+                    color: Some((texture, color.map(f64::from))),
+                    depth: None,
+                    rects,
+                }
+            }
+            FastCmd::ClearDsv { record, flags, depth, stencil, subresources } => {
+                let tex = if *subresources {
+                    t.depth_target_of(*record).map(|(texture, _)| texture)
+                } else {
+                    t.texture_of(record.resource as usize)
+                }?;
+                let d = (*flags & 1 != 0).then_some(*depth);
+                let s = (*flags & 2 != 0).then_some(*stencil);
+                if d.is_none() && s.is_none() {
+                    return None;
+                }
+                Cmd::Clear {
+                    color: None,
+                    depth: Some((tex, d, s)),
+                    rects: None,
+                }
+            }
             FastCmd::Ambient { role, compute, targets } => {
-                return ambient_cmd(fast, t, *role, *compute, *targets);
+                return ambient_cmd(fast, t, targets_cache, *role, *compute, *targets);
             }
         })
     }
@@ -998,7 +1410,8 @@ impl FastCmd {
 /// The `Cmd::Ambient` `ambient::after` would have appended after the recorded dispatch or draw.
 fn ambient_cmd(
     fast: &FastState<Metal>,
-    t: &MetalTitle,
+    t: &mut MetalTitle,
+    targets_cache: &mut [Option<Option<Targets<Metal>>>],
     role: super::ambient::Role,
     compute: Option<AmbientCompute>,
     targets: u32,
@@ -1006,7 +1419,7 @@ fn ambient_cmd(
     let pso = compute.map(|c| fast.compute_pipes[c.0 as usize].get(t).clone());
     let request = super::ambient::request(role, pso.as_deref())?;
     if request.stage.is_sky() {
-        let sky = fast.target_sets.get(targets as usize)?.color.first()?.clone();
+        let sky = resolve_target_set(fast, t, targets_cache, targets)?.color.first()?.clone();
         return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
     }
     let (_, roots) = compute?;
@@ -1022,10 +1435,13 @@ fn record_compute_roots(l: &mut MetalList) -> Span {
 fn record_draw_roots_and_vertex(l: &mut MetalList, mesh: bool) -> (Span, Span, Option<(u64, u32, bool)>, DrawState) {
     let (scalars, r_gen) = l.list.graphics_roots();
     let roots = l.fast.record_roots(false, scalars, r_gen);
-    let (v_map, v_gen) = l.list.vertex_state();
-    let vertex = l.fast.record_vertex(mesh, v_map, v_gen);
+    let vertex = l.fast.record_vertex(mesh);
     let (index, state) = l.list.draw_state(mesh);
     (roots, vertex, index, state)
+}
+
+pub(super) fn set_vertex_buffer(l: &mut MetalList, slot: usize, address: u64, size: u32) {
+    l.fast.vertex_slots.set(slot, address, size);
 }
 
 fn ambient_compute(l: &mut MetalList, pso: u32) {
@@ -1049,26 +1465,60 @@ fn ambient_sky(l: &mut MetalList) {
 
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
 pub(super) fn build_segments(
-    t: &MetalTitle,
+    t: &mut MetalTitle,
     l: &MetalList,
 ) -> Vec<(super::list::NativeList<Metal>, Vec<super::title::Wait>)> {
     if l.fast.cmds.is_empty() {
         return l.segments(t);
     }
+    let mut targets_cache = vec![None; l.fast.target_sets.len()];
     // Common case: pure fast-recorded list with no prior segments or locked commands to merge.
     if l.done.is_empty() && l.list.cmds_len() == 0 {
         let mut cmds = Vec::with_capacity(l.fast.cmds.len());
         for (_, _, fcmd) in &l.fast.cmds {
-            if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+            if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache) {
                 cmds.push(cmd);
             }
         }
         return vec![(l.list.with_cmds_and_notes(cmds), l.waits_slice().to_vec())];
     }
     let done_len = l.done.len();
+    let fast = &l.fast.cmds;
+    if fast.windows(2).all(|w| w[0].0 <= w[1].0) {
+        let mut out = Vec::with_capacity(done_len + 1);
+        let mut ins = Vec::new();
+        let mut cursor = 0usize;
+        for (seg_idx, (seg_list, waits)) in l.done.iter().enumerate() {
+            ins.clear();
+            while cursor < fast.len() && fast[cursor].0 == seg_idx {
+                if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache) {
+                    ins.push((fast[cursor].1, cmd));
+                }
+                cursor += 1;
+            }
+            let mut snap = seg_list.snapshot();
+            if !ins.is_empty() {
+                snap.merge_cmds(std::mem::take(&mut ins));
+            }
+            out.push((snap, waits.clone()));
+        }
+        ins.clear();
+        while cursor < fast.len() {
+            if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache) {
+                ins.push((fast[cursor].1, cmd));
+            }
+            cursor += 1;
+        }
+        let mut cur_snap = l.list.snapshot();
+        if !ins.is_empty() {
+            cur_snap.merge_cmds(ins);
+        }
+        out.push((cur_snap, l.waits_slice().to_vec()));
+        return out;
+    }
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
-    for (seg, pos, fcmd) in &l.fast.cmds {
-        if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+    for (seg, pos, fcmd) in fast {
+        if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache) {
             by_seg[(*seg).min(done_len)].push((*pos, cmd));
         }
     }
@@ -1076,11 +1526,15 @@ pub(super) fn build_segments(
     let mut out = Vec::with_capacity(done_len + 1);
     for ((seg_list, waits), ins) in l.done.iter().zip(by_seg) {
         let mut snap = seg_list.snapshot();
-        snap.merge_cmds(ins);
+        if !ins.is_empty() {
+            snap.merge_cmds(ins);
+        }
         out.push((snap, waits.clone()));
     }
     let mut cur_snap = l.list.snapshot();
-    cur_snap.merge_cmds(current_ins);
+    if !current_ins.is_empty() {
+        cur_snap.merge_cmds(current_ins);
+    }
     out.push((cur_snap, l.waits_slice().to_vec()));
     out
 }
@@ -1157,9 +1611,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             baremetal_metal::frame_time::Metric::SyncNamedListScan,
         );
         let mut fast_verify = (fast_mode == FastMode::Verify)
-            .then(|| HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1));
+            .then(|| HeapDrawScan::new_fast(t.host.memory(), true));
         lists.each(|l| {
-            let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
+            let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::with_capacity(16);
             for (seg_list, _) in &l.done {
                 scan.visit_native_list(t, seg_list);
                 if let Some(fs) = fast_verify.as_mut() {
@@ -1170,6 +1624,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             if let Some(fs) = fast_verify.as_mut() {
                 fs.visit_native_list(t, &l.list);
             }
+            let mut last_seen: Option<(usize, usize, usize, u32, bool)> = None;
             for (_, _, fcmd) in &l.fast.cmds {
                 let (b, roots, h_slot, indirect, dispatch) = match fcmd {
                     FastCmd::Draw {
@@ -1180,20 +1635,30 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                         ..
                     } => {
                         let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
-                        (&**b_arc.get(t), *roots, h_slot, indirect, false)
+                        (&**b_arc.get(t), *roots, *h_slot, indirect, false)
                     }
                     FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
                         let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
-                        (b, *roots, h_slot, indirect, true)
+                        (b, *roots, *h_slot, indirect, true)
                     }
                     _ => continue,
                 };
                 if !is_heap_draw(b) {
                     continue;
                 }
-                let heap = l.fast.heaps[*h_slot as usize].get(t);
+                let r = roots.range();
+                if indirect.is_none() {
+                    let sig = (std::ptr::from_ref(b) as usize, r.start, r.end, h_slot, dispatch);
+                    if last_seen == Some(sig) {
+                        continue;
+                    }
+                    last_seen = Some(sig);
+                } else {
+                    last_seen = None;
+                }
+                let heap = l.fast.heaps[h_slot as usize].get(t);
                 root_refs.clear();
-                for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+                for (slot, &entry) in l.fast.root_entries[r].iter().enumerate() {
                     match entry {
                         FastRootEntry::None => {}
                         FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
@@ -1299,22 +1764,156 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
 
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
 pub(super) fn sync_targets(l: &mut MetalList) {
+    l.fast.targets_marked = false;
+    l.fast.pending_targets = None;
     if !enabled() {
         return;
     }
     let cur = l.list.current_targets();
     if cur.color.is_empty() && cur.depth.is_none() {
         l.fast.current_targets = u32::MAX;
-    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.same(cur)) {
-        l.fast.target_sets.push(l.list.clone_targets());
+    } else if l.fast.target_sets.last().is_none_or(|prev| match prev {
+        FastTargets::Resolved(prev) => !prev.same(cur),
+        FastTargets::Pending(_) => true,
+    }) {
+        l.fast.target_sets.push(FastTargets::Resolved(l.list.clone_targets()));
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
     } else {
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
     }
 }
 
+/// Attempts `OMSetRenderTargets` without `TITLE`, recording raw RTV/DSV descriptor records locally
+/// for resolution at submission/materialization time while computing target formats lock-free.
+pub(super) fn try_targets(this: This, color: &[u64], depth: u64) -> bool {
+    if !enabled() || color.len() > MAX_COLOR_TARGETS {
+        return false;
+    }
+    let mut views = [None; MAX_COLOR_TARGETS];
+    for (dst, &h) in views.iter_mut().zip(color.iter()) {
+        *dst = crate::descriptor::rtv_record(h);
+    }
+    let depth_view = crate::descriptor::dsv_record(depth);
+    let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+    let drop_depth = std::env::var_os("BAREMETAL_DEBUG_NO_DEPTH_ATTACH")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+
+    let mut color_formats = Vec::with_capacity(color.len());
+    for slot in &views[..color.len()] {
+        let Some(fmt) = slot.and_then(rtv_format_for) else {
+            return false;
+        };
+        color_formats.push(fmt);
+    }
+    let depth_fmt = depth_view.and_then(|record| dsv_format_for(record, subresources));
+    if depth_view.is_some() && depth_fmt.is_none() {
+        return false;
+    }
+
+    glue::with_plain_list_inner(this, |l| {
+        l.fast.targets_marked = false;
+        l.targets_ready = true;
+        l.targets = TargetFormats {
+            color: color_formats,
+            depth: depth_fmt.filter(|_| !drop_depth),
+        };
+        l.target_keys.clear();
+        for slot in views[..color.len()].iter().flatten() {
+            l.target_keys.push(slot.resource as usize);
+        }
+        if let Some(d) = depth_view {
+            l.target_keys.push(d.resource as usize);
+        }
+        let raw = RawTargets {
+            color_len: color.len() as u8,
+            color: views,
+            depth: depth_view,
+            subresources,
+            drop_depth,
+        };
+        let raw_idx = l.fast.raw_targets.len() as u32;
+        l.fast.raw_targets.push(raw);
+        if color.is_empty() && (depth_view.is_none() || drop_depth) {
+            l.fast.current_targets = u32::MAX;
+        } else {
+            l.fast.target_sets.push(FastTargets::Pending(raw_idx));
+            l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
+        }
+        l.fast.pending_targets = Some(raw_idx);
+    });
+    true
+}
+
+/// Attempts `ClearRenderTargetView` without `TITLE`, recording the raw RTV descriptor locally.
+pub(super) fn try_clear_rtv(
+    this: This,
+    handle: u64,
+    color: [f32; 4],
+    rects: &[crate::list::Rect],
+) -> bool {
+    if !enabled() || super::pass_on() || glue::tracing_targets() {
+        return false;
+    }
+    let Some(record) = crate::descriptor::rtv_record(handle) else {
+        return true;
+    };
+    if rtv_format_for(record).is_none() {
+        return false;
+    }
+    glue::with_plain_list_inner(this, |l| {
+        let seg = l.done.len();
+        let pos = l.list.cmds_len();
+        let rects = l.fast.record_clear_rects(rects);
+        l.fast.cmds.push((seg, pos, FastCmd::ClearRtv { record, color, rects }));
+    });
+    glue::mark_targets_drawn(&[record.resource as usize]);
+    true
+}
+
+/// Attempts `ClearDepthStencilView` without `TITLE`, recording the raw DSV descriptor locally.
+pub(super) fn try_clear_dsv(
+    this: This,
+    record: crate::descriptor::RtvRecord,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    subresources: bool,
+) -> bool {
+    if !enabled() || super::pass_on() || glue::tracing_targets() {
+        return false;
+    }
+    if dsv_format_for(record, subresources).is_none() {
+        return false;
+    }
+    glue::with_plain_list_inner(this, |l| {
+        let seg = l.done.len();
+        let pos = l.list.cmds_len();
+        l.fast.cmds.push((seg, pos, FastCmd::ClearDsv { record, flags, depth, stencil, subresources }));
+    });
+    glue::mark_targets_drawn(&[record.resource as usize]);
+    true
+}
+
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
-pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
+pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
+    if let Some(raw_idx) = l.fast.pending_targets.take() {
+        match resolve_raw_targets(t, &l.fast.raw_targets[raw_idx as usize]) {
+            Some((targets, formats, keys)) => {
+                l.targets_ready = true;
+                l.targets = formats;
+                l.target_keys = keys;
+                l.list.set_render_targets(&targets.color, targets.depth.as_ref());
+            }
+            None => {
+                l.targets_ready = false;
+                l.targets = TargetFormats::default();
+                l.target_keys.clear();
+                l.list.set_render_targets(&[], None);
+                glue::warn_once("a render target the host cannot make; the passes that use it are refused");
+            }
+        }
+    }
+    l.fast.vertex_slots.sync_to_list(&mut l.list);
     if let Some(pair) = l.fast.bound_heaps {
         let (res, samp) = FastState::resolve_heaps(&l.fast.heaps, t, pair);
         l.list.set_heaps(res.as_ref(), samp.as_ref());
@@ -1334,20 +1933,67 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     if l.fast.cmds.is_empty() {
         return;
     }
-    let pending = std::mem::take(&mut l.fast.cmds);
-    let done_len = l.done.len();
-    let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
-    for (seg, pos, fcmd) in pending {
-        let Some(cmd) = fcmd.to_cmd(&l.fast, t) else { continue };
-        let target_seg = seg.min(done_len);
-        by_seg[target_seg].push((pos, cmd));
+    #[derive(Default)]
+    struct MaterializeScratch {
+        targets_cache: Vec<Option<Option<Targets<Metal>>>>,
+        by_seg: Vec<Vec<(usize, Cmd<Metal>)>>,
+        merge_buf: Vec<Cmd<Metal>>,
     }
+    thread_local! {
+        static MATERIALIZE_SCRATCH: std::cell::RefCell<MaterializeScratch> =
+            std::cell::RefCell::new(MaterializeScratch::default());
+    }
+    MATERIALIZE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.targets_cache.clear();
+        scratch.targets_cache.resize(l.fast.target_sets.len(), None);
+        let done_len = l.done.len();
+        let cur_len = l.list.cmds_len();
+        let append_only = l
+            .fast
+            .cmds
+            .iter()
+            .all(|(seg, pos, _)| *seg >= done_len && *pos >= cur_len);
+        if append_only {
+            // Fast path: every pending command appends directly to the current segment tail,
+            // eliminating intermediate `by_seg` allocations and `merge_cmds` copies.
+            l.list.cmds.reserve(l.fast.cmds.len());
+            for (_, _, fcmd) in &l.fast.cmds {
+                if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache) {
+                    l.list.push_materialized(cmd);
+                }
+            }
+        } else {
+            let need_segs = done_len + 1;
+            if scratch.by_seg.len() < need_segs {
+                scratch.by_seg.resize_with(need_segs, Vec::new);
+            }
+            for seg_vec in &mut scratch.by_seg[..need_segs] {
+                seg_vec.clear();
+            }
+            for &(seg, pos, ref fcmd) in &l.fast.cmds {
+                let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache) else {
+                    continue;
+                };
+                let target_seg = seg.min(done_len);
+                scratch.by_seg[target_seg].push((pos, cmd));
+            }
+            for (seg_idx, (seg_list, _)) in l.done.iter_mut().enumerate() {
+                let MaterializeScratch { by_seg, merge_buf, .. } = &mut *scratch;
+                seg_list.merge_cmds_with_scratch(&mut by_seg[seg_idx], merge_buf);
+            }
+            let MaterializeScratch { by_seg, merge_buf, .. } = &mut *scratch;
+            l.list.merge_cmds_with_scratch(&mut by_seg[done_len], merge_buf);
+        }
+        // Drop all `Rc`-bearing elements before returning so zero `Rc`s remain in TLS outside `TITLE`.
+        scratch.targets_cache.clear();
+        scratch.merge_buf.clear();
+        for seg_vec in &mut scratch.by_seg {
+            seg_vec.clear();
+        }
+    });
+    l.fast.cmds.clear();
     l.fast.clear_arenas();
-    let current = by_seg.pop().unwrap_or_default();
-    for ((seg_list, _), ins) in l.done.iter_mut().zip(by_seg) {
-        seg_list.merge_cmds(ins);
-    }
-    l.list.merge_cmds(current);
 }
 
 /// Moves `Rc<NativeHeap>` binds out of `l.list.state` back into `l.fast` and snapshots render
@@ -1356,6 +2002,7 @@ pub(super) fn dematerialize_state(t: &MetalTitle, l: &mut MetalList) {
     if !enabled() {
         return;
     }
+    l.fast.vertex_slots.sync_from_list(&l.list);
     let (res, samp) = l.list.take_heaps();
     let r_slot = res.map(|rc| l.fast.intern_heap_rc(t, rc));
     let s_slot = samp.map(|rc| l.fast.intern_heap_rc(t, rc));
@@ -1623,7 +2270,10 @@ pub(super) fn try_dispatch_mesh(
                 glue::ENCODED.fetch_add(records, Ordering::Relaxed);
                 glue::MESH_COUNTS[0].fetch_add(records, Ordering::Relaxed);
                 glue::MESH_SPLIT_DRAWN.fetch_add(u64::from(mesh_split) * records, Ordering::Relaxed);
-                glue::mark_targets_drawn(&l.target_keys);
+                if !l.fast.targets_marked {
+                    glue::mark_targets_drawn(&l.target_keys);
+                    l.fast.targets_marked = true;
+                }
                 return true;
             }
             CachedGraphics::MeshRefused(r) => {
@@ -1765,7 +2415,10 @@ pub(super) fn try_draw_instanced(
                 ambient_sky(l);
             }
             glue::ENCODED.fetch_add(1, Ordering::Relaxed);
-            glue::mark_targets_drawn(&l.target_keys);
+            if !l.fast.targets_marked {
+                glue::mark_targets_drawn(&l.target_keys);
+                l.fast.targets_marked = true;
+            }
             true
         }
     })
@@ -1822,7 +2475,10 @@ pub(super) fn try_draw_indexed(
                         ambient_sky(l);
                     }
                     glue::ENCODED.fetch_add(1, Ordering::Relaxed);
-                    glue::mark_targets_drawn(&l.target_keys);
+                    if !l.fast.targets_marked {
+                        glue::mark_targets_drawn(&l.target_keys);
+                        l.fast.targets_marked = true;
+                    }
                     return true;
                 }
                 if r.strip || l.topology == 17 {
@@ -1865,7 +2521,10 @@ pub(super) fn try_draw_indexed(
                     ambient_sky(l);
                 }
                 glue::ENCODED.fetch_add(1, Ordering::Relaxed);
-                glue::mark_targets_drawn(&l.target_keys);
+                if !l.fast.targets_marked {
+                    glue::mark_targets_drawn(&l.target_keys);
+                    l.fast.targets_marked = true;
+                }
                 true
             }
         }
@@ -1999,7 +2658,10 @@ pub(super) fn try_indirect_draw(
                         },
                     ));
                     glue::ENCODED.fetch_add(u64::from(max), Ordering::Relaxed);
-                    glue::mark_targets_drawn(&l.target_keys);
+                    if !l.fast.targets_marked {
+                        glue::mark_targets_drawn(&l.target_keys);
+                        l.fast.targets_marked = true;
+                    }
                 }
                 true
             }
@@ -2762,5 +3424,203 @@ mod tests {
         glue::pipeline_released(pso_key as This);
         glue::with_title(|_| drop(heap_rc));
         crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn targets_clears_and_draw_record_while_title_is_held() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (_, gfx_key) = install_recording_pipelines();
+
+        let rtv_heap = crate::descriptor::test_heap(false, 4);
+        let rtv_handle = slot::<extern "system" fn(This) -> u64>(rtv_heap, 0x48)(rtv_heap);
+        let dsv_heap = crate::descriptor::test_heap(false, 4);
+        let dsv_handle = slot::<extern "system" fn(This) -> u64>(dsv_heap, 0x48)(dsv_heap);
+
+        let rt_mem = vec![0u8; 64 * 1024];
+        let rt = crate::resource::test_texture_at(
+            rt_mem.as_ptr() as u64,
+            (16, 16),
+            1,
+            28,
+            Swizzle::SW_64KB_R_X.0,
+            1,
+        );
+        let ds_mem = vec![0u8; 64 * 1024];
+        let ds = crate::resource::test_texture_at(
+            ds_mem.as_ptr() as u64,
+            (16, 16),
+            1,
+            20,
+            Swizzle::LINEAR.0,
+            1,
+        );
+        crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), rtv_handle);
+        crate::descriptor::create_dsv(std::ptr::null(), ds, std::ptr::null(), dsv_handle);
+
+        let list = crate::list::new_for_native_test();
+        let list_addr = list as usize;
+        let rect = crate::list::Rect { left: 1, top: 2, right: 8, bottom: 10 };
+
+        run_while_title_held(move || {
+            let l = list_addr as This;
+            glue::targets(l, &[rtv_handle], dsv_handle);
+            glue::clear_rtv(l, rtv_handle, [0.25, 0.5, 0.75, 1.0], &[]);
+            glue::clear_rtv(l, rtv_handle, [1.0, 0.0, 0.0, 1.0], &[rect]);
+            glue::clear_dsv(l, dsv_handle, 3, 0.5, 7, 0);
+            glue::set_pipeline(l, gfx_key as This);
+            glue::topology(l, 4);
+            glue::draw(l, 3, 1, 0, 0);
+        });
+
+        let built = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let segs = build_segments(t, l);
+                assert_eq!(segs.len(), 1);
+                let (expected_rt, _) = t.target_of(crate::descriptor::rtv_record(rtv_handle).unwrap()).unwrap();
+                let (expected_ds, _) = t.depth_target_of(crate::descriptor::dsv_record(dsv_handle).unwrap()).unwrap();
+                segs[0]
+                    .0
+                    .cmds
+                    .iter()
+                    .map(|c| match c {
+                        Cmd::Clear { color: Some((tex, col)), depth: None, rects: None } => {
+                            assert!(Rc::ptr_eq(tex, &expected_rt));
+                            assert_eq!(*col, [0.25, 0.5, 0.75, 1.0]);
+                            "clear-rtv"
+                        }
+                        Cmd::Clear { color: Some((tex, _)), depth: None, rects: Some(rs) } => {
+                            assert!(Rc::ptr_eq(tex, &expected_rt));
+                            assert_eq!(rs.len(), 1);
+                            assert_eq!(
+                                (rs[0].left, rs[0].top, rs[0].right, rs[0].bottom),
+                                (rect.left, rect.top, rect.right, rect.bottom)
+                            );
+                            "clear-rtv-rect"
+                        }
+                        Cmd::Clear { color: None, depth: Some((tex, Some(d), Some(7))), rects: None } => {
+                            assert!(Rc::ptr_eq(tex, &expected_ds));
+                            assert_eq!(*d, 0.5);
+                            "clear-dsv"
+                        }
+                        Cmd::Draw { targets, .. } => {
+                            assert_eq!(targets.color.len(), 1);
+                            assert!(Rc::ptr_eq(&targets.color[0], &expected_rt));
+                            assert!(targets.depth.as_ref().is_some_and(|d| Rc::ptr_eq(d, &expected_ds)));
+                            "draw"
+                        }
+                        _ => "other",
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .expect("built segments");
+        assert_eq!(built, vec!["clear-rtv", "clear-rtv-rect", "clear-dsv", "draw"]);
+
+        let (ready, color_len, has_depth, cmds_len, clear_rects_after) = glue::with_list(list, |_, l| {
+            (
+                l.targets_ready,
+                l.list.color_targets().len(),
+                l.list.depth_target().is_some(),
+                l.list.cmds.len(),
+                l.fast.clear_rects.len(),
+            )
+        })
+        .expect("materialized list");
+        assert!(ready);
+        assert_eq!((color_len, has_depth, cmds_len, clear_rects_after), (1, true, 4, 0));
+
+        glue::pipeline_released(gfx_key as This);
+        crate::list::free_for_native_test(list);
+        slot::<extern "system" fn(This) -> u32>(ds, 0x10)(ds);
+        slot::<extern "system" fn(This) -> u32>(rt, 0x10)(rt);
+        slot::<extern "system" fn(This) -> u32>(dsv_heap, 0x10)(dsv_heap);
+        slot::<extern "system" fn(This) -> u32>(rtv_heap, 0x10)(rtv_heap);
+    }
+
+    #[test]
+    fn inline_vertex_slots_record_dedup_and_sync_to_list() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let mut fast = FastState::<Metal>::default();
+        fast.vertex_slots.set(0, 0x1000, 64);
+        fast.vertex_slots.set(3, 0x3000, 128);
+        fast.vertex_slots.set(34, 0x9000, 256);
+
+        let span1 = fast.record_vertex(false);
+        let span2 = fast.record_vertex(false);
+        assert_eq!(span1, span2, "unchanged vertex slots reuse arena span");
+        assert_eq!(
+            fast.resolve_vertex_span(span1),
+            vec![(0, 0x1000, 64), (3, 0x3000, 128), (34, 0x9000, 256)]
+        );
+
+        fast.vertex_slots.set(3, 0, 0);
+        let span3 = fast.record_vertex(false);
+        assert_ne!(span1, span3);
+        assert_eq!(
+            fast.resolve_vertex_span(span3),
+            vec![(0, 0x1000, 64), (34, 0x9000, 256)]
+        );
+
+        let mut list = crate::native::list::NativeList::<Metal>::default();
+        fast.vertex_slots.sync_to_list(&mut list);
+        assert_eq!(list.vertex_buffer_address(0), Some(0x1000));
+        assert_eq!(list.vertex_buffer_address(3), None);
+        assert_eq!(list.vertex_buffer_address(34), Some(0x9000));
+    }
+
+    #[test]
+    fn build_segments_shares_target_slice_across_draws() {
+        if glue::with_title(|_| ()).is_none() || !super::enabled() {
+            return;
+        }
+        let (pso_key, gfx_key) = install_recording_pipelines();
+        let rt_mem = vec![0u8; 64 * 1024];
+        let color_res = crate::resource::test_texture_at(
+            rt_mem.as_ptr() as u64,
+            (64, 64),
+            1,
+            28,
+            baremetal_formats::texture::Swizzle::LINEAR.0,
+            1,
+        );
+        let rtv_heap = crate::descriptor::test_heap(false, 4);
+        let rtv_handle = slot::<extern "system" fn(This) -> u64>(rtv_heap, 0x48)(rtv_heap);
+        crate::descriptor::create_rtv(std::ptr::null(), color_res, std::ptr::null(), rtv_handle);
+
+        let list = crate::list::new_for_native_test();
+        glue::targets(list, &[rtv_handle], 0);
+        glue::set_pipeline(list, gfx_key as This);
+        glue::topology(list, 4);
+        glue::draw(list, 3, 1, 0, 0);
+        glue::draw(list, 3, 1, 3, 0);
+
+        let shared = glue::with_title(|t| {
+            let native = crate::list::native(list);
+            let l = native.lock().unwrap();
+            let segs = build_segments(t, &l);
+            let mut target_slices = Vec::new();
+            for (seg, _) in &segs {
+                for cmd in &seg.cmds {
+                    if let Cmd::Draw { targets, .. } = cmd {
+                        target_slices.push(targets.color.clone());
+                    }
+                }
+            }
+            assert_eq!(target_slices.len(), 2);
+            Rc::ptr_eq(&target_slices[0], &target_slices[1])
+        })
+        .unwrap();
+        assert!(shared, "consecutive draws sharing a target set must share Targets::color Rc");
+
+        glue::pipeline_released(pso_key as This);
+        glue::pipeline_released(gfx_key as This);
+        crate::list::free_for_native_test(list);
+        slot::<extern "system" fn(This) -> u32>(color_res, 0x10)(color_res);
+        slot::<extern "system" fn(This) -> u32>(rtv_heap, 0x10)(rtv_heap);
     }
 }

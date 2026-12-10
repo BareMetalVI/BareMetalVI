@@ -16,8 +16,12 @@ pub struct Entries<T> {
     /// uses today and which must not be lost or panic if one ever does.
     sparse: BTreeMap<usize, T>,
     occupied: usize,
+    version: u64,
     page_mode: PrepMode,
     page_live: Vec<u16>,
+    /// 1-bit-per-slot occupancy bitset for dense indices (`0..slots`), letting `get`/`remove`
+    /// reject empty slots in a single L1D bit test without dereferencing paged slot storage.
+    slot_bits: Vec<u64>,
 }
 
 impl<T> Entries<T> {
@@ -39,22 +43,43 @@ impl<T> Entries<T> {
             slots: count,
             sparse: BTreeMap::new(),
             occupied: 0,
+            version: 0,
             page_mode,
             page_live,
+            slot_bits: if dense { vec![0; count.div_ceil(64)] } else { Vec::new() },
         }
+    }
+
+    /// Monotonic counter bumped on every mutation (`insert`, `remove` of a present entry, `clear`).
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     #[inline]
     pub fn get(&self, index: &usize) -> Option<&T> {
         if self.occupied == 0 { return None; }
         match &self.dense {
-            Some(d) if *index < self.slots => d.get(*index),
+            Some(d) if *index < self.slots => {
+                // SAFETY: `*index < self.slots` implies `(*index >> 6) < self.slot_bits.len()`.
+                if (unsafe { *self.slot_bits.get_unchecked(*index >> 6) } & (1u64 << (*index & 63))) == 0 {
+                    return None;
+                }
+                d.get(*index)
+            }
             _ => self.sparse.get(index),
         }
     }
 
     #[inline]
-    pub fn contains_key(&self, index: &usize) -> bool { self.get(index).is_some() }
+    pub fn contains_key(&self, index: &usize) -> bool {
+        if self.occupied == 0 { return false; }
+        if !self.slot_bits.is_empty() && *index < self.slots {
+            // SAFETY: `*index < self.slots` implies `(*index >> 6) < self.slot_bits.len()`.
+            return (unsafe { *self.slot_bits.get_unchecked(*index >> 6) } & (1u64 << (*index & 63))) != 0;
+        }
+        self.get(index).is_some()
+    }
     #[inline]
     pub fn is_empty(&self) -> bool { self.occupied == 0 }
     pub fn len(&self) -> usize { self.occupied }
@@ -64,14 +89,21 @@ impl<T> Entries<T> {
         let old = match self.dense.as_mut().and_then(|d| d.slot(index, true)) {
             Some(slot) => {
                 let old = slot.replace(value);
-                if !self.page_live.is_empty() {
-                    self.page_live[index / PAGE] += u16::from(old.is_none());
+                if old.is_none() {
+                    if !self.page_live.is_empty() {
+                        self.page_live[index / PAGE] += 1;
+                    }
+                    // SAFETY: `d.slot(index, true)` only returns `Some` for `index < self.slots`.
+                    unsafe {
+                        *self.slot_bits.get_unchecked_mut(index >> 6) |= 1u64 << (index & 63);
+                    }
                 }
                 old
             }
             None => self.sparse.insert(index, value),
         };
         self.occupied += usize::from(old.is_none());
+        self.version = self.version.wrapping_add(1);
         old
     }
 
@@ -80,15 +112,26 @@ impl<T> Entries<T> {
         if self.occupied == 0 { return None; }
         let old = match &mut self.dense {
             Some(d) if *index < self.slots => {
-                let live = self.page_live.get_mut(*index / PAGE);
-                if live.as_deref() == Some(&0) { return None; }
+                let word_idx = *index >> 6;
+                let bit = 1u64 << (*index & 63);
+                // SAFETY: `*index < self.slots` implies `word_idx < self.slot_bits.len()`.
+                let word = unsafe { self.slot_bits.get_unchecked_mut(word_idx) };
+                if (*word & bit) == 0 {
+                    return None;
+                }
+                *word &= !bit;
                 let old = d.slot(*index, false).and_then(Option::take);
-                if let Some(live) = live { *live -= u16::from(old.is_some()); }
+                if let Some(live) = self.page_live.get_mut(*index / PAGE) {
+                    *live -= u16::from(old.is_some());
+                }
                 old
             }
             _ => self.sparse.remove(index),
         };
-        self.occupied -= usize::from(old.is_some());
+        if old.is_some() {
+            self.occupied -= 1;
+            self.version = self.version.wrapping_add(1);
+        }
         old
     }
 
@@ -98,7 +141,9 @@ impl<T> Entries<T> {
         if self.dense.is_some() { self.dense = Some(Paged::new(self.slots)); }
         self.sparse.clear();
         self.occupied = 0;
+        self.version = self.version.wrapping_add(1);
         self.page_live.fill(0);
+        self.slot_bits.fill(0);
     }
 
     /// Reads of neighbouring entries (a table's span) that find a dense page once.
@@ -110,6 +155,9 @@ impl<T> Entries<T> {
     pub fn iter(&self) -> Box<dyn Iterator<Item = (usize, &T)> + '_> {
         let sparse = self.sparse.iter().map(|(&i, v)| (i, v));
         match &self.dense {
+            Some(d) if self.occupied != 0 && !self.page_live.is_empty() => {
+                Box::new(d.iter_live(&self.page_live).chain(sparse))
+            }
             Some(d) if self.occupied != 0 => Box::new(d.iter().chain(sparse)),
             Some(_) => Box::new(std::iter::empty()),
             None => Box::new(sparse),
@@ -176,6 +224,10 @@ impl<'a, T> Cursor<'a, T> {
         {
             return slot.as_ref();
         }
+        // SAFETY: `index < entries.slots` and `dense.is_some()` implies `(index >> 6) < entries.slot_bits.len()`.
+        if (unsafe { *entries.slot_bits.get_unchecked(index >> 6) } & (1u64 << (index & 63))) == 0 {
+            return None;
+        }
         match dense.page_of(index) {
             Some((first, page)) => {
                 (self.first, self.page) = (first, Some(page));
@@ -189,6 +241,57 @@ impl<'a, T> Cursor<'a, T> {
 impl<T> std::ops::Index<&usize> for Entries<T> {
     type Output = T;
     fn index(&self, index: &usize) -> &T { self.get(index).expect("occupied entry") }
+}
+
+/// Persistent per-heap dirty bitset for coalescing deferred writes to descriptor slots without
+/// per-drain `HashMap` allocations. Each slot stores the index of the latest op that touched it
+/// in the current drain; [`Self::clear_dirty`] resets only the touched 64-slot words in O(k).
+#[cfg(target_os = "macos")]
+pub(super) struct DirtySlots {
+    last_op: Vec<u32>,
+    dirty_bits: Vec<u64>,
+    dirty_slots: Vec<u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl DirtySlots {
+    pub(super) fn new(count: usize) -> Self {
+        Self {
+            last_op: vec![0; count],
+            dirty_bits: vec![0; count.div_ceil(64)],
+            dirty_slots: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.last_op.len()
+    }
+
+    #[inline]
+    pub(super) fn mark(&mut self, slot: usize, op_idx: u32) {
+        let word = slot >> 6;
+        let bit = 1u64 << (slot & 63);
+        if self.dirty_bits[word] & bit == 0 {
+            self.dirty_bits[word] |= bit;
+            self.dirty_slots.push(slot as u32);
+        }
+        self.last_op[slot] = op_idx;
+    }
+
+    #[inline]
+    pub(super) fn is_last(&self, slot: usize, op_idx: u32) -> bool {
+        let word = slot >> 6;
+        let bit = 1u64 << (slot & 63);
+        (self.dirty_bits[word] & bit != 0) && self.last_op[slot] == op_idx
+    }
+
+    pub(super) fn clear_dirty(&mut self) {
+        for &slot in &self.dirty_slots {
+            self.dirty_bits[(slot as usize) >> 6] = 0;
+        }
+        self.dirty_slots.clear();
+    }
 }
 
 #[cfg(test)]
@@ -296,5 +399,38 @@ mod tests {
         off.sort_by(f64::total_cmp);
         on.sort_by(f64::total_cmp);
         println!("entries page-live median ns/command: off {:.1}, on {:.1}", off[3], on[3]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dirty_slots_coalesces_across_word_boundaries_and_resets_cleanly() {
+        let mut dirty = DirtySlots::new(131);
+        assert_eq!(dirty.len(), 131);
+        for &(slot, op) in &[(0, 0), (63, 1), (64, 2), (65, 3), (130, 4), (63, 5), (0, 6)] {
+            dirty.mark(slot, op);
+        }
+        assert!(!dirty.is_last(0, 0));
+        assert!(dirty.is_last(0, 6));
+        assert!(!dirty.is_last(63, 1));
+        assert!(dirty.is_last(63, 5));
+        assert!(dirty.is_last(64, 2));
+        assert!(dirty.is_last(65, 3));
+        assert!(dirty.is_last(130, 4));
+        assert!(!dirty.is_last(1, 0));
+        assert!(!dirty.is_last(129, 0));
+
+        dirty.clear_dirty();
+        for slot in 0..131 {
+            assert!(!dirty.is_last(slot, 0));
+            assert!(!dirty.is_last(slot, 5));
+            assert!(!dirty.is_last(slot, 6));
+        }
+
+        // Second round reuses the same allocations with op index 0.
+        dirty.mark(64, 0);
+        assert!(dirty.is_last(64, 0));
+        assert!(!dirty.is_last(63, 0));
+        dirty.clear_dirty();
+        assert!(!dirty.is_last(64, 0));
     }
 }

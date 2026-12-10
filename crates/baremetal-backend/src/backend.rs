@@ -102,6 +102,18 @@ pub struct HeapAccess<'a> {
     pub guest_descriptors: bool,
     /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
     pub buffer_only: bool,
+    /// Whether any unbounded stage in `all_stages` may access buffer descriptors (false for
+    /// texture-only bindless reads, allowing sound buffer RAW hazard elision).
+    pub unbounded_buffers: bool,
+    /// Whether the title's pool table currently has any VA aliases (two title VAs mapping the
+    /// same physical pool page).
+    pub va_aliases: bool,
+    /// Whether `Dispatch::resources` contains any writable or untracked root buffer (as opposed to
+    /// immutable host tables like `memory_table`/`view_strides`/`view_addresses` or tracked root
+    /// CBVs in `root_cbv_reads`).
+    pub untracked_resources: bool,
+    /// Root CBV `(gpu_address, max_len)` read ranges bound directly via root descriptors.
+    pub root_cbv_reads: &'a [(u64, u64)],
 }
 
 impl Default for HeapAccess<'_> {
@@ -113,6 +125,10 @@ impl Default for HeapAccess<'_> {
             ranges_complete: false,
             guest_descriptors: false,
             buffer_only: false,
+            unbounded_buffers: true,
+            va_aliases: true,
+            untracked_resources: false,
+            root_cbv_reads: &[],
         }
     }
 }
@@ -305,5 +321,28 @@ pub trait ComputeBackend {
     /// `None` when the backend can only be polled (the default).
     fn blocker(&self, _fence: &Self::Fence, _value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
         None
+    }
+    /// Number of command buffers currently committed and not yet completed on `queue`.
+    /// Backends that do not track per-queue backlog return `u64::MAX`, keeping bounded GPU event
+    /// wait lowering disabled.
+    fn queue_in_flight(&self, _queue: &Self::Queue) -> u64 {
+        u64::MAX
+    }
+    /// Exact `(committed_cbs, completed_cbs)` monotonic sequence pair for `queue`, when tracked.
+    /// Allows wait lowering to measure the exact number of uncompleted producer CBs ahead of a
+    /// specific signal (`sig_cseq.saturating_sub(completed)`) rather than total queue depth.
+    fn queue_commit_progress(&self, _queue: &Self::Queue) -> Option<(u64, u64)> {
+        None
+    }
+    /// Total command buffers currently committed and not yet completed across all queues, when
+    /// tracked (`0` when untracked).
+    fn global_in_flight(&self) -> u64 {
+        0
+    }
+    /// Whether command buffers carrying `signals` attach a completion error handler that
+    /// unconditionally signals those events on CB error/abort, making bounded intra-frame GPU
+    /// `encodeWaitForEvent` safe against Metal's 5-second `kIOGPUCommandBufferCallbackErrorTimeout`.
+    fn supports_error_safe_event_wait(&self) -> bool {
+        false
     }
 }

@@ -214,8 +214,7 @@ impl Lower<'_> {
                 read(self, &mut out, a, 1);
             }
         }
-        (0..count)
-            .map(|k| self.tail_pick(tail, k, out[k as usize]))
-            .collect()
+        let pairs: Vec<(u32, V)> = (0..count).map(|k| (k, out[k as usize])).collect();
+        self.tail_pick_many(tail, &pairs)
     }
 }

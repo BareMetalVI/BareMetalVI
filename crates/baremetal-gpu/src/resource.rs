@@ -998,9 +998,9 @@ enum ResourceRegistryMode {
 #[cfg(target_os = "macos")]
 fn resource_registry_mode() -> ResourceRegistryMode {
     static MODE: std::sync::OnceLock<ResourceRegistryMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match baremetal_core::switches::RESOURCE_REGISTRY.var().as_deref() {
-        Ok("1") => ResourceRegistryMode::On,
-        Ok("verify") => ResourceRegistryMode::Verify,
+    *MODE.get_or_init(|| match baremetal_core::switches::RESOURCE_REGISTRY.value().as_str() {
+        "1" => ResourceRegistryMode::On,
+        "verify" => ResourceRegistryMode::Verify,
         _ => ResourceRegistryMode::Off,
     })
 }

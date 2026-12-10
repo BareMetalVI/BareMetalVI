@@ -60,5 +60,6 @@ pub use baremetal_metal::save_pipeline_archives;
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::present::{
-    first_window_drawable_presented, set_window_hidden, watch_first_window_drawable,
+    dump_next_generated, first_window_drawable_presented, set_window_hidden,
+    watch_first_window_drawable,
 };

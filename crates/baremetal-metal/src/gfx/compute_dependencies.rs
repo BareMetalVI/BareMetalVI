@@ -66,6 +66,19 @@ impl PoolRanges {
         let start = backing.checked_add(gpu - base)?;
         Some(start..start.checked_add(len)?)
     }
+    pub(super) fn resolve_clamped(&self, gpu: u64, max_len: u64) -> Option<Range<u64>> {
+        if max_len == 0 {
+            return None;
+        }
+        let pools = self.0.get()?.borrow();
+        let (&base, &(end, backing)) = pools.range(..=gpu).next_back()?;
+        if gpu >= end {
+            return None;
+        }
+        let len = max_len.min(end - gpu);
+        let start = backing.checked_add(gpu - base)?;
+        Some(start..start.checked_add(len)?)
+    }
 }
 
 #[derive(Default)]
@@ -78,14 +91,17 @@ struct Wave {
 impl Wave {
     fn add_dispatch(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) -> Option<()> {
         let access = d.heap_access;
-        // Root buffers carry residency, with no read/write classification or view lengths.
         if access.all_writes
             || access.all_stages != 0
             || !access.ranges_complete
             || !access.buffer_only
-            || !d.resources.is_empty()
+            || access.untracked_resources
         {
             return None;
+        }
+        for &(gpu, max_len) in access.root_cbv_reads {
+            self.reads
+                .push(metal.compute_pool_ranges.resolve_clamped(gpu, max_len)?);
         }
         for range in access.ranges {
             let heap = d.heaps.resource?;

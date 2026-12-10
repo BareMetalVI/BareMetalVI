@@ -1,0 +1,1233 @@
+//! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
+use super::*;
+
+/// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
+struct WorkerShared<'a> {
+    dev: &'a ProtocolObject<dyn MTLDevice>,
+    gate_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    gates_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
+    set_on_queue: bool,
+    fence_on_barrier: bool,
+    narrow_mode: compute_barriers::Mode,
+    batch_gates: bool,
+    concurrent: bool,
+    dedup: bool,
+}
+
+// SAFETY: Every reference in `WorkerShared` points to a thread-safe Metal object (`MTLDevice`,
+// `MTLComputePipelineState`, `MTLDepthStencilState`) or plain `Copy` flag; zero `RefCell`/`Cell`.
+unsafe impl Send for WorkerShared<'_> {}
+unsafe impl Sync for WorkerShared<'_> {}
+
+impl Metal {
+    /// Encodes a large render pass using `MTLParallelRenderCommandEncoder` with 2–4 subordinate
+    /// encoders created in draw order on the coordinator and encoded in parallel across workers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_render_parallel_on_coordinator(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        rp: &RenderPass<'_, Metal>,
+        desc: &MTLRenderPassDescriptor,
+        gates: &[Option<usize>],
+        gated: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+        gate_fence: Option<&ProtocolObject<dyn MTLFence>>,
+        rt_size: (usize, usize),
+        targetless: bool,
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+    ) -> Result<(), String> {
+        // Coordinator commits all dirty heap residency sets and attaches them to `cb` serially
+        // before spawning subordinate render encoder workers.
+        for d in &rp.draws {
+            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            }
+        }
+        let workers = crate::encode_parallel::worker_count(rp.draws.len());
+        let slices = crate::encode_parallel::plan_draw_slices(rp.draws.len(), workers);
+        if slices.len() < 2 {
+            let e = Encoding(
+                cb.renderCommandEncoderWithDescriptor(desc)
+                    .ok_or_else(|| render_encoder_error(rp))?,
+            );
+            if let Some(o) = order {
+                o.wait_render(&e);
+            }
+            if let Some(f) = gate_fence {
+                e.waitForFence_beforeStages(
+                    f,
+                    MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh,
+                );
+            }
+            encode_render_draws_slice(
+                &e,
+                &rp.draws,
+                gates,
+                gated,
+                &self.default_depth,
+                rt_size,
+                targetless,
+                set_on_queue,
+                encode_dedup(),
+                |_| {},
+                || self.count(|c| c.use_resource += 1),
+            )?;
+            if let Some(o) = order {
+                o.update_render(&e);
+            }
+            e.end();
+            return Ok(());
+        }
+        let parallel = Encoding(
+            cb.parallelRenderCommandEncoderWithDescriptor(desc)
+                .ok_or_else(|| render_encoder_error(rp))?,
+        );
+        // Create all subordinate encoders in strict draw order on the coordinator.
+        let mut subs = Vec::with_capacity(slices.len());
+        let mut update_fences: Vec<Option<MtlFence>> = Vec::with_capacity(slices.len());
+        for i in 0..slices.len() {
+            let sub = parallel
+                .renderCommandEncoder()
+                .ok_or_else(|| render_encoder_error(rp))?;
+            if let Some(o) = order {
+                o.wait_render(&sub);
+            }
+            if let Some(f) = gate_fence {
+                sub.waitForFence_beforeStages(
+                    f,
+                    MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh,
+                );
+            }
+            let uf = match order {
+                Some(o) if o.single.is_some() => {
+                    if i + 1 == slices.len() {
+                        o.single.as_ref().map(|(f, _)| f.clone())
+                    } else {
+                        None
+                    }
+                }
+                Some(o) => o.next_fence(),
+                None => None,
+            };
+            subs.push(crate::encode_parallel::SendObj(sub));
+            update_fences.push(uf);
+        }
+        let spawned_fences: Vec<MtlFence> = update_fences.iter().flatten().cloned().collect();
+        let (total_uses, first_err) = crate::encode_parallel::run_parallel_render_slices(
+            subs,
+            update_fences,
+            &slices,
+            &rp.draws,
+            gates,
+            gated,
+            &self.default_depth,
+            rt_size,
+            targetless,
+            set_on_queue,
+            encode_dedup(),
+        );
+        if let Some(o) = order {
+            if let Some((_, started)) = &o.single {
+                started.set(true);
+            } else {
+                o.curr_wave.borrow_mut().extend(spawned_fences);
+            }
+        }
+        parallel.end();
+        if total_uses != 0 {
+            self.count(|c| c.use_resource += total_uses);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Commits any dirty heap residency sets referenced across `passes` serially on the coordinator
+    /// and returns the deduplicated list of `MTLResidencySet`s to attach to each parallel chunk CB.
+    fn commit_heaps_and_collect_sets(
+        &self,
+        passes: &[Pass<'_, Metal>],
+    ) -> Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        let mut seen: Vec<*const Heap> = Vec::new();
+        let mut sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> = Vec::new();
+        for pass in passes {
+            match pass {
+                Pass::Compute(dispatches) => {
+                    for d in *dispatches {
+                        for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                            self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
+                        }
+                    }
+                }
+                Pass::Render(rp) => {
+                    for d in &rp.draws {
+                        for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                            self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        sets
+    }
+
+    /// Coordinator / worker parallel multi-CB encoding path for multi-pass submissions (`W3-02`).
+    /// Returns `None` when the submission should use the serial path.
+    ///
+    /// Requires `queue.1.get()` (`set_on_queue` / ordered queue) so `queue.3` stays consistent with
+    /// the serial path (`gfx.rs` only signals `queue.2` when `ordered == true`), and requires
+    /// `guest.is_empty()` so guest-bearing submissions stay on one CB with `fuse_guest` instead of
+    /// doubling CB count and residency-set kernel scheduling overhead (`kernel` 168 -> 4268 ms).
+    pub(super) fn try_submit_passes_parallel(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        guest: &mut Vec<guest::Pending>,
+        per: usize,
+    ) -> Option<Result<(), SubmitFailure>> {
+        if !self.residency_sets
+            || !queue.1.get()
+            || !guest.is_empty()
+            || self.trace_fails
+            || self.pass_timing.is_some()
+            || self.gate_stats.is_some()
+            || indirect_trace().is_some()
+            || per > 0
+            || self.passes_per_buffer.is_some()
+            || work.passes.len() < crate::encode_parallel::PARALLEL_MIN_PASSES
+            || !work
+                .passes
+                .iter()
+                .all(|p| matches!(p, Pass::Compute(_) | Pass::Render(_) | Pass::Blit(_)))
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if REFUSE_BLITS.with(|r| r.get() != 0) {
+            return None;
+        }
+        let weights: Vec<usize> = work
+            .passes
+            .iter()
+            .map(|p| match p {
+                Pass::Compute(d) => d.len().max(1),
+                Pass::Render(rp) => rp.draws.len().max(1),
+                Pass::Blit(ops) => ops.len().max(1),
+                _ => 1,
+            })
+            .collect();
+        let max_workers = crate::encode_parallel::worker_count(work.passes.len() / 2);
+        let chunks = crate::encode_parallel::plan_pass_chunks(&weights, max_workers);
+        if chunks.len() < 2 {
+            return None;
+        }
+        let guest = std::mem::take(guest);
+        Some(self.submit_passes_parallel_chunks(queue, work, guest, &chunks))
+    }
+
+    pub(crate) fn submit_passes_parallel_chunks(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        guest: Vec<guest::Pending>,
+        chunks: &[std::ops::Range<usize>],
+    ) -> Result<(), SubmitFailure> {
+        let _submitting = SubmittingGuard::enter();
+        let num_chunks = chunks.len();
+        // 1. Serial Coordinator: commit all dirty heap residency sets up front (NOT thread-safe).
+        let sets = self.commit_heaps_and_collect_sets(work.passes);
+
+        // 2. Serial Coordinator: pre-plan all compute passes so workers never touch `Heap::guest`
+        //    or `Metal::compute_pool_ranges` `RefCell`s.
+        let batch_gates = compute_batch_gates();
+        let concurrent = concurrent_compute();
+        let buffer_barriers = compute_buffer_barriers(concurrent);
+        let barriers_enabled = batch_gates || concurrent;
+        let narrow_mode = narrow_barriers_mode();
+        let mut compute_plans: Vec<Option<compute_hazards::PlannedPass<'_, '_>>> =
+            Vec::with_capacity(work.passes.len());
+        for pass in work.passes {
+            if let Pass::Compute(dispatches) = pass {
+                let mut planned = compute_hazards::plan_pass(
+                    self,
+                    dispatches,
+                    buffer_barriers,
+                    barriers_enabled,
+                );
+                if !planned.active.is_empty() && barriers_enabled {
+                    compute_dependencies::plan(self, &mut planned.active);
+                }
+                compute_plans.push(Some(planned));
+            } else {
+                compute_plans.push(None);
+            }
+        }
+
+        // 3. Serial Coordinator: allocate all CBs before touching queue state, enqueue them
+        //    in strict FIFO order, attach residency sets, and pre-assign monotonic event tickets.
+        let mut cbs = Vec::with_capacity(num_chunks);
+        for _ in 0..num_chunks {
+            let cb = self
+                .new_command_buffer(queue)
+                .map_err(SubmitFailure::uncommitted)?;
+            cbs.push(cb);
+        }
+        let mut initial_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+            Vec::with_capacity(work.waits.len());
+        for (f, v) in work.waits {
+            if let Some(pair) = f.encode_wait(*v) {
+                initial_waits.push(pair);
+            }
+        }
+        let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+            Vec::with_capacity(work.signals.len());
+        let mut signal_error: Option<String> = None;
+        for (f, v) in work.signals {
+            match f.encode_signal(&self.dev, *v) {
+                Ok(pairs) => final_signals.extend(pairs),
+                Err(e) => {
+                    signal_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        let base_seq = queue.3.get();
+        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let fence_on_barrier = fence_on_barrier();
+        let set_on_queue = queue.1.get();
+        for cb in &cbs {
+            cb.enqueue();
+            for set in &sets {
+                cb.useResidencySet(set);
+            }
+        }
+        // Reserve monotonic flight serials BEFORE `encode_guest` so `encode_guest`'s `work_mark()`
+        // stamps guest staging buffers past every chunk's serial (zero UAF / `work_mark` race),
+        // while keeping `queue.3` untouched if `encode_guest` fails.
+        let base_serial = SERIAL.fetch_add(num_chunks as u64, std::sync::atomic::Ordering::AcqRel);
+        let mut chunk0_pre_fence: Option<crate::encode_parallel::SendObj<dyn MTLFence>> = None;
+        let mut chunk0_waits_encoded = false;
+        if !guest.is_empty() {
+            for (ev, raw) in initial_waits.drain(..) {
+                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+            }
+            if base_seq > 0 {
+                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+            }
+            let guest_order =
+                set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
+            self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
+                .map_err(SubmitFailure::uncommitted)?;
+            chunk0_pre_fence = guest_order
+                .and_then(Order::take_single_fence)
+                .map(crate::encode_parallel::SendObj);
+            chunk0_waits_encoded = true;
+        }
+        queue.3.set(base_seq + num_chunks as u64);
+
+        let gate_pso = self.gate_pipeline().ok();
+        let gates_pso = self.gate_kernel(&self.gates, "gates").ok();
+        let shared = WorkerShared {
+            dev: &self.dev,
+            gate_pso,
+            gates_pso,
+            default_depth: &self.default_depth,
+            set_on_queue,
+            fence_on_barrier,
+            narrow_mode,
+            batch_gates,
+            concurrent,
+            dedup: encode_dedup(),
+        };
+        let queue_event = crate::encode_parallel::SendRef(&*queue.2);
+        let passes_ref = crate::encode_parallel::SendRef(work.passes);
+        let plans_ref = crate::encode_parallel::SendRef(compute_plans.as_slice());
+        let commit_queue = crate::encode_parallel::ReorderCommitQueue::<PendingChunkCommit>::new();
+
+        let mut worker_pool = self.encode_workers.borrow_mut();
+        let mut chunk_outcomes: Vec<(Vec<usize>, Option<String>)> =
+            vec![(Vec::new(), None); num_chunks];
+
+        let mut jobs: Vec<_> = cbs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cb)| {
+                let wait_seq = if idx == 0 {
+                    if chunk0_waits_encoded { 0 } else { base_seq }
+                } else {
+                    base_seq + idx as u64
+                };
+                let waits = if idx == 0 { std::mem::take(&mut initial_waits) } else { Vec::new() };
+                let signals = if idx + 1 == num_chunks { std::mem::take(&mut final_signals) } else { Vec::new() };
+                let pre_fence = if idx == 0 { chunk0_pre_fence.take() } else { None };
+                let wrap = |v: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
+                    v.into_iter().map(|(e, val)| (crate::encode_parallel::SendObj(e), val)).collect::<Vec<_>>()
+                };
+                (
+                    idx,
+                    base_serial + idx as u64,
+                    crate::encode_parallel::SendObj(cb),
+                    chunks[idx].clone(),
+                    wait_seq,
+                    base_seq + idx as u64 + 1,
+                    wrap(waits),
+                    wrap(signals),
+                    if idx + 1 == num_chunks { work.signals.len() } else { 0 },
+                    pre_fence,
+                )
+            })
+            .collect();
+
+        // 4. Parallel Encode Workers: dispatch chunks `0..num_chunks - 1` onto persistent worker
+        //    threads (zero `pthread_create` per submission) and run the last chunk locally.
+        let last_job = jobs.pop().unwrap();
+        let (worker_outcomes, last_outcome_slice) = chunk_outcomes.split_at_mut(num_chunks - 1);
+        let last_outcome = &mut last_outcome_slice[0];
+
+        let (total_uses, total_gates) = worker_pool.with_scoped(num_chunks, |contexts, pool| {
+            let (worker_ctxs, last_ctx_slice) = contexts.split_at_mut(num_chunks - 1);
+            let last_ctx = &mut last_ctx_slice[0];
+            let mut closures = Vec::with_capacity(num_chunks - 1);
+            for ((job, ctx), outcome) in jobs
+                .into_iter()
+                .zip(worker_ctxs.iter_mut())
+                .zip(worker_outcomes.iter_mut())
+            {
+                let mut job = Some(job);
+                let shared = &shared;
+                let commit_queue = &commit_queue;
+                closures.push(move || {
+                    if let Some(job) = job.take() {
+                        let _pool = SubmitPool::push();
+                        *outcome = encode_and_commit_chunk(
+                            shared,
+                            ctx,
+                            queue_id,
+                            queue_event.get(),
+                            passes_ref.get(),
+                            plans_ref.get(),
+                            job,
+                            commit_queue,
+                        );
+                    }
+                });
+            }
+            pool.dispatch(closures, || {
+                *last_outcome = encode_and_commit_chunk(
+                    &shared,
+                    last_ctx,
+                    queue_id,
+                    queue_event.0,
+                    passes_ref.0,
+                    plans_ref.0,
+                    last_job,
+                    &commit_queue,
+                );
+            });
+            let mut total_uses = 0u64;
+            let mut total_gates = 0u64;
+            for ctx in contexts.iter() {
+                total_uses += ctx.use_resource_count;
+                total_gates += ctx.gate_dispatch_count;
+            }
+            (total_uses, total_gates)
+        });
+
+        // 5. Coordinator bookkeeping: publish `MIN_IN_FLIGHT` once all chunk flights have been
+        //    pushed in ascending serial order, fold per-worker counters, and retire ring slabs.
+        {
+            let flying = flights();
+            update_min_in_flight(&flying, true);
+        }
+        worker_pool.retire_all(work_mark());
+        drop(worker_pool);
+        if total_uses != 0 {
+            self.count(|c| c.use_resource += total_uses);
+        }
+        if total_gates != 0 {
+            self.gate_dispatches
+                .set(self.gate_dispatches.get() + total_gates);
+        }
+        self.committed.set(self.committed.get() + num_chunks as u64);
+
+        let mut refused = Vec::new();
+        let mut first_error = None;
+        for (chunk_refused, chunk_err) in chunk_outcomes {
+            refused.extend(chunk_refused);
+            if first_error.is_none() {
+                first_error = chunk_err;
+            }
+        }
+        if first_error.is_none() {
+            first_error = signal_error;
+        }
+        match first_error {
+            Some(error) => Err(SubmitFailure {
+                committed: true,
+                refused,
+                error,
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+struct PendingChunkCommit {
+    serial: u64,
+    queue_id: usize,
+    cb: crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
+    flight_owed: std::sync::Arc<Owed>,
+    committed: Option<std::sync::Arc<std::sync::OnceLock<frame_time::GpuSubmission>>>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn encode_and_commit_chunk(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    queue_id: usize,
+    queue_event: &ProtocolObject<dyn MTLSharedEvent>,
+    passes: &[Pass<'_, Metal>],
+    plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    job: (
+        usize,
+        u64,
+        crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
+        std::ops::Range<usize>,
+        u64,
+        u64,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        usize,
+        Option<crate::encode_parallel::SendObj<dyn MTLFence>>,
+    ),
+    commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
+) -> (Vec<usize>, Option<String>) {
+    let (chunk_idx, serial, cb_obj, range, wait_seq, signal_seq, waits, signals, signal_count, pre_fence) = job;
+    let cb = &*cb_obj.0;
+    for (ev, raw) in &waits {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
+    }
+    if wait_seq > 0 {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(queue_event), wait_seq);
+    }
+    let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
+    let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
+    let order = shared.set_on_queue.then(|| {
+        Order::new(shared.dev, shared.fence_on_barrier)
+            .with_fence_pool(&local_fence_pool)
+            .with_pre_fence(pre_fence)
+    });
+    let order_ref = order.as_ref();
+
+    let mut refused = Vec::new();
+    let mut first_error: Option<String> = None;
+    let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
+    let mut wave_has_render = false;
+
+    for n in range.clone() {
+        let pass = &passes[n];
+        compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
+        let encoded = match pass {
+            Pass::Compute(_) => {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                let planned = plans[n]
+                    .as_ref()
+                    .expect("compute pass pre-planned on coordinator");
+                encode_compute_planned_worker(shared, ctx, cb, planned, order_ref)
+            }
+            Pass::Render(rp) => {
+                let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                encode_render_worker(shared, ctx, cb, rp, order_ref)
+            }
+            Pass::Blit(ops) => {
+                let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                encode_blit_core(shared.dev, cb, ops, order_ref, None, |_, _, _, _| {}, |_| {})
+            }
+            _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
+        };
+        if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+            wave_has_render = true;
+        }
+        if matches!(pass, Pass::Blit(_)) {
+            wave_has_render = false;
+        }
+        if let Err(e) = encoded {
+            if let Pass::Blit(ops) = pass {
+                for op in ops {
+                    if let BlitOp::Fill { dst, len, value } = op {
+                        refused_fills.push(BlitOp::Fill {
+                            dst: *dst,
+                            len: *len,
+                            value: *value,
+                        });
+                    }
+                }
+            }
+            refused.push(n);
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    }
+
+    let held = !refused_fills.is_empty()
+        && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
+    drop(order);
+    ctx.fence_pool = local_fence_pool.into_inner();
+
+    let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        Vec::with_capacity(signals.len() + 1);
+    if !held {
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(queue_event), signal_seq);
+    }
+    events.push((queue_event.retain(), signal_seq));
+    for (ev, raw) in signals {
+        if !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.0), raw);
+        }
+        events.push((ev.0, raw));
+    }
+    let owed = if held {
+        let owed = Owed::of(Vec::new(), &passes[range], 0);
+        owed.attach_refund(std::mem::take(&mut refused_fills), events);
+        owed
+    } else {
+        Owed::of(events, &passes[range], signal_count)
+    };
+    let owed = std::sync::Arc::new(owed);
+    let flight_owed = std::sync::Arc::clone(&owed);
+    let committed = frame_time::enabled().then(|| {
+        std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
+    });
+    let completed_commit = committed.clone();
+    let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // SAFETY: Metal passes the command buffer that completed.
+        let done = unsafe { done.as_ref() };
+        if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
+            frame_time::completed(
+                submission,
+                done.GPUStartTime(),
+                done.GPUEndTime(),
+                done.kernelStartTime(),
+                done.kernelEndTime(),
+            );
+        }
+        trace_done(serial, done);
+        let failed_cb = crate::encode_parallel::cb_failed(done);
+        landed(serial, queue_id, failed_cb);
+        if failed_cb {
+            if let Some(e) = done.error()
+                && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+            {
+                eprintln!(
+                    "metal: command buffer failed: {e:?} ({})",
+                    e.localizedDescription()
+                );
+            }
+            owed.recover();
+        }
+        owed.completed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+            owed.pay_refund();
+        }
+        notify_completion();
+    });
+    // SAFETY: Metal retains the completion handler block until execution finishes.
+    unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+
+    commit_queue.push_and_drain(
+        chunk_idx as u64,
+        PendingChunkCommit {
+            serial,
+            queue_id,
+            cb: cb_obj,
+            flight_owed,
+            committed,
+        },
+        |ready| {
+            let Some(commit_gate) = RESIDENCY.changes() else {
+                // `stop_gpu` closed `RESIDENCY` before signaling `STOP_VALUE` on every tracked
+                // event in `wake_and_drain`, so recovering on the CPU leaves no waiter stranded.
+                ready.flight_owed.recover();
+                ready.flight_owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
+                if ready.flight_owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                    ready.flight_owed.pay_refund();
+                }
+                return;
+            };
+            // Push `Flight` inside the FIFO reorder ring right before `cb.commit()` so `FLIGHTS`
+            // stays strictly sorted by ascending `serial` and the completion handler always finds it.
+            {
+                let mut flying = flights();
+                flying.push_back(Flight {
+                    serial: ready.serial,
+                    queue: ready.queue_id,
+                    since: std::time::Instant::now(),
+                    owed: ready.flight_owed,
+                });
+            }
+            let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+            if let (Some(stamp), Some(started)) = (&ready.committed, commit.started()) {
+                let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+            }
+            crate::metal::residency_timed("cb_commit", None, || ready.cb.0.commit());
+            drop(commit_gate);
+            drop(commit);
+        },
+    );
+    (refused, first_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gates_into_worker(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    records: &[GateRecord<'_>],
+    out: (&ProtocolObject<dyn MTLBuffer>, usize, usize),
+    pre_scope: Option<MTLBarrierScope>,
+    post_barrier: bool,
+) -> Result<(), String> {
+    let gates_pso = shared
+        .gates_pso
+        .ok_or_else(|| "no precompiled gates pipeline".to_string())?;
+    let (uses, dispatches) = (&mut ctx.use_resource_count, &mut ctx.gate_dispatch_count);
+    crate::encode_parallel::encode_gates_core(
+        shared.dev,
+        gates_pso,
+        None,
+        &mut ctx.gate_table_scratch,
+        &mut ctx.gate_used_scratch,
+        &mut ctx.gate_table_ring,
+        e,
+        records,
+        shared.set_on_queue,
+        shared.dedup,
+        out,
+        pre_scope,
+        post_barrier,
+        || *uses += 1,
+        || *dispatches += 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gate_worker(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    count: Option<(&Buffer, *const u8, u32)>,
+    record: (&Buffer, *const u8),
+    words: u32,
+    kind: u32,
+    pipe: u32,
+    out: (&ProtocolObject<dyn MTLBuffer>, usize),
+) -> Result<(), String> {
+    let gate_pso = shared
+        .gate_pso
+        .ok_or_else(|| "no precompiled gate pipeline".to_string())?;
+    let (uses, dispatches) = (&mut ctx.use_resource_count, &mut ctx.gate_dispatch_count);
+    crate::encode_parallel::encode_gate_core(
+        gate_pso,
+        None,
+        e,
+        count,
+        record,
+        words,
+        kind,
+        shared.set_on_queue,
+        pipe,
+        out,
+        || *uses += 1,
+        || *dispatches += 1,
+    )
+}
+
+pub(super) enum ComputeGateOp<'a> {
+    Batch(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize)),
+    Single(
+        Option<(&'a Buffer, *const u8, u32)>,
+        (&'a Buffer, *const u8),
+        u32,
+        (&'a ProtocolObject<dyn MTLBuffer>, usize),
+    ),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_compute_dispatches_into<'d, 'r>(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    planned: &compute_hazards::PlannedPass<'d, 'r>,
+    barriers: &compute_barriers::ComputeBarriers,
+    mode: compute_barriers::Mode,
+    barriers_enabled: bool,
+    pass_buffer_only: bool,
+    batch_gates: bool,
+    set_on_queue: bool,
+    dedup: bool,
+    gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    mut encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
+    mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
+    mut on_use_resource: impl FnMut(),
+    mut on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
+) -> Result<(), String> {
+    let active = &planned.active;
+    let mut gates = 0usize;
+    let mut wave_end = 0usize;
+    let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
+    let mut bound_pso: Option<usize> = None;
+    let mut bound_heaps: [Option<usize>; 2] = [None, None];
+    let mut bound_static: Option<usize> = None;
+    let mut held = Held::new(dedup);
+    let mut last_heaps = None;
+    for (idx, &(d, before)) in active.iter().enumerate() {
+        let barrier_before = before.is_set();
+        let buffer_only_synth = planned.buffer_only_synthetic[idx];
+        let narrow_override = barrier_before
+            && barriers_enabled
+            && buffer_only_synth
+            && !pass_buffer_only
+            && !matches!(mode, compute_barriers::Mode::Off);
+        if narrow_override {
+            if let Some((scope, _)) = Metal::compute_barrier_scope(
+                mode,
+                barriers_enabled,
+                pass_buffer_only,
+                barrier_before,
+                buffer_only_synth,
+            ) {
+                e.memoryBarrierWithScope(scope);
+            }
+        } else {
+            barriers.encode(e, barrier_before);
+        }
+        let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+        let gated = if batch_gates {
+            if idx >= wave_end {
+                let mut end = idx + 1;
+                while end < active.len() && !active[end].1.is_set() {
+                    end += 1;
+                }
+                if let Some((out, out_base)) = gate_out {
+                    batch_records.clear();
+                    for &(bd, _) in &active[idx..end] {
+                        if let Some(record) = bd.indirect {
+                            let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                        }
+                    }
+                    if !batch_records.is_empty() {
+                        encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, out_base, gates)))?;
+                        bound_pso = None;
+                    }
+                }
+                wave_end = end;
+            }
+            match (d.indirect, gate_out) {
+                (Some(_), Some((out, out_base))) => {
+                    let at = out_base + gates * GATE_STRIDE;
+                    gates += 1;
+                    Some((out, at))
+                }
+                _ => None,
+            }
+        } else {
+            match (d.indirect, gate_out) {
+                (Some(record), Some((out, out_base))) => {
+                    let at = out_base + gates * GATE_STRIDE;
+                    gates += 1;
+                    encode_gate_op(ComputeGateOp::Single(d.count, record, pso_key as u32, (out, at)))?;
+                    bound_pso = None;
+                    Some((out, at))
+                }
+                _ => None,
+            }
+        };
+        on_trace(pso_key, d, gated);
+        if bound_pso != Some(pso_key) {
+            e.setComputePipelineState(&d.pipeline.0);
+            bound_pso = Some(pso_key);
+        }
+        if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
+            on_heaps(&d.heaps);
+        }
+        bind_root_compute_into(
+            e,
+            &d.root,
+            &d.heaps,
+            d.pipeline.1.as_ref(),
+            &mut bound_heaps,
+            &mut bound_static,
+            &mut held,
+        );
+        for b in d.resources.iter() {
+            if !(set_on_queue && b.is_resident()) {
+                on_use_resource();
+                let r = ProtocolObject::from_ref(&*b.buf);
+                if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
+                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                }
+            }
+        }
+        match gated {
+            // SAFETY: the gate wrote three words there.
+            Some((g, at)) => unsafe {
+                e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    g,
+                    at,
+                    size(d.threads_per_group),
+                )
+            },
+            None => e.dispatchThreadgroups_threadsPerThreadgroup(
+                size(d.groups),
+                size(d.threads_per_group),
+            ),
+        }
+        if narrow_override {
+            if frame_time::enabled()
+                && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
+                    mode,
+                    barriers_enabled,
+                    pass_buffer_only,
+                    barrier_before,
+                    buffer_only_synth,
+                )
+            {
+                frame_time::count(Metric::Dispatches, 1);
+                frame_time::count(Metric::ComputeDispatches, 1);
+                let metric = if scope.contains(MTLBarrierScope::Textures) {
+                    Metric::ComputeBarriersFull
+                } else {
+                    Metric::ComputeBarriersBuffers
+                };
+                frame_time::count(metric, 1);
+                if verify_diff {
+                    frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                }
+            }
+        } else {
+            barriers.record_dispatch(barrier_before);
+        }
+    }
+    Ok(())
+}
+
+fn encode_compute_planned_worker(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    planned: &compute_hazards::PlannedPass<'_, '_>,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    if planned.active.is_empty() {
+        return Ok(());
+    }
+    use compute_barriers::{ComputeBarriers, Mode};
+    let dispatch_type = if shared.concurrent {
+        MTLDispatchType::Concurrent
+    } else {
+        MTLDispatchType::Serial
+    };
+    let barriers_enabled = shared.batch_gates || shared.concurrent;
+    let active = &planned.active;
+    let pass_buffer_only = barriers_enabled
+        && !matches!(shared.narrow_mode, Mode::Off)
+        && active.iter().all(|(d, _)| d.heap_access.buffer_only);
+    let barriers = ComputeBarriers::new(shared.narrow_mode, active, barriers_enabled);
+    let e = Encoding(
+        cb.computeCommandEncoderWithDispatchType(dispatch_type)
+            .ok_or("no compute encoder")?,
+    );
+    if let Some(o) = order {
+        o.wait_compute(&e);
+    }
+    let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
+    let gate_out = if records > 0 {
+        let bytes = records
+            .checked_mul(GATE_STRIDE)
+            .ok_or("gate buffer overflow")?;
+        Some(ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?)
+    } else {
+        None
+    };
+    let mut local_uses = 0u64;
+    encode_compute_dispatches_into(
+        &e,
+        planned,
+        &barriers,
+        shared.narrow_mode,
+        barriers_enabled,
+        pass_buffer_only,
+        shared.batch_gates,
+        shared.set_on_queue,
+        shared.dedup,
+        gate_out.as_ref().map(|(g, off)| (&**g, *off)),
+        |op| match op {
+            ComputeGateOp::Batch(recs, out) => {
+                encode_gates_into_worker(shared, ctx, &e, recs, out, None, true)
+            }
+            ComputeGateOp::Single(count, rec, pipe, out) => {
+                encode_gate_worker(shared, ctx, &e, count, rec, 3, 2, pipe, out)
+            }
+        },
+        |_| {},
+        || local_uses += 1,
+        |_, _, _| {},
+    )?;
+    ctx.use_resource_count += local_uses;
+    if let Some(o) = order {
+        o.update_compute(&e);
+    }
+    e.end();
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn prepare_render_pass_desc(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    rp: &RenderPass<'_, Metal>,
+    log_targetless: bool,
+) -> Result<Option<(Retained<MTLRenderPassDescriptor>, (usize, usize), bool)>, String> {
+    let mut samples = None;
+    let mut rt_size = (usize::MAX, usize::MAX);
+    for t in rp
+        .color
+        .iter()
+        .map(|c| &c.texture.tex)
+        .chain(rp.depth.as_ref().map(|d| &d.texture.tex))
+    {
+        let n = t.sampleCount();
+        if let Some(want) = samples
+            && want != n
+        {
+            return Err(format!(
+                "render targets of different sample counts: {want} and {n}"
+            ));
+        }
+        samples = Some(n);
+        rt_size = (rt_size.0.min(t.width()), rt_size.1.min(t.height()));
+    }
+    let targetless = rp.color.is_empty() && rp.depth.is_none();
+    if targetless {
+        const LARGEST: f32 = 16384.0;
+        let extent = rp
+            .draws
+            .iter()
+            .filter(|d| d.pipeline.targetless)
+            .filter_map(|d| d.state.viewport)
+            .filter(|v| v.width > 0.0 && v.height > 0.0 && v.x >= 0.0 && v.y >= 0.0)
+            .map(|v| {
+                (
+                    (v.x + v.width).min(LARGEST).ceil() as usize,
+                    (v.y + v.height).min(LARGEST).ceil() as usize,
+                )
+            })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let Some(extent) = extent else {
+            if log_targetless {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "metal: a pass with no render targets and no viewport is skipped ({} draws)",
+                        rp.draws.len()
+                    );
+                });
+            }
+            return Ok(None);
+        };
+        rt_size = extent;
+        if log_targetless {
+            static RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                eprintln!(
+                    "metal: passes without render targets so far: {n} (this one {}x{}, {} samples, {} draws)",
+                    extent.0,
+                    extent.1,
+                    targetless_samples(dev),
+                    rp.draws.len()
+                );
+            }
+        }
+    }
+    let desc = MTLRenderPassDescriptor::new();
+    let attachments = || {
+        rp.color
+            .iter()
+            .map(|c| c.texture)
+            .chain(rp.depth.iter().map(|d| d.texture))
+    };
+    let layers = attachments().map(|t| t.target_layers).max().unwrap_or(1);
+    if layers > 1 {
+        if attachments().any(|t| t.target_layers != layers) {
+            return Err("layered render attachments have different slice counts".into());
+        }
+        desc.setRenderTargetArrayLength(layers);
+    }
+    desc.setRenderTargetWidth(rt_size.0);
+    desc.setRenderTargetHeight(rt_size.1);
+    if targetless {
+        desc.setDefaultRasterSampleCount(targetless_samples(dev));
+    }
+    for (i, c) in rp.color.iter().enumerate() {
+        // SAFETY: colour attachment index below 8.
+        let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        a.setTexture(Some(&c.texture.tex));
+        a.setStoreAction(MTLStoreAction::Store);
+        match c.clear {
+            Some(v) => {
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearColor(MTLClearColor {
+                    red: v[0],
+                    green: v[1],
+                    blue: v[2],
+                    alpha: v[3],
+                });
+            }
+            None => a.setLoadAction(MTLLoadAction::Load),
+        }
+    }
+    if let Some(dp) = &rp.depth {
+        let a = desc.depthAttachment();
+        a.setTexture(Some(&dp.texture.tex));
+        a.setStoreAction(MTLStoreAction::Store);
+        match dp.clear {
+            Some(v) => {
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearDepth(v as f64);
+            }
+            None => a.setLoadAction(MTLLoadAction::Load),
+        }
+        if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+            let a = desc.stencilAttachment();
+            a.setTexture(Some(&dp.texture.tex));
+            a.setStoreAction(MTLStoreAction::Store);
+            match dp.clear_stencil {
+                Some(v) => {
+                    a.setLoadAction(MTLLoadAction::Clear);
+                    a.setClearStencil(u32::from(v));
+                }
+                None => a.setLoadAction(MTLLoadAction::Load),
+            }
+        }
+    }
+    Ok(Some((desc, rt_size, targetless)))
+}
+
+pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
+    let mut gates: Vec<Option<usize>> = Vec::with_capacity(rp.draws.len());
+    let mut records = Vec::new();
+    for d in &rp.draws {
+        let words = match d.call {
+            DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
+            DrawCall::Arrays { .. } | DrawCall::Rects => 4,
+            DrawCall::Mesh { .. } => 3,
+        };
+        let kind = match d.call {
+            DrawCall::Rects => 1,
+            DrawCall::InstancedRect => 5,
+            DrawCall::Mesh { groups: [0, 1, 1] } => 4,
+            DrawCall::Mesh { .. } => 2,
+            _ if d.topology == Topology::Rectangles => 3,
+            _ => 0,
+        };
+        gates.push(d.indirect.map(|record| {
+            let pipe = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32;
+            records.push(GateRecord {
+                count: d.count,
+                record,
+                words,
+                kind,
+                pipe,
+            });
+            (records.len() - 1) * GATE_STRIDE
+        }));
+    }
+    (gates, records)
+}
+
+pub(super) fn finish_gate_compute_fence(
+    c: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    order: Ordering<'_>,
+) -> Option<MtlFence> {
+    match order {
+        Some(o) if o.single.is_some() => {
+            o.update_compute(c);
+            None
+        }
+        Some(o) => {
+            let gf = o.next_fence();
+            if let Some(f) = &gf {
+                c.updateFence(f);
+            }
+            gf
+        }
+        None => None,
+    }
+}
+
+fn encode_render_worker(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    rp: &RenderPass<'_, Metal>,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
+        return Ok(());
+    };
+    let (gates, records) = collect_render_gate_records(rp);
+    let (gated, gate_fence) = if records.is_empty() {
+        (None, None)
+    } else {
+        let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+        if let Some(o) = order {
+            o.wait_compute(&c);
+        }
+        let bytes = records
+            .len()
+            .checked_mul(GATE_STRIDE)
+            .ok_or("gate buffer overflow")?;
+        let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
+        encode_gates_into_worker(shared, ctx, &c, &records, (&out, base_off, 0), None, false)?;
+        let gf = finish_gate_compute_fence(&c, order);
+        c.end();
+        (Some((out, base_off)), gf)
+    };
+    let e = Encoding(
+        cb.renderCommandEncoderWithDescriptor(&desc)
+            .ok_or_else(|| render_encoder_error(rp))?,
+    );
+    if let Some(o) = order {
+        o.wait_render(&e);
+    }
+    if let Some(f) = &gate_fence {
+        e.waitForFence_beforeStages(
+            f,
+            MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh,
+        );
+    }
+    encode_render_draws_slice(
+        &e,
+        &rp.draws,
+        &gates,
+        gated.as_ref().map(|(g, off)| (&**g, *off)),
+        shared.default_depth,
+        rt_size,
+        targetless,
+        shared.set_on_queue,
+        shared.dedup,
+        |_| {},
+        || ctx.use_resource_count += 1,
+    )?;
+    if let Some(o) = order {
+        o.update_render(&e);
+    }
+    e.end();
+    Ok(())
+}
+

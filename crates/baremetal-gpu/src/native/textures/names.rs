@@ -45,9 +45,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     ) -> HashSet<usize> {
         let give_ups = self.host.texture_give_ups();
         let budget = &mut self.budget;
-        let budget_due = budget.limit > 0
-            && budget.live > budget.limit
-            && budget.serial.saturating_add(1) >= budget.next_check;
+        let budget_due = budget.check_due(frame, budget.serial.saturating_add(1));
         let cached = &budget.frame_names;
         if frame == 0
             || frame != cached.frame

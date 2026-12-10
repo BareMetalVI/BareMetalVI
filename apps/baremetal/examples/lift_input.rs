@@ -1,7 +1,8 @@
 //! The executable to lift for the arm64 host: a copy of the title's with the load-time patches the
 //! host writes into the mapped image applied to its bytes (the hang watchdog and
 //! `resolution::apply_asked`: settings' output size, the back buffer pool's check, the upscaler
-//! picker and render scale, as the `BAREMETAL_*` switches ask, exactly as a run would).
+//! picker and render scale, the frame delta clamp (`frame_delta`), as the `BAREMETAL_*` switches ask,
+//! exactly as a run would).
 //!
 //! The arm64 host maps the original image and writes the same patches into it, but the recompiled
 //! code was compiled from the file, so they never run there: without this, the lifted title picks its

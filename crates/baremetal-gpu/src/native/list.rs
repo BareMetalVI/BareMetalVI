@@ -18,14 +18,22 @@ type PendingMirror = ([u8; 12], u64, u64);
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
 
+/// Inline decoded typed-buffer view metadata stored alongside a pending bit so
+/// `materialize_typed_buffers` can promote the slot without re-locking `VIEWS`.
+pub(super) type TypedSpec = (u64, u32, baremetal_backend::resources::Format, bool);
+
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
 /// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
 /// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
 #[derive(Default)]
 pub struct PendingTyped {
     typed: Vec<u64>,
+    typed_count: usize,
     explicit: Vec<u64>,
     explicit_count: usize,
+    /// Inline `(record, (addr, size, format, writable))` cached at mirror time to avoid
+    /// `view_records()` lock churn during `materialize_typed_buffers`.
+    meta: baremetal_core::fast_hash::HashMap<usize, ([u8; 12], TypedSpec)>,
     /// The batch leaves typed candidates ordered even after their pending bits are drained.
     batch_ordered: Option<BTreeSet<usize>>,
 }
@@ -47,6 +55,9 @@ impl PendingTyped {
                 slots.remove(&index);
             }
         }
+        if !self.meta.is_empty() {
+            self.meta.remove(&index);
+        }
         let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
             return;
@@ -56,10 +67,13 @@ impl PendingTyped {
             self.explicit.resize(word + 1, 0);
         }
         let bit = 1u64 << (index & 63);
-        if is_typed {
+        let was_typed = (self.typed[word] & bit) != 0;
+        if is_typed && !was_typed {
             self.typed[word] |= bit;
-        } else {
+            self.typed_count += 1;
+        } else if !is_typed && was_typed {
             self.typed[word] &= !bit;
+            self.typed_count -= 1;
         }
         let was_explicit = (self.explicit[word] & bit) != 0;
         let now_explicit = is_typed && is_explicit;
@@ -72,6 +86,28 @@ impl PendingTyped {
         }
     }
 
+    pub(super) fn set_with_meta(
+        &mut self,
+        index: usize,
+        record: [u8; 12],
+        spec: TypedSpec,
+        is_explicit: bool,
+    ) {
+        self.set(index, true, is_explicit);
+        self.meta.insert(index, (record, spec));
+    }
+
+    pub(super) fn take_meta(&mut self, index: usize) -> Option<([u8; 12], TypedSpec)> {
+        if self.meta.is_empty() {
+            return None;
+        }
+        self.meta.remove(&index)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.typed_count == 0
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         self.typed
             .get(index >> 6)
@@ -79,7 +115,7 @@ impl PendingTyped {
     }
 
     pub fn count(&self) -> usize {
-        self.typed.iter().map(|w| w.count_ones() as usize).sum()
+        self.typed_count
     }
 
     pub fn is_explicit(&self, index: usize) -> bool {
@@ -97,6 +133,9 @@ impl PendingTyped {
     }
 
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
+        if self.typed_count == 0 {
+            return;
+        }
         let end = end.min(self.typed.len() * 64);
         if start >= end {
             return;
@@ -112,6 +151,7 @@ impl PendingTyped {
                 continue;
             }
             self.typed[w] &= !mask;
+            self.typed_count -= bits.count_ones() as usize;
             let ex = self.explicit[w] & mask;
             if ex != 0 {
                 self.explicit[w] &= !mask;
@@ -135,7 +175,9 @@ impl PendingTyped {
             if bits == 0 {
                 continue;
             }
+            let cleared = self.typed[w] & bits;
             self.typed[w] &= !bits;
+            self.typed_count -= cleared.count_ones() as usize;
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -145,12 +187,32 @@ impl PendingTyped {
     }
 }
 
+/// Immutable, thread-safe metadata for a [`NativeHeap`] shared via `Arc` across worker threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapMeta {
+    pub kind: HeapKind,
+    pub start: u64,
+    pub end: u64,
+    pub step: u64,
+    pub count: usize,
+}
+
+impl HeapMeta {
+    pub fn new(kind: HeapKind, start: u64, count: usize) -> Self {
+        let step: u64 = if kind == HeapKind::Sampler { 16 } else { 32 };
+        let end = start.saturating_add(step.saturating_mul(count as u64));
+        Self { kind, start, end, step, count }
+    }
+}
+
 /// A heap the title wrote views into: `start` is its descriptor memory (title addresses).
 pub struct NativeHeap<B: GraphicsBackend> {
     pub heap: B::Heap,
     pub kind: HeapKind,
     pub start: u64,
     pub count: usize,
+    /// Read-only heap bounds shared via `Arc` for lock-free worker-thread lookup.
+    pub meta: std::sync::Arc<HeapMeta>,
     /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
     /// entries so far, and the pairs' epoch they were written in.
     pub pairs: std::cell::Cell<(u64, usize)>,
@@ -158,6 +220,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation it is current for.
     pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
+    /// Incremental 32 KiB L2 page-table cache and triple-buffered reusable GPU buffer ring (W2-01).
+    pub(super) page_table: std::cell::RefCell<super::host::HeapPageTable<B>>,
     /// The view-stride table (the translator's root SRV `t255`: a dword an entry, see
     /// `NativeHost::view_strides`), made the first time a shader needs it and kept current by
     /// every mirrored write after that.
@@ -176,7 +240,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub own_buffers: std::cell::RefCell<OwnShown>,
     /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
     /// span, and which of its buffers. Written again when the title maps the range differently.
-    pub spanned: std::cell::RefCell<Entries<super::host::SpanRef>>,
+    pub spanned: std::cell::RefCell<SpannedEntries>,
     /// The entries given the null view because their buffer view's memory was not mapped, with
     /// the view's range: tried again when the pool table changes over that range
     /// (`NativeHost::refresh_spans`).
@@ -189,6 +253,10 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The entries that show a depth texture itself (a shader resource view), with its key:
     /// what a use reads once the texture has a twin.
     pub depth_srvs: std::cell::RefCell<Entries<usize>>,
+    /// 1-bit-per-slot conservative superset marking slots present in any of the six rare view
+    /// maps (`spanned`, `unmapped`, `own_buffers`, `twin_uavs`, `twin_srvs`, `depth_srvs`).
+    /// Lets `quick_run_prefix` skip all six BTreeMap removes in a single L1D bit test on 99%+ of slots.
+    pub slot_has_views: std::cell::RefCell<Vec<u64>>,
     /// With `BAREMETAL_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
@@ -240,10 +308,14 @@ pub struct TitleViews {
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
     small: std::collections::BTreeMap<u64, Vec<usize>>,
-    /// The other entries (a few dozen: the copies of the 174 MiB view, null addresses), visited
-    /// at every look; stale or repeated ones as in `small`.
-    large: Vec<usize>,
-    /// The indices in `small` and `large`: past twice the entries, the next look rebuilds them.
+    /// The other non-null entries grouped by their cached page-rounded `[lo, hi)` wrap range
+    /// (typically a few dozen distinct ranges even when thousands of ring-heap slots copy them),
+    /// so `near_overlapping` skips non-overlapping ranges in O(1) without touching their slots.
+    large: baremetal_core::fast_hash::HashMap<(u64, u64), Vec<usize>>,
+    /// Null / zero-length entries (`addr == 0 || len == 0`), kept apart so `near_overlapping`
+    /// never scans them on streaming remaps.
+    zero_large: Vec<usize>,
+    /// The indices in `small`, `large`, and `zero_large`: past the threshold, the next look rebuilds them.
     held: usize,
     /// `moved` outgrew the entries (writes without a look): the next look rebuilds the index.
     rebuild: bool,
@@ -254,14 +326,15 @@ impl TitleViews {
     /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
     const PAGE: u64 = 1 << 14;
     /// Slack over the entry count before `moved` or `held` count as too long.
-    const SLACK: usize = 4096;
+    const SLACK: usize = 32_768;
 
     pub fn new(count: usize, dense: bool) -> Self {
         Self {
             entries: Entries::new(count, dense),
             moved: Vec::new(),
             small: Default::default(),
-            large: Vec::new(),
+            large: Default::default(),
+            zero_large: Vec::new(),
             held: 0,
             rebuild: false,
         }
@@ -288,11 +361,24 @@ impl TitleViews {
     /// The index keeps the entry until a look finds it stale.
     pub fn remove(&mut self, index: &usize) -> Option<TitleView> { self.entries.remove(index) }
 
+    /// Page-rounded wrap range matching `NativeHost::alias_range(addr, len)`.
+    #[inline]
+    fn wrap_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+        if addr == 0 || len == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len)?.checked_add(Self::PAGE - 1)? & !(Self::PAGE - 1);
+        Some((addr & !(Self::PAGE - 1), end))
+    }
+
     /// Indexes `index` under its view's address (`small`) or with the long ones (`large`).
     fn place(&mut self, index: usize, (addr, len, _): TitleView) {
-        match Self::is_small(addr, len) {
-            true => self.small.entry(addr >> 20).or_default().push(index),
-            false => self.large.push(index),
+        if Self::is_small(addr, len) {
+            self.small.entry(addr >> 20).or_default().push(index);
+        } else if let Some((lo, hi)) = Self::wrap_range(addr, len) {
+            self.large.entry((lo, hi)).or_default().push(index);
+        } else {
+            self.zero_large.push(index);
         }
         self.held += 1;
     }
@@ -301,6 +387,16 @@ impl TitleViews {
     /// title ranges `(start, end)`): every large one, and the small ones whose wrap range (rounded
     /// out to host pages) can reach a change. The caller tests each exactly.
     pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
+        self.near_inner(changes, false)
+    }
+
+    /// Like [`Self::near`], but filters large views against `changes` directly so non-overlapping
+    /// large views (e.g. untouched 174 MiB arenas) are not visited on unrelated streaming remaps.
+    pub fn near_overlapping(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
+        self.near_inner(changes, true)
+    }
+
+    fn near_inner(&mut self, changes: &[(usize, usize)], filter_large: bool) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
         if !self.rebuild {
             moved.sort_unstable();
@@ -311,18 +407,73 @@ impl TitleViews {
         }
         moved.clear();
         self.moved = moved;
-        if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
-            self.small.clear();
-            self.large.clear();
+        if self.rebuild || self.held > 4 * self.entries.len() + Self::SLACK {
+            for bucket in self.small.values_mut() {
+                bucket.clear();
+            }
+            if self.small.len() > 4096 {
+                self.small.clear();
+            }
+            for bucket in self.large.values_mut() {
+                bucket.clear();
+            }
+            if self.large.len() > 1024 {
+                self.large.clear();
+            }
+            self.zero_large.clear();
             (self.held, self.rebuild) = (0, false);
-            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
-            all.into_iter().for_each(|(i, v)| self.place(i, v));
+            for (index, &(addr, len, _)) in self.entries.iter() {
+                if Self::is_small(addr, len) {
+                    self.small.entry(addr >> 20).or_default().push(index);
+                } else if let Some((lo, hi)) = Self::wrap_range(addr, len) {
+                    self.large.entry((lo, hi)).or_default().push(index);
+                } else {
+                    self.zero_large.push(index);
+                }
+                self.held += 1;
+            }
+            self.large.retain(|_, bucket| !bucket.is_empty());
         }
         let entries = &self.entries;
-        let before = self.large.len();
-        self.large.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| !Self::is_small(a, l)));
-        let mut found = self.large.clone();
-        let mut dropped = before - self.large.len();
+        let overlaps_changes = |lo: u64, hi: u64| -> bool {
+            if lo >= hi {
+                return false;
+            }
+            let a = lo as usize;
+            let b = hi as usize;
+            let idx = changes.partition_point(|&(_, end)| end <= a);
+            changes.get(idx).is_some_and(|&(start, _)| start < b)
+        };
+        let mut found = Vec::new();
+        let mut dropped = 0usize;
+        self.large.retain(|&(lo, hi), bucket| {
+            if filter_large && !overlaps_changes(lo, hi) {
+                return !bucket.is_empty();
+            }
+            let before = bucket.len();
+            bucket.retain(|&i| {
+                let Some(&(a, l, _)) = entries.get(&i) else { return false };
+                if Self::is_small(a, l) || Self::wrap_range(a, l) != Some((lo, hi)) {
+                    return false;
+                }
+                found.push(i);
+                true
+            });
+            dropped += before - bucket.len();
+            !bucket.is_empty()
+        });
+        if !filter_large && !self.zero_large.is_empty() {
+            let before_z = self.zero_large.len();
+            self.zero_large.retain(|&i| {
+                let Some(&(a, l, _)) = entries.get(&i) else { return false };
+                if Self::is_small(a, l) || Self::wrap_range(a, l).is_some() {
+                    return false;
+                }
+                found.push(i);
+                true
+            });
+            dropped += before_z - self.zero_large.len();
+        }
         for &(a, b) in changes {
             // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
             let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
@@ -355,7 +506,7 @@ impl std::ops::Deref for TitleViews {
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
     pub(super) of: Entries<usize>,
-    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+    pub(super) entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
@@ -379,7 +530,101 @@ impl OwnShown {
     }
 }
 
+/// The stitched span (`NativeHost::span`) each heap entry shows, paired with exact per-span
+/// live refcounts (so `prune_idle_spans` is O(distinct spans) instead of O(entries)) and lazy
+/// buckets by `(span_key, version)` (so `refresh_spans` visits only stale span buckets).
+pub struct SpannedEntries {
+    of: Entries<super::host::SpanRef>,
+    counts: baremetal_core::fast_hash::HashMap<(usize, usize), usize>,
+    by_ref: baremetal_core::fast_hash::HashMap<super::host::SpanRef, Vec<usize>>,
+}
+
+impl SpannedEntries {
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self {
+            of: Entries::new(count, dense),
+            counts: Default::default(),
+            by_ref: Default::default(),
+        }
+    }
+
+    pub fn insert(&mut self, index: usize, span: super::host::SpanRef) -> Option<super::host::SpanRef> {
+        let old = self.of.insert(index, span);
+        if old == Some(span) {
+            return old;
+        }
+        if let Some((old_key, _)) = old {
+            self.dec_count(old_key);
+        }
+        *self.counts.entry(span.0).or_insert(0) += 1;
+        self.by_ref.entry(span).or_default().push(index);
+        old
+    }
+
+    pub fn remove(&mut self, index: &usize) -> Option<super::host::SpanRef> {
+        let old = self.of.remove(index);
+        if let Some((old_key, _)) = old {
+            self.dec_count(old_key);
+        }
+        old
+    }
+
+    fn dec_count(&mut self, key: (usize, usize)) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.counts.entry(key) {
+            let n = *e.get();
+            if n <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() = n - 1;
+            }
+        }
+    }
+
+    /// Distinct span keys currently shown by at least one live entry in this heap.
+    pub fn live_span_keys(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.counts.keys().copied()
+    }
+
+    /// Collects all live entry indices whose `(key, version)` no longer matches `versions`,
+    /// pruning stale buckets in O(distinct spans + stale entries).
+    pub fn collect_stale(
+        &mut self,
+        versions: &baremetal_core::fast_hash::HashMap<(usize, usize), u64>,
+        out: &mut Vec<usize>,
+    ) {
+        let of = &self.of;
+        self.by_ref.retain(|&span_ref @ (key, ver), indices| {
+            if versions.get(&key) == Some(&ver) {
+                return true;
+            }
+            for &i in indices.iter() {
+                if of.get(&i) == Some(&span_ref) {
+                    out.push(i);
+                }
+            }
+            false
+        });
+    }
+}
+
+impl std::ops::Deref for SpannedEntries {
+    type Target = Entries<super::host::SpanRef>;
+    fn deref(&self) -> &Entries<super::host::SpanRef> {
+        &self.of
+    }
+}
+
 impl<B: GraphicsBackend> NativeHeap<B> {
+    #[inline]
+    pub fn mark_slot_has_view(&self, index: usize) {
+        let mut bits = self.slot_has_views.borrow_mut();
+        let word = index >> 6;
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (index & 63);
+    }
+
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
         let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
@@ -466,6 +711,8 @@ impl<B: GraphicsBackend> NativeHeap<B> {
                 if own.of.insert(index, r) != Some(r) {
                     own.entries.entry(r).or_default().push(index);
                 }
+                drop(own);
+                self.mark_slot_has_view(index);
             }
             None => {
                 if !own.of.is_empty() {
@@ -499,7 +746,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 /// one block of root constants for the user data, then the root constant, shader resource and
 /// unordered access views it reads, as addresses. Without it, the title's root parameters go to the
 /// shader as they are, in order (shaders compiled for the native host).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Binding {
     /// Dwords of the user-data block (a multiple of 4).
     pub dwords: usize,
@@ -537,6 +784,12 @@ pub struct Binding {
     pub heap: bool,
     /// Resource-heap entries this stage may dereference when residency sets are off.
     pub heap_access: StageHeapAccess,
+    /// Whether unbounded resource-heap accesses in this stage may reach texture descriptors
+    /// (propagated from `HostShader::stage_heap_access`, conservative `true` by default).
+    pub unbounded_textures: bool,
+    /// Whether unbounded resource-heap accesses in this stage may reach buffer descriptors
+    /// (propagated from `HostShader::stage_heap_access`, conservative `true` by default).
+    pub unbounded_buffers: bool,
     /// This compute stage uses only raw/structured buffers, CBVs and samplers.
     pub buffer_only: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
@@ -557,6 +810,36 @@ pub struct Binding {
     pub bake_meta_cache: BakeMetaCell,
 }
 
+impl Default for Binding {
+    fn default() -> Self {
+        Self {
+            dwords: 0,
+            user_data: Vec::new(),
+            views: Vec::new(),
+            memory: false,
+            view_addresses: false,
+            atomic_locks: false,
+            ps: None,
+            root_views: false,
+            static_samplers: Vec::new(),
+            table_entries: Vec::new(),
+            typed_buffers: false,
+            heap_typed_buffers: false,
+            heap: false,
+            heap_access: StageHeapAccess::default(),
+            unbounded_textures: true,
+            unbounded_buffers: true,
+            buffer_only: false,
+            texture_indices: Vec::new(),
+            ps_heap_access: None,
+            split_mesh: false,
+            name: Rc::from(""),
+            rect_strip: false,
+            bake_meta_cache: BakeMetaCell::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BakeMeta {
     pub is_heap_draw: bool,
@@ -566,17 +849,72 @@ pub(crate) struct BakeMeta {
     pub ps_sbuf_masks: [u64; 16],
 }
 
+/// Immutable, `Send + Sync` read-only metadata extracted from a [`Binding`] and shared via `Arc`.
+#[derive(Clone, Debug)]
+pub struct BindingMeta {
+    pub dwords: usize,
+    pub memory: bool,
+    pub view_addresses: bool,
+    pub atomic_locks: bool,
+    pub root_views: bool,
+    pub typed_buffers: bool,
+    pub heap_typed_buffers: bool,
+    pub heap: bool,
+    pub unbounded_textures: bool,
+    pub unbounded_buffers: bool,
+    pub buffer_only: bool,
+    pub split_mesh: bool,
+    pub rect_strip: bool,
+    pub table_entries: std::sync::Arc<[(u8, usize)]>,
+    pub heap_access: StageHeapAccess,
+    pub ps_heap_access: Option<StageHeapAccess>,
+}
+
+const fn assert_send_sync<T: Send + Sync>() {}
+const _: () = {
+    assert_send_sync::<HeapMeta>();
+    assert_send_sync::<BindingMeta>();
+    assert_send_sync::<BakeMetaCell>();
+};
+
 #[doc(hidden)]
 #[derive(Debug, Default)]
-pub struct BakeMetaCell(std::cell::OnceCell<BakeMeta>);
+pub struct BakeMetaCell(std::sync::OnceLock<BakeMeta>, std::sync::OnceLock<std::sync::Arc<BindingMeta>>);
 
 impl Clone for BakeMetaCell {
     fn clone(&self) -> Self {
-        Self(std::cell::OnceCell::new())
+        Self(std::sync::OnceLock::new(), std::sync::OnceLock::new())
     }
 }
 
 impl Binding {
+    /// Returns an `Arc`-shared read-only metadata snapshot for cross-thread sharing without `Rc` churn.
+    pub fn shared_meta(&self) -> std::sync::Arc<BindingMeta> {
+        self.bake_meta_cache
+            .1
+            .get_or_init(|| {
+                std::sync::Arc::new(BindingMeta {
+                    dwords: self.dwords,
+                    memory: self.memory,
+                    view_addresses: self.view_addresses,
+                    atomic_locks: self.atomic_locks,
+                    root_views: self.root_views,
+                    typed_buffers: self.typed_buffers,
+                    heap_typed_buffers: self.heap_typed_buffers,
+                    heap: self.heap,
+                    unbounded_textures: self.unbounded_textures,
+                    unbounded_buffers: self.unbounded_buffers,
+                    buffer_only: self.buffer_only,
+                    split_mesh: self.split_mesh,
+                    rect_strip: self.rect_strip,
+                    table_entries: std::sync::Arc::from(self.table_entries.as_slice()),
+                    heap_access: self.heap_access.clone(),
+                    ps_heap_access: self.ps_heap_access.clone(),
+                })
+            })
+            .clone()
+    }
+
     pub(crate) fn bake_meta(&self) -> &BakeMeta {
         self.bake_meta_cache.0.get_or_init(|| {
             let is_heap_draw = self.heap
@@ -682,20 +1020,36 @@ impl Default for StageHeapAccess {
 }
 
 impl StageHeapAccess {
-    pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
-        let mut views = Vec::new();
+    pub(super) fn bound_root_pairs_into(
+        &self,
+        root: &RootArgs,
+        out: &mut Vec<(usize, bool)>,
+    ) -> bool {
+        out.clear();
         for &elem in &self.bounded {
             match elem {
                 StageHeapElem::RootPair { dword, writes } => {
                     let at = dword as usize * 4;
-                    let index = u32::from_le_bytes(root.0.get(at..at + 4)?.try_into().ok()?);
-                    views.push((index as usize, writes));
+                    let Some(bytes) = root.0.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
+                        out.clear();
+                        return false;
+                    };
+                    let index = u32::from_le_bytes(bytes);
+                    out.push((index as usize, writes));
                 }
-                StageHeapElem::Pairs { .. } => return None,
+                StageHeapElem::Pairs { .. } => {
+                    out.clear();
+                    return false;
+                }
                 _ => {}
             }
         }
-        Some(views)
+        true
+    }
+
+    pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
+        let mut views = Vec::new();
+        self.bound_root_pairs_into(root, &mut views).then_some(views)
     }
 }
 
@@ -708,8 +1062,28 @@ pub enum View {
 }
 
 impl Binding {
+    /// Whether this stage has any unbounded texture descriptor-heap accesses.
+    #[inline]
+    pub fn effective_unbounded_textures(&self) -> bool {
+        self.heap_access.unbounded && self.unbounded_textures
+    }
+
+    /// Whether this stage has any unbounded buffer descriptor-heap accesses.
+    #[inline]
+    pub fn effective_unbounded_buffers(&self) -> bool {
+        self.heap_access.unbounded && self.unbounded_buffers
+    }
+
     pub fn of(shader: &baremetal_shader::emit::HostShader) -> Binding {
         let info = analyze_dxil(&shader.dxil, &shader.user_data, shader.stage == baremetal_shader::HwStage::Cs);
+        let shader_access = shader.stage_heap_access();
+        let (unbounded_textures, unbounded_buffers) = if !info.heap_access.unbounded {
+            (false, false)
+        } else if shader_access.any_unbounded() {
+            (shader_access.unbounded_textures, shader_access.unbounded_buffers)
+        } else {
+            (true, true)
+        };
         let typed_buffers = info.typed_buffers;
         Binding {
             dwords: shader.user_data_dwords() as usize,
@@ -749,6 +1123,8 @@ impl Binding {
             heap_typed_buffers: typed_buffers && shader.heap,
             heap: shader.heap,
             heap_access: info.heap_access,
+            unbounded_textures,
+            unbounded_buffers,
             buffer_only: info.buffer_only,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
@@ -1790,7 +2166,7 @@ impl<B: GraphicsBackend> Clone for Root<B> {
 type Heaps<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
 
 pub struct Targets<B: GraphicsBackend> {
-    pub color: Vec<Rc<B::Texture>>,
+    pub color: Rc<[Rc<B::Texture>]>,
     pub depth: Option<Rc<B::Texture>>,
 }
 
@@ -1805,12 +2181,13 @@ impl<B: GraphicsBackend> Clone for Targets<B> {
 
 impl<B: GraphicsBackend> Targets<B> {
     pub(super) fn same(&self, o: &Targets<B>) -> bool {
-        self.color.len() == o.color.len()
-            && self
-                .color
-                .iter()
-                .zip(&o.color)
-                .all(|(a, b)| Rc::ptr_eq(a, b))
+        (Rc::ptr_eq(&self.color, &o.color)
+            || (self.color.len() == o.color.len()
+                && self
+                    .color
+                    .iter()
+                    .zip(o.color.iter())
+                    .all(|(a, b)| Rc::ptr_eq(a, b))))
             && match (&self.depth, &o.depth) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                 (None, None) => true,
@@ -1885,7 +2262,7 @@ pub enum Cmd<B: GraphicsBackend> {
     Clear {
         color: Option<(Rc<B::Texture>, [f64; 4])>,
         depth: Option<DepthClear<B::Texture>>,
-        rects: Option<Rc<[ClearRect]>>,
+        rects: Option<std::sync::Arc<[ClearRect]>>,
     },
     Draw {
         pso: Rc<B::RenderPipeline>,
@@ -2203,6 +2580,10 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    /// Explicit bottom-of-pipe value writes recorded via [`Self::write_value`] (`(address, bytes, value)`),
+    /// preserved across `cut`/`snapshot`/`with_cmds_and_notes` so adjacent 8-byte semaphore writes
+    /// and mid-list writes are tracked cleanly without reconstructing them from raw 1-byte fills.
+    pub(super) value_writes: Vec<(u64, u8, u64)>,
     #[cfg(target_os = "macos")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
@@ -2220,6 +2601,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
+            value_writes: Vec::new(),
             #[cfg(target_os = "macos")]
             heap_work: std::cell::Cell::new(None),
             state: State {
@@ -2234,7 +2616,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
                 graphics_root_gen: 1,
                 heaps: (None, None),
                 targets: Targets {
-                    color: Vec::new(),
+                    color: Rc::from([]),
                     depth: None,
                 },
                 vertex: BTreeMap::new(),
@@ -2379,6 +2761,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds,
             notes: self.notes.clone(),
+            value_writes: self.value_writes.clone(),
             ..NativeList::default()
         }
     }
@@ -2389,27 +2772,60 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn push_materialized(&mut self, cmd: Cmd<B>) {
+        self.cmds.push(cmd);
+        self.heap_work.set(None);
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
+        let mut scratch = Vec::new();
+        self.merge_cmds_with_scratch(&mut insertions, &mut scratch);
+    }
+
+    /// Merges `(insert_before_index, cmd)` entries into `self.cmds` using reusable `scratch`
+    /// storage to avoid fresh heap allocations when materializing list-local commands.
+    #[cfg(target_os = "macos")]
+    pub(super) fn merge_cmds_with_scratch(
+        &mut self,
+        insertions: &mut Vec<(usize, Cmd<B>)>,
+        scratch: &mut Vec<Cmd<B>>,
+    ) {
         if insertions.is_empty() {
             return;
         }
         if self.cmds.is_empty() {
-            self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
+            self.cmds.reserve(insertions.len());
+            for (_, cmd) in insertions.drain(..) {
+                self.cmds.push(cmd);
+            }
+            self.heap_work.set(None);
             return;
         }
-        let existing = std::mem::take(&mut self.cmds);
-        let mut merged = Vec::with_capacity(existing.len() + insertions.len());
-        let mut ins = insertions.drain(..).peekable();
-        for (idx, cmd) in existing.into_iter().enumerate() {
-            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
-                merged.push(ins.next().expect("peeked").1);
+        // Fast path: every insertion appends at or after the existing command tail.
+        let tail = self.cmds.len();
+        if insertions.iter().all(|(pos, _)| *pos >= tail) {
+            self.cmds.reserve(insertions.len());
+            for (_, cmd) in insertions.drain(..) {
+                self.cmds.push(cmd);
             }
-            merged.push(cmd);
+            self.heap_work.set(None);
+            return;
+        }
+        scratch.clear();
+        scratch.reserve(self.cmds.len() + insertions.len());
+        let mut ins = insertions.drain(..).peekable();
+        for (idx, cmd) in self.cmds.drain(..).enumerate() {
+            while ins.peek().is_some_and(|(pos, _)| *pos <= idx) {
+                scratch.push(ins.next().expect("peeked").1);
+            }
+            scratch.push(cmd);
         }
         for (_, cmd) in ins {
-            merged.push(cmd);
+            scratch.push(cmd);
         }
-        self.cmds = merged;
+        std::mem::swap(&mut self.cmds, scratch);
+        scratch.clear();
         self.heap_work.set(None);
     }
 
@@ -2429,9 +2845,30 @@ impl<B: GraphicsBackend> NativeList<B> {
         has
     }
 
-    /// `Reset`: forget everything recorded and set.
+    /// `Reset`: forget everything recorded and set, retaining command buffer capacity.
     pub fn reset(&mut self) {
-        *self = NativeList::default();
+        self.cmds.clear();
+        self.notes.clear();
+        self.value_writes.clear();
+        #[cfg(target_os = "macos")]
+        self.heap_work.set(None);
+        self.state.compute = None;
+        self.state.graphics = None;
+        self.state.graphics_binding = None;
+        self.state.compute_root.clear();
+        self.state.graphics_root.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.state.compute_root_gen = 1;
+            self.state.graphics_root_gen = 1;
+            self.state.vertex_gen = 1;
+        }
+        self.state.heaps = (None, None);
+        self.state.targets.color = Rc::from([]);
+        self.state.targets.depth = None;
+        self.state.vertex.clear();
+        self.state.index = None;
+        self.state.draw = DrawState::default();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2460,6 +2897,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             notes: std::mem::take(&mut self.notes),
+            value_writes: std::mem::take(&mut self.value_writes),
             ..NativeList::default()
         }
     }
@@ -2469,6 +2907,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
             notes: self.notes.clone(),
+            value_writes: self.value_writes.clone(),
             ..NativeList::default()
         }
     }
@@ -2476,6 +2915,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
     /// rest of the list on the GPU (bottom-of-pipe value writes): byte fills.
     pub fn write_value(&mut self, at: u64, value: u64, bytes: usize) {
+        if bytes == 4 || bytes == 8 {
+            let mask = if bytes == 4 { u64::from(u32::MAX) } else { u64::MAX };
+            self.value_writes.push((at, bytes as u8, value & mask));
+        }
         for (i, b) in value.to_le_bytes().iter().take(bytes).enumerate() {
             self.fill(at + i as u64, 1, *b);
         }
@@ -2775,7 +3218,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `OMSetRenderTargets`.
     pub fn set_render_targets(&mut self, color: &[Rc<B::Texture>], depth: Option<&Rc<B::Texture>>) {
         self.state.targets = Targets {
-            color: color.to_vec(),
+            color: Rc::from(color),
             depth: depth.cloned(),
         };
     }
@@ -2823,7 +3266,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
-            rects: Some(Rc::from(rects)),
+            rects: Some(std::sync::Arc::from(rects)),
         });
     }
 
@@ -3326,5 +3769,61 @@ mod title_view_cost {
             views.len()
         );
         assert_eq!(entries.len(), views.len());
+    }
+
+    #[test]
+    fn title_views_near_overlapping_skips_unrelated_grouped_large_buckets() {
+        let mut views = TitleViews::new(1024, false);
+        let arena_a = 0x10_0000_0000u64;
+        let arena_b = 0x20_0000_0000u64;
+        for i in 0..256 {
+            views.insert(i, (arena_a, 16 << 20, Some(1)));
+        }
+        views.insert(300, (arena_b, 8 << 20, Some(2)));
+        views.insert(301, (0, 0, None));
+
+        // Unrelated remap hits neither arena.
+        assert!(views.near_overlapping(&[(0x30_0000_0000, 0x30_0001_0000)]).is_empty());
+        // Remap inside arena B returns only slot 300.
+        assert_eq!(
+            views.near_overlapping(&[(arena_b as usize + 0x10_0000, arena_b as usize + 0x11_0000)]),
+            vec![300]
+        );
+        // Move slot 0 out of arena A and remove slot 1; remap in arena A returns 2..256.
+        views.insert(0, (arena_b, 8 << 20, Some(3)));
+        views.remove(&1);
+        let got = views.near_overlapping(&[(arena_a as usize, arena_a as usize + 0x1_0000)]);
+        assert_eq!(got, (2..256).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn spanned_entries_tracks_live_keys_and_collects_only_stale_buckets() {
+        let mut s = super::SpannedEntries::new(64, false);
+        let k1 = (0x1000, 0x2000);
+        let k2 = (0x4000, 0x8000);
+        s.insert(0, (k1, 1));
+        s.insert(1, (k1, 1));
+        s.insert(2, (k2, 7));
+
+        let mut live: Vec<_> = s.live_span_keys().collect();
+        live.sort_unstable();
+        assert_eq!(live, vec![k1, k2]);
+
+        // Overwrite slot 1 with k2 and remove slot 0 -> k1 has zero live entries.
+        s.insert(1, (k2, 7));
+        s.remove(&0);
+        let live: Vec<_> = s.live_span_keys().collect();
+        assert_eq!(live, vec![k2]);
+
+        let mut versions = baremetal_core::fast_hash::HashMap::default();
+        versions.insert(k2, 7);
+        let mut stale = Vec::new();
+        s.collect_stale(&versions, &mut stale);
+        assert!(stale.is_empty());
+
+        versions.insert(k2, 8);
+        s.collect_stale(&versions, &mut stale);
+        stale.sort_unstable();
+        assert_eq!(stale, vec![1, 2]);
     }
 }

@@ -41,7 +41,7 @@ pub(super) fn pool(id: usize, pages: usize) -> Option<Pool> {
     let observer = glue::pool_observer();
     observer.pool_created(&info);
     observer.mapped(mem.alias as usize, mem.len, &info, 0);
-    Some(Pool { mem })
+    Some(Pool { mem, release: Some((std::sync::Arc::clone(glue::pools()), info)) })
 }
 
 /// What `x`, `y` hold in mip `mip` of the test texture.
@@ -1060,15 +1060,25 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
 fn a_page_that_becomes_readable_after_the_upload_is_uploaded() {
     use baremetal_platform::mem::{Protect, protect};
     let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
     let page = page_size().max(16384);
-    let Some(pool) = pool(9501, 8) else { return };
-    // 128x128 RGBA8, linear: 64 KiB, its rows 32 at a time a 16 KiB page.
-    let res = crate::resource::test_texture_at(pool.va(0), (128, 128), 1, 28, Swizzle::LINEAR.0, 0);
+    let mem = Alias::new(8 * page).unwrap();
+    // 128x128 RGBA8, linear: 64 KiB, its rows 32 at a time a 16 KiB page. Keeping this mapping
+    // outside PoolTable exercises page-level `NO_ACCESS` -> `READ_WRITE` fault-checked reads
+    // even with `BAREMETAL_PLAIN_READS=1`.
+    let res = crate::resource::test_texture_at(mem.alias as u64, (128, 128), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
-    with_title(|_| pool.write(0, &vec![0xABu8; info.size])).unwrap();
-    let hole = pool.va(page) as *mut u8;
-    // SAFETY: a page of this test's pool; protected and opened again only here.
+    let init = vec![0xABu8; info.size];
+    with_title(|_| {
+        // SAFETY: `mem.alias` covers `8 * page >= info.size` bytes and is currently `READ_WRITE`.
+        unsafe { std::ptr::copy_nonoverlapping(init.as_ptr(), mem.alias, info.size) };
+    });
+    // SAFETY: a page of this test's alias; protected and opened again only here.
+    let hole = unsafe { mem.alias.add(page) };
+    // SAFETY: `hole` is one aligned page inside `mem.alias`.
     unsafe { protect(hole, page, Protect::NO_ACCESS).unwrap() };
     let texel = || read_mip(key, 0, 128, 128)[page + 4];
     with_title(|t| {
@@ -1084,6 +1094,11 @@ fn a_page_that_becomes_readable_after_the_upload_is_uploaded() {
         std::thread::sleep(std::time::Duration::from_millis(5));
         texel() == 0xAB
     });
+    with_title(|t| {
+        t.host.release_resource(key);
+        t.texture_released(key);
+    });
+    drop(mem);
     assert!(filled, "the page read zeros after it became readable");
 }
 
@@ -1859,7 +1874,7 @@ fn a_table_running_into_an_unreadable_page_is_noted_without_a_fault() {
     let info = PoolInfo { id: 9133, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    let pool = Pool { mem };
+    let pool = Pool { mem, release: Some((t.host.memory(), info)) };
     t.set_texture_back(true);
     let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 28, Swizzle::LINEAR.0, 4);
     let info = crate::resource::texture_info(res).unwrap();
@@ -1925,7 +1940,7 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     let pool_info = PoolInfo { id: 9131, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&pool_info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &pool_info, 0);
-    let pool = Pool { mem };
+    let pool = Pool { mem, release: Some((t.host.memory(), pool_info.clone())) };
     for (n, (swizzle, width, format)) in [
         (Swizzle::LINEAR, W, 28),
         (Swizzle::SW_4KB_S, W, 28),
@@ -2056,7 +2071,7 @@ fn a_texture_compute_writes_stays_on_the_gpu_with_copy_back_off() {
     let info = PoolInfo { id: 9132, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    let pool = Pool { mem };
+    let pool = Pool { mem, release: Some((t.host.memory(), info)) };
     t.set_texture_back(false);
     let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 28, Swizzle::LINEAR.0, 4);
     let info = crate::resource::texture_info(res).unwrap();
@@ -3643,7 +3658,8 @@ fn budget_title() -> Option<(Title<baremetal_metal::metal::Metal>, Pool)> {
     let info = PoolInfo { id: 9141, base: mem.primary as usize, len: mem.len, memory_entry: None };
     t.host.memory().pool_created(&info);
     t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-    Some((t, Pool { mem }))
+    let pools = t.host.memory();
+    Some((t, Pool { mem, release: Some((pools, info)) }))
 }
 
 fn budget_texture(t: &mut Title<baremetal_metal::metal::Metal>, pool: &Pool, at: usize, flags: u32, byte: u8) -> usize {
@@ -4533,10 +4549,19 @@ fn the_ensure_memo_answers_an_unchanged_entry_and_gives_way_to_each_change() {
     assert_eq!(heap.shows_at(0), Some(key));
     assert_eq!(t.host.entry_mirror_status(&heap, 0, Some(key)).1, "mir=ok");
     assert_eq!(hits(&mut t), 1);
+    // Epoch-based invalidation: advancing sync_serial does not cause periodic refresh churn.
     t.sync_serial += 16;
-    assert_eq!(hits(&mut t), 0, "16 submissions on");
+    assert_eq!(hits(&mut t), 1, "unchanged across 16 submissions: no periodic churn");
+    t.sync_serial += 100;
+    assert_eq!(hits(&mut t), 1, "unchanged across 100 more submissions");
+    // Evicting the texture bumps resources_epoch and invalidates the inline memo immediately.
+    let info = t.info_of(key).unwrap().clone();
+    t.host.evict_texture(key);
+    t.texture_released(key);
+    t.pending.insert(key, info);
+    assert_eq!(hits(&mut t), 0, "evicted texture invalidates memo and is revived");
+    assert_eq!(heap.shows_at(0), Some(key));
     assert!(t.heap_read_lately(key));
-    assert_eq!(hits(&mut t), 1);
     drop(views);
 }
 
@@ -4599,7 +4624,13 @@ fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
     assert_eq!(scanned_at(&t), at_first, "not scanned again");
     t.sync_serial += 63;
     assert_eq!(scan_once(&mut t), [3]);
-    assert_ne!(scanned_at(&t), at_first, "scanned again once 64 submissions old");
+    assert_eq!(scanned_at(&t), at_first, "unchanged pool_gen and segment stays cached past 64 submissions");
+    // Changing `pool_gen` invalidates held-segment scans immediately.
+    let extra_info = PoolInfo { id: 9199, base: pool.mem.primary as usize, len: 4096, memory_entry: None };
+    t.host.memory().pool_created(&extra_info);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [3]);
+    assert_ne!(scanned_at(&t), at_first, "pool_gen bump invalidates held segment");
     // A rewrite of the constant buffer the segment reads is noticed: rescanned, new index found.
     let at_second = scanned_at(&t);
     t.sync_serial += 1;
@@ -5565,4 +5596,832 @@ fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
     assert!(!t.upload_in_flight);
     assert_eq!(t.uploads_of(k1), 1);
     assert_eq!(t.uploads_of(k2), 1);
+}
+
+/// End-to-end differential test: bucketed `refresh_pool_aliases()` produces the exact same
+/// `pool_origin`, `at_pool`, and `copies_of` alias state as a linear-scan oracle across pool
+/// remaps, unmaps, and cross-VA pool-aliased sharers.
+#[test]
+fn bucketed_refresh_pool_aliases_matches_linear_oracle() {
+    use crate::native::memory::PoolObserver;
+
+    let Some(mut t) = baremetal_metal::metal::Metal::new().ok().map(|m| Title::new(m, Default::default())) else {
+        return;
+    };
+    let page = page_size().max(16384);
+    let mem = Alias::new(16 * page).unwrap();
+    let pool_info = PoolInfo { id: 9221, base: mem.primary as usize, len: mem.len, memory_entry: None };
+    let pools = t.host.memory();
+    pools.pool_created(&pool_info);
+
+    // Map two distinct VA aliases pointing to the same physical pool offset 0, plus an unrelated
+    // texture in a distant bucket (24 MiB away).
+    let va_a = mem.alias as usize;
+    let va_b = va_a + (8 << 20);
+    let va_far = va_a + (24 << 20);
+    pools.mapped(va_a, 4 * page, &pool_info, 0);
+    pools.mapped(va_b, 4 * page, &pool_info, 0);
+    pools.mapped(va_far, 4 * page, &pool_info, 4 * page);
+
+    let make_tex = |t: &mut Title<baremetal_metal::metal::Metal>, va: usize| -> usize {
+        let res = crate::resource::test_texture_at(va as u64, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let info = crate::resource::texture_info(res).unwrap();
+        let key = res as usize;
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        key
+    };
+
+    let owner = make_tex(&mut t, va_a);
+    let sharer = make_tex(&mut t, va_b);
+    let far = make_tex(&mut t, va_far);
+    assert!(t.copies_of.contains_key(&sharer), "cross-VA alias shares owner texture");
+    assert_eq!(t.copies_of[&sharer].0, owner);
+    assert!(t.textures.contains_key(&far));
+
+    // Unmap an unrelated range far away: neither owner nor sharer should break.
+    pools.mapped(va_a + (64 << 20), page, &pool_info, 8 * page);
+    t.refresh_pool_aliases();
+    assert!(t.copies_of.contains_key(&sharer), "unrelated remap preserves share");
+    assert!(t.textures.contains_key(&far));
+
+    // Remap `va_b` to a different physical offset (8 * page): bucketed refresh must detect that
+    // `sharer` no longer aliases `owner` and realize `sharer` with its own texture.
+    pools.unmapped(va_b, 4 * page);
+    pools.mapped(va_b, 4 * page, &pool_info, 8 * page);
+    t.refresh_pool_aliases();
+    assert!(!t.copies_of.contains_key(&sharer), "remapped sharer splits from owner");
+    assert!(t.textures.contains_key(&sharer), "split sharer realized on its own");
+    assert_eq!(t.info_of(far).unwrap().memory as usize, va_far);
+
+    // Re-verify invariants against a linear scan over `textures` and `at_pool`.
+    for &k in t.textures.keys() {
+        let info = t.info_of(k).unwrap();
+        let expected_origin = pools
+            .pool_ranges(info.memory as u64, info.size as u64)
+            .first()
+            .filter(|&&(_, _, len)| len as usize == info.size)
+            .map(|&(id, off, _)| (id, off));
+        assert!(
+            expected_origin.is_none_or(|o| t.at_pool.get(&o).is_some_and(|v| v.contains(&k))),
+            "at_pool missing live owner {k:#x}"
+        );
+    }
+    drop(mem);
+}
+
+/// Differential test comparing `ensure_sources_with_fast(..., FastMode::On)` (inline epoch +
+/// mirrored_gen memo) against `FastMode::Off` across record rewrites, replacements, evictions,
+/// manual mirror removal, and advancing `sync_serial`.
+#[test]
+fn epoch_memo_invalidation_matches_full_ensure_across_mutations() {
+    use super::super::textures::bake::{FastMode, Work};
+
+    let Some((mut t_fast, pool_f)) = budget_title() else { return };
+    let Some((mut t_ref, pool_r)) = budget_title() else { return };
+
+    let key_f = budget_placed(&mut t_fast, &pool_f, 0, 32, 0x33);
+    let key_r = budget_placed(&mut t_ref, &pool_r, 0, 32, 0x33);
+    let views_f = vec![0u32; 32];
+    let views_r = vec![0u32; 32];
+    let at_f = views_f.as_ptr() as u64;
+    let at_r = views_r.as_ptr() as u64;
+    let heap_f = t_fast.host.heap(HeapKind::Resource, at_f, 4).unwrap();
+    let heap_r = t_ref.host.heap(HeapKind::Resource, at_r, 4).unwrap();
+
+    let res_f = crate::resource::test_texture_at(pool_f.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_f = crate::resource::texture_desc(res_f).unwrap();
+    assert_eq!(placed_srv(pool_f.va(0), &words_f, at_f), key_f);
+    assert!(t_fast.host.mirror(at_f).unwrap());
+    t_fast.sync_textures();
+
+    let res_r = crate::resource::test_texture_at(pool_r.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_r = crate::resource::texture_desc(res_r).unwrap();
+    assert_eq!(placed_srv(pool_r.va(0), &words_r, at_r), key_r);
+    assert!(t_ref.host.mirror(at_r).unwrap());
+    t_ref.sync_textures();
+
+    // 1. Prime + steady-state hits across 200 submissions (zero periodic churn).
+    let s1_f = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    let s1_r = t_ref.ensure_sources_with_fast(&heap_r, &[0], "diff", 1, Work::Draws, None, FastMode::Off);
+    assert_eq!(s1_f.textures, s1_r.textures);
+    assert_eq!(s1_f.memo_hits, 0);
+
+    for _ in 0..200 {
+        t_fast.sync_serial += 1;
+        let sf = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+        assert_eq!(sf.textures, 1);
+        assert_eq!(sf.memo_hits, 1, "stays cached without periodic refresh churn");
+    }
+
+    // 2. Replace texture at key -> resources_epoch bumps -> fast path must miss & re-mirror.
+    let rep_f = t_fast.host.texture(&t_fast.info_of(key_f).unwrap().desc().unwrap()).unwrap();
+    t_fast.host.register_texture(key_f, &rep_f);
+    let rep_r = t_ref.host.texture(&t_ref.info_of(key_r).unwrap().desc().unwrap()).unwrap();
+    t_ref.host.register_texture(key_r, &rep_r);
+    let s2_f = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    let s2_r = t_ref.ensure_sources_with_fast(&heap_r, &[0], "diff", 1, Work::Draws, None, FastMode::Off);
+    assert_eq!((s2_f.textures, s2_f.made, s2_f.still_null), (s2_r.textures, s2_r.made, s2_r.still_null));
+    assert_eq!(s2_f.memo_hits, 0, "replacement invalidates inline memo");
+
+    // 3. In-place ABA overwrite T1 (R1) -> T2 (R2, mirrored) -> T1 (R1, unmirrored):
+    // `images.of.len()` and `mirrored.len()` do NOT shrink and `resources_epoch` does NOT bump,
+    // yet `ensure_dense` MUST detect the stale mirror and re-mirror T1.
+    let key_t2 = budget_placed(&mut t_fast, &pool_f, 0x4000, 32, 0x77);
+    let res_t2 = crate::resource::test_texture_at(pool_f.va(0x4000), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words_t2 = crate::resource::texture_desc(res_t2).unwrap();
+    t_fast.sync_textures();
+    // Re-prime slot 0 with T1 at the current resources_epoch after creating T2.
+    let _ = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    let s3_hit = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s3_hit.memo_hits, 1);
+    let rec_t1 = t_fast.host.entry_record(&heap_f, 0);
+    // Overwrite slot 0 in place with T2 and mirror it (lengths of images.of and mirrored stay identical).
+    assert_eq!(placed_srv(pool_f.va(0x4000), &words_t2, at_f), key_t2);
+    assert!(t_fast.host.mirror(at_f).unwrap());
+    assert_eq!(heap_f.shows_at(0), Some(key_t2));
+    // Now copy the exact original R1 bytes back into slot 0 without calling mirror().
+    // SAFETY: `at_f` is the live slot 0 of `views_f`.
+    unsafe { (at_f as *mut [u8; 12]).write_volatile(rec_t1) };
+    assert_eq!(t_fast.host.entry_record(&heap_f, 0), rec_t1);
+    let s3_aba = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s3_aba.memo_hits, 0, "ABA T1->T2(mirrored)->T1(unmirrored) must not hit stale memo");
+    assert_eq!(s3_aba.made, 1, "stale GPU descriptor pointing at T2 must be re-mirrored to T1");
+    assert_eq!(heap_f.shows_at(0), Some(key_f));
+    assert_eq!(t_fast.host.entry_mirror_status(&heap_f, 0, Some(key_f)).1, "mir=ok");
+
+    // 4. Clearing heap.mirrored directly also invalidates the dense slot cleanly.
+    let s4_hit = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s4_hit.memo_hits, 1);
+    heap_f.mirrored.borrow_mut().remove(&0);
+    let s4_after = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s4_after.memo_hits, 0, "mirrored removal invalidates dense memo");
+    assert_eq!(s4_after.textures, 1);
+    assert_eq!(t_fast.host.entry_mirror_status(&heap_f, 0, Some(key_f)).1, "mir=ok");
+
+    // 5. Eviction invalidates inline memo and revives the texture cleanly.
+    let info_f = t_fast.info_of(key_f).unwrap().clone();
+    t_fast.host.evict_texture(key_f);
+    t_fast.texture_released(key_f);
+    t_fast.pending.insert(key_f, info_f);
+    let s5_f = t_fast.ensure_sources_with_fast(&heap_f, &[0], "diff", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s5_f.memo_hits, 0);
+    assert_eq!(s5_f.made, 1);
+    assert_eq!(heap_f.shows_at(0), Some(key_f));
+
+    drop((views_f, views_r));
+}
+
+#[test]
+fn keep_to_budget_evicts_lru_order_and_respects_once_per_frame_gate() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let k1 = budget_texture(&mut t, &pool, 0, 0, 0x11);
+    let k2 = budget_texture(&mut t, &pool, 0x4000, 0, 0x22);
+    let k3 = budget_texture(&mut t, &pool, 0x8000, 0, 0x33);
+    t.sync_textures();
+    let one_bytes = t.textures[&k1].host_bytes;
+    // Touch k1 so LRU order is [k2, k3, k1].
+    t.budget.serial += 1;
+    let _ = t.texture_of(k1);
+    // Budget allows ~2 textures so low-water eviction drops only k2 (the oldest).
+    t.set_texture_budget(one_bytes * 2 + one_bytes / 2);
+    t.keep_to_budget();
+    assert!(!t.host.knows(k2), "oldest texture k2 evicted first");
+    assert!(t.host.knows(k1), "recently touched k1 kept");
+    assert!(t.host.knows(k3), "newer k3 kept");
+
+    // Once-per-frame gate: once frames advance (`frame > frame_base`), repeated
+    // `keep_to_budget_for_frame()` calls within the same frame do not run another eviction sweep,
+    // even after `RECHECK` submissions, until the frame counter advances.
+    let f_next = t.budget.frame_base + 1;
+    t.budget.last_budget_frame = f_next;
+    t.set_texture_budget(1);
+    for _ in 0..=crate::native::textures::RECHECK {
+        t.keep_to_budget_for_frame(f_next);
+    }
+    assert!(t.host.knows(k1) && t.host.knows(k3), "skipped second eviction in same frame");
+    // Advancing the frame allows the next check to evict.
+    t.keep_to_budget_for_frame(f_next + 1);
+    assert!(!t.host.knows(k3), "oldest remaining texture k3 evicted on next frame");
+}
+
+#[test]
+fn bindless_hints_discover_same_textures_as_list_walk() {
+    use super::super::textures::bake::{BindlessHints, HeapDrawScan, Work};
+    use crate::native::list::{Binding, NativeList, View as ListView};
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::rc::Rc;
+
+    let Some((t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 16 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 16).unwrap();
+    let mut cb = [0u8; 64];
+    cb[..4].copy_from_slice(&5u32.to_le_bytes());
+    cb[4..8].copy_from_slice(&9u32.to_le_bytes());
+    pool.write(0xc000, &cb);
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "hints_test".into(),
+        heap: true,
+        views: vec![(0, ListView::Cbv)],
+        ..Default::default()
+    })));
+    list.set_graphics_root_view(0, pool.va(0xc000));
+    list.set_graphics_root_constants(1, &[12]);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    let mut via_list = HeapDrawScan::new_fast(t.host.memory(), true);
+    via_list.visit_native_list(&t, &list);
+
+    let mut hints = BindlessHints::default();
+    hints.push_cbv(&heap, pool.va(0xc000), 64, Work::Draws);
+    hints.push_cbv(&heap, pool.va(0xc000), 64, Work::Draws); // duplicate deduplicated
+    hints.push_index(&heap, 12, Work::Draws);
+    let mut via_hints = HeapDrawScan::new_fast(t.host.memory(), true);
+    via_hints.visit_hints(&t, &hints);
+
+    assert_eq!(via_hints.found_sorted_by_work(), via_list.found_sorted_by_work());
+    drop(views);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bake_discovers_bindless_indices_through_direct_guest_views() {
+    use super::super::textures::bake::{BindlessHints, FastMode, HeapDrawScan, HeldHashMode, Work};
+    use crate::descriptor::{View, is_direct_guest_record, try_record_direct_guest_in};
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem};
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let mut views = vec![0u32; 16 * 8];
+    let at = views.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 16).unwrap();
+
+    // Pick 64 KiB-aligned offsets inside the 256 KiB pool so `single_pool_guest_resident`
+    // confirms full 64 KiB page residency.
+    let base_va = pool.va(0);
+    let align_off = (((base_va + 0xffff) & !0xffff) - base_va) as usize;
+    let cb1_off = align_off;
+    let sb_off = align_off + 0x4000;
+    let cb2_off = align_off + 0x8000;
+
+    // Populate a CBV at cb1_off (index 5) and a raw buffer SRV at sb_off (index 11),
+    // plus an alternate CBV at cb2_off (index 14) for in-place HeldDeps invalidation.
+    let mut cb1 = [0u8; 256];
+    cb1[..4].copy_from_slice(&5u32.to_le_bytes());
+    pool.write(cb1_off, &cb1);
+
+    let mut sb = [0u8; 256];
+    sb[..4].copy_from_slice(&11u32.to_le_bytes());
+    pool.write(sb_off, &sb);
+
+    let mut cb2 = [0u8; 256];
+    cb2[..4].copy_from_slice(&14u32.to_le_bytes());
+    pool.write(cb2_off, &cb2);
+
+    let pools = t.host.memory();
+    let cbv_view = View::Constant(pool.va(cb1_off), 256);
+    assert!(
+        try_record_direct_guest_in(at, &cbv_view, &pools),
+        "single-pool CBV must take direct-guest fast path"
+    );
+    let mut placed_res = [0u32; 14];
+    placed_res[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+    placed_res[4] = 256; // width
+    let mut placed_srv = [0u32; 16];
+    placed_srv[0] = 39; // DXGI_FORMAT_R32_TYPELESS (raw buffer)
+    placed_srv[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+    placed_srv[6] = 64; // NumElements (64 * 4 = 256 bytes)
+    placed_srv[7] = 0; // StructureByteStride
+    placed_srv[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW
+    let sb_va = pool.va(sb_off);
+    placed_srv[10] = sb_va as u32;
+    placed_srv[11] = (sb_va >> 32) as u32;
+    let sbuf_view = View::Placed(false, placed_res, placed_srv);
+    assert!(
+        try_record_direct_guest_in(at + 32, &sbuf_view, &pools),
+        "single-pool raw buffer SRV must take direct-guest fast path"
+    );
+
+    let rec0: [u8; 12] = unsafe { *(at as *const [u8; 12]) };
+    let rec1: [u8; 12] = unsafe { *((at + 32) as *const [u8; 12]) };
+    assert!(is_direct_guest_record(&rec0));
+    assert!(is_direct_guest_record(&rec1));
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "direct_guest_test".into(),
+        heap: true,
+        table_entries: vec![(0, 2)],
+        ps_heap_access: Some(StageHeapAccess {
+            bounded: vec![StageHeapElem::Table { slot: 0, offset: 1, writes: false }],
+            unbounded: false,
+            unbounded_writes: false,
+        }),
+        ..Default::default()
+    })));
+    list.set_graphics_root_table(0, &heap, 0);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    // Both fast and non-fast scans must discover both index 5 (CBV) and index 11 (sbuf).
+    let mut fast_scan = HeapDrawScan::new_fast(t.host.memory(), true);
+    fast_scan.visit_native_list(&t, &list);
+    let mut slow_scan = HeapDrawScan::new_fast(t.host.memory(), false);
+    slow_scan.visit_native_list(&t, &list);
+    let expected = [vec![(at, vec![5, 11])], vec![]];
+    assert_eq!(fast_scan.found_sorted_by_work(), expected, "fast scan direct-guest discovery");
+    assert_eq!(slow_scan.found_sorted_by_work(), expected, "non-fast scan direct-guest discovery");
+
+    // Pre-deduplicated BindlessHints table scan must also decode direct-guest views.
+    let mut hints = BindlessHints::default();
+    hints.push_table_range(&heap, &heap, 0, 2, Work::Draws);
+    let mut hint_scan = HeapDrawScan::new_fast(t.host.memory(), true);
+    hint_scan.visit_hints(&t, &hints);
+    assert_eq!(hint_scan.found_sorted_by_work(), expected, "hints scan direct-guest discovery");
+
+    // ensure_sources_with_fast classifies direct-guest buffer slots as non-texture cleanly.
+    let s_on = t.ensure_sources_with_fast(&heap, &[0, 1], "direct_guest", 1, Work::Draws, Some(false), FastMode::On);
+    assert_eq!(s_on.textures, 0);
+    let s_verify = t.ensure_sources_with_fast(&heap, &[0, 1], "direct_guest", 1, Work::Draws, Some(false), FastMode::Verify);
+    assert_eq!(s_verify.textures, 0);
+
+    // HeldDeps must detect an in-place overwrite of a direct-guest slot (bytes 0..8 stay at the
+    // same sentinel `[VIEW_TAG, u32::MAX]`).
+    let (bufs, deps) = t.fresh_found_for_tests(&list, HeldHashMode::Fast);
+    assert!(t.held_unchanged_for_tests(&bufs, &deps), "deps valid before direct-guest slot rewrite");
+    let cbv2_view = View::Constant(pool.va(cb2_off), 256);
+    assert!(try_record_direct_guest_in(at, &cbv2_view, &pools));
+    assert!(!t.held_unchanged_for_tests(&bufs, &deps), "in-place direct-guest rewrite must invalidate HeldDeps");
+
+    let mut after_scan = HeapDrawScan::new_fast(t.host.memory(), true);
+    after_scan.visit_native_list(&t, &list);
+    assert_eq!(after_scan.found_sorted_by_work(), [vec![(at, vec![11, 14])], vec![]]);
+
+    drop(views);
+}
+
+#[test]
+fn build_detile_plan_matches_layout_detile_bit_for_bit() {
+    use super::super::textures::{build_detile_plan, eval_detile_offset};
+    use baremetal_formats::texture::{Desc, Dimension, Layout, PipeConfig, Swizzle};
+
+    let cases: &[(u32, u32, u32, u32, u32, u32, u32, Swizzle, PipeConfig, u32, usize)] = &[
+        // (w, h, array, mips, elem_bytes, block, dxgi_fmt, swizzle, pipe_cfg, pipe_bank, skip)
+        (256, 192, 1, 5, 1, 1, 61, Swizzle(25), PipeConfig::SERIES_X, 0x3A, 0),
+        (130, 75, 2, 4, 2, 1, 54, Swizzle(26), PipeConfig::SERIES_S, 0x15, 0),
+        (128, 96, 1, 3, 2, 1, 115, Swizzle(25), PipeConfig::SERIES_X, 0x0C, 0),
+        (256, 256, 1, 6, 4, 1, 28, Swizzle(24), PipeConfig::SERIES_X, 0x7E, 0),
+        (128, 128, 2, 5, 4, 1, 28, Swizzle(9), PipeConfig::SERIES_X, 0x00, 1),
+        (96, 80, 2, 4, 8, 1, 16, Swizzle(25), PipeConfig::SERIES_S, 0x22, 0),
+        (64, 48, 2, 4, 16, 1, 2, Swizzle(26), PipeConfig::SERIES_X, 0x4B, 0),
+        // Thin skinny texture with mip tail beyond mip 0 width
+        (32, 1024, 1, 8, 4, 1, 28, Swizzle(25), PipeConfig::SERIES_X, 0x19, 0),
+        // 4KB XOR mode
+        (128, 128, 1, 4, 4, 1, 28, Swizzle(21), PipeConfig::SERIES_X, 0x07, 0),
+        // BC1 (8B), BC4 (8B), BC5 (16B), BC7 (16B) with full mip chains down to 1x1
+        (256, 256, 1, 9, 8, 4, 71, Swizzle(25), PipeConfig::SERIES_X, 0x42, 0),
+        (256, 128, 2, 7, 8, 4, 80, Swizzle(26), PipeConfig::SERIES_S, 0x11, 0),
+        (128, 96, 1, 7, 16, 4, 83, Swizzle(25), PipeConfig::SERIES_X, 0x28, 0),
+        (256, 256, 2, 9, 16, 4, 98, Swizzle(25), PipeConfig::SERIES_X, 0x5D, 1),
+    ];
+
+    for &(w, h, array, mips, elem_bytes, block, fmt, swizzle, cfg, pipe_bank, skip) in cases {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: array,
+            mips,
+            element_bytes: elem_bytes,
+            block,
+            samples: 1,
+            swizzle,
+        };
+        let layout = Layout::new_for(&desc, cfg)
+            .expect("valid layout")
+            .with_pipe_bank_xor(pipe_bank, cfg);
+        let tiled_len = layout.size as usize;
+        let mut tiled = vec![0u8; tiled_len];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7) ^ 0x5A) & 0xff) as u8;
+        }
+
+        let (plan, mask) = build_detile_plan(
+            &layout,
+            Dimension::Tex2d,
+            fmt,
+            tiled_len,
+            u32::MAX,
+            skip,
+            true,
+            |s, e| tiled[s..e].iter().all(|&b| b == 0),
+        )
+        .unwrap_or_else(|| panic!("expected DetilePlan for {w}x{h}x{array} mips={mips} bpe={elem_bytes} swz={swizzle:?}"));
+
+        assert_eq!(plan.rotate_b4g4r4a4, fmt == 115);
+        assert_eq!(plan.mips.len(), (mips as usize - skip) * array as usize);
+        for m in skip as u32..mips {
+            assert_ne!(mask & (1u32 << m), 0);
+        }
+
+        // Verify plan detiles bit-exact against Layout::detile for every element of every mip/slice.
+        let bpe = elem_bytes as usize;
+        for dm in &plan.mips {
+            let src_mip = (dm.host_mip + skip) as u32;
+            let row = dm.elem_w as usize * bpe;
+            let slice_pitch = row * dm.elem_h as usize;
+            let mut ref_lin = vec![0u8; slice_pitch];
+            layout
+                .detile(&tiled, src_mip, dm.host_slice as u32, &mut ref_lin, row, slice_pitch)
+                .expect("reference detile");
+            if fmt == 115 {
+                for chunk in ref_lin.chunks_exact_mut(2) {
+                    let r = u16::from_le_bytes([chunk[0], chunk[1]]).rotate_left(4);
+                    chunk.copy_from_slice(&r.to_le_bytes());
+                }
+            }
+            let mut plan_lin = vec![0u8; slice_pitch];
+            for y in 0..dm.elem_h {
+                for x in 0..dm.elem_w {
+                    let src_off = eval_detile_offset(&plan, dm, x, y) as usize;
+                    let dst_off = y as usize * row + x as usize * bpe;
+                    plan_lin[dst_off..dst_off + bpe].copy_from_slice(&tiled[src_off..src_off + bpe]);
+                    if plan.rotate_b4g4r4a4 {
+                        let r = u16::from_le_bytes([plan_lin[dst_off], plan_lin[dst_off + 1]]).rotate_left(4);
+                        plan_lin[dst_off..dst_off + 2].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+            }
+            assert_eq!(
+                plan_lin, ref_lin,
+                "plan vs Layout::detile mismatch for {w}x{h} bpe={elem_bytes} swz={swizzle:?} mip={src_mip} slice={}",
+                dm.host_slice
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
+    use super::super::textures::eval_detile_offset;
+    use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
+    use baremetal_backend::resources::{
+        BufferEntry, DetilePlan, Format, GraphicsBackend, HeapKind, PassSubmission, PresentBackend,
+        RenderPipelineDesc, ResourceBackend, SamplerDesc, SubmitFailure, TextureDesc, ViewDesc,
+    };
+    use baremetal_formats::texture::{Desc, Dimension, Layout, PipeConfig, Swizzle};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    #[derive(Clone)]
+    struct MockBuf {
+        base: usize,
+        len: usize,
+    }
+
+    struct MockDetileBackend {
+        allow_detile: Cell<bool>,
+        detile_calls: Cell<usize>,
+        cpu_uploads: Cell<usize>,
+        host_buf_allocs: Cell<usize>,
+        next_tex: Cell<usize>,
+        tex_data: RefCell<HashMap<(usize, usize, usize), Vec<u8>>>,
+    }
+
+    impl MockDetileBackend {
+        fn new(allow_detile: bool) -> Self {
+            Self {
+                allow_detile: Cell::new(allow_detile),
+                detile_calls: Cell::new(0),
+                cpu_uploads: Cell::new(0),
+                host_buf_allocs: Cell::new(0),
+                next_tex: Cell::new(1),
+                tex_data: RefCell::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl ComputeBackend for MockDetileBackend {
+        type Buffer = MockBuf;
+        type Queue = ();
+        type Heap = ();
+        type Pipeline = ();
+        type Fence = Cell<u64>;
+
+        fn create_queue(&self) -> Result<(), String> { Ok(()) }
+        fn create_fence(&self, v: u64) -> Result<Self::Fence, String> { Ok(Cell::new(v)) }
+        fn wrap_title_memory(&self, base: *mut u8, len: usize) -> Result<Self::Buffer, String> {
+            Ok(MockBuf { base: base as usize, len })
+        }
+        fn host_buffer(&self, len: usize) -> Result<(Self::Buffer, *mut u8), String> {
+            self.host_buf_allocs.set(self.host_buf_allocs.get() + 1);
+            let mut b = vec![0u8; len].into_boxed_slice();
+            let ptr = b.as_mut_ptr();
+            std::mem::forget(b);
+            Ok((MockBuf { base: ptr as usize, len }, ptr))
+        }
+        fn gpu_address(&self, _: &Self::Buffer, p: *const u8) -> u64 { p as u64 }
+        fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> { Ok(()) }
+        fn create_compute_pipeline_with(&self, _: &[u8], _: &RootLayout) -> Result<(), String> { Ok(()) }
+        fn submit(&self, _: &(), _: &Submission<'_, Self>) -> Result<(), String> { Ok(()) }
+        fn signal(&self, f: &Self::Fence, v: u64) { f.set(v); }
+        fn completed(&self, f: &Self::Fence) -> u64 { f.get() }
+        fn wait(&self, f: &Self::Fence, v: u64, _: u64) -> bool { f.get() >= v }
+    }
+
+    impl ResourceBackend for MockDetileBackend {
+        type Texture = usize;
+        type Sampler = ();
+
+        fn create_heap(&self, _: HeapKind, _: usize) -> Result<(), String> { Ok(()) }
+        fn heap_address(&self, _: &(), _: usize) -> u64 { 0 }
+        fn write_buffer(&self, _: &(), _: usize, _: &Self::Buffer, _: *const u8, _: u32) {}
+        fn write_texture(&self, _: &(), _: usize, _: &usize, _: f32) {}
+        fn write_sampler(&self, _: &(), _: usize, _: &(), _: f32) {}
+        fn clear_entry(&self, _: &(), _: usize) {}
+        fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
+            let id = self.next_tex.get();
+            self.next_tex.set(id + 1);
+            Ok(id)
+        }
+        fn create_texture_view(&self, t: &usize, _: &ViewDesc) -> Result<usize, String> { Ok(*t) }
+        fn create_texture_over_memory(
+            &self,
+            _: &Self::Buffer,
+            _: *const u8,
+            desc: &TextureDesc,
+            _: usize,
+        ) -> Result<usize, String> {
+            self.create_texture(desc)
+        }
+        fn linear_alignment(&self, _: Format) -> usize { 256 }
+        fn upload_texture(&self, tex: &usize, mip: usize, slice: usize, data: &[u8], _: usize, _: usize) {
+            self.cpu_uploads.set(self.cpu_uploads.get() + 1);
+            self.tex_data.borrow_mut().insert((*tex, mip, slice), data.to_vec());
+        }
+        const UPLOAD_TEXTURE_ROWS: bool = true;
+        fn upload_texture_rows(
+            &self,
+            _: &usize,
+            _: (usize, usize),
+            _: std::ops::Range<usize>,
+            _: &[u8],
+            _: usize,
+        ) {
+            self.cpu_uploads.set(self.cpu_uploads.get() + 1);
+        }
+        const DETILE_FROM_POOL: bool = true;
+        fn detile_from_pool(
+            &self,
+            buffer: &Self::Buffer,
+            title: *const u8,
+            tex: &usize,
+            plan: &DetilePlan,
+        ) -> bool {
+            self.detile_calls.set(self.detile_calls.get() + 1);
+            if !self.allow_detile.get() {
+                return false;
+            }
+            let off = (title as usize).checked_sub(buffer.base).expect("title inside pool buffer");
+            assert!(off + plan.tiled_size <= buffer.len);
+            let src = unsafe { std::slice::from_raw_parts(title, plan.tiled_size) };
+            let bpe = plan.element_bytes as usize;
+            for dm in &plan.mips {
+                let row = dm.elem_w as usize * bpe;
+                let mut out = vec![0u8; row * dm.elem_h as usize];
+                for y in 0..dm.elem_h {
+                    for x in 0..dm.elem_w {
+                        let s = eval_detile_offset(plan, dm, x, y) as usize;
+                        let d = y as usize * row + x as usize * bpe;
+                        out[d..d + bpe].copy_from_slice(&src[s..s + bpe]);
+                    }
+                }
+                self.tex_data.borrow_mut().insert((*tex, dm.host_mip, dm.host_slice), out);
+            }
+            true
+        }
+        fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {}
+        fn create_sampler(&self, _: &SamplerDesc) -> Result<(), String> { Ok(()) }
+        fn write_buffer_batch(&self, _: &(), _: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {}
+    }
+
+    impl GraphicsBackend for MockDetileBackend {
+        type RenderPipeline = ();
+        fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> { Ok(()) }
+        fn submit_passes(&self, _: &(), _: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> { Ok(()) }
+    }
+
+    impl PresentBackend for MockDetileBackend {
+        type Surface = ();
+        fn create_surface(&self, _: *mut std::ffi::c_void) -> Result<(), String> { Ok(()) }
+        fn present(&self, _: &(), _: &(), _: &[&usize]) -> Result<(), String> { Ok(()) }
+    }
+
+    impl crate::native::host::DescriptorBackend for MockDetileBackend {
+        type Descriptor = ();
+        fn capture_descriptor(&self, _: &(), _: usize) {}
+        fn write_descriptor(&self, _: &(), _: usize, _: &()) {}
+    }
+
+    let backend = MockDetileBackend::new(true);
+    let mut title = Title::new(backend, Default::default());
+    let pools = title.host.memory();
+
+    // Map a 1 MiB persistent pool directly over a host allocation (va == host address so
+    // CPU fallback `read_into` / `safe_read` reads the exact same bytes).
+    let mut backing = vec![0u8; 1 << 20];
+    let pool_base = backing.as_ptr() as usize;
+    let pool_info = PoolInfo { id: 9201, base: pool_base, len: backing.len(), memory_entry: None };
+    pools.pool_created(&pool_info);
+    pools.mapped(pool_base, backing.len(), &pool_info, 0);
+
+    let make_info = |offset: usize, w: u32, h: u32, swizzle: Swizzle| -> crate::native::textures::TextureInfo {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle,
+        };
+        let layout = Layout::new_for(&desc, PipeConfig::SERIES_X).expect("layout");
+        crate::native::textures::TextureInfo {
+            memory: (pool_base + offset) as *const u8,
+            size: layout.size as usize,
+            width: w,
+            height: h,
+            depth_or_layers: 1,
+            format: 28, // R8G8B8A8_UNORM
+            dimension: Dimension::Tex2d,
+            flags: 0,
+            layout,
+        }
+    };
+
+    // 1. Persistent pool texture >= 16 KiB (128x128 RGBA8 = 64 KiB, SW_64KB_S_X) -> GPU detile path.
+    let big_off = 0usize;
+    let big_info = make_info(big_off, 128, 128, Swizzle(25));
+    assert!(big_info.size >= 16 * 1024);
+    for (i, b) in backing[big_off..big_off + big_info.size].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37) ^ (i >> 5) ^ 0xA3) & 0xff) as u8;
+    }
+    let big_key = 0x1001usize;
+    title.texture_created(big_key, big_info.clone());
+    title.realize(big_key);
+    title.sync_textures();
+    assert_eq!(title.host.backend.detile_calls.get(), 1, "big persistent pool texture uses GPU detile");
+    assert_eq!(title.host.backend.cpu_uploads.get(), 0, "big texture skips CPU upload");
+    assert_eq!(title.textures[&big_key].uploads, 1);
+
+    // Compare GPU-detiled bytes with CPU reference `Layout::detile`.
+    let big_tex_id = *title.textures[&big_key].texture;
+    let gpu_pixels = title.host.backend.tex_data.borrow()[&(big_tex_id, 0, 0)].clone();
+    let mut cpu_ref = vec![0u8; 128 * 128 * 4];
+    big_info
+        .layout
+        .detile(&backing[big_off..big_off + big_info.size], 0, 0, &mut cpu_ref, 128 * 4, 128 * 128 * 4)
+        .unwrap();
+    assert_eq!(gpu_pixels, cpu_ref, "GPU detile hook matches CPU reference bit-for-bit");
+
+    // Re-syncing unchanged big texture skips both GPU detile and CPU upload.
+    title.sync_textures();
+    assert_eq!(title.host.backend.detile_calls.get(), 1);
+    assert_eq!(title.host.backend.cpu_uploads.get(), 0);
+
+    // 2. Tiny texture < 16 KiB (16x16 RGBA8, SW_256B_S = 1 KiB) -> stays on CPU NEON path.
+    let tiny_off = 128 * 1024;
+    let tiny_info = make_info(tiny_off, 16, 16, Swizzle(1));
+    assert!(tiny_info.size < 16 * 1024);
+    backing[tiny_off..tiny_off + tiny_info.size].fill(0x5C);
+    let tiny_key = 0x1002usize;
+    title.texture_created(tiny_key, tiny_info);
+    title.realize(tiny_key);
+    title.sync_textures();
+    assert_eq!(title.host.backend.detile_calls.get(), 1, "tiny <16KiB texture must stay on CPU NEON");
+    assert_eq!(title.host.backend.cpu_uploads.get(), 1, "tiny texture uploaded on CPU");
+
+    // 3. Partial-hole texture (>= 16 KiB with second half unmapped in pool) -> stays on CPU NEON path
+    // and must never trigger a transient `host.span()` buffer allocation.
+    let partial_off = 256 * 1024;
+    let partial_info = make_info(partial_off, 128, 128, Swizzle(25));
+    backing[partial_off..partial_off + partial_info.size].fill(0x33);
+    let partial_key = 0x1003usize;
+    title.texture_created(partial_key, partial_info);
+    title.realize(partial_key);
+    pools.unmapped(pool_base + partial_off + 32 * 1024, 32 * 1024);
+    title.sync_textures();
+    assert_eq!(title.host.backend.detile_calls.get(), 1, "partial-hole texture must stay on CPU NEON");
+    assert_eq!(title.host.backend.cpu_uploads.get(), 2, "partial texture uploaded on CPU");
+    assert_eq!(title.host.backend.host_buf_allocs.get(), 0, "partial-hole texture must not allocate a transient span buffer");
+
+    // 4. Backend returning `false` from `detile_from_pool` falls back cleanly to CPU NEON upload.
+    title.host.backend.allow_detile.set(false);
+    let fb_off = 384 * 1024;
+    let fb_info = make_info(fb_off, 128, 128, Swizzle(25));
+    for (i, b) in backing[fb_off..fb_off + fb_info.size].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(19) ^ 0x77) & 0xff) as u8;
+    }
+    let fb_key = 0x1004usize;
+    title.texture_created(fb_key, fb_info.clone());
+    title.realize(fb_key);
+    title.sync_textures();
+    assert_eq!(title.host.backend.detile_calls.get(), 2, "attempted GPU detile before fallback");
+    assert_eq!(title.host.backend.cpu_uploads.get(), 3, "fell back cleanly to CPU upload");
+    let fb_tex_id = *title.textures[&fb_key].texture;
+    let fb_pixels = title.host.backend.tex_data.borrow()[&(fb_tex_id, 0, 0)].clone();
+    let mut fb_ref = vec![0u8; 128 * 128 * 4];
+    fb_info
+        .layout
+        .detile(&backing[fb_off..fb_off + fb_info.size], 0, 0, &mut fb_ref, 128 * 4, 128 * 128 * 4)
+        .unwrap();
+    assert_eq!(fb_pixels, fb_ref, "fallback CPU upload matches reference bit-for-bit");
+
+    // 5. Under `TEXTURE_WRITE_WATCH=1`, initial full upload uses GPU detile and records the
+    //    write-watch baseline so a subsequent hinted partial write uses CPU row-band upload.
+    #[cfg(target_os = "macos")]
+    {
+        use crate::native::textures::write_watch::{Mode, with_test_mode};
+        title.host.backend.allow_detile.set(true);
+        with_test_mode(Mode::On, || {
+            let ww_off = 512 * 1024;
+            let ww_info = make_info(ww_off, 128, 128, Swizzle(25));
+            for (i, b) in backing[ww_off..ww_off + ww_info.size].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(13) ^ 0x5A) & 0xff) as u8;
+            }
+            let ww_key = 0x1005usize;
+            title.texture_created(ww_key, ww_info.clone());
+            title.realize(ww_key);
+            let detiles_before = title.host.backend.detile_calls.get();
+            let cpu_before = title.host.backend.cpu_uploads.get();
+            title.sync_textures();
+            assert_eq!(
+                title.host.backend.detile_calls.get(),
+                detiles_before + 1,
+                "initial full upload under TEXTURE_WRITE_WATCH=1 must still use GPU detile"
+            );
+            assert_eq!(title.host.backend.cpu_uploads.get(), cpu_before);
+
+            // Reported partial write over a single texel -> routes to CPU write_watch row-band upload.
+            let texel_off = ww_info.layout.offset(0, 17, 64, 0).unwrap() as usize;
+            backing[ww_off + texel_off..ww_off + texel_off + 4].copy_from_slice(&[1, 2, 3, 4]);
+            crate::native::note_texture_write(pool_base + ww_off + texel_off, 4);
+            title.sync_dirty();
+            assert_eq!(
+                title.host.backend.detile_calls.get(),
+                detiles_before + 1,
+                "hinted partial write with baseline must route to CPU write_watch row-band upload"
+            );
+            assert!(
+                title.host.backend.cpu_uploads.get() > cpu_before,
+                "hinted partial write uploaded dirty row band on CPU"
+            );
+        });
+    }
+
+    pools.pool_released(&pool_info);
+    drop(backing);
 }

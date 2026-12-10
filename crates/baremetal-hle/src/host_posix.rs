@@ -581,12 +581,16 @@ fn handles_exclusive() -> std::sync::RwLockWriteGuard<'static, HashMap<usize, Ob
 
 /// Handle lookups under a shared lock (`BAREMETAL_HANDLES_RWLOCK`, on by default), so the title's many
 /// threads signalling and waiting do not queue on the table; `=0`: readers take the exclusive lock as before.
-fn handle_get<R>(handle: *mut c_void, f: impl FnOnce(Option<&Object>) -> R) -> R {
+pub(super) fn handle_get<R>(handle: *mut c_void, f: impl FnOnce(Option<&Object>) -> R) -> R {
+    with_handles(|table| f(table.get(&(handle as usize))))
+}
+
+fn with_handles<R>(f: impl FnOnce(&HashMap<usize, Object>) -> R) -> R {
     static SHARED: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::HANDLES_RWLOCK.on());
     if *SHARED {
-        f(HANDLES.read().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
+        f(&HANDLES.read().unwrap_or_else(|e| e.into_inner()))
     } else {
-        f(HANDLES.write().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
+        f(&HANDLES.write().unwrap_or_else(|e| e.into_inner()))
     }
 }
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -733,15 +737,19 @@ pub(crate) enum Waitable {
 }
 
 impl Waitable {
-    fn of(handle: *mut c_void) -> Option<Waitable> {
-        handle_get(handle, |o| match o {
+    fn from_object(object: Option<&Object>) -> Option<Waitable> {
+        match object {
             Some(Object::Event(e)) => Some(Waitable::Event(e.clone())),
             Some(Object::Thread(t)) => Some(Waitable::Event(t.done.clone())),
             Some(Object::Semaphore(s)) => Some(Waitable::Semaphore(s.clone())),
             Some(Object::Mutex(m)) => Some(Waitable::Mutex(m.clone())),
             Some(Object::Timer(t)) => Some(Waitable::Event(t.event.clone())),
             _ => None,
-        })
+        }
+    }
+
+    fn of(handle: *mut c_void) -> Option<Waitable> {
+        handle_get(handle, Self::from_object)
     }
 
     fn wait(&self, timeout: Option<Duration>) -> bool {
@@ -845,13 +853,49 @@ pub extern "system" fn WaitForMultipleObjects(
         set_error(ERROR_INVALID_PARAMETER);
         return WAIT_FAILED;
     }
-    let objects: Option<Vec<Waitable>> = handles.iter().map(|&h| Waitable::of(h)).collect();
-    let Some(objects) = objects else {
-        set_error(ERROR_INVALID_HANDLE);
-        return WAIT_FAILED;
-    };
     let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
-    let r = sync::wait_multiple(&objects, wait_all != 0, timeout);
+    let r = if handles.len() <= 16 {
+        let mut inline: [Option<Waitable>; 16] = [const { None }; 16];
+        let mut ok = true;
+        with_handles(|table| {
+            for (dst, &h) in inline.iter_mut().zip(handles) {
+                if let Some(w) = Waitable::from_object(table.get(&(h as usize))) {
+                    *dst = Some(w);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        });
+        if !ok {
+            set_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
+        // Gather initialized prefix cleanly without heap allocation.
+        let mut arr: [std::mem::MaybeUninit<Waitable>; 16] = [const { std::mem::MaybeUninit::uninit() }; 16];
+        let n = handles.len();
+        for (dst, src) in arr[..n].iter_mut().zip(inline[..n].iter_mut()) {
+            dst.write(src.take().expect("checked above"));
+        }
+        // SAFETY: `arr[..n]` was initialized immediately above.
+        let slice = unsafe { std::slice::from_raw_parts(arr.as_ptr().cast::<Waitable>(), n) };
+        let res = sync::wait_multiple(slice, wait_all != 0, timeout);
+        // SAFETY: drop initialized elements in place before returning.
+        unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(arr.as_mut_ptr().cast::<Waitable>(), n)) };
+        res
+    } else {
+        let objects: Option<Vec<Waitable>> = with_handles(|table| {
+            handles
+                .iter()
+                .map(|&h| Waitable::from_object(table.get(&(h as usize))))
+                .collect()
+        });
+        let Some(objects) = objects else {
+            set_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        };
+        sync::wait_multiple(&objects, wait_all != 0, timeout)
+    };
     if let Some(&h) = handles.get(r as usize) {
         watched(h as usize, "multi wait got it", count);
     }

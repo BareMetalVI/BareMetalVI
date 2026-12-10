@@ -32,11 +32,13 @@ void rt_trap(const char *why) {
  * defines IMG, rt_table and rt_unit; see rt_unit.c) registered by rt_image_add. An address belongs to the image whose
  * mapped range holds it. Built with -DRT_MULTI the runtime has no unit of its own; without it, a single image
  * compiled in beside the runtime is registered by rt_init(img, size). */
+typedef struct { u32 rva; u32 pad; RtFn fn; } RtSlot;
 typedef struct {
   u8 *base; u64 size;
   const RtEntry *tab; unsigned n;
-  u32 *hash;    /* index + 1 into tab, 0 = empty */
+  RtSlot *hash; /* open-addressed flat table; fn == 0 is empty */
   u32 shift;
+  u32 mask;
   const void *dylib; /* base of the dylib holding the lifted code, to tell a fault in it from one in the host */
 } RtImg;
 #define MAX_IMAGES 32
@@ -57,12 +59,13 @@ static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8
   u32 bits = 4;
   while ((1u << bits) < n * 2u) bits++;
   m.shift = 32 - bits;
-  m.hash = calloc((size_t)1 << bits, sizeof(u32));
+  m.mask = (1u << bits) - 1;
+  m.hash = calloc((size_t)1 << bits, sizeof(RtSlot));
   if (!m.hash) rt_trap("out of memory building the dispatch hash");
   for (unsigned i = 0; i < n; i++) {
     u32 h = hash_of(&m, tab[i].rva);
-    while (m.hash[h]) h = (h + 1) & ((1u << bits) - 1);
-    m.hash[h] = i + 1;
+    while (m.hash[h].fn) h = (h + 1) & m.mask;
+    m.hash[h] = (RtSlot){ .rva = tab[i].rva, .pad = tab[i].pad, .fn = tab[i].fn };
   }
   Dl_info di;
   m.dylib = dladdr(tab, &di) ? di.dli_fbase : 0;
@@ -87,10 +90,10 @@ void rt_init(u8 *img, u64 size) {
 }
 #endif
 
-static inline const RtEntry *lookup(const RtImg *m, u32 rva) {
-  u32 mask = (1u << (32 - m->shift)) - 1;
-  for (u32 h = hash_of(m, rva); m->hash[h]; h = (h + 1) & mask)
-    if (m->tab[m->hash[h] - 1].rva == rva) return &m->tab[m->hash[h] - 1];
+static inline const RtSlot *lookup(const RtImg *m, u32 rva) {
+  u32 mask = m->mask;
+  for (u32 h = hash_of(m, rva); m->hash[h].fn; h = (h + 1) & mask)
+    if (m->hash[h].rva == rva) return &m->hash[h];
   return 0;
 }
 
@@ -129,6 +132,8 @@ const char *rt_import_name(u64 t) {
   return i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE) ? imps[i].name : 0;
 }
 
+typedef u64 (*FnI4)(u64, u64, u64, u64);
+typedef u64 (*FnI8)(u64, u64, u64, u64, u64, u64, u64, u64);
 typedef u64 (*FnI)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
 typedef double (*FnD)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
 typedef float (*FnF)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
@@ -142,13 +147,26 @@ static void import_call(Cpu *c, const RtImport *m) {
    * call (thread, name, the first four integer arguments, and the result below), the sequence to compare against
    * another host. */
   static int trace = -1;
-  if (trace < 0) { const char *v = getenv("BAREMETAL_TRACE_IMPORTS"); trace = v && strcmp(v, "0") != 0; }
-  if (trace) {
+  if (__builtin_expect(trace < 0, 0)) { const char *v = getenv("BAREMETAL_TRACE_IMPORTS"); trace = v && strcmp(v, "0") != 0; }
+  if (__builtin_expect(trace, 0)) {
     uint64_t tid; pthread_threadid_np(0, &tid);
     fprintf(stderr, "imp t%llu %s(%llx,%llx,%llx,%llx)\n", (unsigned long long)tid, m->name, (unsigned long long)c->r[1], (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);
   }
   if (m->raw) {
     m->raw(c);
+  } else if (__builtin_expect((m->fmask | m->smask | m->bmask | m->hmask) == 0 && m->ret != RT_RET_F64 && m->ret != RT_RET_F32 && m->argc <= 8, 1)) {
+    u64 r;
+    if (__builtin_expect(m->argc <= 4, 1)) {
+      r = ((FnI4)m->fn)(c->r[1], c->r[2], c->r[8], c->r[9]);
+    } else {
+      u64 rsp = c->r[4];
+      u64 a4 = ld64((u8 *)(rsp + 8 + 8 * 4));
+      u64 a5 = m->argc > 5 ? ld64((u8 *)(rsp + 8 + 8 * 5)) : 0;
+      u64 a6 = m->argc > 6 ? ld64((u8 *)(rsp + 8 + 8 * 6)) : 0;
+      u64 a7 = m->argc > 7 ? ld64((u8 *)(rsp + 8 + 8 * 7)) : 0;
+      r = ((FnI8)m->fn)(c->r[1], c->r[2], c->r[8], c->r[9], a4, a5, a6, a7);
+    }
+    c->r[0] = m->ret == RT_RET_I32 ? (u32)r : m->ret == RT_RET_VOID ? c->r[0] : r;
   } else {
     static const u8 reg[4] = { 1, 2, 8, 9 }; /* rcx rdx r8 r9 */
     u64 ia[16] = {0}; double da[8] = {0};
@@ -170,7 +188,7 @@ static void import_call(Cpu *c, const RtImport *m) {
     }
     }
   }
-  if (trace) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
+  if (__builtin_expect(trace, 0)) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
   rt_cur = saved;
   rt_cur_imp = saved_imp;
   c->r[4] += 8; /* the import's `ret`: pop the return address the call pushed */
@@ -218,13 +236,39 @@ u64 rt_unresolved_caller(void) {
   return 0;
 }
 
+#define RT_IC_SIZE 4096
+#define RT_IC_IMP_TAG ((uintptr_t)1)
+/* Thread-local direct-mapped indirect-call cache.
+ * ptr == 0: empty; (ptr & RT_IC_IMP_TAG) == 0: lifted RtFn; else: const RtImport * tagged in bit 0. */
+typedef struct { u64 target; uintptr_t ptr; } RtIc;
+static __thread RtIc rt_ic[RT_IC_SIZE];
+
+static inline u32 rt_ic_index(u64 target) {
+  return (u32)(((target >> 4) ^ (target >> 16) ^ ((target & 0xFu) << 8)) & (RT_IC_SIZE - 1));
+}
+
 void rt_dispatch(Cpu *c, u64 target) {
-  for (unsigned i = 0, n = images_n(); i < n; i++) {
-    const RtImg *m = &images[i];
-    u64 rva = target - (u64)m->base;
-    if (__builtin_expect(rva < m->size, 1)) {
-      const RtEntry *e = lookup(m, (u32)rva);
-      if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+  RtIc *ic = &rt_ic[rt_ic_index(target)];
+  uintptr_t cached = ic->ptr;
+  if (__builtin_expect(ic->target == target && cached != 0, 1)) {
+    if (__builtin_expect((cached & RT_IC_IMP_TAG) == 0, 1)) {
+      ((RtFn)cached)(c);
+    } else {
+      import_call(c, (const RtImport *)(cached ^ RT_IC_IMP_TAG));
+    }
+    return;
+  }
+  unsigned n = images_n();
+  if (__builtin_expect(n > 0, 1)) {
+    const RtImg *m0 = &images[0];
+    u64 rva = target - (u64)m0->base;
+    if (__builtin_expect(rva < m0->size, 1)) {
+      const RtSlot *e = lookup(m0, (u32)rva);
+      if (__builtin_expect(e != 0, 1)) {
+        if (!e->pad) { ic->target = target; ic->ptr = (uintptr_t)e->fn; }
+        e->fn(c);
+        return;
+      }
       rt_from = (u64)__builtin_return_address(0);
       rt_unresolved(c, target);
       return;
@@ -232,7 +276,28 @@ void rt_dispatch(Cpu *c, u64 target) {
   }
   if (target - (u64)imp_area < sizeof imp_area) {
     unsigned i = (unsigned)((target - (u64)imp_area) / 16);
-    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
+    if (__builtin_expect(i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE), 1)) {
+      const RtImport *imp = &imps[i];
+      ic->target = target;
+      ic->ptr = (uintptr_t)imp | RT_IC_IMP_TAG;
+      import_call(c, imp);
+      return;
+    }
+  }
+  for (unsigned i = 1; i < n; i++) {
+    const RtImg *m = &images[i];
+    u64 rva = target - (u64)m->base;
+    if (rva < m->size) {
+      const RtSlot *e = lookup(m, (u32)rva);
+      if (__builtin_expect(e != 0, 1)) {
+        if (!e->pad) { ic->target = target; ic->ptr = (uintptr_t)e->fn; }
+        e->fn(c);
+        return;
+      }
+      rt_from = (u64)__builtin_return_address(0);
+      rt_unresolved(c, target);
+      return;
+    }
   }
   rt_from = (u64)__builtin_return_address(0);
   rt_unresolved(c, target);
@@ -364,7 +429,7 @@ void rt_frame_leave(RtFrame *fr) { rt_frames = fr->prev; }
 static int is_function_start(u64 va) {
   for (unsigned i = 0, n = images_n(); i < n; i++) {
     const RtImg *m = &images[i];
-    if (va - (u64)m->base < m->size) { const RtEntry *e = lookup(m, (u32)(va - (u64)m->base)); return e && !e->pad; }
+    if (va - (u64)m->base < m->size) { const RtSlot *e = lookup(m, (u32)(va - (u64)m->base)); return e && !e->pad; }
   }
   return 0;
 }

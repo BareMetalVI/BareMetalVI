@@ -226,13 +226,8 @@ const MAX_SIDE: usize = 16384;
 /// Whether `desc`'s sizes are ones Metal makes textures of, with an output-to-input scale on each
 /// axis within `[min, max]` (what the GPU supports).
 fn sizes(desc: &TemporalDesc, [min, max]: [f32; 2]) -> Result<(), String> {
-    for (what, [w, h]) in [("input", desc.input), ("output", desc.output)] {
-        if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
-            return Err(format!(
-                "the {what} size {w}x{h} is not 1 to {MAX_SIDE} on each side"
-            ));
-        }
-    }
+    side("input", desc.input)?;
+    side("output", desc.output)?;
     for axis in 0..2 {
         let scale = desc.output[axis] as f32 / desc.input[axis] as f32;
         if scale < min - 1e-3 || scale > max + 1e-3 {
@@ -245,9 +240,19 @@ fn sizes(desc: &TemporalDesc, [min, max]: [f32; 2]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `[w, h]`, the `what` size, is one Metal makes textures of.
+pub(crate) fn side(what: &str, [w, h]: [usize; 2]) -> Result<(), String> {
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+        return Err(format!(
+            "the {what} size {w}x{h} is not 1 to {MAX_SIDE} on each side"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether texture `t`, the scaler's `role` input or output, has `format`, `size` and at least
 /// `usage`.
-fn fits(
+pub(crate) fn fits(
     role: &str,
     format: MTLPixelFormat,
     size: [usize; 2],

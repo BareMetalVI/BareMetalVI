@@ -750,6 +750,8 @@ struct FrameSample {
     /// Unavailable until the game has issued its first present.
     fps: Option<f64>,
     worst_ms: f64,
+    /// Real and generated pictures presented a second, with `BAREMETAL_PRESENT_INTERPOLATION=on`.
+    shown_fps: Option<f64>,
 }
 
 impl FrameSample {
@@ -764,20 +766,33 @@ impl FrameSample {
 
 #[derive(Default)]
 struct FrameStats {
-    since: Option<(std::time::Instant, u64)>,
+    since: Option<(std::time::Instant, u64, Option<u64>)>,
 }
 
 impl FrameStats {
-    fn sample(&mut self, now: std::time::Instant, read: impl FnOnce() -> (u64, f64)) -> Option<FrameSample> {
-        if self.since.is_some_and(|(then, _)| now.duration_since(then).as_secs_f64() < FPS_REFRESH_SECONDS) {
+    /// `read` gives the real frames presented so far, the worst frame time, and the generated
+    /// pictures shown so far when interpolation is on.
+    fn sample(&mut self, now: std::time::Instant, read: impl FnOnce() -> (u64, f64, Option<u64>)) -> Option<FrameSample> {
+        if self.since.is_some_and(|(then, ..)| now.duration_since(then).as_secs_f64() < FPS_REFRESH_SECONDS) {
             // Reading the stats resets the worst frame time.
             return None;
         }
-        let (frames, worst_ms) = read();
-        let (then, before) = self.since.replace((now, frames))?;
-        let fps = (frames > 0).then(|| (frames - before) as f64 / now.duration_since(then).as_secs_f64());
-        Some(FrameSample { fps, worst_ms })
+        let (frames, worst_ms, generated) = read();
+        let (then, before, generated_before) = self.since.replace((now, frames, generated))?;
+        let secs = now.duration_since(then).as_secs_f64();
+        let fps = (frames > 0).then(|| (frames - before) as f64 / secs);
+        let shown_fps = match (fps, generated, generated_before) {
+            (Some(fps), Some(g), Some(b)) => Some(fps + g.saturating_sub(b) as f64 / secs),
+            _ => None,
+        };
+        Some(FrameSample { fps, worst_ms, shown_fps })
     }
+}
+
+/// [`baremetal_gpu::native::frame_stats`] and the generated pictures shown.
+fn frame_and_generated_stats() -> (u64, f64, Option<u64>) {
+    let (frames, worst_ms) = baremetal_gpu::native::frame_stats();
+    (frames, worst_ms, baremetal_gpu::native::generated_shown())
 }
 
 /// Keep this layout in sync with BMHostStats in stats_hud.m.
@@ -834,9 +849,12 @@ fn title_text_for(
             "—".to_owned()
         }
     };
+    let shown = frame
+        .and_then(|sample| sample.shown_fps)
+        .map_or_else(String::new, |shown| format!(" ({} shown)", metric(shown, 1, "")));
     let activity = prewarm
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
+        .unwrap_or_else(|| format!("{} fps{shown}", metric(fps, 1, "")));
     let branch_suffix = if branch == "main" { String::new() } else { format!(" ({branch})") };
     let gpu_memory = if prewarm.is_some() {
         String::new()
@@ -1162,7 +1180,7 @@ unsafe fn event_loop(
                     bm_settings_set_silent_mode_state(i32::from(enabled), 1);
                 }
                 let prewarm = crate::warm::PROGRESS.shown();
-                if let Some(sample) = stats.sample(now, baremetal_gpu::native::frame_stats) {
+                if let Some(sample) = stats.sample(now, frame_and_generated_stats) {
                     let host_update = if now >= next_host_sample {
                         bm_stats_sample_host(layer, &mut host_stats);
                         next_host_sample = now + HOST_STATS_REFRESH;
@@ -1307,7 +1325,7 @@ mod tests {
     #[test]
     fn title_shows_build_console_and_live_stats() {
         use baremetal_hle::console::Console;
-        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0, shown_fps: None };
         let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
         let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, Some(&frame), &host, None);
         assert_eq!(title.split(" | ").nth(1), Some("41d6563"));
@@ -1322,17 +1340,50 @@ mod tests {
         let missing_gpu = HostStats { footprint_gb: 12.3, ..HostStats::UNAVAILABLE };
         let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, None, &missing_gpu, None);
         assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB (GPU —)"));
-        let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0 };
+        let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0, shown_fps: None };
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
             "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
         );
     }
 
+    /// With interpolation on the title says the presented total after the real fps; off and
+    /// check (no count) leave it as it was.
+    #[test]
+    fn title_adds_the_shown_fps_when_interpolation_is_on() {
+        use baremetal_hle::console::Console;
+        let host = HostStats { footprint_gb: 18.9, gpu_memory_gb: 19.3, cpu_percent: 24.0, gpu_percent: 42.0 };
+        let on = FrameSample { fps: Some(8.0), worst_ms: 144.3, shown_fps: Some(16.0) };
+        let title = title_text_for("baremetal", "4826b16", "local/combo", Console::SeriesX, Some(&on), &host, None);
+        assert_eq!(
+            title,
+            "baremetal | 4826b16 (local/combo) | Series X | 8.0 fps (16.0 shown) | 125.0 ms avg / 144.3 ms worst | Mem 18.9 GB (GPU 19.3) | CPU 24% / GPU 42%"
+        );
+        let off = FrameSample { shown_fps: None, ..on };
+        let title = title_text_for("baremetal", "4826b16", "local/combo", Console::SeriesX, Some(&off), &host, None);
+        assert_eq!(title.split(" | ").nth(3), Some("8.0 fps"));
+    }
+
+    #[test]
+    fn the_shown_fps_count_real_and_generated_pictures_over_the_same_window() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut stats = FrameStats::default();
+        assert!(stats.sample(start, || (0, 0.0, Some(0))).is_none());
+        let s = stats.sample(at(1000), || (8, 125.0, Some(7))).unwrap();
+        assert_eq!((s.fps, s.shown_fps), (Some(8.0), Some(15.0)));
+        let s = stats.sample(at(1500), || (12, 125.0, Some(11))).unwrap();
+        assert_eq!((s.fps, s.shown_fps), (Some(8.0), Some(16.0)));
+        let mut off = FrameStats::default();
+        assert!(off.sample(start, || (0, 0.0, None)).is_none());
+        assert_eq!(off.sample(at(1000), || (8, 125.0, None)).unwrap().shown_fps, None);
+    }
+
     #[test]
     fn title_replaces_fps_with_prewarm_progress() {
         use baremetal_hle::console::Console;
-        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
+        let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0, shown_fps: None };
         let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, ..HostStats::UNAVAILABLE };
         for progress in ["Preparing shaders: 1 / 4", "Compiling compute pipelines: 1 / 2"] {
             let title = title_text_for(
@@ -1353,14 +1404,14 @@ mod tests {
         let start = Instant::now();
         let mut stats = FrameStats::default();
         let at = |ms| start + Duration::from_millis(ms);
-        assert!(stats.sample(start, || (0, 0.0)).is_none());
+        assert!(stats.sample(start, || (0, 0.0, None)).is_none());
         assert!(stats.sample(at(499), || panic!("early read resets worst frame time")).is_none());
-        assert_eq!(stats.sample(at(500), || (0, 0.0)).unwrap().fps, None);
-        let playing = stats.sample(at(1000), || (15, 38.0)).unwrap();
+        assert_eq!(stats.sample(at(500), || (0, 0.0, None)).unwrap().fps, None);
+        let playing = stats.sample(at(1000), || (15, 38.0, None)).unwrap();
         assert_eq!(playing.fps, Some(30.0));
         assert_eq!(playing.worst_ms, 38.0);
-        assert_eq!(stats.sample(at(1500), || (15, 0.0)).unwrap().fps, Some(0.0));
-        assert_eq!(stats.sample(at(2500), || (37, 50.0)).unwrap().fps, Some(22.0));
+        assert_eq!(stats.sample(at(1500), || (15, 0.0, None)).unwrap().fps, Some(0.0));
+        assert_eq!(stats.sample(at(2500), || (37, 50.0, None)).unwrap().fps, Some(22.0));
     }
 
     #[test]

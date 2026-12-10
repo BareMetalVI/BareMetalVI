@@ -177,6 +177,11 @@ impl ThreadTeb {
 
 impl Drop for ThreadTeb {
     fn drop(&mut self) {
+        let _ = CURRENT_PTR.try_with(|p| {
+            if p.get() == self.teb {
+                p.set(std::ptr::null_mut());
+            }
+        });
         let _ = &self.tls_array;
         let late_blocks = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,12 +211,27 @@ impl Drop for ThreadTeb {
 
 thread_local! {
     static CURRENT: RefCell<Option<ThreadTeb>> = const { RefCell::new(None) };
+    static CURRENT_PTR: std::cell::Cell<*mut u8> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
 /// The calling thread's TEB, made on first use. Call it from host code
 /// (the host GS base).
+#[inline]
 pub fn current() -> *mut u8 {
-    CURRENT.with(|c| c.borrow_mut().get_or_insert_with(ThreadTeb::new).teb)
+    let cached = CURRENT_PTR.with(std::cell::Cell::get);
+    if !cached.is_null() {
+        return cached;
+    }
+    current_slow()
+}
+
+#[cold]
+fn current_slow() -> *mut u8 {
+    CURRENT.with(|c| {
+        let teb = c.borrow_mut().get_or_insert_with(ThreadTeb::new).teb;
+        CURRENT_PTR.with(|p| p.set(teb));
+        teb
+    })
 }
 
 /// `GetLastError`'s variable for the calling thread.
@@ -296,5 +316,16 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(block, 16), &[0u8; 16]);
             dealloc(block, layout);
         }
+    }
+
+    #[test]
+    fn current_returns_cached_non_null_teb_without_reborrowing() {
+        let p1 = current();
+        assert!(!p1.is_null());
+        CURRENT.with(|c| {
+            let _guard = c.borrow();
+            // Even while `CURRENT` is borrowed, `current()` succeeds via `CURRENT_PTR`.
+            assert_eq!(current(), p1);
+        });
     }
 }

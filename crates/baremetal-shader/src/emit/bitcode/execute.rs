@@ -28,6 +28,8 @@ pub(crate) struct Execution {
     pub lds_writes: Vec<(usize, usize)>,
     pub lds_atomics: Vec<(usize, usize, u32, u32)>,
     pub memory: HashMap<usize, u32>,
+    /// A mesh program's vertex outputs, by signature element, column and vertex.
+    pub vertices: HashMap<(u32, u32, usize), u32>,
 }
 
 struct Lane {
@@ -232,6 +234,7 @@ impl TestProgram {
             lds_writes: Vec::new(),
             lds_atomics: Vec::new(),
             memory: HashMap::new(),
+            vertices: HashMap::new(),
         };
         for _ in 0..200_000 {
             let mut waiting = vec![None; threads];
@@ -430,6 +433,29 @@ impl TestProgram {
                                     }
                                     out.atomics.push((at, old));
                                     vec![old as u64]
+                                }
+                                // A pixel program: thread `id` is a pixel, its input element
+                                // `e`'s column `c` is `input[16 * id + 4 * e + c]`, and its
+                                // outputs go to `vertices`, by element, column and thread.
+                                "dx.op.isHelperLane.i1" => vec![0],
+                                "dx.op.loadInput.f32" | "dx.op.loadInput.i32" => {
+                                    // Row 0 and four elements: more would read the next pixel's.
+                                    debug_assert!(a[2] == 0 && a[1] < 4, "pixel input {a:?}");
+                                    let at = 16 * id + 4 * a[1] as usize + a[3] as usize;
+                                    vec![memory.get(&at).copied().unwrap_or(0) as u64]
+                                }
+                                "dx.op.storeOutput.f32" | "dx.op.storeOutput.i32" => {
+                                    out.vertices
+                                        .insert((a[1] as u32, a[3] as u32, id), a[4] as u32);
+                                    vec![0]
+                                }
+                                "dx.op.setMeshOutputCounts" | "dx.op.emitIndices" => vec![0],
+                                "dx.op.storeVertexOutput.f32" | "dx.op.storeVertexOutput.i32" => {
+                                    out.vertices.insert(
+                                        (a[1] as u32, a[3] as u32, a[5] as usize),
+                                        a[4] as u32,
+                                    );
+                                    vec![0]
                                 }
                                 "dx.op.unaryBits.i32" => {
                                     let x = a[1] as u32;

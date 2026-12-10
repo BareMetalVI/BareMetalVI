@@ -1234,14 +1234,21 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
 /// a run-time value the whole wave shares reuses one of the sampler's registers for a compare's
 /// lane mask, joins it with what the skip edge leaves there (the sampler's dword) and spills the
 /// join to a VGPR lane, read back as a mask: the world compute programs' shape (#102). No table
-/// holds a sampler's console words, and HLSL cannot read a sampler's bits as a number, so on the
-/// skip edge the mask is undefined: dword 3 there brings 0 and the program translates. Dword 2
-/// (`s26`) is not served yet and stays refused, by name.
+/// holds a sampler's console words, and the mask read on the skip edge picks the stored value
+/// (`v_cndmask_b32`), so the console's sampler bits would be seen: refused in every try, by the
+/// dword's name, no 0 guessed there (the audit on #102). So are a dword the program computed
+/// with first (`s_not_b32`) and a join whose every edge brings the sampler's dword.
 #[test]
-fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
+fn a_samplers_dword_a_mask_join_finds_on_an_edge_is_refused() {
     use crate::native::tests::{fspx, fspx_resource};
-    let program = |r: u32| {
-        let code = [
+    #[derive(Clone, Copy)]
+    enum Edge {
+        Mask,
+        Not,
+        Sampler,
+    }
+    let program = |r: u32, edge: Edge| {
+        let mut code = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
             0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
@@ -1256,12 +1263,18 @@ fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0xF09C_0F08,
             0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
-            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
-            0xBF06_801E, // s_cmp_eq_u32 s30, 0
-            0xBF85_0002, // s_cbranch_scc1 JOIN
-            0xD4C4_0000 | r,
-            0x0002_0088, // v_cmp_gt_u32 s<r>, 8, v0
-            0xD761_0003, // JOIN:
+        ];
+        if let Edge::Not = edge {
+            code.push(0xBE80_0700 | r << 16 | r); // s_not_b32 s<r>, s<r>
+        }
+        code.extend([0x7E3C_0500, 0xBF06_801E, 0xBF85_0002]); // v_readfirstlane_b32 s30, v0; s_cmp_eq_u32 s30, 0; s_cbranch_scc1 JOIN
+        code.extend(match edge {
+            // s_mov_b32 s<r>, s<r>; s_nop 0 (the arm copies the sampler's dword)
+            Edge::Sampler => [0xBE80_0300 | r << 16 | r, 0xBF80_0000],
+            _ => [0xD4C4_0000 | r, 0x0002_0088], // v_cmp_gt_u32 s<r>, 8, v0
+        });
+        code.extend([
+            0xD761_0003,     // JOIN:
             0x0001_0000 | r, // v_writelane_b32 v3, s<r>, 0
             0xD760_001D,
             0x0001_0103, // v_readlane_b32 s29, v3, 0
@@ -1272,20 +1285,760 @@ fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
             0xE070_0000,
             0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
             0xBF81_0000, // s_endpgm
-        ];
+        ]);
         // A raw UAV at table dword 0; the heaps (s6, s7) are found from their loads.
-        let part = fspx(&bytes_of(&code), 8 << 1, [32, 1, 1], true, &[fspx_resource(3, 3, 0, 0, 4, 0)]);
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     // The host's options: 32-lane waves, as in the sweep.
-    let options = Options { wave32_host: true, ..Default::default() };
-    let made = translate_with(&program(27), options);
+    let options = Options {
+        wave32_host: true,
+        ..Default::default()
+    };
+    let refused = |r: u32, edge: Edge| {
+        let err = translate_with(&program(r, edge), options).err();
+        let dword = (r - 24) as usize;
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+            "dword {dword}: {err:?}"
+        );
+    };
+    for r in 24..28 {
+        // In every try: the edge's 0 would be read (#102).
+        refused(r, Edge::Mask);
+        refused(r, Edge::Not);
+        refused(r, Edge::Sampler);
+    }
+}
+
+/// A VGPR lane that holds a lane mask on one path and, on the other, a sampler's dword the
+/// compiler spilled there (`v_writelane_b32`), read back as a mask (`v_readlane_b32`): the world
+/// compute programs' spill lanes (#102). The mask read back decides what is stored, so the
+/// console's sampler bits would be seen: refused in every try, by the dword's name, no 0 guessed
+/// there (the audit on #102). So are a dword the program computed with first (`s_not_b32`) and a
+/// lane both paths fill with the sampler's dword.
+#[test]
+fn a_samplers_dword_a_spill_lane_holds_is_refused() {
+    use crate::native::tests::{fspx, fspx_resource};
+    #[derive(Clone, Copy)]
+    enum Edge {
+        Mask,
+        Not,
+        Sampler,
+    }
+    let program = |r: u32, edge: Edge| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+        ];
+        if let Edge::Not = edge {
+            code.push(0xBE80_0700 | r << 16 | r); // s_not_b32 s<r>, s<r>
+        }
+        code.extend([0x7E3C_0500, 0xBF06_801E, 0xBF85_0005]); // v_readfirstlane_b32 s30, v0; s_cmp_eq_u32 s30, 0; s_cbranch_scc1 SPILL
+        code.extend(match edge {
+            // s_mov_b32 s28, s<r>; s_nop 0 (the other path spills the sampler's dword too)
+            Edge::Sampler => [0xBE9C_0300 | r, 0xBF80_0000],
+            _ => [0xD4C4_001C, 0x0002_0088], // v_cmp_gt_u32 s28, 8, v0
+        });
+        code.extend([
+            0xD761_0003,
+            0x0001_001C,     // v_writelane_b32 v3, s28, 0
+            0xBF82_0002,     // s_branch JOIN
+            0xD761_0003,     // SPILL:
+            0x0001_0000 | r, // v_writelane_b32 v3, s<r>, 0
+            0xD760_001D,     // JOIN:
+            0x0001_0103,     // v_readlane_b32 s29, v3, 0
+            0xD501_0002,
+            0x0075_E480, // v_cndmask_b32 v2, 0, 1.0, s29
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        // A raw UAV at table dword 0; the heaps (s6, s7) are found from their loads.
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // The host's options: 32-lane waves, as in the sweep.
+    let options = Options {
+        wave32_host: true,
+        ..Default::default()
+    };
+    let refused = |r: u32, edge: Edge| {
+        let err = translate_with(&program(r, edge), options).err();
+        let dword = (r - 24) as usize;
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+            "dword {dword}: {err:?}"
+        );
+    };
+    for r in 24..28 {
+        // In every try: the edge's 0 would be read (#102).
+        refused(r, Edge::Mask);
+        refused(r, Edge::Not);
+        refused(r, Edge::Sampler);
+    }
+}
+
+/// A data join that finds a sampler's dword on one edge (the register the compiler reused) and a
+/// number on the other, read as a number past the join: the world compute programs' data joins
+/// (#102). The join's value is added into what is stored, so the console's sampler bits would be
+/// seen: refused in every try, by the dword's name, no 0 guessed there (the audit on #102). So
+/// are a dword the program computed with first (`s_not_b32`) and a join whose every edge brings
+/// the sampler's dword.
+#[test]
+fn a_samplers_dword_a_data_join_finds_on_an_edge_is_refused() {
+    use crate::native::tests::{fspx, fspx_resource};
+    #[derive(Clone, Copy)]
+    enum Edge {
+        Data,
+        Not,
+        Sampler,
+    }
+    let program = |r: u32, edge: Edge| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+        ];
+        if let Edge::Not = edge {
+            code.push(0xBE80_0700 | r << 16 | r); // s_not_b32 s<r>, s<r>
+        }
+        code.extend([
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0001, // s_cbranch_scc1 JOIN
+            match edge {
+                Edge::Sampler => 0xBE80_0300 | r << 16 | r, // s_mov_b32 s<r>, s<r> (a copy of the dword)
+                _ => 0xBE80_031E | r << 16,                 // s_mov_b32 s<r>, s30
+            },
+            0x7E04_0200 | r, // JOIN: v_mov_b32 v2, s<r>
+            0xBF8C_3F70,     // s_waitcnt vmcnt(0)
+            0x0604_0504,     // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        // A raw UAV at table dword 0; the heaps (s6, s7) are found from their loads.
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // The host's options: 32-lane waves, as in the sweep.
+    let options = Options {
+        wave32_host: true,
+        ..Default::default()
+    };
+    let refused = |r: u32, edge: Edge| {
+        let err = translate_with(&program(r, edge), options).err();
+        let dword = (r - 24) as usize;
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+            "dword {dword}: {err:?}"
+        );
+    };
+    for r in 24..28 {
+        // In every try: the edge's 0 would be read (#102).
+        refused(r, Edge::Data);
+        refused(r, Edge::Not);
+        refused(r, Edge::Sampler);
+    }
+}
+
+/// A 32-lane program samples with a sampler from the sampler heap (`s[24:27]`), then, in an if on
+/// a run-time value the whole wave shares, moves a compare's lane mask (`s29`) to `s31` by two
+/// swaps of three `s_xor_b32` (the console compiler's swap of two SGPRs), the first one through a
+/// register of the sampler, and reads the join of `s31` as a number (#102). The last XOR of a
+/// swap is the value it XORs back out bit for bit, whatever the other register holds, so no
+/// value is needed for the sampler's dword and the program translates, in the last try only
+/// (`lower::SAMPLER_SWAPS`). Stays refused, by name: a mask XORed with the sampler's dword once,
+/// which is no swap.
+#[test]
+fn a_mask_swapped_through_a_samplers_dword_is_the_mask() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let xor = |d: u32, a: u32, b: u32| 0x8900_0000 | d << 16 | b << 8 | a; // s_xor_b32 s<d>, s<a>, s<b>
+    let program = |r: u32, swap: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            0xD4C4_001D,
+            0x0002_0088, // v_cmp_gt_u32 s29, 8, v0
+            0xD4C4_001F,
+            0x0002_0084, // v_cmp_gt_u32 s31, 4, v0
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+        ];
+        let arm = if swap {
+            // s29 <-> s<r>, then s<r> <-> s31: s31 holds the mask, s29 the sampler's dword.
+            vec![
+                xor(29, 29, r),
+                xor(r, 29, r),
+                xor(29, 29, r),
+                xor(r, r, 31),
+                xor(31, r, 31),
+                xor(r, r, 31),
+            ]
+        } else {
+            vec![xor(31, 29, r)]
+        };
+        code.push(0xBF85_0000 | arm.len() as u32); // s_cbranch_scc1 JOIN
+        code.extend(arm);
+        code.extend([
+            0x7E04_021F, // JOIN: v_mov_b32 v2, s31
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let options = Options {
+        wave32_host: true,
+        ..Default::default()
+    };
+    for r in 24..28 {
+        let dword = (r - 24) as usize;
+        let made = translate_with(&program(r, true), options);
+        assert!(made.is_ok(), "dword {dword}: {:?}", made.err());
+        // Not in the fourth try (data joins) alone: only in the last one.
+        {
+            let _dead = super::Raised::new(&lower::DEAD_LANES);
+            let _samplers = super::Raised::new(&lower::SAMPLER_JOINS);
+            let _data = super::Raised::new(&lower::SAMPLER_DATA_JOINS);
+            let err = translate_with(&program(r, true), options).err();
+            assert!(
+                matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+                "dword {dword}: {err:?}"
+            );
+        }
+        let err = translate_with(&program(r, false), options).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+            "dword {dword}: {err:?}"
+        );
+    }
+}
+
+/// A 32-lane program spills a sampler from the sampler heap (`s[24:27]`) to lanes 0-3 of `v3`,
+/// then runs a loop that reads it back each time as the sampler of an `image_sample_lz` and
+/// writes only lane 4 (its counter), so the loop's join of `v3` keeps the sampler in lanes 0-3:
+/// the world compute programs' waterfall loops (#102). Past the loop, an if on a run-time value
+/// the whole wave shares writes a compare's lane mask over one of those lanes, and the join reads
+/// it back as a mask. The loop's join holds the sampler's dword on every path, so the edge that
+/// skipped the if brings that dword, as a lane written straight from the sampler does, in the last
+/// try (`lower::SAMPLER_SPILL_JOINS`). That edge gets no 0 there: the `v_cndmask_b32` reads the
+/// lane's bits, so the 0 would be seen, and the program stays refused by name (#126). So does the
+/// same with the if writing another copy of the sampler's dword.
+#[test]
+fn a_samplers_dword_a_loop_keeps_in_a_spill_lane_is_that_dword() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // v_writelane_b32 v3, s<s>, <lane> and v_readlane_b32 s<s>, v3, <lane>.
+    let write = |s: u32, lane: u32| [0xD761_0003, (0x80 + lane) << 9 | s];
+    let read = |s: u32, lane: u32| [0xD760_0000 | s, (0x80 + lane) << 9 | 0x103];
+    let program = |r: u32, mask: bool| {
+        let lane = r - 24;
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        for k in 0..4 {
+            code.extend(write(24 + k, k)); // the sampler to lanes 0-3
+        }
+        code.push(0xBE9F_0380); // s_mov_b32 s31, 0
+        // LOOP: the counter to lane 4, the sampler back to s[36:39], a sample with it.
+        code.extend(write(31, 4));
+        for k in 0..4 {
+            code.extend(read(36 + k, k));
+        }
+        code.extend([
+            0xF09C_0F08,
+            0x0124_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[36:39] dmask:0xf dim:2D
+            0x801F_811F, // s_add_u32 s31, s31, 1
+            0xBF0A_841F, // s_cmp_lt_u32 s31, 4
+            0xBF85_FFF1, // s_cbranch_scc1 LOOP
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0004, // s_cbranch_scc1 JOIN
+        ]);
+        code.extend(match mask {
+            true => [0xD4C4_001C, 0x0002_0088], // v_cmp_gt_u32 s28, 8, v0
+            // s_mov_b32 s28, s<r>; s_nop 0 (the if writes the sampler's dword too)
+            false => [0xBE9C_0300 | r, 0xBF80_0000],
+        });
+        code.extend(write(28, lane));
+        code.extend(read(29, lane)); // JOIN
+        code.extend([
+            0xD501_0002,
+            0x0075_E480, // v_cndmask_b32 v2, 0, 1.0, s29
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let options = Options {
+        wave32_host: true,
+        ..Default::default()
+    };
+    let refused = |r: u32, mask: bool| {
+        let dword = (r - 24) as usize;
+        let err = translate_with(&program(r, mask), options).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+            "dword {dword}: {err:?}"
+        );
+    };
+    for r in 24..28 {
+        refused(r, true);
+        // In the last try alone too.
+        {
+            let _dead = super::Raised::new(&lower::DEAD_LANES);
+            let _samplers = super::Raised::new(&lower::SAMPLER_JOINS);
+            let _data = super::Raised::new(&lower::SAMPLER_DATA_JOINS);
+            let _swaps = super::Raised::new(&lower::SAMPLER_SWAPS);
+            let _spills = super::Raised::new(&lower::SAMPLER_SPILL_JOINS);
+            refused(r, true);
+        }
+        refused(r, false);
+    }
+}
+
+/// A 32-lane program samples with a sampler from the sampler heap (`s[24:27]`), then joins `s20`:
+/// on one edge the NOT of the sampler's dword 3 with `s21` = 0, on the other a run-time value
+/// with `s21` = -1. Past the join, `vcc_lo` is a compare of `s20`, and EXEC is ANDed with
+/// `s21` around a read of `s20` (no lane runs it on the sampler's edge). Then, under an EXEC
+/// narrowed to lanes 0-15 with no branch, a compare writes `vcc_lo` again; in the next block an
+/// `s_and_b32` reads `vcc_lo` whole and a `v_cndmask_b32` uses the result in every lane (the shape
+/// of 32fc6814, c17ffa04, cf6f7b3e and df8cffc3, #102). A compare writes 0 in the bits of the lanes
+/// outside EXEC (RDNA2 ISA guide, 3.9), so no lane reads a bit the sampler's edge left in `vcc_lo`
+/// and the join translates. Stays refused, by name: the same with a carry-out (`v_add_co_u32`)
+/// written there instead, whose bits outside EXEC no source settles, and the compare skipped by
+/// `s_cbranch_execz` (on that edge `vcc_lo` keeps the sampler's bits).
+#[test]
+fn a_compare_under_a_narrowed_exec_replaces_every_lanes_bit() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |compare: bool, skip: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV the result goes to)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (the resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (the sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            0xF420_0784,
+            0xFA00_0000, // s_buffer_load_dword s30, s[8:11], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0003, // s_cbranch_scc1 SKIP
+            0xBE94_031E, // s_mov_b32 s20, s30
+            0xBE95_03C1, // s_mov_b32 s21, -1
+            0xBF82_0002, // s_branch JOIN
+            0xBE94_071B, // SKIP: s_not_b32 s20, s27
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBF06_8014, // JOIN: s_cmp_eq_u32 s20, 0
+            0x7D84_0014, // v_cmp_eq_u32 vcc_lo, s20, v0
+            0x8516_80C1, // s_cselect_b32 s22, -1, 0
+            0x8816_6A16, // s_or_b32 s22, s22, vcc_lo
+            0x8716_1516, // s_and_b32 s22, s22, s21
+            0xBE9C_037E, // s_mov_b32 s28, exec_lo
+            0x877E_7E16, // s_and_b32 exec_lo, s22, exec_lo
+            0xBF88_0001, // s_cbranch_execz END
+            0x7E06_0214, // v_mov_b32 v3, s20
+            0xBEFE_031C, // END: s_mov_b32 exec_lo, s28
+            0xD4C4_001F,
+            0x0002_0090, // v_cmp_gt_u32 s31, 16, v0
+            0xBE9D_3C1F, // s_and_saveexec_b32 s29, s31
+        ];
+        if skip {
+            code.push(0xBF88_0001); // s_cbranch_execz +1 (over the compare)
+        }
+        match compare {
+            true => code.push(0x7D82_0084), // v_cmp_lt_u32 vcc_lo, 4, v0
+            false => code.extend([0xD70F_6A05, 0x0002_0100]), // v_add_co_u32 v5, vcc_lo, v0, v0
+        }
+        code.extend([
+            0xBEFE_031D, // s_mov_b32 exec_lo, s29
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0000, // s_cbranch_scc1 NEXT (a new block)
+            0x8717_FF6A,
+            0x0000_FFFF, // NEXT: s_and_b32 s23, vcc_lo, 0xffff
+            0xD501_0002,
+            0x005D_E480, // v_cndmask_b32 v2, 0, 1.0, s23
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0x0604_0503, // v_add_f32 v2, v3, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let options = Options {
+        wave32_host: true,
+        ..Default::default()
+    };
+    let made = translate_with(&program(true, false), options);
     assert!(made.is_ok(), "{:?}", made.err());
-    let err = translate_with(&program(26), options).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[2]),
-        "{err:?}"
-    );
+    for (compare, skip) in [(false, false), (true, true)] {
+        let err = translate_with(&program(compare, skip), options).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[3]),
+            "compare {compare}, skip {skip}: {err:?}"
+        );
+    }
+}
+
+/// A pixel program in whole-quad mode branching on a uniform float compare: `v_cmp` of an SGPR
+/// and a constant, `s_and_b64 sN, vcc, exec`, its SCC kept with `s_mov_b32 sY, src_scc` and
+/// branched on (the world pixel programs, #102). The compare's mask carries the quad atom, so no
+/// ballot gives it; every lane of the block is in that EXEC, so SCC is the compare's bit, with no
+/// ballot. A compare of a VGPR differs between lanes and stays refused. EXEC set again before the
+/// AND (`again`): to the same lanes, the compare's EXEC and the AND's both hold every lane of the
+/// block, so SCC is the same bit, and the program lowers to the same DXIL; with the compare made
+/// under a narrower EXEC (`narrow`), whether some lane of it is set is not known: refused by name.
+#[test]
+fn a_uniform_compare_anded_with_exec_in_whole_quad_mode_keeps_its_scc() {
+    let program = |src0: u32, again: bool, narrow: bool| {
+        let skip = 7 + 2 * u32::from(again) + 4 * u32::from(narrow);
+        let mut code = vec![
+            0x7C02_0280,        // v_cmp_lt_f32 vcc, 0, v1
+            0xBEFE_0A6A,        // s_wqm_b64 exec, vcc (the quad atom)
+            0xBF88_0000 | skip, // s_cbranch_execz
+        ];
+        if narrow {
+            code.extend([0xD401_001A, 0x0002_0480, 0xBE98_241A]); // v_cmp_lt_f32 s[26:27], 0, v2; s_and_saveexec_b64 s[24:25], s[26:27]
+        }
+        code.extend([0xD406_006A, 0x0001_0000 | src0]); // v_cmp_ge_f32 vcc, <src0>, 0
+        if again {
+            code.extend([0xBE98_047E, 0xBEFE_0418]); // s_mov_b64 s[24:25], exec; s_mov_b64 exec, s[24:25]
+        }
+        if narrow {
+            code.push(0xBEFE_0418); // s_mov_b64 exec, s[24:25]
+        }
+        code.extend([
+            0x8796_7E6A, // s_and_b64 s[22:23], vcc, exec
+            0xBE94_03FD, // s_mov_b32 s20, src_scc
+            0xBF01_8014, // s_cmp_lg_i32 s20, 0
+            0xBF84_0001, // s_cbranch_scc0 1
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        code
+    };
+    let lower = |src0, again, narrow, wave32_host| {
+        lower_ps(
+            &program(src0, again, narrow),
+            true,
+            vec![root_const(0, 1)],
+            vec![],
+            0,
+            0,
+            vec![],
+            wave32_host,
+        )
+    };
+    for wave32_host in [false, true] {
+        // s0: the compare's bit, no ballot taken.
+        let out = lower(0, false, false, wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+        assert!(
+            !out.wave_ops,
+            "wave32_host={wave32_host}: a ballot was taken"
+        );
+        // EXEC set again to the same lanes: the same bit, so the same program.
+        let again = lower(0, true, false, wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}, again: {e}"));
+        assert!(
+            again.dxil == out.dxil,
+            "wave32_host={wave32_host}: EXEC set again changed the program"
+        );
+        for (src0, narrow, why) in [
+            (256, false, "not written by a scalar ALU instruction"), // v0
+            (0, true, "a uniform compare made under another EXEC"),
+        ] {
+            let err = lower(src0, false, narrow, wave32_host).err();
+            assert!(
+                matches!(&err, Some(ShaderError::Unsupported { what, .. }) if what.contains(why)),
+                "wave32_host={wave32_host}: {err:?}"
+            );
+        }
+    }
+}
+
+/// A wave64 mesh program of two console waves (128 threads) as the console compiler writes its
+/// vertex part: `v_cmpx_gt_u32 exec, <vertex count>, <thread>` then `s_cbranch_execz` round the
+/// vertex code, which sets `s[20:21]` to every lane or none (`s_cselect_b64 -1, 0`). The register
+/// holds data (user data 1 and 2) on the edge that skips, and every lane reads its bit after the
+/// join. The console's register is the wave's: a lane that skipped reads the vertex code's value
+/// when a lane of its wave ran it, and its bit of the data only when its whole wave skipped. The
+/// threads of a wave exchange that through group-shared memory (`Lower::mesh_wave_join`), with no
+/// host wave operation, and the test runs the DXIL for every thread: with 100 vertices both waves
+/// ran the code, with 40 the second wave skipped, with 0 both did (#102).
+/// Refused without the exchange, as it stays ("data, on the host's lanes") where the vertex code
+/// leaves a mask that is neither every lane nor none, where the branch is `s_cbranch_execnz`
+/// (a wave takes that one with some lanes left behind), where the region's SCC or the skip's
+/// data is per host lane, and where a thread can leave inside the region (no barrier at the join).
+#[test]
+fn a_mesh_waves_skip_of_a_region_that_sets_a_whole_mask_takes_the_waves_value() {
+    use crate::native::{MeshIo, VsOutput};
+    let program = |branch: u32, set: u32| {
+        vec![
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x9004_9203, // s_lshr_b32 s4, s3, 18 (the wave's first thread)
+            0xD765_0000,
+            0x0200_08C1, // v_mbcnt_lo_u32_b32 v0, -1, s4
+            0xD766_0000,
+            0x0202_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0 (the thread)
+            0xBE94_0309, // s_mov_b32 s20, s9
+            0xBE95_030A, // s_mov_b32 s21, s10
+            0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+            branch,      // s_cbranch_execz join
+            0xBF0D_800B, // s_bitcmp1_b32 s11, 0
+            set,         // s_cselect_b64 s[20:21], -1, 0
+            // join:
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xD501_0009,
+            0x0051_E480, // v_cndmask_b32 v9, 0, 1.0, s[20:21]
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0xF800_020F,
+            0x0909_0909, // exp param0 v9, v9, v9, v9
+            0xF800_0941,
+            0x0000_0000, // exp prim v0, off, off, off done
+            0xF800_08CF,
+            0x0707_0707, // exp pos0 v7, v7, v7, v7 done
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let lower = |code: &[u32], wave32_host: bool| {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![root_const(0, 4)],
+            used: vec![],
+            io: StageIo::Ms(MeshIo {
+                outputs: vec![VsOutput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: bytes_of(code),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        lower::lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![
+                sig_el("SV_Position", 0, 3, 9, 0, Some(0), 4),
+                sig_el("TEXCOORD", 0, 0, 9, 0, Some(1), 4),
+            ],
+            prims: vec![],
+            mesh_stride: 32,
+            mesh_fit: Default::default(),
+            bvh_no_hit: false,
+            builder_fenced: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host,
+            zero_copy_memory: false,
+            volume_uav_range: false,
+            view_marks: false,
+            rect_list: false,
+            copy_params: [0; 32],
+        })
+    };
+    let (execz, whole) = (0xBF88_0002, 0x8594_80C1);
+    let (lo, hi) = (0xA5A5_0F31u32, 0x1234_8CEFu32);
+    for wave32_host in [false, true] {
+        let l = lower(&program(execz, whole), wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+        assert!(
+            !l.wave_ops,
+            "wave32_host={wave32_host}: a host wave operation"
+        );
+        for (count, flag, reverse) in [
+            (100, 1, false),
+            (100, 0, true),
+            (40, 1, true),
+            (40, 0, false),
+            (0, 1, false),
+        ] {
+            let run = l.values.as_ref().unwrap().run_with_user_data(
+                128,
+                &[],
+                reverse,
+                &[count, lo, hi, flag],
+            );
+            // The cost: one exchange, a store and 64 loads a thread.
+            assert_eq!(
+                (run.barriers, run.exchange_writes, run.exchange_reads),
+                (2, 128, 128 * 64)
+            );
+            for thread in 0..128usize {
+                let wave = thread as u32 / 64 * 64;
+                let data = if thread % 64 < 32 {
+                    lo >> (thread % 32)
+                } else {
+                    hi >> (thread % 32)
+                };
+                let bit = if wave < count { flag } else { data & 1 };
+                assert_eq!(
+                    run.vertices.get(&(1, 0, thread)),
+                    Some(&(bit * 1.0f32.to_bits())),
+                    "wave32_host={wave32_host}, {count} vertices, flag {flag}, thread {thread}"
+                );
+            }
+        }
+        // s12 set to s11 under the same compare first: each host lane holds what its own edge
+        // brought, which the region's SCC or the skip's data then reads.
+        let per_lane = |tail: &[u32]| {
+            let mut code = program(execz, whole);
+            let head = [
+                0xBE8C_0309, // s_mov_b32 s12, s9
+                0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+                0xBF88_0001, // s_cbranch_execz +1
+                0xBE8C_030B, // s_mov_b32 s12, s11
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+            ];
+            code.splice(8..8, head.iter().chain(tail).copied());
+            code
+        };
+        let mut lane_scc = per_lane(&[]);
+        lane_scc[15] = 0xBF0D_800C; // s_bitcmp1_b32 s12, 0
+        let lane_data = per_lane(&[0x8014_800C]); // s_add_u32 s20, s12, 0
+        // s_cbranch_scc0 to s_endpgm inside the region: not every thread reaches the join, so
+        // a barrier there could wait for threads that left.
+        let mut exits = program(0xBF88_0003, whole);
+        exits.insert(11, 0xBF84_000B);
+        for (what, code) in [
+            ("some lanes", program(execz, 0xBE94_0481)), // s_mov_b64 s[20:21], 1
+            ("execnz", program(0xBF89_0002, whole)),
+            ("per-lane SCC", lane_scc),
+            ("per-lane data", lane_data),
+            ("early exit", exits),
+        ] {
+            let err = lower(&code, wave32_host).err();
+            assert!(
+                matches!(&err, Some(ShaderError::Unsupported { what, .. }) if what.contains("data, on the host's lanes")),
+                "wave32_host={wave32_host}, {what}: {err:?}"
+            );
+        }
+    }
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
@@ -3913,6 +4666,872 @@ fn a_pixel_program_joins_a_loop_mask_of_all_lanes_or_none_on_the_hosts_lanes() {
     assert!(err.contains("data, on the host's lanes"), "{err}");
 }
 
+/// A wave64 pixel program's if joins a mask (`s_mov_b64 0` in the then part) with data the else
+/// edge brings (the register as before the if; the console takes that edge only when no lane
+/// runs the then part), spills it to VGPR lanes (`spills`: by default both dwords, `s4` to lane 0
+/// and `s5` to lane 1), and branches on the else part's EXEC: where that is empty the lanes run
+/// `skip` (by default: restore the spill to `s[12:13]`), else `else_part`, which by default
+/// spills a compare over the slots first. `s[12:13]` is then read whole.
+fn wave64_skip_join(spills: &[u32], else_part: &[u32], skip: &[u32]) -> Vec<u32> {
+    let mut code = vec![
+        0x7E08_0500, // v_readfirstlane_b32 s4, v0
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0x7C28_0300, // v_cmpx_gt_f32 v0, v1
+        0xBF88_0002, // s_cbranch_execz ELSE
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0xBF82_0001, // s_branch JOIN
+        0xBF80_0000, // ELSE: s_nop 0
+    ];
+    code.extend(spills); // JOIN
+    code.extend([
+        0x8AFE_7E0A,                                // s_andn2_b64 exec, s[10:11], exec
+        0xBF88_0000 | (else_part.len() as u32 + 1), // s_cbranch_execz SKIP
+    ]);
+    code.extend(else_part);
+    code.push(0xBF82_0000 | skip.len() as u32); // s_branch END
+    code.extend(skip); // SKIP
+    code.extend([
+        0xBEFE_040A, // END: s_mov_b64 exec, s[10:11]
+        0xD501_0001,
+        0x0031_E480, // v_cndmask_b32 v1, 0, 1.0, s[12:13]
+        0xF800_180F,
+        0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+        0xBF81_0000, // s_endpgm
+    ]);
+    code
+}
+
+/// [`wave64_skip_join`]'s default spills: `s4` to lane 0 of `v3`, `s5` to lane 1.
+const SPILL_PAIR: [u32; 4] = [
+    0xD761_0003,
+    0x0201_0004, // v_writelane_b32 v3, s4, 0
+    0xD761_0003,
+    0x0201_0205, // v_writelane_b32 v3, s5, 1
+];
+/// [`wave64_skip_join`]'s default else part: a compare spilled over both slots.
+const SPILL_COMPARE: [u32; 6] = [
+    0xD401_000C,
+    0x0202_0500, // v_cmp_lt_f32 s[12:13], v0, v2
+    0xD761_0003,
+    0x0201_000C, // v_writelane_b32 v3, s12, 0
+    0xD761_0003,
+    0x0201_020D, // v_writelane_b32 v3, s13, 1
+];
+/// [`wave64_skip_join`]'s default skip: both slots restored to `s[12:13]`.
+const RESTORE_PAIR: [u32; 4] = [
+    0xD760_000C,
+    0x0201_0103, // v_readlane_b32 s12, v3, 0
+    0xD760_000D,
+    0x0201_0303, // v_readlane_b32 s13, v3, 1
+];
+
+/// [`wave64_skip_join`] lowered on a 32- or 64-lane host.
+fn lower_skip_join(code: &[u32], wave32_host: bool) -> Result<Lowered, ShaderError> {
+    lower_ps(code, true, vec![], vec![], 0, 0, vec![], wave32_host)
+}
+
+/// [`wave64_skip_join`]: a lane on the data's edge is in the else part's EXEC, so it never
+/// restores the data: the join takes any bit there, in the retry a host-lanes refusal asks for
+/// (#102). Stays refused: that retry's switches down, and an else part that restores the spill
+/// before writing it.
+#[test]
+fn a_wave64_pixel_join_whose_data_no_lane_of_its_edge_reads_takes_any_bit() {
+    let reads = [
+        0xD760_000C,
+        0x0201_0103, // v_readlane_b32 s12, v3, 0
+        0xD760_000D,
+        0x0201_0303, // v_readlane_b32 s13, v3, 1
+        0xBF80_0000,
+        0xBF80_0000, // s_nop 0; s_nop 0
+    ];
+    let writes = wave64_skip_join(&SPILL_PAIR, &SPILL_COMPARE, &RESTORE_PAIR);
+    for wave32_host in [false, true] {
+        let refused = |code: &[u32]| {
+            let err = lower_skip_join(code, wave32_host)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains("data, on the host's lanes"), "{err}");
+        };
+        refused(&writes);
+        {
+            let _dead = super::Raised::new(&lower::DEAD_LANES);
+            refused(&writes);
+            let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+            lower_skip_join(&writes, wave32_host)
+                .unwrap_or_else(|e| panic!("wave32 host {wave32_host}: {e}"));
+            refused(&wave64_skip_join(&SPILL_PAIR, &reads, &RESTORE_PAIR));
+        }
+    }
+}
+
+/// [`wave64_skip_join`]'s retry stays refused where a lane on the data's edge may read a bit of
+/// it (#102): the else part reads the high dword's slot alone (`s5`, into the compare it then
+/// spills), so the pair's high dword must be dead too; or the low dword also reaches a slot
+/// `skip` restores (lane 3) by way of a register or lane of the other half (a copy, a logical
+/// operation, a spill or a restore across halves), whose bits are other lanes' (wave64's half
+/// rule), so no fact on the data's lanes holds there, nor one on the other operand's lanes (an
+/// `s_andn2` by EXEC) or on a lane's own operands (an `s_add`).
+#[test]
+fn a_wave64_pixel_join_stays_refused_where_its_data_may_reach_a_lane_of_its_edge() {
+    let high_read = [
+        0xD760_0009,
+        0x0201_0303, // v_readlane_b32 s9, v3, 1
+        0x7E04_0209, // v_mov_b32 v2, s9
+    ];
+    let restore_lane_3 = [
+        0xD760_000C,
+        0x0201_0103, // v_readlane_b32 s12, v3, 0
+        0xD760_000D,
+        0x0201_0703, // v_readlane_b32 s13, v3, 3
+    ];
+    // SPILL_PAIR, then `then` (with `spill_s9` after it, but for the spill across halves).
+    let through = |then: &[u32]| [&SPILL_PAIR[..], then].concat();
+    let spill_s9 = [0xD761_0003, 0x0201_0609]; // v_writelane_b32 v3, s9, 3
+    let across = |then: &[u32]| wave64_skip_join(&through(then), &SPILL_COMPARE, &restore_lane_3);
+    let programs = [
+        (
+            "high dword read",
+            wave64_skip_join(
+                &SPILL_PAIR,
+                &[&high_read[..], &SPILL_COMPARE].concat(),
+                &RESTORE_PAIR,
+            ),
+        ),
+        // s_mov_b32 s9, s4
+        (
+            "copied across halves",
+            across(&[&[0xBE89_0304][..], &spill_s9].concat()),
+        ),
+        // s_and_b32 s9, s4, exec_lo
+        (
+            "anded across halves",
+            across(&[&[0x8709_7E04][..], &spill_s9].concat()),
+        ),
+        // s_andn2_b32 s9, s4, exec_lo: the lanes EXEC keeps are the low half's
+        (
+            "and-notted across halves",
+            across(&[&[0x8A09_7E04][..], &spill_s9].concat()),
+        ),
+        // s_add_u32 s9, s4, 1: a lane's result is its own operands', but they are the low half's
+        (
+            "added across halves",
+            across(&[&[0x8009_8104][..], &spill_s9].concat()),
+        ),
+        // v_writelane_b32 v3, s4, 3
+        ("spilled across halves", across(&[0xD761_0003, 0x0201_0604])),
+        // v_readlane_b32 s9, v3, 0
+        (
+            "restored across halves",
+            across(&[&[0xD760_0009, 0x0201_0103][..], &spill_s9].concat()),
+        ),
+    ];
+    let _dead = super::Raised::new(&lower::DEAD_LANES);
+    let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+    for wave32_host in [false, true] {
+        for (what, code) in &programs {
+            let err = lower_skip_join(code, wave32_host)
+                .err()
+                .unwrap_or_else(|| panic!("{what}: translated"));
+            assert!(
+                err.to_string().contains("data, on the host's lanes"),
+                "{what}: {err}"
+            );
+        }
+    }
+}
+
+/// A hand-made wave64 pixel program lowered on a 32- or 64-lane host: `TEXCOORD0.xyz` comes
+/// flat into `v0` to `v2` (`v_interp_mov_f32`), and `s0` to `s3` are four root constants.
+fn lower_lane_ps(code: &[u32], wave32_host: bool) -> Result<Lowered, ShaderError> {
+    let ps_in = vec![PsInput {
+        usage: Usage::Generic,
+        row: 0,
+        mask: 7,
+        attr: 0,
+        flat: true,
+        fp16: false,
+        pack2: false,
+        row2: 0,
+    }];
+    let sig_in = vec![sig_el("TEXCOORD", 0, 0, 9, 0, Some(0), 4)];
+    lower_ps(
+        code,
+        true,
+        vec![root_const(0, 4)],
+        ps_in,
+        0,
+        0,
+        sig_in,
+        wave32_host,
+    )
+}
+
+/// The DXIL of [`lower_lane_ps`] run for 64 pixels, pixel `x + 4 y + 16 z` with the inputs
+/// `(x, y, z)`, each 0 to 3, and the root constants `user`: each pixel's four output columns.
+fn run_lane_ps(l: &Lowered, user: &[u32; 4]) -> Vec<[u32; 4]> {
+    let mut input = vec![0u32; 16 * 64];
+    for t in 0..64 {
+        input[16 * t..16 * t + 3].copy_from_slice(&[
+            t as u32 & 3,
+            t as u32 >> 2 & 3,
+            t as u32 >> 4,
+        ]);
+    }
+    let run = l
+        .values
+        .as_ref()
+        .expect("a test program")
+        .run_with_user_data(64, &input, false, user);
+    (0..64)
+        .map(|t| [0, 1, 2, 3].map(|c| run.vertices[&(0, c, t)]))
+        .collect()
+}
+
+/// A wave64 pixel program keeps data in `s4` through a region lanes diverge in (saved in `s8`
+/// while the pair holds other data, then restored; `s5` is not), so the join after the region
+/// brings the same number by every path and no mask. An if then joins it with a mask
+/// (`s_mov_b64 s[4:5], 0` in the then part) and spills the pair, as [`wave64_skip_join`]: a lane
+/// on the data's edge is in the else part's EXEC, so it never restores it. The structure makes
+/// the first join a lane function for the second, which asked for it as a mask: refused. Known
+/// for that refusal, the second join takes any bit on that edge by its own proof, and the
+/// data's readers keep its number (#102). Before that, a loop in one block, its own latch,
+/// joins the data (lanes that skip an if, which no read takes) or a mask; its exit block reads
+/// the join, which the self edge brings back, by the lanes leaving it. The test runs the DXIL:
+/// `x <= y && x < z` in column 0, the data in column 1, the loop's `y < z && x < z` in column
+/// 3, whatever the data. Stays refused: that retry's switches down, and
+/// an else part that restores the spill before writing it.
+#[test]
+fn a_wave64_pixel_join_of_data_alone_asked_for_as_a_mask_stays_data() {
+    let program = |else_part: &[u32]| -> Vec<u32> {
+        let head = [
+            0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+            0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+            0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+            0xBE96_047E, // s_mov_b64 s[22:23], exec
+            0xBE94_0302, // s_mov_b32 s20, s2
+            0xBE95_0303, // s_mov_b32 s21, s3
+            0x7E08_0301, // v_mov_b32 v4, v1
+            0x7DA8_0302, // v_cmpx_gt_u32 v2, v1
+            0xBE98_047E, // s_mov_b64 s[24:25], exec
+            0xBF88_0002, // s_cbranch_execz LOOP
+            0xD4C1_0014,
+            0x0202_0500, // v_cmp_lt_u32 s[20:21], v0, v2
+            0x7DA8_0900, // LOOP: v_cmpx_gt_u32 v0, v4
+            0x4A08_0881, // v_add_nc_u32 v4, 1, v4
+            0xBF89_FFFD, // s_cbranch_execnz LOOP
+            0x8AFE_7E18, // s_andn2_b64 exec, s[24:25], exec
+            0x879A_7E14, // s_and_b64 s[26:27], s[20:21], exec
+            0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+            0xD501_0005,
+            0x0069_0280, // v_cndmask_b32 v5, 0, 1, s[26:27]
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0301, // s_mov_b32 s5, s1
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0x7DA8_0302, // v_cmpx_gt_u32 v2, v1
+            0xBF88_0008, // s_cbranch_execz OUTER
+            0xBE90_047E, // s_mov_b64 s[16:17], exec
+            0x7DA8_0102, // v_cmpx_gt_u32 v2, v0
+            0xBF88_0004, // s_cbranch_execz INNER
+            0xBE88_0304, // s_mov_b32 s8, s4
+            0xBE84_0302, // s_mov_b32 s4, s2
+            0xBE85_0303, // s_mov_b32 s5, s3
+            0xBE84_0308, // s_mov_b32 s4, s8
+            0xBEFE_0410, // INNER: s_mov_b64 exec, s[16:17]
+            0xBEFE_040E, // OUTER: s_mov_b64 exec, s[14:15]
+            0xBE8A_047E, // s_mov_b64 s[10:11], exec
+            0x7DA8_0300, // v_cmpx_gt_u32 v0, v1
+            0xBF88_0003, // s_cbranch_execz ELSE
+            0xBE89_0304, // s_mov_b32 s9, s4
+            0xBE84_0480, // s_mov_b64 s[4:5], 0
+            0xBF82_0001, // s_branch JOIN
+            0xBE89_0304, // ELSE: s_mov_b32 s9, s4
+            0xD761_0003,
+            0x0201_0004, // JOIN: v_writelane_b32 v3, s4, 0
+            0xD761_0003,
+            0x0201_0205, // v_writelane_b32 v3, s5, 1
+            0x8AFE_7E0A, // s_andn2_b64 exec, s[10:11], exec
+            0xBF88_0007, // s_cbranch_execz SKIP
+        ];
+        let tail = [
+            0xBF82_0004, // s_branch END
+            0xD760_000C,
+            0x0201_0103, // SKIP: v_readlane_b32 s12, v3, 0
+            0xD760_000D,
+            0x0201_0303, // v_readlane_b32 s13, v3, 1
+            0xBEFE_040A, // END: s_mov_b64 exec, s[10:11]
+            0xD501_0001,
+            0x0031_E480, // v_cndmask_b32 v1, 0, 1.0, s[12:13]
+            0x7E04_0209, // v_mov_b32 v2, s9
+            0xF800_180F,
+            0x0501_0201, // exp mrt0, v1, v2, v1, v5 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        [&head[..], else_part, &tail[..]].concat()
+    };
+    let writes = [
+        0xD4C1_000C,
+        0x0202_0500, // v_cmp_lt_u32 s[12:13], v0, v2
+        0xD761_0003,
+        0x0201_000C, // v_writelane_b32 v3, s12, 0
+        0xD761_0003,
+        0x0201_020D, // v_writelane_b32 v3, s13, 1
+    ];
+    let reads = [
+        0xD760_000C,
+        0x0201_0103, // v_readlane_b32 s12, v3, 0
+        0xD760_000D,
+        0x0201_0303, // v_readlane_b32 s13, v3, 1
+        0xBF80_0000,
+        0xBF80_0000, // s_nop 0; s_nop 0
+    ];
+    for wave32_host in [false, true] {
+        let refused = |code: &[u32]| {
+            let err = lower_lane_ps(code, wave32_host)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains("data, on the host's lanes"), "{err}");
+        };
+        refused(&program(&writes));
+        let _dead = super::Raised::new(&lower::DEAD_LANES);
+        refused(&program(&writes));
+        let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+        let l = lower_lane_ps(&program(&writes), wave32_host)
+            .unwrap_or_else(|e| panic!("wave32 host {wave32_host}: {e}"));
+        for user in [
+            [0x1234_5678, 0x9ABC_DEF0, 4, 7],
+            [u32::MAX, u32::MAX, 0, 0],
+            [0, 0, u32::MAX, u32::MAX],
+        ] {
+            for (t, got) in run_lane_ps(&l, &user).into_iter().enumerate() {
+                let (x, y, z) = (t & 3, t >> 2 & 3, t >> 4);
+                let bit = if x <= y && x < z { 1f32.to_bits() } else { 0 };
+                let looped = u32::from(y < z && x < z);
+                assert_eq!(
+                    got,
+                    [bit, user[0], bit, looped],
+                    "wave32 host {wave32_host}, data {user:x?}, pixel {t}"
+                );
+            }
+        }
+        refused(&program(&reads));
+    }
+}
+
+/// A wave64 pixel program's loop reuses `s[4:5]`, as the console compiler does a register it
+/// has no more value in: an if/else merges a mask into it lane by lane (`s_andn2_b64` by EXEC
+/// in the else part, then `s_or_b64`), a compare then writes it whole, a counted loop some lanes
+/// run counts in `s4`, and an if joins what that leaves with its own mask and ANDs the join with
+/// EXEC, which is empty for a lane that skipped the if. So the count comes to a mask join on
+/// one edge, and to the merge of the next pass through the loop's header. No lane reads a bit
+/// of it: the lanes of the merge's skipped then part are all in the else part's EXEC, a read
+/// in the block straight after the join's, which the unread-edges proof follows inside a loop
+/// only in the try that refusal asks for (#102). The test runs the DXIL for two passes: the
+/// merged bits counted in column 0, the last if's in column 1, the count read as data summed
+/// in column 2, whatever `s[4:5]` held before the loop. Stays refused: that retry's switches
+/// down; a merge by another mask than EXEC, which leaves the count's bits in; a merge in a
+/// block with two ways in (`fork`), which is not straight after the join's; and a loop whose
+/// back edge brings data to a header read straight after it, by lanes that leave the loop then
+/// (the lanes the back edge's facts name stayed in one pass earlier).
+#[test]
+fn a_wave64_pixel_register_a_loop_counts_in_is_a_mask_no_lane_reads_a_bit_of() {
+    let program = |merge: u32, fork: &[u32]| -> Vec<u32> {
+        let more = fork.len() as u32;
+        let head = [
+            0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+            0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+            0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E0C_0280, // v_mov_b32 v6, 0
+            0xBE94_0382, // s_mov_b32 s20, 2
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0301, // s_mov_b32 s5, s1
+            0xBE8A_047E, // LOOP: s_mov_b64 s[10:11], exec
+            0x7DA8_0300, // v_cmpx_gt_u32 v0, v1
+            0xBF88_0002, // s_cbranch_execz ELSE
+            0xD4C1_0004,
+            0x0202_0500,        // v_cmp_lt_u32 s[4:5], v0, v2
+            0x8AFE_7E0A,        // ELSE: s_andn2_b64 exec, s[10:11], exec
+            0xBF88_0004 + more, // s_cbranch_execz END
+            0xD4C1_000C,
+            0x0202_0501, // v_cmp_lt_u32 s[12:13], v1, v2
+        ];
+        let tail = [
+            0x8884_0C04, // s_or_b64 s[4:5], s[4:5], s[12:13]
+            0xBEFE_040A, // END: s_mov_b64 exec, s[10:11]
+            0x8786_7E04, // s_and_b64 s[6:7], s[4:5], exec
+            0xD501_0004,
+            0x0019_0280, // v_cndmask_b32 v4, 0, 1, s[6:7]
+            0x4A06_0903, // v_add_nc_u32 v3, v3, v4
+            0xD4C1_0004,
+            0x0202_0102, // v_cmp_lt_u32 s[4:5], v2, v0
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0x7DA2_0501, // v_cmpx_lt_u32 v1, v2
+            0xBF88_0005, // s_cbranch_execz COUNTED
+            0xBE84_0381, // s_mov_b32 s4, 1
+            0x4A0C_0C04, // COUNT: v_add_nc_u32 v6, s4, v6
+            0x8004_8104, // s_add_u32 s4, s4, 1
+            0xBF0A_0204, // s_cmp_lt_u32 s4, s2
+            0xBF85_FFFC, // s_cbranch_scc1 COUNT
+            0xBEFE_040E, // COUNTED: s_mov_b64 exec, s[14:15]
+            0xBE90_047E, // s_mov_b64 s[16:17], exec
+            0x7DA8_0302, // v_cmpx_gt_u32 v2, v1
+            0xBF88_0002, // s_cbranch_execz TAKEN
+            0xBE84_0480, // s_mov_b64 s[4:5], 0
+            0x8884_7E04, // s_or_b64 s[4:5], s[4:5], exec
+            0x8788_7E04, // TAKEN: s_and_b64 s[8:9], s[4:5], exec
+            0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+            0xD501_0004,
+            0x0021_0280,        // v_cndmask_b32 v4, 0, 1, s[8:9]
+            0x4A0A_0905,        // v_add_nc_u32 v5, v5, v4
+            0x4A02_0282,        // v_add_nc_u32 v1, 2, v1
+            0x8094_8114,        // s_sub_u32 s20, s20, 1
+            0xBF07_8014,        // s_cmp_lg_u32 s20, 0
+            0xBF85_FFD7 - more, // s_cbranch_scc1 LOOP
+            0xF800_180F,
+            0x0306_0503, // exp mrt0, v3, v5, v6, v3 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        [&head[..], fork, &[merge], &tail[..]].concat()
+    };
+    // s_andn2_b64 s[4:5], s[4:5], exec; s_andn2_b64 s[4:5], s[4:5], s[12:13]
+    let (by_exec, by_another) = (0x8A84_7E04, 0x8A84_0C04);
+    let fork = [
+        0xBF07_8003, // s_cmp_lg_u32 s3, 0
+        0xBF85_0001, // s_cbranch_scc1 MERGE
+        0xBF80_0000, // s_nop 0 (MERGE: the merge)
+    ];
+    let back = [
+        0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+        0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+        0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0x7DA8_0300, // LOOP: v_cmpx_gt_u32 v0, v1
+        0xBF88_0004, // s_cbranch_execz EXIT
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xBF82_FFFA, // s_branch LOOP
+        0x8AFE_7E0A, // EXIT: s_andn2_b64 exec, s[10:11], exec
+        0x8786_7E04, // s_and_b64 s[6:7], s[4:5], exec
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0xD501_0003,
+        0x0019_0280, // v_cndmask_b32 v3, 0, 1, s[6:7]
+        0xF800_180F,
+        0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    for wave32_host in [false, true] {
+        let refused = |code: &[u32]| {
+            let err = lower_lane_ps(code, wave32_host)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(err.contains("data, on the host's lanes"), "{err}");
+        };
+        refused(&program(by_exec, &[]));
+        let _dead = super::Raised::new(&lower::DEAD_LANES);
+        refused(&program(by_exec, &[]));
+        let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+        let l = lower_lane_ps(&program(by_exec, &[]), wave32_host)
+            .unwrap_or_else(|e| panic!("wave32 host {wave32_host}: {e}"));
+        for user in [
+            [0x1234_5678, 0x9ABC_DEF0, 4, 0],
+            [u32::MAX, u32::MAX, 1, 0],
+            [0, 0, 3, 0],
+        ] {
+            // `s4` from 1 while below `s2`, the test after each pass.
+            let count: u32 = (1..user[2].max(2)).sum();
+            for (t, got) in run_lane_ps(&l, &user).into_iter().enumerate() {
+                let (x, z) = (t as u32 & 3, t as u32 >> 4);
+                let mut want = [0u32; 4];
+                for y in [t as u32 >> 2 & 3, (t as u32 >> 2 & 3) + 2] {
+                    want[0] += u32::from(if x > y { x < z } else { y < z });
+                    want[1] += u32::from(z > y);
+                    want[2] += if y < z { count } else { 0 };
+                }
+                want[3] = want[0];
+                assert_eq!(
+                    got, want,
+                    "wave32 host {wave32_host}, data {user:x?}, pixel {t}"
+                );
+            }
+        }
+        refused(&program(by_another, &[]));
+        refused(&program(by_exec, &fork));
+        refused(&back);
+    }
+}
+
+/// A loop's back edge brings data to a lane-mask join at its header, and lanes that leave the
+/// loop in a later pass read their bit of it: `read_at_the_header` ANDs the join with the EXEC
+/// of the lanes leaving in that pass, in the header's block; `read_past_the_exit` reads the
+/// join that takes it at the exit; `read_in_a_one_block_loop` is the first in a loop of one
+/// block, its own latch. The lanes of the back edge are those that stayed a pass
+/// earlier, and the compare that kept them in has run again since: what was known of them then
+/// (`Lower::lane_edge`) says nothing of them at the read or at the branch out. Taken as
+/// holding, it showed no lane reads the data, and both programs translated, with 0 where the
+/// console gives the lane's bit of the data (#102). Such a join is refused now, on every try:
+/// a host lane does not know its bit of the wave's data. Were one translated again, the test
+/// runs its DXIL with all-ones data: a pixel with `x > y` stays a pass, so the wave it is in
+/// has run the body, and the pixel reads 1.
+#[test]
+fn a_back_edges_lane_facts_say_nothing_of_a_read_a_pass_later() {
+    let read_at_the_header = [
+        0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+        0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+        0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0xBE88_0480, // s_mov_b64 s[8:9], 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0x7DA6_0300, // LOOP: v_cmpx_le_u32 v0, v1
+        0x8786_7E04, // s_and_b64 s[6:7], s[4:5], exec
+        0x8888_0608, // s_or_b64 s[8:9], s[8:9], s[6:7]
+        0x8AFE_7E0A, // s_andn2_b64 exec, s[10:11], exec
+        0xBF88_0005, // s_cbranch_execz EXIT
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0xBF82_FFF6, // s_branch LOOP
+        0xBEFE_040E, // EXIT: s_mov_b64 exec, s[14:15]
+        0xD501_0003,
+        0x0021_0280, // v_cndmask_b32 v3, 0, 1, s[8:9]
+        0xF800_180F,
+        0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let read_past_the_exit = [
+        0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+        0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+        0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0xBE84_04C1, // s_mov_b64 s[4:5], -1
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0007, // s_cbranch_scc1 EXIT
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0x7DA8_0300, // LOOP: v_cmpx_gt_u32 v0, v1
+        0xBF88_0004, // s_cbranch_execz EXIT
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xBF82_FFFA, // s_branch LOOP
+        0xBEFE_040A, // EXIT: s_mov_b64 exec, s[10:11]
+        0x8786_7E04, // s_and_b64 s[6:7], s[4:5], exec
+        0xD501_0003,
+        0x0019_0280, // v_cndmask_b32 v3, 0, 1, s[6:7]
+        0xF800_180F,
+        0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let read_in_a_one_block_loop = [
+        0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+        0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+        0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0xBE88_0480, // s_mov_b64 s[8:9], 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0x7DA6_0300, // LOOP: v_cmpx_le_u32 v0, v1
+        0x8786_7E04, // s_and_b64 s[6:7], s[4:5], exec
+        0x8888_0608, // s_or_b64 s[8:9], s[8:9], s[6:7]
+        0x8AFE_7E0A, // s_andn2_b64 exec, s[10:11], exec
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0xBF89_FFF7, // s_cbranch_execnz LOOP
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xD501_0003,
+        0x0021_0280, // v_cndmask_b32 v3, 0, 1, s[8:9]
+        0xF800_180F,
+        0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    for wave32_host in [false, true] {
+        let check = |code: &[u32], why: &str| match lower_lane_ps(code, wave32_host) {
+            Err(e) => assert!(
+                e.to_string().contains("data, on the host's lanes"),
+                "{why}: {e}"
+            ),
+            Ok(l) => {
+                for (t, got) in run_lane_ps(&l, &[1, 0, u32::MAX, u32::MAX])
+                    .into_iter()
+                    .enumerate()
+                {
+                    if t & 3 > t >> 2 & 3 {
+                        assert_eq!(got[0], 1, "{why}, wave32 host {wave32_host}, pixel {t}");
+                    }
+                }
+            }
+        };
+        for (code, name) in [
+            (&read_at_the_header[..], "header"),
+            (&read_past_the_exit[..], "exit"),
+            (&read_in_a_one_block_loop[..], "one block"),
+        ] {
+            check(code, name);
+            let _dead = super::Raised::new(&lower::DEAD_LANES);
+            check(code, &format!("{name}, dead lanes"));
+            let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+            check(code, &format!("{name}, host-lane joins"));
+        }
+    }
+}
+
+/// A loop's header joins a mask made before the loop (`x <= y`, the lanes that skip the loop)
+/// with data its back edge brings, and reads the join ANDed with EXEC each pass. No lane of the
+/// back edge is in the mask, so `Lower::no_mask_lane_on_edge` (and, through joins,
+/// `Lower::no_mask_lane_through_joins`) took 0 for them: the lanes of an edge read their bit of
+/// a mask another edge brings. That other edge's block ran before the loop, and the latch has
+/// written the register since: a lane on the back edge reads its bit of the data (#102). The
+/// test runs any translation with all-ones data: a pixel with `x >= y + 2` stays a second pass
+/// and reads 1, the others 0.
+#[test]
+fn a_back_edges_lanes_read_the_data_it_brings_not_a_mask_from_before_the_loop() {
+    let code = [
+        0xC802_0002, // v_interp_mov_f32 v0, p0, attr0.x
+        0xC806_0102, // v_interp_mov_f32 v1, p0, attr0.y
+        0xC80A_0202, // v_interp_mov_f32 v2, p0, attr0.z
+        0xBE88_0480, // s_mov_b64 s[8:9], 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xD4C3_0004,
+        0x0202_0300, // v_cmp_le_u32_e64 s[4:5], v0, v1
+        0x8AFE_047E, // s_andn2_b64 exec, exec, s[4:5]
+        0xBF88_0007, // s_cbranch_execz EXIT
+        0x8786_7E04, // LOOP: s_and_b64 s[6:7], s[4:5], exec
+        0x8888_0608, // s_or_b64 s[8:9], s[8:9], s[6:7]
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0x7DA8_0300, // v_cmpx_gt_u32 v0, v1
+        0xBE84_0302, // s_mov_b32 s4, s2
+        0xBE85_0303, // s_mov_b32 s5, s3
+        0xBF89_FFF9, // s_cbranch_execnz LOOP
+        0xBEFE_040E, // EXIT: s_mov_b64 exec, s[14:15]
+        0xD501_0003,
+        0x0021_0280, // v_cndmask_b32 v3, 0, 1, s[8:9]
+        0xF800_180F,
+        0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    for wave32_host in [false, true] {
+        let check = |why: &str| match lower_lane_ps(&code, wave32_host) {
+            Err(e) => assert!(
+                e.to_string().contains("data, on the host's lanes"),
+                "{why}: {e}"
+            ),
+            Ok(l) => {
+                for (t, got) in run_lane_ps(&l, &[1, 0, u32::MAX, u32::MAX])
+                    .into_iter()
+                    .enumerate()
+                {
+                    let want = (t & 3 >= (t >> 2 & 3) + 2) as u32;
+                    assert_eq!(got[0], want, "{why}, wave32 host {wave32_host}, pixel {t}");
+                }
+            }
+        };
+        check("first try");
+        let _dead = super::Raised::new(&lower::DEAD_LANES);
+        check("dead lanes");
+        let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+        check("host-lane joins");
+    }
+}
+
+/// A wave64 mesh program's per-lane loop, as the console compiler writes it: the header joins
+/// data (user data 1 and 2, the register before the loop) with the mask the loop carries; lanes
+/// not done run a region that sets `s[20:21]` to every lane or none (`s_cselect_b64 -1, 0`), and
+/// after it `s_or_b64` with `vcc` (the lanes done) and `s_and_b64 exec` take the lanes out. A
+/// lane that skips the region has its `vcc` bit set, so the OR gives it 1 whatever the register
+/// held: neither edge of the header needs a bit (#102). The test runs the DXIL for every thread:
+/// with the flag set every lane leaves after one pass, without it thread `t` after `(t & 7) + 1`,
+/// whatever the data. Stays refused: that retry's switches down, and an OR with data, which does
+/// not hold those lanes (its bits then reach EXEC).
+#[test]
+fn a_wave64_loop_joins_data_only_an_or_with_vcc_reads_on_its_edge() {
+    use crate::native::{MeshIo, VsOutput};
+    let program = |or: u32| {
+        vec![
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x9004_9203, // s_lshr_b32 s4, s3, 18 (the wave's first thread)
+            0xD765_0000,
+            0x0200_08C1, // v_mbcnt_lo_u32_b32 v0, -1, s4
+            0xD766_0000,
+            0x0202_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0 (the thread)
+            0xBE94_0309, // s_mov_b32 s20, s9
+            0xBE95_030A, // s_mov_b32 s21, s10
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x3602_0087, // v_and_b32 v1, 7, v0
+            0x4A04_0481, // LOOP: v_add_nc_u32 v2, 1, v2
+            0x7D82_0501, // v_cmp_lt_u32 vcc, v1, v2
+            0xBE86_086A, // s_not_b64 s[6:7], vcc
+            0xBE86_2406, // s_and_saveexec_b64 s[6:7], s[6:7]
+            0xBF88_0002, // s_cbranch_execz JOIN
+            0xBF0D_800B, // s_bitcmp1_b32 s11, 0
+            0x8594_80C1, // s_cselect_b64 s[20:21], -1, 0
+            0xBEFE_0406, // JOIN: s_mov_b64 exec, s[6:7]
+            or,          // s_or_b64 s[20:21], s[20:21], vcc (or s[8:9])
+            0x87FE_7E14, // s_and_b64 exec, s[20:21], exec
+            0xBE86_3A06, // s_andn2_wrexec_b64 s[6:7], s[6:7]
+            0xBF85_FFF4, // s_cbranch_scc1 LOOP
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0xF800_020F,
+            0x0202_0202, // exp param0 v2, v2, v2, v2
+            0xF800_0941,
+            0x0000_0000, // exp prim v0, off, off, off done
+            0xF800_08CF,
+            0x0707_0707, // exp pos0 v7, v7, v7, v7 done
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let lower = |code: &[u32], wave32_host: bool| {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![root_const(0, 4)],
+            used: vec![],
+            io: StageIo::Ms(MeshIo {
+                outputs: vec![VsOutput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: bytes_of(code),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        lower::lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![
+                sig_el("SV_Position", 0, 3, 9, 0, Some(0), 4),
+                sig_el("TEXCOORD", 0, 0, 9, 0, Some(1), 4),
+            ],
+            prims: vec![],
+            mesh_stride: 32,
+            mesh_fit: Default::default(),
+            bvh_no_hit: false,
+            builder_fenced: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host,
+            zero_copy_memory: false,
+            volume_uav_range: false,
+            view_marks: false,
+            rect_list: false,
+            copy_params: [0; 32],
+        })
+    };
+    let (vcc, data) = (0x8894_6A14, 0x8894_0814);
+    let refused = |code: &[u32], wave32_host: bool, why: &str| {
+        let err = lower(code, wave32_host).err();
+        assert!(
+            matches!(&err, Some(ShaderError::Unsupported { what, .. }) if what.contains(why)),
+            "wave32_host={wave32_host}: {err:?}"
+        );
+    };
+    let joins = "data, on the host's lanes";
+    for wave32_host in [false, true] {
+        refused(&program(vcc), wave32_host, joins);
+        let _dead = super::Raised::new(&lower::DEAD_LANES);
+        refused(&program(vcc), wave32_host, joins);
+        let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+        let l = lower(&program(vcc), wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+        for (flag, lo, hi) in [
+            (1, 0, 0),
+            (1, 0xA5A5_0F31, 0x1234_8CEF),
+            (0, 0, 0),
+            (0, u32::MAX, u32::MAX),
+        ] {
+            let run = l.values.as_ref().unwrap().run_with_user_data(
+                128,
+                &[],
+                false,
+                &[128, lo, hi, flag],
+            );
+            for thread in 0..128usize {
+                let passes = if flag == 1 {
+                    1
+                } else {
+                    (thread as u32 & 7) + 1
+                };
+                assert_eq!(
+                    run.vertices.get(&(1, 0, thread)),
+                    Some(&passes),
+                    "wave32_host={wave32_host}, flag {flag}, data {lo:#x} {hi:#x}, thread {thread}"
+                );
+            }
+        }
+        // The data's bits reach EXEC through the OR.
+        refused(&program(data), wave32_host, "an opaque lane mask");
+    }
+}
+
+/// A wave64 pixel if/else: the then part sets a mask to all lanes (`s_mov_b64 -1`), the skip of
+/// an empty then part brings data, and the else part's skip relays that join to the end, where
+/// it is ANDed with EXEC. A lane on the data's edge is in the else part's EXEC (the lane is on
+/// that edge because it is not in the then part's), so it never takes the relay: the relay's
+/// lanes all bring -1, and the join at the end takes bit 1 there (#102). Stays refused: that
+/// retry's switches down, and a then part that leaves data rather than a constant.
+#[test]
+fn a_wave64_pixel_relays_a_then_parts_whole_mask_past_an_else_part() {
+    let program = |then: u32| {
+        [
+            0x7E08_0500, // v_readfirstlane_b32 s4, v0
+            0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+            0x7C08_0300, // v_cmp_gt_f32 vcc, v0, v1
+            0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+            0xBF88_0002, // s_cbranch_execz ELSE
+            0x7C22_0500, // v_cmpx_lt_f32 v0, v2
+            then,        // s_mov_b64 s[4:5], -1 (or s[6:7])
+            0x8AFE_7E02, // ELSE: s_andn2_b64 exec, s[2:3], exec
+            0xBF88_0002, // s_cbranch_execz JOIN
+            0x7C02_0500, // v_cmp_lt_f32 vcc, v0, v2
+            0x8B84_7E6A, // s_orn2_b64 s[4:5], vcc, exec
+            0xBEFE_0402, // JOIN: s_mov_b64 exec, s[2:3]
+            0x8784_7E04, // s_and_b64 s[4:5], s[4:5], exec
+            0xD501_0001, 0x0011_E480, // v_cndmask_b32 v1, 0, 1.0, s[4:5]
+            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let (all, data) = (0xBE84_04C1, 0xBE84_0406);
+    let ps = |code: &[u32]| lower_ps(code, true, vec![], vec![], 0, 0, vec![], false);
+    let refused = |code: &[u32]| {
+        let err = ps(code).err().expect("refused").to_string();
+        assert!(err.contains("data, on the host's lanes"), "{err}");
+    };
+    refused(&program(all));
+    let _dead = super::Raised::new(&lower::DEAD_LANES);
+    refused(&program(all));
+    let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+    ps(&program(all)).unwrap_or_else(|e| panic!("{e}"));
+    refused(&program(data));
+}
+
 /// A register holding data is reused as a mask in an if's then part, and the else part, a block
 /// further down, first clears its own lanes' bits of it (`s_andn2` by EXEC). No lane that skipped
 /// the then part reads the data, so the join needs no bit from that edge. With `s_and` by EXEC
@@ -5577,4 +7196,411 @@ fn a_mesh_waterfall_over_the_heap_the_root_signature_places_translates() {
         assert!(err.contains("a descriptor outside the heaps"), "s{base}: {err}");
     }
     assert!(translate(22, Some(&root(1, 0x400))).unwrap_or_else(|e| panic!("{e}")).heap);
+}
+
+/// A wave64 mesh program (128 threads, two console waves) lowered with the vertex output of
+/// `v9` at param 0; user data 0-3 in `s8`-`s11`.
+fn lower_ms(code: &[u32], wave32_host: bool) -> Result<Lowered, ShaderError> {
+    use crate::native::{MeshIo, VsOutput};
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![root_const(0, 4)],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![VsOutput {
+                usage: Usage::Generic,
+                row: 1,
+                param: 0,
+                fp16: false,
+                pack2: false,
+            }],
+            clip_cntl: 0,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: bytes_of(code),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![
+            sig_el("SV_Position", 0, 3, 9, 0, Some(0), 4),
+            sig_el("TEXCOORD", 0, 0, 9, 0, Some(1), 4),
+        ],
+        prims: vec![],
+        mesh_stride: 32,
+        mesh_fit: Default::default(),
+        bvh_no_hit: false,
+        builder_fenced: false,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host,
+        zero_copy_memory: false,
+        volume_uav_range: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+    })
+}
+
+/// The mesh form of [`a_wave64_pixel_relays_a_then_parts_whole_mask_past_an_else_part`]:
+/// threads below user data 0 run the then part, which sets `s[20:21]` to every lane; its skip
+/// brings data (user data 1 and 2); the else part sets the bits of its threads below user data
+/// 3, and its skip relays the first join to the end. A wave whose threads all ran the then part
+/// takes that relay, and every one of its lanes must read 1 there (#102).
+#[test]
+fn a_wave64_mesh_relay_of_a_then_parts_whole_mask_takes_bit_1() {
+    let program = [
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x9004_9203, // s_lshr_b32 s4, s3, 18 (the wave's first thread)
+        0xD765_0000,
+        0x0200_08C1, // v_mbcnt_lo_u32_b32 v0, -1, s4
+        0xD766_0000,
+        0x0202_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0 (the thread)
+        0x7E28_0500, // v_readfirstlane_b32 s20, v0
+        0x7E2A_0500, // v_readfirstlane_b32 s21, v0
+        0x3602_0081, // v_and_b32 v1, 1, v0
+        0x7D88_0008, // v_cmp_gt_u32 vcc, s8, v0
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0xBF88_0002, // s_cbranch_execz ELSE
+        0x7DA4_0280, // v_cmpx_eq_u32 0, v1 (the even threads)
+        0xBE94_04C1, // s_mov_b64 s[20:21], -1
+        0x8AFE_7E06, // ELSE: s_andn2_b64 exec, s[6:7], exec
+        0xBF88_0002, // s_cbranch_execz JOIN
+        0x7D88_000B, // v_cmp_gt_u32 vcc, s11, v0
+        0x8B94_7E6A, // s_orn2_b64 s[20:21], vcc, exec
+        0xBEFE_0406, // JOIN: s_mov_b64 exec, s[6:7]
+        0x8794_7E14, // s_and_b64 s[20:21], s[20:21], exec
+        0xD501_0009,
+        0x0051_E480, // v_cndmask_b32 v9, 0, 1.0, s[20:21]
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xF800_020F,
+        0x0909_0909, // exp param0 v9, v9, v9, v9
+        0xF800_0941,
+        0x0000_0000, // exp prim v0, off, off, off done
+        0xF800_08CF,
+        0x0707_0707, // exp pos0 v7, v7, v7, v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    for wave32_host in [false, true] {
+        let refused = || {
+            let err = lower_ms(&program, wave32_host)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(
+                err.contains("data, on the host's lanes"),
+                "wave32_host={wave32_host}: {err}"
+            );
+        };
+        refused();
+        let _dead = super::Raised::new(&lower::DEAD_LANES);
+        refused();
+        let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+        let l = lower_ms(&program, wave32_host)
+            .unwrap_or_else(|e| panic!("wave32_host={wave32_host}: {e}"));
+        let (lo, hi) = (0xA5A5_0F31u32, 0x1234_8CEFu32);
+        for (count, below) in [(128, 0), (100, 90), (40, 20), (0, 70), (64, 100)] {
+            let run = l.values.as_ref().unwrap().run_with_user_data(
+                128,
+                &[],
+                false,
+                &[count, lo, hi, below],
+            );
+            for thread in 0..128usize {
+                let t = thread as u32;
+                let bit = u32::from(t < count && t.is_multiple_of(2) || t < below);
+                assert_eq!(
+                    run.vertices.get(&(1, 0, thread)),
+                    Some(&(bit * 1.0f32.to_bits())),
+                    "wave32_host={wave32_host}, count {count}, below {below}, thread {thread}"
+                );
+            }
+        }
+    }
+}
+
+/// The program of [`a_wave64_pixel_relays_a_then_parts_whole_mask_past_an_else_part`] up to
+/// its read of the joined mask (into `v1`), with `head` before the if (ending in the compare that
+/// sets `vcc`), `then` its then part (after its `v_cmpx`) and `else_` the start of the else part.
+fn relay_program(head: &[u32], then: &[u32], else_: &[u32]) -> Vec<u32> {
+    let mut code = head.to_vec();
+    code.extend([
+        0xBE82_246A,                     // s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0001 + then.len() as u32, // s_cbranch_execz ELSE
+        0x7C22_0500,                     // v_cmpx_lt_f32 v0, v2
+    ]);
+    code.extend(then);
+    code.extend(else_);
+    code.extend([
+        0x8AFE_7E02, // ELSE: s_andn2_b64 exec, s[2:3], exec
+        0xBF88_0002, // s_cbranch_execz JOIN
+        0x7C02_0500, // v_cmp_lt_f32 vcc, v0, v2
+        0x8B84_7E6A, // s_orn2_b64 s[4:5], vcc, exec
+        0xBEFE_0402, // JOIN: s_mov_b64 exec, s[2:3]
+        0x8784_7E04, // s_and_b64 s[4:5], s[4:5], exec
+        0xD501_0001,
+        0x0011_E480, // v_cndmask_b32 v1, 0, 1.0, s[4:5]
+    ]);
+    code
+}
+
+/// [`relay_program`] as a pixel program, lowered in the retry a host-lanes join asks for
+/// (`DEAD_LANES` and `HOST_LANE_JOINS`): the error, if any.
+fn relay_in_retry(head: &[u32], then: &[u32], else_: &[u32]) -> Option<String> {
+    let mut code = relay_program(head, then, else_);
+    code.extend([
+        0xF800_180F,
+        0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+        0xBF81_0000, // s_endpgm
+    ]);
+    let _dead = super::Raised::new(&lower::DEAD_LANES);
+    let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+    lower_ps(&code, true, vec![], vec![], 0, 0, vec![], false)
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// `s[4:5]` as data, and the if's compare.
+const DATA_AND_COMPARE: [u32; 3] = [
+    0x7E08_0500, // v_readfirstlane_b32 s4, v0
+    0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+    0x7C08_0300, // v_cmp_gt_f32 vcc, v0, v1
+];
+
+/// The then part ends in a uniform branch (`s_cmp_eq_u32 s4, 0`, `s_cbranch_scc1`) round its
+/// last write, so the else part's join has three edges: the skip's data, which no lane that
+/// takes the relay brings, and two constants. The same constant on both is that bit; -1 on one
+/// and 0 on the other stays refused, as either may be the wave's (#102).
+#[test]
+fn a_wave64_pixel_relay_takes_a_joined_constant_only_where_every_edge_brings_it() {
+    let then = |first: u32| [0xBF06_8004, first, 0xBF85_0001, 0xBE84_04C1];
+    let (all, none) = (0xBE84_04C1, 0xBE84_0480); // s_mov_b64 s[4:5], -1 (or 0)
+    assert_eq!(relay_in_retry(&DATA_AND_COMPARE, &then(all), &[]), None);
+    let err = relay_in_retry(&DATA_AND_COMPARE, &then(none), &[]).expect("refused");
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+}
+
+/// The relay's join needs no bit from the skip's edge only where neither dword of the pair is
+/// read on it: with the high dword's join also copied out (`s_mov_b32 s6, s5`), that edge is not
+/// one the lanes never see, and the join stays refused (#102).
+#[test]
+fn a_wave64_pixel_relay_skips_an_edge_only_where_both_dwords_are_unneeded() {
+    let then = [0xBE84_04C1]; // s_mov_b64 s[4:5], -1
+    assert_eq!(relay_in_retry(&DATA_AND_COMPARE, &then, &[]), None);
+    let err = relay_in_retry(&DATA_AND_COMPARE, &then, &[0xBE86_0305]).expect("refused");
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+}
+
+/// The high dword is joined in an earlier block (an if round `s_mov_b32 s5, -1`), the then part
+/// writes only the low one: the relay's two dwords are not one join's, and it stays refused
+/// (#102).
+#[test]
+fn a_wave64_pixel_relay_stays_refused_where_its_high_dword_joins_in_another_block() {
+    let head = [
+        0x7E08_0500, // v_readfirstlane_b32 s4, v0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x7C02_0500, // v_cmp_lt_f32 vcc, v0, v2
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0xBE85_03C1, // s_mov_b32 s5, -1
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7C08_0300, // v_cmp_gt_f32 vcc, v0, v1
+    ];
+    let err = relay_in_retry(&head, &[0xBE84_03C1], &[]).expect("refused"); // s_mov_b32 s4, -1
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+}
+
+/// An if before the program's own joins `vcc`, which the program's if then takes as its
+/// compare: a mask joined in another block on the lanes' paths into the else part's three-edge join: the relay rule takes cases only on masks joined
+/// in that block, and the program translates (8efb4233's shape, where the other block's join
+/// has fewer edges than this one, #102).
+#[test]
+fn a_wave64_pixel_relay_takes_no_case_on_a_mask_joined_in_another_block() {
+    let head = [
+        0x7E08_0500, // v_readfirstlane_b32 s4, v0
+        0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+        0x7C08_0300, // v_cmp_gt_f32 vcc, v0, v1
+        0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7C02_0500, // v_cmp_lt_f32 vcc, v0, v2
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+    ];
+    // s_cmp_eq_u32 s4, 0; s_mov_b64 s[4:5], -1; s_cbranch_scc1 +1; s_mov_b64 s[4:5], -1
+    let then = [0xBF06_8004, 0xBE84_04C1, 0xBF85_0001, 0xBE84_04C1];
+    assert_eq!(relay_in_retry(&head, &then, &[]), None);
+}
+
+/// The program of [`a_wave64_pixel_relays_a_then_parts_whole_mask_past_an_else_part`] as wave64
+/// compute (the bit stored to LDS): the relay of a joined constant is not taken there, and it
+/// stays refused in the same retry (#102).
+#[test]
+fn a_wave64_compute_relay_of_a_joined_constant_stays_refused() {
+    use crate::native::ComputeIo;
+    let mut code = relay_program(&DATA_AND_COMPARE, &[0xBE84_04C1], &[]);
+    code.extend([
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xD834_0000,
+        0x0000_0102, // ds_write_b32 v2, v1
+        0xBF81_0000, // s_endpgm
+    ]);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 15,
+            threads: [64, 1, 1],
+        }),
+        code: bytes_of(&code),
+    };
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let _dead = super::Raised::new(&lower::DEAD_LANES);
+    let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+    let err = lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        mesh_fit: Default::default(),
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: false,
+        zero_copy_memory: false,
+        volume_uav_range: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        bvh_no_hit: false,
+        builder_fenced: false,
+    })
+    .err()
+    .expect("refused")
+    .to_string();
+    assert!(err.contains("data, on the host's lanes"), "{err}");
+}
+
+/// A wave32 pixel program in whole-quad mode that discards (`s_wqm_b32` of the live mask and
+/// `s_cbranch_execz` to a null export), then discards again inside a region (`v_cmpx`, then
+/// `s_andn2` of the live mask by a per-lane compare, `s_cselect_b32 exec_lo, exec_lo, 0` and
+/// `s_cbranch_scc0` to the same export), then joins a mask (`s_mov_b32 s4, 0` in a then part)
+/// with the data the skip brings, spilled to a VGPR lane that the else part overwrites before any
+/// lane of that edge restores it (the world pixel programs 3a8707e6 and c4aed9a5, #102). The first
+/// form refuses the join ("on the host's lanes"); the killing form (`structure::killing`) refuses
+/// EXEC joined at the export, the second discard's SCC being a number of lanes outside the region.
+/// Both refused, the first form's refusal is the one the ladder sees, so the host-lanes retry
+/// (`lower::HOST_LANE_JOINS`) runs and translates the first form: the same program as with that
+/// retry's switches up from the start. Stays refused, by the join, where the else part restores
+/// the spill before writing it.
+#[test]
+fn a_discarding_pixel_program_both_forms_refuse_takes_the_host_lanes_retry() {
+    let program = |else_part: &[u32]| {
+        let mut code = vec![
+            0xBE8E_037E, // s_mov_b32 s14, exec_lo (the live mask)
+            0x7C02_0280, // v_cmp_lt_f32 vcc_lo, 0, v1
+            0x8A0E_6A0E, // s_andn2_b32 s14, s14, vcc_lo (a first discard)
+            0xBEFE_090E, // s_wqm_b32 exec_lo, s14
+            0xBF88_0000, // s_cbranch_execz EXIT (set below)
+            0x7C22_0480, // v_cmpx_lt_f32 0, v2
+            0xBF88_0005, // s_cbranch_execz JOIN0
+            0x7C02_0680, // v_cmp_lt_f32 vcc_lo, 0, v3
+            0x8712_7E6A, // s_and_b32 s18, vcc_lo, exec_lo
+            0x8A0E_120E, // s_andn2_b32 s14, s14, s18 (the discard)
+            0x857E_807E, // s_cselect_b32 exec_lo, exec_lo, 0
+            0xBF84_0000, // s_cbranch_scc0 EXIT (set below)
+            0xBEFE_090E, // JOIN0: s_wqm_b32 exec_lo, s14
+            0x7E08_0500, // v_readfirstlane_b32 s4, v0
+            0xBE8A_037E, // s_mov_b32 s10, exec_lo
+            0x7C28_0300, // v_cmpx_gt_f32 v0, v1
+            0xBF88_0002, // s_cbranch_execz ELSE
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xBF82_0001, // s_branch JOIN
+            0xBF80_0000, // ELSE: s_nop 0
+            0xD761_0003,
+            0x0201_0004, // JOIN: v_writelane_b32 v3, s4, 0
+            0x8A7E_7E0A, // s_andn2_b32 exec_lo, s10, exec_lo
+            0xBF88_0000 | (else_part.len() as u32 + 1), // s_cbranch_execz SKIP
+        ];
+        code.extend(else_part);
+        code.extend([
+            0xBF82_0002, // s_branch END
+            0xD760_000C,
+            0x0201_0103, // SKIP: v_readlane_b32 s12, v3, 0
+            0xBEFE_030A, // END: s_mov_b32 exec_lo, s10
+            0xD501_0001,
+            0x0031_E480, // v_cndmask_b32 v1, 0, 1.0, s12
+            0xF800_180F,
+            0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let exit = code.len() as u32;
+        code[4] |= exit - 5;
+        code[11] |= exit - 12;
+        code.extend([
+            0xF800_1890,
+            0x0000_0000, // EXIT: exp null off, off, off, off done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        code
+    };
+    let writes = [
+        0xD401_000C,
+        0x0202_0500, // v_cmp_lt_f32 s12, v0, v2
+        0xD761_0003,
+        0x0201_000C, // v_writelane_b32 v3, s12, 0
+    ];
+    let restores = [
+        0xD760_000C,
+        0x0201_0103, // v_readlane_b32 s12, v3, 0
+        0xBF80_0000,
+        0xBF80_0000, // s_nop 0; s_nop 0
+    ];
+    let shader = |else_part: &[u32]| {
+        translate_with(
+            &crate::native::synthetic::pixel(&program(else_part), 0, &[]),
+            Options::default(),
+        )
+    };
+    let made = shader(&writes).unwrap_or_else(|e| panic!("{e}"));
+    let retried = {
+        let _dead = super::Raised::new(&lower::DEAD_LANES);
+        let _joins = super::Raised::new(&lower::HOST_LANE_JOINS);
+        shader(&writes).unwrap_or_else(|e| panic!("with the retry's switches: {e}"))
+    };
+    assert!(
+        made.dxil == retried.dxil,
+        "not the host-lanes retry's program"
+    );
+    let Err(err) = shader(&restores) else {
+        panic!("translated")
+    };
+    assert!(
+        err.to_string().contains("data, on the host's lanes"),
+        "{err}"
+    );
 }

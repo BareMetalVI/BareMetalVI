@@ -290,19 +290,21 @@ mod tests {
         use super::super::super::*;
         use baremetal_formats::texture::{Desc, Swizzle};
 
-        fn layout() -> Layout {
-            Layout::new(&Desc {
-                dimension: Dimension::Tex2d,
-                width: 8,
-                height: 8,
-                depth: 1,
-                mips: 1,
-                element_bytes: 4,
-                block: 1,
-                samples: 1,
-                swizzle: Swizzle::LINEAR,
-            })
-            .unwrap()
+        fn layout() -> Arc<Layout> {
+            Arc::new(
+                Layout::new(&Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::LINEAR,
+                })
+                .unwrap(),
+            )
         }
 
         /// 200 textures of 256 bytes; every fifth one blank.

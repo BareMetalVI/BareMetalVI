@@ -63,8 +63,9 @@ impl Job {
             if let Some((bands, mips)) = bands {
                 (bands, mips, Ok(()))
             } else if blank && self.uploaded_mips == 0 {
-                // Guess: fresh host textures start zeroed (`MTLStorageMode::Shared`; Metal does not
-                // document it, see docs/native-host.md), so a never-uploaded
+                // Guess, checked by `a_new_texture_reads_zero_after_filled_ones_were_released`
+                // (baremetal-metal `tests/resources.rs`, #17): fresh host textures start zeroed
+                // (`MTLStorageMode::Shared`; Metal does not document it), so a never-uploaded
                 // all-zero texture needs neither staging allocation, CPU detile, nor `replaceRegion`.
                 crate::native::dropped_work::ZERO_TEXTURE_READS
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -72,13 +73,14 @@ impl Job {
             } else if let Some(narrowed) = narrowed {
                 narrowed
             } else {
-                detile_changed(
+                detile_changed_hint(
                     &self.layout,
                     self.dimension,
                     self.format,
                     tiled,
                     self.uploaded_mips,
                     self.skip,
+                    changed && addressable && !blank,
                 )
             }
         });

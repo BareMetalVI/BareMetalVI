@@ -38,6 +38,7 @@ pub(super) struct CleanTables {
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
+    touching: RefCell<Vec<usize>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -66,20 +67,25 @@ impl CleanTables {
     /// The parts of `table` not known clean under `dependencies`, in order. Give the vector back
     /// to [`Self::recycle`] when done.
     pub fn gaps(&self, (addr, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
-        let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
-        gaps.clear();
         if first >= end {
-            return gaps;
+            return Vec::new();
         }
         let entries = self.entries.borrow();
         let clean = entries.get(&(addr, id)).filter(|c| self.active.get() && c.dependencies == Some(dependencies));
         let Some(clean) = clean else {
+            let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
+            gaps.clear();
             gaps.push((first, end));
             return gaps;
         };
+        let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
+        if before.is_some_and(|(_, b)| b >= end) {
+            return Vec::new();
+        }
+        let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
+        gaps.clear();
         let mut from = first;
         // The range starting at or before `first` may reach into the table; then those after it.
-        let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
         for (a, b) in before.into_iter().chain(clean.ranges.range(first + 1..end).map(|(&a, &b)| (a, b))) {
             if from >= end {
                 break;
@@ -96,7 +102,9 @@ impl CleanTables {
     }
 
     pub fn recycle(&self, gaps: Vec<(usize, usize)>) {
-        *self.scratch.borrow_mut() = gaps;
+        if gaps.capacity() != 0 {
+            *self.scratch.borrow_mut() = gaps;
+        }
     }
 
     pub fn mark(&self, (addr, id, first, end): Table, dependencies: Dependencies) {
@@ -113,14 +121,17 @@ impl CleanTables {
         }
         let (mut a, mut b) = (first, end);
         // Merge every range that overlaps or touches [a, b).
-        let touching: Vec<usize> = clean
-            .ranges
-            .range(..=b)
-            .rev()
-            .take_while(|&(_, &e)| e >= a)
-            .map(|(&s, _)| s)
-            .collect();
-        for s in touching {
+        let mut touching = self.touching.borrow_mut();
+        touching.clear();
+        touching.extend(
+            clean
+                .ranges
+                .range(..=b)
+                .rev()
+                .take_while(|&(_, &e)| e >= a)
+                .map(|(&s, _)| s),
+        );
+        for &s in touching.iter() {
             let e = clean.ranges.remove(&s).expect("listed");
             a = a.min(s);
             b = b.max(e);

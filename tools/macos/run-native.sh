@@ -8,7 +8,7 @@
 #   --lifted DIR          use the lift in DIR (default: one per game build and baked settings, shared by checkouts)
 #   --relift              run tools/macos/lift-all.sh before the run even when a lift exists (incremental)
 # Without a lift, the run first lifts the title with tools/macos/lift-all.sh: about 40 minutes, once per game build
-# and BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG values, which the lift bakes in.
+# and BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG/MAX_FRAME_DELTA values, which the lift bakes in.
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail

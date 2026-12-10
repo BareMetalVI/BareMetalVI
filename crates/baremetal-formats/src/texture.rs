@@ -827,18 +827,25 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk(
-            tiled.len(),
+        let valid = self.validate_walk(tiled.len(), mip, slice, linear.len(), row_pitch, depth_pitch, None)?;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(micro) = self.detect_micro_tile(valid.m) {
+            return self.detile_neon(tiled, mip, linear, row_pitch, depth_pitch, &valid, micro);
+        }
+        self.walk_range(
             mip,
-            slice,
             linear.len(),
             row_pitch,
             depth_pitch,
-            None,
+            &valid,
+            0..valid.m.width,
+            0..valid.m.height,
+            0,
             |t, l, len| {
                 linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
             },
-        )
+        );
+        Ok(())
     }
 
     /// Detile block rows of a 2D mip into a buffer whose first row is `rows.start`.
@@ -849,9 +856,16 @@ impl Layout {
         if self.desc.dimension != Dimension::Tex2d {
             return Err(Error::Unsupported);
         }
-        self.walk(tiled.len(), mip, slice, linear.len(), row_pitch, 0, Some(rows), |t, l, n| {
+        let valid = self.validate_walk(tiled.len(), mip, slice, linear.len(), row_pitch, 0, Some(rows))?;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(micro) = self.detect_micro_tile(valid.m) {
+            return self.detile_neon(tiled, mip, linear, row_pitch, 0, &valid, micro);
+        }
+        let rows_origin = valid.rows.start;
+        self.walk_range(mip, linear.len(), row_pitch, 0, &valid, 0..valid.m.width, valid.rows.clone(), rows_origin, |t, l, n| {
             linear[l..][..n].copy_from_slice(&tiled[t..][..n]);
-        })
+        });
+        Ok(())
     }
 
     /// Conservative source spans for 2D row bands. Swizzled bands are aligned to a tile
@@ -914,8 +928,25 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
         rows: Option<std::ops::Range<u32>>,
-        mut copy: impl FnMut(usize, usize, usize),
+        copy: impl FnMut(usize, usize, usize),
     ) -> Result<(), Error> {
+        let valid = self.validate_walk(tiled_len, mip, slice, linear_len, row_pitch, depth_pitch, rows)?;
+        let rows_origin = valid.rows.start;
+        self.walk_range(mip, linear_len, row_pitch, depth_pitch, &valid, 0..valid.m.width, valid.rows.clone(), rows_origin, copy);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_walk<'a>(
+        &'a self,
+        tiled_len: usize,
+        mip: u32,
+        slice: u32,
+        linear_len: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+        rows: Option<std::ops::Range<u32>>,
+    ) -> Result<WalkValid<'a>, Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let rows = rows.unwrap_or(0..m.height);
         if rows.is_empty() || rows.end > m.height {
@@ -955,6 +986,29 @@ impl Layout {
         if tiled_len < self.size as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        Ok(WalkValid { m, rows, first, depth, n })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_range(
+        &self,
+        _mip: u32,
+        _linear_len: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+        valid: &WalkValid<'_>,
+        cols: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        rows_origin: u32,
+        mut copy: impl FnMut(usize, usize, usize),
+    ) {
+        if cols.is_empty() || rows.is_empty() {
+            return;
+        }
+        let m = valid.m;
+        let n = valid.n;
+        let depth = valid.depth;
+        let first = valid.first;
         if let Some(xor) = &self.xor {
             let [bw, bh, _] = self.block;
             let log2 = self.alignment.trailing_zeros();
@@ -986,10 +1040,31 @@ impl Layout {
                     xor.x[sx as usize & (XOR_XY - 1)] as usize,
                 )
             };
-            let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
-            let (mut b0, mut x0) = col_parts(0);
-            let mut l0 = 0usize;
-            for x in 1..m.width {
+            thread_local! {
+                static XOR_RUNS: std::cell::RefCell<Vec<(usize, usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            struct XorRunsGuard(Vec<(usize, usize, usize, usize)>);
+            impl Drop for XorRunsGuard {
+                fn drop(&mut self) {
+                    let _ = XOR_RUNS.try_with(|cell| {
+                        if let Ok(mut c) = cell.try_borrow_mut()
+                            && self.0.capacity() > c.capacity()
+                        {
+                            *c = std::mem::take(&mut self.0);
+                        }
+                    });
+                }
+            }
+            let mut runs_guard = XorRunsGuard(
+                XOR_RUNS
+                    .try_with(|cell| cell.try_borrow_mut().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default())
+                    .unwrap_or_default(),
+            );
+            let runs = &mut runs_guard.0;
+            runs.clear();
+            let (mut b0, mut x0) = col_parts(cols.start);
+            let mut l0 = cols.start as usize * n;
+            for x in cols.start + 1..cols.end {
                 let (bx, xx) = col_parts(x);
                 let at = x as usize * n;
                 let len = at - l0;
@@ -1001,7 +1076,7 @@ impl Layout {
                     (b0, x0, l0) = (bx, xx, at);
                 }
             }
-            runs.push((b0, x0, l0, bytes - l0));
+            runs.push((b0, x0, l0, cols.end as usize * n - l0));
             let (body, last) = runs.split_at(runs.len().saturating_sub(1));
             let run_len = body
                 .first()
@@ -1017,7 +1092,7 @@ impl Layout {
                     let row_base =
                         z_base + (((u64::from(sy / bh) * pitch_blocks) << log2) as usize);
                     let yz_xor = (xor.y[sy as usize & (XOR_XY - 1)] as usize) ^ z_xor;
-                    let linear_row = z as usize * depth_pitch + (y - rows.start) as usize * row_pitch;
+                    let linear_row = z as usize * depth_pitch + (y - rows_origin) as usize * row_pitch;
                     match run_len {
                         Some(1) => copy_xor_runs::<1>(body, row_base, yz_xor, linear_row, &mut copy),
                         Some(2) => copy_xor_runs::<2>(body, row_base, yz_xor, linear_row, &mut copy),
@@ -1030,16 +1105,39 @@ impl Layout {
                     copy_xor_runs::<0>(last, row_base, yz_xor, linear_row, &mut copy);
                 }
             }
-            return Ok(());
+            return;
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
+        thread_local! {
+            static LINEAR_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct LinearRunsGuard(Vec<(usize, usize, usize)>);
+        impl Drop for LinearRunsGuard {
+            fn drop(&mut self) {
+                let _ = LINEAR_RUNS.try_with(|cell| {
+                    if let Ok(mut c) = cell.try_borrow_mut()
+                        && self.0.capacity() > c.capacity()
+                    {
+                        *c = std::mem::take(&mut self.0);
+                    }
+                });
+            }
+        }
+        let mut runs_guard = LinearRunsGuard(
+            LINEAR_RUNS
+                .try_with(|cell| cell.try_borrow_mut().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default())
+                .unwrap_or_default(),
+        );
+        let runs = &mut runs_guard.0;
+        runs.clear();
+        let col_start_byte = cols.start as usize * n;
+        let col_bytes = cols.end as usize * n - col_start_byte;
         if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
+            let mut first_linear = col_start_byte;
+            let mut first_tiled = self.column(m, cols.start) as usize;
+            for x in cols.start + 1..cols.end {
                 let offset = self.column(m, x) as usize;
                 let at = x as usize * n;
                 if offset != first_tiled + (at - first_linear) {
@@ -1048,7 +1146,7 @@ impl Layout {
                     first_linear = at;
                 }
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+            runs.push((first_tiled, first_linear, cols.end as usize * n - first_linear));
         }
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them with a compile-time length.
@@ -1061,10 +1159,10 @@ impl Layout {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in rows.clone() {
-                let linear_row = z as usize * depth_pitch + (y - rows.start) as usize * row_pitch;
+                let linear_row = z as usize * depth_pitch + (y - rows_origin) as usize * row_pitch;
                 if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy(tiled_row as usize, linear_row, bytes);
+                    let tiled_row = base + (u64::from(y) * u64::from(m.pitch) + u64::from(cols.start)) * n as u64;
+                    copy(tiled_row as usize, linear_row + col_start_byte, col_bytes);
                 } else {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
                     match run_len {
@@ -1077,7 +1175,481 @@ impl Layout {
                 }
             }
         }
+    }
+}
+
+struct WalkValid<'a> {
+    m: &'a Mip,
+    rows: std::ops::Range<u32>,
+    first: u32,
+    depth: u32,
+    n: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MicroKind {
+    /// 16B & 8B Thin S (`4x4` of 16B chunks stored column-major inside 256B).
+    Transpose16x4,
+    /// 16B Thin D & 16B Z_X (`4x4` of 16B elements: 32B row halves at 0/64, 32/96, 128/192, 160/224).
+    ThinD64,
+    /// 8B Thin D (`8x4` = `4x4` of 16B pairs: y=0 at 0/32/64/96, y=1 at 16/48/80/112, etc.).
+    ThinD8B,
+    /// 8B Z_X (`8x4` = `4x4` of 16B pairs: y=0 at 0/32/128/160, y=1 at 16/48/144/176, etc.).
+    ZX8x4,
+    /// 4B Thin S (`8x8` = 32B/row: y at 16*y and 128 + 16*y).
+    ThinS4B,
+    /// 4B Thin D (`8x8` = 32B/row: y=0..4 at 16*y / 64+16*y, y=4..8 at +128).
+    ThinD4B,
+    /// 4B Z_X (`8x8` Morton 4B).
+    ZX4B,
+    /// 1B Thin S (`16x16` row-major inside 256B: `y` at `16*y`).
+    ThinS1B,
+    /// 1B Thin D (`16x16`: two 8B halves at `s` and `s + 64` with `y0`/`y1` swapped).
+    ThinD1B,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct MicroSpec {
+    kind: MicroKind,
+    mw: u32,
+    mh: u32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Layout {
+    fn detect_micro_tile(&self, m: &Mip) -> Option<MicroSpec> {
+        if self.thick
+            || self.desc.swizzle == Swizzle::LINEAR
+            || self.alignment < 256
+            || self.desc.samples != 1
+            || (self.pipe_bank & 0xFF) != 0
+        {
+            return None;
+        }
+        let elem = self.desc.element_bytes;
+        if !matches!(elem, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        let spec = if let Some(xor) = &self.xor {
+            if xor.bits.len() < 8 {
+                return None;
+            }
+            let elog = elem.trailing_zeros() as usize;
+            if xor.bits[..elog].iter().any(|b| *b != [0, 0, 0]) {
+                return None;
+            }
+            // Encode each address bit in elog..8 as (is_y, coord_bit_index).
+            let mut tags = [(false, 0u8); 8];
+            let mut nx = 0u32;
+            let mut ny = 0u32;
+            for (bit_idx, b) in xor.bits.iter().enumerate().take(8).skip(elog) {
+                if b[2] != 0 {
+                    return None;
+                }
+                match (b[0], b[1]) {
+                    (xm, 0) if xm.is_power_of_two() => {
+                        tags[bit_idx] = (false, xm.trailing_zeros() as u8);
+                        nx += 1;
+                    }
+                    (0, ym) if ym.is_power_of_two() => {
+                        tags[bit_idx] = (true, ym.trailing_zeros() as u8);
+                        ny += 1;
+                    }
+                    _ => return None,
+                }
+            }
+            let mw = 1u32 << nx;
+            let mh = 1u32 << ny;
+            let x_mask = (mw - 1) as u16;
+            let y_mask = (mh - 1) as u16;
+            if xor.bits[8..].iter().any(|b| (b[0] & x_mask) != 0 || (b[1] & y_mask) != 0) {
+                return None;
+            }
+            let kind = match elem {
+                16 => match &tags[4..8] {
+                    [(true, 0), (true, 1), (false, 0), (false, 1)] => MicroKind::Transpose16x4,
+                    [(false, 0), (true, 0), (false, 1), (true, 1)] => MicroKind::ThinD64,
+                    _ => return None,
+                },
+                8 => {
+                    if tags[3] != (false, 0) {
+                        return None;
+                    }
+                    match &tags[4..8] {
+                        [(true, 0), (true, 1), (false, 1), (false, 2)] => MicroKind::Transpose16x4,
+                        [(true, 0), (false, 1), (false, 2), (true, 1)] => MicroKind::ThinD8B,
+                        [(true, 0), (false, 1), (true, 1), (false, 2)] => MicroKind::ZX8x4,
+                        _ => return None,
+                    }
+                }
+                4 => {
+                    if tags[2] != (false, 0) {
+                        return None;
+                    }
+                    match &tags[3..8] {
+                        [(false, 1), (true, 0), (true, 1), (true, 2), (false, 2)] => MicroKind::ThinS4B,
+                        [(false, 1), (true, 0), (true, 1), (false, 2), (true, 2)] => MicroKind::ThinD4B,
+                        [(true, 0), (false, 1), (true, 1), (false, 2), (true, 2)] => MicroKind::ZX4B,
+                        _ => return None,
+                    }
+                }
+                2 => {
+                    match &tags[1..8] {
+                        [(false, 0), (false, 1), (false, 2), (true, 0), (true, 1), (true, 2), (false, 3)] => {
+                            MicroKind::ThinS4B
+                        }
+                        _ => return None,
+                    }
+                }
+                1 => {
+                    match &tags[0..8] {
+                        [(false, 0), (false, 1), (false, 2), (false, 3), (true, 0), (true, 1), (true, 2), (true, 3)] => {
+                            MicroKind::ThinS1B
+                        }
+                        [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0), (true, 2), (false, 3), (true, 3)] => {
+                            MicroKind::ThinD1B
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            MicroSpec { kind, mw, mh }
+        } else {
+            // Non-XOR thin S/D modes.
+            let (kind, mw, mh) = match (elem, self.desc.swizzle.display()) {
+                (16, false) => (MicroKind::Transpose16x4, 4, 4),
+                (16, true) => (MicroKind::ThinD64, 4, 4),
+                (8, false) => (MicroKind::Transpose16x4, 8, 4),
+                (8, true) => (MicroKind::ThinD8B, 8, 4),
+                (4, false) => (MicroKind::ThinS4B, 8, 8),
+                (4, true) => (MicroKind::ThinD4B, 8, 8),
+                (2, _) => (MicroKind::ThinS4B, 16, 8),
+                (1, false) => (MicroKind::ThinS1B, 16, 16),
+                (1, true) => (MicroKind::ThinD1B, 16, 16),
+                _ => return None,
+            };
+            if self.block[0] < mw || self.block[1] < mh {
+                return None;
+            }
+            MicroSpec { kind, mw, mh }
+        };
+        let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        if !tx.is_multiple_of(spec.mw) || !ty.is_multiple_of(spec.mh) {
+            return None;
+        }
+        Some(spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detile_neon(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+        valid: &WalkValid<'_>,
+        spec: MicroSpec,
+    ) -> Result<(), Error> {
+        let m = valid.m;
+        let rows = valid.rows.clone();
+        let rows_origin = rows.start;
+        let mw = spec.mw;
+        let mh = spec.mh;
+        let full_cols = m.width / mw;
+        let full_cols_end = full_cols * mw;
+        let band_start = rows.start.next_multiple_of(mh).min(rows.end);
+        let band_end = (rows.end / mh * mh).max(band_start);
+
+        // Top unaligned rows.
+        if rows.start < band_start {
+            let r = rows.start..band_start;
+            self.walk_range(mip, linear.len(), row_pitch, depth_pitch, valid, 0..m.width, r, rows_origin, |t, l, len| {
+                linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
+            });
+        }
+        // Aligned micro-tile interior.
+        if band_end > band_start && full_cols > 0 {
+            let micro_row_bytes = mw as usize * valid.n;
+            let [bw, bh, _] = self.block;
+            let bw_shift = if bw.is_power_of_two() { Some(bw.trailing_zeros()) } else { None };
+            let bh_shift = if bh.is_power_of_two() { Some(bh.trailing_zeros()) } else { None };
+            let log2 = self.alignment.trailing_zeros();
+            let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+            let pitch_blocks = u64::from(m.pitch / bw);
+            let tiled_ptr = tiled.as_ptr();
+            let tiled_len = tiled.len();
+            let linear_ptr = linear.as_mut_ptr();
+            let linear_len = linear.len();
+            let row_limit = (mh as usize - 1) * row_pitch + micro_row_bytes;
+            for z in 0..valid.depth {
+                let gz = valid.first + z;
+                let (s, inner) = self.split(gz);
+                let slice_base = (u64::from(s) * self.slice_size + m.offset) as usize;
+                let linear_slice = z as usize * depth_pitch;
+                if let Some(xor) = &self.xor {
+                    let z_xor = (xor.z[gz as usize & (XOR_Z - 1)] ^ self.pipe_bank) as usize;
+                    for y in (band_start..band_end).step_by(mh as usize) {
+                        let sy = y + ty;
+                        let by = bh_shift.map_or_else(|| sy / bh, |sh| sy >> sh);
+                        let row_block = slice_base + (((u64::from(by) * pitch_blocks) << log2) as usize);
+                        let yz_xor = (xor.y[sy as usize & (XOR_XY - 1)] as usize) ^ z_xor;
+                        let linear_y = linear_slice + (y - rows_origin) as usize * row_pitch;
+                        assert!(linear_y + (full_cols as usize - 1) * micro_row_bytes + row_limit <= linear_len);
+                        for tile_col in 0..full_cols {
+                            let sx = tile_col * mw + tx;
+                            let bx = bw_shift.map_or_else(|| sx / bw, |sh| sx >> sh);
+                            let col_block = (u64::from(bx) << log2) as usize;
+                            let tile_base = row_block + col_block + ((xor.x[sx as usize & (XOR_XY - 1)] as usize) ^ yz_xor);
+                            let linear_off = linear_y + tile_col as usize * micro_row_bytes;
+                            assert!(tile_base + 256 <= tiled_len);
+                            // SAFETY: asserted that `[tile_base..tile_base + 256]` lies inside `tiled`
+                            // and the row assertion above covers all `mh` output rows inside `linear`.
+                            unsafe {
+                                detile_micro_256(
+                                    spec.kind,
+                                    tiled_ptr.add(tile_base),
+                                    linear_ptr.add(linear_off),
+                                    row_pitch,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for y in (band_start..band_end).step_by(mh as usize) {
+                        let tiled_row = (slice_base as u64 + self.row(m, y, inner)) as usize;
+                        let linear_y = linear_slice + (y - rows_origin) as usize * row_pitch;
+                        assert!(linear_y + (full_cols as usize - 1) * micro_row_bytes + row_limit <= linear_len);
+                        for tile_col in 0..full_cols {
+                            let tile_base = tiled_row + self.column(m, tile_col * mw) as usize;
+                            let linear_off = linear_y + tile_col as usize * micro_row_bytes;
+                            assert!(tile_base + 256 <= tiled_len);
+                            // SAFETY: asserted that `[tile_base..tile_base + 256]` lies inside `tiled`
+                            // and the row assertion above covers all `mh` output rows inside `linear`.
+                            unsafe {
+                                detile_micro_256(
+                                    spec.kind,
+                                    tiled_ptr.add(tile_base),
+                                    linear_ptr.add(linear_off),
+                                    row_pitch,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Right-edge partial columns for interior rows.
+            if full_cols_end < m.width {
+                self.walk_range(mip, linear.len(), row_pitch, depth_pitch, valid, full_cols_end..m.width, band_start..band_end, rows_origin, |t, l, len| {
+                    linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
+                });
+            }
+        } else if band_start < band_end {
+            self.walk_range(mip, linear.len(), row_pitch, depth_pitch, valid, 0..m.width, band_start..band_end, rows_origin, |t, l, len| {
+                linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
+            });
+        }
+        // Bottom unaligned rows.
+        if band_end < rows.end {
+            self.walk_range(mip, linear.len(), row_pitch, depth_pitch, valid, 0..m.width, band_end..rows.end, rows_origin, |t, l, len| {
+                linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
+            });
+        }
         Ok(())
+    }
+}
+
+/// Detiles one aligned 256-byte GFX10 micro-tile from `src` into linear rows at `dst` (`row_pitch` apart).
+///
+/// # Safety
+/// - `src` must be valid for reads of 256 bytes.
+/// - `dst` must be valid for non-overlapping writes of `micro_row_bytes` (16, 32, or 64) bytes at
+///   offsets `r * row_pitch` for `r in 0..mh` (`mh` is 4, 8, or 16).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn detile_micro_256(kind: MicroKind, src: *const u8, dst: *mut u8, row_pitch: usize) {
+    use std::arch::aarch64::{
+        uint8x16x2_t, uint8x16x4_t, vcombine_u8, vld1_u8, vld1q_u8, vreinterpretq_u64_u8,
+        vreinterpretq_u8_u64, vst1q_u8, vst1q_u8_x2, vst1q_u8_x4, vtrn1q_u64, vtrn2q_u64,
+    };
+    // SAFETY: caller guarantees `src` covers 256 bytes and `dst` covers `mh` rows at `row_pitch` stride.
+    unsafe {
+        match kind {
+            MicroKind::Transpose16x4 => {
+                // 4 columns x 4 rows of 16B: col c at c*64 + r*16 -> row r gets [c0, c1, c2, c3].
+                let r0 = uint8x16x4_t(
+                    vld1q_u8(src),
+                    vld1q_u8(src.add(64)),
+                    vld1q_u8(src.add(128)),
+                    vld1q_u8(src.add(192)),
+                );
+                let r1 = uint8x16x4_t(
+                    vld1q_u8(src.add(16)),
+                    vld1q_u8(src.add(80)),
+                    vld1q_u8(src.add(144)),
+                    vld1q_u8(src.add(208)),
+                );
+                let r2 = uint8x16x4_t(
+                    vld1q_u8(src.add(32)),
+                    vld1q_u8(src.add(96)),
+                    vld1q_u8(src.add(160)),
+                    vld1q_u8(src.add(224)),
+                );
+                let r3 = uint8x16x4_t(
+                    vld1q_u8(src.add(48)),
+                    vld1q_u8(src.add(112)),
+                    vld1q_u8(src.add(176)),
+                    vld1q_u8(src.add(240)),
+                );
+                vst1q_u8_x4(dst, r0);
+                vst1q_u8_x4(dst.add(row_pitch), r1);
+                vst1q_u8_x4(dst.add(row_pitch * 2), r2);
+                vst1q_u8_x4(dst.add(row_pitch * 3), r3);
+            }
+            MicroKind::ThinD64 => {
+                let r0 = uint8x16x4_t(
+                    vld1q_u8(src),
+                    vld1q_u8(src.add(16)),
+                    vld1q_u8(src.add(64)),
+                    vld1q_u8(src.add(80)),
+                );
+                let r1 = uint8x16x4_t(
+                    vld1q_u8(src.add(32)),
+                    vld1q_u8(src.add(48)),
+                    vld1q_u8(src.add(96)),
+                    vld1q_u8(src.add(112)),
+                );
+                let r2 = uint8x16x4_t(
+                    vld1q_u8(src.add(128)),
+                    vld1q_u8(src.add(144)),
+                    vld1q_u8(src.add(192)),
+                    vld1q_u8(src.add(208)),
+                );
+                let r3 = uint8x16x4_t(
+                    vld1q_u8(src.add(160)),
+                    vld1q_u8(src.add(176)),
+                    vld1q_u8(src.add(224)),
+                    vld1q_u8(src.add(240)),
+                );
+                vst1q_u8_x4(dst, r0);
+                vst1q_u8_x4(dst.add(row_pitch), r1);
+                vst1q_u8_x4(dst.add(row_pitch * 2), r2);
+                vst1q_u8_x4(dst.add(row_pitch * 3), r3);
+            }
+            MicroKind::ThinD8B => {
+                let r0 = uint8x16x4_t(
+                    vld1q_u8(src),
+                    vld1q_u8(src.add(32)),
+                    vld1q_u8(src.add(64)),
+                    vld1q_u8(src.add(96)),
+                );
+                let r1 = uint8x16x4_t(
+                    vld1q_u8(src.add(16)),
+                    vld1q_u8(src.add(48)),
+                    vld1q_u8(src.add(80)),
+                    vld1q_u8(src.add(112)),
+                );
+                let r2 = uint8x16x4_t(
+                    vld1q_u8(src.add(128)),
+                    vld1q_u8(src.add(160)),
+                    vld1q_u8(src.add(192)),
+                    vld1q_u8(src.add(224)),
+                );
+                let r3 = uint8x16x4_t(
+                    vld1q_u8(src.add(144)),
+                    vld1q_u8(src.add(176)),
+                    vld1q_u8(src.add(208)),
+                    vld1q_u8(src.add(240)),
+                );
+                vst1q_u8_x4(dst, r0);
+                vst1q_u8_x4(dst.add(row_pitch), r1);
+                vst1q_u8_x4(dst.add(row_pitch * 2), r2);
+                vst1q_u8_x4(dst.add(row_pitch * 3), r3);
+            }
+            MicroKind::ZX8x4 => {
+                let r0 = uint8x16x4_t(
+                    vld1q_u8(src),
+                    vld1q_u8(src.add(32)),
+                    vld1q_u8(src.add(128)),
+                    vld1q_u8(src.add(160)),
+                );
+                let r1 = uint8x16x4_t(
+                    vld1q_u8(src.add(16)),
+                    vld1q_u8(src.add(48)),
+                    vld1q_u8(src.add(144)),
+                    vld1q_u8(src.add(176)),
+                );
+                let r2 = uint8x16x4_t(
+                    vld1q_u8(src.add(64)),
+                    vld1q_u8(src.add(96)),
+                    vld1q_u8(src.add(192)),
+                    vld1q_u8(src.add(224)),
+                );
+                let r3 = uint8x16x4_t(
+                    vld1q_u8(src.add(80)),
+                    vld1q_u8(src.add(112)),
+                    vld1q_u8(src.add(208)),
+                    vld1q_u8(src.add(240)),
+                );
+                vst1q_u8_x4(dst, r0);
+                vst1q_u8_x4(dst.add(row_pitch), r1);
+                vst1q_u8_x4(dst.add(row_pitch * 2), r2);
+                vst1q_u8_x4(dst.add(row_pitch * 3), r3);
+            }
+            MicroKind::ThinS4B => {
+                for y in 0..8usize {
+                    let s = y * 16;
+                    let row = uint8x16x2_t(vld1q_u8(src.add(s)), vld1q_u8(src.add(128 + s)));
+                    vst1q_u8_x2(dst.add(y * row_pitch), row);
+                }
+            }
+            MicroKind::ThinD4B => {
+                for y in 0..4usize {
+                    let s = y * 16;
+                    let row_lo = uint8x16x2_t(vld1q_u8(src.add(s)), vld1q_u8(src.add(64 + s)));
+                    let row_hi = uint8x16x2_t(
+                        vld1q_u8(src.add(128 + s)),
+                        vld1q_u8(src.add(192 + s)),
+                    );
+                    vst1q_u8_x2(dst.add(y * row_pitch), row_lo);
+                    vst1q_u8_x2(dst.add((y + 4) * row_pitch), row_hi);
+                }
+            }
+            MicroKind::ZX4B => {
+                const BASES: [usize; 4] = [0, 32, 128, 160];
+                for (p, &b) in BASES.iter().enumerate() {
+                    let q0 = vreinterpretq_u64_u8(vld1q_u8(src.add(b)));
+                    let q1 = vreinterpretq_u64_u8(vld1q_u8(src.add(b + 16)));
+                    let q2 = vreinterpretq_u64_u8(vld1q_u8(src.add(b + 64)));
+                    let q3 = vreinterpretq_u64_u8(vld1q_u8(src.add(b + 80)));
+                    let even = uint8x16x2_t(
+                        vreinterpretq_u8_u64(vtrn1q_u64(q0, q1)),
+                        vreinterpretq_u8_u64(vtrn1q_u64(q2, q3)),
+                    );
+                    let odd = uint8x16x2_t(
+                        vreinterpretq_u8_u64(vtrn2q_u64(q0, q1)),
+                        vreinterpretq_u8_u64(vtrn2q_u64(q2, q3)),
+                    );
+                    vst1q_u8_x2(dst.add((p * 2) * row_pitch), even);
+                    vst1q_u8_x2(dst.add((p * 2 + 1) * row_pitch), odd);
+                }
+            }
+            MicroKind::ThinS1B => {
+                for y in 0..16usize {
+                    vst1q_u8(dst.add(y * row_pitch), vld1q_u8(src.add(y * 16)));
+                }
+            }
+            MicroKind::ThinD1B => {
+                for y in 0..16usize {
+                    let s = ((y & 1) << 4) | ((y & 2) << 2) | ((y & 4) << 3) | ((y & 8) << 4);
+                    let row = vcombine_u8(vld1_u8(src.add(s)), vld1_u8(src.add(s + 64)));
+                    vst1q_u8(dst.add(y * row_pitch), row);
+                }
+            }
+        }
     }
 }
 
@@ -1852,5 +2424,78 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn micro_tile_detile_matches_walk_and_offsets_across_all_modes() {
+        let formats_and_swizzles = [
+            (1u32, Swizzle::SW_64KB_S),
+            (1, Swizzle::SW_64KB_D),
+            (1, Swizzle::SW_64KB_S_X),
+            (1, Swizzle::SW_64KB_D_X),
+            (2, Swizzle::SW_64KB_S),
+            (2, Swizzle::SW_64KB_D),
+            (2, Swizzle::SW_64KB_S_X),
+            (2, Swizzle::SW_64KB_D_X),
+            (4, Swizzle::SW_64KB_S),
+            (4, Swizzle::SW_64KB_D),
+            (4, Swizzle::SW_64KB_S_X),
+            (4, Swizzle::SW_64KB_D_X),
+            (4, Swizzle::SW_64KB_Z_X),
+            (8, Swizzle::SW_64KB_S),
+            (8, Swizzle::SW_64KB_D),
+            (8, Swizzle::SW_64KB_S_X),
+            (8, Swizzle::SW_64KB_D_X),
+            (8, Swizzle::SW_64KB_Z_X),
+            (16, Swizzle::SW_64KB_S),
+            (16, Swizzle::SW_64KB_D),
+            (16, Swizzle::SW_64KB_S_X),
+            (16, Swizzle::SW_64KB_D_X),
+            (16, Swizzle::SW_64KB_Z_X),
+        ];
+        for (bpe, swizzle) in formats_and_swizzles {
+            for config in [PipeConfig::SERIES_S, PipeConfig::SERIES_X] {
+                for (w, h, mips) in [(130u32, 75u32, 6u32), (37, 29, 4), (64, 64, 1)] {
+                    let d = desc(w, h, mips, bpe, swizzle);
+                    let l = Layout::new_for(&d, config)
+                        .unwrap()
+                        .with_pipe_bank_xor(0x15A, config);
+                    let mut tiled = vec![0u8; l.size as usize];
+                    for (idx, byte) in tiled.iter_mut().enumerate() {
+                        *byte = (idx.wrapping_mul(131) ^ (idx >> 7)) as u8;
+                    }
+                    for mip in 0..mips {
+                        let m = &l.mips[mip as usize];
+                        #[cfg(target_arch = "aarch64")]
+                        if mip == 0 && w >= 16 && h >= 16 {
+                            assert!(
+                                l.detect_micro_tile(m).is_some(),
+                                "expected NEON micro-tile for bpe={bpe} {swizzle:?} {config:?} {w}x{h}"
+                            );
+                        }
+                        let row = m.width as usize * bpe as usize + 16;
+                        let got_len = row * m.height as usize;
+                        let mut got = vec![0u8; got_len];
+                        l.detile(&tiled, mip, 0, &mut got, row, got_len).unwrap();
+                        let mut expected = vec![0u8; got.len()];
+                        l.walk(tiled.len(), mip, 0, expected.len(), row, expected.len(), None, |t, lin, len| {
+                            expected[lin..][..len].copy_from_slice(&tiled[t..][..len]);
+                        }).unwrap();
+                        assert_eq!(got, expected, "bpe={bpe} {swizzle:?} {w}x{h} mip={mip}");
+
+                        if m.height >= 5 {
+                            let band_rows = 2..m.height - 1;
+                            let mut band_got = vec![0u8; row * band_rows.len()];
+                            l.detile_rows_band(&tiled, mip, 0, &mut band_got, row, band_rows.clone()).unwrap();
+                            let mut band_exp = vec![0u8; band_got.len()];
+                            l.walk(tiled.len(), mip, 0, band_exp.len(), row, 0, Some(band_rows.clone()), |t, lin, len| {
+                                band_exp[lin..][..len].copy_from_slice(&tiled[t..][..len]);
+                            }).unwrap();
+                            assert_eq!(band_got, band_exp, "band bpe={bpe} {swizzle:?} {w}x{h} mip={mip}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -64,6 +64,7 @@ pub mod prep_error;
 #[cfg(target_os = "macos")]
 mod root_words;
 pub mod host;
+pub(super) mod interval_index;
 #[cfg(target_os = "macos")]
 pub(crate) use command_verify::PrepMode as GuestMode;
 #[cfg(target_os = "macos")]
@@ -101,6 +102,9 @@ pub use glue::{
     PreparedCompute, create_layer, frame_stats, frames_presented, last_frame, pass_key,
     pool_observer, pools, prepare_compute, set_event_hook, set_layer, shader_stats,
 };
+/// For the window title: generated pictures shown, with `BAREMETAL_PRESENT_INTERPOLATION=on`.
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::present::generated_shown;
 
 /// Whether small reads of pool-backed title memory skip the kernel call
 /// (`BAREMETAL_PLAIN_READS`, off by default; [`memory::PoolTable::read_plain`]).

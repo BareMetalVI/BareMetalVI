@@ -39,6 +39,23 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn effective_interval(requested: Duration) -> Duration {
+    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let override_iv = *OVERRIDE.get_or_init(|| {
+        let raw = baremetal_core::switches::MAX_FPS.var().ok()?;
+        let fps: u64 = raw.trim().parse().ok()?;
+        Some(
+            1_000_000_000u64
+                .checked_div(fps)
+                .map_or(Duration::ZERO, |ns| Duration::from_nanos(ns.max(1))),
+        )
+    });
+    match override_iv {
+        Some(cap) if cap < requested => cap,
+        _ => requested,
+    }
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,11 +66,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let requested = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    let interval = effective_interval(requested);
+    tracing::info!(?interval, ?requested, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -111,7 +129,11 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = c.interval.as_nanos();
+    if interval == 0 {
+        let tick = last(kind).fetch_add(1, Ordering::Relaxed) + 1;
+        return (tick, Duration::ZERO);
+    }
     let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
     let wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
@@ -362,5 +384,20 @@ mod tests {
         assert!(second > first, "{second} after {first}");
         next_tick(VBLANK, Duration::ZERO);
         assert_eq!(last(VBLANK).load(Ordering::Relaxed), second);
+    }
+
+    #[test]
+    fn zero_interval_returns_immediate_monotonic_ticks() {
+        let _serial = exclusive();
+        *clock() = Some(Clock {
+            start: Instant::now(),
+            interval: Duration::ZERO,
+            first: 0,
+        });
+        let (t1, w1) = next_tick(ORIGIN, Duration::from_millis(10));
+        let (t2, w2) = next_tick(ORIGIN, Duration::from_millis(10));
+        assert_eq!(w1, Duration::ZERO);
+        assert_eq!(w2, Duration::ZERO);
+        assert_eq!(t2, t1 + 1);
     }
 }

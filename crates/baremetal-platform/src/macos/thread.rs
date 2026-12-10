@@ -56,12 +56,25 @@ impl Thread {
     }
 }
 
-/// The calling thread's OS id.
+/// The calling thread's OS id (cached per thread since OS thread IDs are invariant for a thread's lifetime).
 pub fn current_id() -> u32 {
-    let mut id = 0;
-    // SAFETY: 0 names the calling thread; local out-pointer.
-    unsafe { pthread_threadid_np(0, &mut id) };
-    id as u32
+    thread_local! {
+        static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    TID.with(|cached| {
+        let tid = cached.get();
+        if tid != 0 {
+            return tid;
+        }
+        let mut id = 0;
+        // SAFETY: 0 names the calling thread; local out-pointer.
+        unsafe { pthread_threadid_np(0, &mut id) };
+        let tid = id as u32;
+        if tid != 0 {
+            cached.set(tid);
+        }
+        tid
+    })
 }
 
 pub fn sleep(time: Duration) {
@@ -137,4 +150,27 @@ pub fn apply_worker_thread_qos_for(mode: super::TitleQos) {
 /// Promotes the calling `CreateThread` worker when `BAREMETAL_TITLE_QOS=all` (#29).
 pub fn promote_worker_thread() {
     apply_worker_thread_qos_for(super::TitleQos::configured());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_id_caches_distinct_nonzero_thread_ids() {
+        let main1 = current_id();
+        let main2 = current_id();
+        assert_ne!(main1, 0);
+        assert_eq!(main1, main2);
+        let child = std::thread::spawn(|| {
+            let a = current_id();
+            let b = current_id();
+            assert_ne!(a, 0);
+            assert_eq!(a, b);
+            a
+        })
+        .join()
+        .unwrap();
+        assert_ne!(child, main1);
+    }
 }

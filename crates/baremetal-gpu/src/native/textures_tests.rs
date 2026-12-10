@@ -639,6 +639,7 @@ fn mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout() {
     let mut tiled = vec![0u8; layout.size as usize];
     let mut scratch = Vec::new();
     assert!(!probe_nonzero(
+        None,
         tiled.as_ptr() as usize,
         tiled.len(),
         &layout,
@@ -657,7 +658,7 @@ fn mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout() {
         "tail padding at 0..256 stays zero"
     );
     assert!(
-        probe_nonzero(tiled.as_ptr() as usize, tiled.len(), &layout, &mut scratch),
+        probe_nonzero(None, tiled.as_ptr() as usize, tiled.len(), &layout, &mut scratch),
         "blank probe must detect writes into the coarsest tail mip while mip 0 is zero"
     );
 
@@ -1108,4 +1109,212 @@ fn bench_hot_texture_serial_cooling_under_probe_budget() {
         post_cool_ms / (SUBMISSIONS - u64::from(HOT)) as f64,
     );
     assert_eq!(keys.len(), 0);
+}
+
+#[test]
+fn neon_is_all_zero_and_b4g4r4a4_nibble_rotation_match_scalar() {
+    for len in [0usize, 1, 15, 63, 64, 65, 127, 128, 133] {
+        let mut buf = vec![0u8; len];
+        assert!(is_all_zero(&buf), "len={len}");
+        for pos in 0..len {
+            buf[pos] = 0x80;
+            assert!(!is_all_zero(&buf), "len={len}, pos={pos}");
+            buf[pos] = 0;
+        }
+    }
+    let orig: Vec<u8> = (0..138u8).map(|i| i.wrapping_mul(37)).collect();
+    let mut got = orig.clone();
+    to_host(115, &mut got);
+    for (idx, chunk) in got.chunks_exact(2).enumerate() {
+        let exp = u16::from_le_bytes([orig[idx * 2], orig[idx * 2 + 1]])
+            .rotate_left(4)
+            .to_le_bytes();
+        assert_eq!(chunk, exp, "to_host idx={idx}");
+    }
+    from_host(115, &mut got);
+    assert_eq!(got, orig);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn read_plain_samples_reads_contiguous_pool_and_stops_on_break() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+
+    let mut pool_bytes = vec![0u8; 0x10000];
+    for (i, b) in pool_bytes.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(17) ^ (i >> 8)) as u8;
+    }
+    let title_bytes = vec![0u8; 0x10000];
+    let pools = PoolTable::default();
+    let info = PoolInfo {
+        id: 77,
+        base: pool_bytes.as_ptr() as usize,
+        len: pool_bytes.len(),
+        memory_entry: None,
+    };
+    let at = title_bytes.as_ptr() as usize;
+    pools.pool_created(&info);
+    pools.mapped(at, 0x10000, &info, 0);
+
+    let offsets = [0usize, 0x1000, 0x5200, 0xf000];
+    let mut scratch = [0u8; 256];
+    let mut seen = Vec::new();
+    assert!(read_plain_samples(
+        &pools,
+        at,
+        0x10000,
+        &offsets,
+        256,
+        &mut scratch,
+        |chunk| {
+            seen.push(chunk.to_vec());
+            if seen.len() == 2 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    ));
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], pool_bytes[0..256]);
+    assert_eq!(seen[1], pool_bytes[0x1000..0x1100]);
+
+    // Unmapping a middle page turns the range non-linear: `read_plain_samples` returns `false`
+    // without invoking `seen` so callers fall back cleanly to per-offset `read_plain` / `safe_read`.
+    pools.unmapped(at + 0x5000, 0x1000);
+    let mut calls = 0usize;
+    assert!(!read_plain_samples(
+        &pools,
+        at,
+        0x10000,
+        &offsets,
+        256,
+        &mut scratch,
+        |_| {
+            calls += 1;
+            std::ops::ControlFlow::Continue(())
+        },
+    ));
+    assert_eq!(calls, 0);
+}
+
+/// Differential test comparing spatial bucketed `BucketMap` / `AliasIndex` queries against a
+/// linear-scan oracle across insertions, removals, boundary-crossing spans, >128 MiB large spans,
+/// and random `changed_since` intervals.
+#[test]
+fn spatial_bucket_alias_index_matches_linear_scan_differential() {
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut buckets = BucketMap::default();
+    let mut oracle: FastMap<usize, (usize, usize)> = FastMap::default();
+
+    // Populate with a mix of tiny, multi-bucket, bucket-boundary, and large (>128 MiB) textures.
+    for key in 1..=400usize {
+        let base_bucket = (next_u64() as usize) % 256;
+        let offset = (next_u64() as usize) & ((1 << ALIAS_BUCKET_SHIFT) - 1);
+        let addr = (base_bucket << ALIAS_BUCKET_SHIFT) + offset;
+        let size = match key % 10 {
+            0 => 0,
+            1 => (1 << ALIAS_BUCKET_SHIFT) * 35 + 4096, // > ALIAS_LARGE_BUCKETS -> `large` side list
+            2 => (1 << ALIAS_BUCKET_SHIFT) * 3 + 123,
+            _ => 4096 + ((next_u64() as usize) % (2 << 20)),
+        };
+        buckets.insert(key, addr, size);
+        oracle.insert(key, (addr, size));
+    }
+
+    let mut out = Vec::new();
+    let mut seen = FastSet::default();
+    for round in 0..200usize {
+        // Mutate a few entries every round (remove, re-insert at new address).
+        for _ in 0..5 {
+            let key = ((next_u64() as usize) % 400) + 1;
+            if next_u64() & 1 == 0 {
+                buckets.remove(key);
+                oracle.remove(&key);
+            } else {
+                let addr = ((next_u64() as usize) % 256) << ALIAS_BUCKET_SHIFT | ((next_u64() as usize) & 0x3f_ffff);
+                let size = 4096 + ((next_u64() as usize) % (8 << 20));
+                buckets.insert(key, addr, size);
+                oracle.insert(key, (addr, size));
+            }
+        }
+        // Build sorted merged `changed_since` ranges (occasionally huge to hit fallback path).
+        let n_ranges = 1 + ((next_u64() as usize) % 5);
+        let mut ranges: Vec<(usize, usize)> = (0..n_ranges)
+            .map(|_| {
+                let lo = ((next_u64() as usize) % 260) << ALIAS_BUCKET_SHIFT
+                    | ((next_u64() as usize) & 0x3f_ffff);
+                let span = if round % 40 == 0 {
+                    // Spans > ALIAS_MAX_QUERY_BUCKETS to exercise fallback scan.
+                    (ALIAS_MAX_QUERY_BUCKETS + 16) << ALIAS_BUCKET_SHIFT
+                } else {
+                    4096 + ((next_u64() as usize) % (12 << 20))
+                };
+                (lo, lo.saturating_add(span))
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in ranges {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        buckets.query_ranges(&merged, &mut out, &mut seen);
+        // Exact overlap filter on bucket candidates must equal exact overlap on full oracle.
+        let mut got_exact: Vec<usize> = out
+            .iter()
+            .copied()
+            .filter(|k| {
+                let &(a, s) = oracle.get(k).expect("bucket key exists in oracle");
+                let b = a.saturating_add(s);
+                let i = merged.partition_point(|&(_, end)| end <= a);
+                merged.get(i).is_some_and(|&(start, _)| start < b)
+            })
+            .collect();
+        got_exact.sort_unstable();
+        let mut expected: Vec<usize> = oracle
+            .iter()
+            .filter_map(|(&k, &(a, s))| {
+                let b = a.saturating_add(s);
+                let i = merged.partition_point(|&(_, end)| end <= a);
+                merged.get(i).is_some_and(|&(start, _)| start < b).then_some(k)
+            })
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(got_exact, expected, "round {round} mismatch");
+    }
+}
+
+#[test]
+fn lru_list_maintains_o1_eviction_order_across_inserts_touches_and_removals() {
+    let mut lru = LruList::default();
+    for k in 1..=5usize {
+        lru.insert(k, k as u64);
+    }
+    assert_eq!(lru.len(), 5);
+    // Touch 1 and 3 -> order becomes [2, 4, 5, 1, 3].
+    lru.touch(1, 10);
+    lru.touch(3, 11);
+    // Remove 4 (middle) and 2 (head) -> order becomes [5, 1, 3].
+    lru.remove(4);
+    lru.remove(2);
+    // Re-insert 4 -> reuses freed slab slot, goes to tail -> [5, 1, 3, 4].
+    lru.insert(4, 12);
+    let mut order = Vec::new();
+    let mut cur = lru.head;
+    while cur != LruList::NONE {
+        let (k, used, next) = lru.peek(cur);
+        order.push((k, used));
+        cur = next;
+    }
+    assert_eq!(order, vec![(5, 5), (1, 10), (3, 11), (4, 12)]);
+    assert_eq!(lru.len(), 4);
 }

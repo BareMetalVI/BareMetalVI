@@ -94,11 +94,24 @@ __attribute__((noinline)) static void float_round(long iters) {
       check(14, "fma_pd", h_fma_pd(ad, bd, cd, ng, sc), h_fma_pd_scalar(ad, bd, cd, ng, sc), ind, 3, m);
       check(15, "fma_sd", h_fma_sd(d, ad, bd, cd, ng, sc), h_fma_sd_scalar(d, ad, bd, cd, ng, sc), ind, 4, m);
     }
+    check(18, "vaddpd", h_vaddpd(ad, bd), h_vaddpd_scalar(ad, bd), ind, 2, 0);
+    check(19, "vsubpd", h_vsubpd(ad, bd), h_vsubpd_scalar(ad, bd), ind, 2, 0);
+    check(20, "vmulpd", h_vmulpd(ad, bd), h_vmulpd_scalar(ad, bd), ind, 2, 0);
+    check(21, "vdivpd", h_vdivpd(ad, bd), h_vdivpd_scalar(ad, bd), ind, 2, 0);
   }
 }
 
 int main(int argc, char **argv) {
   long iters = argc > 1 ? atol(argv[1]) : 200000;
+  u64 base = get_fpcr();
+#ifdef RT_FPCR_AH
+  /* -DRT_FPCR_AH: the fix-ups rely on FPCR.AH, so only settings with AH apply. Without FEAT_AFP the bit reads as 0. */
+  const u64 fpcrs[] = { 2ull, 3ull, 2ull | 1ull << 22, 2ull | 3ull << 22, 2ull | 1ull << 24, 2ull | 1ull << 25 };
+  if (!(get_fpcr_in(2ull, base) & 2ull)) { printf("SKIP: no FEAT_AFP\nPASS: 0 mismatches\n"); return 0; }
+  set_fpcr((base & ~(0xfull << 22 | 3ull)) | 2ull);
+#else
+  const u64 fpcrs[] = { 0, 1ull << 22, 2ull << 22, 3ull << 22, 1ull << 24, 1ull << 25, 3ull << 24, 1ull << 1, 3ull };
+#endif
   /* Every edge triple for the FMA forms. */
   for (unsigned i = 0; i < NEF; i++) for (unsigned j = 0; j < NEF; j++) for (unsigned k = 0; k < NEF; k++) {
     X128 a, b, c; for (int l = 0; l < 4; l++) { a.d[l] = edge_f[i]; b.d[l] = edge_f[j]; c.d[l] = edge_f[(k + l) % NEF]; }
@@ -110,6 +123,9 @@ int main(int argc, char **argv) {
     X128 in[3] = { a, b, c };
     for (int m = 0; m < 4; m++) check(14, "fma_pd", h_fma_pd(a, b, c, m & 1, m >> 1), h_fma_pd_scalar(a, b, c, m & 1, m >> 1), in, 3, m);
   }
+#ifdef RT_FPCR_AH
+  set_fpcr(base);
+#endif
   /* pshufb: every index byte in every position, then random tables and indices. */
   for (int v = 0; v < 256; v++) {
     X128 a = vec_f(), b; for (int k = 0; k < 16; k++) b.b[k] = (u8)(v + 37 * k);
@@ -126,14 +142,6 @@ int main(int argc, char **argv) {
     check(9, "vblendvps", h_vblendvps(a, c, b), h_vblendvps_scalar(a, c, b), in, 2, 0);
   }
   /* The float checks under each FPCR setting: default, the three other rounding modes, FZ, DN, FZ + DN. */
-  u64 base = get_fpcr();
-#ifdef RT_FPCR_AH
-  /* -DRT_FPCR_AH: the fix-ups rely on FPCR.AH, so only settings with AH apply. Without FEAT_AFP the bit reads as 0. */
-  const u64 fpcrs[] = { 2ull, 3ull, 2ull | 1ull << 22, 2ull | 3ull << 22, 2ull | 1ull << 24, 2ull | 1ull << 25 };
-  if (!(get_fpcr_in(2ull, base) & 2ull)) { printf("SKIP: no FEAT_AFP\nPASS: 0 mismatches\n"); return 0; }
-#else
-  const u64 fpcrs[] = { 0, 1ull << 22, 2ull << 22, 3ull << 22, 1ull << 24, 1ull << 25, 3ull << 24, 1ull << 1, 3ull };
-#endif
   for (unsigned f = 0; f < sizeof fpcrs / sizeof fpcrs[0]; f++) {
     long before = fails;
     set_fpcr((base & ~(0xfull << 22 | 3ull)) | fpcrs[f]);

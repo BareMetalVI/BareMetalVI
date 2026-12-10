@@ -42,6 +42,9 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// Set if the VA lies in an immutable (non-writable, non-IAT) PE section so pure RIP-relative reads
+    /// can omit acquire barriers under `-DRT_TSO`.
+    pub is_ro_data: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -191,12 +194,487 @@ pub fn lift_unit(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
     u
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct RegSet {
+    g: u16,
+    x: u16,
+    xh: u16,
+}
+
+impl RegSet {
+    const EMPTY: Self = Self { g: 0, x: 0, xh: 0 };
+    /// Win64 volatile scratch registers that are never Win64 / `__vectorcall` / `__chkstk`
+    /// arguments and never callee-saved (`r10`, `r11`, `xh6..xh15`): dead before indirect calls
+    /// when also dead after the call.
+    const WIN64_SCRATCH_PRE_CALL: Self = Self {
+        g: (1 << 10) | (1 << 11),
+        x: 0,
+        xh: 0xFFC0,
+    };
+
+    #[inline]
+    fn union(self, o: Self) -> Self {
+        Self { g: self.g | o.g, x: self.x | o.x, xh: self.xh | o.xh }
+    }
+
+    #[inline]
+    fn diff(self, o: Self) -> Self {
+        Self { g: self.g & !o.g, x: self.x & !o.x, xh: self.xh & !o.xh }
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        (self.g | self.x | self.xh) == 0
+    }
+}
+
+fn parse_reg_ident(tok: &str) -> Option<(u8, u8)> {
+    let (kind, rest) = if let Some(rest) = tok.strip_prefix("xh") {
+        (2u8, rest)
+    } else if let Some(rest) = tok.strip_prefix('r') {
+        (0u8, rest)
+    } else {
+        (1u8, tok.strip_prefix('x')?)
+    };
+    if rest.is_empty() || rest.len() > 2 || (rest.len() == 2 && rest.starts_with('0')) {
+        return None;
+    }
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: u8 = rest.parse().ok()?;
+    (idx < 16).then_some((kind, idx))
+}
+
+fn regset_insert(s: &mut RegSet, kind: u8, idx: u8) {
+    let bit = 1u16 << idx;
+    match kind {
+        0 => s.g |= bit,
+        1 => s.x |= bit,
+        _ => s.xh |= bit,
+    }
+}
+
+fn regset_remove(s: &mut RegSet, kind: u8, idx: u8) {
+    let bit = 1u16 << idx;
+    match kind {
+        0 => s.g &= !bit,
+        1 => s.x &= !bit,
+        _ => s.xh &= !bit,
+    }
+}
+
+/// Scans an emitted C statement for guest register reads, writes, and unconditional full-register kills.
+/// Returns `(c_used, reads, writes, kills)` where `c_used` is every local variable referenced in C.
+fn scan_stmt_regs(s: &str, i: &Instruction) -> (RegSet, RegSet, RegSet, RegSet) {
+    let b = s.as_bytes();
+    let mut reads = RegSet::EMPTY;
+    let mut writes = RegSet::EMPTY;
+    let mut has_branch = false;
+    let mut k = 0;
+    while k < b.len() {
+        if b[k] == b'"' {
+            k += 1;
+            while k < b.len() {
+                if b[k] == b'\\' {
+                    k += 2;
+                } else if b[k] == b'"' {
+                    k += 1;
+                    break;
+                } else {
+                    k += 1;
+                }
+            }
+            continue;
+        }
+        if k + 1 < b.len() && b[k] == b'/' && b[k + 1] == b'*' {
+            k += 2;
+            while k + 1 < b.len() && !(b[k] == b'*' && b[k + 1] == b'/') {
+                k += 1;
+            }
+            k = (k + 2).min(b.len());
+            continue;
+        }
+        if b[k] == b'?' {
+            has_branch = true;
+            k += 1;
+            continue;
+        }
+        if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+            let start = k;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                k += 1;
+            }
+            let tok = &s[start..k];
+            if matches!(tok, "if" | "while" | "switch") {
+                has_branch = true;
+                continue;
+            }
+            let prev = if start > 0 { Some(b[start - 1]) } else { None };
+            if matches!(prev, Some(b'.' | b'>')) {
+                continue;
+            }
+            let Some((kind, idx)) = parse_reg_ident(tok) else {
+                continue;
+            };
+            let mut p = k;
+            while p < b.len() && matches!(b[p], b' ' | b'\t') {
+                p += 1;
+            }
+            if p < b.len() && b[p] == b'=' && (p + 1 >= b.len() || b[p + 1] != b'=') {
+                regset_insert(&mut writes, kind, idx);
+            } else if p + 1 < b.len()
+                && ((b[p] == b'+' && matches!(b[p + 1], b'=' | b'+'))
+                    || (b[p] == b'-' && matches!(b[p + 1], b'=' | b'-')))
+            {
+                regset_insert(&mut writes, kind, idx);
+                regset_insert(&mut reads, kind, idx);
+            } else if p < b.len() && b[p] == b'.' {
+                // Member access like `x0.f[0] = ...` (partial write) vs RHS read.
+                let mut q = p + 1;
+                while q < b.len() && (b[q].is_ascii_alphanumeric() || b[q] == b'_') {
+                    q += 1;
+                }
+                if q < b.len() && b[q] == b'[' {
+                    let mut depth = 1usize;
+                    q += 1;
+                    while q < b.len() && depth > 0 {
+                        if b[q] == b'[' {
+                            depth += 1;
+                        } else if b[q] == b']' {
+                            depth -= 1;
+                        }
+                        q += 1;
+                    }
+                }
+                while q < b.len() && matches!(b[q], b' ' | b'\t') {
+                    q += 1;
+                }
+                if q < b.len()
+                    && ((b[q] == b'=' && (q + 1 >= b.len() || b[q + 1] != b'='))
+                        || (q + 1 < b.len() && matches!(b[q], b'+' | b'-') && b[q + 1] == b'='))
+                {
+                    regset_insert(&mut writes, kind, idx);
+                    regset_insert(&mut reads, kind, idx);
+                } else {
+                    regset_insert(&mut reads, kind, idx);
+                }
+            } else {
+                regset_insert(&mut reads, kind, idx);
+            }
+        } else {
+            k += 1;
+        }
+    }
+    let c_used = reads.union(writes);
+    let mut kills = if has_branch {
+        RegSet::EMPTY
+    } else {
+        writes.diff(reads)
+    };
+    // Recognize register-zeroing idioms and full-register lane-zeroing moves so dead volatiles
+    // immediately overwritten after a call are not spuriously reloaded.
+    if !i.has_lock_prefix() {
+        match i.mnemonic() {
+            Mnemonic::Xor | Mnemonic::Sub
+                if i.op_count() == 2
+                    && i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op0_register() == i.op1_register() =>
+            {
+                if let Ok((idx, bits, _)) = gpr(i.op0_register()) {
+                    if bits >= 32 {
+                        regset_remove(&mut reads, 0, idx as u8);
+                        regset_insert(&mut kills, 0, idx as u8);
+                    }
+                }
+            }
+            Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq
+                if i.op_count() == 2
+                    && i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op0_register() == i.op1_register()
+                    && i.op0_register().is_xmm() =>
+            {
+                let idx = i.op0_register().number() as u8;
+                regset_remove(&mut reads, 1, idx);
+                regset_insert(&mut kills, 1, idx);
+            }
+            Mnemonic::Vpxor | Mnemonic::Vxorps | Mnemonic::Vxorpd | Mnemonic::Vpsubb | Mnemonic::Vpsubw | Mnemonic::Vpsubd | Mnemonic::Vpsubq
+                if i.op_count() == 3
+                    && i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op2_kind() == OpKind::Register
+                    && i.op1_register() == i.op2_register()
+                    && (i.op0_register().is_xmm() || i.op0_register().is_ymm()) =>
+            {
+                let dst = i.op0_register().number() as u8;
+                let src = i.op1_register().number() as u8;
+                regset_remove(&mut reads, 1, src);
+                regset_remove(&mut reads, 2, src);
+                regset_insert(&mut kills, 1, dst);
+                regset_insert(&mut kills, 2, dst);
+            }
+            Mnemonic::Movss | Mnemonic::Movsd
+                if i.op0_kind() == OpKind::Register
+                    && i.op0_register().is_xmm()
+                    && i.op1_kind() == OpKind::Memory =>
+            {
+                let idx = i.op0_register().number() as u8;
+                regset_remove(&mut reads, 1, idx);
+                regset_insert(&mut kills, 1, idx);
+            }
+            Mnemonic::Movd | Mnemonic::Movq
+                if i.op0_kind() == OpKind::Register
+                    && i.op0_register().is_xmm()
+                    && (i.op1_kind() != OpKind::Register || i.op1_register() != i.op0_register()) =>
+            {
+                let idx = i.op0_register().number() as u8;
+                regset_remove(&mut reads, 1, idx);
+                regset_insert(&mut kills, 1, idx);
+            }
+            _ => {}
+        }
+    }
+    (c_used, reads, writes, kills)
+}
+
+fn format_prologue(used: RegSet, load: RegSet, has_jt: bool) -> String {
+    let mut out = String::new();
+    if used.is_empty() {
+        out.push_str("(void)c; ");
+    } else {
+        if used.g != 0 {
+            out.push_str("u64 ");
+            let mut first = true;
+            for k in 0..16u16 {
+                if used.g & (1 << k) != 0 {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    if load.g & (1 << k) != 0 {
+                        let _ = write!(out, "r{k}=c->r[{k}]");
+                    } else {
+                        let _ = write!(out, "r{k}=0");
+                    }
+                }
+            }
+            out.push_str("; ");
+        }
+        if used.x != 0 {
+            out.push_str("X128 ");
+            let mut first = true;
+            for k in 0..16u16 {
+                if used.x & (1 << k) != 0 {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    if load.x & (1 << k) != 0 {
+                        let _ = write!(out, "x{k}=c->x[{k}]");
+                    } else {
+                        let _ = write!(out, "x{k}=xz()");
+                    }
+                }
+            }
+            out.push_str("; ");
+        }
+        if used.xh != 0 {
+            out.push_str("X128 ");
+            let mut first = true;
+            for k in 0..16u16 {
+                if used.xh & (1 << k) != 0 {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    if load.xh & (1 << k) != 0 {
+                        let _ = write!(out, "xh{k}=c->xh[{k}]");
+                    } else {
+                        let _ = write!(out, "xh{k}=xz()");
+                    }
+                }
+            }
+            out.push_str("; ");
+        }
+    }
+    out.push_str("Fl F = {0}; (void)F");
+    if has_jt {
+        out.push_str("; u64 jt = 0; (void)jt");
+    }
+    out
+}
+
+fn format_spill(regs: RegSet) -> String {
+    if regs.is_empty() {
+        return "(void)0".into();
+    }
+    let mut out = String::from("do { ");
+    for k in 0..16u16 {
+        if regs.g & (1 << k) != 0 {
+            let _ = write!(out, "c->r[{k}]=r{k};");
+        }
+    }
+    for k in 0..16u16 {
+        if regs.x & (1 << k) != 0 {
+            let _ = write!(out, "c->x[{k}]=x{k};");
+        }
+    }
+    for k in 0..16u16 {
+        if regs.xh & (1 << k) != 0 {
+            let _ = write!(out, "c->xh[{k}]=xh{k};");
+        }
+    }
+    out.push_str(" } while (0)");
+    out
+}
+
+fn format_reload(regs: RegSet) -> String {
+    if regs.is_empty() {
+        return "(void)0".into();
+    }
+    let mut out = String::from("do { ");
+    for k in 0..16u16 {
+        if regs.g & (1 << k) != 0 {
+            let _ = write!(out, "r{k}=c->r[{k}];");
+        }
+    }
+    for k in 0..16u16 {
+        if regs.x & (1 << k) != 0 {
+            let _ = write!(out, "x{k}=c->x[{k}];");
+        }
+    }
+    for k in 0..16u16 {
+        if regs.xh & (1 << k) != 0 {
+            let _ = write!(out, "xh{k}=c->xh[{k}];");
+        }
+    }
+    out.push_str(" } while (0)");
+    out
+}
+
+/// True when `f` establishes `rbp` as a stack frame pointer in its entry block and never reuses `rbp`
+/// for non-stack pointers, so `[rbp + disp]` accesses are provably thread-local stack slots.
+fn rbp_is_frame_ptr(f: &FuncIn, labels: &BTreeSet<u64>) -> bool {
+    use iced_x86::FlowControl as FC;
+    if !f.entries.is_empty() || !f.landing_pads.is_empty() || f.ins.is_empty() {
+        return false;
+    }
+    let writes_rbp = |i: &Instruction| -> bool {
+        let is_rbp = |r: Register| r.is_gpr() && r.full_register() == Register::RBP;
+        match i.mnemonic() {
+            Mnemonic::Pop | Mnemonic::Enter | Mnemonic::Leave => {
+                i.mnemonic() != Mnemonic::Pop || (i.op0_kind() == OpKind::Register && is_rbp(i.op0_register()))
+            }
+            Mnemonic::Xchg | Mnemonic::Xadd => {
+                (i.op0_kind() == OpKind::Register && is_rbp(i.op0_register()))
+                    || (i.op1_kind() == OpKind::Register && is_rbp(i.op1_register()))
+            }
+            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push => false,
+            _ => i.op_count() > 0 && i.op0_kind() == OpKind::Register && is_rbp(i.op0_register()),
+        }
+    };
+    let is_frame_setup = |i: &Instruction| -> bool {
+        match i.mnemonic() {
+            Mnemonic::Mov => {
+                i.op0_kind() == OpKind::Register
+                    && i.op0_register() == Register::RBP
+                    && i.op1_kind() == OpKind::Register
+                    && i.op1_register() == Register::RSP
+            }
+            Mnemonic::Lea => {
+                i.op0_kind() == OpKind::Register
+                    && i.op0_register() == Register::RBP
+                    && i.memory_base() == Register::RSP
+                    && i.memory_index() == Register::None
+            }
+            Mnemonic::Enter => true,
+            _ => false,
+        }
+    };
+    // Find frame setup in the entry basic block before any branch, call, or `[rbp]` access.
+    let mut setup_idx = None;
+    for (k, i) in f.ins.iter().enumerate() {
+        if k > 0 && (labels.contains(&i.ip()) || i.ip() != f.ins[k - 1].next_ip()) {
+            break;
+        }
+        if is_frame_setup(i) {
+            setup_idx = Some(k);
+            break;
+        }
+        if i.memory_base() == Register::RBP || writes_rbp(i) {
+            return false;
+        }
+        if !matches!(i.flow_control(), FC::Next) {
+            break;
+        }
+    }
+    let Some(setup) = setup_idx else {
+        return false;
+    };
+    // After setup, `rbp` may only be written in an epilogue restore (`pop rbp` or `mov rbp, [rsp+d]`)
+    // that runs straight into `ret` or a tail jump without touching `[rbp]`.
+    let is_epilogue_restore = |i: &Instruction| -> bool {
+        (i.mnemonic() == Mnemonic::Pop && i.op0_kind() == OpKind::Register && i.op0_register() == Register::RBP)
+            || (i.mnemonic() == Mnemonic::Mov
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register() == Register::RBP
+                && i.op1_kind() == OpKind::Memory
+                && i.memory_base() == Register::RSP
+                && i.memory_index() == Register::None)
+    };
+    for (k, i) in f.ins.iter().enumerate().skip(setup + 1) {
+        if !writes_rbp(i) {
+            continue;
+        }
+        if !is_epilogue_restore(i) {
+            return false;
+        }
+        // Verify straight-line epilogue ending in `ret` or tail-call with no `[rbp]` access.
+        let mut ended = false;
+        let mut prev_next = i.next_ip();
+        for tail in &f.ins[k + 1..] {
+            if tail.ip() != prev_next || labels.contains(&tail.ip()) {
+                return false;
+            }
+            if tail.memory_base() == Register::RBP {
+                return false;
+            }
+            match tail.flow_control() {
+                FC::Return => {
+                    ended = true;
+                    break;
+                }
+                FC::UnconditionalBranch => {
+                    if tail.op0_kind() == OpKind::NearBranch64 && f.contains(tail.near_branch_target()) {
+                        return false;
+                    }
+                    ended = true;
+                    break;
+                }
+                FC::Next => {
+                    if !matches!(tail.mnemonic(), Mnemonic::Pop | Mnemonic::Add | Mnemonic::Lea | Mnemonic::Nop) {
+                        return false;
+                    }
+                    prev_next = tail.next_ip();
+                }
+                _ => return false,
+            }
+        }
+        if !ended {
+            return false;
+        }
+    }
+    true
+}
+
 struct L<'a> {
     ctx: &'a Ctx<'a>,
     f: &'a FuncIn<'a>,
     o: String,
-    /// The function touches vector registers, so ymm upper halves travel with it.
-    y: bool,
+    /// `rbp` is proven to be a thread-local stack frame pointer throughout `f`.
+    rbp_frame: bool,
     /// Addresses of this function's instructions: the only valid `goto` targets.
     ips: std::collections::HashSet<u64>,
     /// Stack reads that are shared accesses all the same ([`spin_reads`]).
@@ -237,7 +715,7 @@ fn spin_reads(ins: &[Instruction]) -> std::collections::HashSet<u64> {
         if polls {
             out.extend(
                 body.iter()
-                    .filter(|i| i.memory_base() == Register::RSP && i.memory_index() == Register::None)
+                    .filter(|i| matches!(i.memory_base(), Register::RSP | Register::RBP) && i.memory_index() == Register::None)
                     .filter(|i| (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory))
                     .map(|i| i.ip()),
             );
@@ -265,11 +743,14 @@ fn mask(bits: u32) -> String {
 }
 
 impl L<'_> {
-    fn sp(&self) -> &'static str {
-        if self.y { "SPILLY()" } else { "SPILL()" }
+    fn sp_exit(&self) -> &'static str {
+        "/*SP_EXIT*/"
     }
-    fn rl(&self) -> &'static str {
-        if self.y { "RELOADY()" } else { "RELOAD()" }
+    fn sp_call(&self) -> &'static str {
+        "/*SP_CALL*/"
+    }
+    fn rl_call(&self) -> &'static str {
+        "/*RL_CALL*/"
     }
 
     fn emit(&mut self, s: &str) {
@@ -433,11 +914,11 @@ impl L<'_> {
         } else if (self.ctx.is_func)(t) {
             format!(
                 "{{ {}; {}(c); return; }}",
-                self.sp(),
+                self.sp_exit(),
                 name(t, self.ctx.image_base)
             )
         } else {
-            format!("{{ {}; rt_dispatch(c, (u64)H({t:#x}ull)); return; }}", self.sp())
+            format!("{{ {}; rt_dispatch(c, (u64)H({t:#x}ull)); return; }}", self.sp_exit())
         }
     }
 
@@ -452,14 +933,14 @@ impl L<'_> {
                 } else {
                     format!("rt_dispatch(c, (u64)H({t:#x}ull));")
                 };
-                self.emit(&format!("{{ {push} {}; {callee} {}; }}", self.sp(), self.rl()));
+                self.emit(&format!("{{ {push} {}; {callee} {}; }}", self.sp_call(), self.rl_call()));
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
                 self.emit(&format!(
                     "{{ u64 t = {t}; {push} {}; rt_dispatch(c, t); {}; }}",
-                    self.sp(),
-                    self.rl()
+                    self.sp_call(),
+                    self.rl_call()
                 ));
             }
         }
@@ -583,10 +1064,18 @@ impl L<'_> {
 
     fn sse_arith(&mut self, i: &Instruction, op: &str, dbl: bool, packed: bool) -> R<()> {
         let d = Self::xreg(i, 0)?;
-        let (lane, n) = if dbl { ("g", 2) } else { ("f", 4) };
+        let lane = if dbl { "g" } else { "f" };
         if packed {
             let s = self.x128(i, 1)?;
-            self.emit(&format!("{{ X128 s = {s}; for (int k = 0; k < {n}; k++) {d}.{lane}[k] = nanfix_{lane2}({d}.{lane}[k] {op} s.{lane}[k], {d}.{lane}[k], s.{lane}[k]); }}", lane2 = if dbl { "d" } else { "f" }));
+            let fn_op = match op {
+                "+" => "add",
+                "-" => "sub",
+                "*" => "mul",
+                "/" => "div",
+                _ => return Err(format!("unsupported packed fp op {op}")),
+            };
+            let suf = if dbl { "pd" } else { "ps" };
+            self.emit(&format!("{d} = h_v{fn_op}{suf}({d}, {s});"));
         } else {
             let s = self.xscalar(i, 1, dbl)?;
             let t = if dbl { "d" } else { "f" };
@@ -780,7 +1269,23 @@ impl L<'_> {
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        let is_rip_ro_read = i.memory_base() == Register::RIP
+            && i.memory_index() == Register::None
+            && !i.has_lock_prefix()
+            && !matches!(
+                i.mnemonic(),
+                Mnemonic::Xchg | Mnemonic::Cmpxchg | Mnemonic::Cmpxchg8b | Mnemonic::Cmpxchg16b
+            )
+            && i.op_kind(0) != OpKind::Memory
+            && self
+                .ctx
+                .is_ro_data
+                .is_some_and(|f| f(i.memory_displacement64()));
+        let local = ((i.segment_prefix() == Register::GS
+            || i.memory_base() == Register::RSP
+            || (self.rbp_frame && i.memory_base() == Register::RBP))
+            || is_rip_ro_read)
+            && !self.spin.contains(&i.ip());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
             let tail = shared_accesses(&self.o[start..]);
             self.o.truncate(start);
@@ -932,19 +1437,20 @@ impl L<'_> {
                 let ip = i.ip();
                 let s = self.rd(i, 0, bits)?;
                 let sgn = m == M::Idiv;
+                let de = format!("do {{ /*SP_DE*/; rt_de(c, ({ip:#x}ull) - IMAGE_BASE + (u64)IMG, d != 0); }} while (0)");
                 let body = match (bits, sgn) {
                     (8, _) | (16, _) => return Err("8/16-bit div".into()),
                     (32, false) => format!(
-                        "u64 n = (r2 << 32) | (u32)r0; u64 d = {s}; if (!d || n / d > 0xffffffffull) RT_DE({ip:#x}ull, d != 0); r0 = (u32)(n / d); r2 = (u32)(n % d);"
+                        "u64 n = (r2 << 32) | (u32)r0; u64 d = {s}; if (!d || n / d > 0xffffffffull) {de}; r0 = (u32)(n / d); r2 = (u32)(n % d);"
                     ),
                     (32, true) => format!(
-                        "s64 n = (s64)(((u64)(u32)r2 << 32) | (u32)r0); s64 d = (s32){s}; if (!d || n / d > INT32_MAX || n / d < INT32_MIN) RT_DE({ip:#x}ull, d != 0); r0 = (u32)(s32)(n / d); r2 = (u32)(s32)(n % d);"
+                        "s64 n = (s64)(((u64)(u32)r2 << 32) | (u32)r0); s64 d = (s32){s}; if (!d || n / d > INT32_MAX || n / d < INT32_MIN) {de}; r0 = (u32)(s32)(n / d); r2 = (u32)(s32)(n % d);"
                     ),
                     (_, false) => format!(
-                        "unsigned __int128 n = ((unsigned __int128)r2 << 64) | r0; u64 d = {s}; if (!d || n / d > ~0ull) RT_DE({ip:#x}ull, d != 0); r0 = (u64)(n / d); r2 = (u64)(n % d);"
+                        "unsigned __int128 n = ((unsigned __int128)r2 << 64) | r0; u64 d = {s}; if (!d || n / d > ~0ull) {de}; r0 = (u64)(n / d); r2 = (u64)(n % d);"
                     ),
                     (_, true) => format!(
-                        "__int128 n = (__int128)(((unsigned __int128)r2 << 64) | r0); s64 d = (s64){s}; if (!d) RT_DE({ip:#x}ull, d != 0); __int128 q = n / d; if (q > INT64_MAX || q < INT64_MIN) RT_DE({ip:#x}ull, d != 0); r0 = (u64)(s64)q; r2 = (u64)(s64)(n % d);"
+                        "__int128 n = (__int128)(((unsigned __int128)r2 << 64) | r0); s64 d = (s64){s}; if (!d) {de}; __int128 q = n / d; if (q > INT64_MAX || q < INT64_MIN) {de}; r0 = (u64)(s64)q; r2 = (u64)(s64)(n % d);"
                     ),
                 };
                 self.emit(&format!("{{ {body} }}"));
@@ -1022,7 +1528,7 @@ impl L<'_> {
             M::Call => self.call(i)?,
             M::Ret => {
                 let extra = if i.op_count() == 1 { i.immediate(0) } else { 0 };
-                self.emit(&format!("r4 += {}; {}; return;", 8 + extra, self.sp()));
+                self.emit(&format!("r4 += {}; {}; return;", 8 + extra, self.sp_exit()));
             }
             M::Jmp => match i.op0_kind() {
                 OpKind::NearBranch64 => {
@@ -1039,7 +1545,7 @@ impl L<'_> {
                         ts.iter().copied().filter(|t| self.ips.contains(t) || !self.inside(*t)).collect()
                     });
                     let Some(ts) = usable.filter(|ts| !ts.is_empty()) else {
-                        self.emit(&format!("{{ u64 t = {r}; {}; rt_dispatch(c, t); return; }}", self.sp()));
+                        self.emit(&format!("{{ u64 t = {r}; {}; rt_dispatch(c, t); return; }}", self.sp_exit()));
                         return Ok(());
                     };
                     let mut sw = format!("switch ({r} - (u64)IMG + IMAGE_BASE) {{ ");
@@ -1048,7 +1554,7 @@ impl L<'_> {
                             let _ = write!(sw, "case {t:#x}ull: goto L_{t:x}; ");
                         } else {
                             // A case that is another function: a tail call.
-                            let _ = write!(sw, "case {t:#x}ull: {{ {}; rt_dispatch(c, {r}); return; }} ", self.sp());
+                            let _ = write!(sw, "case {t:#x}ull: {{ {}; rt_dispatch(c, {r}); return; }} ", self.sp_exit());
                         }
                     }
                     sw.push_str("default: rt_trap(\"jump table index out of range\"); }");
@@ -1065,7 +1571,7 @@ impl L<'_> {
                     if cases.is_empty() {
                         self.emit(&format!(
                             "{{ u64 t = {t}; {}; rt_dispatch(c, t); return; }}",
-                            self.sp()
+                            self.sp_exit()
                         ));
                     } else {
                         // `jmp [base + 8*idx]` through a table of addresses: an interpreter's dispatch, at the end of
@@ -1120,17 +1626,6 @@ fn shared_accesses(code: &str) -> String {
     out
 }
 
-/// VEX instruction that names an xmm/ymm register, or vzeroupper/vzeroall.
-fn uses_vector(i: &Instruction) -> bool {
-    use iced_x86::EncodingKind;
-    matches!(i.code().encoding(), EncodingKind::VEX | EncodingKind::EVEX)
-        && (matches!(i.mnemonic(), Mnemonic::Vzeroupper | Mnemonic::Vzeroall)
-            || (0..i.op_count()).any(|n| {
-                i.op_kind(n) == OpKind::Register
-                    && (i.op_register(n).is_xmm() || i.op_register(n).is_ymm())
-            }))
-}
-
 pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
     let (o, errs) = lift_core(ctx, f, false);
     match errs.into_iter().next() {
@@ -1163,9 +1658,9 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
 
 /// Code that runs on from the end of a stretch of instructions into `next`, which is not this function's: a tail call
 /// when a function starts there (the extent of the one before was cut short), else a trap.
-fn fall_on(l: &L, next: u64, why: &str) -> String {
-    if (l.ctx.is_func)(next) {
-        format!("{{ {}; {}(c); return; }}", l.sp(), name(next, l.ctx.image_base))
+fn fall_on(ctx: &Ctx, next: u64, why: &str, spill: RegSet) -> String {
+    if (ctx.is_func)(next) {
+        format!("{{ {}; {}(c); return; }}", format_spill(spill), name(next, ctx.image_base))
     } else {
         format!("rt_trap(\"{why}\");")
     }
@@ -1247,10 +1742,10 @@ pub fn unsupported(ctx: &Ctx, f: &FuncIn) -> Vec<String> {
 }
 
 fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
+    use iced_x86::FlowControl as FC;
     // Leaders: branch targets inside the function and jump-table targets.
     let mut labels = BTreeSet::new();
     for i in f.ins {
-        use iced_x86::FlowControl as FC;
         if matches!(
             i.flow_control(),
             FC::ConditionalBranch | FC::UnconditionalBranch
@@ -1260,8 +1755,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
     }
     let ipset: std::collections::HashSet<u64> = f.ins.iter().map(|i| i.ip()).collect();
-    let inside = |t: &u64| (f.begin_va..f.end_va).contains(t) || f.extra.iter().any(|&(b, e)| (b..e).contains(t));
-    let _ = inside;
+    let ip_to_idx: std::collections::HashMap<u64, usize> =
+        f.ins.iter().enumerate().map(|(k, i)| (i.ip(), k)).collect();
     for ts in f.tables.values() {
         labels.extend(ts.iter().copied().filter(|t| ipset.contains(t)));
     }
@@ -1281,70 +1776,364 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     };
     let resume_points: BTreeSet<u64> = pads.iter().copied().chain(f.ins.iter().filter(|i| marked(i)).map(|i| i.ip())).collect();
     labels.extend(resume_points.iter().copied());
-    let y = f.ins.iter().any(uses_vector);
     let mut l = L {
         ctx,
         f,
         o: String::new(),
-        y,
-        ips: f.ins.iter().map(|i| i.ip()).collect(),
+        rbp_frame: rbp_is_frame_ptr(f, &labels),
+        ips: ipset.clone(),
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
     };
+    let n = f.ins.len();
+    let mut stmts = Vec::with_capacity(n);
     let mut errs = vec![];
-    let mut prologue = String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" });
-    // A dispatch through a table of addresses (`jmp [base + 8*idx]`) passes the address to the `JT` switch in `jt`.
-    if f.ins.iter().any(|i| {
-        i.code() == iced_x86::Code::Jmp_rm64
-            && i.op0_kind() == OpKind::Memory
-            && f.tables.get(&i.ip()).is_some_and(|ts| ts.iter().any(|t| ipset.contains(t)))
-    }) {
-        prologue.push_str("; u64 jt = 0; (void)jt");
+    for i in f.ins {
+        l.o.clear();
+        if let Err(e) = l.insn(i, &labels) {
+            errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
+            if !all {
+                return (String::new(), errs);
+            }
+        }
+        stmts.push(std::mem::take(&mut l.o));
     }
+    if !errs.is_empty() {
+        return (String::new(), errs);
+    }
+
+    // Per-instruction register use/def/kill sets and CFG edges.
+    let mut used = RegSet::EMPTY;
+    let mut reads = Vec::with_capacity(n);
+    let mut writes = Vec::with_capacity(n);
+    let mut kills = Vec::with_capacity(n);
+    let mut is_call = vec![false; n];
+    let mut is_indirect_call = vec![false; n];
+    let mut is_marked = vec![false; n];
+    let mut has_de = vec![false; n];
+    let mut has_exit = vec![false; n];
+    let mut jumps_to_jt = vec![false; n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (k, i) in f.ins.iter().enumerate() {
+        let (cu, r, w, kl) = scan_stmt_regs(&stmts[k], i);
+        used = used.union(cu);
+        reads.push(r);
+        writes.push(w);
+        kills.push(kl);
+        is_marked[k] = marked(i);
+        has_de[k] = stmts[k].contains("/*SP_DE*/");
+        jumps_to_jt[k] = stmts[k].contains("goto JT;");
+        let fallthrough = f.ins.get(k + 1).is_some_and(|next| next.ip() == i.next_ip());
+        match i.flow_control() {
+            FC::Call | FC::IndirectCall => {
+                is_call[k] = true;
+                is_indirect_call[k] = i.op0_kind() != OpKind::NearBranch64;
+                if fallthrough {
+                    succs[k].push(k + 1);
+                } else {
+                    has_exit[k] = true;
+                }
+            }
+            FC::Return => {
+                has_exit[k] = true;
+            }
+            FC::UnconditionalBranch => {
+                if i.op0_kind() == OpKind::NearBranch64 {
+                    if let Some(&t) = ip_to_idx.get(&i.near_branch_target()) {
+                        succs[k].push(t);
+                    } else {
+                        has_exit[k] = true;
+                    }
+                } else if let Some(ts) = f.tables.get(&i.ip()) {
+                    for &t in ts {
+                        if let Some(&idx) = ip_to_idx.get(&t) {
+                            succs[k].push(idx);
+                        } else if !l.inside(t) {
+                            has_exit[k] = true;
+                        }
+                    }
+                    if succs[k].is_empty() && !jumps_to_jt[k] {
+                        has_exit[k] = true;
+                    }
+                } else {
+                    has_exit[k] = true;
+                }
+            }
+            FC::IndirectBranch => {
+                if let Some(ts) = f.tables.get(&i.ip()) {
+                    for &t in ts {
+                        if let Some(&idx) = ip_to_idx.get(&t) {
+                            succs[k].push(idx);
+                        } else if !l.inside(t) {
+                            has_exit[k] = true;
+                        }
+                    }
+                    if succs[k].is_empty() && !jumps_to_jt[k] {
+                        has_exit[k] = true;
+                    }
+                } else {
+                    has_exit[k] = true;
+                }
+            }
+            FC::ConditionalBranch => {
+                if i.op0_kind() == OpKind::NearBranch64 {
+                    if let Some(&t) = ip_to_idx.get(&i.near_branch_target()) {
+                        succs[k].push(t);
+                    } else {
+                        has_exit[k] = true;
+                    }
+                }
+                if fallthrough {
+                    succs[k].push(k + 1);
+                } else {
+                    has_exit[k] = true;
+                }
+            }
+            _ if matches!(i.mnemonic(), Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Hlt) => {}
+            _ => {
+                if fallthrough {
+                    succs[k].push(k + 1);
+                } else {
+                    has_exit[k] = true;
+                }
+            }
+        }
+    }
+
+    // Pass 1 (forward): track which registers may have been modified since entry / last call (`dirty`).
+    // Any register not in `dirty` already matches `Cpu *c`, so it never needs to be spilled.
+    let mut dirty_in = vec![RegSet::EMPTY; n];
+    let mut dirty_out = vec![RegSet::EMPTY; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for k in 0..n {
+            let out = if is_call[k] {
+                RegSet::EMPTY
+            } else {
+                dirty_in[k].union(writes[k])
+            };
+            if out != dirty_out[k] {
+                dirty_out[k] = out;
+                changed = true;
+            }
+            for &s in &succs[k] {
+                let merged = dirty_in[s].union(out);
+                if merged != dirty_in[s] {
+                    dirty_in[s] = merged;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut spill_pre: Vec<RegSet> = (0..n)
+        .map(|k| if is_call[k] { dirty_in[k].union(writes[k]) } else { RegSet::EMPTY })
+        .collect();
+    let spill_exit: Vec<RegSet> = (0..n)
+        .map(|k| if has_exit[k] { dirty_out[k] } else { RegSet::EMPTY })
+        .collect();
+    let spill_mark: Vec<RegSet> = (0..n)
+        .map(|k| if is_marked[k] { dirty_in[k] } else { RegSet::EMPTY })
+        .collect();
+    let spill_de: Vec<RegSet> = (0..n)
+        .map(|k| if has_de[k] { dirty_in[k] } else { RegSet::EMPTY })
+        .collect();
+    let mut spill_jt = RegSet::EMPTY;
+    for k in 0..n {
+        if jumps_to_jt[k] {
+            spill_jt = spill_jt.union(dirty_out[k]);
+        }
+    }
+
+    // Pass 2 (backward): compute exact liveness to prune post-call reloads and prologue loads.
+    let run_backward = |spill_pre: &[RegSet]| -> (Vec<RegSet>, Vec<RegSet>) {
+        let mut live_in = vec![RegSet::EMPTY; n];
+        let mut live_after = vec![RegSet::EMPTY; n];
+        let mut ch = true;
+        while ch {
+            ch = false;
+            for k in (0..n).rev() {
+                let mut out = RegSet::EMPTY;
+                for &s in &succs[k] {
+                    out = out.union(live_in[s]);
+                }
+                if has_exit[k] {
+                    out = out.union(spill_exit[k]);
+                }
+                if jumps_to_jt[k] {
+                    out = out.union(spill_jt);
+                }
+                if out != live_after[k] {
+                    live_after[k] = out;
+                    ch = true;
+                }
+                let lin = if is_call[k] {
+                    // All registers live after the call are reloaded from `c`, so only pre-call reads
+                    // and spilled values are live entering the call.
+                    reads[k].union(spill_pre[k]).union(spill_mark[k])
+                } else {
+                    reads[k]
+                        .union(spill_mark[k])
+                        .union(spill_de[k])
+                        .union(out.diff(kills[k]))
+                };
+                if lin != live_in[k] {
+                    live_in[k] = lin;
+                    ch = true;
+                }
+            }
+        }
+        (live_in, live_after)
+    };
+
+    let (mut live_in, mut live_after_call) = run_backward(&spill_pre);
+    // For indirect calls (COM vtable / IAT / Win64 function pointers), omit dead Win64 volatile
+    // scratch registers (`r10`, `r11`, `xh6..xh15`) from pre-call spills while keeping all modified
+    // callee-saved registers and Win64/vectorcall argument registers spilled.
+    let mut shrunk = false;
+    for k in 0..n {
+        if is_indirect_call[k] {
+            let omit = RegSet::WIN64_SCRATCH_PRE_CALL.diff(live_after_call[k]);
+            let next = spill_pre[k].diff(omit);
+            if next != spill_pre[k] {
+                spill_pre[k] = next;
+                shrunk = true;
+            }
+        }
+    }
+    if shrunk {
+        (live_in, live_after_call) = run_backward(&spill_pre);
+    }
+
+    let mut prologue_load = RegSet::EMPTY;
+    if n > 0 {
+        prologue_load = prologue_load.union(live_in[0]);
+    }
+    for &e in &entries {
+        if let Some(&idx) = ip_to_idx.get(&e) {
+            prologue_load = prologue_load.union(live_in[idx]);
+        }
+    }
+    for &p in &resume_points {
+        if let Some(&idx) = ip_to_idx.get(&p) {
+            prologue_load = prologue_load.union(live_in[idx]);
+        }
+    }
+    used = used.union(prologue_load);
+
+    // Any function that may fault (memory access, div, trap) or call/unwind must not be inlined
+    // into its caller: SEH fault dispatch uses `dladdr(pc)` to identify the faulting guest function
+    // and expects the caller's pre-call `c->r[4]` (rsp) and callee-saved spills to be committed
+    // before entering the callee. Pure register-only leaf functions remain inlineable.
+    let noinline_fn = !pads.is_empty()
+        || f.ins.iter().enumerate().any(|(k, i)| {
+            is_call[k]
+                || has_de[k]
+                || matches!(
+                    i.mnemonic(),
+                    Mnemonic::Div
+                        | Mnemonic::Idiv
+                        | Mnemonic::Int
+                        | Mnemonic::Int1
+                        | Mnemonic::Int3
+                        | Mnemonic::Ud2
+                        | Mnemonic::Hlt
+                        | Mnemonic::Push
+                        | Mnemonic::Pop
+                        | Mnemonic::Pushfq
+                        | Mnemonic::Popfq
+                        | Mnemonic::Enter
+                        | Mnemonic::Leave
+                        | Mnemonic::Clzero
+                        | Mnemonic::Scasb
+                        | Mnemonic::Scasw
+                        | Mnemonic::Scasd
+                        | Mnemonic::Scasq
+                        | Mnemonic::Stosb
+                        | Mnemonic::Stosw
+                        | Mnemonic::Stosd
+                        | Mnemonic::Stosq
+                        | Mnemonic::Lodsb
+                        | Mnemonic::Lodsw
+                        | Mnemonic::Lodsd
+                        | Mnemonic::Lodsq
+                        | Mnemonic::Movsb
+                        | Mnemonic::Movsw
+                        | Mnemonic::Movsq
+                        | Mnemonic::Cmpsb
+                        | Mnemonic::Cmpsw
+                        | Mnemonic::Cmpsq
+                )
+                || (!matches!(i.mnemonic(), Mnemonic::Lea | Mnemonic::Nop)
+                    && (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory))
+        });
+    let fn_attr = if noinline_fn { "__attribute__((noinline)) " } else { "" };
+
+    // A dispatch through a table of addresses (`jmp [base + 8*idx]`) passes the address to the `JT` switch in `jt`.
+    let has_jt = !l.jt.is_empty();
+    let prologue = format_prologue(used, prologue_load, has_jt);
+    let mut out = String::new();
     let mut body_at = 0;
     if pads.is_empty() {
-        let _ = writeln!(l.o, "void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
-        body_at = l.o.len();
+        let _ = writeln!(out, "{fn_attr}void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
+        body_at = out.len();
     } else {
         // The body takes `resume`: set when the host unwound to this frame, with the landing pad in
         // `rt_resume_va` and the registers in `c`, which the prologue loads as always.
         let _ = writeln!(
-            l.o,
+            out,
             "static void fb_{:x}(Cpu *c, int resume) {{ {prologue};\nif (resume) switch (rt_resume_va - (u64)IMG + IMAGE_BASE) {{",
             f.begin_va - ctx.image_base
         );
         for p in &resume_points {
-            let _ = writeln!(l.o, "case {p:#x}ull: goto L_{p:x};");
+            let _ = writeln!(out, "case {p:#x}ull: goto L_{p:x};");
         }
-        l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
+        out.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
+
     let mut expect = f.begin_va;
-    for i in f.ins {
+    for (k, i) in f.ins.iter().enumerate() {
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
-            l.o.push_str(&fall_on(&l, expect, "fell into a merged part"));
+            let prev_spill = if k > 0 { dirty_out[k - 1] } else { RegSet::EMPTY };
+            out.push_str(&fall_on(ctx, expect, "fell into a merged part", prev_spill));
         }
         expect = i.next_ip();
         if labels.contains(&i.ip()) {
-            let _ = writeln!(l.o, "L_{:x}:;", i.ip());
+            let _ = writeln!(out, "L_{:x}:;", i.ip());
         }
-        // In a function with landing pads a fault may be in the guarded code: record where, with every register
-        // (an access violation has only the last spill otherwise).
-        if marked(i) {
+        // In a function with landing pads a fault may be in the guarded code: record where, with every modified
+        // register (untouched registers already retain their values in `c`).
+        if is_marked[k] {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
-            let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
+            let _ = writeln!(
+                out,
+                "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");",
+                format_spill(spill_mark[k]),
+                i.ip()
+            );
         }
-        if let Err(e) = l.insn(i, &labels) {
-            errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
-            if !all {
-                break;
-            }
+        let mut stmt = std::mem::take(&mut stmts[k]);
+        if is_call[k] {
+            stmt = stmt.replace("/*SP_CALL*/", &format_spill(spill_pre[k]));
+            stmt = stmt.replace("/*RL_CALL*/", &format_reload(live_after_call[k]));
         }
+        if stmt.contains("/*SP_EXIT*/") {
+            stmt = stmt.replace("/*SP_EXIT*/", &format_spill(spill_exit[k]));
+        }
+        if has_de[k] {
+            stmt = stmt.replace("/*SP_DE*/", &format_spill(spill_de[k]));
+        }
+        out.push_str(&stmt);
     }
+
     // Falling off the end of a function is only legal after a non-returning call.
-    let tail = fall_on(&l, expect, "fell off end of function");
+    let end_spill = if n > 0 { dirty_out[n - 1] } else { RegSet::EMPTY };
+    let tail = fall_on(ctx, expect, "fell off end of function", end_spill);
     if l.jt.is_empty() {
-        let _ = writeln!(l.o, "{tail} }}");
+        let _ = writeln!(out, "{tail} }}");
     } else {
         // The function's dispatch through its tables of addresses (`jt`, the address read); one not among the
         // cases (no instruction here) goes to the dispatcher, as an untabled jump would.
@@ -1352,19 +2141,19 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         for t in &l.jt {
             let _ = write!(sw, "case {t:#x}ull: goto L_{t:x}; ");
         }
-        let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", l.sp());
-        l.o.push_str(&sw);
+        let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", format_spill(spill_jt));
+        out.push_str(&sw);
     }
     if !entries.is_empty() {
-        // The same body for each inner entry, entered at its label (the prologue loads every register as at the
-        // start; nothing of the body before the label has run, as for the guest).
-        let body = l.o[body_at..].to_string();
+        // The same body for each inner entry, entered at its label (the prologue loads every register live at any
+        // entry; nothing of the body before the label has run, as for the guest).
+        let body = out[body_at..].to_string();
         for &e in &entries {
             if ipset.contains(&e) {
-                let _ = write!(l.o, "void {}(Cpu *c) {{ {prologue};\ngoto L_{e:x};\n{body}", name(e, ctx.image_base));
+                let _ = write!(out, "{fn_attr}void {}(Cpu *c) {{ {prologue};\ngoto L_{e:x};\n{body}", name(e, ctx.image_base));
             } else {
                 let _ = writeln!(
-                    l.o,
+                    out,
                     "void {}(Cpu *c) {{ (void)c; rt_trap(\"entry {:#x} is inside an instruction of {:#x}\"); }}",
                     name(e, ctx.image_base),
                     e - ctx.image_base,
@@ -1376,7 +2165,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     if !pads.is_empty() {
         for &e in &f.entries {
             let _ = writeln!(
-                l.o,
+                out,
                 "void {}(Cpu *c) {{ (void)c; rt_trap(\"entry {:#x} into {:#x}, a function with landing pads\"); }}",
                 name(e, ctx.image_base),
                 e - ctx.image_base,
@@ -1385,12 +2174,12 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
         let (n, rva) = (name(f.begin_va, ctx.image_base), f.begin_va - ctx.image_base);
         let _ = writeln!(
-            l.o,
-            "void {n}(Cpu *c) {{ RtFrame fr; rt_frame_enter(&fr, c); if (_setjmp(fr.jb)) {{ if (rt_resume_call) rt_resume_enter(c); fb_{rva:x}(c, 1); }} else fb_{rva:x}(c, 0); rt_frame_leave(&fr); }}"
+            out,
+            "__attribute__((noinline)) void {n}(Cpu *c) {{ RtFrame fr; rt_frame_enter(&fr, c); if (_setjmp(fr.jb)) {{ if (rt_resume_call) rt_resume_enter(c); fb_{rva:x}(c, 1); }} else fb_{rva:x}(c, 0); rt_frame_leave(&fr); }}"
         );
     }
-    l.o.push_str(&pad_defs(ctx, f));
-    (l.o, errs)
+    out.push_str(&pad_defs(ctx, f));
+    (out, errs)
 }
 
 #[cfg(test)]
@@ -1414,7 +2203,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1448,12 +2237,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let ctx = Ctx { image_base: BASE, is_func: &with, is_ro_data: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without };
+        let ctx = Ctx { image_base: BASE, is_func: &without, is_ro_data: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1477,7 +2266,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1501,7 +2290,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1569,5 +2358,157 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn read_only_rip_loads_omit_tso_while_writable_and_iat_keep_it() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let (mut ro_lbl, mut rw_lbl) = (a.create_label(), a.create_label());
+        a.mov(eax, dword_ptr(ro_lbl)).unwrap();
+        a.mov(ecx, dword_ptr(rw_lbl)).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut ro_lbl).unwrap();
+        a.dd(&[0x1111_1111]).unwrap();
+        a.set_label(&mut rw_lbl).unwrap();
+        a.dd(&[0x2222_2222]).unwrap();
+        let r = a
+            .assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+            .unwrap();
+        let ro_target = r.label_ip(&ro_lbl).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE)
+            .iter()
+            .take(3)
+            .collect();
+        let is_func = move |va: u64| va == at;
+        let is_ro = move |va: u64| va == ro_target;
+        let ctx = Ctx {
+            image_base: BASE,
+            is_func: &is_func,
+            is_ro_data: Some(&is_ro),
+        };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(c.contains("ld32(H("), "read-only RIP load should omit sld32: {c}");
+        assert_eq!(c.matches("sld32(H(").count(), 1, "writable/IAT RIP load should keep sld32: {c}");
+    }
+
+    #[test]
+    fn liveness_pruned_spill_omits_untouched_and_dead_volatiles_but_preserves_callee_saved_for_seh() {
+        // Untouched GPRs (r12..r15) and all XMMs/XHs are never loaded or spilled;
+        // dead Win64 volatile registers (r10, r11, rcx, rdx) are omitted from post-call reload
+        // and r10/r11 are omitted from pre-indirect-call spill;
+        // modified callee-saved rbx (r3) IS spilled before the potentially-unwinding call.
+        let c = lifted(|a| {
+            a.push(rbx)?;
+            a.sub(rsp, 0x20)?;
+            a.mov(rbx, rcx)?;
+            a.mov(r10, qword_ptr(rcx))?;
+            a.mov(rdx, 7u64)?;
+            a.call(qword_ptr(r10 + 0x40))?;
+            a.add(eax, dword_ptr(rbx + 8))?;
+            a.add(rsp, 0x20)?;
+            a.pop(rbx)?;
+            a.ret()
+        });
+        // Untouched registers (r12..r15, x0..x15, xh0..xh15) never appear anywhere.
+        for reg in ["r12", "r13", "r14", "r15", "x0", "x6", "xh0"] {
+            assert!(!c.contains(reg), "untouched {reg} must not be loaded or spilled: {c}");
+        }
+        // Locate the indirect call block: `rt_dispatch(c, t);`
+        let (before_call, after_call) = c
+            .split_once("rt_dispatch(c, t);")
+            .expect("expected indirect rt_dispatch call");
+        // Pre-call spill keeps modified callee-saved r3 (rbx) + rsp (r4) + args (r2),
+        // and omits dead Win64 volatile scratch r10.
+        assert!(before_call.contains("c->r[3]=r3;"), "modified callee-saved rbx must be spilled before call: {c}");
+        assert!(before_call.contains("c->r[4]=r4;"), "rsp must be spilled before call: {c}");
+        assert!(!before_call.contains("c->r[10]=r10;"), "dead volatile scratch r10 should not be spilled before indirect call: {c}");
+        // Post-call reload reloads live r0, r3, r4 and omits dead volatiles r1, r2, r10.
+        let (post_reload, _) = after_call.split_once(";\n").expect("expected post-call reload");
+        assert!(post_reload.contains("r0=c->r[0];"), "live return value r0 must be reloaded: {post_reload}");
+        assert!(post_reload.contains("r3=c->r[3];"), "live r3 must be reloaded: {post_reload}");
+        assert!(post_reload.contains("r4=c->r[4];"), "live r4 must be reloaded: {post_reload}");
+        assert!(!post_reload.contains("r1=c->r[1]"), "dead volatile r1 must not be reloaded: {post_reload}");
+        assert!(!post_reload.contains("r2=c->r[2]"), "dead volatile r2 must not be reloaded: {post_reload}");
+        assert!(!post_reload.contains("r10=c->r[10]"), "dead volatile r10 must not be reloaded: {post_reload}");
+    }
+
+    #[test]
+    fn landing_pad_function_spills_modified_regs_at_fault_and_leaves_untouched_in_cpu() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut pad = a.create_label();
+        a.mov(eax, 100).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.div(ecx).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut pad).unwrap();
+        a.mov(eax, 777).unwrap();
+        a.ret().unwrap();
+        let r = a
+            .assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+            .unwrap();
+        let pad_ip = r.label_ip(&pad).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![pad_ip],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        // Untouched registers (r12..r15, xmm*) are untouched in Cpu *c.
+        assert!(!c.contains("r12") && !c.contains("x0"), "untouched regs should not be touched: {c}");
+        // At `div ecx` (a marked instruction and RT_DE), modified r0 and r2 are spilled before c->rip and rt_de.
+        assert!(c.contains("c->r[0]=r0;") && c.contains("c->r[2]=r2;"), "modified regs must spill before div fault: {c}");
+        assert!(c.contains("rt_de(c,"), "div must call rt_de with pruned spill: {c}");
+        assert!(!c.contains("RT_DE("), "div must not invoke unpruned RT_DE macro: {c}");
+        // Prologue must load r0, r1, r2, r4 because `div ecx` is a resume point for EXCEPTION_CONTINUE_EXECUTION.
+        let prologue_line = c.lines().next().unwrap();
+        for need in ["r0=c->r[0]", "r1=c->r[1]", "r2=c->r[2]", "r4=c->r[4]"] {
+            assert!(prologue_line.contains(need), "resume-point live reg {need} must load in prologue: {prologue_line}");
+        }
+    }
+
+    #[test]
+    fn rbp_frame_locals_omit_tso_while_heap_rbp_keeps_tso() {
+        let frame_fn = lifted(|a| {
+            a.push(rbp)?;
+            a.mov(rbp, rsp)?;
+            a.sub(rsp, 0x20)?;
+            a.mov(dword_ptr(rbp - 8), ecx)?;
+            a.mov(eax, dword_ptr(rbp - 8))?;
+            a.add(rsp, 0x20)?;
+            a.pop(rbp)?;
+            a.ret()
+        });
+        assert!(!frame_fn.contains("sld32") && !frame_fn.contains("sst32"), "rbp-frame locals should stay plain: {frame_fn}");
+
+        let heap_rbp_fn = lifted(|a| {
+            a.push(rbp)?;
+            a.mov(rbp, rcx)?;
+            a.mov(eax, dword_ptr(rbp + 8))?;
+            a.pop(rbp)?;
+            a.ret()
+        });
+        assert!(heap_rbp_fn.contains("sld32("), "non-frame heap rbp load must keep sld32: {heap_rbp_fn}");
     }
 }

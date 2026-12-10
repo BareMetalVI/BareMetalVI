@@ -10,7 +10,8 @@
 //! forward per method; this crate does not depend on `baremetal-hle`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
@@ -78,19 +79,98 @@ fn hash_mapping(hash: &mut impl std::hash::Hasher, at: usize, len: usize, pool: 
     (at, len, pool, offset).hash(hash);
 }
 
+/// Piecewise-constant reference count over physical byte offsets of one pool.
+/// Each entry `(x, c)` means offsets `[x, next_x)` have refcount `c`; before the first key
+/// and from the last key (whose value is always `0`) onward, the refcount is `0`.
+/// Invariant: adjacent entries never have equal values, the first entry (if any) is > 0,
+/// and `aliased_spans` equals the count of entries with `c >= 2`.
+#[derive(Default)]
+struct PhysCoverage {
+    points: BTreeMap<usize, u32>,
+    aliased_spans: usize,
+}
+
+impl PhysCoverage {
+    fn ensure_point(&mut self, x: usize) {
+        if !self.points.contains_key(&x) {
+            let prev = self.points.range(..x).next_back().map_or(0, |(_, &c)| c);
+            self.points.insert(x, prev);
+            if prev >= 2 {
+                self.aliased_spans += 1;
+            }
+        }
+    }
+
+    fn coalesce_at(&mut self, x: usize) {
+        let Some(&val) = self.points.get(&x) else {
+            return;
+        };
+        let prev = self.points.range(..x).next_back().map_or(0, |(_, &c)| c);
+        if val == prev {
+            self.points.remove(&x);
+            if val >= 2 {
+                self.aliased_spans -= 1;
+            }
+        }
+    }
+
+    /// Updates refcounts on `[start, end)` by `+1` (`add = true`) or `-1` (`add = false`).
+    /// Returns the signed change in `self.aliased_spans`.
+    fn update(&mut self, start: usize, end: usize, add: bool) -> isize {
+        if start >= end {
+            return 0;
+        }
+        let before = self.aliased_spans;
+        self.ensure_point(start);
+        self.ensure_point(end);
+        for (_, c) in self.points.range_mut(start..end) {
+            let old = *c;
+            let new = if add { old + 1 } else { old.saturating_sub(1) };
+            if old < 2 && new >= 2 {
+                self.aliased_spans += 1;
+            } else if old >= 2 && new < 2 {
+                self.aliased_spans -= 1;
+            }
+            *c = new;
+        }
+        self.coalesce_at(end);
+        self.coalesce_at(start);
+        self.aliased_spans as isize - before as isize
+    }
+}
+
+/// Sorts and merges overlapping or adjacent `[start, end)` title ranges in place.
+pub fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..ranges.len() {
+        let (a, b) = ranges[read];
+        if write > 0 && a <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(b);
+        } else {
+            ranges[write] = (a, b);
+            write += 1;
+        }
+    }
+    ranges.truncate(write);
+}
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
     /// Title address of a mapping to what it shows; mappings never overlap.
     maps: BTreeMap<usize, Map>,
+    /// Per-pool physical byte coverage refcounts for exact VA-alias detection.
+    phys_cov: BTreeMap<usize, PhysCoverage>,
+    /// Sum of `PhysCoverage::aliased_spans` across all live pools.
+    total_aliased_spans: usize,
     /// Pools released since the last [`PoolTable::take_released`]: their GPU buffers must go.
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
-    /// [`PoolTable::signature`]s computed at generation `.0`, by range: a world frame asks for
-    /// the same large views' signatures thousands of times between two changes of the table, and
-    /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
-    signatures: (u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>),
     /// The title ranges mappings changed over, with the generation of each change, oldest first
     /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
     /// from which the log is whole.
@@ -100,7 +180,92 @@ struct Inner {
 
 const CHANGES_KEPT: usize = 16_384;
 
+/// Upper bound of the 40-bit title address space indexed by the 2-level page table.
+const LIMIT_40BIT: usize = 1usize << 40;
+/// Span of one L1 entry / 32 KiB L2 block (256 MiB = 4096 * 64 KiB pages).
+const L1_SHIFT: usize = 28;
+const L1_SPAN: usize = 1usize << L1_SHIFT;
+
 impl Inner {
+    fn phys_add(&mut self, pool: usize, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let delta = self.phys_cov.entry(pool).or_default().update(start, end, true);
+        self.total_aliased_spans = self.total_aliased_spans.saturating_add_signed(delta);
+    }
+
+    fn phys_sub(&mut self, pool: usize, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        if let Some(cov) = self.phys_cov.get_mut(&pool) {
+            let delta = cov.update(start, end, false);
+            self.total_aliased_spans = self.total_aliased_spans.saturating_add_signed(delta);
+            if cov.points.is_empty() {
+                self.phys_cov.remove(&pool);
+            }
+        }
+    }
+
+    fn dirty_l2_blocks(&self, since_gen: u64) -> Option<Vec<u16>> {
+        if since_gen < self.changes_floor {
+            return None;
+        }
+        if since_gen >= self.generation {
+            return Some(Vec::new());
+        }
+        let mut seen = [0u64; 64];
+        let first = self.changes.partition_point(|c| c.0 <= since_gen);
+        for &(_, start, end) in self.changes.range(first..) {
+            let s = start.min(LIMIT_40BIT);
+            let e = end.min(LIMIT_40BIT);
+            if s < e {
+                let b0 = s >> L1_SHIFT;
+                let b1 = (e - 1) >> L1_SHIFT;
+                for b in b0..=b1 {
+                    seen[b >> 6] |= 1u64 << (b & 63);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (word_idx, &word) in seen.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push((word_idx * 64 + bit) as u16);
+            }
+        }
+        Some(out)
+    }
+
+    fn mappings_in_l2_block(&self, l1: u16) -> Vec<super::addr::Mapping> {
+        let block_start = (l1 as usize) << L1_SHIFT;
+        let block_end = block_start.saturating_add(L1_SPAN);
+        let first = self
+            .maps
+            .range(..block_start)
+            .next_back()
+            .filter(|&(&a, m)| a.saturating_add(m.len) > block_start)
+            .map(|(&a, _)| a)
+            .unwrap_or(block_start);
+        self.maps
+            .range(first..block_end)
+            .filter_map(|(&at, m)| {
+                let pool = self.pools.get(&m.pool)?;
+                Some(super::addr::Mapping {
+                    at: at as u64,
+                    len: m.len as u64,
+                    pool: pool.id,
+                    base: pool.base,
+                    pool_len: pool.len as u64,
+                    offset: m.offset as u64,
+                })
+            })
+            .collect()
+    }
+
     fn note_change(&mut self, start: usize, end: usize) {
         if self.changes.len() == CHANGES_KEPT
             && let Some((g, ..)) = self.changes.pop_front()
@@ -113,7 +278,7 @@ impl Inner {
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
     fn cut(&mut self, at: usize, len: usize) {
         self.generation += 1;
-        let end = at + len;
+        let end = at.saturating_add(len);
         // Only the immediate predecessor can overlap the start of the cut.
         let mut preceding = self
             .maps
@@ -126,6 +291,15 @@ impl Inner {
             .or_else(|| self.maps.range(at..end).next().map(|(&a, _)| a))
         {
             let m = self.maps.remove(&a).expect("overlapping mapping");
+            if m.len > 0 {
+                let lo = a.max(at);
+                let hi = (a + m.len).min(end);
+                if lo < hi {
+                    let p_lo = m.offset.saturating_add(lo - a);
+                    let p_hi = m.offset.saturating_add(hi - a);
+                    self.phys_sub(m.pool, p_lo, p_hi);
+                }
+            }
             if a < at {
                 self.maps.insert(a, Map { len: at - a, ..m });
             }
@@ -145,18 +319,112 @@ impl Inner {
     }
 }
 
+static NEXT_POOL_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
-#[derive(Default)]
 pub struct PoolTable {
-    inner: Mutex<Inner>,
+    id: u64,
+    inner: RwLock<Inner>,
+    /// Separate mutex for cached [`PoolTable::signature`]s so readers only take `inner.read()`.
+    signatures: Mutex<(u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>)>,
+    has_released: AtomicBool,
+    /// True whenever two or more distinct title VA ranges currently alias the same physical pool bytes.
+    has_va_aliases: AtomicBool,
     published_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
+impl Default for PoolTable {
+    fn default() -> Self {
+        Self {
+            id: NEXT_POOL_TABLE_ID.fetch_add(1, Ordering::Relaxed),
+            inner: RwLock::default(),
+            signatures: Mutex::default(),
+            has_released: AtomicBool::new(false),
+            has_va_aliases: AtomicBool::new(false),
+            published_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            mapping_hull: [
+                std::sync::atomic::AtomicUsize::new(0),
+                std::sync::atomic::AtomicUsize::new(0),
+            ],
+        }
+    }
+}
+
 impl PoolTable {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+    fn read(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether any two title virtual address ranges currently alias the same physical pool page.
+    /// Lock-free atomic read: when `false`, disjoint title VA spans are guaranteed to refer to
+    /// disjoint physical pool memory.
+    #[inline]
+    pub fn has_va_aliases(&self) -> bool {
+        self.has_va_aliases.load(Ordering::Acquire)
+    }
+
+    /// Sorted L1/L2 block indices (`0..4096`, each a 256 MiB title VA window / 32 KiB L2 block)
+    /// whose mappings changed after `since_gen`, or `None` if the change log no longer reaches
+    /// back to `since_gen` (caller must perform a full page-table build).
+    pub fn changed_l2_blocks(&self, since_gen: u64) -> Option<Vec<u16>> {
+        if since_gen == self.generation_published() {
+            return Some(Vec::new());
+        }
+        self.read().dirty_l2_blocks(since_gen)
+    }
+
+    /// Atomic single-lock snapshot of `(generation, dirty_l2_blocks_with_mappings)` since
+    /// `since_gen`. Returns `(gen, None)` when the change log wrapped past `since_gen`.
+    pub(super) fn l2_diff_since(
+        &self,
+        since_gen: u64,
+    ) -> (u64, Option<Vec<(u16, Vec<super::addr::Mapping>)>>) {
+        if since_gen == self.generation_published() {
+            return (since_gen, Some(Vec::new()));
+        }
+        let g = self.read();
+        let generation = g.generation;
+        let Some(blocks) = g.dirty_l2_blocks(since_gen) else {
+            return (generation, None);
+        };
+        let entries = blocks
+            .into_iter()
+            .map(|l1| (l1, g.mappings_in_l2_block(l1)))
+            .collect();
+        (generation, Some(entries))
+    }
+
+    /// Snapshot of `(generation, mappings)` in [`super::addr::Mapping`] form without cloning
+    /// [`PoolInfo`]s.
+    pub(super) fn mappings_addr(&self) -> (u64, Vec<super::addr::Mapping>) {
+        let g = self.read();
+        let maps = g
+            .maps
+            .iter()
+            .filter_map(|(&at, m)| {
+                let pool = g.pools.get(&m.pool)?;
+                Some(super::addr::Mapping {
+                    at: at as u64,
+                    len: m.len as u64,
+                    pool: pool.id,
+                    base: pool.base,
+                    pool_len: pool.len as u64,
+                    offset: m.offset as u64,
+                })
+            })
+            .collect();
+        (g.generation, maps)
     }
 
     #[cfg(target_os = "macos")]
@@ -184,7 +452,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.read();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -210,7 +478,7 @@ impl PoolTable {
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.
     pub fn covering(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
-        let g = self.lock();
+        let g = self.read();
         let first = g
             .maps
             .range(..start)
@@ -245,7 +513,7 @@ impl PoolTable {
         }
         #[cfg(test)]
         POOL_RANGES_ASKED.with(|n| n.set(n.get() + 1));
-        let g = self.lock();
+        let g = self.read();
         let start_map = g
             .maps
             .range(..addr)
@@ -290,7 +558,7 @@ impl PoolTable {
         if len == 0 {
             return false;
         }
-        let g = self.lock();
+        let g = self.read();
         if g.maps
             .range(..addr)
             .next_back()
@@ -312,7 +580,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.read();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -352,13 +620,15 @@ impl PoolTable {
         use std::hash::Hasher;
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let mut g = self.lock();
+        let g = self.read();
         let generation = g.generation;
-        if g.signatures.0 != generation {
-            g.signatures = (generation, Default::default());
-        }
-        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
-            return known;
+        {
+            let sigs = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
+            if sigs.0 == generation
+                && let Some(&known) = sigs.1.get(&(addr, len))
+            {
+                return known;
+            }
         }
         let walk = |g: &Inner| -> Option<u64> {
             let (&at, m) = g.maps.range(..=addr).next_back()?;
@@ -376,8 +646,14 @@ impl PoolTable {
             Some(h.finish())
         };
         let signature = walk(&g);
-        if g.signatures.1.len() < 1 << 16 {
-            g.signatures.1.insert((addr, len), signature);
+        drop(g);
+        let mut sigs = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
+        if sigs.0 != generation {
+            sigs.0 = generation;
+            sigs.1.clear();
+        }
+        if sigs.1.len() < 1 << 16 {
+            sigs.1.insert((addr, len), signature);
         }
         signature
     }
@@ -399,31 +675,99 @@ impl PoolTable {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
-        let g = self.lock();
+        let g = self.read();
         if since < g.changes_floor {
             return None;
         }
-        let mut r: Vec<(usize, usize)> = g.changes.iter().filter(|c| c.0 > since).map(|c| (c.1, c.2)).collect();
+        let first = g.changes.partition_point(|c| c.0 <= since);
+        let mut r: Vec<(usize, usize)> = g.changes.range(first..).map(|c| (c.1, c.2)).collect();
         drop(g);
-        r.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(r.len());
-        for (a, b) in r {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        Some(merged)
+        coalesce_ranges(&mut r);
+        Some(r)
     }
 
     fn generation_published(&self) -> u64 {
         self.published_generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Delta change ranges since `since_gen` if the log still covers `since_gen` and affects at
+    /// most `max_pages` 64 KiB pages; returns `(generation, Some(ranges))` or `(generation, None)`.
+    fn tlb_delta_since(
+        &self,
+        since_gen: u64,
+        max_pages: usize,
+    ) -> (u64, Option<Vec<(usize, usize)>>) {
+        let g = self.read();
+        let generation = g.generation;
+        if since_gen < g.changes_floor {
+            return (generation, None);
+        }
+        if since_gen >= generation {
+            return (generation, Some(Vec::new()));
+        }
+        let first = g.changes.partition_point(|c| c.0 <= since_gen);
+        let mut pages = 0usize;
+        let mut ranges = Vec::new();
+        for &(_, start, end) in g.changes.range(first..) {
+            if start < end {
+                let p0 = start >> TLB_PAGE_SHIFT;
+                let p1 = (end - 1) >> TLB_PAGE_SHIFT;
+                pages = pages.saturating_add(p1 - p0 + 1);
+                if pages > max_pages {
+                    return (generation, None);
+                }
+                ranges.push((start, end));
+            }
+        }
+        (generation, Some(ranges))
+    }
+
+    /// Resolves a single 64 KiB aligned virtual page `vp = va >> 16` for [`PoolTlb`].
+    fn tlb_resolve_page(&self, vp: u64) -> (u64, TlbSlot) {
+        let Some(page_start) = usize::try_from(vp << TLB_PAGE_SHIFT).ok() else {
+            return (self.generation(), TlbSlot::UNMAPPED);
+        };
+        let Some(page_end) = page_start.checked_add(TLB_PAGE_SIZE as usize) else {
+            return (self.generation(), TlbSlot::COMPLEX);
+        };
+        let g = self.read();
+        let generation = g.generation;
+        if let Some((&at, m)) = g.maps.range(..=page_start).next_back()
+            && at + m.len > page_start
+        {
+            if at <= page_start && at + m.len >= page_end {
+                if let Some(pool) = g.pools.get(&m.pool)
+                    && pool.base != 0
+                {
+                    let pool_offset = (m.offset + (page_start - at)) as u64;
+                    if pool_offset.saturating_add(TLB_PAGE_SIZE) <= pool.len as u64
+                        && let Some(host_base) = pool.base.checked_add(pool_offset as usize)
+                        && host_base >= TLB_HOST_BASE_MIN
+                    {
+                        return (
+                            generation,
+                            TlbSlot {
+                                host_base,
+                                pool: pool.id,
+                            },
+                        );
+                    }
+                }
+                return (generation, TlbSlot::COMPLEX);
+            }
+            return (generation, TlbSlot::COMPLEX);
+        }
+        // No predecessor covers `page_start`; check if any mapping begins inside `[page_start, page_end)`.
+        if g.maps.range(page_start..page_end).next().is_some() {
+            return (generation, TlbSlot::COMPLEX);
+        }
+        (generation, TlbSlot::UNMAPPED)
+    }
+
     /// The mapping containing title address `addr`, if any, without copying the table.
-    pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
+    pub(crate) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
-        let g = self.lock();
+        let g = self.read();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
         if addr_usize - at >= m.len {
             return None;
@@ -441,7 +785,7 @@ impl PoolTable {
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
-        let g = self.lock();
+        let g = self.read();
         let maps = g
             .maps
             .iter()
@@ -450,9 +794,19 @@ impl PoolTable {
         (g.generation, maps)
     }
 
+    /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
+    pub fn released_pending(&self) -> bool {
+        self.has_released.load(Ordering::Acquire)
+    }
+
     /// Pools released since the last call; the host drops their buffers.
     pub fn take_released(&self) -> Vec<usize> {
-        std::mem::take(&mut self.lock().released)
+        if !self.has_released.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut g = self.write();
+        self.has_released.store(false, Ordering::Release);
+        std::mem::take(&mut g.released)
     }
 
     /// Reads `[addr, addr + out.len())` across the title-address spans mapped in this table,
@@ -475,7 +829,7 @@ impl PoolTable {
         let mut inline_len = 0usize;
         let mut extra: Vec<(usize, usize)> = Vec::new();
         {
-            let g = self.lock();
+            let g = self.read();
             let before = g
                 .maps
                 .range(..addr)
@@ -562,6 +916,122 @@ impl PoolTable {
         }) == Some(true)
     }
 
+    /// Reads multiple small `sample_len`-byte windows at `offsets` relative to `addr` under a
+    /// single [`Self::read`] lock, feeding each window to `seen` until it returns `Break(())` or
+    /// all windows are visited.
+    ///
+    /// Returns `false` (without ever calling `seen`) if any window cannot be served from a single
+    /// pool mapping with non-zero host `base`, so callers can fall back to [`super::safe_read`].
+    pub fn read_plain_samples(
+        &self,
+        addr: usize,
+        size: usize,
+        offsets: &[usize],
+        sample_len: usize,
+        scratch: &mut [u8],
+        mut seen: impl FnMut(&[u8]) -> std::ops::ControlFlow<()>,
+    ) -> bool {
+        if size == 0 || offsets.is_empty() {
+            return true;
+        }
+        // Pre-validate every offset so an out-of-bounds offset never underflows or invokes `seen`.
+        if offsets.iter().any(|&off| off > size) {
+            return false;
+        }
+        let Some(end) = addr.checked_add(size) else {
+            return false;
+        };
+        let count_hits = |_visited: usize| {
+            #[cfg(target_os = "macos")]
+            if _visited > 0 {
+                baremetal_metal::frame_time::count(
+                    baremetal_metal::frame_time::Metric::PlainReads,
+                    _visited as u64,
+                );
+            }
+        };
+        let g = self.read();
+        // Fast path: the entire range lives in one contiguous pool mapping.
+        if let Some((&at, m)) = g.maps.range(..=addr).next_back()
+            && m.len > 0
+            && addr >= at
+            && end <= at.saturating_add(m.len)
+            && let Some(pool) = g.pools.get(&m.pool)
+            && pool.base != 0
+        {
+            let base = pool.base + m.offset + (addr - at);
+            let mut visited = 0usize;
+            for &off in offsets {
+                let Some(rem) = size.checked_sub(off) else {
+                    return false;
+                };
+                let n = sample_len.min(rem).min(scratch.len());
+                // SAFETY: `off < size` and `base..base + size` sits inside one pool mapping held
+                // stable under `g`; `copy_volatile` reads at byte granularity.
+                unsafe { copy_volatile((base + off) as *const u8, &mut scratch[..n]) };
+                visited += 1;
+                if seen(&scratch[..n]).is_break() {
+                    break;
+                }
+            }
+            count_hits(visited);
+            return true;
+        }
+        // Scatter-mapped fallback: resolve every sample window onto the stack before invoking
+        // `seen`, so any missing/partial page aborts cleanly before any callback fires.
+        if offsets.len() > 64 {
+            return false;
+        }
+        let mut ptrs = [(std::ptr::null::<u8>(), 0usize); 64];
+        let mut cached: Option<(usize, usize, usize)> = None;
+        for (slot, &off) in ptrs.iter_mut().zip(offsets.iter()) {
+            let Some(sample_addr) = addr.checked_add(off) else {
+                return false;
+            };
+            let Some(rem) = size.checked_sub(off) else {
+                return false;
+            };
+            let n = sample_len.min(rem).min(scratch.len());
+            let Some(sample_end) = sample_addr.checked_add(n) else {
+                return false;
+            };
+            if let Some((c_at, c_end, c_base)) = cached
+                && sample_addr >= c_at
+                && sample_end <= c_end
+            {
+                *slot = ((c_base + (sample_addr - c_at)) as *const u8, n);
+                continue;
+            }
+            let Some((&at, m)) = g.maps.range(..=sample_addr).next_back() else {
+                return false;
+            };
+            let m_end = at.saturating_add(m.len);
+            if m.len == 0 || sample_addr < at || sample_end > m_end {
+                return false;
+            }
+            let Some(pool) = g.pools.get(&m.pool) else {
+                return false;
+            };
+            if pool.base == 0 {
+                return false;
+            }
+            let c_base = pool.base + m.offset;
+            cached = Some((at, m_end, c_base));
+            *slot = ((c_base + (sample_addr - at)) as *const u8, n);
+        }
+        let mut visited = 0usize;
+        for &(src, n) in &ptrs[..offsets.len()] {
+            // SAFETY: every `(src, n)` pair was validated against a live pool mapping held under `g`.
+            unsafe { copy_volatile(src, &mut scratch[..n]) };
+            visited += 1;
+            if seen(&scratch[..n]).is_break() {
+                break;
+            }
+        }
+        count_hits(visited);
+        true
+    }
+
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
     /// mappings like [`Self::read_mapped_with`]. 0 when no mapping overlaps the range.
     pub fn mapped_len(&self, addr: usize, len: usize) -> usize {
@@ -569,7 +1039,7 @@ impl PoolTable {
         if len == 0 {
             return 0;
         }
-        let g = self.lock();
+        let g = self.read();
         let before = g
             .maps
             .range(..addr)
@@ -596,15 +1066,229 @@ impl PoolTable {
 /// the copy itself.
 pub const PLAIN_READ_MAX: usize = 64 << 10;
 
+const TLB_PAGE_SHIFT: u32 = 16; // 64 KiB virtual pages
+const TLB_PAGE_SIZE: u64 = 1 << TLB_PAGE_SHIFT;
+const TLB_PAGE_MASK: u64 = TLB_PAGE_SIZE - 1;
+const TLB_SIZE: usize = 4096;
+const TLB_MASK: usize = TLB_SIZE - 1;
+const TLB_EMPTY_VP: u64 = u64::MAX;
+const TLB_DELTA_MAX_PAGES: usize = 256;
+
+const TLB_HOST_UNMAPPED: usize = 0;
+const TLB_HOST_COMPLEX: usize = 1;
+const TLB_HOST_BASE_MIN: usize = 2;
+
+/// Compact 16-byte page translation value:
+/// - `host_base == 0`: unmapped page
+/// - `host_base == 1`: partially mapped / complex page (fall back to `PoolTable::with_linear_mapping`)
+/// - `host_base >= 2`: full 64 KiB linear page starting at `host_base` in `pool`
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct TlbSlot {
+    host_base: usize,
+    pool: usize,
+}
+
+impl TlbSlot {
+    const UNMAPPED: Self = Self {
+        host_base: TLB_HOST_UNMAPPED,
+        pool: 0,
+    };
+    const COMPLEX: Self = Self {
+        host_base: TLB_HOST_COMPLEX,
+        pool: 0,
+    };
+}
+
+/// 24-byte direct-mapped TLB entry (`4,096 * 24 = 96 KiB`, fits inside Apple Silicon 128 KiB L1D).
+#[derive(Clone, Copy, Debug)]
+struct TlbEntry {
+    vp: u64,
+    slot: TlbSlot,
+}
+
+impl TlbEntry {
+    const EMPTY: Self = Self {
+        vp: TLB_EMPTY_VP,
+        slot: TlbSlot::UNMAPPED,
+    };
+}
+
+/// 4,096-entry direct-mapped lock-free software TLB backed by a delta-synced Fibonacci-hashed
+/// `FlatPageMap` (`FlatU64Map<TlbSlot>` with Knuth Algorithm R backward-shift deletion).
+///
+/// Serves steady-state 64 KiB page VA translations in O(1) with zero `RwLock` / `BTreeMap` probes
+/// and delta-invalidates only changed 64 KiB pages on `PoolTable::generation()` bumps.
+pub(crate) struct PoolTlb {
+    pt_id: u64,
+    synced_gen: u64,
+    tlb: Box<[TlbEntry; TLB_SIZE]>,
+    flat_pages: super::interval_index::FlatU64Map<TlbSlot>,
+}
+
+impl Default for PoolTlb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PoolTlb {
+    pub(crate) fn new() -> Self {
+        Self {
+            pt_id: 0,
+            synced_gen: u64::MAX,
+            tlb: Box::new([TlbEntry::EMPTY; TLB_SIZE]),
+            flat_pages: super::interval_index::FlatU64Map::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_gen(&self) -> u64 {
+        self.synced_gen
+    }
+
+    #[inline]
+    fn sync(&mut self, memory: &PoolTable) {
+        let cur_gen = memory.generation();
+        if self.pt_id == memory.id() && self.synced_gen == cur_gen {
+            return;
+        }
+        self.sync_slow(memory);
+    }
+
+    #[cold]
+    fn sync_slow(&mut self, memory: &PoolTable) {
+        if self.pt_id == memory.id() && self.synced_gen != u64::MAX {
+            let (new_gen, delta) = memory.tlb_delta_since(self.synced_gen, TLB_DELTA_MAX_PAGES);
+            if let Some(ranges) = delta {
+                for (start, end) in ranges {
+                    let p0 = (start >> TLB_PAGE_SHIFT) as u64;
+                    let p1 = ((end - 1) >> TLB_PAGE_SHIFT) as u64;
+                    for vp in p0..=p1 {
+                        self.flat_pages.remove(vp);
+                        let slot = (vp as usize) & TLB_MASK;
+                        // SAFETY: `slot <= TLB_MASK < TLB_SIZE`.
+                        let entry = unsafe { self.tlb.get_unchecked_mut(slot) };
+                        if entry.vp == vp {
+                            *entry = TlbEntry::EMPTY;
+                        }
+                    }
+                }
+                self.synced_gen = new_gen;
+                return;
+            }
+            self.synced_gen = new_gen;
+        } else {
+            self.pt_id = memory.id();
+            self.synced_gen = memory.generation();
+        }
+        self.tlb.fill(TlbEntry::EMPTY);
+        self.flat_pages.clear();
+    }
+
+    #[inline(always)]
+    fn lookup_page(&mut self, memory: &PoolTable, vp: u64) -> TlbSlot {
+        let idx = (vp as usize) & TLB_MASK;
+        // SAFETY: `idx <= TLB_MASK < TLB_SIZE`.
+        let entry = unsafe { *self.tlb.get_unchecked(idx) };
+        if entry.vp == vp {
+            return entry.slot;
+        }
+        if let Some(slot) = self.flat_pages.get(vp) {
+            // SAFETY: `idx <= TLB_MASK < TLB_SIZE`.
+            unsafe {
+                *self.tlb.get_unchecked_mut(idx) = TlbEntry { vp, slot };
+            }
+            return slot;
+        }
+        self.lookup_page_miss(memory, vp, idx)
+    }
+
+    #[cold]
+    fn lookup_page_miss(&mut self, memory: &PoolTable, vp: u64, idx: usize) -> TlbSlot {
+        let (pt_gen, slot) = memory.tlb_resolve_page(vp);
+        if pt_gen == self.synced_gen {
+            self.flat_pages.insert(vp, slot);
+            // SAFETY: `idx <= TLB_MASK < TLB_SIZE`.
+            unsafe {
+                *self.tlb.get_unchecked_mut(idx) = TlbEntry { vp, slot };
+            }
+        }
+        slot
+    }
+
+    /// Resolves `[addr, addr + len)` to `(pool_id, host_ptr)` when the range lies in a single
+    /// linear pool mapping, using the 4,096-entry lock-free software TLB on the hot path.
+    #[inline]
+    pub(crate) fn resolve_linear(
+        &mut self,
+        memory: &PoolTable,
+        addr: u64,
+        len: u64,
+    ) -> Option<(usize, *const u8)> {
+        if len == 0 {
+            return None;
+        }
+        self.sync(memory);
+        let off = addr & TLB_PAGE_MASK;
+        let span = off.checked_add(len)?;
+        if span <= TLB_PAGE_SIZE {
+            let vp = addr >> TLB_PAGE_SHIFT;
+            let s = self.lookup_page(memory, vp);
+            if s.host_base >= TLB_HOST_BASE_MIN {
+                return Some((s.pool, (s.host_base + off as usize) as *const u8));
+            }
+            if s.host_base == TLB_HOST_UNMAPPED {
+                return None;
+            }
+        } else if span <= 2 * TLB_PAGE_SIZE {
+            let vp = addr >> TLB_PAGE_SHIFT;
+            if let Some(vp1) = vp.checked_add(1) {
+                let s0 = self.lookup_page(memory, vp);
+                let s1 = self.lookup_page(memory, vp1);
+                if s0.host_base >= TLB_HOST_BASE_MIN
+                    && s1.host_base >= TLB_HOST_BASE_MIN
+                    && s0.pool == s1.pool
+                    && s0.host_base.saturating_add(TLB_PAGE_SIZE as usize) == s1.host_base
+                {
+                    return Some((s0.pool, (s0.host_base + off as usize) as *const u8));
+                }
+                if s0.host_base == TLB_HOST_UNMAPPED || s1.host_base == TLB_HOST_UNMAPPED {
+                    return None;
+                }
+            }
+        }
+        Self::resolve_linear_fallback(memory, addr, len)
+    }
+
+    #[cold]
+    fn resolve_linear_fallback(
+        memory: &PoolTable,
+        addr: u64,
+        len: u64,
+    ) -> Option<(usize, *const u8)> {
+        memory.with_linear_mapping(addr, len, |pool, ptr, _| {
+            (pool.base != 0).then_some((pool.id, ptr))
+        })?
+    }
+}
+
 /// Copies `out.len()` bytes from `src` with volatile 8-byte (then 1-byte) loads.
 ///
 /// # Safety
 /// `src..src + out.len()` must be mapped and readable for the whole call.
 unsafe fn copy_volatile(src: *const u8, out: &mut [u8]) {
     let (words, tail) = out.as_chunks_mut::<8>();
-    for (i, dst) in words.iter_mut().enumerate() {
-        // SAFETY: in range by the caller's contract; `[u8; 8]` has alignment 1.
-        *dst = unsafe { src.add(i * 8).cast::<[u8; 8]>().read_volatile() };
+    if (src as usize) & 7 == 0 {
+        let p = src.cast::<u64>();
+        for (i, dst) in words.iter_mut().enumerate() {
+            // SAFETY: in range by the caller's contract and 8-byte aligned.
+            *dst = unsafe { p.add(i).read_volatile().to_ne_bytes() };
+        }
+    } else {
+        for (i, dst) in words.iter_mut().enumerate() {
+            // SAFETY: in range by the caller's contract; `[u8; 8]` has alignment 1.
+            *dst = unsafe { src.add(i * 8).cast::<[u8; 8]>().read_volatile() };
+        }
     }
     let base = words.len() * 8;
     for (j, b) in tail.iter_mut().enumerate() {
@@ -621,14 +1305,19 @@ thread_local! {
 
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
-        let mut g = self.lock();
+        let mut g = self.write();
         g.generation += 1;
-        g.pools.insert(pool.id, pool.clone());
+        if let Some(old) = g.pools.insert(pool.id, pool.clone())
+            && (old.base != pool.base || old.len != pool.len)
+        {
+            // Reusing a pool id with a different host base/len invalidates cached TLB entries.
+            g.changes_floor = g.generation;
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
-        let mut g = self.lock();
+        let mut g = self.write();
         g.generation += 1;
         g.pools.remove(&pool.id);
         let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
@@ -636,7 +1325,12 @@ impl PoolObserver for PoolTable {
             g.note_change(a, b);
         }
         g.maps.retain(|_, m| m.pool != pool.id);
+        if let Some(cov) = g.phys_cov.remove(&pool.id) {
+            g.total_aliased_spans = g.total_aliased_spans.saturating_sub(cov.aliased_spans);
+        }
         g.released.push(pool.id);
+        self.has_va_aliases.store(g.total_aliased_spans > 0, Ordering::Release);
+        self.has_released.store(true, Ordering::Release);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -648,10 +1342,10 @@ impl PoolObserver for PoolTable {
             self.mapping_hull[0].fetch_max(!at, Relaxed);
             self.mapping_hull[1].fetch_max(at.saturating_add(len), Relaxed);
         }
-        let mut g = self.lock();
+        let mut g = self.write();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
-        g.note_change(at, at + len);
+        g.note_change(at, at.saturating_add(len));
         let mapped_at = g.generation;
         g.maps.insert(
             at,
@@ -662,13 +1356,18 @@ impl PoolObserver for PoolTable {
                 mapped_at,
             },
         );
+        if len > 0 {
+            g.phys_add(pool.id, offset, offset.saturating_add(len));
+        }
+        self.has_va_aliases.store(g.total_aliased_spans > 0, Ordering::Release);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
-        let mut g = self.lock();
+        let mut g = self.write();
         g.cut(at, len);
-        g.note_change(at, at + len);
+        g.note_change(at, at.saturating_add(len));
+        self.has_va_aliases.store(g.total_aliased_spans > 0, Ordering::Release);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 }
@@ -982,6 +1681,64 @@ mod tests {
         );
         assert_eq!(t.resolve_prefix(0x7002_0000, 0x100), None);
     }
+
+    #[test]
+    fn changed_l2_blocks_tracks_dirty_256mib_blocks_and_ignores_above_40bit() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        let g0 = t.generation();
+        assert_eq!(t.changed_l2_blocks(g0), Some(vec![]));
+
+        // Map across L1 boundary 0x1000_0000 (blocks 0 and 1) and block 16 (0x1_0000_0000).
+        t.mapped(0x0FFF_0000, 0x2_0000, &p, 0);
+        t.mapped(0x1_0000_0000, 0x1_0000, &p, 0x2_0000);
+        // Above 40-bit limit: ignored by the 40-bit page table.
+        t.mapped(1usize << 40, 0x1_0000, &p, 0x3_0000);
+        assert_eq!(t.changed_l2_blocks(g0), Some(vec![0, 1, 16]));
+
+        let g1 = t.generation();
+        assert_eq!(t.changed_l2_blocks(g1), Some(vec![]));
+        t.unmapped(0x1_0000_0000, 0x1_0000);
+        assert_eq!(t.changed_l2_blocks(g1), Some(vec![16]));
+    }
+
+    #[test]
+    fn has_va_aliases_tracks_exact_physical_overlap_across_map_cut_unmap_and_release() {
+        let t = PoolTable::default();
+        let (p1, p2) = (pool(1), pool(2));
+        t.pool_created(&p1);
+        t.pool_created(&p2);
+        assert!(!t.has_va_aliases());
+
+        // Adjacent non-overlapping physical slices coalesce cleanly with zero aliases.
+        t.mapped(0x1000_0000, 0x1_0000, &p1, 0);
+        t.mapped(0x1001_0000, 0x1_0000, &p1, 0x1_0000);
+        t.mapped(0x2000_0000, 0x1_0000, &p2, 0);
+        assert!(!t.has_va_aliases());
+
+        // Remapping the same VA to the same physical offset replaces it (no alias).
+        t.mapped(0x1000_0000, 0x1_0000, &p1, 0);
+        assert!(!t.has_va_aliases());
+
+        // Second VA aliasing part of p1's physical range flips has_va_aliases -> true.
+        t.mapped(0x3000_0000, 0x1_0000, &p1, 0x8000);
+        assert!(t.has_va_aliases());
+
+        // Cutting only half of the alias keeps the remaining 16 KiB alias active.
+        t.unmapped(0x3000_0000, 0x8000);
+        assert!(t.has_va_aliases());
+
+        // Cutting the rest clears the alias back to false.
+        t.unmapped(0x3000_8000, 0x8000);
+        assert!(!t.has_va_aliases());
+
+        // Releasing a pool that held an alias also clears has_va_aliases.
+        t.mapped(0x4000_0000, 0x1_0000, &p2, 0);
+        assert!(t.has_va_aliases());
+        t.pool_released(&p2);
+        assert!(!t.has_va_aliases());
+    }
 }
 
 /// A regression measure, run by hand (`cargo test --release -p baremetal-gpu --lib
@@ -1196,6 +1953,144 @@ mod plain_read_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn read_plain_samples_covers_contiguous_and_scattered_and_bails_atomically() {
+        let mut pool_bytes = vec![0u8; 0x10000];
+        for (i, b) in pool_bytes.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17) ^ (i >> 8)) as u8;
+        }
+        let title_bytes = vec![0u8; 0x10000];
+        let (t, pool) = table_over(&pool_bytes, &title_bytes, 0x10000);
+        let at = title_bytes.as_ptr() as usize;
+        let offsets = [0usize, 0x1000, 0x5200, 0xf000];
+        let mut scratch = [0u8; 256];
+
+        let mut seen = Vec::new();
+        assert!(t.read_plain_samples(at, 0x10000, &offsets, 256, &mut scratch, |chunk| {
+            seen.push(chunk.to_vec());
+            if seen.len() == 2 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        }));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], pool_bytes[0..256]);
+        assert_eq!(seen[1], pool_bytes[0x1000..0x1100]);
+
+        t.unmapped(at + 0x5000, 0x1000);
+        let mut callback_calls = 0usize;
+        assert!(!t.read_plain_samples(at, 0x10000, &offsets, 256, &mut scratch, |_| {
+            callback_calls += 1;
+            std::ops::ControlFlow::Continue(())
+        }));
+        assert_eq!(callback_calls, 0, "fallback must abort before invoking seen");
+
+        t.mapped(at + 0x5000, 0x1000, &pool, 0xa000);
+        let mut scattered = Vec::new();
+        assert!(t.read_plain_samples(at, 0x10000, &offsets, 256, &mut scratch, |chunk| {
+            scattered.push(chunk.to_vec());
+            std::ops::ControlFlow::Continue(())
+        }));
+        assert_eq!(scattered.len(), 4);
+        assert_eq!(scattered[2], pool_bytes[0xa200..0xa300]);
+
+        // Out-of-bounds offset (> size) must abort cleanly without underflow or invoking `seen`.
+        let mut oob_calls = 0usize;
+        assert!(!t.read_plain_samples(at, 0x10000, &[0, 0x10001], 256, &mut scratch, |_| {
+            oob_calls += 1;
+            std::ops::ControlFlow::Continue(())
+        }));
+        assert_eq!(oob_calls, 0);
+    }
+
+    #[test]
+    fn pool_tlb_resolves_pages_delta_invalidates_and_handles_edge_cases() {
+        let mk_pool = |id: usize| PoolInfo {
+            id,
+            base: 0x1000_0000 * id,
+            len: 0x100_0000,
+            memory_entry: None,
+        };
+        let t = PoolTable::default();
+        let p1 = mk_pool(1);
+        let p2 = mk_pool(2);
+        t.pool_created(&p1);
+        t.pool_created(&p2);
+        // 4 contiguous 64 KiB pages at 0x2000_0000 -> p1 offset 0x1_0000.
+        t.mapped(0x2000_0000, 4 * 0x1_0000, &p1, 0x1_0000);
+        // Partial sub-page mapping at 0x3000_2000 (8 KiB).
+        t.mapped(0x3000_2000, 0x2000, &p1, 0x8_0000);
+
+        let mut tlb = PoolTlb::new();
+        // Single-page hit + cached repeat.
+        let r0 = tlb.resolve_linear(&t, 0x2000_0100, 4096);
+        assert_eq!(r0, Some((1, (p1.base + 0x1_0100) as *const u8)));
+        assert_eq!(tlb.resolve_linear(&t, 0x2000_0100, 4096), r0);
+
+        // Two-page straddle across contiguous 64 KiB pages.
+        let r_cross = tlb.resolve_linear(&t, 0x2000_F800, 4096);
+        assert_eq!(r_cross, Some((1, (p1.base + 0x1_F800) as *const u8)));
+
+        // Unmapped negative cache -> becomes valid after new mapping.
+        assert_eq!(tlb.resolve_linear(&t, 0x4000_0000, 256), None);
+        t.mapped(0x4000_0000, 0x1_0000, &p2, 0x2_0000);
+        assert_eq!(
+            tlb.resolve_linear(&t, 0x4000_0040, 256),
+            Some((2, (p2.base + 0x2_0040) as *const u8))
+        );
+
+        // Sub-page partial mapping falls back cleanly.
+        assert_eq!(
+            tlb.resolve_linear(&t, 0x3000_2100, 512),
+            Some((1, (p1.base + 0x8_0100) as *const u8))
+        );
+        assert_eq!(tlb.resolve_linear(&t, 0x3000_0000, 512), None);
+
+        // Remap middle page to non-contiguous pool offset -> breaks cross-page linear run.
+        t.mapped(0x2001_0000, 0x1_0000, &p1, 0x5_0000);
+        assert_eq!(
+            tlb.resolve_linear(&t, 0x2001_0080, 256),
+            Some((1, (p1.base + 0x5_0080) as *const u8))
+        );
+        assert_eq!(tlb.resolve_linear(&t, 0x2000_F800, 4096), None);
+        // Untouched first page remains valid via delta invalidation.
+        assert_eq!(
+            tlb.resolve_linear(&t, 0x2000_0100, 4096),
+            Some((1, (p1.base + 0x1_0100) as *const u8))
+        );
+
+        // Unmap and pool release invalidate properly.
+        t.unmapped(0x2000_0000, 0x1_0000);
+        assert_eq!(tlb.resolve_linear(&t, 0x2000_0100, 4096), None);
+        t.pool_released(&p2);
+        assert_eq!(tlb.resolve_linear(&t, 0x4000_0040, 256), None);
+
+        // Swapping to a distinct PoolTable instance invalidates via `pt_id`.
+        let t2 = PoolTable::default();
+        assert_eq!(tlb.resolve_linear(&t2, 0x2001_0080, 256), None);
+
+        // Compact 24-byte TLB entry keeps 4,096 entries within 96 KiB (L1D-resident).
+        assert_eq!(std::mem::size_of::<TlbEntry>(), 24);
+
+        // Re-creating an existing pool id with a new host base invalidates cached TLB entries.
+        let p1_moved = PoolInfo {
+            id: 1,
+            base: 0x9000_0000,
+            len: 0x100_0000,
+            memory_entry: None,
+        };
+        assert_eq!(
+            tlb.resolve_linear(&t, 0x2001_0080, 256),
+            Some((1, (p1.base + 0x5_0080) as *const u8))
+        );
+        t.pool_created(&p1_moved);
+        assert_eq!(
+            tlb.resolve_linear(&t, 0x2001_0080, 256),
+            Some((1, (p1_moved.base + 0x5_0080) as *const u8))
+        );
     }
 }
 

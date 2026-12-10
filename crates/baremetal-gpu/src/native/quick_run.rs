@@ -48,14 +48,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         heap: &NativeHeap<B>,
         mut entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         deps: (u64, u64),
         mode: PrepMode,
+        promote_typed: bool,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && !matches!(kind, Quick::General) {
-                let n = self.quick_run_prefix(heap, entries, views, deps);
+                let n = self.quick_run_prefix(heap, entries, cached_hits, views, deps, promote_typed);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -83,8 +85,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         heap: &NativeHeap<B>,
         entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         (memory, epoch): (u64, u64),
+        promote_typed: bool,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -98,22 +102,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap.twin_srvs.borrow_mut(),
             heap.depth_srvs.borrow_mut(),
         );
-        let has_views = !(spanned.is_empty()
-            && unmapped.is_empty()
-            && own.of.is_empty()
-            && uavs.is_empty()
-            && srvs.is_empty()
-            && depth.is_empty());
-        let mut forget_views = |index| {
-            if has_views {
-                spanned.remove(&index);
-                unmapped.remove(&index);
-                own.of.remove(&index);
-                uavs.remove(&index);
-                srvs.remove(&index);
-                depth.remove(&index);
+        let mut slot_views = heap.slot_has_views.borrow_mut();
+        const LIVE_SPANNED: u8 = 1 << 0;
+        const LIVE_UNMAPPED: u8 = 1 << 1;
+        const LIVE_OWN: u8 = 1 << 2;
+        const LIVE_UAVS: u8 = 1 << 3;
+        const LIVE_SRVS: u8 = 1 << 4;
+        const LIVE_DEPTH: u8 = 1 << 5;
+        let mut live_views: u8 = (u8::from(!spanned.is_empty()) * LIVE_SPANNED)
+            | (u8::from(!unmapped.is_empty()) * LIVE_UNMAPPED)
+            | (u8::from(!own.of.is_empty()) * LIVE_OWN)
+            | (u8::from(!uavs.is_empty()) * LIVE_UAVS)
+            | (u8::from(!srvs.is_empty()) * LIVE_SRVS)
+            | (u8::from(!depth.is_empty()) * LIVE_DEPTH);
+        let mut has_pending = !pending.is_empty();
+        #[inline(always)]
+        fn take_slot_view_bit(bits: &mut [u64], index: usize) -> bool {
+            let word_idx = index >> 6;
+            if let Some(word) = bits.get_mut(word_idx) {
+                let mask = 1u64 << (index & 63);
+                if (*word & mask) != 0 {
+                    *word &= !mask;
+                    return true;
+                }
             }
-        };
+            false
+        }
+        #[inline(always)]
+        fn set_slot_view_bit(bits: &mut Vec<u64>, index: usize) {
+            let word_idx = index >> 6;
+            if word_idx >= bits.len() {
+                bits.resize(word_idx + 1, 0);
+            }
+            bits[word_idx] |= 1u64 << (index & 63);
+        }
         let tables = |index, kind| {
             if addresses.is_some() || strides.is_some() {
                 let (address, stride) = self.quick_table_words(index, kind, views);
@@ -127,10 +149,112 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let mut pool = self.last_pool.borrow_mut();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
-        let snapshots = self.cache_mirrors.then(|| self.mirror_cache.borrow());
         let mut processed = 0;
         for &(index, record, kind) in entries {
             match kind {
+                Quick::Cached(hit_idx) => {
+                    // Already validated and captured in `classify_changes` under the exact same
+                    // `(memory, epoch)` and `spans` versions — zero second hash lookup!
+                    let c = &cached_hits[hit_idx as usize];
+                    self.observe_cache_record(record);
+                    let mut st = (*c.stamp).clone();
+                    st.memory = memory;
+                    let clean = !mirrored.insert(index, st).is_some_and(|s| s.quick_buffer);
+                    if clean && live_views != 0 && take_slot_view_bit(&mut slot_views, index) {
+                        if live_views & LIVE_SPANNED != 0 {
+                            spanned.remove(&index);
+                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
+                        }
+                        if live_views & LIVE_UNMAPPED != 0 {
+                            unmapped.remove(&index);
+                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
+                        }
+                        if live_views & LIVE_OWN != 0 {
+                            own.of.remove(&index);
+                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
+                        }
+                        if live_views & LIVE_UAVS != 0 {
+                            uavs.remove(&index);
+                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
+                        }
+                        if live_views & LIVE_SRVS != 0 {
+                            srvs.remove(&index);
+                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
+                        }
+                        if live_views & LIVE_DEPTH != 0 {
+                            depth.remove(&index);
+                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
+                        }
+                    }
+                    let direct_typed = if promote_typed && let Some((entry, is_typed)) = c.typed.get() {
+                        self.backend.write_descriptor(&heap.heap, index, entry);
+                        self.typed_views
+                            .set(self.typed_views.get() + u64::from(*is_typed));
+                        true
+                    } else {
+                        self.backend.write_descriptor(&heap.heap, index, &c.entry);
+                        false
+                    };
+                    if let Some(pages) = &*addresses {
+                        pages.write_at(8 * index, &c.address);
+                    }
+                    if let Some(pages) = &*strides {
+                        Self::write_stride_words(pages, index, c.stride, c.image_word);
+                    }
+                    let mut added_view = false;
+                    if let Some(span) = c.span {
+                        spanned.insert(index, span);
+                        live_views |= LIVE_SPANNED;
+                        added_view = true;
+                    }
+                    if let Some(tv) = c.title {
+                        title.insert(index, tv);
+                    } else if !title.is_empty() {
+                        title.remove(&index);
+                    }
+                    if let Some(key) = c.twin_uav {
+                        uavs.insert(index, key);
+                        live_views |= LIVE_UAVS;
+                        added_view = true;
+                    }
+                    if let Some(key) = c.twin_srv {
+                        srvs.insert(index, key);
+                        live_views |= LIVE_SRVS;
+                        added_view = true;
+                    }
+                    if let Some(key) = c.depth_srv {
+                        depth.insert(index, key);
+                        live_views |= LIVE_DEPTH;
+                        added_view = true;
+                    }
+                    if added_view {
+                        set_slot_view_bit(&mut slot_views, index);
+                    }
+                    match c.image {
+                        Some(key) => {
+                            if images.of.insert(index, key) != Some(key) {
+                                images.entries.entry(key).or_default().push(index);
+                            }
+                        }
+                        None if clean && !images.of.is_empty() => {
+                            images.of.remove(&index);
+                        }
+                        None => {}
+                    }
+                    if !direct_typed && (c.pending.0 || c.pending.1) {
+                        typed.set(index, c.pending.0, c.pending.1);
+                    } else if typed.has_slot_metadata(index) {
+                        typed.set(index, false, false);
+                    }
+                    if has_pending {
+                        pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                    }
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::MirrorCached, 1);
+                    }
+                }
                 Quick::Buffer {
                     addr,
                     size,
@@ -151,9 +275,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         pool.hits.swap(0, way);
                     }
                     self.count_quick_resolution(buffer.pool_way.is_none());
-                    let clean = !mirrored.get(&index).is_some_and(|s| s.quick_buffer);
-                    if clean {
-                        forget_views(index);
+                    let clean = !mirrored
+                        .insert(index, self.quick_stamp(record, memory, epoch, key))
+                        .is_some_and(|s| s.quick_buffer);
+                    if clean && live_views != 0 && take_slot_view_bit(&mut slot_views, index) {
+                        if live_views & LIVE_SPANNED != 0 {
+                            spanned.remove(&index);
+                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
+                        }
+                        if live_views & LIVE_UNMAPPED != 0 {
+                            unmapped.remove(&index);
+                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
+                        }
+                        if live_views & LIVE_OWN != 0 {
+                            own.of.remove(&index);
+                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
+                        }
+                        if live_views & LIVE_UAVS != 0 {
+                            uavs.remove(&index);
+                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
+                        }
+                        if live_views & LIVE_SRVS != 0 {
+                            srvs.remove(&index);
+                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
+                        }
+                        if live_views & LIVE_DEPTH != 0 {
+                            depth.remove(&index);
+                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
+                        }
                     }
                     tables(index, kind);
                     if let Some(sig) = buffer.sig {
@@ -178,20 +327,51 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
                         }
-                        images.of.remove(&index);
+                        if !images.of.is_empty() {
+                            images.of.remove(&index);
+                        }
                     }
-                    pending.remove(&index);
-                    mirrored.insert(index, self.quick_stamp(record, memory, epoch, key));
+                    if has_pending {
+                        pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                    }
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
                     if record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
-                        || !snapshots.as_ref().is_some_and(|c| c.contains_key(&record)) =>
+                        || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
                     let previous = mirrored.remove(&index);
                     let prev_pending = pending.insert(index, (record, memory, epoch));
-                    if has_views && !previous.as_ref().is_some_and(|s| s.quick_buffer) {
-                        forget_views(index);
+                    has_pending = true;
+                    if live_views != 0
+                        && !previous.as_ref().is_some_and(|s| s.quick_buffer)
+                        && take_slot_view_bit(&mut slot_views, index)
+                    {
+                        if live_views & LIVE_SPANNED != 0 {
+                            spanned.remove(&index);
+                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
+                        }
+                        if live_views & LIVE_UNMAPPED != 0 {
+                            unmapped.remove(&index);
+                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
+                        }
+                        if live_views & LIVE_OWN != 0 {
+                            own.of.remove(&index);
+                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
+                        }
+                        if live_views & LIVE_UAVS != 0 {
+                            uavs.remove(&index);
+                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
+                        }
+                        if live_views & LIVE_SRVS != 0 {
+                            srvs.remove(&index);
+                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
+                        }
+                        if live_views & LIVE_DEPTH != 0 {
+                            depth.remove(&index);
+                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
+                        }
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let already_zeroed = previous.is_none()
@@ -340,6 +520,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record,
             memory,
             fixed_null: false,
+            memory_independent: false,
             quick_buffer: true,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),

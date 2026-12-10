@@ -10,6 +10,8 @@ use crate::metal::{Metal, Queue};
 use crate::frame_time::{Metric, Timer};
 use crate::gfx::{Encoding, Texture};
 use crate::resources::{PresentBackend};
+use crate::present_defer::{Deferred, Delivery, Inbox, Request, Spares};
+pub use crate::present_interp::{dump_next_generated, generated_shown};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::msg_send;
@@ -111,9 +113,10 @@ fn enable_hdr(layer: &CAMetalLayer) -> Result<(), String> {
 
 /// A `CAMetalLayer` presented to.
 pub struct Surface {
-    acquisition: std::sync::mpsc::Sender<bool>,
+    acquisition: std::sync::mpsc::Sender<Request<Deferred>>,
     drawables: std::sync::mpsc::Receiver<Result<(bool, Option<Drawable>), String>>,
-    acquiring: std::cell::Cell<bool>,
+    /// Drawables asked of the worker and not yet taken.
+    pending: std::cell::Cell<u8>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     /// The copy pipeline for each drawable format seen, and whether it blends.
     pipelines: RefCell<HashMap<(usize, bool), Pipeline>>,
@@ -124,6 +127,10 @@ pub struct Surface {
     frames: std::cell::Cell<u64>,
     /// `BAREMETAL_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
+    /// `BAREMETAL_PRESENT_INTERPOLATION` state.
+    pub(crate) interp: RefCell<crate::present_interp::FrameInterp>,
+    /// Textures for real pictures the drawable worker presents (`on`, [`crate::present_defer`]).
+    spares: RefCell<Spares>,
 }
 
 /// `BAREMETAL_COUNT_GREEN=1`: each presented frame has nine pixels (a 3 by 3 grid at a quarter, a
@@ -322,15 +329,31 @@ impl PresentBackend for Metal {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| e.localizedDescription().to_string())?;
-        let (acquisition, requests) = std::sync::mpsc::channel();
-        let (results, drawables) = std::sync::mpsc::sync_channel(1);
+        let interp = crate::present_interp::FrameInterp::from_switch();
+        if interp.mode() == crate::present_pair::Mode::On {
+            // Three, the most a layer takes (also its default): `on` shows two pictures a frame.
+            layer.setMaximumDrawableCount(3);
+            tracing::info!(drawables = layer.maximumDrawableCount(), "present interpolation: layer");
+        }
+        let (acquisition, requests) = std::sync::mpsc::channel::<Request<Deferred>>();
+        // Two: `on` takes two drawables a frame.
+        let (results, drawables) = std::sync::mpsc::sync_channel(2);
         let layer = AcquisitionLayer(layer);
         std::thread::Builder::new().name("baremetal drawables".into()).spawn(move || {
             let sdr_format = layer.0.pixelFormat();
             let sdr_colorspace = layer.0.colorspace();
             let sdr_extended = layer.0.wantsExtendedDynamicRangeContent();
             let mut hdr = false;
-            while let Ok(wanted) = requests.recv() {
+            let mut inbox = Inbox::default();
+            loop {
+                if inbox.is_empty() {
+                    match requests.recv() {
+                        Ok(r) => inbox.push(r),
+                        Err(_) => break,
+                    }
+                }
+                inbox.extend(requests.try_iter());
+                let Some(wanted) = inbox.wanted() else { continue };
                 let drawable = objc2::rc::autoreleasepool(|_| {
                     // Serialized with nextDrawable: no drawable is acquired with
                     // a half-updated format/color space, including SDR/HDR transitions.
@@ -345,22 +368,28 @@ impl PresentBackend for Metal {
                         hdr = wanted;
                         tracing::info!(hdr, "Metal presentation color mode changed");
                     }
-                    Ok((hdr, layer.next()))
+                    Ok(layer.next())
                 });
-                if results.send(drawable).is_err() {
-                    break;
+                // A job that came while the worker waited takes this drawable (see Inbox).
+                inbox.extend(requests.try_iter());
+                match inbox.deliver(hdr) {
+                    Some(Delivery::Job(job)) => job.present(drawable.ok().flatten().as_ref().map(|d| &*d.0)),
+                    Some(Delivery::Caller(_)) if results.send(drawable.map(|d| (hdr, d))).is_err() => break,
+                    Some(Delivery::Caller(_)) | None => {}
                 }
             }
         }).map_err(|e| e.to_string())?;
         Ok(Surface {
             acquisition,
             drawables,
-            acquiring: std::cell::Cell::new(false),
+            pending: std::cell::Cell::new(0),
             library,
             pipelines: RefCell::default(),
             last: RefCell::default(),
             frames: Default::default(),
             green: Default::default(),
+            interp: RefCell::new(interp),
+            spares: RefCell::default(),
         })
     }
 
@@ -385,66 +414,46 @@ impl PresentBackend for Metal {
     }
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
+        const MAX_ORDERED_PRESENT_BACKLOG: u64 = 64;
+        const MAX_GLOBAL_PRESENT_FLIGHTS: u64 = 48;
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
+        if queue.is_ordered() {
+            let (done, committed) = queue.order_state();
+            if committed.saturating_sub(done) >= MAX_ORDERED_PRESENT_BACKLOG
+                || crate::gfx::global_flights_in_flight() >= MAX_GLOBAL_PRESENT_FLIGHTS
+            {
+                return Ok(false);
+            }
+        }
         // A hidden window shows nothing; a drawable asked for already is still taken below.
-        if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && !surface.acquiring.get() {
+        if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && surface.pending.get() == 0 {
             surface.frames.set(surface.frames.get() + 1);
             if counting_green() {
                 surface.green.borrow_mut().presented();
             }
             return Ok(true);
         }
-        let hdr = hdr_source(reporting_hdr(), first.view_without_srgb(self).pixelFormat());
-        if !surface.acquiring.replace(true) {
-            surface.acquisition.send(hdr).map_err(|_| "drawable worker stopped")?;
+        if crate::gfx::RESIDENCY.changes().is_none() {
+            return Ok(false);
         }
-        let drawable = match surface.drawables.try_recv() {
-            Ok(result) => {
-                surface.acquiring.set(false);
-                let (acquired_hdr, drawable) = result?;
-                if acquired_hdr != hdr {
-                    // The source changed while acquisition was pending. Drop the stale
-                    // drawable; the next poll requests the source's current color mode.
-                    return Ok(false);
-                }
-                drawable.ok_or("no drawable")?.0
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
-            Err(_) => return Err("drawable worker stopped".into()),
-        };
+        let hdr = hdr_source(reporting_hdr(), first.view_without_srgb(self).pixelFormat());
+        let Some(drawable) = next_drawable(surface, hdr)? else { return Ok(false) };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
-            let target = drawable.texture();
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
             let src = first.view_without_srgb(self);
-            let pass = MTLRenderPassDescriptor::new();
-            // SAFETY: colour attachment 0 always exists.
-            let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            a.setTexture(Some(&target));
-            a.setLoadAction(MTLLoadAction::DontCare);
-            a.setStoreAction(MTLStoreAction::Store);
-            // The pipelines are made before the encoder: one that fails returns with no encoder
-            // open (#477). The guard ends the encoder on any other way out.
-            let states = (0..sources.len())
-                .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
-                .collect::<Result<Vec<_>, _>>()?;
+            let Some((drawable, real_at)) = self.generated(queue, surface, hdr, &src, &sources[1..], drawable)? else {
+                // The drawable worker presents the real picture.
+                if counting_green() {
+                    surface.green.borrow_mut().presented();
+                }
+                surface.frames.set(surface.frames.get() + 1);
+                return Ok(true);
+            };
+            let target = drawable.texture();
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
-            let e = Encoding::new(
-                cb.renderCommandEncoderWithDescriptor(&pass)
-                    .ok_or("no render encoder")?,
-            );
-            for (i, (source, state)) in sources.iter().zip(&states).enumerate() {
-                let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
-                e.setRenderPipelineState(state);
-                // SAFETY: slot 0 of the fragment stage takes the source texture.
-                unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
-                // SAFETY: three vertices, no buffers.
-                unsafe {
-                    e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
-                };
-            }
-            e.end();
+            self.draw_planes(surface, &cb, &target, &src, &sources[1..])?;
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
@@ -457,7 +466,10 @@ impl PresentBackend for Metal {
                 // SAFETY: Metal copies the block before returning.
                 unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
             }
-            cb.presentDrawable(presentable);
+            match real_at {
+                Some(at) => cb.presentDrawable_atTime(presentable, at),
+                None => cb.presentDrawable(presentable),
+            }
             if let Some(started) = crate::frame_time::start() {
                 let timing = crate::frame_time::GpuSubmission::begin(started);
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -468,7 +480,11 @@ impl PresentBackend for Metal {
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             }
+            let Some(commit_gate) = crate::gfx::RESIDENCY.changes() else {
+                return Ok(false);
+            };
             cb.commit();
+            drop(commit_gate);
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
                 if let Some((buf, bgra)) = probe {
@@ -480,6 +496,180 @@ impl PresentBackend for Metal {
             surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
+    }
+}
+
+type MetalDrawable = Retained<ProtocolObject<dyn CAMetalDrawable>>;
+
+/// A drawable of the colour mode `hdr` if the worker has one ready; asks for one if none is
+/// asked for. A drawable of the other mode (the source changed while it was asked for) is dropped.
+fn next_drawable(surface: &Surface, hdr: bool) -> Result<Option<MetalDrawable>, String> {
+    if surface.pending.get() == 0 {
+        surface.acquisition.send(Request::Acquire(hdr)).map_err(|_| "drawable worker stopped")?;
+        surface.pending.set(1);
+    }
+    match surface.drawables.try_recv() {
+        Ok(result) => {
+            surface.pending.set(surface.pending.get() - 1);
+            let (acquired_hdr, drawable) = result?;
+            // A stale one is dropped; the next poll asks for the current mode.
+            if acquired_hdr != hdr {
+                return Ok(None);
+            }
+            Ok(Some(drawable.ok_or("no drawable")?.0))
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+        Err(_) => Err("drawable worker stopped".into()),
+    }
+}
+
+impl Metal {
+    /// Draws `first` and then each of `rest`, blended by its alpha, over `target`, in `cb`.
+    fn draw_planes(
+        &self,
+        surface: &Surface,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        first: &ProtocolObject<dyn MTLTexture>,
+        rest: &[&Texture],
+    ) -> Result<(), String> {
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: colour attachment 0 always exists.
+        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setTexture(Some(target));
+        a.setLoadAction(MTLLoadAction::DontCare);
+        a.setStoreAction(MTLStoreAction::Store);
+        // The pipelines are made before the encoder: one that fails returns with no encoder
+        // open (#477). The guard ends the encoder on any other way out.
+        let states = (0..=rest.len())
+            .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let e = Encoding::new(cb.renderCommandEncoderWithDescriptor(&pass).ok_or("no render encoder")?);
+        for (i, state) in states.iter().enumerate() {
+            let view;
+            let source = match i {
+                0 => first,
+                _ => {
+                    view = rest[i - 1].view_without_srgb(self);
+                    &*view
+                }
+            };
+            e.setRenderPipelineState(state);
+            // SAFETY: slot 0 of the fragment stage takes the source texture.
+            unsafe { e.setFragmentTexture_atIndex(Some(source), 0) };
+            // SAFETY: three vertices, no buffers.
+            unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        }
+        e.end();
+        Ok(())
+    }
+
+    /// `BAREMETAL_PRESENT_INTERPOLATION`: `check` and `on` encode the interpolation of `src` in a
+    /// command buffer of their own. When `on` has a midpoint and a second drawable, the generated
+    /// picture with the planes over it is presented now on `drawable`, and the drawable for the
+    /// real picture is returned with the time to show it (half the frame interval from now).
+    /// Without a second drawable the generated picture goes on `drawable` and the drawable
+    /// worker presents the real one ([`crate::present_defer`]): `None`, all is presented.
+    /// Otherwise `drawable` comes back for the real picture, shown at once.
+    fn generated(
+        &self,
+        queue: &Queue,
+        surface: &Surface,
+        hdr: bool,
+        src: &ProtocolObject<dyn MTLTexture>,
+        rest: &[&Texture],
+        drawable: MetalDrawable,
+    ) -> Result<Option<(MetalDrawable, Option<f64>)>, String> {
+        let mut interp = surface.interp.borrow_mut();
+        let half = interp.real_frame(&self.dev, &queue.0, src, std::time::Instant::now());
+        let out = match (half, interp.output()) {
+            (Some(half), Some(output)) => match next_drawable(surface, hdr)? {
+                Some(real) => {
+                    let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+                    match self.draw_planes(surface, &cb, &drawable.texture(), output, rest) {
+                        Ok(()) => {
+                            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+                            cb.commit();
+                            interp.shown();
+                            Some((real, Some(objc2_quartz_core::CACurrentMediaTime() + half.as_secs_f64())))
+                        }
+                        Err(e) => {
+                            tracing::warn!("present interpolation: generated picture not drawn: {e}");
+                            interp.failed();
+                            Some((drawable, None))
+                        }
+                    }
+                }
+                None => match self.defer_real(queue, surface, hdr, src, rest, &drawable, output, half) {
+                    Ok(true) => {
+                        interp.shown();
+                        interp.deferred();
+                        None
+                    }
+                    Ok(false) => {
+                        interp.no_drawable();
+                        Some((drawable, None))
+                    }
+                    Err(e) => {
+                        tracing::warn!("present interpolation: real picture not deferred: {e}");
+                        interp.failed();
+                        Some((drawable, None))
+                    }
+                },
+            },
+            _ => Some((drawable, None)),
+        };
+        // `on` asks for two drawables ahead, so both are there at the next present.
+        if interp.mode() == crate::present_pair::Mode::On {
+            while surface.pending.get() < 2 {
+                surface.acquisition.send(Request::Acquire(hdr)).map_err(|_| "drawable worker stopped")?;
+                surface.pending.set(surface.pending.get() + 1);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The generated picture (`output`, planes over it) on `drawable` now, and the real one
+    /// (`src`, planes over it) into a spare texture the drawable worker puts on its next drawable
+    /// `half` from now. `false`: no spare texture free, nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn defer_real(
+        &self,
+        queue: &Queue,
+        surface: &Surface,
+        hdr: bool,
+        src: &ProtocolObject<dyn MTLTexture>,
+        rest: &[&Texture],
+        drawable: &MetalDrawable,
+        output: &ProtocolObject<dyn MTLTexture>,
+        half: std::time::Duration,
+    ) -> Result<bool, String> {
+        let target = drawable.texture();
+        let format = target.pixelFormat();
+        let size = [target.width(), target.height()];
+        let Some(spare) = surface.spares.borrow_mut().take(&self.dev, size, format) else { return Ok(false) };
+        let back = surface.spares.borrow().back();
+        let drawn = (|| {
+            let pipeline = pipeline(self, surface, format, false)?;
+            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            self.draw_planes(surface, &cb, &spare, src, rest)?;
+            self.draw_planes(surface, &cb, &target, output, rest)?;
+            cb.presentDrawable(ProtocolObject::from_ref(&**drawable));
+            cb.commit();
+            Ok::<_, String>(pipeline)
+        })();
+        let pipeline = match drawn {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = back.send(spare);
+                return Err(e);
+            }
+        };
+        let at = objc2_quartz_core::CACurrentMediaTime() + half.as_secs_f64();
+        *surface.last.borrow_mut() = Some(spare.clone());
+        let job = Deferred { queue: queue.0.clone(), pipeline, picture: spare, at, back };
+        surface.acquisition.send(Request::Present(hdr, job)).map_err(|_| "drawable worker stopped")?;
+        Ok(true)
     }
 }
 
@@ -627,6 +817,151 @@ mod tests {
         assert_eq!(surface.frames(), 1);
     }
 
+    /// `check` encodes the interpolation at each present but shows exactly what `off` shows.
+    #[test]
+    fn check_mode_presents_the_same_picture_as_off() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layers = [metal.create_layer(w, h), metal.create_layer(w, h)];
+        let off = metal.create_surface(layers[0].as_ptr()).unwrap();
+        let check = metal.create_surface(layers[1].as_ptr()).unwrap();
+        *check.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::Check);
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        for n in 0..5u64 {
+            // A white square moving 16 pixels right per frame.
+            let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+            let x0 = 16 + 16 * n as usize;
+            let px: Vec<u8> = (0..w * h)
+                .flat_map(|i| if (x0..x0 + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
+                .collect();
+            metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+            let shown: Vec<_> = [(&off, 2 * n + 1), (&check, 2 * n + 2)]
+                .map(|(s, value)| {
+                    metal.present(&queue, s, &[&picture]).unwrap();
+                    metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
+                    assert!(metal.wait(&fence, value, 5000));
+                    s.read_last().unwrap()
+                })
+                .into();
+            assert!(shown[0] == shown[1], "frame {n}: check shows another picture than off");
+        }
+        let c = check.interp.borrow().counters();
+        assert_eq!((c.real, c.encodes, c.failed), (5, 4, 0));
+        assert_eq!(off.interp.borrow().counters().real, 0);
+    }
+
+    /// `on` with no window (as a headless run): from the third encode each real present is
+    /// preceded by the generated picture on a second drawable; the real one still lands last and
+    /// is what `read_last` (the frame dump) reads.
+    #[test]
+    fn on_shows_a_generated_picture_before_each_real_one_without_a_window() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let bar = |n: usize| 16 + 4 * n; // 4 pixels a frame: 8 is a cut on this small picture (see present_cut)
+        for n in 0..8 {
+            let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+            let px: Vec<u8> = (0..w * h)
+                .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
+                .collect();
+            metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+            metal.present(&queue, &surface, &[&picture]).unwrap();
+            let value = n as u64 + 1;
+            metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
+            assert!(metal.wait(&fence, value, 5000));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let c = surface.interp.borrow().counters();
+        eprintln!("{c:?}");
+        assert_eq!((c.real, c.ready, c.failed), (8, 5, 0), "{c:?}");
+        assert_eq!(c.shown + c.skipped_no_drawable, c.ready, "{c:?}");
+        assert!(c.shown >= 3, "generated pictures shown: {c:?}");
+        assert_eq!(surface.frames(), 8, "real presents");
+        let (_, _, bgra) = surface.read_last().unwrap();
+        let at = |x: usize| bgra[(45 * w + x) * 4];
+        assert_eq!((at(bar(7) + 8), at(bar(3) + 8)), (255, 0), "the last drawable is the real frame");
+    }
+
+    /// `on` in a window, where the second drawable often is not back at the present: the
+    /// generated picture goes on the one drawable there is, and the real one to the drawable
+    /// worker, which draws it on the next drawable it gets. The test is the worker here and hands
+    /// out one drawable per present.
+    #[test]
+    fn on_without_a_second_drawable_defers_the_real_picture_to_the_worker() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layer = metal.create_layer(w, h);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        let (requests, inbox) = std::sync::mpsc::channel();
+        let (results, drawables) = std::sync::mpsc::sync_channel(4);
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let bar = |n: usize| 16 + 4 * n; // 4 pixels a frame: 8 is a cut on this small picture (see present_cut)
+        let mut jobs = 0;
+        let mut last = None;
+        for n in 0..8 {
+            let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+            let px: Vec<u8> = (0..w * h)
+                .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
+                .collect();
+            metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+            results.send(Ok((false, layer.0.nextDrawable().map(Drawable)))).unwrap();
+            metal.present(&queue, &surface, &[&picture]).unwrap();
+            let value = n as u64 + 1;
+            metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
+            assert!(metal.wait(&fence, value, 5000));
+            for r in inbox.try_iter() {
+                if let Request::Present(false, job) = r {
+                    let d = layer.0.nextDrawable().unwrap();
+                    job.present(Some(&d));
+                    jobs += 1;
+                    last = Some(d);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let c = surface.interp.borrow().counters();
+        assert_eq!((c.real, c.ready, c.shown, c.deferred, c.skipped_no_drawable, c.failed), (8, 5, 5, 5, 0, 0), "{c:?}");
+        assert_eq!(jobs, 5);
+        assert_eq!(surface.frames(), 8, "real presents");
+        let cb = queue.0.commandBuffer().unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let real = last.unwrap().texture();
+        let mut bgra = vec![0u8; w * h * 4];
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
+        // SAFETY: `bgra` holds the drawable's rows; the layer is not frame-buffer only.
+        unsafe { real.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::new(bgra.as_mut_ptr().cast()).unwrap(), w * 4, region, 0) };
+        let at = |x: usize| bgra[(45 * w + x) * 4];
+        assert_eq!((at(bar(7) + 8), at(bar(3) + 8)), (255, 0), "the worker's drawable shows the real frame");
+        let (_, _, bgra) = surface.read_last().unwrap();
+        let at = |x: usize| bgra[(45 * w + x) * 4];
+        assert_eq!((at(bar(7) + 8), at(bar(3) + 8)), (255, 0), "read_last reads the real frame");
+    }
+
     /// [`HIDDEN`] is the process's: the tests that present take turns.
     static PRESENTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -679,5 +1014,30 @@ mod tests {
         assert_eq!(metal.present(&queue, &surface, &[&source]).unwrap_err(), "timed out waiting for a drawable");
         assert!(started.elapsed() >= std::time::Duration::from_secs(2));
         assert_eq!(surface.frames(), 0);
+    }
+
+    #[test]
+    fn ordered_present_paces_only_when_queue_backlog_reaches_cap() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let metal = metal.with_heap_sets();
+        let layer = metal.create_layer(4, 4);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        assert!(queue.is_ordered());
+        let src = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+
+        set_window_hidden(true);
+        // Normal multi-frame backlog below the cap (63 < 64) proceeds without stalling.
+        queue.3.set(63);
+        assert_eq!(metal.try_present(&queue, &surface, &[&src]), Ok(true));
+        // Backlog at the cap (64 - 0 >= 64) holds until GPU progress frees room.
+        queue.3.set(64);
+        assert_eq!(metal.try_present(&queue, &surface, &[&src]), Ok(false));
+        queue.2.setSignaledValue(1);
+        assert_eq!(metal.try_present(&queue, &surface, &[&src]), Ok(true));
+        set_window_hidden(false);
+        assert_eq!(surface.frames(), 2);
     }
 }

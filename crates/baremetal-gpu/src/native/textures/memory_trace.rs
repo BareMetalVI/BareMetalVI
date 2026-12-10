@@ -41,13 +41,15 @@ fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     use baremetal_core::trace_counters::PerMinute;
     static TABLE: PerMinute = PerMinute::new();
     static BUDGET: PerMinute = PerMinute::new();
-    let (entries, free, bytes) = crate::descriptor::reclaim::table();
-    let (on, [sweeps, freed, given_up, last_us, longest_us, outside]) = crate::descriptor::reclaim::stats();
+    let (entries, free, bytes, [never, old, old_last, old_recent], used) = crate::descriptor::reclaim::table();
+    let (on, [sweeps, freed, given_up, last_us, longest_us, outside, hold_us, stopped, last_hold_us, copy_us]) =
+        crate::descriptor::reclaim::stats();
     let rate = TABLE.sample(&[entries as u64, mib(bytes), freed]);
     let [entries_rate, mib_rate, freed_rate] = &rate[..] else { return };
     let mb = mib(bytes);
-    let (on, last_ms, longest_ms) = (if on { "on" } else { "off" }, last_us / 1000, longest_us / 1000);
-    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {on}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, last {last_ms} ms, longest {longest_ms} ms, {outside} written outside view heaps");
+    let (on, last_ms, longest_ms, copy_ms) = (if on { "on" } else { "off" }, last_us / 1000, longest_us / 1000, copy_us / 1000);
+    let stopped = if stopped != 0 { ", worker stopped" } else { "" };
+    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {on}{stopped}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, worker wall time per sweep (copy, pass and rests) last {last_ms} ms, longest {longest_ms} ms, last heap copy {copy_ms} ms, longest lock hold {last_hold_us} us last pass, {hold_us} us run, {outside} written outside view heaps, stale reads: {never} never issued, {old} of a freed generation ({old_last} of the last one, {old_recent} within 2 sweeps of its free), {used} dead views used");
     let (limit, live) = (mib(title.budget.limit), mib(title.budget.live));
     let rate = &BUDGET.sample(&[live])[0];
     tracing::info!("memory by kind: texture budget: limit {limit} MiB (0: none), copies {live} MiB ({rate} MiB/min)");

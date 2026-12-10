@@ -27,7 +27,7 @@ typedef struct {
 } Cpu;
 
 extern u8 *IMG;      /* host address of RVA 0 */
-#define H(va) ((u8 *)(IMG + ((va) - IMAGE_BASE)))
+#define H(va) ((u8 *)__builtin_assume_aligned(IMG, 4096) + ((va) - IMAGE_BASE))
 
 /* ---- Host runtime (rt_host.c) ---- */
 typedef void (*RtFn)(Cpu *);
@@ -142,9 +142,10 @@ static inline void stg(u8 *p, double v) { memcpy(p, &v, 8); }
 RT_ORD(u16, 2, 16) RT_ORD(u32, 4, 32) RT_ORD(u64, 8, 64)
 static inline u8 o_ld8(const u8 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void o_st8(u8 *p, u64 v) { __atomic_store_n(p, (u8)v, __ATOMIC_RELEASE); }
-/* 128-bit accesses have no LDAR/STLR: a barrier around the plain access. */
-static inline X128 o_ld128(const u8 *p) { X128 v = ld128(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
-static inline void o_st128(u8 *p, X128 v) { __atomic_thread_fence(__ATOMIC_RELEASE); st128(p, v); }
+/* 128-bit SSE/AVX loads/stores are non-atomic on x86-64 (lock-free 16-byte sync uses
+ * lock cmpxchg16b or explicit fences), so omit dmb ishld / dmb ish barriers here. */
+static inline X128 o_ld128(const u8 *p) { return ld128(p); }
+static inline void o_st128(u8 *p, X128 v) { st128(p, v); }
 static inline float o_ldf(const u8 *p) { u32 v = o_ld32(p); float f; memcpy(&f, &v, 4); return f; }
 static inline double o_ldg(const u8 *p) { u64 v = o_ld64(p); double f; memcpy(&f, &v, 8); return f; }
 static inline void o_stf(u8 *p, float f) { u32 v; memcpy(&v, &f, 4); o_st32(p, v); }

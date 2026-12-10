@@ -298,6 +298,7 @@ pub struct Requested {
     output: Option<(u32, u32)>,
     render_scale: Option<f32>,
     upscaler: Option<u32>,
+    max_frame_delta: Option<&'static crate::frame_delta::Delta>,
 }
 
 impl Requested {
@@ -306,6 +307,7 @@ impl Requested {
             output: asked_output(),
             render_scale: asked_render_scale(),
             upscaler: asked_upscaler(),
+            max_frame_delta: crate::frame_delta::asked_max_frame_delta(),
         }
     }
 
@@ -327,6 +329,13 @@ impl Requested {
             asked.push((
                 vec![(&PICKER, picker_code(kind))],
                 format!("returns {kind}"),
+            ));
+        }
+        if let Some(d) = self.max_frame_delta {
+            let [a, b, c] = &crate::frame_delta::SITES;
+            asked.push((
+                crate::frame_delta::group(&[a, b, c], d.at),
+                format!("{} s", d.name),
             ));
         }
         asked

@@ -61,6 +61,19 @@ impl<T> Paged<T> {
         })
     }
 
+    /// Like [`Self::iter`], but skips allocated pages whose `page_live[p] == 0` without touching
+    /// their backing slices.
+    pub(crate) fn iter_live<'a>(&'a self, page_live: &'a [u16]) -> impl Iterator<Item = (usize, &'a T)> {
+        self.pages.iter().enumerate().flat_map(move |(p, page)| {
+            let live = page_live.get(p).copied().unwrap_or(1) != 0;
+            page.as_deref()
+                .filter(|_| live)
+                .into_iter()
+                .flat_map(|slots| slots.iter().enumerate())
+                .filter_map(move |(i, slot)| slot.as_ref().map(|t| (p * PAGE + i, t)))
+        })
+    }
+
     /// Slot `index`, to write; none past the end. Its page is made only if
     /// `make` (the write is of something): with no page the slot is empty,
     /// and writing nothing there is no change, so none is returned.

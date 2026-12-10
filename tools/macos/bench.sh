@@ -28,13 +28,16 @@ row() { # <scene> <mode> <log>: one table row; appends the median fps to $meds
   cmp=$("$here/run-summary.sh" --compare "$3" "$3") || return 1
   # The "before" column is the third field from the end; names may hold spaces.
   get() { printf '%s\n' "$cmp" | awk -v k="$1" 'substr($0, 1, length(k) + 1) == k " " { print $(NF - 2); exit }'; }
-  # World start: frame and seconds since the first timestamp (time of day only; a run does not span days).
+  # World start: frame and seconds since the first timestamp. Timestamps give the time of day, so a
+  # run that crosses midnight gets a day added back (a run is shorter than a day; #51).
   wf=$(sed "s/$(printf '\033')\\[[0-9;]*m//g" "$3" | awk '
     function tod(ts) { return substr(ts, 12, 2) * 3600 + substr(ts, 15, 2) * 60 + substr(ts, 18, 9) }
-    /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ && !t0 { t0 = tod($1) + 1e-9 }
+    /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ && !s0 { s0 = 1; t0 = tod($1) }
     /native draws so far/ && match($0, / recorded=[0-9]+/) {
       r = substr($0, RSTART + 10, RLENGTH - 10) + 0
-      if (r - p >= 1000 && match($0, /frame=[0-9]+/)) { printf "%d %.1f", substr($0, RSTART + 6, RLENGTH - 6), tod($1) - t0; exit }
+      if (r - p >= 1000 && match($0, /frame=[0-9]+/)) {
+        dt = tod($1) - t0; if (dt < 0) dt += 86400
+        printf "%d %.1f", substr($0, RSTART + 6, RLENGTH - 6), dt; exit }
       p = r }')
   wsec=${wf#* }; wf=${wf% *}
   # median and p10 of the frame-rate rows at or after the world start
@@ -75,15 +78,21 @@ table() { # <scene> <mode> <log>...: header, a row per log, then the spread of t
 self_test() {
   local f out
   f=$(mktemp) || exit 1
-  fake() { # <last menu point, 0 = no world>: 9 reports 64 frames apart; menu ones add 64 draws, the others 2000
-    local i=0 t rec=0
+  ts() { # <seconds since 00:00 of the first day> <fraction>: a log timestamp, on the next day past midnight
+    local s=$1 d=1
+    [ "$s" -ge 86400 ] && { s=$((s - 86400)); d=2; }
+    printf '2026-01-%02dT%02d:%02d:%02d.%sZ' "$d" $((s / 3600)) $((s % 3600 / 60)) $((s % 60)) "$2"
+  }
+  fake() { # <last menu point, 0 = no world> [start second of the day]: 9 reports 64 frames apart;
+    # menu ones add 64 draws, the others 2000
+    local i=0 t rec=0 start=${2:-0}
     echo "# fake header"; echo "# commit abc1234"
     for t in 0 2 4 6 8 10 12 14 18; do
       i=$((i + 1)); [ "$i" -le "$1" ] && rec=$((rec + 64)) || rec=$((rec + 2000))
-      printf '2026-01-01T00:00:%02d.000000Z  INFO baremetal_gpu::native::glue: native draws so far frame=%d recorded=%d encoded=%d no_pipeline=%d footprint_mb=%d\n' \
-        "$t" $((i * 64)) "$rec" "$rec" $((i * 2)) $((300 + i))
+      printf '%s  INFO baremetal_gpu::native::glue: native draws so far frame=%d recorded=%d encoded=%d no_pipeline=%d footprint_mb=%d\n' \
+        "$(ts $((start + t)) 000000)" $((i * 64)) "$rec" "$rec" $((i * 2)) $((300 + i))
     done
-    echo '2026-01-01T00:00:18.300000Z  WARN baremetal_gpu::native::shaders: title shader refused; its work is dropped shader="v1" reason=nope'
+    echo "$(ts $((start + 18)) 300000)  WARN baremetal_gpu::native::shaders: title shader refused; its work is dropped shader=\"v1\" reason=nope"
     echo "# stopped by --seconds"; echo "# exit code 143"
   }
   # Reports 1-4 are menu (frames 64-256, 6 s to the 4th), the world starts at report 5 (frame 320, t=8 s):
@@ -91,6 +100,9 @@ self_test() {
   fake 4 > "$f"; out=$(table house headless "$f")
   echo "$out" | grep -qF '| abc1234 | house | headless | 32.0 | 16.0 | 8.0 | 1 | 18 (0.2%) | 0 | time limit | 309 MB |' || { echo "$out"; echo "self-test FAIL: world row"; rm -f "$f"; exit 1; }
   echo "$out" | grep -qF 'spread: median fps 32.0-32.0' || { echo "$out"; echo "self-test FAIL: spread"; rm -f "$f"; exit 1; }
+  # The same run starting at 23:59:52: the world starts at 00:00:00 the next day, still 8 s in (#51).
+  fake 4 86392 > "$f"; out=$(table house headless "$f")
+  echo "$out" | grep -qF '| abc1234 | house | headless | 32.0 | 16.0 | 8.0 | 1 | 18 (0.2%) | 0 | time limit | 309 MB |' || { echo "$out"; echo "self-test FAIL: run across midnight"; rm -f "$f"; exit 1; }
   fake 9 > "$f"; out=$(table house headless "$f"); rm -f "$f"
   echo "$out" | grep -qF '| house | headless | no world | no world | no world |' || { echo "$out"; echo "self-test FAIL: menu only"; exit 1; }
   echo "$out" | grep -qF 'spread: median fps n/a' || { echo "$out"; echo "self-test FAIL: menu spread"; exit 1; }

@@ -2,6 +2,7 @@
 //! Inline CPU stores and GPU shader writes still need the scanner.
 use super::*;
 use crate::native::content_hash::{self, Hash};
+use crate::native::interval_index::{FlatU64Map, IntervalIndex, SpatialHandle};
 use crate::native::list::Cmd;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -9,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 type Span = (usize, usize);
 type Pool = Option<usize>; // None denotes title virtual addresses.
 const LIMIT: usize = 65_536;
-const HASH_CHUNK: usize = 4096;
+pub(super) const HASH_CHUNK: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
@@ -43,11 +44,11 @@ pub(in crate::native) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         match baremetal_core::switches::TEXTURE_WRITE_WATCH
-            .var()
-            .as_deref()
+            .value()
+            .as_str()
         {
-            Ok("1") => Mode::On,
-            Ok("check") => Mode::Check,
+            "1" => Mode::On,
+            "check" => Mode::Check,
             _ => Mode::Off,
         }
     })
@@ -192,6 +193,101 @@ pub(in crate::native) struct Audit {
     overlap: u64,
     overflow: u64,
     last_report: Option<std::time::Instant>,
+    index_built: bool,
+    indexed_entries: usize,
+    indexed_high_water: usize,
+    va_index: IntervalIndex<usize>,
+    va_handles: FlatU64Map<SpatialHandle>,
+    pool_indices: baremetal_core::fast_hash::HashMap<usize, IntervalIndex<usize>>,
+    pool_handles: FlatU64Map<(usize, SpatialHandle)>,
+    seen_keys: baremetal_core::fast_hash::HashSet<usize>,
+    cand_keys: Vec<usize>,
+}
+
+impl Audit {
+    fn index_va(&mut self, key: usize, base: usize, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let end = base.saturating_add(size);
+        let handle = self.va_index.insert(base as u64, end as u64, key);
+        if let Some(old) = self.va_handles.insert(key as u64, handle) {
+            self.va_index.remove(old);
+        } else {
+            self.indexed_entries += 1;
+        }
+    }
+
+    fn index_pool(&mut self, key: usize, pool_id: usize, offset: u64, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let lo = offset;
+        let hi = lo.saturating_add(size as u64);
+        let handle = self.pool_indices.entry(pool_id).or_default().insert(lo, hi, key);
+        if let Some((old_pool, old_handle)) = self.pool_handles.insert(key as u64, (pool_id, handle))
+            && let Some(old_idx) = self.pool_indices.get_mut(&old_pool)
+        {
+            old_idx.remove(old_handle);
+        }
+    }
+
+    pub(in crate::native) fn note_texture(
+        &mut self,
+        key: usize,
+        base: usize,
+        size: usize,
+        pool_origin: Option<(usize, u64)>,
+        textures_len: usize,
+    ) {
+        if !self.index_built {
+            return;
+        }
+        self.index_va(key, base, size);
+        if let Some((pool_id, offset)) = pool_origin {
+            self.index_pool(key, pool_id, offset, size);
+        }
+        if textures_len > self.indexed_high_water {
+            self.indexed_high_water = textures_len;
+        }
+    }
+
+    pub(in crate::native) fn note_pool_origin(
+        &mut self,
+        key: usize,
+        pool_origin: Option<(usize, u64)>,
+        size: usize,
+    ) {
+        if !self.index_built {
+            return;
+        }
+        if let Some((pool_id, offset)) = pool_origin {
+            self.index_pool(key, pool_id, offset, size);
+        }
+    }
+
+    fn rebuild_index<B: ResourceBackend>(&mut self, textures: &Textures<B>) {
+        self.va_index.clear();
+        self.va_handles.clear();
+        for idx in self.pool_indices.values_mut() {
+            idx.clear();
+        }
+        self.pool_handles.clear();
+        self.indexed_entries = 0;
+        for (&key, t) in textures {
+            if t.info.written_kind() {
+                continue;
+            }
+            let base = t.info.memory as usize;
+            let size = t.info.size;
+            self.index_va(key, base, size);
+            if let Some((pool_id, offset)) = t.pool_origin {
+                self.index_pool(key, pool_id, offset, size);
+            }
+        }
+        self.index_built = true;
+        self.indexed_high_water = textures.len();
+    }
 }
 
 #[derive(Default)]
@@ -262,24 +358,77 @@ impl Audit {
             }
         }
         if !writes.ranges.is_empty() {
+            if !self.index_built
+                || textures.len() > self.indexed_high_water
+                || self.indexed_entries > textures.len().saturating_mul(2) + 4096
+            {
+                self.rebuild_index(textures);
+            }
             for spans in writes.ranges.values_mut() {
                 merge(spans);
             }
-            for (&key, t) in textures
-                .iter_mut()
-                .filter(|(_, t)| !t.kept_from_memory() && !t.gpu_written && !t.info.written_kind())
-            {
+            self.seen_keys.clear();
+            self.cand_keys.clear();
+            let va_spans = writes.ranges.get(&None).map_or(&[][..], Vec::as_slice);
+            if !va_spans.is_empty() {
+                let seen_keys = &mut self.seen_keys;
+                let cand_keys = &mut self.cand_keys;
+                self.va_index.for_each_overlapping(va_spans, |key| {
+                    if seen_keys.insert(key) {
+                        cand_keys.push(key);
+                    }
+                });
+            }
+            for (&pool_key, spans) in &writes.ranges {
+                let Some(pool_id) = pool_key else { continue };
+                let Some(pool_idx) = self.pool_indices.get(&pool_id) else {
+                    continue;
+                };
+                let seen_keys = &mut self.seen_keys;
+                let cand_keys = &mut self.cand_keys;
+                pool_idx.for_each_overlapping(spans, |key| {
+                    if seen_keys.insert(key) {
+                        cand_keys.push(key);
+                    }
+                });
+            }
+            let va_bounds = va_spans
+                .first()
+                .zip(va_spans.last())
+                .map(|(a, b)| (a.0, b.1));
+            let has_pool_spans = writes.ranges.len() > usize::from(!va_spans.is_empty());
+            let mut hints: Vec<Span> = Vec::new();
+            for &key in &self.cand_keys {
+                let Some(t) = textures.get_mut(&key) else {
+                    continue;
+                };
+                if t.kept_from_memory() || t.gpu_written || t.info.written_kind() {
+                    continue;
+                }
                 let size = t.info.size;
-                let mut hints: Vec<_> =
-                    writes.overlap(None, t.info.memory as usize, size).collect();
-                if let Some((id, offset)) = t.pool_origin {
+                let base = t.info.memory as usize;
+                let end = base.saturating_add(size);
+                hints.clear();
+                if let Some((va_min, va_max)) = va_bounds
+                    && base < va_max
+                    && end > va_min
+                {
+                    let first = va_spans.partition_point(|&(_, hi)| hi <= base);
+                    for &(lo, hi) in &va_spans[first..] {
+                        if lo >= end {
+                            break;
+                        }
+                        hints.push((lo.max(base) - base, hi.min(end) - base));
+                    }
+                }
+                if has_pool_spans && let Some((id, offset)) = t.pool_origin {
                     hints.extend(writes.overlap(Some(id), offset as usize, size));
                 }
                 if hints.is_empty() {
                     continue;
                 }
                 self.matched += 1;
-                t.write_watch.hints.extend(hints);
+                t.write_watch.hints.extend_from_slice(&hints);
                 merge(&mut t.write_watch.hints);
                 if t.write_watch.hints.len() > 64 {
                     t.write_watch.hints.clear();
@@ -337,6 +486,16 @@ pub(super) struct Comparison {
     pub(super) pages: Option<Arc<[Hash]>>,
     pub(super) covered: bool,
     pub(super) bands: Option<(Vec<Level>, u32)>,
+}
+
+impl Comparison {
+    pub(super) fn baseline_only(pages: Vec<Hash>) -> Self {
+        Self {
+            pages: Some(pages.into()),
+            covered: false,
+            bands: None,
+        }
+    }
 }
 
 impl Snapshot {
@@ -428,6 +587,27 @@ fn detile_bands(job: &Job, tiled: &[u8], changed: &[Span]) -> Option<(Vec<Level>
 }
 
 impl TextureState {
+    pub(super) fn wants_cpu_path<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+        if t.gpu_written || t.info.written_kind() {
+            return false;
+        }
+        match mode() {
+            Mode::Off => false,
+            Mode::Check => true,
+            Mode::On => {
+                !t.write_watch.hints.is_empty()
+                    && t.write_watch
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|(before, _)| Some(*before) == t.last)
+            }
+        }
+    }
+
+    pub(super) fn wants_baseline<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+        mode() == Mode::On && !t.gpu_written && !t.info.written_kind()
+    }
+
     pub(super) fn clear_applied_hints(&mut self) {
         self.hints.clear();
     }
@@ -555,5 +735,68 @@ mod tests {
         assert_eq!(take().ranges.get(&Some(7)).unwrap(), &[(4, 28)]);
         pending.drain(|mark| mark <= 15);
         assert_eq!(take().ranges.get(&Some(7)).unwrap(), &[(100, 104)]);
+    }
+
+    #[test]
+    fn spatial_index_matches_va_and_pool_origin_writes_and_tracks_updates() {
+        let memory = [0x42; 512];
+        let memory_b = [0x24; 512];
+        let mut title = super::super::offlock_probe_tests::fixture(&memory, 2);
+        {
+            let t1 = title.textures.get_mut(&1).unwrap();
+            t1.info.memory = memory_b.as_ptr();
+            t1.pool_origin = Some((9, 0x2000));
+        }
+
+        // First collect builds the index and matches texture 0 by VA and texture 1 by pool origin.
+        let mut writes = Writes::default();
+        writes.push(None, memory.as_ptr() as usize + 16, memory.as_ptr() as usize + 32);
+        writes.push(Some(9), 0x2040, 0x2080);
+        let mut dirty = FastSet::default();
+        title.write_audit.collect(
+            Mode::On,
+            writes,
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            1,
+        );
+        assert!(dirty.contains(&0));
+        assert!(dirty.contains(&1));
+        assert_eq!(title.textures[&0].write_watch.hints, [(16, 32)]);
+        assert_eq!(title.textures[&1].write_watch.hints, [(0x40, 0x80)]);
+
+        // Unrelated pool/VA write marks nothing dirty.
+        let mut writes = Writes::default();
+        writes.push(Some(9), 0x10_0000, 0x10_1000);
+        writes.push(None, memory.as_ptr() as usize + 0x10_0000, memory.as_ptr() as usize + 0x10_1000);
+        dirty.clear();
+        title.write_audit.collect(
+            Mode::On,
+            writes,
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            2,
+        );
+        assert!(dirty.is_empty());
+
+        // Pool origin update via note_pool_origin is immediately visible.
+        title.textures.get_mut(&0).unwrap().pool_origin = Some((11, 0x3000));
+        let size0 = title.textures[&0].info.size;
+        title.write_audit.note_pool_origin(0, Some((11, 0x3000)), size0);
+        let mut writes = Writes::default();
+        writes.push(Some(11), 0x3010, 0x3020);
+        dirty.clear();
+        title.write_audit.collect(
+            Mode::On,
+            writes,
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            3,
+        );
+        assert!(dirty.contains(&0));
+        assert!(!dirty.contains(&1));
     }
 }

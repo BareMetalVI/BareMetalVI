@@ -1,8 +1,8 @@
 //! Retirement of idle stitched span buffers (#8).
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use baremetal_core::fast_hash::HashSet;
 use super::{DescriptorBackend, IDLE_SPANS, NativeHost};
 
 static RETIRED: AtomicU64 = AtomicU64::new(0);
@@ -18,9 +18,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // every tracked span reference regardless of the heap kind. Root views instead
         // record title addresses. Submission preparation resolves them again and keeps
         // the resolved buffers with the GPU work that uses them.
-        let mut shown = HashSet::new();
+        let mut shown = HashSet::default();
         for heap in self.heaps.borrow().iter() {
-            shown.extend(heap.spanned.borrow().values().map(|&(key, _)| key));
+            shown.extend(heap.spanned.borrow().live_span_keys());
         }
 
         let mut spans = self.spans.borrow_mut();

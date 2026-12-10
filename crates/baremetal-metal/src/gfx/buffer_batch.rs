@@ -1,19 +1,14 @@
-//! Parallel raw argument writes. Only disjoint slot stripes go to workers.
-//! Allocation ownership, residency, and Metal objects stay on the submit thread.
+//! Single-pass descriptor heap raw-buffer batch writes using coherent shared-memory
+//! stores and ARM64 NEON 48-byte (2-slot) diffing.
 use super::*;
 
 impl Heap {
+    #[inline]
     pub fn argument_words(&self, index: usize) -> [u64; 3] {
         assert!(index < self.count);
-        // SAFETY: the checked slot is live and the title excludes writes during use.
-        unsafe {
-            self.buf()
-                .contents()
-                .as_ptr()
-                .cast::<[u64; 3]>()
-                .add(index)
-                .read_volatile()
-        }
+        // SAFETY: the checked slot is live inside coherent `StorageModeShared` memory and the
+        // caller excludes concurrent GPU writes during host reads.
+        unsafe { self.contents_ptr().add(index).read() }
     }
 
     #[inline]
@@ -34,52 +29,38 @@ impl Metal {
         index: usize,
         allocation: &ProtocolObject<dyn MTLResource>,
         id: usize,
-        mut dense: std::cell::RefMut<'_, crate::dense::Dense<Res, TextureObject>>,
+        alive: &crate::metal::Alive,
+        mut dense: std::cell::RefMut<'_, crate::dense::Dense<DenseAlloc, TextureObject>>,
     ) {
         // The dense table retains a pool once and counts each slot that names it.
         let mut made = false;
-        let change = dense.set(
+        let was_ro = dense.is_read_only(index);
+        let change = dense.set_entry(
             index,
             Some(id),
             || {
                 made = true;
-                allocation.retain()
+                DenseAlloc {
+                    res: allocation.retain(),
+                    alive: alive.clone(),
+                }
             },
             None,
+            false,
         );
-        heap.typed_views.set(dense.typed());
-        let retired_views = dense.retired_views();
-        let full = dense.retired() + retired_views > RETIRED_OBJECTS;
+        let metrics = heap.capture_dense_metrics(&dense);
         drop(dense);
-        heap.note_entry(index, false, change.added || change.retired);
         if heap.trace_mirrors && !made {
             frame_time::count(Metric::BufferRetained, 1);
         }
-        if heap.set.is_some() {
-            if change.added || change.retired {
-                heap.dirty.set(true);
-            }
-            if retired_views > 0 {
-                heap.views_dirty.set(true);
-            }
-            if (change.retired || retired_views > 0) && full {
-                if heap.dirty.get() {
-                    heap.commit_set(self);
-                } else {
-                    heap.flush_retired_views(self);
-                }
-            }
-        }
+        heap.finish_dense_change(self, change, was_ro, metrics);
     }
 
     pub(super) fn write_raw_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
-        const MIN_PARALLEL: usize = 4096;
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-        if entries.len() < MIN_PARALLEL
-            || workers == 1
-            || !heap.fast_buffers
-            || heap.dense.is_none()
-        {
+        if entries.is_empty() {
+            return;
+        }
+        if !heap.fast_buffers || heap.dense.is_none() {
             for e in entries {
                 self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
             }
@@ -87,77 +68,149 @@ impl Metal {
         }
 
         assert_eq!(heap.kind, HeapKind::Resource);
-        assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
-        let dense = heap.dense.as_ref().expect("dense heap");
+        let trace = heap.trace_mirrors;
         let guest_active = heap.guest.has_active();
-        let writes: Vec<_> = entries
-            .iter()
-            .map(|e| {
-                if guest_active {
-                    heap.guest.clear_active(e.index);
-                }
-                let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
-                let id =
-                    (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-                let state = dense.borrow_mut();
-                let same = state.is_raw(e.index, id);
-                if !same {
-                    self.bind_dense_buffer(heap, e.index, allocation, id, state);
-                }
-                let gpu = self.gpu_address(&e.buffer, e.address);
-                (e.index, [gpu, 0, u64::from(e.size)], same)
-            })
-            .collect();
-        let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-        let (written, same, null) = std::thread::scope(|scope| {
-            let len = writes.len().div_ceil(workers);
-            let mut stripes = writes.chunks(len);
-            let mut tasks = Vec::new();
-            for stripe in stripes.by_ref().take(workers - 1) {
-                let slots = Slots(base);
-                tasks.push(scope.spawn(move || slots.write(stripe)));
+        let dense_cell = heap.dense.as_ref().expect("dense heap");
+        let base = heap.contents_ptr();
+        let mut written = 0u64;
+        let mut same_count = 0u64;
+        let mut null_count = 0u64;
+        let mut retained_count = 0u64;
+
+        let mut dense = Some(dense_cell.borrow_mut());
+        let mut i = 0;
+        while i < entries.len() {
+            let e = &entries[i];
+            assert!(e.index < heap.count);
+            if guest_active {
+                heap.guest.clear_active(e.index);
             }
-            let sum = stripes
-                .next()
-                .map_or((0, 0, 0), |stripe| Slots(base).write(stripe));
-            tasks.into_iter().fold(sum, |(w, s, n), task| {
-                let (written, same, null) = task.join().expect("raw descriptor worker");
-                (w + written, s + same, n + null)
-            })
-        });
+            let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
+            let id = (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+            let state = dense.as_mut().expect("dense borrowed");
+            let same0 = state.is_raw(e.index, id);
+
+            #[cfg(target_arch = "aarch64")]
+            if same0 && i + 1 < entries.len() {
+                let e1 = &entries[i + 1];
+                if e1.index == e.index + 1 {
+                    let alloc1 = ProtocolObject::from_ref(&*e1.buffer.buf);
+                    let id1 = (alloc1 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                    if state.is_raw(e1.index, id1) {
+                        if guest_active {
+                            heap.guest.clear_active(e1.index);
+                        }
+                        let w0 = [self.gpu_address(&e.buffer, e.address), 0, u64::from(e.size)];
+                        let w1 = [self.gpu_address(&e1.buffer, e1.address), 0, u64::from(e1.size)];
+                        let pair: [u64; 6] = [w0[0], 0, w0[2], w1[0], 0, w1[2]];
+                        // SAFETY: `e.index + 1 < heap.count`, so 48 bytes at `base.add(e.index)`
+                        // are in bounds of the coherent shared heap buffer.
+                        let changed = unsafe { compare_write_pair_neon(base.add(e.index).cast::<u64>(), &pair) };
+                        same_count += 2;
+                        if changed {
+                            written += 2;
+                            null_count += u64::from(w0[2] == 0) + u64::from(w1[2] == 0);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+
+            let words = [self.gpu_address(&e.buffer, e.address), 0, u64::from(e.size)];
+            // SAFETY: `e.index < heap.count` and `base` points into coherent shared heap storage.
+            let slot = unsafe { base.add(e.index) };
+            if same0 {
+                same_count += 1;
+                // SAFETY: slot is aligned and initialized within the heap buffer.
+                if unsafe { slot.read() } != words {
+                    // SAFETY: slot is within bounds and exclusive to this submission pass.
+                    unsafe { slot.write(words) };
+                    written += 1;
+                    null_count += u64::from(words[2] == 0);
+                }
+            } else {
+                // SAFETY: slot is within bounds and exclusive to this submission pass.
+                unsafe { slot.write(words) };
+                written += 1;
+                null_count += u64::from(words[2] == 0);
+                let mut made = false;
+                let was_ro = state.is_read_only(e.index);
+                let change = state.set_entry(
+                    e.index,
+                    Some(id),
+                    || {
+                        made = true;
+                        DenseAlloc {
+                            res: allocation.retain(),
+                            alive: e.buffer.alive.clone(),
+                        }
+                    },
+                    None,
+                    false,
+                );
+                let metrics = heap.capture_dense_metrics(state);
+                if trace && !made {
+                    retained_count += 1;
+                }
+                if heap.needs_dense_flush(metrics) {
+                    drop(dense.take());
+                    heap.finish_dense_change(self, change, was_ro, metrics);
+                    dense = Some(dense_cell.borrow_mut());
+                } else {
+                    heap.mark_dense_dirty(change, was_ro, metrics);
+                }
+            }
+            i += 1;
+        }
+        drop(dense);
         self.count(|c| c.entry_writes += written);
-        if heap.trace_mirrors {
-            frame_time::count(Metric::EntrySame, entries.len() as u64 - written);
-            frame_time::count(Metric::BufferFast, same);
-            frame_time::count(Metric::MirrorNull, null);
-            frame_time::count(Metric::MirrorBuffer, written - null);
+        if trace {
+            let total = entries.len() as u64;
+            if total > written {
+                frame_time::count(Metric::EntrySame, total - written);
+            }
+            frame_time::count(Metric::BufferFast, same_count);
+            if retained_count > 0 {
+                frame_time::count(Metric::BufferRetained, retained_count);
+            }
+            frame_time::count(Metric::MirrorNull, null_count);
+            frame_time::count(Metric::MirrorBuffer, written.saturating_sub(null_count));
         }
     }
 }
 
-struct Slots(*mut [u64; 3]);
-
-// SAFETY: write_raw_batch holds the backing allocation through the scoped join, checks bounds
-// and assigns each slot to only one worker. The submit thread and title exclude external writes.
-unsafe impl Send for Slots {}
-
-impl Slots {
-    fn write(self, stripe: &[(usize, [u64; 3], bool)]) -> (u64, u64, u64) {
-        let (mut written, mut same, mut null) = (0, 0, 0);
-        for &(index, words, same_allocation) in stripe {
-            // SAFETY: every index in this stripe is live and exclusive to this worker.
-            let slot = unsafe { self.0.add(index) };
-            same += u64::from(same_allocation);
-            // SAFETY: the slot is aligned and valid for both reads and writes.
-            if !same_allocation || unsafe { slot.read_volatile() } != words {
-                // SAFETY: this worker owns the checked slot for the duration of the write.
-                unsafe { slot.write_volatile(words) };
-                written += 1;
-                null += u64::from(words[2] == 0);
-            }
+/// Compares 48 bytes (2 adjacent descriptor entries) against `dst` using NEON; writes only if changed.
+///
+/// # Safety
+/// `dst` must point to 6 readable/writable `u64`s (8-byte aligned) inside coherent shared memory.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn compare_write_pair_neon(dst: *mut u64, pair: &[u64; 6]) -> bool {
+    use std::arch::aarch64::{
+        veorq_u64, vld1q_u64, vmaxvq_u32, vorrq_u32, vreinterpretq_u32_u64, vst1q_u64,
+    };
+    // SAFETY: caller guarantees `dst` covers 6 `u64`s.
+    unsafe {
+        let p = pair.as_ptr();
+        let n0 = vld1q_u64(p);
+        let n1 = vld1q_u64(p.add(2));
+        let n2 = vld1q_u64(p.add(4));
+        let o0 = vld1q_u64(dst);
+        let o1 = vld1q_u64(dst.add(2));
+        let o2 = vld1q_u64(dst.add(4));
+        let d0 = vreinterpretq_u32_u64(veorq_u64(n0, o0));
+        let d1 = vreinterpretq_u32_u64(veorq_u64(n1, o1));
+        let d2 = vreinterpretq_u32_u64(veorq_u64(n2, o2));
+        let diff = vorrq_u32(vorrq_u32(d0, d1), d2);
+        if vmaxvq_u32(diff) == 0 {
+            return false;
         }
-        (written, same, null)
+        vst1q_u64(dst, n0);
+        vst1q_u64(dst.add(2), n1);
+        vst1q_u64(dst.add(4), n2);
+        true
     }
 }
 

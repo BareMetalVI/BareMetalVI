@@ -6,10 +6,38 @@ use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static EVICTED_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn evicted_gen() -> u64 {
+    EVICTED_GEN.load(Ordering::Relaxed)
+}
+
+/// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
+/// Dropping the owning resource marks it dead and bumps `EVICTED_GEN` so heaps reclaim it.
+#[derive(Clone)]
+pub(crate) struct Alive(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Alive {
+    pub(crate) fn new() -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+    }
+
+    #[inline]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.get()
+    }
+
+    pub(crate) fn mark_dead(&self) {
+        if self.0.replace(false) {
+            EVICTED_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
@@ -40,7 +68,7 @@ pub struct Metal {
     /// the GPU runs the work (the status option hid a hang that untraced runs showed).
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
-    passes_per_buffer: Option<usize>,
+    pub(crate) passes_per_buffer: Option<usize>,
     frame_overlap: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
@@ -97,6 +125,22 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// Cached `minimumTextureBufferAlignmentForPixelFormat` per `MTLPixelFormat` id (`< 256`).
+    pub(crate) texbuf_alignments: Box<[std::cell::Cell<u16>; 256]>,
+    /// Reusable staging byte buffer for [`Metal::encode_gates_into`].
+    pub(crate) gate_table_scratch: std::cell::RefCell<Vec<u8>>,
+    /// Reusable per-call buffer-pointer dedup set for [`Metal::encode_gates_into`].
+    pub(crate) gate_used_scratch: std::cell::RefCell<baremetal_core::fast_hash::HashSet<usize>>,
+    /// Ring-buffer suballocator for gated indirect output records (`gate_buffer`).
+    pub(crate) gate_ring: std::cell::RefCell<crate::gfx::BufferRing>,
+    /// Ring-buffer suballocator for >4 KiB gate descriptor tables (`encode_gates_into`).
+    pub(crate) gate_table_ring: std::cell::RefCell<crate::gfx::BufferRing>,
+    /// Cached rectangular-clear scratch textures keyed by `(mtl_format, next_pow2(w), next_pow2(h))`.
+    pub(crate) clear_rect_scratch: std::cell::RefCell<
+        baremetal_core::fast_hash::HashMap<(usize, usize, usize), crate::gfx::Texture>,
+    >,
+    /// Persistent per-worker scratch, ring allocators, and fence pools for parallel Metal encoding.
+    pub(crate) encode_workers: std::cell::RefCell<crate::encode_parallel::EncodeWorkerPool>,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -230,9 +274,6 @@ impl Metal {
     }
 }
 
-/// Library file names are unique per process, not per backend: Metal keeps libraries by URL.
-static LIBRARIES: AtomicU64 = AtomicU64::new(0);
-
 /// Metal command queues this process made ([`queue_made`]).
 static QUEUES: AtomicU64 = AtomicU64::new(0);
 
@@ -264,12 +305,30 @@ pub struct Queue(
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
+    /// Persistent pool of `MTLFence`s reused across command buffers on this ordered queue.
+    pub(crate) std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLFence>>>>,
 );
+
+impl Queue {
+    /// Number of committed command buffers on this queue not yet completed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn in_flight_cbs(&self) -> u64 {
+        if self.1.get() {
+            self.3.get().saturating_sub(self.2.signaledValue())
+        } else {
+            let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
+            crate::gfx::queue_flights_in_flight(queue_id)
+        }
+    }
+}
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
     #[allow(dead_code)]
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     std::sync::Mutex<FenceState>,
+    /// True while epoch 0 on `self.0` (`offset == 0`) is the only active epoch: lets
+    /// `completed()` and satisfied `encode_wait()` read `self.0.signaledValue()` lock-free.
+    AtomicBool,
 );
 
 struct FenceEpoch {
@@ -352,6 +411,7 @@ impl Fence {
                 epochs,
                 carry_waiters: Vec::new(),
             }),
+            AtomicBool::new(true),
         )
     }
 
@@ -370,6 +430,7 @@ impl Fence {
             .is_none_or(|ep| value <= ep.last_target);
         let mut out = Vec::with_capacity(2);
         if needs_new_epoch {
+            self.2.store(false, Ordering::Release);
             s.retire_active_waiters();
             let ev = crate::gfx::track_event(
                 dev.newSharedEvent().ok_or("newSharedEvent failed")?,
@@ -411,6 +472,12 @@ impl Fence {
         if want == 0 {
             return None;
         }
+        if self.2.load(Ordering::Acquire) {
+            let raw = self.0.signaledValue();
+            if raw < (1 << 62) && raw >= want {
+                return None;
+            }
+        }
         let mut s = self.1.lock().unwrap_or_else(|e| e.into_inner());
         let current = s.gc_and_completed();
         if current >= want && s.epochs.iter().skip(1).all(|ep| ep.first_target > want) {
@@ -439,25 +506,34 @@ pub struct Pipeline(
 pub struct Buffer {
     pub(crate) buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub(crate) base: *const u8,
+    pub(crate) len: usize,
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
     _compute_pool_range: Option<crate::gfx::compute_dependencies::PoolRange>,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
-    /// send per heap entry otherwise.
-    pub(crate) gpu: std::cell::Cell<u64>,
+    /// send per heap entry otherwise. Atomic so parallel encode workers can read it lock-free.
+    pub(crate) gpu: AtomicU64,
+    pub(crate) is_resident: AtomicBool,
+    /// Liveness token for sticky descriptor-heap residency.
+    pub(crate) alive: Alive,
     /// The residency set it is in (so that dropping it leaves the set).
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
-    /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
-    /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
-        (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
-    >>,
+    /// 2-generation texture-buffer view cache `(hot, cold)` keyed by `(start, width, pf, writable)`.
+    /// Stores `(MTLTexture, cached gpuResourceID)` so repeated typed views skip ObjC calls.
+    #[allow(clippy::type_complexity)]
+    pub(crate) views: std::cell::RefCell<(
+        baremetal_core::fast_hash::HashMap<(usize, usize, usize, bool), (Retained<ProtocolObject<dyn MTLTexture>>, u64)>,
+        baremetal_core::fast_hash::HashMap<(usize, usize, usize, bool), (Retained<ProtocolObject<dyn MTLTexture>>, u64)>,
+    )>,
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.views.get_mut().clear();
+        self.alive.mark_dead();
+        let views = self.views.get_mut();
+        views.0.clear();
+        views.1.clear();
         if let Some(set) = self.resident.get_mut().take() {
             let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
             set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
@@ -467,8 +543,19 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
+    #[inline]
     pub(crate) fn is_resident(&self) -> bool {
-        self.resident.borrow().is_some()
+        self.is_resident.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn gpu_address_at(&self, title: *const u8) -> u64 {
+        let mut gpu = self.gpu.load(Ordering::Relaxed);
+        if gpu == 0 {
+            gpu = self.buf.gpuAddress();
+            self.gpu.store(gpu, Ordering::Relaxed);
+        }
+        gpu + (title as usize - self.base as usize) as u64
     }
 }
 
@@ -528,11 +615,17 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
         Some("0") => (false, false),
         Some("heap") => (supported, false),
         Some(_) => (supported, supported && memory > 16 << 30),
-        None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
+        None => (supported && memory >= 24 << 30, supported && memory >= 48 << 30),
     }
 }
 
 impl Queue {
+    /// Whether this queue uses host-ordered `MTLSharedEvent` command-buffer sequencing.
+    #[inline]
+    pub fn is_ordered(&self) -> bool {
+        self.1.get()
+    }
+
     /// The value the queue's order event has reached and the number of command buffers encoded
     /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
     /// unless a submission held its signals, see `Queue`'s order event).
@@ -586,6 +679,22 @@ impl Metal {
             baremetal_core::switches::TEXBUF_WINDOW.on(),
             msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
         );
+        let trace_fails = {
+            since_start();
+            std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
+        };
+        let (pre_gate, pre_gates) = crate::gfx::precompile_gate(&dev);
+        let gate = std::cell::OnceCell::new();
+        let _ = gate.set(pre_gate);
+        let gates = std::cell::OnceCell::new();
+        let _ = gates.set(pre_gates);
+        let ambient = crate::gfx::ambient::Ambient::precompile(&dev);
+        crate::detile::precompile(&dev);
+        let gate_ring_opts = if trace_fails {
+            MTLResourceOptions::StorageModeShared
+        } else {
+            MTLResourceOptions::StorageModePrivate
+        };
         Ok(Metal {
             dev,
             msc,
@@ -596,10 +705,7 @@ impl Metal {
             archive: Default::default(),
             compiling: Default::default(),
             compiling_render: Default::default(),
-            trace_fails: {
-                since_start();
-                std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
-            },
+            trace_fails,
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
             passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER
                 .var()
@@ -608,7 +714,7 @@ impl Metal {
             frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
-            ambient: Default::default(),
+            ambient: std::cell::RefCell::new(ambient),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
@@ -616,8 +722,8 @@ impl Metal {
             samples: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),
-            gate: Default::default(),
-            gates: Default::default(),
+            gate,
+            gates,
             guest: Default::default(),
             gate_dispatches: Default::default(),
             gate_stats,
@@ -629,7 +735,37 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            texbuf_alignments: Box::new([const { std::cell::Cell::new(0) }; 256]),
+            gate_table_scratch: Default::default(),
+            gate_used_scratch: Default::default(),
+            gate_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(gate_ring_opts, 256 * 1024)),
+            gate_table_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(
+                MTLResourceOptions::StorageModeShared,
+                256 * 1024,
+            )),
+            clear_rect_scratch: Default::default(),
+            encode_workers: std::cell::RefCell::new(crate::encode_parallel::EncodeWorkerPool::new(
+                gate_ring_opts,
+            )),
         })
+    }
+
+    #[inline]
+    pub(crate) fn texbuf_alignment(&self, pf: MTLPixelFormat, elem_bytes: usize) -> usize {
+        let idx = pf.0;
+        if idx < self.texbuf_alignments.len() {
+            let cached = self.texbuf_alignments[idx].get();
+            if cached != 0 {
+                return (cached as usize).max(elem_bytes);
+            }
+            let align = self.dev.minimumTextureBufferAlignmentForPixelFormat(pf);
+            if let Ok(short) = u16::try_from(align.max(1)) {
+                self.texbuf_alignments[idx].set(short);
+            }
+            align.max(elem_bytes)
+        } else {
+            self.dev.minimumTextureBufferAlignmentForPixelFormat(pf).max(elem_bytes)
+        }
     }
 
     /// A test backend with both a Metal device and a working shader converter.
@@ -704,22 +840,14 @@ impl Metal {
     }
 }
 
-/// A metallib image to a library. shortcut: it goes through a file (no dispatch_data here); one
-/// name per library, because Metal keeps libraries by URL. Use `newLibraryWithData` once dispatch2
-/// is a dependency.
+/// A metallib image to a library, loaded from memory (`newLibraryWithData`): no file is written,
+/// opened or deleted per library (#49). The bytes are copied into the dispatch data, so Metal may
+/// keep it after `lib` is gone.
 pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
-    {
-        let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
-        let file =
-            std::env::temp_dir().join(format!("baremetal-metal-{}-{n}.metallib", std::process::id()));
-        std::fs::write(&file, lib).map_err(|e| e.to_string())?;
-        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
-        let l = dev.newLibraryWithURL_error(&url);
-        let _ = std::fs::remove_file(&file);
-        let library = l.map_err(|e| e.localizedDescription().to_string())?;
-        crate::memory_trace::record(crate::memory_trace::Activity::Library);
-        Ok(library)
-    }
+    let data = dispatch2::DispatchData::from_bytes(lib);
+    let library = dev.newLibraryWithData_error(&data).map_err(|e| e.localizedDescription().to_string())?;
+    crate::memory_trace::record(crate::memory_trace::Activity::Library);
+    Ok(library)
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -870,7 +998,7 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
     compiling: &Compiling<T>,
     key: [u8; 32],
     wait: std::time::Duration,
-    mesh: bool,
+    _mesh: bool,
     start: impl FnOnce() -> Result<J, String>,
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
@@ -879,7 +1007,7 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         Some((rx, done)) => {
             // Another lookup's compile is still running: a caller that records again defers on
             // it too, so its draw is not put off for want of a wait.
-            if mesh && !done.is_done() && capture_render_wait(wait, &done) {
+            if !done.is_done() && capture_render_wait(wait, &done) {
                 compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
             }
@@ -894,7 +1022,7 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
                 let _finish = finish;
                 let _ = tx.send(crate::archive::Sendable(job()));
             }));
-            if mesh && capture_render_wait(wait, &done) {
+            if capture_render_wait(wait, &done) {
                 compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
             }
@@ -941,6 +1069,21 @@ fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
     wait.wait();
     another_wait.wait();
     assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
+
+    // Verify non-mesh (compute / vertex) compiles also defer cleanly under `defer_render_compile`.
+    let key2 = [2; 32];
+    let (tx2, rx2) = mpsc::channel();
+    let (first2, wait2) = defer_render_compile(|| {
+        within(&compiling, key2, budget, false, || Ok(move || {
+            rx2.recv_timeout(budget).expect("non-mesh lookup should defer too");
+            9
+        }))
+    });
+    assert_eq!(first2.unwrap(), None);
+    let wait2 = wait2.expect("non-mesh compile exposes a wait under defer_render_compile");
+    tx2.send(()).unwrap();
+    wait2.wait();
+    assert_eq!(within(&compiling, key2, Duration::ZERO, false, never_start).unwrap(), Some(9));
 }
 
 fn compile_key(dxil: &[u8], layout: Option<&RootLayout>) -> [u8; 32] {
@@ -1001,13 +1144,20 @@ impl ComputeBackend for Metal {
     type Heap = crate::gfx::Heap;
 
     fn create_queue(&self) -> Result<Queue, String> {
-        let q = self.dev.newCommandQueue().ok_or("newCommandQueue failed")?;
+        // Default MTLCommandQueue allows 64 uncompleted command buffers; a single world frame
+        // submits ~70-90 CBs, so give each queue 256 slots to avoid driver-side ring stalls.
+        const QUEUE_MAX_COMMAND_BUFFERS: usize = 256;
+        let q = self
+            .dev
+            .newCommandQueueWithMaxCommandBufferCount(QUEUE_MAX_COMMAND_BUFFERS)
+            .or_else(|| self.dev.newCommandQueue())
+            .ok_or("newCommandQueue failed")?;
         queue_made();
         let order = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1025,6 +1175,22 @@ impl ComputeBackend for Metal {
 
     fn work_done(&self, mark: u64) -> bool {
         crate::gfx::work_done(mark)
+    }
+
+    fn queue_in_flight(&self, queue: &Self::Queue) -> u64 {
+        queue.in_flight_cbs()
+    }
+
+    fn queue_commit_progress(&self, queue: &Self::Queue) -> Option<(u64, u64)> {
+        queue.1.get().then(|| (queue.3.get(), queue.2.signaledValue()))
+    }
+
+    fn global_in_flight(&self) -> u64 {
+        crate::gfx::global_flights_in_flight()
+    }
+
+    fn supports_error_safe_event_wait(&self) -> bool {
+        true
     }
 
     fn reclaim_completed(&self) {
@@ -1061,9 +1227,12 @@ impl ComputeBackend for Metal {
         Ok(Buffer {
             buf,
             base: ptr,
+            len,
             pool: true,
             _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
+            is_resident: Default::default(),
+            alive: Alive::new(),
             resident: Default::default(),
             views: Default::default(),
         })
@@ -1096,12 +1265,15 @@ impl ComputeBackend for Metal {
         Ok(Buffer {
             buf,
             base: ptr,
+            len,
             // Short-lived host buffers stay encoder-named instead of joining the queue pool set,
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
             _compute_pool_range: None,
             gpu: Default::default(),
+            is_resident: Default::default(),
+            alive: Alive::new(),
             resident: Default::default(),
             views: Default::default(),
         })
@@ -1134,11 +1306,14 @@ impl ComputeBackend for Metal {
             Buffer {
                 buf,
                 base: ptr,
+                len,
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
                 _compute_pool_range: None,
                 gpu: Default::default(),
+                is_resident: Default::default(),
+                alive: Alive::new(),
                 resident: Default::default(),
                 views: Default::default(),
             },
@@ -1162,11 +1337,14 @@ impl ComputeBackend for Metal {
         Ok(Buffer {
             buf,
             base: ptr,
+            len,
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
             _compute_pool_range: None,
             gpu: Default::default(),
+            is_resident: Default::default(),
+            alive: Alive::new(),
             resident: Default::default(),
             views: Default::default(),
         })
@@ -1181,9 +1359,12 @@ impl ComputeBackend for Metal {
         let buffer = Buffer {
             buf,
             base,
+            len,
             pool: false,
             _compute_pool_range: None,
             gpu: Default::default(),
+            is_resident: Default::default(),
+            alive: Alive::new(),
             resident: Default::default(),
             views: Default::default(),
         };
@@ -1212,14 +1393,18 @@ impl ComputeBackend for Metal {
         let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
             return Err("GPU residency has stopped".into());
         };
-        let mut joined = false;
+        let mut to_add: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
         for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
-            set.addAllocation(ProtocolObject::from_ref(&*b.buf));
+            to_add.push(NonNull::from(ProtocolObject::from_ref(&*b.buf)));
+            b.is_resident.store(true, Ordering::Relaxed);
             *b.resident.borrow_mut() = Some(set.clone());
             self.count(|c| c.added += 1);
-            joined = true;
         }
-        if joined {
+        if !to_add.is_empty() {
+            if let Some(ptr) = NonNull::new(to_add.as_mut_ptr()) {
+                // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers for `buffers`.
+                unsafe { set.addAllocations_count(ptr, to_add.len()) };
+            }
             set.commit();
         }
         if !queue.1.replace(true) {
@@ -1230,12 +1415,7 @@ impl ComputeBackend for Metal {
     }
 
     fn gpu_address(&self, b: &Buffer, title: *const u8) -> u64 {
-        let mut gpu = b.gpu.get();
-        if gpu == 0 {
-            gpu = b.buf.gpuAddress();
-            b.gpu.set(gpu);
-        }
-        gpu + (title as usize - b.base as usize) as u64
+        b.gpu_address_at(title)
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
@@ -1302,6 +1482,7 @@ impl ComputeBackend for Metal {
             ep.last_target = ep.last_target.max(value);
             ep.waiters.retain(|&w| w > value);
         } else {
+            fence.2.store(false, Ordering::Release);
             while !s.epochs.is_empty() {
                 s.retire_active_waiters();
                 s.epochs.pop_back();
@@ -1331,6 +1512,12 @@ impl ComputeBackend for Metal {
     }
 
     fn completed(&self, fence: &Fence) -> u64 {
+        if fence.2.load(Ordering::Acquire) {
+            let raw = fence.0.signaledValue();
+            if raw < (1 << 62) {
+                return raw;
+            }
+        }
         fence
             .1
             .lock()
@@ -1626,13 +1813,14 @@ mod tests {
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
     }
 
-    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB) and the
-    /// pool's queue set only from 48 GiB, `heap` forces the heaps' sets alone on any Mac, `0` names
-    /// everything per encoder and `1` adds the pool's queue set above 16 GiB.
+    /// The heaps' sets are the default from 24 GiB (a Series S world run holds ~12.5 GB in its
+    /// heap sets) and the pool's queue set from 48 GiB; `heap` forces the heaps' sets alone on any
+    /// Mac, `0` names everything per encoder and `1` adds the pool's queue set above 16 GiB.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
         assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
+        assert_eq!(residency_mode(None, true, 24 * GIB), (true, false));
         assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
         assert_eq!(residency_mode(None, true, 48 * GIB), (true, true));
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
@@ -1771,5 +1959,47 @@ mod tests {
         m.signal(&gate, 1);
         assert!(m.wait(&done, 1, 5000), "carried waiter did not wake on Signal(1)");
         assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + 2) * 5 + 3) * 2));
+    }
+
+    /// Bytes that are not a whole metallib (garbage, empty, or a library cut short as a damaged
+    /// cache file would be) are an error, not a crash: the converter target check (`msc.rs`)
+    /// counts a refused library this way (#49).
+    #[test]
+    fn load_library_rejects_bytes_that_are_not_a_metallib() {
+        let Some(m) = crate::msc::test_resource(Metal::new()) else { return };
+        assert!(super::load_library(&m.dev, b"not a metallib").is_err());
+        assert!(super::load_library(&m.dev, &[]).is_err());
+        let Some(msc) = crate::msc::test_resource(m.msc()) else { return };
+        let (_, lib) = msc.convert(include_bytes!("../tests/affine.dxil"), None).unwrap();
+        assert!(super::load_library(&m.dev, &lib[..lib.len() / 2]).is_err());
+    }
+
+    /// A library loads from memory: with no usable temporary folder it still loads, where the
+    /// old path wrote each library to a file there first (#49).
+    #[test]
+    fn load_library_needs_no_temporary_file() {
+        let Some(m) = crate::msc::test_resource(Metal::new()) else { return };
+        let Some(msc) = crate::msc::test_resource(m.msc()) else { return };
+        let (_, lib) = msc.convert(include_bytes!("../tests/affine.dxil"), None).unwrap();
+        let missing = tempfile::tempdir().unwrap().path().join("gone");
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: as below; this test thread is the only one that sets the variable.
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("TMPDIR", v),
+                        None => std::env::remove_var("TMPDIR"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("TMPDIR"));
+        // SAFETY: the crate's tests run one at a time (`RUST_TEST_THREADS=1`), and macOS's
+        // getenv/setenv take a lock, so no other thread reads a torn environment.
+        unsafe { std::env::set_var("TMPDIR", &missing) };
+        assert_eq!(std::env::temp_dir(), missing);
+        let library = super::load_library(&m.dev, &lib).expect("loads without a temporary file");
+        assert!(library.functionNames().count() > 0);
     }
 }

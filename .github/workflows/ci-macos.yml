@@ -131,6 +131,8 @@ jobs:
         run: /bin/bash tools/macos/tests/probe-prerequisites.sh
       - name: bench.sh passes a scene's keys file
         run: /bin/bash tools/macos/tests/bench-keys.sh
+      - name: bench.sh self-test
+        run: /bin/bash tools/macos/bench.sh --self-test
       - name: Run-log summary self-test
         run: /bin/bash tools/macos/run-summary.sh --self-test
       - name: Run-log summary --compare

@@ -334,6 +334,95 @@ impl Lower<'_> {
         self.s.m.select(at, lower_on, lv, uv)
     }
 
+    /// The bit each thread reads after lane-mask join `i` of IR block `b`, in a wave64 mesh
+    /// program whose console waves skip a region as a whole ([`Self::mesh_wave_skip`], which
+    /// says why each step is exact). On the console the register is the wave's: the region's
+    /// value in every lane once one lane ran the region, and the data only where the whole
+    /// wave skipped. So each thread stores, in its own slot, whether it ran the region (the
+    /// edge it came by) and its bit of the region's mask; after a group barrier it ORs the 64
+    /// slots of its console wave (threads `64w..64w+63`: a thread is a console lane,
+    /// `lane_index_at`). A thread that skipped takes the region's bit if a thread of its wave
+    /// ran the region, else its bit of the data. No host wave operation is used, so nothing
+    /// depends on which threads share a host wave.
+    /// Cost: two group barriers, one store and 64 loads a thread.
+    // shortcut: 64 loads a thread; a two-level OR takes 16 with two more barriers, if a
+    // profile ever shows these joins.
+    pub(super) fn mesh_wave_join(&mut self, b: usize, i: usize) -> Result<V, Why> {
+        use super::{HOST_LANES, Val};
+        let p = self.x.p;
+        let n = self.mesh_wave_skip(b, i).ok_or(HOST_LANES)?;
+        let phi = &p.blocks[b].phis[i];
+        let &(hb, hi) = self
+            .pair_high(phi.value)
+            .and_then(|h| self.phi_at.get(&h))
+            .ok_or(HOST_LANES)?;
+        let high = p.blocks[hb].phis[hi].args[n];
+        let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
+            (self.vals.get(&phi.args[n]), self.vals.get(&high))
+        else {
+            return Err(HOST_LANES);
+        };
+        let mask = self.region_mask(phi.args[1 - n]).ok_or(HOST_LANES)?;
+        // The exchange goes in the block the join's phis are in: every thread enters it, and
+        // every read of the join comes after it.
+        let at = self.block[b].ok_or("an unreachable join")?;
+        // Whether the thread ran the region, and its bit of the region's mask if so: by the
+        // edge it came by.
+        let (mut ran, mut set) = (Vec::new(), Vec::new());
+        for (k, &q) in p.blocks[b].preds.iter().enumerate() {
+            let tail = self.tail[q].ok_or("a lane-mask join before one of its edges")?;
+            let from = self.edges.get(&(q, b)).copied().unwrap_or(tail);
+            ran.push((self.s.m.bool(k != n), from));
+            let bit = if k == n {
+                self.s.m.bool(false)
+            } else {
+                self.boolean(mask, from)?
+            };
+            set.push((bit, from));
+        }
+        let i1 = self.s.t.i1;
+        let (ran_phi, set_phi) = (self.s.m.phi(at, i1), self.s.m.phi(at, i1));
+        self.s.m.set_phi(ran_phi, ran);
+        self.s.m.set_phi(set_phi, set);
+        let (ran, set) = (ran_phi, set_phi);
+        let threads: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        if self.s.xchg_dwords == 0 {
+            self.s.xchg_dwords = threads.next_multiple_of(64);
+        }
+        let i32t = self.s.t.i32;
+        let (z, one, two) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(2));
+        let f = self.mesh_thread();
+        let ran32 = self.s.m.cast(at, super::Cast::ZExt, ran, i32t);
+        let set32 = self.s.m.cast(at, super::Cast::ZExt, set, i32t);
+        let set32 = self.s.m.bin(at, Bin::Shl, set32, one);
+        let mine = self.s.m.bin(at, Bin::Or, ran32, set32);
+        let slot = self.xchg_slot(at, f);
+        self.s.m.store(at, slot, mine);
+        self.xchg_barrier(at);
+        let k = self.s.m.i32(!63);
+        let base = self.s.m.bin(at, Bin::And, f, k);
+        let mut wave = z;
+        for lane in 0..64 {
+            let k = self.s.m.i32(lane);
+            let index = self.s.m.bin(at, Bin::Add, base, k);
+            let slot = self.xchg_slot(at, index);
+            let mut word = self.s.m.load(at, slot);
+            // A lane the group lacks wrote no slot.
+            if let Some(there) = self.xchg_written(at, index, 0) {
+                word = self.s.m.select(at, there, word, z);
+            }
+            wave = self.s.m.bin(at, Bin::Or, wave, word);
+        }
+        self.xchg_barrier(at);
+        let any = self.s.m.bin(at, Bin::And, wave, one);
+        let any = self.s.m.cmp(at, pred::NE, any, z);
+        let bit = self.s.m.bin(at, Bin::And, wave, two);
+        let bit = self.s.m.cmp(at, pred::NE, bit, z);
+        let data = self.lane_bit(at, lo, Some(hi));
+        let skipped = self.s.m.select(at, any, bit, data);
+        Ok(self.s.m.select(at, ran, set, skipped))
+    }
+
     /// `x` of console lane `lane` (the low six bits count).
     pub(super) fn wide_read_lane(&mut self, x: V, lane: V) -> Result<V, Why> {
         if self.paired {

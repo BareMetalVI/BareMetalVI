@@ -40,10 +40,13 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p baremetal --example lift_input >&2
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
-CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -DRT_TSO -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
-if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS); fi
+if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi
+# Re-enable LLVM MI scheduling for normal TUs; fall back to false only on giant TUs (>4 MiB) to bound compile time.
+MISCHED_MAX_BYTES=4194304
+CFLAGS=("${CFLAGS_BASE[@]}" -mllvm -enable-misched=true)
 log() { echo "$(date +%H:%M:%S) $*"; }
 mkdir -p "$LIFT/rt" "$LIFT/input"
 shopt -s nullglob
@@ -65,7 +68,7 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"; } | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
@@ -111,7 +114,8 @@ cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
 clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
 log "compile with $JOBS jobs"
-export CF="${CFLAGS[*]}"
+export CF_BASE="${CFLAGS_BASE[*]}"
+export MISCHED_MAX_BYTES
 # A changed compiler invalidates the objects, including after an interrupted
 # rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
 reuse=false
@@ -129,7 +133,13 @@ if ! $reuse; then rm -f "$LIFT/.compiler"; fi
   done
 } | xargs -0 -P "$JOBS" -n 1 sh -c '
   [ "$#" -gt 0 ] || exit 0
-  clang $CF -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
+  sz=$(wc -c < "$1")
+  if [ "$sz" -gt "$MISCHED_MAX_BYTES" ]; then
+    ms="-mllvm -enable-misched=false"
+  else
+    ms="-mllvm -enable-misched=true"
+  fi
+  clang $CF_BASE $ms -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
     { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
 ' sh
 

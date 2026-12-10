@@ -148,9 +148,21 @@ fn unordered_key(view: &View) -> Option<usize> {
 }
 
 fn append_keys(records: impl Iterator<Item = [u8; 12]>, keys: &mut Vec<usize>) {
-    // Decoded in place under one lock of the view table (as origin's note_written does).
-    let views = descriptor::view_records();
+    // Decoded in place under one lock of the view table, skipping lock acquisition altogether
+    // when a span holds only empty or lock-free direct-guest buffer records.
+    let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+    let mut views = None;
     for record in records {
+        if record[..4] != view_tag {
+            continue;
+        }
+        // Direct guest records are read-only buffer views (`descriptor::direct_kind`): UAVs
+        // always have a `VIEWS` record, so a direct record holds no written resource.
+        #[cfg(target_os = "macos")]
+        if descriptor::is_direct_guest_record(&record) {
+            continue;
+        }
+        let views = views.get_or_insert_with(descriptor::view_records);
         keys.extend(views.get(record).ok().and_then(unordered_key));
     }
 }

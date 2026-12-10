@@ -316,6 +316,63 @@ pub struct BufferEntry<B> {
     pub size: u32,
 }
 
+/// One mip/slice subresource in a GPU compute detile pass ([`DetilePlan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetileMip {
+    /// Byte offset of this slice's mip start from the texture base (`slice * slice_size + m.offset`).
+    pub src_offset: u64,
+    /// Host texture mip level (`mip - skip`).
+    pub host_mip: usize,
+    /// Host texture array slice.
+    pub host_slice: usize,
+    /// Width of the mip in elements (texels for uncompressed, 4x4 blocks for BCn).
+    pub elem_w: u32,
+    /// Height of the mip in elements (texels for uncompressed, 4x4 blocks for BCn).
+    pub elem_h: u32,
+    /// Width of the mip in texels (for blit `sourceSize.width`).
+    pub tex_w: u32,
+    /// Height of the mip in texels (for blit `sourceSize.height`).
+    pub tex_h: u32,
+    /// Number of horizontal tiles (`m.pitch / block_w`) in this mip (`0` for tail mips).
+    pub pitch_blocks: u32,
+    /// Element X offset inside the tail tile (`0` for non-tail mips or when folded into `base_xor`).
+    pub tail_x: u32,
+    /// Element Y offset inside the tail tile (`0` for non-tail mips or when folded into `base_xor`).
+    pub tail_y: u32,
+    /// Per-mip/slice constant in-block XOR mask (`xor_z(slice) ^ pipe_bank`, plus any folded tail bits).
+    pub base_xor: u32,
+}
+
+/// Device-independent description of a GFX10 thin-2D tiled-to-linear GPU compute detile pass.
+///
+/// For every element `(x, y)` in `0..elem_w x 0..elem_h` of a [`DetileMip`], the byte offset
+/// inside the source tiled texture is:
+/// `src_offset + (((sy / block_h) * pitch_blocks + (sx / block_w)) << block_log2) + in_block`,
+/// where `sx = x + tail_x`, `sy = y + tail_y`, and `in_block` is the GF(2) XOR of `base_xor`
+/// with `x_bits[b]` for each set bit `b` of `sx` (`0..12`) and `y_bits[b]` for each set bit `b`
+/// of `sy` (`0..12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetilePlan {
+    /// Total byte size of the tiled texture in the source pool buffer.
+    pub tiled_size: usize,
+    /// Bytes per element (`1`, `2`, `4`, `8`, or `16`).
+    pub element_bytes: u32,
+    /// Tile width in elements (power of two).
+    pub block_w: u32,
+    /// Tile height in elements (power of two).
+    pub block_h: u32,
+    /// `log2` of tile size in bytes (`8`, `12`, or `16`).
+    pub block_log2: u32,
+    /// Rotate each 16-bit texel `((v << 4) | (v >> 12))` for `B4G4R4A4` -> `ABGR4`.
+    pub rotate_b4g4r4a4: bool,
+    /// GF(2) in-block byte offset contribution of bit `b` of `sx` (`0..12`).
+    pub x_bits: [u32; 12],
+    /// GF(2) in-block byte offset contribution of bit `b` of `sy` (`0..12`).
+    pub y_bits: [u32; 12],
+    /// All `(mip, slice)` subresources to detile and copy into the destination texture.
+    pub mips: Vec<DetileMip>,
+}
+
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
 /// `IRDescriptorTableEntry`; a root descriptor table is the address of its first entry
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
@@ -445,6 +502,22 @@ pub trait ResourceBackend: ComputeBackend {
         _rows: std::ops::Range<usize>, _data: &[u8], _row_pitch: usize,
     ) {
         unreachable!("backend must advertise row uploads");
+    }
+
+    /// Whether the backend supports GPU compute detiling directly from a shared pool buffer
+    /// via [`Self::detile_from_pool`].
+    const DETILE_FROM_POOL: bool = false;
+
+    /// Detiles thin-2D tiled texture data directly from `buffer` at `title` into `tex` on the GPU.
+    /// Returns `true` if the upload succeeded, or `false` to fall back to the CPU detile path.
+    fn detile_from_pool(
+        &self,
+        _buffer: &Self::Buffer,
+        _title: *const u8,
+        _tex: &Self::Texture,
+        _plan: &DetilePlan,
+    ) -> bool {
+        false
     }
 
     fn read_texture(

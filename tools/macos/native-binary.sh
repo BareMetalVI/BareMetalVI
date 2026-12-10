@@ -55,7 +55,7 @@ lift_root() {
 # Each value is written as the patch reads it (resolution.rs, switches/list.rs), so values that
 # patch the same bytes share a key: 1 and 1.0, upscaler 7, 9 and 9-check. Empty: not patched.
 lift_settings() {
-  local output scale upscaler watchdog=1
+  local output scale upscaler watchdog=1 delta
   local ws='[[:space:]]*' float='^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$'
   output=$(printf '%s' "${BAREMETAL_OUTPUT:-1280x720}" | tr -d '[:space:]' | tr X x)
   case $output in 1920x1080|2560x1440|1280x720|1664x936|3840x2160) ;; *) output= ;; esac
@@ -79,6 +79,12 @@ lift_settings() {
   printf 'BAREMETAL_RENDER_SCALE=%s\n' "$scale"
   printf 'BAREMETAL_UPSCALER=%s\n' "$upscaler"
   printf 'BAREMETAL_NO_HANG_WATCHDOG=%s\n' "$watchdog"
+  # Experimental (frame_delta.rs): only a patching value is named, so lifts without it keep their key.
+  delta=$(printf '%s' "${BAREMETAL_MAX_FRAME_DELTA:-}" | tr -d '[:space:]')
+  if [[ $delta =~ $float ]]; then
+    delta=$(/usr/bin/perl -e 'for (qw(0.1 0.125 0.1333 0.2 0.25)) { if (abs($ARGV[0] - $_) < 0.0005) { print; last } }' "$delta")
+    [[ -z $delta ]] || printf 'BAREMETAL_MAX_FRAME_DELTA=%s\n' "$delta"
+  fi
 }
 
 # run-native.sh's lift folder: keyed by the game build (the executable's SHA-256) and the

@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use baremetal_platform::sync::{wait_on_address, wake_all, wake_one};
@@ -100,6 +100,7 @@ fn wait_registered(objects: &[Waitable], all: bool, timeout: Option<Duration>) -
 const CS_LOCK_WORD: usize = 8;
 const CS_RECURSION: usize = 12;
 const CS_OWNER: usize = 16;
+const CS_SPIN: usize = 32;
 
 struct Cs(*mut u8);
 
@@ -119,6 +120,11 @@ impl Cs {
         unsafe { self.0.add(CS_RECURSION).cast() }
     }
 
+    fn spin(&self) -> &AtomicU32 {
+        // SAFETY: inside the 40-byte CRITICAL_SECTION structure at Win64 SpinCount offset.
+        unsafe { &*self.0.add(CS_SPIN).cast::<AtomicU32>() }
+    }
+
     fn take(&self) {
         let word = self.word();
         if word
@@ -126,6 +132,17 @@ impl Cs {
             .is_ok()
         {
             return;
+        }
+        let spins = (self.spin().load(Ordering::Relaxed) & 0xFFFF).min(256);
+        for _ in 0..spins {
+            if word.load(Ordering::Relaxed) == 0
+                && word
+                    .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+            std::hint::spin_loop();
         }
         // 2 means locked with waiters, so unlocking knows to wake one.
         while word.swap(2, Ordering::Acquire) != 0 {
@@ -145,18 +162,18 @@ pub extern "system" fn InitializeCriticalSection(cs: *mut u8) {
     unsafe { std::ptr::write_bytes(cs, 0, 40) };
 }
 
-pub extern "system" fn InitializeCriticalSectionAndSpinCount(cs: *mut u8, _spin: u32) -> i32 {
+pub extern "system" fn InitializeCriticalSectionAndSpinCount(cs: *mut u8, spin: u32) -> i32 {
     InitializeCriticalSection(cs);
+    Cs(cs).spin().store(spin, Ordering::Relaxed);
     1
 }
 
-pub extern "system" fn InitializeCriticalSectionEx(cs: *mut u8, _spin: u32, _flags: u32) -> i32 {
-    InitializeCriticalSection(cs);
-    1
+pub extern "system" fn InitializeCriticalSectionEx(cs: *mut u8, spin: u32, _flags: u32) -> i32 {
+    InitializeCriticalSectionAndSpinCount(cs, spin)
 }
 
-pub extern "system" fn SetCriticalSectionSpinCount(_cs: *mut u8, _spin: u32) -> u32 {
-    0
+pub extern "system" fn SetCriticalSectionSpinCount(cs: *mut u8, spin: u32) -> u32 {
+    Cs(cs).spin().swap(spin, Ordering::Relaxed)
 }
 
 pub extern "system" fn DeleteCriticalSection(_cs: *mut u8) {}
@@ -312,6 +329,19 @@ fn condition<'a>(cv: *mut c_void) -> &'a AtomicU32 {
     unsafe { &*cv.cast::<AtomicU32>() }
 }
 
+fn condition_waiters<'a>(cv: *mut c_void) -> &'a AtomicU32 {
+    // SAFETY: the title's 8-byte CONDITION_VARIABLE, whose upper 4 bytes track active waiters.
+    unsafe { &*cv.cast::<AtomicU32>().add(1) }
+}
+
+struct WaiterGuard<'a>(&'a AtomicU32);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub extern "system" fn InitializeConditionVariable(cv: *mut c_void) {
     // SAFETY: the title's 8-byte structure.
     unsafe { cv.cast::<u64>().write(0) };
@@ -324,7 +354,10 @@ fn sleep_condition(
     reacquire: impl FnOnce(),
 ) -> i32 {
     let word = condition(cv);
-    let ticket = word.load(Ordering::Acquire);
+    let waiters = condition_waiters(cv);
+    waiters.fetch_add(1, Ordering::SeqCst);
+    let _waiter_guard = WaiterGuard(waiters);
+    let ticket = word.load(Ordering::SeqCst);
     release();
     let deadline = (ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
     loop {
@@ -408,14 +441,18 @@ pub extern "system" fn SleepConditionVariableSRW(
 
 pub extern "system" fn WakeConditionVariable(cv: *mut c_void) {
     let word = condition(cv);
-    word.fetch_add(1, Ordering::AcqRel);
-    wake_one(word);
+    word.fetch_add(1, Ordering::SeqCst);
+    if condition_waiters(cv).load(Ordering::SeqCst) != 0 {
+        wake_one(word);
+    }
 }
 
 pub extern "system" fn WakeAllConditionVariable(cv: *mut c_void) {
     let word = condition(cv);
-    word.fetch_add(1, Ordering::AcqRel);
-    wake_all(word);
+    word.fetch_add(1, Ordering::SeqCst);
+    if condition_waiters(cv).load(Ordering::SeqCst) != 0 {
+        wake_all(word);
+    }
 }
 
 // WaitOnAddress / WakeByAddress*: 1, 2, 4, or 8 byte values keyed by exact
@@ -431,9 +468,17 @@ struct AddrWaiter {
 
 static ADDR_WAITERS: [Mutex<Vec<Arc<AddrWaiter>>>; ADDR_STRIPES] =
     [const { Mutex::new(Vec::new()) }; ADDR_STRIPES];
+static ADDR_COUNTS: [AtomicUsize; ADDR_STRIPES] =
+    [const { AtomicUsize::new(0) }; ADDR_STRIPES];
 
+#[inline]
+fn addr_index(addr: usize) -> usize {
+    ((addr >> 2) ^ (addr >> 12)) & (ADDR_STRIPES - 1)
+}
+
+#[cfg(test)]
 fn addr_stripe(addr: usize) -> &'static Mutex<Vec<Arc<AddrWaiter>>> {
-    &ADDR_WAITERS[((addr >> 2) ^ (addr >> 12)) & (ADDR_STRIPES - 1)]
+    &ADDR_WAITERS[addr_index(addr)]
 }
 
 unsafe fn read_addr_pair(
@@ -491,14 +536,18 @@ pub extern "system" fn WaitOnAddress(
     let deadline =
         (ms != INFINITE).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
     let addr = address as usize;
+    let idx = addr_index(addr);
     let waiter = {
-        let mut stripe = super::lock(addr_stripe(addr));
+        let mut stripe = super::lock(&ADDR_WAITERS[idx]);
+        ADDR_COUNTS[idx].fetch_add(1, Ordering::SeqCst);
         // SAFETY: `address` and `compare` are non-null and `size` is 1, 2, 4, or 8.
         let (cur, exp) = unsafe { read_addr_pair(address, compare, size) }.unwrap();
         if cur != exp {
+            ADDR_COUNTS[idx].fetch_sub(1, Ordering::Release);
             return 1;
         }
         if ms == 0 {
+            ADDR_COUNTS[idx].fetch_sub(1, Ordering::Release);
             drop(stripe);
             set_error(ERROR_TIMEOUT);
             return 0;
@@ -523,11 +572,14 @@ pub extern "system" fn WaitOnAddress(
     if waiter.woken.load(Ordering::Acquire) != 0 {
         return 1;
     }
-    let mut stripe = super::lock(addr_stripe(addr));
+    let mut stripe = super::lock(&ADDR_WAITERS[idx]);
     if waiter.woken.load(Ordering::Acquire) != 0 {
         return 1;
     }
-    stripe.retain(|w| !Arc::ptr_eq(w, &waiter));
+    if let Some(pos) = stripe.iter().position(|w| Arc::ptr_eq(w, &waiter)) {
+        stripe.remove(pos);
+        ADDR_COUNTS[idx].fetch_sub(1, Ordering::Release);
+    }
     drop(stripe);
     set_error(ERROR_TIMEOUT);
     0
@@ -538,10 +590,15 @@ pub extern "system" fn WakeByAddressSingle(address: *mut c_void) {
         return;
     }
     let addr = address as usize;
+    let idx = addr_index(addr);
+    if ADDR_COUNTS[idx].load(Ordering::SeqCst) == 0 {
+        return;
+    }
     let woken = {
-        let mut stripe = super::lock(addr_stripe(addr));
+        let mut stripe = super::lock(&ADDR_WAITERS[idx]);
         stripe.iter().position(|w| w.addr == addr).map(|i| {
             let w = stripe.remove(i);
+            ADDR_COUNTS[idx].fetch_sub(1, Ordering::Release);
             w.woken.store(1, Ordering::Release);
             w
         })
@@ -556,9 +613,13 @@ pub extern "system" fn WakeByAddressAll(address: *mut c_void) {
         return;
     }
     let addr = address as usize;
+    let idx = addr_index(addr);
+    if ADDR_COUNTS[idx].load(Ordering::SeqCst) == 0 {
+        return;
+    }
     let mut woken = Vec::new();
     {
-        let mut stripe = super::lock(addr_stripe(addr));
+        let mut stripe = super::lock(&ADDR_WAITERS[idx]);
         let mut i = 0;
         while i < stripe.len() {
             if stripe[i].addr == addr {
@@ -568,6 +629,9 @@ pub extern "system" fn WakeByAddressAll(address: *mut c_void) {
             } else {
                 i += 1;
             }
+        }
+        if !woken.is_empty() {
+            ADDR_COUNTS[idx].fetch_sub(woken.len(), Ordering::Release);
         }
     }
     for w in woken {
@@ -831,5 +895,75 @@ mod tests {
         for h in [h_a1, h_a2, h_a3, h_b] {
             h.join().unwrap();
         }
+        assert_eq!(ADDR_COUNTS[addr_index(a_addr)].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn condition_variable_skips_wake_when_idle_and_wakes_active_waiters_under_stress() {
+        let mut cs_buf = [0u64; 5];
+        let mut cv_buf = 0u64;
+        let cs = cs_buf.as_mut_ptr().cast::<u8>();
+        let cv = (&raw mut cv_buf).cast::<c_void>();
+        assert_eq!(InitializeCriticalSectionAndSpinCount(cs, 64), 1);
+        assert_eq!(SetCriticalSectionSpinCount(cs, 128), 64);
+        InitializeConditionVariable(cv);
+        assert_eq!(condition_waiters(cv).load(Ordering::Acquire), 0);
+
+        // Zero-waiter wake is a safe lock-free counter bump.
+        WakeConditionVariable(cv);
+        WakeAllConditionVariable(cv);
+        assert_eq!(condition_waiters(cv).load(Ordering::Acquire), 0);
+
+        let shared = Arc::new((AtomicU32::new(0), cs_buf[0]));
+        let mut cs_box = Box::new([0u64; 5]);
+        let cs_ptr = cs_box.as_mut_ptr().cast::<u8>();
+        let mut cv_box = Box::new(0u64);
+        let cv_ptr = (&raw mut *cv_box).cast::<c_void>();
+        InitializeCriticalSectionAndSpinCount(cs_ptr, 128);
+        InitializeConditionVariable(cv_ptr);
+        let cs_addr = cs_ptr as usize;
+        let cv_addr = cv_ptr as usize;
+        let state = Arc::new((AtomicU32::new(0), shared.0.load(Ordering::Relaxed)));
+        let state_w = Arc::clone(&state);
+        let h = std::thread::spawn(move || {
+            let cs = cs_addr as *mut u8;
+            let cv = cv_addr as *mut c_void;
+            EnterCriticalSection(cs);
+            while state_w.0.load(Ordering::Acquire) < 200 {
+                if state_w.0.load(Ordering::Acquire).is_multiple_of(2) {
+                    state_w.0.fetch_add(1, Ordering::Release);
+                    WakeConditionVariable(cv);
+                } else {
+                    assert_eq!(SleepConditionVariableCS(cv, cs, 5_000), 1);
+                }
+            }
+            LeaveCriticalSection(cs);
+        });
+        EnterCriticalSection(cs_ptr);
+        while state.0.load(Ordering::Acquire) < 200 {
+            if !state.0.load(Ordering::Acquire).is_multiple_of(2) {
+                state.0.fetch_add(1, Ordering::Release);
+                WakeAllConditionVariable(cv_ptr);
+            } else {
+                assert_eq!(SleepConditionVariableCS(cv_ptr, cs_ptr, 5_000), 1);
+            }
+        }
+        LeaveCriticalSection(cs_ptr);
+        h.join().unwrap();
+        assert_eq!(condition_waiters(cv_ptr).load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn wait_on_address_zero_waiter_fast_path_and_timeout_clean_counts() {
+        let val = AtomicU32::new(7);
+        let addr = (&raw const val) as *const c_void;
+        let idx = addr_index(addr as usize);
+        let before = ADDR_COUNTS[idx].load(Ordering::Acquire);
+        // Zero waiters on stripe: safe fast return.
+        WakeByAddressSingle(addr.cast_mut());
+        WakeByAddressAll(addr.cast_mut());
+        let expected = 7u32;
+        assert_eq!(WaitOnAddress(addr, (&raw const expected).cast(), 4, 5), 0);
+        assert_eq!(ADDR_COUNTS[idx].load(Ordering::Acquire), before);
     }
 }

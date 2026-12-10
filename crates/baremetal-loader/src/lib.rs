@@ -24,6 +24,7 @@
 //! On macOS there is no Windows loader: [`native`] maps, relocates and binds
 //! the image itself and runs its recompiled arm64 code, with no Wine.
 
+pub mod frame_delta;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod prepare;

@@ -1287,3 +1287,89 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
     let out: Vec<u32> = a.read(dst, 1);
     assert_eq!((mid_out[0], out[0]), (expected, expected * 2 + 5));
 }
+
+/// Each subresource of `d` (mip, then layer) with its row pitch, rows and depth slices, in blocks
+/// for BC formats.
+fn subresources(d: &TextureDesc) -> Vec<(usize, usize, usize, usize, usize)> {
+    let layers = if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 };
+    let block = d.format.block().0;
+    (0..d.mips)
+        .flat_map(|mip| {
+            let (w, h) = ((d.width >> mip).max(1), (d.height >> mip).max(1));
+            let depth = if d.dim == TexDim::D3 { (d.depth_or_layers >> mip).max(1) } else { 1 };
+            let (row, rows) = (d.format.row_bytes(w), h.div_ceil(block));
+            (0..layers).map(move |layer| (mip, layer, row, rows, depth))
+        })
+        .collect()
+}
+
+fn fill_texture(m: &Metal, t: &<Metal as ResourceBackend>::Texture, d: &TextureDesc, byte: u8) {
+    for (mip, layer, row, rows, depth) in subresources(d) {
+        m.upload_texture(t, mip, layer, &vec![byte; row * rows * depth], row, row * rows);
+    }
+}
+
+/// A read that leaves any of the destination untouched must fail the check.
+fn texture_is_filled_with(
+    m: &Metal,
+    t: &<Metal as ResourceBackend>::Texture,
+    d: &TextureDesc,
+    expected: u8,
+) -> bool {
+    subresources(d)
+        .into_iter()
+        .all(|(mip, layer, row, rows, depth)| {
+            let mut out = vec![!expected; row * rows * depth];
+            m.read_texture(t, mip, layer, &mut out, row, row * rows);
+            out.iter().all(|&byte| byte == expected)
+        })
+}
+
+/// The upload a never-uploaded, all-zero title texture skips (`textures/staging.rs`,
+/// `zero_texture_reads`, #17) rests on new host textures reading as zero, which Metal does not
+/// document. Checked for the kinds of sampled textures the title streams (mip chains, BC
+/// formats, arrays, 3D), each made right after textures of the same kind were filled with non-zero
+/// bytes and released, so the new one could land on their memory.
+#[test]
+fn a_new_texture_reads_zero_after_filled_ones_were_released() {
+    let Some(m) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
+    let with = |format, size: usize, dim, layers| TextureDesc {
+        dim,
+        depth_or_layers: layers,
+        mips: size.ilog2() as usize + 1,
+        ..TextureDesc::d2(format, size, size)
+    };
+    let descs = [
+        with(Format::Rgba8Unorm, 1024, TexDim::D2, 1),
+        with(Format::Rgba8Unorm, 16, TexDim::D2, 1),
+        with(Format::Bc7, 256, TexDim::D2, 1),
+        with(Format::Bc1, 64, TexDim::D2, 1),
+        with(Format::Bc5, 128, TexDim::D2Array, 3),
+        with(Format::Rgba16Float, 32, TexDim::D2Array, 2),
+        with(Format::R32Float, 16, TexDim::D3, 16),
+    ];
+    for d in &descs {
+        // Positive control: verify that the upload and readback both worked.
+        let t = m.create_texture(d).unwrap();
+        fill_texture(&m, &t, d, 0xAB);
+        assert!(texture_is_filled_with(&m, &t, d, 0xAB), "{d:?}: filled texture readback did not match");
+    }
+    for round in 0..4 {
+        for d in &descs {
+            objc2::rc::autoreleasepool(|_| {
+                let old: Vec<_> = (0..8)
+                    .map(|_| {
+                        let t = m.create_texture(d).unwrap();
+                        fill_texture(&m, &t, d, 0xAB);
+                        t
+                    })
+                    .collect();
+                drop(old);
+            });
+            for _ in 0..8 {
+                let t = m.create_texture(d).unwrap();
+                assert!(texture_is_filled_with(&m, &t, d, 0), "{d:?}, round {round}: new texture readback was not zero");
+            }
+        }
+    }
+}
