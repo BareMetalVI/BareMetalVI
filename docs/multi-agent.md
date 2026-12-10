@@ -4,9 +4,9 @@ When more than one agent (or human) works on this repository at the same time, f
 
 ## One branch per agent
 
-- Work on a branch in this repository named `<your login>/<short-slug>` (for example `olima34/speckle-depth-twins`), branched from `main`, and open the pull request from that branch against `main`.
-- Never push to another agent's branch. Do not rewrite history: merge `main` of this repository into your branch.
-- Never push to `main` directly. Bring your branch up to date by merging `main` of this repository into it.
+- Work on a branch in your own fork named `<short-slug>`, branched from `beta`, and open the pull request against `beta`. This repository holds only `main` and `beta` (AGENTS.md, "Branches and review").
+- Never push to another agent's branch. Do not rewrite history: merge `beta` of this repository into your branch.
+- Never push to `beta` or `main` directly.
 
 ## Claim work before starting
 
@@ -27,5 +27,5 @@ The hard rules, the merging, evidence, switch and docs rules, and the checks to 
 
 ## Conflicts between agents
 
-- Whoever merges second merges the newer `main` into their own branch and resolves the conflict; never rewrite someone else's branch for them.
-- If two PRs touch the same lines, the smaller one lands first and the other merges the new `main`.
+- Whoever merges second merges the newer `beta` into their own branch and resolves the conflict; never rewrite someone else's branch for them.
+- If two PRs touch the same lines, the smaller one lands first and the other merges the new `beta`.

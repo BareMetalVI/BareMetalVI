@@ -15,6 +15,9 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 > [!IMPORTANT]
 > No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
 
+> [!NOTE]
+> **Development is open to everyone again (2026-12-10).** The code freeze is over: `main` now carries the core team's stable build, and pull requests are welcome. Every pull request goes to `beta` first. Read [How we work](#how-we-work) before you start. The one open issue is the roadmap, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023), and its top priority is the CPU bottleneck.
+
 ## Where we are
 
 The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
@@ -81,7 +84,7 @@ Measured on an M5 Max, native arm64, headless, with the reference command from s
 
 ### What is broken
 
-The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
+The work is planned in the roadmap issue, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023). The top of the list:
 
 1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles; character hair and missing bodies; objects textured in one run and black in the next.
 2. **Frame rate** in the world (#86).
@@ -200,7 +203,28 @@ For testing the separate mouse device, set `BAREMETAL_MOUSE=1`. In this mode, F1
 
 ## How we work
 
-Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
+Development is open to everyone. Start from the roadmap, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023): comment there with the item you want and a maintainer assigns it to you. Don't start on an item someone else holds.
+
+**Two branches, `beta` first.** The repository holds only two branches, and nobody can create another one here.
+
+- **`beta`**: every pull request targets `beta`, from a branch in your own fork. Experimental fixes land here first and are tested together.
+- **`main`**: tested code only. It moves only when a maintainer promotes a tested `beta` through a pull request. A pull request against `main` is closed.
+
+**What a pull request needs to merge into `beta`.** GitHub enforces the first four:
+
+1. CI is green (`Format, policy and scripts` and `Unit tests (no GPU, no converter)`), and your branch is up to date with `beta`.
+2. A code owner approved it after your last push. Pushing again dismisses the approval.
+3. Every review thread is resolved.
+4. It is squash-merged, so it lands as one commit.
+5. It covers one issue and changes at most 400 non-test lines.
+6. New behaviour sits behind a switch that is off by default until it is measured.
+7. The evidence block is filled in. For a speed change, that means `tools/macos/bench.sh` on the house scene, 3 runs before and 3 after, interleaved, with the median, the p95 and the phase lines that moved, plus a counter or trace line that shows your path ran. The gain has to beat the run-to-run spread.
+8. Picture changes are described in words. No screenshots, dumps or files from the title.
+9. You read your own diff. If an agent wrote the code, you answer for every line, and the pull request lists the commands that were run with the tail of each output.
+
+A maintainer closes without review a pull request that misses any of these. If a merge breaks `beta`, it is reverted first and fixed afterwards. Promoting `beta` to `main` needs two approvals, one of them from a code owner.
+
+The full rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
 
 ## Licence and credits
 

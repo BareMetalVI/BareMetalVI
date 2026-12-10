@@ -35,7 +35,7 @@ cargo xtask policy
 
 ### Merging
 
-1. The gate is local: on top of current `main` the change builds, its tests pass (GPU suite no worse than `main`), and `cargo xtask policy` and `cargo xtask switches` are clean; default-on behaviour also needs an in-game check. Put the commands and results in the PR. GitHub CI is advisory: if it is red, cancelled or slow, comment `CI bypass request` on the PR and tag the maintainer (@bulbulogludemir); a maintainer then merges after checking the local results.
+1. Pull requests target `beta`; `main` takes only tested promotions from `beta`. The full review rules are in AGENTS.md, "Branches and review". On top of current `beta` the change builds, its tests pass (GPU suite no worse than `beta`), and `cargo xtask policy` and `cargo xtask switches` are clean; default-on behaviour also needs an in-game check. Put the commands and results in the PR. CI is required: a pull request with red CI is not reviewed.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
 4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
@@ -83,7 +83,7 @@ Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/s
 Tasks are the issues of this repository, and each has one assignee.
 
 1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). Never start work on an issue assigned to someone else. No issue for it yet? Open one, with what is wrong and what you plan to do.
-2. **Open a draft pull request early**, from a branch off `main` named `<your login>/<short-slug>` and against `main`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included. Collaborators push branches here; everyone else uses a fork. Never push to `main` directly, and never push to someone else's branch.
+2. **Open a draft pull request early**, from a branch in your fork off `beta` and against `beta`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included. This repository holds only `main` and `beta`, so everyone uses a fork. Never push to someone else's branch.
 3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
 One issue is one task. If an issue covers several pieces of work (a tracker), say which piece you are taking, or open a smaller issue for it.

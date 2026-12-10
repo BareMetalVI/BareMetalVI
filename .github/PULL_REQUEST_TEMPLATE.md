@@ -1,6 +1,6 @@
 ## What this changes
 
-<!-- One issue per pull request, against `main`, at most 400 changed non-test lines. -->
+<!-- One issue per pull request, against `beta` (never `main`), at most 400 changed non-test lines. -->
 
 Refs #<issue>
 
