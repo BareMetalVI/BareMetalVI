@@ -5979,3 +5979,97 @@ fn untouched_buffer_mirror_cache_survives_unrelated_pool_bump_and_evicts_when_to
         "touched buffer entry must be evicted from mirror_cache when its page changes"
     );
 }
+
+#[test]
+fn intrusive_freelist_slots_bypass_pending_mirror_and_re_clear_on_free() {
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 8];
+    // Initialize intrusive freelist across all 8 slots: slot[i].dword[0] = i + 1, tail = u32::MAX.
+    for i in 0..8 {
+        records[i][0] = if i + 1 < 8 { (i + 1) as u32 } else { u32::MAX };
+    }
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, 8)], ..Binding::default() };
+
+    // Initial scan: all 8 intrusive freelist slots have no live stamp -> zero backend writes,
+    // zero `pending_mirror` entries. Direct `mirror()` on freelist slots also returns Ok(false)
+    // without touching the backend.
+    assert_eq!(h.mirror(start), Ok(false));
+    assert_eq!(h.mirror(start + 7 * 32), Ok(false));
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(h.backend.writes.get(), 0, "fresh freelist slots must not trigger backend writes");
+    assert!(
+        heap.pending_mirror.borrow().is_empty(),
+        "fresh freelist slots must not populate pending_mirror"
+    );
+
+    // Allocate slot 2 with a real texture SRV -> mirrors cleanly and sets a live stamp.
+    let tex_key = 0xBEEF_0002usize;
+    let tex = h
+        .backend
+        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8))
+        .unwrap();
+    h.register_texture(tex_key, &Rc::new(tex));
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), tex_key as crate::object::This, &srv, start + 2 * 32);
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(heap.mirrored.borrow().contains_key(&2));
+    assert!(heap.heap.borrow().contains_key(&2));
+
+    // Free slot 2 by overwriting dword[0] with the previous freelist head (leaving stale dwords 1..3).
+    records[2][0] = 3;
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(!heap.mirrored.borrow().contains_key(&2), "freed slot must drop its live stamp");
+    assert!(!heap.pending_mirror.borrow().contains_key(&2), "freed freelist slot must not enter pending_mirror");
+
+    // Mutating the free slot's next_free pointer later does zero work.
+    let writes_after_free = h.backend.writes.get();
+    // SAFETY: `records` is live for the duration of this test.
+    unsafe { std::ptr::write_volatile(&mut records[2][0], 5) };
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(h.backend.writes.get(), writes_after_free);
+    assert!(heap.pending_mirror.borrow().is_empty());
+    crate::descriptor::forget(tex_key);
+}
+
+#[test]
+fn memory_table_ring_absorbs_streaming_burst_without_evicting_inflight_slots() {
+    let mut h = NativeHost::new(Recording::default());
+    h.memory_table_fast = super::super::command_verify::PrepMode::On;
+    let heap = h.host_heap().unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * 1024 * 1024, memory_entry: None };
+    let base = 0x7000_0000usize;
+    h.memory.mapped(base, 65536, &pool, 0);
+    let _first = h.memory_table(&heap).unwrap();
+    let initial_bufs = h.backend.host_buffers.get();
+
+    // Burst 8 consecutive in-flight generation bumps (no GPU completions yet): the expanded
+    // ring keeps all 8 slots without prematurely evicting at 6, and once GPU catches up all
+    // subsequent remaps reuse existing ring slots with zero new allocations.
+    let mut held = Vec::new();
+    for step in 1usize..=8 {
+        h.submissions.set(step as u64);
+        h.backend.work.set(Some((step as u64, 0)));
+        h.memory.mapped(base + step * 65536, 65536, &pool, step * 65536);
+        held.push(h.memory_table(&heap).unwrap());
+    }
+    held.clear();
+    let after_burst = h.backend.host_buffers.get();
+    assert!(after_burst >= initial_bufs + 8);
+
+    // GPU finishes all 8 submissions; 10 more remaps must reuse existing slots with 0 new buffers.
+    for step in 9usize..=18 {
+        h.submissions.set(step as u64);
+        h.backend.work.set(Some((step as u64, step as u64 - 1)));
+        h.memory.mapped(base + step * 65536, 65536, &pool, (step * 65536) % pool.len);
+        let _t = h.memory_table(&heap).unwrap();
+    }
+    assert_eq!(
+        h.backend.host_buffers.get(),
+        after_burst,
+        "expanded ring must reuse warmed slots with zero new allocations"
+    );
+}

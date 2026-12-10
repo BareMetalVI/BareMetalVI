@@ -349,8 +349,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
                     let previous = mirrored.remove(&index);
-                    let prev_pending = pending.insert(index, (record, memory, epoch));
-                    has_pending = true;
+                    let prev_pending = if record != [0; 12]
+                        && super::is_freelist_slot(&record, heap.count)
+                    {
+                        let old = pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                        old
+                    } else {
+                        has_pending = true;
+                        pending.insert(index, (record, memory, epoch))
+                    };
                     if live_views != 0
                         && !previous.as_ref().is_some_and(|s| s.quick_buffer)
                         && take_slot_view_bit(&mut slot_views, index)

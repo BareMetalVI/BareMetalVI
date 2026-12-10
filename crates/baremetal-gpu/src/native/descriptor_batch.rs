@@ -346,7 +346,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         };
         if !mirrored {
-            heap.pending_mirror.borrow_mut().insert(index, state);
+            if record != [0; 12] && super::is_freelist_slot(&record, heap.count) {
+                heap.pending_mirror.borrow_mut().remove(&index);
+            } else {
+                heap.pending_mirror.borrow_mut().insert(index, state);
+            }
         }
         #[cfg(target_os = "macos")]
         if self.trace_mirrors {

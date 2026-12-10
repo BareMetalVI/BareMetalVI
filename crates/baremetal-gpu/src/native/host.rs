@@ -901,6 +901,17 @@ pub(crate) fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
+/// Intrusive freelist slot in a descriptor heap: the title writes the next free index
+/// (`< heap_count`) or end-of-list sentinel (`u32::MAX`) into dword 0 of unused slots.
+/// Because `VIEW_TAG` (`0x4549_5656`) is never a valid slot index, these slots never carry a
+/// live view record and need no Metal descriptor update or `pending_mirror` entry once no live
+/// stamp exists at the slot.
+#[inline(always)]
+pub(super) fn is_freelist_slot(record: &[u8; 12], heap_count: usize) -> bool {
+    let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+    tag == u32::MAX || (tag as usize) < heap_count
+}
+
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3351,10 +3362,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let direct_guest = crate::descriptor::is_direct_guest_record(&record);
         #[cfg(not(target_os = "macos"))]
         let direct_guest = false;
-        if !direct_guest && self.mirror_current(&heap, index, record, memory, epoch) {
-            #[cfg(target_os = "macos")]
-            if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
-            return Ok(true);
+        if !direct_guest {
+            if self.mirror_current(&heap, index, record, memory, epoch) {
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
+                return Ok(true);
+            }
+            if (record == [0; 12] || is_freelist_slot(&record, heap.count))
+                && !heap.mirrored.borrow().contains_key(&index)
+            {
+                return Ok(false);
+            }
         }
         if self.quick_mirrors(&heap) {
             let quick = {
@@ -3491,7 +3509,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         GuestClaim::Cpu => {}
                     }
                 }
-                if self.mirror_current(heap, *index, record, memory, epoch) {
+                if self.mirror_current(heap, *index, record, memory, epoch)
+                    || ((record == [0; 12] || is_freelist_slot(&record, heap.count))
+                        && !heap.mirrored.borrow().contains_key(index))
+                {
                     if self.trace_mirrors {
                         frame_time::count(Metric::MirrorSame, 1);
                     }
@@ -3761,7 +3782,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         same_record(&stamp.record, &record)
                             && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                     }
-                    None => same_record(&record, &[0; 12]),
+                    None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
                 }
             };
             if current {
@@ -3974,7 +3995,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     dependencies.resources,
                                 )
                         }
-                        None => same_record(&record, &[0; 12]),
+                        None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
                     }
                 };
                 if current {
@@ -4913,9 +4934,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Ok(false) => {
                         if trace { causes.put_off += 1; }
-                        h.pending_mirror
-                            .borrow_mut()
-                            .insert(index, (record, pool_gen, res_gen));
+                        if record != [0; 12] && is_freelist_slot(&record, h.count) {
+                            h.pending_mirror.borrow_mut().remove(&index);
+                        } else {
+                            h.pending_mirror
+                                .borrow_mut()
+                                .insert(index, (record, pool_gen, res_gen));
+                        }
                     }
                     Err(e) => {
                         if trace { causes.failed += 1; }
@@ -4988,7 +5013,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .borrow()
                         .get(&index)
                         .is_some_and(|(prev, _, _)| same_record(prev, &record));
-                if (record == [0; 12] && !has_stamp)
+                if ((record == [0; 12] || is_freelist_slot(&record, h.count)) && !has_stamp)
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || non_view_pending
                     || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
@@ -5462,7 +5487,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let need_bytes = pt.cache.words().len() * 4;
             let now = self.submissions.get();
-            let max_bytes = need_bytes.max(65536).saturating_mul(2);
+            let align = if need_bytes >= 262_144 { 262_144 } else { 65536 };
+            let max_bytes = need_bytes.max(align).saturating_mul(2);
             let current = pt.current;
             let idle_slot = pt.ring.iter().enumerate().position(|(idx, slot)| {
                 current != Some(idx)
@@ -5502,9 +5528,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::fast_trace::memory_table_built(true);
                 idx
             } else {
-                // Allocate with modest headroom so adding one 32 KiB L2 block does not force
-                // immediate reallocation on subsequent frames.
-                let alloc_bytes = need_bytes.next_multiple_of(65536);
+                // Allocate with modest headroom (256 KiB once large) so streaming bursts adding
+                // L2 blocks do not force immediate reallocation on subsequent frames.
+                let alloc_bytes = need_bytes.next_multiple_of(align);
                 let pages = Rc::new(Pages::new(&self.backend, alloc_bytes)?);
                 pages.write(pt.cache.words());
                 let new_slot = TableSlot {
@@ -5513,8 +5539,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     work_mark,
                     pending_runs: Some(Vec::new()),
                 };
-                // Replace an idle undersized/oversized slot if the ring already has >= 3 slots.
-                let replace_idx = (pt.ring.len() >= 3)
+                // Replace an idle undersized/oversized slot if the ring already has >= 6 slots.
+                let replace_idx = (pt.ring.len() >= 6)
                     .then(|| {
                         pt.ring.iter().enumerate().position(|(idx, slot)| {
                             current != Some(idx)
@@ -5533,7 +5559,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Bound ring capacity so bursts of in-flight remaps cannot accumulate
                     // retired wrappers indefinitely; the backend's buffer Rc still owns any
                     // in-flight allocation.
-                    if pt.ring.len() >= 6
+                    if pt.ring.len() >= 10
                         && let Some(evict) = (0..pt.ring.len()).find(|&i| current != Some(i))
                     {
                         pt.ring.remove(evict);
