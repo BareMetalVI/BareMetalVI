@@ -57,6 +57,13 @@ impl crate::dense::StickyAlive for DenseAlloc {
         self.alive.is_alive()
     }
 }
+
+impl crate::dense::ViewKey for TextureObject {
+    #[inline]
+    fn view_key(&self) -> usize {
+        (ProtocolObject::from_ref(&**self) as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize
+    }
+}
 type HeapRef = (Res, Option<TextureObject>, crate::metal::Alive);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
@@ -1761,14 +1768,11 @@ impl Metal {
             let mut dense = dense.borrow_mut();
             let read_only = keep.is_some() && !can_write;
             let new_view = keep.and_then(|r| r.1.as_ref());
+            let new_view_key = new_view.map(crate::dense::ViewKey::view_key);
             let Some((change, ro_changed, view_changed)) = dense.write_entry_fused(
                 index,
                 new_id,
-                |old_view| match (old_view, new_view) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
-                    _ => false,
-                },
+                new_view_key,
                 // SAFETY: all three words belong to the checked slot inside coherent shared memory.
                 || unsafe { slot_ptr.read() } == words,
                 || {
@@ -1781,7 +1785,7 @@ impl Metal {
                     let r = keep.expect("key present");
                     DenseAlloc { res: r.0.clone(), alive: r.2.clone() }
                 },
-                || new_view.cloned(),
+                || new_view.expect("view key present").clone(),
                 read_only,
             ) else {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
@@ -1794,6 +1798,7 @@ impl Metal {
                 && !change.was_committed
                 && !change.retired_dead
             {
+                heap.typed_views.set(dense.typed());
                 drop(dense);
                 if ro_changed { heap.slices_dirty.set(true); }
                 return;
@@ -8942,7 +8947,9 @@ mod heap_set_tests {
             assert_eq!((dense.named_entries(), dense.named_allocations()), (maps.named_entries(), maps.named_allocations()));
             assert_eq!(dense.typed_views.get(), maps.typed_views.get());
             assert_eq!(dense.dirty.get(), maps.dirty.get(), "write {n}");
-            assert_eq!(dense.views_dirty.get(), maps.views_dirty.get(), "write {n}");
+            // Interned views only mark `views_dirty` when a view's last slot clears, whereas
+            // the legacy reference map retires every overwritten slot's view clone.
+            assert!(!dense.views_dirty.get() || maps.views_dirty.get(), "write {n}");
             assert_eq!(dense.set_commits.get(), maps.set_commits.get(), "write {n}");
             if n % 13 == 0 {
                 let calls = heaps.each_ref().map(|heap| {
@@ -9253,17 +9260,31 @@ mod heap_set_tests {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
         if heap.set.is_none() { return }
-        let (buffer, ptr) = m.host_buffer(65536).unwrap();
+        let (buffer, ptr) = m.host_buffer((RETIRED_OBJECTS + 2) * 16).unwrap();
         let commits = heap.set_commits.get();
         let calls = set_calls(&m);
-        for _ in 0..RETIRED_OBJECTS {
-            m.write_typed_buffer(&heap, 0, &buffer, ptr, 1024, Format::Rgba32Uint, true);
+        // Repeatedly retiring the same cached view stays interned at 1 retired view.
+        for _ in 0..4 {
+            m.write_typed_buffer(&heap, 0, &buffer, ptr, 16, Format::Rgba32Uint, true);
+            m.clear_entry(&heap, 0);
+        }
+        assert_eq!(heap.pending_retired(), (1, 1));
+        for i in 1..RETIRED_OBJECTS {
+            m.write_typed_buffer(&heap, 0, &buffer, ptr, ((i + 1) * 16) as u32, Format::Rgba32Uint, true);
             m.clear_entry(&heap, 0);
         }
         assert_eq!(heap.pending_retired(), (1, RETIRED_OBJECTS));
         assert!(heap.dirty.get());
-        // Pushing one more retired view flushes views directly without calling commit_set().
-        m.write_typed_buffer(&heap, 0, &buffer, ptr, 1024, Format::Rgba32Uint, true);
+        // Pushing one more distinct retired view flushes views directly without calling commit_set().
+        m.write_typed_buffer(
+            &heap,
+            0,
+            &buffer,
+            ptr,
+            ((RETIRED_OBJECTS + 1) * 16) as u32,
+            Format::Rgba32Uint,
+            true,
+        );
         m.clear_entry(&heap, 0);
         assert_eq!(heap.pending_retired().1, 0, "retired views flushed at RETIRED_OBJECTS bound");
         assert!(heap.dirty.get(), "view flush stays decoupled from mid-frame commit_set");

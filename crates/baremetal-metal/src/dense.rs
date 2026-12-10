@@ -35,11 +35,62 @@ fn direct_slot(key: usize) -> usize {
     ((key as u64).wrapping_mul(DIRECT_FIB_MULT) >> 56) as usize
 }
 
-struct Slot<V> {
+const VIEW_RO_BIT: u32 = 1 << 31;
+const VIEW_ID_MASK: u32 = !VIEW_RO_BIT;
+
+#[derive(Clone, Copy)]
+struct Slot {
     /// Index into `allocations`; 0 names nothing.
     allocation: u32,
-    read_only: bool,
-    view: Option<V>,
+    /// Low 31 bits: index into `view_entries` (0 = no view). Bit 31: `read_only`.
+    view_and_ro: u32,
+}
+
+impl Slot {
+    const EMPTY: Self = Self { allocation: 0, view_and_ro: 0 };
+
+    #[inline(always)]
+    fn view_id(self) -> u32 {
+        self.view_and_ro & VIEW_ID_MASK
+    }
+
+    #[inline(always)]
+    fn read_only(self) -> bool {
+        (self.view_and_ro & VIEW_RO_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn set_view_and_ro(&mut self, view_id: u32, read_only: bool) {
+        debug_assert!(view_id <= VIEW_ID_MASK);
+        self.view_and_ro = view_id | if read_only { VIEW_RO_BIT } else { 0 };
+    }
+
+    #[inline(always)]
+    fn set_read_only(&mut self, read_only: bool) -> bool {
+        let next = if read_only { self.view_and_ro | VIEW_RO_BIT } else { self.view_and_ro & VIEW_ID_MASK };
+        let changed = next != self.view_and_ro;
+        self.view_and_ro = next;
+        changed
+    }
+}
+
+struct ViewEntry<V> {
+    key: usize,
+    view: V,
+    count: usize,
+    retired_queued: bool,
+}
+
+/// Stable pointer identity of a view object interned by [`Dense`].
+pub(crate) trait ViewKey {
+    fn view_key(&self) -> usize;
+}
+
+impl<T> ViewKey for std::rc::Rc<T> {
+    #[inline]
+    fn view_key(&self) -> usize {
+        std::rc::Rc::as_ptr(self) as usize
+    }
 }
 
 struct Allocation<R> {
@@ -83,13 +134,21 @@ pub(crate) struct Change {
 }
 
 pub(crate) struct Dense<R, V> {
-    pages: Vec<Option<Box<[Slot<V>]>>>,
+    pages: Vec<Option<Box<[Slot]>>>,
     len: usize,
     /// Slot 0 is never used: id 0 means "names nothing".
     allocations: Vec<Option<Allocation<R>>>,
     free: Vec<u32>,
     ids: HashMap<usize, u32>,
     direct: Box<[(u64, u32); DIRECT_SLOTS]>,
+    /// Slot 0 is never used: id 0 means "no view". Interning views eliminates redundant retain/release
+    /// churn when ring-heap slots cycle through the same hot typed-buffer and texture views.
+    view_entries: Vec<Option<ViewEntry<V>>>,
+    view_free: Vec<u32>,
+    view_ids: HashMap<usize, u32>,
+    view_direct: Box<[(u64, u32); DIRECT_SLOTS]>,
+    retired_view_ids: Vec<u32>,
+    retired_views_count: usize,
     entries: usize,
     typed: usize,
     /// Allocations with entries (the old `alloc_counts.len()`).
@@ -104,8 +163,6 @@ pub(crate) struct Dense<R, V> {
     sticky_ids: Vec<u32>,
     /// Allocation ids confirmed non-resident by reconciliation, waiting for [`Self::finish_commit`].
     retired_ids: Vec<u32>,
-    /// Views of overwritten or cleared entries waiting for a commit, owned until [`Self::finish_commit`].
-    views: Vec<V>,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
     keep_retired: bool,
@@ -128,6 +185,12 @@ impl<R, V> Dense<R, V> {
             free: Vec::new(),
             ids: HashMap::default(),
             direct: Box::new([(0, 0); DIRECT_SLOTS]),
+            view_entries: vec![None],
+            view_free: Vec::new(),
+            view_ids: HashMap::default(),
+            view_direct: Box::new([(0, 0); DIRECT_SLOTS]),
+            retired_view_ids: Vec::new(),
+            retired_views_count: 0,
             entries: 0,
             typed: 0,
             live: 0,
@@ -136,13 +199,12 @@ impl<R, V> Dense<R, V> {
             dirty_ids: Vec::new(),
             sticky_ids: Vec::new(),
             retired_ids: Vec::new(),
-            views: Vec::new(),
             keep_retired,
         }
     }
 
     #[inline]
-    fn slot(&self, index: usize) -> Option<&Slot<V>> {
+    fn slot(&self, index: usize) -> Option<&Slot> {
         self.pages.get(index / PAGE)?.as_ref()?.get(index % PAGE)
     }
 
@@ -151,31 +213,28 @@ impl<R, V> Dense<R, V> {
     pub fn get(&self, index: usize) -> Option<(usize, &R, Option<&V>)> {
         let slot = self.slot(index)?;
         let a = self.allocations[slot.allocation as usize].as_ref()?;
-        Some((a.key, &a.resource, slot.view.as_ref()))
+        let view = self.view_entries[slot.view_id() as usize].as_ref().map(|v| &v.view);
+        Some((a.key, &a.resource, view))
     }
 
     /// Whether entry `index` names allocation `key` with no view: the raw-buffer rewrite.
     #[inline]
     pub fn is_raw(&self, index: usize, key: usize) -> bool {
         self.slot(index).is_some_and(|slot| {
-            slot.view.is_none()
-                && !slot.read_only
+            slot.view_and_ro == 0
                 && self.allocations[slot.allocation as usize].as_ref().is_some_and(|a| a.key == key)
         })
     }
 
     #[inline]
     pub fn is_read_only(&self, index: usize) -> bool {
-        self.slot(index).is_some_and(|slot| slot.read_only)
+        self.slot(index).is_some_and(|slot| slot.read_only())
     }
 
     #[inline]
     pub fn set_read_only(&mut self, index: usize, read_only: bool) -> bool {
         if let Some(page) = self.pages.get_mut(index / PAGE).and_then(|p| p.as_mut()) {
-            let slot = &mut page[index % PAGE];
-            let changed = slot.read_only != read_only;
-            slot.read_only = read_only;
-            changed
+            page[index % PAGE].set_read_only(read_only)
         } else {
             false
         }
@@ -184,10 +243,12 @@ impl<R, V> Dense<R, V> {
     /// Every entry that names an allocation, in index order.
     pub fn iter(&self) -> impl Iterator<Item = (usize, usize, &R, Option<&V>)> {
         let allocations = &self.allocations;
+        let views = &self.view_entries;
         self.pages.iter().enumerate().flat_map(move |(p, page)| {
             page.iter().flat_map(|slots| slots.iter().enumerate()).filter_map(move |(i, slot)| {
                 let a = allocations[slot.allocation as usize].as_ref()?;
-                Some((p * PAGE + i, a.key, &a.resource, slot.view.as_ref()))
+                let view = views[slot.view_id() as usize].as_ref().map(|v| &v.view);
+                Some((p * PAGE + i, a.key, &a.resource, view))
             })
         })
     }
@@ -205,7 +266,7 @@ impl<R, V> Dense<R, V> {
     pub fn retired(&self) -> usize { self.retired }
     pub fn sticky_retired(&self) -> usize { self.sticky_count }
     pub fn uncommitted_retired(&self) -> usize { self.retired.saturating_sub(self.sticky_count) }
-    pub fn retired_views(&self) -> usize { self.views.len() }
+    pub fn retired_views(&self) -> usize { self.retired_views_count }
 
     /// Whether any sticky-retired allocation (`committed && count == 0`) satisfies `pred`.
     pub fn has_sticky_matching(&self, mut pred: impl FnMut(usize, &R) -> bool) -> bool {
@@ -269,30 +330,121 @@ impl<R, V> Dense<R, V> {
         id
     }
 
+    #[inline]
+    fn view_id(&mut self, key: usize, make: impl FnOnce() -> V) -> u32 {
+        let slot = direct_slot(key);
+        // SAFETY: `slot < DIRECT_SLOTS` (256, top 8 bits of u64).
+        let (k, id) = unsafe { *self.view_direct.get_unchecked(slot) };
+        if id != 0 && k == key as u64 {
+            return id;
+        }
+        self.view_id_slow(key, slot, make)
+    }
+
+    #[cold]
+    fn view_id_slow(&mut self, key: usize, slot: usize, make: impl FnOnce() -> V) -> u32 {
+        let id = match self.view_ids.get(&key) {
+            Some(&id) => id,
+            None => {
+                let entry = Some(ViewEntry {
+                    key,
+                    view: make(),
+                    count: 0,
+                    retired_queued: false,
+                });
+                let id = match self.view_free.pop() {
+                    Some(id) => {
+                        self.view_entries[id as usize] = entry;
+                        id
+                    }
+                    None => {
+                        let id = u32::try_from(self.view_entries.len()).expect("view slab fits u32");
+                        assert!(id <= VIEW_ID_MASK, "view slab id overflow");
+                        self.view_entries.push(entry);
+                        id
+                    }
+                };
+                self.view_ids.insert(key, id);
+                self.retired_views_count += 1;
+                id
+            }
+        };
+        // SAFETY: `slot < DIRECT_SLOTS`.
+        unsafe { *self.view_direct.get_unchecked_mut(slot) = (key as u64, id) };
+        id
+    }
+
+    #[inline]
+    fn update_view_counts(&mut self, old_view_id: u32, new_view_id: u32) -> bool {
+        if old_view_id == new_view_id {
+            return false;
+        }
+        if new_view_id != 0 {
+            let v = self.view_entries[new_view_id as usize].as_mut().expect("named view");
+            if v.count == 0 {
+                self.retired_views_count -= 1;
+            }
+            v.count += 1;
+        }
+        let mut view_retired = false;
+        if old_view_id != 0 {
+            let v = self.view_entries[old_view_id as usize].as_mut().expect("counted view");
+            v.count -= 1;
+            if v.count == 0 {
+                self.retired_views_count += 1;
+                if self.keep_retired {
+                    view_retired = true;
+                    if !v.retired_queued {
+                        v.retired_queued = true;
+                        self.retired_view_ids.push(old_view_id);
+                    }
+                } else {
+                    drop(self.release_view(old_view_id));
+                }
+            }
+        }
+        self.typed = self.typed + usize::from(new_view_id != 0) - usize::from(old_view_id != 0);
+        view_retired
+    }
+
+    fn release_view(&mut self, id: u32) -> V {
+        let v = self.view_entries[id as usize].take().expect("retired view");
+        assert!(v.count == 0, "only an unreferenced view is released");
+        self.view_ids.remove(&v.key);
+        self.view_free.push(id);
+        self.retired_views_count -= 1;
+        let slot = direct_slot(v.key);
+        if self.view_direct[slot].1 == id {
+            self.view_direct[slot] = (0, 0);
+        }
+        v.view
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub fn set(&mut self, index: usize, key: Option<usize>, make: impl FnOnce() -> R, view: Option<V>) -> Change
     where
         R: StickyAlive,
+        V: ViewKey,
     {
         self.set_entry(index, key, make, view, false)
     }
 
     /// Combined check + update for `Metal::heap_entry_ref`: inspects `pages[index / PAGE][index % PAGE]`
     /// once instead of 2–3 times (`get` + `is_read_only` + `set_entry`). Returns `None` when the
-    /// slot already holds the exact `(key, view_ptr, words)` (no write performed); otherwise writes
-    /// `words` via `write_words` and returns `Some((change, ro_changed, view_changed))`.
+    /// slot already holds the exact `(key, view_key, words)` (no write performed); otherwise writes
+    /// `words` via `write_words` and returns `Some((change, ro_changed, view_retired))`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn write_entry_fused(
         &mut self,
         index: usize,
         key: Option<usize>,
-        same_view_fn: impl FnOnce(Option<&V>) -> bool,
+        view_key: Option<usize>,
         words_equal: impl FnOnce() -> bool,
         write_words: impl FnOnce(),
         make: impl FnOnce() -> R,
-        view: impl FnOnce() -> Option<V>,
+        make_view: impl FnOnce() -> V,
         read_only: bool,
     ) -> Option<(Change, bool, bool)>
     where
@@ -301,17 +453,18 @@ impl<R, V> Dense<R, V> {
         assert!(index < self.len, "descriptor index {index} out of {}", self.len);
         let page_idx = index / PAGE;
         let slot_idx = index % PAGE;
-        let (old_id, old_key, same_view, had_old_view, was_ro) =
+        let (old_id, old_key, old_view_id, old_view_key, was_ro) =
             if let Some(page) = self.pages[page_idx].as_deref() {
-                let s = &page[slot_idx];
+                let s = page[slot_idx];
                 let old_id = s.allocation;
                 let old_key = self.allocations[old_id as usize].as_ref().map(|a| a.key);
-                let sv = same_view_fn(s.view.as_ref());
-                (old_id, old_key, sv, s.view.is_some(), s.read_only)
+                let old_vid = s.view_id();
+                let old_vkey = self.view_entries[old_vid as usize].as_ref().map(|v| v.key);
+                (old_id, old_key, old_vid, old_vkey, s.read_only())
             } else {
-                let sv = same_view_fn(None);
-                (0, None, sv, false, false)
+                (0, None, 0, None, false)
             };
+        let same_view = old_view_key == view_key;
         if old_key == key && same_view && words_equal() {
             return None;
         }
@@ -319,25 +472,18 @@ impl<R, V> Dense<R, V> {
         let new_ro = key.is_some() && read_only;
         if old_key == key && same_view {
             let ro_changed = if let Some(page) = self.pages[page_idx].as_deref_mut() {
-                let s = &mut page[slot_idx];
-                let ch = s.read_only != new_ro;
-                s.read_only = new_ro;
-                ch
+                page[slot_idx].set_read_only(new_ro)
             } else {
                 false
             };
             return Some((Change::default(), ro_changed, false));
         }
-        let new_view = view();
-        let has_new_view = new_view.is_some();
         if self.pages[page_idx].is_none() {
-            if key.is_none() {
+            if key.is_none() && view_key.is_none() {
                 return Some((Change::default(), false, false));
             }
             let first = index - slot_idx;
-            let made: Box<[Slot<V>]> = (0..PAGE.min(self.len - first))
-                .map(|_| Slot { allocation: 0, read_only: false, view: None })
-                .collect();
+            let made: Box<[Slot]> = vec![Slot::EMPTY; PAGE.min(self.len - first)].into_boxed_slice();
             PAGES.fetch_add(1, Relaxed);
             PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
             self.pages[page_idx] = Some(made);
@@ -346,6 +492,11 @@ impl<R, V> Dense<R, V> {
             old_id
         } else {
             key.map_or(0, |k| self.id(k, make))
+        };
+        let new_view_id = if same_view {
+            old_view_id
+        } else {
+            view_key.map_or(0, |vk| self.view_id(vk, make_view))
         };
         let mut change = Change::default();
         if old_id != new_id {
@@ -390,20 +541,14 @@ impl<R, V> Dense<R, V> {
             }
             self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
         }
+        let view_retired = self.update_view_counts(old_view_id, new_view_id);
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
-        slot.read_only = new_id != 0 && read_only;
-        if had_old_view || has_new_view {
-            self.typed = self.typed + usize::from(has_new_view) - usize::from(had_old_view);
-            let old_view = std::mem::replace(&mut slot.view, new_view);
-            if self.keep_retired && let Some(old_view) = old_view {
-                self.views.push(old_view);
-            }
-        }
+        slot.set_view_and_ro(new_view_id, new_id != 0 && read_only);
         if change.retired && !self.keep_retired {
             drop(self.release(old_id));
         }
-        Some((change, was_ro != (new_id != 0 && read_only), had_old_view || has_new_view))
+        Some((change, was_ro != (new_id != 0 && read_only), view_retired))
     }
 
     /// Entry `index` now names allocation `key` (none: nothing) through `view`. `make` produces
@@ -420,22 +565,35 @@ impl<R, V> Dense<R, V> {
     ) -> Change
     where
         R: StickyAlive,
+        V: ViewKey,
     {
         assert!(index < self.len, "descriptor index {index} out of {}", self.len);
-        let page = &mut self.pages[index / PAGE];
-        if page.is_none() {
-            if key.is_none() { return Change::default(); }
-            let first = index - index % PAGE;
-            let made: Box<[Slot<V>]> = (0..PAGE.min(self.len - first))
-                .map(|_| Slot { allocation: 0, read_only: false, view: None })
-                .collect();
+        let page_idx = index / PAGE;
+        let slot_idx = index % PAGE;
+        if self.pages[page_idx].is_none() {
+            if key.is_none() && view.is_none() { return Change::default(); }
+            let first = index - slot_idx;
+            let made: Box<[Slot]> = vec![Slot::EMPTY; PAGE.min(self.len - first)].into_boxed_slice();
             PAGES.fetch_add(1, Relaxed);
             PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
-            *page = Some(made);
+            self.pages[page_idx] = Some(made);
         }
-        let old_id = page.as_ref().expect("made")[index % PAGE].allocation;
+        let prev_slot = self.pages[page_idx].as_ref().expect("made")[slot_idx];
+        let old_id = prev_slot.allocation;
+        let old_view_id = prev_slot.view_id();
         let old_key = self.allocations[old_id as usize].as_ref().map(|a| a.key);
         let new_id = if old_key == key { old_id } else { key.map_or(0, |k| self.id(k, make)) };
+        let new_view_id = match view {
+            Some(v) => {
+                let vk = v.view_key();
+                if self.view_entries[old_view_id as usize].as_ref().is_some_and(|e| e.key == vk) {
+                    old_view_id
+                } else {
+                    self.view_id(vk, || v)
+                }
+            }
+            None => 0,
+        };
         let mut change = Change::default();
         if old_id != new_id {
             if new_id != 0 {
@@ -479,18 +637,10 @@ impl<R, V> Dense<R, V> {
             }
             self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
         }
-        let slot = &mut self.pages[index / PAGE].as_mut().expect("made")[index % PAGE];
+        self.update_view_counts(old_view_id, new_view_id);
+        let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
-        slot.read_only = new_id != 0 && read_only;
-        if slot.view.is_some() || view.is_some() {
-            self.typed = self.typed + usize::from(view.is_some()) - usize::from(slot.view.is_some());
-            let old_view = std::mem::replace(&mut slot.view, view);
-            // Any overwritten or cleared view waits for the commit when residency sets are on,
-            // even if another entry still keeps its backing allocation resident.
-            if self.keep_retired && let Some(old_view) = old_view {
-                self.views.push(old_view);
-            }
-        }
+        slot.set_view_and_ro(new_view_id, new_id != 0 && read_only);
         if change.retired && !self.keep_retired { drop(self.release(old_id)); }
         change
     }
@@ -597,13 +747,24 @@ impl<R, V> Dense<R, V> {
         }
         self.retired_ids = retired;
         debug_assert_eq!(self.retired, self.sticky_count);
-        (gone, std::mem::take(&mut self.views))
+        (gone, self.take_retired_views())
     }
 
-    /// Drains views of overwritten or cleared entries without reconciling allocations (when no
-    /// residency-set membership changed).
+    /// Drains views of overwritten or cleared entries whose refcount is still zero without
+    /// reconciling allocations (views reused before commit stay owned in the slab).
     pub fn take_retired_views(&mut self) -> Vec<V> {
-        std::mem::take(&mut self.views)
+        let mut out = Vec::new();
+        let mut retired = std::mem::take(&mut self.retired_view_ids);
+        for id in retired.drain(..) {
+            let Some(v) = self.view_entries[id as usize].as_mut() else { continue };
+            v.retired_queued = false;
+            if v.count == 0 {
+                out.push(self.release_view(id));
+            }
+        }
+        self.retired_view_ids = retired;
+        debug_assert_eq!(self.retired_views_count, 0);
+        out
     }
 }
 
@@ -726,10 +887,12 @@ mod tests {
         // Another entry still names the buffer: the replaced view still waits for finish_commit.
         dense.set(0, Some(1), || unreachable!(), None);
         assert_eq!((Rc::strong_count(&view), dense.retired_views(), dense.typed()), (2, 1, 0));
+        // Reusing the same view before commit cancels its retirement with no extra retain.
         dense.set(1, Some(1), || unreachable!(), Some(view.clone()));
+        assert_eq!((Rc::strong_count(&view), dense.retired_views(), dense.typed()), (2, 0, 1));
         dense.set(0, None, || unreachable!(), None);
         dense.set(1, None, || unreachable!(), None);
-        assert_eq!((dense.retired(), dense.retired_views(), Rc::strong_count(&view), Rc::strong_count(&buffer)), (1, 2, 3, 2));
+        assert_eq!((dense.retired(), dense.retired_views(), Rc::strong_count(&view), Rc::strong_count(&buffer)), (1, 1, 2, 2));
         dense.reconcile(|_| unreachable!(), |_| unreachable!());
         dense.finish_commit();
         assert_eq!((Rc::strong_count(&view), Rc::strong_count(&buffer)), (1, 1));
@@ -844,5 +1007,56 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!(dense.sticky_retired(), 0);
         assert!(dense.membership().is_empty());
+    }
+
+    #[test]
+    fn write_entry_fused_interns_views_without_recloning_or_retiring_hot_ring_views() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(8, true);
+        let buf = Rc::new(10);
+        let v1 = Rc::new(100);
+        let v2 = Rc::new(200);
+        let mut v1_clones = 0usize;
+        let mut v2_clones = 0usize;
+
+        let r0 = dense.write_entry_fused(
+            0, Some(10), Some(v1.view_key()), || false, || {},
+            || buf.clone(), || { v1_clones += 1; v1.clone() }, false,
+        ).unwrap();
+        assert!(!r0.2);
+        let r1 = dense.write_entry_fused(
+            1, Some(10), Some(v2.view_key()), || false, || {},
+            || unreachable!(), || { v2_clones += 1; v2.clone() }, false,
+        ).unwrap();
+        assert!(!r1.2);
+        assert_eq!((v1_clones, v2_clones, dense.typed(), dense.retired_views()), (1, 1, 2, 0));
+
+        // Copy v1 to slot 2, overwrite slot 0 with v2 -> ZERO new clones and ZERO retired views!
+        let r2 = dense.write_entry_fused(
+            2, Some(10), Some(v1.view_key()), || false, || {},
+            || unreachable!(), || panic!("already interned v1 must not re-clone"), false,
+        ).unwrap();
+        assert!(!r2.2);
+        let r3 = dense.write_entry_fused(
+            0, Some(10), Some(v2.view_key()), || false, || {},
+            || unreachable!(), || panic!("already interned v2 must not re-clone"), false,
+        ).unwrap();
+        assert!(!r3.2, "v1 is still live in slot 2 so nothing retired");
+        assert_eq!((Rc::strong_count(&v1), Rc::strong_count(&v2), dense.retired_views()), (2, 2, 0));
+
+        // Overwrite slot 2 with raw -> v1 drops to 0 and retires (view_retired == true).
+        let r4 = dense.write_entry_fused(
+            2, Some(10), None, || false, || {},
+            || unreachable!(), || unreachable!(), false,
+        ).unwrap();
+        assert!(r4.2);
+        assert_eq!(dense.retired_views(), 1);
+        // Reuse v1 in slot 3 before commit -> cancels retirement without re-cloning!
+        let r5 = dense.write_entry_fused(
+            3, Some(10), Some(v1.view_key()), || false, || {},
+            || unreachable!(), || panic!("retired-but-retained v1 must reuse slab entry"), false,
+        ).unwrap();
+        assert!(!r5.2);
+        assert_eq!(dense.retired_views(), 0);
+        assert!(dense.take_retired_views().is_empty());
     }
 }

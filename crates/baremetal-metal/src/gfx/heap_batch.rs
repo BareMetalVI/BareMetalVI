@@ -83,11 +83,7 @@ impl HeapWriteBatch<'_> {
                 .write_entry_fused(
                     index,
                     new_id,
-                    |old_view| match (old_view, new_view) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
-                        _ => false,
-                    },
+                    new_view.map(crate::dense::ViewKey::view_key),
                     // SAFETY: all three words belong to the checked slot inside coherent shared memory.
                     || unsafe { slot_ptr.read() } == entry.words,
                     || {
@@ -99,7 +95,7 @@ impl HeapWriteBatch<'_> {
                         let r = keep.expect("key present");
                         DenseAlloc { res: r.0.clone(), alive: r.2.clone() }
                     },
-                    || new_view.cloned(),
+                    || new_view.expect("view key present").clone(),
                     read_only,
                 )
                 .map(|(change, ro_changed, view_changed)| {
