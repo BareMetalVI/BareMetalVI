@@ -1764,7 +1764,7 @@ struct ScanPart<B: PresentBackend + DescriptorBackend> {
     seen_texture_words: HashSet<(u64, u64)>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
     /// Fast scan of a span of up to 64 entries: the sbuf offsets already scanned.
-    seen_fast_tables: HashMap<(u64, u64, usize, usize), u64>,
+    seen_fast_tables: HashMap<(u64, u64, usize, usize), (u64, u64)>,
     seen_indices: HashSet<(u64, usize)>,
     seen_bits_by_heap: HashMap<u64, Vec<u64>>,
     by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>,
@@ -2310,24 +2310,45 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     scan_bytes(&mut entry.1, seen_indices, seen_bits, a, CBV_BYTES, true, "root_cbv");
                 }
                 RootRef::Table(th, at) if th.kind == HeapKind::Resource => {
-                    let end = table_span_end(b, slot, at, th);
-                    let span_len = end.saturating_sub(at);
+                    let mut end = table_span_end(b, slot, at, th);
+                    let mut span_len = end.saturating_sub(at);
                     let sbuf_mask = ps_sbuf_mask_for_slot(b, slot, span_len);
-                    // Only the sbuf offsets not yet scanned; constants were pushed the first time
-                    // and `seen_buffers` drops repeats.
+                    // Only the CBV and sbuf offsets not yet scanned; DXIL `bake_buf_masks`
+                    // excludes pure Texture/Sampler SRVs, UAVs, and unread holes.
                     let mut only = None;
-                    if deps.is_none() && fast && !probe_only && span_len <= 64 {
-                        match seen_fast_tables.entry((heap_start, th.start, at, end)) {
-                            std::collections::hash_map::Entry::Occupied(mut o) => {
-                                let new = sbuf_mask & !*o.get();
-                                if new == 0 {
-                                    continue;
-                                }
-                                *o.get_mut() |= new;
-                                only = Some(new);
+                    if fast && !probe_only && span_len <= 64 {
+                        if span_len == 0 {
+                            continue;
+                        }
+                        let all_mask = if span_len == 64 { u64::MAX } else { (1u64 << span_len) - 1 };
+                        let want_cbv = b
+                            .bake_meta()
+                            .bake_buf_masks
+                            .map_or(all_mask, |m| if slot < 16 { m[slot] & all_mask } else { all_mask });
+                        if want_cbv == 0 {
+                            continue;
+                        }
+                        if deps.is_none() {
+                            let want_sbuf = sbuf_mask & want_cbv;
+                            let done = seen_fast_tables
+                                .entry((heap_start, th.start, at, end))
+                                .or_insert((0, 0));
+                            let need = (want_cbv & !done.0) | (want_sbuf & !done.1);
+                            if need == 0 {
+                                continue;
                             }
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert(sbuf_mask);
+                            done.0 |= want_cbv;
+                            done.1 |= want_sbuf;
+                            if need != all_mask {
+                                only = Some(need);
+                            }
+                        } else {
+                            let hi = 64 - want_cbv.leading_zeros() as usize;
+                            end = at + hi;
+                            span_len = hi;
+                            let _ = span_len;
+                            if !seen_tables.insert((heap_start, th.start, at, end, sbuf_mask & want_cbv)) {
+                                continue;
                             }
                         }
                     } else if !seen_tables.insert((heap_start, th.start, at, end, sbuf_mask)) {
@@ -5102,5 +5123,119 @@ mod tests {
         assert!(!view_buf_cache_is_static(&View::Unordered(0x1234, 0, Some(buf_desc))));
         assert!(!view_buf_cache_is_static(&View::Shader(0x1234, None)));
         assert!(!view_buf_cache_is_static(&View::Unordered(0x1234, 0, None)));
+    }
+
+    #[test]
+    fn bake_buf_masks_skips_texture_only_tables_and_tracks_partial_slot_scans() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::PoolObserver as _;
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        // Write two distinct texture indices in two CBVs backed by the pool.
+        pool_mem[0] = 42;
+        pool_mem[64] = 99;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7000_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 128 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 128).unwrap();
+        // Slot 0: CBV pointing to index 42; Slot 2: CBV pointing to index 99.
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7000_0000, 256));
+        crate::descriptor::record(start + 2 * 32, crate::descriptor::View::Constant(0x7000_0100, 256));
+
+        let mut scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+
+        // 1) Pure texture/UAV shader (`bake_buf_masks = Some([0; 16])`): skips table completely.
+        let tex_only = Binding {
+            heap: true,
+            table_entries: vec![(0, 16)],
+            bake_buf_masks: Some([0u64; 16]),
+            ..Binding::default()
+        };
+        scan.visit_draw(&title, &tex_only, &heap, [(0, RootRef::Table(&heap, 0))].into_iter(), None);
+        let found_tex_only: Vec<usize> = scan
+            .found_sorted_by_work()
+            .into_iter()
+            .flat_map(|v| v.into_iter().flat_map(|(_, ix)| ix))
+            .collect();
+        assert!(found_tex_only.is_empty(), "texture-only mask must skip table reads: {found_tex_only:?}");
+
+        // 2) First shader reads only offset 0 as CBV -> discovers index 42, leaves offset 2 unscanned.
+        let mut m0 = [0u64; 16];
+        m0[0] = 1 << 0;
+        let b0 = Binding {
+            heap: true,
+            table_entries: vec![(0, 16)],
+            bake_buf_masks: Some(m0),
+            ..Binding::default()
+        };
+        scan.visit_draw(&title, &b0, &heap, [(0, RootRef::Table(&heap, 0))].into_iter(), None);
+        let found0: Vec<usize> = scan
+            .found_sorted_by_work()
+            .into_iter()
+            .flat_map(|v| v.into_iter().flat_map(|(_, ix)| ix))
+            .collect();
+        assert!(found0.contains(&42) && !found0.contains(&99));
+
+        // 3) Second shader reads offset 2 as CBV on the SAME table -> must NOT think offset 2 was done!
+        let mut m2 = [0u64; 16];
+        m2[0] = 1 << 2;
+        let b2 = Binding {
+            heap: true,
+            table_entries: vec![(0, 16)],
+            bake_buf_masks: Some(m2),
+            ..Binding::default()
+        };
+        scan.visit_draw(&title, &b2, &heap, [(0, RootRef::Table(&heap, 0))].into_iter(), None);
+        let found2: Vec<usize> = scan
+            .found_sorted_by_work()
+            .into_iter()
+            .flat_map(|v| v.into_iter().flat_map(|(_, ix)| ix))
+            .collect();
+        assert!(found2.contains(&42) && found2.contains(&99), "deferred offset 2 must be scanned cleanly");
+
+        // 4) Held-scan (`deps.is_some()`): texture-only mask records 0 deps, and narrow mask
+        // trims `deps.records` span end to the highest buffer slot instead of all 16 slots.
+        let mut held_scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        held_scan.deps = Some(HeldDeps {
+            records: Vec::new(),
+            words: Vec::new(),
+            hash_mode: HeldHashMode::Fast,
+            pool_gen: 0,
+        });
+        held_scan.visit_draw(
+            &title,
+            &tex_only,
+            &heap,
+            [(0, RootRef::Table(&heap, 0))].into_iter(),
+            None,
+        );
+        let deps_tex = held_scan.deps.take().expect("deps set");
+        assert!(deps_tex.records.is_empty(), "texture-only mask must record zero held table deps");
+
+        held_scan.clear_reuse_keep_caches();
+        held_scan.deps = Some(HeldDeps {
+            records: Vec::new(),
+            words: Vec::new(),
+            hash_mode: HeldHashMode::Fast,
+            pool_gen: 0,
+        });
+        held_scan.visit_draw(
+            &title,
+            &b0,
+            &heap,
+            [(0, RootRef::Table(&heap, 0))].into_iter(),
+            None,
+        );
+        let deps_narrow = held_scan.deps.take().expect("deps set");
+        assert_eq!(deps_narrow.records.len(), 1);
+        assert_eq!((deps_narrow.records[0].1, deps_narrow.records[0].2), (0, 1));
     }
 }

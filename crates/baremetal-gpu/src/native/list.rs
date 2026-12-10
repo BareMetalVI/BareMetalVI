@@ -847,6 +847,11 @@ pub struct Binding {
     /// Whether the shader writes to any buffer UAV (root UAV or heap/table raw, structured, or
     /// typed buffer UAV — excluding texture UAVs which Metal hardware bounds-checks natively).
     pub has_buffer_uav: bool,
+    /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
+    /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
+    /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
+    /// to scanning every table slot conservatively.
+    pub bake_buf_masks: Option<[u64; 16]>,
     #[doc(hidden)]
     pub bake_meta_cache: BakeMetaCell,
 }
@@ -878,6 +883,7 @@ impl Default for Binding {
             name: Rc::from(""),
             rect_strip: false,
             has_buffer_uav: false,
+            bake_buf_masks: None,
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -890,6 +896,7 @@ pub(crate) struct BakeMeta {
     pub root_cbv_mask: u64,
     pub table_max_entries: [u16; 16],
     pub ps_sbuf_masks: [u64; 16],
+    pub bake_buf_masks: Option<[u64; 16]>,
 }
 
 /// Immutable, `Send + Sync` read-only metadata extracted from a [`Binding`] and shared via `Arc`.
@@ -991,12 +998,35 @@ impl Binding {
                     }
                 }
             }
+            let bake_buf_masks = if self.split_mesh
+                || self.view_addresses
+                || self.ps.as_ref().is_some_and(|p| p.view_addresses)
+            {
+                None
+            } else {
+                match (self.bake_buf_masks, self.ps.as_ref()) {
+                    (Some(mut masks), Some(ps)) => ps.bake_buf_masks.map(|pm| {
+                        for (m, p) in masks.iter_mut().zip(pm) {
+                            *m |= p;
+                        }
+                        masks
+                    }),
+                    (Some(masks), None) => Some(masks),
+                    _ => None,
+                }
+            };
+            if let Some(bm) = bake_buf_masks {
+                for (m, b) in ps_sbuf_masks.iter_mut().zip(bm) {
+                    *m &= b;
+                }
+            }
             BakeMeta {
                 is_heap_draw,
                 has_tex_idx,
                 root_cbv_mask,
                 table_max_entries,
                 ps_sbuf_masks,
+                bake_buf_masks,
             }
         })
     }
@@ -1177,6 +1207,7 @@ impl Binding {
             name: "".into(),
             rect_strip: false,
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
+            bake_buf_masks: info.bake_buf_masks,
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -1269,6 +1300,7 @@ struct DxilInfo {
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
     has_buffer_uav: bool,
+    bake_buf_masks: Option<[u64; 16]>,
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -1296,6 +1328,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
             has_buffer_uav: true,
+            bake_buf_masks: None,
         })
 }
 
@@ -1371,6 +1404,8 @@ fn scan_dxil_info(
         writes: bool,
         sampled: bool,
         typed_buffer: bool,
+        texture_or_sampler: bool,
+        other_kind: bool,
     }
 
     use baremetal_backend::dxil::BitReader;
@@ -1415,6 +1450,8 @@ fn scan_dxil_info(
     let mut has_buffer_uav = false;
     let mut typed_buf_masks = [0u64; 16];
     let mut typed_buf_unbounded = false;
+    let mut bake_buf_masks = [0u64; 16];
+    let mut bake_buf_unbounded = false;
     let mut texture_indices = Vec::new();
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
@@ -1781,7 +1818,10 @@ fn scan_dxil_info(
                                                 match bind_raw(arg(1)?) {
                                                     Some((0, USER_DATA_SPACE, 2)) => Node::UserCbv,
                                                     Some((0, MEMORY_SPACE, 0)) => Node::MemoryTable,
-                                                    _ => Node::Other,
+                                                    _ => {
+                                                        bake_buf_unbounded = true;
+                                                        Node::Other
+                                                    }
                                                 }
                                             } else if Some(callee) == fn_annotate && ops.len() == 7 {
                                                 let h_val = u32::try_from(arg(1)?).ok()?;
@@ -1798,6 +1838,11 @@ fn scan_dxil_info(
                                                     handle.annotated = true;
                                                     handle.writes |= is_uav;
                                                     handle.typed_buffer |= may_be_typed_kind;
+                                                    if !is_uav && matches!(kind, Some(1..=9 | 14)) {
+                                                        handle.texture_or_sampler = true;
+                                                    } else {
+                                                        handle.other_kind = true;
+                                                    }
                                                     if !is_uav && kind == Some(11) {
                                                         raw = Some(handle.index);
                                                     }
@@ -1839,14 +1884,28 @@ fn scan_dxil_info(
                                                     Some(0) => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id, index: idx_val, annotated: false, writes: false, sampled: false, typed_buffer: false,
+                                                            id: h_id,
+                                                            index: idx_val,
+                                                            annotated: false,
+                                                            writes: false,
+                                                            sampled: false,
+                                                            texture_or_sampler: false,
+                                                            other_kind: false,
+                                                            typed_buffer: false,
                                                         });
                                                     }
                                                     _ => {
                                                         has_buffer_uav = true;
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id, index: idx_val, annotated: true, writes: true, sampled: false, typed_buffer: true,
+                                                            id: h_id,
+                                                            index: idx_val,
+                                                            annotated: true,
+                                                            writes: true,
+                                                            sampled: false,
+                                                            texture_or_sampler: false,
+                                                            other_kind: true,
+                                                            typed_buffer: true,
                                                         });
                                                     }
                                                 }
@@ -2209,6 +2268,8 @@ fn scan_dxil_info(
                             }
                             let writes = !handle.annotated || handle.writes;
                             let may_be_typed = !handle.annotated || handle.typed_buffer;
+                            let may_be_bake_buf = !handle.annotated
+                                || (!writes && (!handle.texture_or_sampler || handle.other_kind));
                             let idx_id = skip_null_guard(handle.index);
                             if handle.sampled && !writes {
                                 loaded_textures(idx_id, &mut texture_indices);
@@ -2229,6 +2290,18 @@ fn scan_dxil_info(
                                 &mut seen,
                                 &mut local,
                             ) {
+                                if may_be_bake_buf && !bake_buf_unbounded {
+                                    for &elem in &local {
+                                        if let StageHeapElem::Table { slot, offset, .. } = elem {
+                                            if usize::from(slot) < 16 && offset < 64 {
+                                                bake_buf_masks[usize::from(slot)] |= 1u64 << offset;
+                                            } else {
+                                                bake_buf_unbounded = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                                 stage_bounded.extend_from_slice(&local);
                                 if may_be_typed && !typed_buf_unbounded {
                                     for &elem in &local {
@@ -2248,6 +2321,9 @@ fn scan_dxil_info(
                                 stage_unbounded_writes |= writes;
                                 if may_be_typed {
                                     typed_buf_unbounded = true;
+                                }
+                                if may_be_bake_buf {
+                                    bake_buf_unbounded = true;
                                 }
                             }
                         }
@@ -2281,6 +2357,7 @@ fn scan_dxil_info(
         },
         texture_indices,
         has_buffer_uav: has_buffer_uav || !complete,
+        bake_buf_masks: (!bake_buf_unbounded && complete).then_some(bake_buf_masks),
     })
 }
 
