@@ -1310,6 +1310,21 @@ enum CachedViewBuf {
     Neither,
 }
 
+/// Whether `view`'s buffer-address classification is independent of `host.resources` (`object_epoch`):
+/// constants, placed views, samplers, null-resource views, and explicit non-buffer SRVs/UAVs
+/// (`desc[1] != 1`, i.e. textures and acceleration structures) can never resolve to a different
+/// buffer address when resource registrations change, so they stay in `static_record_buf_cache`.
+#[inline]
+fn view_buf_cache_is_static(view: &View) -> bool {
+    const D3D12_DIMENSION_BUFFER: u32 = 1;
+    match view {
+        View::Constant(..) | View::Placed(..) | View::Sampler(..) => true,
+        View::Shader(0, _) | View::Unordered(0, _, _) => true,
+        View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => d[1] != D3D12_DIMENSION_BUFFER,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CachedRawView {
     resolved: Option<(u64, u32)>,
@@ -1803,6 +1818,7 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     records: Vec<[u8; 12]>,
     vvie_records: Vec<(usize, [u8; 12])>,
     raw_view_cache: HashMap<(u64, usize, bool), CachedRawView>,
+    static_record_buf_cache: HashMap<u64, CachedViewBuf>,
     record_buf_cache: HashMap<u64, CachedViewBuf>,
     record_buf_cache_epoch: u64,
     guest_buf_cache: GuestBufCache,
@@ -1852,6 +1868,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             records: Vec::new(),
             vvie_records: Vec::new(),
             raw_view_cache: HashMap::default(),
+            static_record_buf_cache: HashMap::default(),
             record_buf_cache: HashMap::default(),
             record_buf_cache_epoch: crate::resource::object_epoch(),
             guest_buf_cache: HashMap::default(),
@@ -1883,6 +1900,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             self.record_buf_cache.clear();
             self.record_buf_cache_epoch = epoch;
         }
+        if self.static_record_buf_cache.len() > 65_536 {
+            self.static_record_buf_cache.clear();
+        }
         if self.guest_buf_cache.len() > 32_768 {
             self.guest_buf_cache.clear();
         }
@@ -1908,6 +1928,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         if self.record_buf_cache_epoch != epoch || self.record_buf_cache.len() > 32_768 {
             self.record_buf_cache.clear();
             self.record_buf_cache_epoch = epoch;
+        }
+        if self.static_record_buf_cache.len() > 65_536 {
+            self.static_record_buf_cache.clear();
         }
         if self.guest_buf_cache.len() > 32_768 {
             self.guest_buf_cache.clear();
@@ -1990,6 +2013,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             records,
             vvie_records,
             raw_view_cache,
+            static_record_buf_cache,
             record_buf_cache,
             guest_buf_cache,
             fast_bufs,
@@ -2385,7 +2409,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                             continue;
                                         }
                                         let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
-                                        if let Some(&cached) = record_buf_cache.get(&ticket) {
+                                        if let Some(&cached) = static_record_buf_cache
+                                            .get(&ticket)
+                                            .or_else(|| if record_buf_cache.is_empty() { None } else { record_buf_cache.get(&ticket) })
+                                        {
                                             cached_push(e - at, cached);
                                         } else {
                                             vvie_records.push((e - at, rec));
@@ -2413,7 +2440,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 }
                                             }
                                         } else if let Some(ticket) = vvie_ticket(&rec) {
-                                            if let Some(&cached) = record_buf_cache.get(&ticket) {
+                                            if let Some(&cached) = static_record_buf_cache
+                                                .get(&ticket)
+                                                .or_else(|| if record_buf_cache.is_empty() { None } else { record_buf_cache.get(&ticket) })
+                                            {
                                                 cached_push(e - at, cached);
                                             } else {
                                                 vvie_records.push((e - at, rec));
@@ -2426,6 +2456,39 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 }
                                 if seen_dep_records.insert((th.start, at, end)) {
                                     d.records.push((th.clone(), at, end, rec_hash));
+                                }
+                            } else if readable && !guest_on {
+                                // Tight single-pass scan when guest descriptors are off: avoids
+                                // the 2-pass MaybeUninit staging array and Acquire fence.
+                                let has_dyn_cache = !record_buf_cache.is_empty();
+                                for e in at..end {
+                                    if skip(e) {
+                                        continue;
+                                    }
+                                    let handle = th.start + e as u64 * step;
+                                    // SAFETY: `readable` came from `records_readable` over the whole heap.
+                                    let Some((rec, _)) = (unsafe { load_vvie_head(handle) }) else {
+                                        continue;
+                                    };
+                                    if is_direct_guest(&rec) {
+                                        if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(true)) {
+                                            if is_cbv {
+                                                cached_push(e - at, CachedViewBuf::Constant(addr, size));
+                                            } else if (size as usize) <= SBUF_BYTES {
+                                                cached_push(e - at, CachedViewBuf::Buffer { addr, size, srv: true });
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
+                                    if let Some(&cached) = static_record_buf_cache
+                                        .get(&ticket)
+                                        .or_else(|| if has_dyn_cache { record_buf_cache.get(&ticket) } else { None })
+                                    {
+                                        cached_push(e - at, cached);
+                                    } else {
+                                        vvie_records.push((e - at, rec));
+                                    }
                                 }
                             } else if readable {
                                 // 2-pass tiled hoisted-fence scan for direct-guest table slots:
@@ -2516,7 +2579,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 continue;
                                             }
                                             let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
-                                            if let Some(&cached) = record_buf_cache.get(&ticket) {
+                                            if let Some(&cached) = static_record_buf_cache
+                                                .get(&ticket)
+                                                .or_else(|| if record_buf_cache.is_empty() { None } else { record_buf_cache.get(&ticket) })
+                                            {
                                                 cached_push(e - at, cached);
                                             } else {
                                                 vvie_records.push((e - at, rec));
@@ -2540,7 +2606,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                             }
                                         }
                                     } else if let Some(ticket) = vvie_ticket(&rec) {
-                                        if let Some(&cached) = record_buf_cache.get(&ticket) {
+                                        if let Some(&cached) = static_record_buf_cache
+                                            .get(&ticket)
+                                            .or_else(|| if record_buf_cache.is_empty() { None } else { record_buf_cache.get(&ticket) })
+                                        {
                                             cached_push(e - at, cached);
                                         } else {
                                             vvie_records.push((e - at, rec));
@@ -2556,11 +2625,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     let Ok(view) = views.get(rec) else { continue };
                                     match view {
                                         View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
-                                            record_buf_cache.insert(ticket, CachedViewBuf::Constant(*cb_addr, *cb_size));
+                                            static_record_buf_cache.insert(ticket, CachedViewBuf::Constant(*cb_addr, *cb_size));
                                             found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                                         }
                                         _ => {
                                             let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
+                                            let is_static = view_buf_cache_is_static(view);
                                             let cached = match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
                                                 Some((sb_addr, sb_size)) => {
                                                     if is_sbuf_offset(b, slot, k, sbuf_mask)
@@ -2572,7 +2642,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 }
                                                 None => CachedViewBuf::Neither,
                                             };
-                                            record_buf_cache.insert(ticket, cached);
+                                            if is_static {
+                                                static_record_buf_cache.insert(ticket, cached);
+                                            } else {
+                                                record_buf_cache.insert(ticket, cached);
+                                            }
                                         }
                                     }
                                 }
@@ -2856,6 +2930,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             buf,
             records,
             vvie_records,
+            static_record_buf_cache,
             record_buf_cache,
             draws,
             dispatches,
@@ -2988,7 +3063,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     continue;
                 }
                 if let Some(ticket) = vvie_ticket(&rec)
-                    && let Some(&cached) = record_buf_cache.get(&ticket)
+                    && let Some(&cached) = static_record_buf_cache
+                        .get(&ticket)
+                        .or_else(|| if record_buf_cache.is_empty() { None } else { record_buf_cache.get(&ticket) })
                 {
                     match cached {
                         CachedViewBuf::Constant(cb_addr, cb_size) => {
@@ -3027,7 +3104,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         }
                     };
                     if let Some(ticket) = vvie_ticket(&rec) {
-                        record_buf_cache.insert(ticket, cached);
+                        if view_buf_cache_is_static(view) {
+                            static_record_buf_cache.insert(ticket, cached);
+                        } else {
+                            record_buf_cache.insert(ticket, cached);
+                        }
                     }
                 }
             }
@@ -3293,6 +3374,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .take()
             .unwrap_or_else(|| HeapDrawScan::new_fast(self.host.memory(), false));
         let sub_fast = scan.fast;
+        std::mem::swap(&mut scan.static_record_buf_cache, &mut sub.static_record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
@@ -3376,6 +3458,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             scan.absorb(self, &found);
             cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
         }
+        std::mem::swap(&mut scan.static_record_buf_cache, &mut sub.static_record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), false);
@@ -4990,5 +5073,23 @@ mod tests {
             resolve_linear(&mem, &mut scan.map_cache, 0x2000_0100, 256),
             Some((1, (pool.base + 0x4_0100) as *const u8))
         );
+    }
+
+    #[test]
+    fn non_buffer_shader_and_unordered_views_classify_as_static_buf_cache() {
+        let mut tex2d = [0u32; 10];
+        tex2d[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        let mut buf_desc = [0u32; 10];
+        buf_desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+
+        assert!(view_buf_cache_is_static(&View::Constant(0x1000, 256)));
+        assert!(view_buf_cache_is_static(&View::Shader(0x1234, Some(tex2d))));
+        assert!(view_buf_cache_is_static(&View::Unordered(0x1234, 0, Some(tex2d))));
+        assert!(view_buf_cache_is_static(&View::Shader(0, Some(buf_desc))));
+        assert!(view_buf_cache_is_static(&View::Unordered(0, 0, Some(buf_desc))));
+        assert!(!view_buf_cache_is_static(&View::Shader(0x1234, Some(buf_desc))));
+        assert!(!view_buf_cache_is_static(&View::Unordered(0x1234, 0, Some(buf_desc))));
+        assert!(!view_buf_cache_is_static(&View::Shader(0x1234, None)));
+        assert!(!view_buf_cache_is_static(&View::Unordered(0x1234, 0, None)));
     }
 }
