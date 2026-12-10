@@ -171,8 +171,8 @@ impl<Buf> Default for PoolHits<Buf> {
 }
 type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
 
-/// `BAREMETAL_ARGS_MEMO`: what root views resolved to, for the pool-table generation and pair-slot
-/// epoch in `at`; a change of either empties it.
+/// `BAREMETAL_ARGS_MEMO`: what root views resolved to, kept across unrelated pool-table updates
+/// via range-scoped invalidation (#179) and cleared when pair slots change or pools are released.
 struct ArgsMemo<B: DescriptorBackend> {
     at: (u64, u64),
     /// Root view address: its pool buffer and GPU address.
@@ -181,12 +181,40 @@ struct ArgsMemo<B: DescriptorBackend> {
     views: CacheMap<(u64, usize), (u32, u32)>,
 }
 impl<B: DescriptorBackend> ArgsMemo<B> {
-    fn revalidate(&mut self, generation: u64, epoch: u64) {
-        if self.at != (generation, epoch) {
+    const MAX_ENTRIES: usize = 4096;
+
+    fn clear(&mut self) {
+        self.at = (u64::MAX, 0);
+        self.bufs.clear();
+        self.views.clear();
+    }
+
+    fn revalidate(&mut self, memory: &PoolTable, generation: u64, epoch: u64) {
+        if self.at == (generation, epoch) {
+            return;
+        }
+        if self.at.1 != epoch || self.at.0 == u64::MAX || generation == u64::MAX {
             self.at = (generation, epoch);
             self.bufs.clear();
             self.views.clear();
+            return;
         }
+        match memory.changed_since(self.at.0) {
+            Some(ranges) => {
+                if !ranges.is_empty() {
+                    let touched = |a: u64| {
+                        ranges.iter().any(|&(lo, hi)| a >= lo as u64 && a < hi as u64)
+                    };
+                    self.bufs.retain(|&a, _| !touched(a));
+                    self.views.retain(|&(a, _), _| !touched(a));
+                }
+            }
+            None => {
+                self.bufs.clear();
+                self.views.clear();
+            }
+        }
+        self.at = (generation, epoch);
     }
 }
 
@@ -1948,7 +1976,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         *self.last_pool.borrow_mut() = Default::default();
         // Its buffers must not outlive the release (as `last_pool`'s).
-        self.args_memo.borrow_mut().revalidate(u64::MAX, 0);
+        self.args_memo.borrow_mut().clear();
         let mut freed_pairs = Vec::new();
         let contract_heap = {
             let mut buffers = self.buffers.borrow_mut();
@@ -5361,7 +5389,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.forget_released();
         let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        memo.revalidate(&self.memory, self.memory.generation(), self.contract.borrow().pairs.epoch);
         if let Some(hit) = memo.bufs.get(&a) {
             return Ok(hit.clone());
         }
@@ -5375,6 +5403,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let buf = self.pool_buf_at(pool.id, pool.base, pool.len, ptr, addr::PAGE)?;
         let made = (buf.clone(), gpu(&buf, ptr));
+        if memo.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
+            memo.bufs.clear();
+        }
         memo.bufs.insert(a, made.clone());
         Ok(made)
     }
@@ -5387,7 +5418,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let key = (a, heap.count);
         {
             let mut memo = self.args_memo.borrow_mut();
-            memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+            memo.revalidate(&self.memory, self.memory.generation(), self.contract.borrow().pairs.epoch);
             if let Some(&hit) = memo.views.get(&key) {
                 return hit;
             }
@@ -5395,7 +5426,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let found = self.root_view(heap, a);
         // A new pair slot is taken without an epoch change, so the epoch it is kept under is read after.
         let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        memo.revalidate(&self.memory, self.memory.generation(), self.contract.borrow().pairs.epoch);
+        if memo.views.len() >= ArgsMemo::<B>::MAX_ENTRIES {
+            memo.views.clear();
+        }
         memo.views.insert(key, found);
         found
     }
@@ -8445,8 +8479,18 @@ mod tests {
         assert_eq!(first, 1);
         assert_eq!(run(0x7000_0180), (0, args.clone()), "the same root view is not looked up again");
         assert_eq!(run(0x7000_0240).0, 1, "another address is");
+        // An unrelated streaming remap leaves untouched root-view entries cached (#179).
         h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
-        assert_eq!(run(0x7000_0180), (1, args), "a change of the pool table is looked up again");
+        assert_eq!(run(0x7000_0180), (0, args.clone()), "unrelated remap keeps cached entry");
+        // Remapping the covering VA range invalidates the cached entry and resolves the new offset.
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x4000);
+        assert_eq!(run(0x7000_0180).0, 1, "overlapping remap invalidates cached entry");
+        // `root_buffer` follows the same range-scoped invalidation.
+        let (_, gpu_a) = h.root_buffer(0x7000_0180).unwrap();
+        h.memory().mapped(0x7004_0000, 0x1_0000, &pool, 0x1_0000);
+        assert_eq!(h.root_buffer(0x7000_0180).unwrap().1, gpu_a, "unrelated remap keeps root_buffer");
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x6000);
+        assert_ne!(h.root_buffer(0x7000_0180).unwrap().1, gpu_a, "overlapping remap updates root_buffer");
     }
 
     #[test]
