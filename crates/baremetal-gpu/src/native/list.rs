@@ -132,6 +132,25 @@ impl PendingTyped {
             || self.batch_ordered.as_ref().is_some_and(|slots| slots.contains(&index))
     }
 
+    fn drain_word_mask(&mut self, w: usize, mask: u64, out: &mut Vec<usize>) {
+        let mut bits = self.typed[w] & mask;
+        if bits == 0 {
+            return;
+        }
+        self.typed[w] &= !mask;
+        self.typed_count -= bits.count_ones() as usize;
+        let ex = self.explicit[w] & mask;
+        if ex != 0 {
+            self.explicit[w] &= !mask;
+            self.explicit_count -= ex.count_ones() as usize;
+        }
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            out.push(w * 64 + b);
+        }
+    }
+
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
         if self.typed_count == 0 {
             return;
@@ -146,21 +165,34 @@ impl PendingTyped {
             let hi = if w == last_w { ((end - 1) & 63) + 1 } else { 64 };
             let hi_mask = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
             let mask = hi_mask & !((1u64 << lo) - 1);
-            let mut bits = self.typed[w] & mask;
-            if bits == 0 {
-                continue;
+            self.drain_word_mask(w, mask, out);
+        }
+    }
+
+    /// Drains pending typed-buffer slots `start + o` where `o < 64`, `(mask >> o) & 1 != 0`, and
+    /// `start + o < end`.
+    pub fn drain_mask(&mut self, start: usize, end: usize, mut mask: u64, out: &mut Vec<usize>) {
+        if self.typed_count == 0 || mask == 0 {
+            return;
+        }
+        let end = end.min(self.typed.len() * 64);
+        if start >= end {
+            return;
+        }
+        let span = end - start;
+        if span < 64 {
+            mask &= (1u64 << span) - 1;
+            if mask == 0 {
+                return;
             }
-            self.typed[w] &= !mask;
-            self.typed_count -= bits.count_ones() as usize;
-            let ex = self.explicit[w] & mask;
-            if ex != 0 {
-                self.explicit[w] &= !mask;
-                self.explicit_count -= ex.count_ones() as usize;
-            }
-            while bits != 0 {
-                let b = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                out.push(w * 64 + b);
+        }
+        let w = start >> 6;
+        let shift = start & 63;
+        self.drain_word_mask(w, mask << shift, out);
+        if shift != 0 {
+            let hi_mask = mask >> (64 - shift);
+            if hi_mask != 0 && w + 1 < self.typed.len() {
+                self.drain_word_mask(w + 1, hi_mask, out);
             }
         }
     }
@@ -778,9 +810,13 @@ pub struct Binding {
     /// Whether the shader's DXIL uses `TypedBuffer` operations (`bufferLoad`, `bufferStore`, or
     /// `getDimensions` on a `TypedBuffer` handle).
     pub typed_buffers: bool,
-    /// Whether the shader both uses `TypedBuffer` operations and indexes
-    /// `ResourceDescriptorHeap` directly (`HostShader::heap`).
+    /// Whether the shader both uses `TypedBuffer` operations and may index
+    /// `ResourceDescriptorHeap` directly for a typed buffer (`typed_buf_masks.is_none()`).
     pub heap_typed_buffers: bool,
+    /// Per-root-table-slot 64-entry bitmask of statically bounded `TypedBuffer` accesses when
+    /// every `TypedBuffer` handle resolves to a `Root::Table` entry (`slot < 16`, `offset < 64`).
+    /// `None` falls back to scanning whole bound table spans.
+    pub typed_buf_masks: Option<[u64; 16]>,
     /// Whether the shader takes views from the resource heap at indices it computes
     /// (`HostShader::heap`): which ones, no table says (`bake.rs`).
     pub heap: bool,
@@ -830,6 +866,7 @@ impl Default for Binding {
             table_entries: Vec::new(),
             typed_buffers: false,
             heap_typed_buffers: false,
+            typed_buf_masks: None,
             heap: false,
             heap_access: StageHeapAccess::default(),
             unbounded_textures: true,
@@ -1091,6 +1128,7 @@ impl Binding {
             (true, true)
         };
         let typed_buffers = info.typed_buffers;
+        let typed_buf_masks = info.typed_buf_masks;
         Binding {
             dwords: shader.user_data_dwords() as usize,
             user_data: shader.user_data.clone(),
@@ -1126,7 +1164,8 @@ impl Binding {
                 .map(|&(slot, count)| (slot, count as usize))
                 .collect(),
             typed_buffers,
-            heap_typed_buffers: typed_buffers && shader.heap,
+            heap_typed_buffers: typed_buffers && shader.heap && typed_buf_masks.is_none(),
+            typed_buf_masks,
             heap: shader.heap,
             heap_access: info.heap_access,
             unbounded_textures,
@@ -1212,8 +1251,20 @@ impl Binding {
     }
 }
 
+pub(crate) fn combine_typed_buf_masks(
+    a: Option<[u64; 16]>,
+    b: Option<[u64; 16]>,
+) -> Option<[u64; 16]> {
+    let (mut a, b) = (a?, b?);
+    for (x, y) in a.iter_mut().zip(b) {
+        *x |= y;
+    }
+    Some(a)
+}
+
 struct DxilInfo {
     typed_buffers: bool,
+    typed_buf_masks: Option<[u64; 16]>,
     buffer_only: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
@@ -1240,6 +1291,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
         })
         .unwrap_or(DxilInfo {
             typed_buffers: true,
+            typed_buf_masks: None,
             buffer_only: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
@@ -1318,6 +1370,7 @@ fn scan_dxil_info(
         annotated: bool,
         writes: bool,
         sampled: bool,
+        typed_buffer: bool,
     }
 
     use baremetal_backend::dxil::BitReader;
@@ -1360,6 +1413,8 @@ fn scan_dxil_info(
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut has_buffer_uav = false;
+    let mut typed_buf_masks = [0u64; 16];
+    let mut typed_buf_unbounded = false;
     let mut texture_indices = Vec::new();
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
@@ -1532,6 +1587,7 @@ fn scan_dxil_info(
                                             fn_create_from_heap = Some(val_id);
                                         } else if scratch.starts_with(b"dx.op.createHandle") {
                                             buffer_only = false;
+                                            typed_buf_unbounded = true;
                                         } else if scratch == b"dx.op.annotateHandle" {
                                             fn_annotate = Some(val_id);
                                         } else if scratch == b"dx.op.cbufferLoadLegacy.i32" {
@@ -1562,9 +1618,12 @@ fn scan_dxil_info(
                         }
                         let fty = *defined_func_tys.get(func_idx)?;
                         func_idx += 1;
-                        if fn_create_from_heap.is_none() && !buffer_only {
-                            r.bit = sub_end;
-                            continue;
+                        if fn_create_from_heap.is_none() {
+                            typed_buf_unbounded = true;
+                            if !buffer_only {
+                                r.bit = sub_end;
+                                continue;
+                            }
                         }
                         let (_, n_params) = (*func_types.get(fty as usize)?)?;
                         let inst_base = value_base
@@ -1575,6 +1634,7 @@ fn scan_dxil_info(
                         let mut phi_args: Vec<u32> = Vec::new();
                         let mut heap_handles: Vec<HeapHandle> = Vec::new();
                         let mut unannotated = Vec::new();
+                        let mut unannotated_binding: Vec<u32> = Vec::new();
 
                         let const_raw = |id: u64| -> Option<u32> {
                             id.checked_sub(value_base)
@@ -1716,6 +1776,8 @@ fn scan_dxil_info(
                                                 }
                                             }
                                             let node = if Some(callee) == fn_create_from_binding && ops.len() == 8 {
+                                                let h_id = u32::try_from(inst_id).ok()?;
+                                                unannotated_binding.push(h_id);
                                                 match bind_raw(arg(1)?) {
                                                     Some((0, USER_DATA_SPACE, 2)) => Node::UserCbv,
                                                     Some((0, MEMORY_SPACE, 0)) => Node::MemoryTable,
@@ -1730,12 +1792,21 @@ fn scan_dxil_info(
                                                 if is_uav && !matches!(kind, Some(1..=9 | 14)) {
                                                     has_buffer_uav = true;
                                                 }
+                                                let may_be_typed_kind = kind.is_none() || kind == Some(10);
                                                 let mut raw = None;
                                                 if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
                                                     handle.annotated = true;
                                                     handle.writes |= is_uav;
+                                                    handle.typed_buffer |= may_be_typed_kind;
                                                     if !is_uav && kind == Some(11) {
                                                         raw = Some(handle.index);
+                                                    }
+                                                } else {
+                                                    if let Some(i) = unannotated_binding.iter().position(|&id| id == h_val) {
+                                                        unannotated_binding.swap_remove(i);
+                                                    }
+                                                    if may_be_typed_kind {
+                                                        typed_buf_unbounded = true;
                                                     }
                                                 }
                                                 match node_at(h_val, &nodes) {
@@ -1764,18 +1835,18 @@ fn scan_dxil_info(
                                             } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
                                                 let idx_val = u32::try_from(arg(1)?).ok()?;
                                                 match const_raw(arg(2)?) {
-                                                    Some(1) => {}
+                                                    Some(1 | u32::MAX) => {}
                                                     Some(0) => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id, index: idx_val, annotated: false, writes: false, sampled: false,
+                                                            id: h_id, index: idx_val, annotated: false, writes: false, sampled: false, typed_buffer: false,
                                                         });
                                                     }
                                                     _ => {
                                                         has_buffer_uav = true;
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id, index: idx_val, annotated: true, writes: true, sampled: false,
+                                                            id: h_id, index: idx_val, annotated: true, writes: true, sampled: false, typed_buffer: true,
                                                         });
                                                     }
                                                 }
@@ -1786,6 +1857,7 @@ fn scan_dxil_info(
                                                     || Some(callee) == fn_annotate
                                                 {
                                                     has_buffer_uav = true;
+                                                    typed_buf_unbounded = true;
                                                 }
                                                 if texture_reads.contains(&callee)
                                                     && let Some(h) = arg(1).and_then(|id| u32::try_from(id).ok())
@@ -1807,6 +1879,9 @@ fn scan_dxil_info(
                         }
                         r.bit = sub_end;
                         buffer_only &= unannotated.is_empty();
+                        if !unannotated_binding.is_empty() {
+                            typed_buf_unbounded = true;
+                        }
 
                         let node_of = |id: u32| -> Option<Node> {
                             u64::from(id)
@@ -2133,6 +2208,7 @@ fn scan_dxil_info(
                                 has_buffer_uav = true;
                             }
                             let writes = !handle.annotated || handle.writes;
+                            let may_be_typed = !handle.annotated || handle.typed_buffer;
                             let idx_id = skip_null_guard(handle.index);
                             if handle.sampled && !writes {
                                 loaded_textures(idx_id, &mut texture_indices);
@@ -2154,9 +2230,25 @@ fn scan_dxil_info(
                                 &mut local,
                             ) {
                                 stage_bounded.extend_from_slice(&local);
+                                if may_be_typed && !typed_buf_unbounded {
+                                    for &elem in &local {
+                                        if let StageHeapElem::Table { slot, offset, .. } = elem
+                                            && slot < 16
+                                            && offset < 64
+                                        {
+                                            typed_buf_masks[usize::from(slot)] |= 1u64 << offset;
+                                        } else {
+                                            typed_buf_unbounded = true;
+                                            break;
+                                        }
+                                    }
+                                }
                             } else {
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
+                                if may_be_typed {
+                                    typed_buf_unbounded = true;
+                                }
                             }
                         }
                     }
@@ -2170,8 +2262,17 @@ fn scan_dxil_info(
     texture_indices.sort_unstable();
     texture_indices.dedup();
     let complete = seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len();
+    let typed_buffers = has_buf_load_store || (has_get_dims && has_typed_props);
+    let typed_buf_masks = if !typed_buffers {
+        Some([0u64; 16])
+    } else if !typed_buf_unbounded && complete {
+        Some(typed_buf_masks)
+    } else {
+        None
+    };
     Some(DxilInfo {
-        typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props),
+        typed_buffers,
+        typed_buf_masks,
         buffer_only: buffer_only && complete,
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,

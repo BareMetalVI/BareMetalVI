@@ -43,6 +43,25 @@ struct Buffer<Buf> {
     pool_way: Option<usize>,
 }
 
+/// Per-table filter telling `run_quick` which heap indices may promote cached `TypedBuffer` views.
+#[derive(Clone, Copy)]
+pub(super) enum TypedPromote {
+    None,
+    All,
+    Mask(usize, u64),
+}
+
+impl TypedPromote {
+    #[inline]
+    pub(super) fn wants(self, index: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Mask(base, bits) => index.checked_sub(base).is_some_and(|o| o < 64 && (bits >> o) & 1 != 0),
+        }
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn run_quick(
         &self,
@@ -52,7 +71,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         deps: (u64, u64),
         mode: PrepMode,
-        promote_typed: bool,
+        promote_typed: TypedPromote,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
@@ -88,7 +107,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         (memory, epoch): (u64, u64),
-        promote_typed: bool,
+        promote_typed: TypedPromote,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -194,7 +213,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             if depth.is_empty() { live_views &= !LIVE_DEPTH; }
                         }
                     }
-                    let direct_typed = if promote_typed && let Some((entry, is_typed)) = c.typed.get() {
+                    let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
                         writer.write_descriptor(index, entry);
                         self.typed_views
                             .set(self.typed_views.get() + u64::from(*is_typed));

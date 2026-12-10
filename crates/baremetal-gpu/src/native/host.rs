@@ -4946,10 +4946,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
+        let typed_masks = binding.and_then(|b| match &b.ps {
+            Some(ps) => super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
+            None => b.typed_buf_masks,
+        });
         let mut views = self.quick_views.replace(quick_run::Views::new());
         views.clear();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
+            let slot_promote = if !promote_typed {
+                quick_run::TypedPromote::None
+            } else if let Some(m) = typed_masks {
+                match m.get(slot).copied().unwrap_or(0) {
+                    0 => quick_run::TypedPromote::None,
+                    bits => quick_run::TypedPromote::Mask(*at, bits),
+                }
+            } else {
+                quick_run::TypedPromote::All
+            };
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -5055,7 +5069,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else if self.cache_mirrors {
                     #[cfg(target_os = "macos")]
                     let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
-                    self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote_typed)
+                    self.mirror_record_typed(h, index, record, pool_gen, res_gen, slot_promote.wants(index))
                 } else {
                     self.mirror(handle)
                 };
@@ -5118,7 +5132,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
+                exact_from = self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), mode, slot_promote, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);
                 }).unwrap_or(end);
                 checked += (exact_from - *at) as u64;
@@ -5213,6 +5227,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_typed {
             return;
         }
+        let masks = binding.and_then(|b| match &b.ps {
+            Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
+            None => b.typed_buf_masks,
+        });
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         type TypedSpec = (u64, u32, Format, bool);
@@ -5292,6 +5310,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
+            let slot_mask = match masks {
+                Some(m) => match m.get(slot).copied() {
+                    Some(sm) if sm != 0 => Some(sm),
+                    _ => continue,
+                },
+                None => None,
+            };
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
             if super::descriptors::tracing_formats() {
@@ -5299,7 +5324,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if !h.typed_pending.borrow().is_empty() {
                 indices.clear();
-                h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+                if let Some(sm) = slot_mask {
+                    h.typed_pending.borrow_mut().drain_mask(*at, end, sm, &mut indices);
+                } else {
+                    h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+                }
                 decode_typed(h, &indices, &mut decoded);
                 for entry in decoded.drain(..) {
                     promote(h, entry);

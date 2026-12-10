@@ -6189,6 +6189,66 @@ fn memory_table_ring_absorbs_streaming_burst_without_evicting_inflight_slots() {
 }
 
 #[test]
+fn dxil_scan_typed_buf_masks_bounded_table_with_bindless_texture() {
+    // Table slot 0 (s4):
+    //   entry 0 (+0x00): raw buffer load
+    //   entry 1 (+0x20): raw buffer store
+    //   entry 2 (+0x40): TypedBuffer store (`buffer_store_format_xyzw`)
+    // Resource heap (s6): dynamic bindless texture load (`image_load`), setting `cs.heap == true`
+    // and `heap_access.unbounded == true`.
+    const CS_BOUNDED_TYPED_WITH_BINDLESS_TEX: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0  (entry 0: raw)
+        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20 (entry 1: raw)
+        0xF408_0505, 0xFA00_0040, // s_load_dwordx4 s[20:23], s[10:11], 0x40 (entry 2: typed)
+        0x7E10_0500, // v_readfirstlane_b32 s8, v0
+        0x8F08_8508, // s_lshl_b32 s8, s8, 5
+        0xBE80_0306, // s_mov_b32 s0, s6
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF40C_0600, 0x1000_0000, // s_load_dwordx8 s[24:31], s[0:1], s8 (bindless texture)
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF000_1F08, 0x0006_0200, // image_load v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE038_0000, 0x8003_0600, // buffer_load_dwordx4 v[6:9], off, s[12:15], 0
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE01C_2000, 0x8005_0200, // buffer_store_format_xyzw v[2:5], v0, s[20:23], 0 idxen
+        0xE078_0000, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let mut uav0 = [0u8; 32];
+    uav0[0] = 0x41;
+    uav0[4..6].copy_from_slice(&[3, 3]);
+    uav0[16] = 1;
+    uav0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut uav1 = uav0;
+    uav1[8] = 8; // +8 dwords = +32 bytes (entry 1)
+    let mut uav2 = uav0;
+    uav2[8] = 16; // +16 dwords = +64 bytes (entry 2)
+
+    let c = crate::pipeline::test_compute_container(
+        CS_BOUNDED_TYPED_WITH_BINDLESS_TEX,
+        &[uav0, uav1, uav2],
+        7,
+    );
+    let cs = crate::native::shaders::translate(&c).unwrap();
+    let binding = Binding::of(&cs);
+    assert!(cs.heap, "bindless texture load must mark shader.heap");
+    assert!(binding.heap_access.unbounded, "dynamic texture index leaves heap_access unbounded");
+    assert!(binding.typed_buffers, "buffer_store_format_xyzw marks typed_buffers");
+    let mut want = [0u64; 16];
+    want[0] = 1u64 << 2;
+    assert_eq!(binding.typed_buf_masks, Some(want));
+    assert!(
+        !binding.heap_typed_buffers,
+        "bounded TypedBuffer table mask clears heap_typed_buffers even when bindless textures set shader.heap"
+    );
+}
+
+#[test]
 fn classify_changes_hits_entry_cache_without_locking_views_and_invalidates_on_forget() {
     use crate::descriptor::{VIEW_LOCKS, View, forget, record};
     const PAGE: usize = 65536;
@@ -6230,4 +6290,135 @@ fn classify_changes_hits_entry_cache_without_locking_views_and_invalidates_on_fo
     assert!(!heap.heap.borrow().contains_key(&2), "stale view must not be mirrored");
     h.drop_heap(start);
     let _ = records;
+}
+
+#[test]
+fn dxil_scan_typed_buf_masks_falls_back_to_none_for_unbounded_or_fixed_typed_handle() {
+    // Dynamic typed buffer indexed directly from the resource heap (s6 + v0 * 32).
+    const CS_DYNAMIC_HEAP_TYPED: &[u32] = &[
+        0x7E10_0500, // v_readfirstlane_b32 s8, v0
+        0x8F08_8508, // s_lshl_b32 s8, s8, 5
+        0xBE80_0306, // s_mov_b32 s0, s6
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0300, 0x1000_0000, // s_load_dwordx4 s[12:15], s[0:1], s8
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE01C_2000, 0x8003_0200, // buffer_store_format_xyzw v[2:5], v0, s[12:15], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    // Fixed-index typed buffer directly from the resource heap (s6 + 0x40 -> Fixed { index: 2 }).
+    const CS_FIXED_HEAP_TYPED: &[u32] = &[
+        0xBE80_0306, // s_mov_b32 s0, s6
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0300, 0xFA00_0040, // s_load_dwordx4 s[12:15], s[0:1], 0x40
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE01C_2000, 0x8003_0200, // buffer_store_format_xyzw v[2:5], v0, s[12:15], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+
+    for (label, code) in [
+        ("dynamic heap typed buffer", CS_DYNAMIC_HEAP_TYPED),
+        ("fixed heap typed buffer", CS_FIXED_HEAP_TYPED),
+    ] {
+        let cs = crate::native::shaders::translate(&crate::pipeline::test_compute_container(code, &[uav], 7))
+            .unwrap();
+        let binding = Binding::of(&cs);
+        assert!(cs.heap, "{label}: expected shader.heap");
+        assert!(binding.typed_buffers, "{label}: expected typed_buffers");
+        assert_eq!(binding.typed_buf_masks, None, "{label}: must fall back to None");
+        assert!(binding.heap_typed_buffers, "{label}: must keep heap_typed_buffers = true");
+    }
+}
+
+#[test]
+fn materialize_typed_buffers_respects_per_slot_masks_and_fallback() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_details.set(true);
+    let records = vec![[0u32; 8]; 80].into_boxed_slice();
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 80).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let record_typed = |slot: usize| {
+        let mut desc = [0u32; 16];
+        // R32G32B32A32_FLOAT (2) explicit typed buffer SRV, 8 elements.
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000 + (slot as u32) * 0x100, 0);
+        crate::descriptor::record(start + (slot as u64) * 32, View::Placed(false, res, desc));
+        assert!(h.mirror(start + (slot as u64) * 32).unwrap());
+    };
+    // Slot 0 table at 0..4, slot 1 table at 10..14, cross-64-boundary table at 62..68,
+    // and an explicit typed buffer outside all tables at 75.
+    for slot in [0, 1, 2, 3, 10, 11, 12, 13, 62, 63, 64, 65, 75] {
+        record_typed(slot);
+    }
+    assert_eq!(heap.typed_pending.borrow().count(), 13);
+
+    // 1. Bounded masks: slot 0 bit 2 only, slot 1 masked out (0), slot 2 crosses word boundary
+    //    (at = 62, bits 0 and 3 -> indices 62 and 65).
+    let mut vs_masks = [0u64; 16];
+    vs_masks[0] = 1u64 << 2;
+    let mut ps_masks = [0u64; 16];
+    ps_masks[2] = (1u64 << 0) | (1u64 << 3);
+    let binding_masked = Binding {
+        table_entries: vec![(0, 4), (1, 4), (2, 4)],
+        typed_buffers: true,
+        heap_typed_buffers: false,
+        typed_buf_masks: Some(vs_masks),
+        ps: Some(Rc::new(Binding {
+            typed_buffers: true,
+            heap_typed_buffers: false,
+            typed_buf_masks: Some(ps_masks),
+            ..Binding::default()
+        })),
+        ..Binding::default()
+    };
+    let roots = [
+        Some(Root::Table(heap.clone(), 0)),
+        Some(Root::Table(heap.clone(), 10)),
+        Some(Root::Table(heap.clone(), 62)),
+    ];
+    h.materialize_typed_buffers(&roots, Some(&binding_masked), Some(&heap));
+    assert_eq!(h.typed_views(), 3, "only slot 0 offset 2 and slot 2 offsets 0,3 should promote");
+    for promoted in [2, 62, 65] {
+        assert!(!heap.typed_pending.borrow().contains(promoted), "slot {promoted} must be promoted");
+    }
+    for untouched in [0, 1, 3, 10, 11, 12, 13, 63, 64, 75] {
+        assert!(
+            heap.typed_pending.borrow().contains(untouched),
+            "unmasked slot {untouched} must remain pending"
+        );
+    }
+
+    // 2. Fallback when either stage has `typed_buf_masks == None`: promotes all remaining bound
+    //    table entries (and explicit heap entry 75 when `heap_typed_buffers == true`).
+    let binding_fallback = Binding {
+        table_entries: vec![(0, 4), (1, 4), (2, 4)],
+        typed_buffers: true,
+        heap_typed_buffers: false,
+        typed_buf_masks: Some(vs_masks),
+        ps: Some(Rc::new(Binding {
+            typed_buffers: true,
+            heap_typed_buffers: true,
+            typed_buf_masks: None,
+            ..Binding::default()
+        })),
+        ..Binding::default()
+    };
+    h.materialize_typed_buffers(&roots, Some(&binding_fallback), Some(&heap));
+    assert!(heap.typed_pending.borrow().is_empty(), "fallback must promote all remaining slots");
+    assert_eq!(h.typed_views(), 13);
 }

@@ -739,7 +739,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(p) = &ps_full {
             vs_binding.typed_buffers |= p.typed_buffers;
             vs_binding.heap_typed_buffers |= p.heap_typed_buffers;
+            vs_binding.typed_buf_masks =
+                super::list::combine_typed_buf_masks(vs_binding.typed_buf_masks, p.typed_buf_masks);
             vs_binding.ps_heap_access = Some(p.heap_access.clone());
+        }
+        if !more.is_empty() {
+            vs_binding.typed_buf_masks = None;
+            vs_binding.heap_typed_buffers |= vs_binding.typed_buffers && vs_binding.heap;
         }
         // As for compute: without the host's layout the converter makes the user-data block a
         // root CBV (a pointer), while the host writes its dwords inline, so the shader reads its
