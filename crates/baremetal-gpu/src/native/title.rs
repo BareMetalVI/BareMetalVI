@@ -1934,7 +1934,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             }
         };
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, _gpu_waits: Vec<ValueWait>| {
             let mut cur_waits: Vec<(Rc<B::Fence>, u64)>;
             let mut per_seg_waits: Vec<(Rc<NativeList<B>>, Vec<(Rc<B::Fence>, u64)>)> =
                 Vec::with_capacity(lists.len());
@@ -2075,6 +2075,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            gpu: None,
         });
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
