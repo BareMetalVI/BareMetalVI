@@ -795,6 +795,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             frame_time::count(Metric::GuestSlots, slots);
             #[cfg(all(test, target_os = "macos"))]
             GUEST_SLOTS.with(|total| total.set(total.get() + slots));
+            if self.pool_chunks.enabled() && !compact.is_empty() {
+                self.note_guest_ranges(compact.iter().map(|e| {
+                    let (va, len, _) = baremetal_backend::guest_descriptor::vsharp_range(e.v);
+                    (va, len)
+                }));
+            }
             let table = if compact.is_empty() {
                 None
             } else {
@@ -919,6 +925,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         frame_time::count(Metric::GuestSlots, slots);
         #[cfg(all(test, target_os = "macos"))]
         GUEST_SLOTS.with(|total| total.set(total.get() + slots));
+        if self.pool_chunks.enabled() && !entries.is_empty() {
+            self.note_guest_ranges(
+                entries.iter().map(|e| baremetal_backend::guest_descriptor::view_range(&e.slot)),
+            );
+        }
         let table = if entries.is_empty() {
             None
         } else {
@@ -989,7 +1000,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             std::slice::from_raw_parts(table.ptr().cast::<u32>().cast_const(), table.byte_len() / 4)
         };
         let first = addr::pair_index(heap.count as u32, 0);
-        let mut check = super::guest_check::GuestCheck::new(words, first, first + addr::RESERVED as u32);
+        let mut check = super::guest_check::GuestCheck::new(
+            words,
+            first,
+            first + addr::reserved_for(self.pool_chunks.enabled()) as u32,
+        );
         // A backend without entry words (none translates on the GPU) keeps the kernel's verdict.
         let base = |pair: u32| {
             self.backend

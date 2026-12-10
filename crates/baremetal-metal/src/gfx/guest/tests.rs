@@ -725,3 +725,12 @@ fn the_kernel_rejects_exactly_what_the_cpu_rule_rejects() {
     assert_eq!(feedback.reasons, reasons);
     assert!(reasons.iter().all(|&n| n > 0), "every rule is exercised: {reasons:?}");
 }
+
+#[test]
+fn pair_entries_follow_pool_chunks_switch() {
+    assert_eq!(pair_entries_for(None), PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("0")), PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("1")), CHUNKED_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("2")), CHUNKED_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("3")), CHUNKED_PAIR_ENTRIES);
+}

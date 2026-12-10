@@ -339,6 +339,8 @@ super::switches! {
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
     PLAIN_READS: Bool = "on", Gpu, KillSwitch, Number,
         "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
+    POOL_CHUNKS: Enum = "0", Gpu, Experimental, Value,
+        "Wrap title pools in lazy sub-pool chunks instead of whole pools (0: off, 1: 4 MiB, 2: 16 MiB, 3: 8 MiB)";
     POOL_MAP_SIGNATURE: Enum = "1", Gpu, Experimental, Value,
         "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

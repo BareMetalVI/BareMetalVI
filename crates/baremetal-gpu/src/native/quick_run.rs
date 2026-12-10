@@ -148,6 +148,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
         let mut pool = self.last_pool.borrow_mut();
+        let pool_chunks = self.pool_chunks.borrow_buffers();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let mut processed = 0;
         for &(index, record, kind) in entries {
@@ -263,7 +264,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ..
                 } => {
                     let Some(buffer) =
-                        self.quick_buffer(record, addr, size, &pool, cache.as_deref())
+                        self.quick_buffer(record, addr, size, &pool, pool_chunks.as_deref(), cache.as_deref())
                     else {
                         // Let the ordered path drain releases or resolve a new pool or span
                         // once these borrows have been dropped.
@@ -405,6 +406,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         addr: u64,
         size: u32,
         pool: &PoolHits<B::Buffer>,
+        pool_chunks: Option<&baremetal_core::fast_hash::HashMap<(usize, usize, usize), Rc<B::Buffer>>>,
         cache: Option<&EntryCache<B::Buffer>>,
     ) -> Option<Buffer<B::Buffer>> {
         if self.entry_mode.get() == EntryMode::Verify
@@ -428,12 +430,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if mapping_first && pool.generation == generation {
             let end = addr.checked_add(u64::from(size.max(1)))?;
             for (way, hit) in pool.hits.iter().enumerate() {
-                let Some((mapping, buf, sig)) = hit else {
+                let Some((mapping, buf, buf_start, buf_end, sig)) = hit else {
                     continue;
                 };
                 if !(mapping.at <= addr && end <= mapping.at.saturating_add(mapping.len)) {
                     continue;
                 }
+                let ptr_u = mapping.base + mapping.offset as usize + (addr - mapping.at) as usize;
+                let need_end = ptr_u.saturating_add(size.max(1) as usize);
+                let hit_buf = if ptr_u >= *buf_start && need_end <= *buf_end {
+                    buf.clone()
+                } else if let Some(chunks) = pool_chunks
+                    && let Some(chunk_buf) = self.pool_chunks.lookup_cached(
+                        chunks,
+                        mapping.pool,
+                        mapping.base,
+                        mapping.pool_len as usize,
+                        ptr_u,
+                        size,
+                    )
+                {
+                    chunk_buf
+                } else {
+                    continue;
+                };
                 // A buffer at an unaligned mapping edge can fit while its followed pages cross
                 // the edge. Let the ordered resolver compute that signature.
                 let sig = if !self.follow_pool_views || size == 0 {
@@ -445,10 +465,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     *sig
                 };
-                let ptr = (mapping.base as u64 + mapping.offset + addr - mapping.at) as *const u8;
-                let words = cache.and_then(|_| self.backend.buffer_words(buf, ptr, size));
+                let ptr = ptr_u as *const u8;
+                let words = cache.and_then(|_| self.backend.buffer_words(&hit_buf, ptr, size));
                 return Some(Buffer {
-                    buf: buf.clone(),
+                    buf: hit_buf,
                     ptr,
                     sig,
                     words,
@@ -551,11 +571,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } => {
                 let cache =
                     (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+                let pool_chunks = self.pool_chunks.borrow_buffers();
                 let b = self.quick_buffer(
                     record,
                     addr,
                     size,
                     &self.last_pool.borrow(),
+                    pool_chunks.as_deref(),
                     cache.as_deref(),
                 )?;
                 let words = b

@@ -154,7 +154,7 @@ type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), OwnBuffe
 
 type DepthTextures<T> = RefCell<CacheMap<usize, (Rc<T>, TextureDesc)>>;
 /// A pool mapping resolved, its buffer, and the mapping's signature if asked for.
-type PoolWay<Buf> = (Mapping, Rc<Buf>, Option<u64>);
+pub(super) type PoolWay<Buf> = (Mapping, Rc<Buf>, usize, usize, Option<u64>);
 /// Pool mappings resolved last, most recent first, for one pool-table generation: a buffer view
 /// that fits one of them needs no search and no buffer lookup.
 struct PoolHits<Buf> {
@@ -337,7 +337,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     note_written_epoch: Cell<u64>,
     note_written_scratch: RefCell<Vec<usize>>,
     memory_table_fast: super::command_verify::PrepMode,
-    memory_table_scratch: RefCell<Vec<u32>>,
+    pub(super) memory_table_scratch: RefCell<Vec<u32>>,
     typed_indices_scratch: RefCell<Vec<usize>>,
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
@@ -357,9 +357,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     mirror_cache_index: RefCell<mirror_cache::MirrorCacheIndex>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
-    memory: Arc<PoolTable>,
+    pub(super) memory: Arc<PoolTable>,
     /// A buffer over each pool, made the first time the GPU needs it.
     buffers: RefCell<CacheMap<usize, Rc<B::Buffer>>>,
+    pub(super) pool_chunks: super::pool_chunks::PoolChunks<B::Buffer>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -392,7 +393,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<CacheMap<usize, (usize, usize)>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
-    contract: RefCell<Contract<B>>,
+    pub(super) contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
     spans: RefCell<HashMap<(usize, usize), Span<B>>>,
@@ -410,7 +411,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// a span.
     spans_looked: std::cell::Cell<u64>,
     /// Calls of [`Self::execute`] so far.
-    submissions: std::cell::Cell<u64>,
+    pub(super) submissions: std::cell::Cell<u64>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
     unset_roots: std::cell::Cell<u64>,
     /// Draws and clears dropped because none of their targets has a host texture.
@@ -533,7 +534,7 @@ type RetiredSpan<Buf> = (u64, Option<u64>, Rc<Buf>);
 /// Whether a replaced span buffer retired at submission `at` with work mark `mark` may go at
 /// submission `now`: once the work before `mark` has finished (`done`), or without a mark after
 /// [`SPAN_GRACE`] submissions.
-fn span_may_go(at: u64, mark: Option<u64>, now: u64, done: impl FnOnce(u64) -> bool) -> bool {
+pub(super) fn span_may_go(at: u64, mark: Option<u64>, now: u64, done: impl FnOnce(u64) -> bool) -> bool {
     match mark {
         Some(mark) => done(mark),
         None => at + SPAN_GRACE <= now,
@@ -560,8 +561,8 @@ pub(super) type SpanRef = ((usize, usize), u64);
 const SPAN_LIMIT: usize = 1 << 30;
 const IDLE_SPANS: usize = 64;
 
-struct Contract<B: GraphicsBackend> {
-    pairs: Pairs,
+pub(super) struct Contract<B: GraphicsBackend> {
+    pub(super) pairs: Pairs,
     /// The memory the null view (pair 0) has, with size 0.
     null: Option<Rc<Pages<B>>>,
     /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
@@ -622,21 +623,21 @@ struct Prep<B: GraphicsBackend> {
     root_cbv_reads: (usize, usize),
 }
 
-struct TableSlot<B: GraphicsBackend> {
-    pages: Rc<Pages<B>>,
-    submitted_at: u64,
-    work_mark: Option<u64>,
+pub(super) struct TableSlot<B: GraphicsBackend> {
+    pub(super) pages: Rc<Pages<B>>,
+    pub(super) submitted_at: u64,
+    pub(super) work_mark: Option<u64>,
     /// Dirty dword runs accumulated since this slot was last synced, or `None` when a full write
     /// is required (fresh allocation or `full_rebuild`).
-    pending_runs: Option<Vec<std::ops::Range<usize>>>,
+    pub(super) pending_runs: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// Per-heap incremental 32 KiB L2 page-table cache paired with a persistent reusable GPU buffer
 /// ring (triple-buffered, up to 4 slots) so streaming remaps patch only dirty 32 KiB L2 blocks.
 pub(super) struct HeapPageTable<B: GraphicsBackend> {
     cache: addr::PageTableCache,
-    ring: Vec<TableSlot<B>>,
-    current: Option<usize>,
+    pub(super) ring: Vec<TableSlot<B>>,
+    pub(super) current: Option<usize>,
 }
 
 impl<B: GraphicsBackend> Default for HeapPageTable<B> {
@@ -971,6 +972,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// A host over a pool table the pool observer already feeds.
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
+        let pool_chunks = super::pool_chunks::PoolChunks::from_env();
+        let pairs_limit = if pool_chunks.enabled() { addr::CHUNKED_PAIRS } else { addr::PAIRS };
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -1031,6 +1034,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             trace_mirrors: frame_time::enabled(),
             memory,
             buffers: RefCell::default(),
+            pool_chunks,
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -1046,7 +1050,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
-            contract: RefCell::default(),
+            contract: RefCell::new(Contract { pairs: Pairs::with_limit(pairs_limit), ..Contract::default() }),
             spans: RefCell::default(),
             retired_spans: RefCell::default(),
             // Not a generation the table has: the first submission checks.
@@ -1433,7 +1437,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         crate::native::freed::check(addr, len, "resolve");
         self.forget_released();
         match self.memory.resolve(addr, len) {
-            Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr)),
+            Some((pool, ptr)) => Ok((self.pool_buf_at(pool.id, pool.base, pool.len, ptr, len)?, ptr)),
             None => self.own_buffer(addr, len)
                 .map_or_else(|| self.span(addr, len).map(|(buf, ptr, _)| (buf, ptr)), Ok),
         }
@@ -1449,7 +1453,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         match self.memory.resolve(addr, len) {
             Some((pool, ptr)) => Ok(ResolvedView {
-                buf: self.pool_buffer(pool.id, pool.base, pool.len)?,
+                buf: self.pool_buf_at(pool.id, pool.base, pool.len, ptr, len)?,
                 ptr,
                 span: None,
                 own: None,
@@ -1490,21 +1494,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         // The reference remembers one mapping; a ring heap's views alternate over a few pools.
         let ways = if self.dense_entries { POOL_WAYS } else { 1 };
+        let mut matched_way: Option<(usize, Mapping, Option<u64>)> = None;
         {
             let mut last = self.last_pool.borrow_mut();
             if last.generation == generation {
                 for i in 0..ways {
-                    if let Some((m, buf, sig)) = &last.hits[i]
+                    if let Some((m, buf, buf_start, buf_end, sig)) = &last.hits[i]
                         && fits(m)
                     {
-                        let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
-                        if i != 0 { last.hits.swap(0, i); }
-                        #[cfg(target_os = "macos")]
-                        if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
-                        return Ok(Some(found));
+                        let ptr_u = m.base + m.offset as usize + (addr - m.at) as usize;
+                        let need_end = ptr_u.saturating_add(len.max(1) as usize);
+                        if ptr_u >= *buf_start && need_end <= *buf_end {
+                            let found = (buf.clone(), ptr_u as *const u8, signature(m, *sig));
+                            if i != 0 { last.hits.swap(0, i); }
+                            #[cfg(target_os = "macos")]
+                            if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
+                            return Ok(Some(found));
+                        }
+                        if self.pool_chunks.enabled() {
+                            matched_way = Some((i, *m, *sig));
+                            break;
+                        }
                     }
                 }
             }
+        }
+        if let Some((way, m, of_mapping)) = matched_way {
+            let off = (m.offset + (addr - m.at)) as usize;
+            let (buf, buf_start, buf_end) = self.pool_buffer_span(m.pool, m.base, m.pool_len as usize, off, len as usize)?;
+            let mut last = self.last_pool.borrow_mut();
+            if last.generation == generation {
+                last.hits[way] = Some((m, buf.clone(), buf_start, buf_end, of_mapping));
+                if way != 0 { last.hits.swap(0, way); }
+            }
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
+            return Ok(Some((buf, (m.base + off) as *const u8, signature(&m, of_mapping))));
         }
         // One lookup in the pool table, not a snapshot of all of it (`mapping_list`): streaming
         // changes the table between draws, and a snapshot made again per change cost about a
@@ -1512,15 +1537,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // lookup, so a change after it only makes the hit below stale, never wrong.
         let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
         if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
-        let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
-        let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
+        let off = (m.offset + (addr - m.at)) as usize;
+        let (buf, buf_start, buf_end) = self.pool_buffer_span(m.pool, m.base, m.pool_len as usize, off, len as usize)?;
+        let ptr = (m.base + off) as *const u8;
         let of_mapping = self.pool_mapping_signature(&m, generation);
         let mut last = self.last_pool.borrow_mut();
         if last.generation != generation {
             *last = PoolHits { generation, hits: Default::default() };
         }
-        last.hits[..ways].rotate_right(1);
-        last.hits[0] = Some((m, buf.clone(), of_mapping));
+        super::pool_chunks::PoolChunks::record_pool_hit(&mut last.hits, ways, (m, buf.clone(), buf_start, buf_end, of_mapping));
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
         Ok(Some((buf, ptr, signature(&m, of_mapping))))
@@ -1817,7 +1842,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.forget_released();
         match self.memory.resolve_prefix(addr, len) {
             Some(super::memory::ResolvedPrefix::Linear(pool, ptr)) => {
-                Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
+                Ok((self.pool_buf_at(pool.id, pool.base, pool.len, ptr, len)?, ptr))
             }
             Some(super::memory::ResolvedPrefix::Scattered(covered)) => {
                 if let Some((buf, ptr, _)) = self.title_alias(addr, covered) {
@@ -1914,6 +1939,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut c = self.contract.borrow_mut();
             for &id in &gone {
                 kept.extend(buffers.remove(&id));
+                self.pool_chunks.release_pool(id, &mut kept);
                 freed_pairs.extend(c.pairs.release(id));
             }
             c.pairs.hold(&freed_pairs, self.backend.work_mark());
@@ -2246,6 +2272,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn buffer_breakdown(&self) -> String {
         let mib = |b: u64| b >> 20;
         let pools = self.buffers.borrow().len();
+        let chunk_summary = self.pool_chunks.summary();
         let tables = self.memory.mappings().1;
         let mut pool_lens: HashMap<usize, usize> = HashMap::new();
         for (_, _, p, _) in &tables {
@@ -2267,7 +2294,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let twins = self.twins.borrow();
         let twin_bytes: u64 = twins.values().flatten().map(|t| self.backend.texture_bytes(&t.depth)).sum();
         format!(
-            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB)",
+            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}{chunk_summary}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB)",
             mib(self.backend.allocated_bytes()),
             pool_lens.len(), mib(pool_bytes),
             spans.len(), mib(span_bytes),
@@ -2294,7 +2321,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The buffer over pool `id`, made the first time the GPU needs it.
-    fn pool_buffer(&self, id: usize, base: usize, len: usize) -> Result<Rc<B::Buffer>, String> {
+    pub(super) fn pool_buffer(&self, id: usize, base: usize, len: usize) -> Result<Rc<B::Buffer>, String> {
         let mut buffers = self.buffers.borrow_mut();
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
@@ -2715,7 +2742,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// and its null view index are constants, not the heap's length: sizing heap and table to
     /// `count` needs the shader to read a per-heap bound (a root constant, say) instead.
     fn resource_entries(count: usize) -> usize {
-        let entries = count + addr::RESERVED;
+        let entries = count + addr::active_reserved();
         if addr::fits(count) {
             entries.max(baremetal_shader::emit::HEAP_VIEWS as usize)
         } else {
@@ -5192,6 +5219,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The byte offset of the table's first entry in its heap.
                     (RootType::Table, Root::Table(h, at)) => (*at as u64 * Self::step(h.kind)) as u32,
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
+                        if self.pool_chunks.enabled() && u.dword == 0 && let Some(m) = self.memory.mapping_at(*a) {
+                            self.pool_chunks.note_mapping_addr(&m, *a);
+                        }
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
                         if u.dword == 0 && super::silent::on() {
@@ -5306,7 +5336,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let at = gpu(&buf, ptr);
             return Ok((buf, at));
         };
-        let buf = self.pool_buffer(pool.id, pool.base, pool.len)?;
+        let buf = self.pool_buf_at(pool.id, pool.base, pool.len, ptr, addr::PAGE)?;
         let made = (buf.clone(), gpu(&buf, ptr));
         memo.bufs.insert(a, made.clone());
         Ok(made)
@@ -5392,8 +5422,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.count
             ));
         }
+        let table_gen = self.pool_chunks.table_generation(self.memory.generation());
         if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
+            && *g == table_gen
         {
             return Ok(t.clone());
         }
@@ -5401,6 +5432,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let mut c = self.contract.borrow_mut();
         c.pairs.unhold(|m| self.backend.work_done(m));
+        if self.pool_chunks.enabled() {
+            return self.memory_table_chunked(heap, &mut c.pairs, table_gen);
+        }
         if self.memory_table_fast == super::command_verify::PrepMode::On {
             super::fast_trace::memory_table_built(false);
             let mut pt = heap.page_table.borrow_mut();
@@ -5578,11 +5612,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Pair 0, and a pair whose pool was released: the null view.
             let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
                 None => (null.buf.clone(), null.ptr().cast_const(), 0),
-                Some(key) => {
-                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize)?;
-                    let (from, size) = Pairs::span(&key);
-                    (buffer, (key.base + from as usize) as *const u8, size)
-                }
+                Some(key) => self.pair_buffer(&key)?,
             };
             // Both of the pair name the same bytes (the converter's descriptors are the same).
             for i in [index, index + 1] {
@@ -5598,7 +5628,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
-        addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
+        self.mapped_root_view_for(heap, mapping.as_ref(), a)
     }
 
     /// The pool table in title-address order, and its generation: made again only

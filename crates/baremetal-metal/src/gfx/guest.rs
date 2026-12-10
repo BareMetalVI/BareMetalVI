@@ -18,6 +18,16 @@ type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type Sink = Arc<Mutex<GuestFeedback>>;
 const DIFF_LIMIT: usize = 64;
 const PAIR_ENTRIES: u32 = 512;
+const CHUNKED_PAIR_ENTRIES: u32 = 4096;
+
+fn pair_entries_for(val: Option<&str>) -> u32 {
+    if matches!(val, Some("1" | "2" | "3")) { CHUNKED_PAIR_ENTRIES } else { PAIR_ENTRIES }
+}
+
+fn pair_entries() -> u32 {
+    static ENTRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ENTRIES.get_or_init(|| pair_entries_for(baremetal_core::switches::POOL_CHUNKS.var().ok().as_deref()))
+}
 const CHUNK_SHIFT: usize = 12;
 const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_LEN - 1;
@@ -633,7 +643,7 @@ impl Metal {
         sink: Sink,
     ) -> Result<Pending, &str> {
         let first = job.pairs_first;
-        let pair_end = first.saturating_add(PAIR_ENTRIES).min(heap.count as u32);
+        let pair_end = first.saturating_add(pair_entries()).min(heap.count as u32);
         let end = u64::from(job.entries.last().expect("nonempty guest job").index) + 1;
         let stride_end = end.min(u64::from(HEAP_VIEWS));
         let table = job.table.ok_or("missing guest descriptor page table")?;
@@ -743,7 +753,7 @@ impl Metal {
         sink: Sink,
     ) -> Result<Pending, &str> {
         let first = job.pairs_first;
-        let pair_end = first.saturating_add(PAIR_ENTRIES).min(heap.count as u32);
+        let pair_end = first.saturating_add(pair_entries()).min(heap.count as u32);
         let end = u64::from(job.max_index) + 1;
         let stride_end = end.min(u64::from(HEAP_VIEWS));
         let table = job.table.ok_or("missing guest descriptor page table")?;

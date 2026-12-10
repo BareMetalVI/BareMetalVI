@@ -78,6 +78,7 @@ pub use memory::set_pool_release_hook;
 pub mod offline;
 #[cfg(target_os = "macos")]
 mod pipeline_trace;
+pub(super) mod pool_chunks;
 mod prep_slot;
 pub mod shaders;
 pub mod silent;
