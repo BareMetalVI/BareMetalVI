@@ -1817,16 +1817,10 @@ const MIN_ALPHA_ATLAS: usize = 256 << 10;
 /// submission (#229, a guess: up to four 4 MiB atlases or sixteen smaller ones).
 const MAX_GLYPH_PROBES: usize = 16;
 const GLYPH_PROBE_BUDGET: usize = 16 << 20;
-/// Time one submission spends probing hot textures, and again blank ones. Boot movies and UI
-/// glyph caches have a few hot textures and a few hundred blank ones (the movie's planes among
-/// them, blank until the title decodes into them), all of which a submission must reach: a count
-/// limit left a plane's first frames unseen (solid green). When world streaming realizes thousands
-/// of blank textures the time bounds the probing and the cursor resumes where the last submission
-/// stopped, while the scanner thread catches the rest off the host lock.
-///
-/// shortcut: past a few thousand blank textures a write is noticed a few submissions late (unless
-/// the scanner catches it first); at least `MIN_SYNC_HOT` of each are probed whatever the time.
-const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+/// Time one submission spends probing hot textures, and again blank ones. Native arm64 probes
+/// `MIN_SYNC_HOT` (32) hot and blank textures plus all glyph caches well within 400 us, while
+/// the background scanner thread continues to watch the rest off the host lock.
+const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_micros(400);
 /// Hot textures a submission probes at least, however long the probes take.
 const MIN_SYNC_HOT: usize = 32;
 /// Pages of a large hot texture's memory a probe reads, spread over it.

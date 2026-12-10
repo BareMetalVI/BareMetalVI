@@ -240,7 +240,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     match c.image {
                         Some(key) => {
                             if images.of.insert(index, key) != Some(key) {
-                                images.entries.entry(key).or_default().push(index);
+                                let list = images.entries.entry(key).or_default();
+                                if list.last() != Some(&index) {
+                                    list.push(index);
+                                }
                             }
                         }
                         None if clean && !images.of.is_empty() => {

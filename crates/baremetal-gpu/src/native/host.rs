@@ -340,6 +340,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
     /// Side table of `Rc<CachedMirror>` captured during `classify_changes` for `Quick::Cached(u32)`.
     quick_cached: RefCell<Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>>,
+    /// Reusable `quick_run::Views` scratch across `remirror_tables` calls.
+    quick_views: RefCell<quick_run::Views>,
     /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
     entry_cache: RefCell<EntryCache<B::Buffer>>,
     entry_mode: Cell<EntryMode>,
@@ -1030,6 +1032,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
             quick_cached: RefCell::default(),
+            quick_views: RefCell::new(quick_run::Views::new()),
             entry_cache: RefCell::default(),
             entry_mode: Cell::new(match baremetal_core::switches::ENTRY_CACHE.value().as_str() {
                 "1" => EntryMode::On,
@@ -4865,7 +4868,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
-        let mut views = quick_run::Views::new();
+        let mut views = self.quick_views.replace(quick_run::Views::new());
+        views.clear();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -5085,6 +5089,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
         }
+        views.clear();
+        self.quick_views.replace(views);
     }
 
     /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
