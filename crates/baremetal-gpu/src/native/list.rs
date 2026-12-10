@@ -808,6 +808,9 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
+    /// Whether the shader writes to any buffer UAV (root UAV or heap/table raw, structured, or
+    /// typed buffer UAV — excluding texture UAVs which Metal hardware bounds-checks natively).
+    pub has_buffer_uav: bool,
     #[doc(hidden)]
     pub bake_meta_cache: BakeMetaCell,
 }
@@ -837,6 +840,7 @@ impl Default for Binding {
             split_mesh: false,
             name: Rc::from(""),
             rect_strip: false,
+            has_buffer_uav: false,
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -1133,6 +1137,7 @@ impl Binding {
             split_mesh: false,
             name: "".into(),
             rect_strip: false,
+            has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -1179,10 +1184,31 @@ impl Binding {
         }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,
-            // Memory no mapped pool holds is read through a view of size 0.
-            bounds_checked: true,
+            bounds_checked: self.needs_bounds_check(),
             static_samplers: self.static_samplers.clone(),
         })
+    }
+
+    /// Whether Apple Metal Shader Converter must emit explicit `IRCompatibilityFlagBoundsCheck`
+    /// bounds checks on buffer accesses for this shader.
+    ///
+    /// Kept enabled for:
+    /// - Shaders binding the title page table (`memory`), where unmapped 64 KiB pages are size-0 views.
+    /// - Shaders using `atomic_locks` (`VIEW_WRITES`) or writing to any buffer UAV (`has_buffer_uav`),
+    ///   so stores through a null (size-0) buffer UAV are dropped rather than writing the shared null page.
+    /// - The two irradiance-cache compute shaders (`24da8a76ee9d2bda` and `655606bde02cfb00`)
+    ///   that intentionally index past the end of the probe list with a sentinel and rely on
+    ///   D3D12 returning zeros.
+    ///
+    /// Safe to disable for all other graphics and compute shaders (including those reading the
+    /// host-allocated contiguous `view_addresses` table and texture-only UAV shaders, which
+    /// Metal's texture unit bounds-checks in hardware).
+    pub(crate) fn needs_bounds_check(&self) -> bool {
+        self.memory
+            || self.atomic_locks
+            || self.has_buffer_uav
+            || self.name.contains("24da8a76ee9d2bda")
+            || self.name.contains("655606bde02cfb00")
     }
 }
 
@@ -1191,6 +1217,7 @@ struct DxilInfo {
     buffer_only: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
+    has_buffer_uav: bool,
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -1216,6 +1243,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             buffer_only: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
+            has_buffer_uav: true,
         })
 }
 
@@ -1331,6 +1359,7 @@ fn scan_dxil_info(
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
+    let mut has_buffer_uav = false;
     let mut texture_indices = Vec::new();
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
@@ -1698,6 +1727,9 @@ fn scan_dxil_info(
                                                 let props = props_raw(p_val);
                                                 let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
                                                 let kind = props.map(|p| p & 0xff);
+                                                if is_uav && !matches!(kind, Some(1..=9 | 14)) {
+                                                    has_buffer_uav = true;
+                                                }
                                                 let mut raw = None;
                                                 if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
                                                     handle.annotated = true;
@@ -1740,6 +1772,7 @@ fn scan_dxil_info(
                                                         });
                                                     }
                                                     _ => {
+                                                        has_buffer_uav = true;
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
                                                             id: h_id, index: idx_val, annotated: true, writes: true, sampled: false,
@@ -1748,6 +1781,12 @@ fn scan_dxil_info(
                                                 }
                                                 Node::Other
                                             } else {
+                                                if Some(callee) == fn_create_from_binding
+                                                    || Some(callee) == fn_create_from_heap
+                                                    || Some(callee) == fn_annotate
+                                                {
+                                                    has_buffer_uav = true;
+                                                }
                                                 if texture_reads.contains(&callee)
                                                     && let Some(h) = arg(1).and_then(|id| u32::try_from(id).ok())
                                                     && let Some(Node::TextureHandle(original)) = node_at(h, &nodes)
@@ -2090,6 +2129,9 @@ fn scan_dxil_info(
                         let mut seen = Vec::new();
                         let mut local = Vec::new();
                         for handle in heap_handles {
+                            if !handle.annotated {
+                                has_buffer_uav = true;
+                            }
                             let writes = !handle.annotated || handle.writes;
                             let idx_id = skip_null_guard(handle.index);
                             if handle.sampled && !writes {
@@ -2127,15 +2169,17 @@ fn scan_dxil_info(
     dedup_stage_elems(&mut stage_bounded);
     texture_indices.sort_unstable();
     texture_indices.dedup();
+    let complete = seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len();
     Some(DxilInfo {
         typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props),
-        buffer_only: buffer_only && seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len(),
+        buffer_only: buffer_only && complete,
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
             unbounded_writes: stage_unbounded_writes,
             bounded: stage_bounded,
         },
         texture_indices,
+        has_buffer_uav: has_buffer_uav || !complete,
     })
 }
 
@@ -3843,5 +3887,31 @@ mod title_view_cost {
         s.collect_stale(&versions, &mut stale);
         stale.sort_unstable();
         assert_eq!(stale, vec![1, 2]);
+    }
+
+    #[test]
+    fn selective_bounds_check_keeps_memory_buffer_uav_and_irradiance_cache_shaders() {
+        use super::Binding;
+
+        let plain = Binding { dwords: 8, view_addresses: true, name: "compute 0123456789abcdef".into(), ..Binding::default() };
+        assert!(!plain.layout().unwrap().bounds_checked, "view_addresses alone does not need BOUNDS_CHECK");
+
+        let with_memory = Binding { dwords: 8, memory: true, ..Binding::default() };
+        assert!(with_memory.layout().unwrap().bounds_checked);
+
+        let with_buf_uav = Binding { dwords: 8, has_buffer_uav: true, ..Binding::default() };
+        assert!(with_buf_uav.layout().unwrap().bounds_checked);
+
+        let with_locks = Binding { dwords: 8, atomic_locks: true, ..Binding::default() };
+        assert!(with_locks.layout().unwrap().bounds_checked);
+
+        for name in [
+            "compute 24da8a76ee9d2bda",
+            "compute 655606bde02cfb00",
+            "compute 24da8a76ee9d2bda by thread counts",
+        ] {
+            let ic = Binding { dwords: 8, name: name.into(), ..Binding::default() };
+            assert!(ic.layout().unwrap().bounds_checked, "{name} must stay bounds-checked");
+        }
     }
 }
