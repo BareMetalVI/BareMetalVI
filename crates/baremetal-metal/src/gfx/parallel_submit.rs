@@ -1098,12 +1098,7 @@ pub(super) fn prepare_render_pass_desc(
         match c.clear {
             Some(v) => {
                 a.setLoadAction(MTLLoadAction::Clear);
-                a.setClearColor(MTLClearColor {
-                    red: v[0],
-                    green: v[1],
-                    blue: v[2],
-                    alpha: v[3],
-                });
+                a.setClearColor(clamp_clear_color(c.texture.tex.pixelFormat(), v));
             }
             None => a.setLoadAction(MTLLoadAction::Load),
         }
@@ -1133,6 +1128,58 @@ pub(super) fn prepare_render_pass_desc(
         }
     }
     Ok(Some((desc, rt_size, targetless)))
+}
+
+/// Clamps float clear values to the representable integer range for integer `MTLPixelFormat`s.
+///
+/// D3D12 `ClearRenderTargetView` passes `float[4]` even for integer targets (e.g., `+inf` on an
+/// `R32_UINT` DoF/depth-proxy target expecting `u32::MAX`). Passing non-finite or out-of-range
+/// `f64` values directly into `MTLClearColor` produces `0` on Apple AGX instead of saturating.
+pub(super) fn clamp_clear_color(format: MTLPixelFormat, v: [f64; 4]) -> MTLClearColor {
+    let clamp_int = |x: f64, lo: f64, hi: f64| -> f64 {
+        if x.is_nan() {
+            0.0
+        } else if x >= hi {
+            hi
+        } else if x <= lo {
+            lo
+        } else {
+            x.trunc()
+        }
+    };
+    let clamped = match format {
+        MTLPixelFormat::R8Uint | MTLPixelFormat::RG8Uint | MTLPixelFormat::RGBA8Uint => {
+            v.map(|x| clamp_int(x, 0.0, f64::from(u8::MAX)))
+        }
+        MTLPixelFormat::R16Uint | MTLPixelFormat::RG16Uint | MTLPixelFormat::RGBA16Uint => {
+            v.map(|x| clamp_int(x, 0.0, f64::from(u16::MAX)))
+        }
+        MTLPixelFormat::R32Uint | MTLPixelFormat::RG32Uint | MTLPixelFormat::RGBA32Uint => {
+            v.map(|x| clamp_int(x, 0.0, f64::from(u32::MAX)))
+        }
+        MTLPixelFormat::RGB10A2Uint => [
+            clamp_int(v[0], 0.0, 1023.0),
+            clamp_int(v[1], 0.0, 1023.0),
+            clamp_int(v[2], 0.0, 1023.0),
+            clamp_int(v[3], 0.0, 3.0),
+        ],
+        MTLPixelFormat::R8Sint | MTLPixelFormat::RG8Sint | MTLPixelFormat::RGBA8Sint => {
+            v.map(|x| clamp_int(x, f64::from(i8::MIN), f64::from(i8::MAX)))
+        }
+        MTLPixelFormat::R16Sint | MTLPixelFormat::RG16Sint | MTLPixelFormat::RGBA16Sint => {
+            v.map(|x| clamp_int(x, f64::from(i16::MIN), f64::from(i16::MAX)))
+        }
+        MTLPixelFormat::R32Sint | MTLPixelFormat::RG32Sint | MTLPixelFormat::RGBA32Sint => {
+            v.map(|x| clamp_int(x, f64::from(i32::MIN), f64::from(i32::MAX)))
+        }
+        _ => v,
+    };
+    MTLClearColor {
+        red: clamped[0],
+        green: clamped[1],
+        blue: clamped[2],
+        alpha: clamped[3],
+    }
 }
 
 pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
@@ -1271,4 +1318,82 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod clear_color_tests {
+    use super::*;
+    use baremetal_backend::backend::ComputeBackend;
+    use baremetal_backend::resources::{
+        BlitOp, ColorTarget, Format, GraphicsBackend, Pass, PassSubmission, RenderPass, TextureDesc,
+    };
+
+    #[test]
+    fn clamp_clear_color_clamps_integer_formats_and_preserves_floats() {
+        let u32_c = clamp_clear_color(
+            MTLPixelFormat::RGBA32Uint,
+            [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 42.9],
+        );
+        assert_eq!(u32_c.red, f64::from(u32::MAX));
+        assert_eq!(u32_c.green, 0.0);
+        assert_eq!(u32_c.blue, 0.0);
+        assert_eq!(u32_c.alpha, 42.0);
+
+        let u8_c = clamp_clear_color(MTLPixelFormat::RGBA8Uint, [300.0, -5.0, f64::NAN, 128.7]);
+        assert_eq!((u8_c.red, u8_c.green, u8_c.blue, u8_c.alpha), (255.0, 0.0, 0.0, 128.0));
+
+        let rgb10 = clamp_clear_color(MTLPixelFormat::RGB10A2Uint, [f64::INFINITY, 512.0, -1.0, 99.0]);
+        assert_eq!((rgb10.red, rgb10.green, rgb10.blue, rgb10.alpha), (1023.0, 512.0, 0.0, 3.0));
+
+        let s16 = clamp_clear_color(MTLPixelFormat::RGBA16Sint, [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -17.8]);
+        assert_eq!((s16.red, s16.green, s16.blue, s16.alpha), (32767.0, -32768.0, 0.0, -17.0));
+
+        let s32 = clamp_clear_color(MTLPixelFormat::R32Sint, [f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0]);
+        assert_eq!((s32.red, s32.green), (f64::from(i32::MAX), f64::from(i32::MIN)));
+
+        let f32_c = clamp_clear_color(MTLPixelFormat::RGBA16Float, [f64::INFINITY, -0.5, 1.25, 0.0]);
+        assert!(f32_c.red.is_infinite() && f32_c.red.is_sign_positive());
+        assert_eq!((f32_c.green, f32_c.blue), (-0.5, 1.25));
+    }
+
+    #[test]
+    fn gpu_r32_uint_infinity_clear_saturates_to_u32_max() {
+        let Ok(m) = Metal::new() else { return };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let tex = m.create_texture(&TextureDesc::d2(Format::R32Uint, 4, 4)).unwrap();
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let rp = RenderPass {
+            color: vec![ColorTarget {
+                texture: &tex,
+                clear: Some([f64::INFINITY, 0.0, 0.0, 0.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+        };
+        let copy = BlitOp::CopyTextureToBuffer {
+            src: &tex,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [4, 4, 1],
+            dst: (&buf, ptr),
+            len: 64,
+            row_pitch: 16,
+            slice_pitch: 64,
+        };
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Render(rp), Pass::Blit(vec![copy])],
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        // SAFETY: `buf` is 64 bytes of shared memory read after GPU fence completion.
+        let pixels = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), 16) };
+        assert_eq!(pixels, &[u32::MAX; 16], "R32_UINT +inf clear must saturate to u32::MAX on AGX");
+    }
+}
 
