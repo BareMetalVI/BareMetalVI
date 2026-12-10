@@ -420,10 +420,13 @@ pub(super) struct CachedMirror<E> {
     /// Latest pool-table generation this cached entry is known valid for. Updated in place by
     /// `refresh_spans` when an unrelated pool remap leaves this entry's backing range untouched.
     pub(super) memory: Cell<u64>,
+    /// Frame number on which `observe_cache_record` last recorded this entry in `cache_working`.
+    pub(super) observed_frame: Cell<u64>,
     pub(super) kind: HeapKind,
     pub(super) entry: E,
     pub(super) typed: std::cell::OnceCell<(E, bool)>,
     pub(super) pending: (bool, bool),
+    pub(super) has_aux: bool,
     pub(super) span: Option<SpanRef>,
     pub(super) title: Option<super::super::list::TitleView>,
     pub(super) image: Option<usize>,
@@ -640,7 +643,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache.remove(&record);
             return Err(Miss::Stale);
         }
-        self.observe_cache_record(record);
+        self.observe_cached_record(c, record);
         let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
@@ -702,19 +705,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.cache_mirrors { return; }
         self.observe_cache_record(stamp.record);
         let pending = heap.typed_pending.borrow();
+        let span = heap.spanned.borrow().get(&index).copied();
+        let twin_uav = heap.twin_uavs.borrow().get(&index).copied();
+        let twin_srv = heap.twin_srvs.borrow().get(&index).copied();
+        let depth_srv = heap.depth_srvs.borrow().get(&index).copied();
+        #[cfg(target_os = "macos")]
+        let observed_frame = if self.trace_mirrors { crate::frame::current() } else { u64::MAX };
+        #[cfg(not(target_os = "macos"))]
+        let observed_frame = u64::MAX;
         let c = Rc::new(CachedMirror {
             memory: Cell::new(stamp.memory),
+            observed_frame: Cell::new(observed_frame),
             stamp: stamp.clone(),
             kind: heap.kind,
             entry: self.backend.capture_descriptor(&heap.heap, index),
             typed: std::cell::OnceCell::new(),
             pending: (pending.contains(index), pending.is_explicit(index)),
-            span: heap.spanned.borrow().get(&index).copied(),
+            has_aux: span.is_some() || twin_uav.is_some() || twin_srv.is_some() || depth_srv.is_some(),
+            span,
             title: heap.title_views.borrow().get(&index).copied(),
             image: heap.shown(index),
-            twin_uav: heap.twin_uavs.borrow().get(&index).copied(),
-            twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
-            depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
+            twin_uav,
+            twin_srv,
+            depth_srv,
             stride: self.stride_word(Some(view)),
             image_word: self.image_word(view),
             address: self.address_words(Some(view)),
@@ -737,6 +750,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         cache.insert(stamp.record, c);
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
+    }
+
+    #[inline]
+    pub(super) fn observe_cached_record(&self, c: &CachedMirror<B::Descriptor>, record: [u8; 12]) {
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            let frame = crate::frame::current();
+            if c.observed_frame.get() != frame {
+                c.observed_frame.set(frame);
+                self.observe_cache_record(record);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (c, record);
     }
 
     pub(super) fn observe_cache_record(&self, record: [u8; 12]) {
@@ -815,10 +842,12 @@ mod mirror_cache_map_tests {
                 epoch: Cell::new(1),
             }),
             memory: Cell::new(1),
+            observed_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: tag,
             typed: std::cell::OnceCell::new(),
             pending: (false, false),
+            has_aux: false,
             span: None,
             title: None,
             image: None,

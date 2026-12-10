@@ -6422,3 +6422,52 @@ fn materialize_typed_buffers_respects_per_slot_masks_and_fallback() {
     assert!(heap.typed_pending.borrow().is_empty(), "fallback must promote all remaining slots");
     assert_eq!(h.typed_views(), 13);
 }
+
+#[test]
+fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let slots = vec![0u32; 8 * 8].into_boxed_slice();
+    let start = slots.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let key_depth = start as usize ^ 0x1111;
+    let key_plain = start as usize ^ 0x2222;
+    let desc = TextureDesc { mips: 1, ..TextureDesc::d2(Format::D32Float, 4, 4) };
+    let depth = h.texture(&desc).unwrap();
+    let plain = Rc::new(77);
+    h.register_texture(key_depth, &depth);
+    h.register_depth(key_depth, &depth, &desc);
+    h.register_texture(key_plain, &plain);
+
+    // Mirror both once to populate `mirror_cache`: depth SRV has `has_aux == true`, plain has `has_aux == false`.
+    let mapping = (1 << 12) | 4 | (5 << 3) | (1 << 9);
+    crate::descriptor::record(start, View::Shader(key_depth, Some([41, 4, mapping, 0, 0, 1, 0, 0, 0, 0])));
+    crate::descriptor::record(start + 32, View::Shader(key_plain, None));
+    assert!(h.mirror(start).unwrap());
+    assert!(h.mirror(start + 32).unwrap());
+    let depth_rec = record_at(start);
+    let plain_rec = record_at(start + 32);
+    assert!(h.mirror_cache.borrow().get(&depth_rec).unwrap().has_aux);
+    assert!(!h.mirror_cache.borrow().get(&plain_rec).unwrap().has_aux);
+
+    // Copy cached depth SRV to slot 2 via plain store and remirror (Quick::Cached with has_aux == true).
+    let root = [Some(Root::Table(heap.clone(), 0))];
+    // SAFETY: `slots` holds 8 32-byte records.
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, (start + 2 * 32) as *mut u8, 12); }
+    h.remirror_tables(&root, None);
+    assert_eq!(heap.depth_srvs.borrow().get(&2), Some(&key_depth));
+
+    // Overwrite slot 2 with cached plain SRV (has_aux == false): lazy AuxViews MUST still clear depth_srvs[2].
+    unsafe { std::ptr::copy_nonoverlapping((start + 32) as *const u8, (start + 2 * 32) as *mut u8, 12); }
+    h.remirror_tables(&root, None);
+    assert_eq!(heap.depth_srvs.borrow().get(&2), None);
+    assert_eq!(heap.shown(2), Some(key_plain));
+
+    // Re-running with zero changed slots skips `run_quick` cleanly.
+    let writes_before = h.backend.writes.get();
+    h.remirror_tables(&root, None);
+    assert_eq!(h.backend.writes.get(), writes_before);
+
+    crate::descriptor::forget(key_depth);
+    crate::descriptor::forget(key_plain);
+}

@@ -109,31 +109,78 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (memory, epoch): (u64, u64),
         promote_typed: TypedPromote,
     ) -> usize {
-        let (mut mirrored, mut pending) =
-            (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
-        let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
-        let mut title = heap.title_views.borrow_mut();
-        let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
-        let (mut spanned, mut unmapped) = (heap.spanned.borrow_mut(), heap.unmapped.borrow_mut());
-        let mut own = heap.own_buffers.borrow_mut();
-        let (mut uavs, mut srvs, mut depth) = (
-            heap.twin_uavs.borrow_mut(),
-            heap.twin_srvs.borrow_mut(),
-            heap.depth_srvs.borrow_mut(),
-        );
-        let mut slot_views = heap.slot_has_views.borrow_mut();
+        struct AuxViews<'a> {
+            spanned: std::cell::RefMut<'a, super::super::list::SpannedEntries>,
+            unmapped: std::cell::RefMut<'a, std::collections::BTreeMap<usize, (u64, u64)>>,
+            own: std::cell::RefMut<'a, super::super::list::OwnShown>,
+            uavs: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            srvs: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            depth: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            live: u8,
+        }
         const LIVE_SPANNED: u8 = 1 << 0;
         const LIVE_UNMAPPED: u8 = 1 << 1;
         const LIVE_OWN: u8 = 1 << 2;
         const LIVE_UAVS: u8 = 1 << 3;
         const LIVE_SRVS: u8 = 1 << 4;
         const LIVE_DEPTH: u8 = 1 << 5;
-        let mut live_views: u8 = (u8::from(!spanned.is_empty()) * LIVE_SPANNED)
-            | (u8::from(!unmapped.is_empty()) * LIVE_UNMAPPED)
-            | (u8::from(!own.of.is_empty()) * LIVE_OWN)
-            | (u8::from(!uavs.is_empty()) * LIVE_UAVS)
-            | (u8::from(!srvs.is_empty()) * LIVE_SRVS)
-            | (u8::from(!depth.is_empty()) * LIVE_DEPTH);
+        impl<'a> AuxViews<'a> {
+            #[cold]
+            #[inline(never)]
+            fn borrow<B: GraphicsBackend>(heap: &'a NativeHeap<B>) -> Self {
+                let spanned = heap.spanned.borrow_mut();
+                let unmapped = heap.unmapped.borrow_mut();
+                let own = heap.own_buffers.borrow_mut();
+                let uavs = heap.twin_uavs.borrow_mut();
+                let srvs = heap.twin_srvs.borrow_mut();
+                let depth = heap.depth_srvs.borrow_mut();
+                let live = (u8::from(!spanned.is_empty()) * LIVE_SPANNED)
+                    | (u8::from(!unmapped.is_empty()) * LIVE_UNMAPPED)
+                    | (u8::from(!own.of.is_empty()) * LIVE_OWN)
+                    | (u8::from(!uavs.is_empty()) * LIVE_UAVS)
+                    | (u8::from(!srvs.is_empty()) * LIVE_SRVS)
+                    | (u8::from(!depth.is_empty()) * LIVE_DEPTH);
+                Self { spanned, unmapped, own, uavs, srvs, depth, live }
+            }
+
+            #[inline]
+            fn remove(&mut self, index: usize) {
+                if self.live == 0 {
+                    return;
+                }
+                if self.live & LIVE_SPANNED != 0 {
+                    self.spanned.remove(&index);
+                    if self.spanned.is_empty() { self.live &= !LIVE_SPANNED; }
+                }
+                if self.live & LIVE_UNMAPPED != 0 {
+                    self.unmapped.remove(&index);
+                    if self.unmapped.is_empty() { self.live &= !LIVE_UNMAPPED; }
+                }
+                if self.live & LIVE_OWN != 0 {
+                    self.own.of.remove(&index);
+                    if self.own.of.is_empty() { self.live &= !LIVE_OWN; }
+                }
+                if self.live & LIVE_UAVS != 0 {
+                    self.uavs.remove(&index);
+                    if self.uavs.is_empty() { self.live &= !LIVE_UAVS; }
+                }
+                if self.live & LIVE_SRVS != 0 {
+                    self.srvs.remove(&index);
+                    if self.srvs.is_empty() { self.live &= !LIVE_SRVS; }
+                }
+                if self.live & LIVE_DEPTH != 0 {
+                    self.depth.remove(&index);
+                    if self.depth.is_empty() { self.live &= !LIVE_DEPTH; }
+                }
+            }
+        }
+        let (mut mirrored, mut pending) =
+            (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
+        let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+        let mut title = heap.title_views.borrow_mut();
+        let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
+        let mut slot_views = heap.slot_has_views.borrow_mut();
+        let mut aux: Option<AuxViews<'_>> = None;
         let mut has_pending = !pending.is_empty();
         #[inline(always)]
         fn take_slot_view_bit(bits: &mut [u64], index: usize) -> bool {
@@ -166,9 +213,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         };
-        let mut pool = self.last_pool.borrow_mut();
+        let mut pool = None;
+        let mut cache = None;
+        let entry_on = self.entry_mode.get() == EntryMode::On;
         let pool_chunks = self.pool_chunks.borrow_buffers();
-        let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let mut writer = self.backend.begin_heap_writes(&heap.heap);
         let freed_views = crate::descriptor::freed_views();
         let mut processed = 0;
@@ -183,35 +231,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Already validated and captured in `classify_changes` under the exact same
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
-                    self.observe_cache_record(record);
+                    self.observe_cached_record(c, record);
                     let mut st = (*c.stamp).clone();
                     st.memory = memory;
                     let clean = !mirrored.insert(index, st).is_some_and(|s| s.quick_buffer);
-                    if clean && live_views != 0 && take_slot_view_bit(&mut slot_views, index) {
-                        if live_views & LIVE_SPANNED != 0 {
-                            spanned.remove(&index);
-                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
-                        }
-                        if live_views & LIVE_UNMAPPED != 0 {
-                            unmapped.remove(&index);
-                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
-                        }
-                        if live_views & LIVE_OWN != 0 {
-                            own.of.remove(&index);
-                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
-                        }
-                        if live_views & LIVE_UAVS != 0 {
-                            uavs.remove(&index);
-                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
-                        }
-                        if live_views & LIVE_SRVS != 0 {
-                            srvs.remove(&index);
-                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
-                        }
-                        if live_views & LIVE_DEPTH != 0 {
-                            depth.remove(&index);
-                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
-                        }
+                    if clean && take_slot_view_bit(&mut slot_views, index) {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
                         writer.write_descriptor(index, entry);
@@ -228,34 +253,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Some(pages) = &*strides {
                         Self::write_stride_words(pages, index, c.stride, c.image_word);
                     }
-                    let mut added_view = false;
-                    if let Some(span) = c.span {
-                        spanned.insert(index, span);
-                        live_views |= LIVE_SPANNED;
-                        added_view = true;
+                    if c.has_aux {
+                        let a = aux.get_or_insert_with(|| AuxViews::borrow(heap));
+                        if let Some(span) = c.span {
+                            a.spanned.insert(index, span);
+                            a.live |= LIVE_SPANNED;
+                        }
+                        if let Some(key) = c.twin_uav {
+                            a.uavs.insert(index, key);
+                            a.live |= LIVE_UAVS;
+                        }
+                        if let Some(key) = c.twin_srv {
+                            a.srvs.insert(index, key);
+                            a.live |= LIVE_SRVS;
+                        }
+                        if let Some(key) = c.depth_srv {
+                            a.depth.insert(index, key);
+                            a.live |= LIVE_DEPTH;
+                        }
+                        set_slot_view_bit(&mut slot_views, index);
                     }
                     if let Some(tv) = c.title {
                         title.insert(index, tv);
                     } else if !title.is_empty() {
                         title.remove(&index);
-                    }
-                    if let Some(key) = c.twin_uav {
-                        uavs.insert(index, key);
-                        live_views |= LIVE_UAVS;
-                        added_view = true;
-                    }
-                    if let Some(key) = c.twin_srv {
-                        srvs.insert(index, key);
-                        live_views |= LIVE_SRVS;
-                        added_view = true;
-                    }
-                    if let Some(key) = c.depth_srv {
-                        depth.insert(index, key);
-                        live_views |= LIVE_DEPTH;
-                        added_view = true;
-                    }
-                    if added_view {
-                        set_slot_view_bit(&mut slot_views, index);
                     }
                     match c.image {
                         Some(key) => {
@@ -292,8 +313,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     constant,
                     ..
                 } => {
+                    let pool = pool.get_or_insert_with(|| self.last_pool.borrow_mut());
+                    let cache_ref = if entry_on {
+                        Some(&**cache.get_or_insert_with(|| self.entry_cache.borrow()))
+                    } else {
+                        None
+                    };
                     let Some(buffer) =
-                        self.quick_buffer(record, addr, size, &pool, pool_chunks.as_deref(), cache.as_deref(), freed_views)
+                        self.quick_buffer(record, addr, size, pool, pool_chunks.as_deref(), cache_ref, freed_views)
                     else {
                         // Let the ordered path drain releases or resolve a new pool or span
                         // once these borrows have been dropped.
@@ -315,31 +342,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let clean = !mirrored
                         .insert(index, self.quick_stamp(record, memory, epoch, key))
                         .is_some_and(|s| s.quick_buffer);
-                    if clean && live_views != 0 && take_slot_view_bit(&mut slot_views, index) {
-                        if live_views & LIVE_SPANNED != 0 {
-                            spanned.remove(&index);
-                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
-                        }
-                        if live_views & LIVE_UNMAPPED != 0 {
-                            unmapped.remove(&index);
-                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
-                        }
-                        if live_views & LIVE_OWN != 0 {
-                            own.of.remove(&index);
-                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
-                        }
-                        if live_views & LIVE_UAVS != 0 {
-                            uavs.remove(&index);
-                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
-                        }
-                        if live_views & LIVE_SRVS != 0 {
-                            srvs.remove(&index);
-                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
-                        }
-                        if live_views & LIVE_DEPTH != 0 {
-                            depth.remove(&index);
-                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
-                        }
+                    if clean && take_slot_view_bit(&mut slot_views, index) {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     tables(index, kind);
                     if let Some(sig) = buffer.sig {
@@ -382,34 +386,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = true;
                         pending.insert(index, (record, memory, epoch))
                     };
-                    if live_views != 0
-                        && !previous.as_ref().is_some_and(|s| s.quick_buffer)
+                    if !previous.as_ref().is_some_and(|s| s.quick_buffer)
                         && take_slot_view_bit(&mut slot_views, index)
                     {
-                        if live_views & LIVE_SPANNED != 0 {
-                            spanned.remove(&index);
-                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
-                        }
-                        if live_views & LIVE_UNMAPPED != 0 {
-                            unmapped.remove(&index);
-                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
-                        }
-                        if live_views & LIVE_OWN != 0 {
-                            own.of.remove(&index);
-                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
-                        }
-                        if live_views & LIVE_UAVS != 0 {
-                            uavs.remove(&index);
-                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
-                        }
-                        if live_views & LIVE_SRVS != 0 {
-                            srvs.remove(&index);
-                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
-                        }
-                        if live_views & LIVE_DEPTH != 0 {
-                            depth.remove(&index);
-                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
-                        }
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let already_zeroed = previous.is_none()

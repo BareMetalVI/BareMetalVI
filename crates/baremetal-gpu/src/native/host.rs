@@ -3980,9 +3980,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
+        saved: Option<&mut quick_run::Views>,
+    ) {
+        let end = end.min(heap.count);
+        if end.saturating_sub(at) <= 64 {
+            self.classify_changes_tiled_guest_with::<64, 1>(heap, at, end, dependencies, quick, cached_hits, saved);
+        } else {
+            self.classify_changes_tiled_guest_with::<512, 8>(heap, at, end, dependencies, quick, cached_hits, saved);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_changes_tiled_guest_with<const TILE_SLOTS: usize, const BIT_WORDS: usize>(
+        &self,
+        heap: &NativeHeap<B>,
+        at: usize,
+        end: usize,
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
         mut saved: Option<&mut quick_run::Views>,
     ) {
-        const TILE_SLOTS: usize = 512;
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let resources = self.resources.borrow();
@@ -3997,15 +4015,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
         let mut views = None;
         let mut stamps = mirrored.cursor();
-        let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
-        stale.clear();
-        let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
-        to_clear.clear();
+        let (mut stale, mut to_clear): (Option<Vec<usize>>, Option<Vec<usize>>) = (None, None);
+        let push_lazy = |slot: &mut Option<Vec<usize>>, cell: &RefCell<Vec<usize>>, idx: usize| {
+            slot.get_or_insert_with(|| { let mut v = std::mem::take(&mut *cell.borrow_mut()); v.clear(); v }).push(idx);
+        };
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
         let has_pending = !pending.is_empty();
-        let end = end.min(heap.count);
         let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
-        let mut guest_bits = [0u64; TILE_SLOTS / 64];
+        let mut guest_bits = [0u64; BIT_WORDS];
         let mut cursor = at;
         while cursor < end {
             let tile_len = (end - cursor).min(TILE_SLOTS);
@@ -4069,15 +4086,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     GuestClaim::Guest => {
                         if stamps.get(index).is_some() {
                             guest_state.mark_dirty(index);
-                            stale.push(index);
+                            push_lazy(&mut stale, &self.guest_stale, index);
                         } else if has_pending && pending.get(&index).is_some() {
-                            stale.push(index);
+                            push_lazy(&mut stale, &self.guest_stale, index);
                         }
                         continue;
                     }
                     GuestClaim::TypedPromoted => continue,
                     GuestClaim::ClearAndCpu => {
-                        to_clear.push(index);
+                        push_lazy(&mut to_clear, &self.guest_clear, index);
                         cleared_guest = true;
                     }
                     GuestClaim::Cpu => {}
@@ -4188,14 +4205,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         drop((mirrored, pending, views, guest_state));
         if let Some(batch) = direct_batch { batch.finish(self, heap); }
-        for &index in &to_clear {
-            self.clear_guest_entry(heap, index);
+        if let Some(mut to_clear) = to_clear {
+            for &index in &to_clear { self.clear_guest_entry(heap, index); }
+            to_clear.clear();
+            *self.guest_clear.borrow_mut() = to_clear;
         }
-        self.forget_guest_stamps(heap, &stale);
-        stale.clear();
-        to_clear.clear();
-        *self.guest_stale.borrow_mut() = stale;
-        *self.guest_clear.borrow_mut() = to_clear;
+        if let Some(mut stale) = stale {
+            self.forget_guest_stamps(heap, &stale);
+            stale.clear();
+            *self.guest_stale.borrow_mut() = stale;
+        }
     }
 
     /// [`Self::mirror_record`] for the two kinds a ring heap's fresh entries mostly are, with
@@ -5132,9 +5151,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), mode, slot_promote, |(index, record, kind)| {
-                    mirror_entry(index, record, true, kind, classified);
-                }).unwrap_or(end);
+                exact_from = if quick.is_empty() {
+                    end
+                } else {
+                    self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), mode, slot_promote, |(index, record, kind)| {
+                        mirror_entry(index, record, true, kind, classified);
+                    }).unwrap_or(end)
+                };
                 checked += (exact_from - *at) as u64;
                 cached_hits.clear();
                 self.quick_cached.replace(cached_hits);
