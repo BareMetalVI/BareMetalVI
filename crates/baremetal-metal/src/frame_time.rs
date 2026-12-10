@@ -193,6 +193,7 @@ metrics! {
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
     TableEntriesScanned => ("table_entries_scanned", Count),
+    RemirrorFastMismatch => ("remirror_fast_mismatch", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),

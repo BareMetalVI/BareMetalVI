@@ -6,6 +6,19 @@ type Classified = (usize, [u8; 12], Quick);
 pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
 type TableWords = ([u32; 8], u32);
 
+#[inline]
+pub(super) fn reusable_foreign<B: GraphicsBackend>(
+    heap: &NativeHeap<B>,
+    index: usize,
+    previous: &[u8; 12],
+) -> bool {
+    // A pending non-view records a prior clear. With no stamp or auxiliary views, only
+    // the pending bytes would change, and those bytes cannot match a future view record.
+    previous[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+        && heap.slot_has_views.borrow().get(index >> 6)
+            .is_none_or(|word| word & (1u64 << (index & 63)) == 0)
+}
+
 pub(super) struct Switch {
     mode: PrepMode,
     differences: Cell<u64>,
@@ -70,13 +83,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         deps: (u64, u64),
-        mode: PrepMode,
+        (mode, fast): (PrepMode, PrepMode),
         promote_typed: TypedPromote,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && !matches!(kind, Quick::General) {
-                let n = self.quick_run_prefix(heap, entries, cached_hits, views, deps, promote_typed);
+                let n = self.quick_run_prefix(heap, entries, cached_hits, views, deps, promote_typed, fast);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -108,6 +121,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         (memory, epoch): (u64, u64),
         promote_typed: TypedPromote,
+        fast: PrepMode,
     ) -> usize {
         struct AuxViews<'a> {
             spanned: std::cell::RefMut<'a, super::super::list::SpannedEntries>,
@@ -217,7 +231,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cache = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let pool_chunks = self.pool_chunks.borrow_buffers();
-        let mut writer = self.backend.begin_heap_writes(&heap.heap);
+        let begin_writes = || self.backend.begin_heap_writes(&heap.heap);
+        let mut writer = (fast != PrepMode::On).then(begin_writes);
         let freed_views = crate::descriptor::freed_views();
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
@@ -226,6 +241,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let mut local_mirror_cached = 0u64;
         for &(index, record, kind) in entries {
+            let verify_foreign = matches!(kind, Quick::VerifyForeign);
+            let kind = if verify_foreign {
+                Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
+            } else {
+                kind
+            };
             match kind {
                 Quick::Cached(hit_idx) => {
                     // Already validated and captured in `classify_changes` under the exact same
@@ -238,6 +259,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
+                    let writer = writer.get_or_insert_with(begin_writes);
                     let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
                         writer.write_descriptor(index, entry);
                         self.typed_views
@@ -352,6 +374,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         title.remove(&index);
                     }
                     // Raw backend writes only touch the backend heap.
+                    let writer = writer.get_or_insert_with(begin_writes);
                     if let Some(words) = buffer.words {
                         writer.write_buffer_words(index, &buffer.buf, words, size);
                     } else {
@@ -375,6 +398,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
                         || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
+                    let snapshot = || Self::quick_slot_words(
+                        index,
+                        self.backend.argument_words(&heap.heap, index),
+                        addresses.as_deref(),
+                        strides.as_deref(),
+                    );
+                    let before = verify_foreign.then(snapshot);
                     let previous = mirrored.remove(&index);
                     let prev_pending = if record != [0; 12]
                         && super::is_freelist_slot(&record, heap.count)
@@ -386,9 +416,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = true;
                         pending.insert(index, (record, memory, epoch))
                     };
-                    if !previous.as_ref().is_some_and(|s| s.quick_buffer)
-                        && take_slot_view_bit(&mut slot_views, index)
-                    {
+                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer)
+                        && take_slot_view_bit(&mut slot_views, index);
+                    if removed_views {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
@@ -399,6 +429,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         });
                     if !already_zeroed {
                         tables(index, kind);
+                    }
+                    if let Some(before) = before
+                        && (!already_zeroed || removed_views || before != snapshot()
+                            || mirrored.contains_key(&index)
+                            || pending.get(&index) != Some(&(record, memory, epoch)))
+                    {
+                        self.remirror_foreign_difference(heap, index);
                     }
                     self.count_quick(record, Some(reason), false);
                 }
@@ -571,13 +608,47 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Slot {
-    backend: Option<[u64; 3]>,
-    address: Option<[u32; 8]>,
-    stride: Option<[u32; 2]>,
+    words: SlotWords,
     stamp: Option<MirrorStamp>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SlotWords {
+    backend: Option<[u64; 3]>,
+    address: Option<[u32; 8]>,
+    stride: Option<[u32; 2]>,
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
+    #[cold]
+    fn remirror_foreign_difference(&self, heap: &NativeHeap<B>, index: usize) {
+        let differences = self.remirror_fast.differences.get() + 1;
+        self.remirror_fast.differences.set(differences);
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::RemirrorFastMismatch, 1);
+        if differences <= 64 {
+            tracing::warn!(differences, heap = heap.start, index, "remirror foreign reuse differs from the legacy mirror");
+        }
+    }
+
+    fn quick_slot_words(
+        index: usize,
+        backend: Option<[u64; 3]>,
+        addresses: Option<&Pages<B>>,
+        strides: Option<&Pages<B>>,
+    ) -> SlotWords {
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        let read = |pages: &Pages<B>, at: usize| {
+            // SAFETY: the tables allocate aligned dwords for these slots.
+            unsafe { pages.ptr().cast::<u32>().add(at).read_volatile() }
+        };
+        SlotWords {
+            backend,
+            address: addresses.map(|p| std::array::from_fn(|i| read(p, 8 * index + i))),
+            stride: strides.filter(|_| index < views).map(|p| [read(p, index), read(p, views + index)]),
+        }
+    }
+
     fn predict_quick(
         &self,
         heap: &NativeHeap<B>,
@@ -621,35 +692,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some((
             generation,
             Slot {
-                backend,
-                address: words.filter(|_| address).map(|w| w.0),
-                stride: words.filter(|_| stride).map(|w| [w.1, 0]),
+                words: SlotWords {
+                    backend,
+                    address: words.filter(|_| address).map(|w| w.0),
+                    stride: words.filter(|_| stride).map(|w| [w.1, 0]),
+                },
                 stamp,
             },
         ))
     }
 
     fn compare_quick(&self, heap: &NativeHeap<B>, index: usize, expected: Slot) {
-        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
-        let read = |pages: &Pages<B>, at: usize| {
-            // SAFETY: the table allocates these slots, and the CPU stores them as aligned dwords.
-            unsafe { pages.ptr().cast::<u32>().add(at).read_volatile() }
-        };
+        let words = Self::quick_slot_words(
+            index,
+            expected.words.backend.and_then(|_| self.backend.argument_words(&heap.heap, index)),
+            heap.addresses.borrow().as_deref(),
+            heap.strides.borrow().as_deref(),
+        );
         let actual = Slot {
-            backend: expected
-                .backend
-                .and_then(|_| self.backend.argument_words(&heap.heap, index)),
-            address: heap
-                .addresses
-                .borrow()
-                .as_ref()
-                .map(|p| std::array::from_fn(|i| read(p, 8 * index + i))),
-            stride: heap
-                .strides
-                .borrow()
-                .as_ref()
-                .filter(|_| index < views)
-                .map(|p| [read(p, index), read(p, views + index)]),
+            words,
             stamp: heap.mirrored.borrow().get(&index).cloned(),
         };
         if expected != actual {

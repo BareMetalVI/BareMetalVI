@@ -5167,8 +5167,18 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
 
 #[test]
 fn cached_typed_mirror_replays_typed_entry_directly() {
+    use mirror_cache::PrepMode;
+    for mode in [PrepMode::Off, PrepMode::On, PrepMode::Verify] {
+        check_cached_typed_mirror(mode);
+    }
+}
+
+fn check_cached_typed_mirror(mode: mirror_cache::PrepMode) {
     use crate::descriptor::View;
-    let h = NativeHost::new(Recording::default());
+    let mut h = NativeHost::new(Recording::default());
+    h.quick_run = quick_run::Switch::new(mirror_cache::PrepMode::On);
+    h.remirror_fast = quick_run::Switch::new(mode);
+    h.guest_mode = mirror_cache::PrepMode::On;
     h.backend.capture_details.set(true);
     let records = [0u32; 32];
     let start = records.as_ptr() as u64;
@@ -5254,6 +5264,105 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
     assert_eq!(addr_words, &[0; 8]);
+}
+
+#[test]
+fn remirror_fast_reuses_only_cleared_foreign_slots() {
+    use crate::descriptor::View;
+    use mirror_cache::PrepMode;
+
+    for mode in [PrepMode::Off, PrepMode::On, PrepMode::Verify] {
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_run = quick_run::Switch::new(PrepMode::On);
+        h.remirror_fast = quick_run::Switch::new(mode);
+        h.guest_mode = PrepMode::On;
+        h.fast_buffers = true;
+        h.dense_entries = true;
+        h.record_loads = true;
+        let mut records = [[0u32; 8]; 4];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, records.len()).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        let addresses = Rc::new(Pages::new(&h.backend, records.len() * 32).unwrap());
+        *heap.addresses.borrow_mut() = Some(addresses.clone());
+        let strides = Rc::new(Pages::new(&h.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8).unwrap());
+        *heap.strides.borrow_mut() = Some(strides.clone());
+        let key = start as usize ^ 0xa110;
+        let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        h.register_texture(key, &texture);
+        crate::descriptor::record(start, View::Shader(key, None));
+        records[1][0] = 0xaaaa_aaaa;
+        records[3][0] = 0xaaaa_aaaa;
+
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+        h.remirror_tables(&root, Some(&binding));
+        assert!(heap.mirrored.borrow().contains_key(&0));
+        assert!(!heap.pending_mirror.borrow().contains_key(&2));
+        let old = heap.pending_mirror.borrow().get(&1).unwrap().0;
+        let metal_before = h.backend.argument_words(&heap.heap, 1);
+        let quick_before = h.quick_mirrored.get();
+
+        records[0].fill(0); // A live view becoming empty still goes through the clear.
+        records[1][0] = 0xbbbb_bbbb;
+        // Auxiliary state can outlive a stamp. A foreign slot with such state still needs cleanup.
+        records[3][0] = 0xbbbb_bbbb;
+        heap.depth_srvs.borrow_mut().insert(3, key);
+        heap.slot_has_views.borrow_mut()[0] |= 1 << 3;
+        let scope = h.clean_tables.begin(true);
+        h.remirror_tables(&root, Some(&binding));
+        assert_eq!(h.quick_mirrored.get() - quick_before, if mode == PrepMode::On { 2 } else { 3 });
+        assert!(heap.mirrored.borrow().is_empty());
+        assert!(!heap.depth_srvs.borrow().contains_key(&3));
+        assert_eq!(h.backend.argument_words(&heap.heap, 1), metal_before);
+        assert_eq!(heap.pending_mirror.borrow().get(&1).unwrap().0,
+            if mode == PrepMode::On { old } else { record_at(start + 32) });
+        // SAFETY: the tables above each allocate the inspected slot.
+        assert_eq!(unsafe { addresses.ptr().cast::<[u32; 8]>().add(1).read() }, [0; 8]);
+        assert_eq!(unsafe { strides.ptr().cast::<u32>().add(1).read() }, 0);
+        assert_eq!(h.remirror_fast.differences(), 0);
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(), resources: h.resources_epoch.get(), spans: h.spans_made.get(),
+        };
+        assert!(h.clean_tables.contains((start, Rc::as_ptr(&heap).cast(), 0, 4), deps));
+        drop(scope);
+
+        // A foreign slot becoming a real view must invalidate the earlier clear.
+        crate::descriptor::record(start + 32, View::Shader(key, None));
+        h.remirror_tables(&root, Some(&binding));
+        assert_eq!(heap.mirrored.borrow().get(&1).unwrap().record, record_at(start + 32));
+        assert!(!heap.pending_mirror.borrow().contains_key(&1));
+        crate::descriptor::forget(key);
+    }
+}
+
+#[test]
+fn remirror_fast_verify_reports_a_false_reuse_decision() {
+    use mirror_cache::PrepMode;
+
+    let mut h = NativeHost::new(Recording::default());
+    h.remirror_fast = quick_run::Switch::new(PrepMode::Verify);
+    let mut records = [[0u32; 8]; 4];
+    let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, records.len()).unwrap();
+    let addresses = Rc::new(Pages::new(&h.backend, records.len() * 32).unwrap());
+    addresses.write_at(8, &[17u32; 8]);
+    *heap.addresses.borrow_mut() = Some(addresses.clone());
+    let record = [0xab; 12];
+    let resume = h.run_quick(
+        &heap,
+        &[(1, record, Quick::VerifyForeign)],
+        &[],
+        &Vec::new(),
+        (h.memory.generation(), h.resources_epoch.get()),
+        (PrepMode::On, PrepMode::Verify),
+        quick_run::TypedPromote::None,
+        |_| unreachable!("the legacy quick run handles a foreign slot"),
+    );
+    assert_eq!(resume, None);
+    assert_eq!(h.remirror_fast.differences(), 1);
+    assert_eq!(heap.pending_mirror.borrow().get(&1).unwrap().0, record);
+    // SAFETY: the allocation above includes all eight dwords of slot 1.
+    assert_eq!(unsafe { addresses.ptr().cast::<[u32; 8]>().add(1).read() }, [0; 8]);
 }
 
 #[test]

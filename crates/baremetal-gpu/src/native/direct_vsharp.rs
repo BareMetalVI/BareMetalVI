@@ -667,8 +667,16 @@ mod tests {
 
     #[test]
     fn direct_vsharp_writes_coherent_slot_addresses_and_strides_with_zero_guest_heap() {
+        for mode in [PrepMode::Off, PrepMode::On, PrepMode::Verify] {
+            check_direct_vsharp_writes(mode);
+        }
+    }
+
+    fn check_direct_vsharp_writes(mode: PrepMode) {
         let mut records = [[0u32; 8]; 16];
-        let (host, heap) = setup_direct_host(&mut records);
+        let (mut host, heap) = setup_direct_host(&mut records);
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(mode);
 
         let v_cbv = cbv_vsharp(0x7000_0400, 256);
         let v_srv = struct_vsharp(0x7000_1000, 10, 32);
