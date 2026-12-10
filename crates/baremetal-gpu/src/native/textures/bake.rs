@@ -1856,19 +1856,47 @@ impl ScannedTableSlots {
     }
 }
 
+/// Per-heap candidate index accumulator and occupancy bitset, stored inline in a tiny `Vec`
+/// (almost always length 1) to avoid per-draw `HashMap` probes and per-submission `Vec` churn.
+struct HeapScanSlot<B: PresentBackend + DescriptorBackend> {
+    heap_start: u64,
+    heap: Option<Rc<NativeHeap<B>>>,
+    indices: Vec<usize>,
+    pipeline: Rc<str>,
+    draws: u64,
+    seen_bits: Vec<u64>,
+}
+
+impl<B: PresentBackend + DescriptorBackend> HeapScanSlot<B> {
+    #[inline]
+    fn clear_bits(&mut self) {
+        if !self.seen_bits.is_empty() {
+            if self.indices.len() * 4 < self.seen_bits.len() {
+                for &idx in &self.indices {
+                    if let Some(w) = self.seen_bits.get_mut(idx >> 6) {
+                        *w = 0;
+                    }
+                }
+            } else {
+                self.seen_bits.fill(0);
+            }
+        }
+    }
+}
+
 /// What one kind of heap-indexing work named in a scan: the buffers, words, tables and indices
 /// seen, and the candidate indices by heap (its first entry's address).
 struct ScanPart<B: PresentBackend + DescriptorBackend> {
     last_buffer: Option<(u64, u64, usize)>,
     seen_buffers_inline: Vec<(u64, u64, usize)>,
     seen_buffers: HashSet<(u64, u64, usize)>,
+    seen_texture_spans: HashSet<(u64, u64, u32, u32)>,
     seen_texture_words: HashSet<(u64, u64)>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
     /// Per-(bindless heap, table heap) slot bitsets so overlapping/subrange tables never rescan slots.
     seen_table_slots: HashMap<(u64, u64), ScannedTableSlots>,
     seen_indices: HashSet<(u64, usize)>,
-    seen_bits_by_heap: HashMap<u64, Vec<u64>>,
-    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>,
+    heaps: Vec<HeapScanSlot<B>>,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
@@ -1877,22 +1905,56 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
             last_buffer: None,
             seen_buffers_inline: Vec::with_capacity(32),
             seen_buffers: HashSet::default(),
+            seen_texture_spans: HashSet::default(),
             seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
             seen_table_slots: HashMap::default(),
             seen_indices: HashSet::default(),
-            seen_bits_by_heap: HashMap::default(),
-            by_heap: HashMap::default(),
+            heaps: Vec::with_capacity(2),
         }
     }
 }
 
 impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
+    #[inline]
+    fn slot_index(&mut self, heap: &Rc<NativeHeap<B>>, pipeline: &Rc<str>, fast: bool) -> usize {
+        let heap_start = heap.start;
+        let idx = if let Some(pos) = self.heaps.iter().position(|s| s.heap_start == heap_start) {
+            pos
+        } else {
+            self.heaps.push(HeapScanSlot {
+                heap_start,
+                heap: None,
+                indices: Vec::new(),
+                pipeline: pipeline.clone(),
+                draws: 0,
+                seen_bits: Vec::new(),
+            });
+            self.heaps.len() - 1
+        };
+        let slot = &mut self.heaps[idx];
+        if slot.heap.is_none() {
+            slot.heap = Some(heap.clone());
+            slot.pipeline = pipeline.clone();
+            slot.draws = 0;
+        }
+        if fast {
+            let need = heap.count.div_ceil(64);
+            if slot.seen_bits.len() < need {
+                slot.seen_bits.resize(need, 0);
+            }
+        }
+        idx
+    }
+
     fn clear_reuse(&mut self) {
         self.last_buffer = None;
         self.seen_buffers_inline.clear();
         if !self.seen_buffers.is_empty() {
             self.seen_buffers.clear();
+        }
+        if !self.seen_texture_spans.is_empty() {
+            self.seen_texture_spans.clear();
         }
         self.seen_texture_words.clear();
         self.seen_tables.clear();
@@ -1900,17 +1962,14 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
             slots.clear_reuse();
         }
         self.seen_indices.clear();
-        for (heap_start, (_, indices, _, _)) in self.by_heap.drain() {
-            if let Some(bits) = self.seen_bits_by_heap.get_mut(&heap_start) {
-                if indices.len() * 4 < bits.len() {
-                    for idx in indices {
-                        if let Some(w) = bits.get_mut(idx >> 6) {
-                            *w = 0;
-                        }
-                    }
-                } else {
-                    bits.fill(0);
-                }
+        if self.heaps.len() > 8 {
+            self.heaps.clear();
+        } else {
+            for slot in &mut self.heaps {
+                slot.clear_bits();
+                slot.indices.clear();
+                slot.heap = None;
+                slot.draws = 0;
             }
         }
     }
@@ -1942,6 +2001,8 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     fp: std::cell::Cell<u64>,
     probe_only: bool,
     fast: bool,
+    prepare_tex_idx: bool,
+    has_trace_spec: bool,
     /// With `BAREMETAL_BAKE_HELD_ONCE=verify`: every buffer read, for the miss details.
     bufs: Option<Vec<BufRec>>,
     /// With `bufs`: the records and words read besides.
@@ -1987,6 +2048,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp: std::cell::Cell::new(0),
             probe_only: false,
             fast,
+            prepare_tex_idx: super::switch::on(super::switch::TABLE_TEXTURE_INDICES),
+            has_trace_spec: heap_draw_trace_spec().is_some(),
             bufs: None,
             deps: None,
             since: None,
@@ -2021,6 +2084,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.fp.set(0);
         self.probe_only = false;
         self.fast = fast;
+        self.prepare_tex_idx = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
+        self.has_trace_spec = heap_draw_trace_spec().is_some();
         self.bufs = None;
         self.deps = None;
         self.since = None;
@@ -2030,6 +2095,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     pub(crate) fn prepare_reused(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
         self.memory = memory;
         self.fast = fast;
+        self.prepare_tex_idx = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
+        self.has_trace_spec = heap_draw_trace_spec().is_some();
         let epoch = crate::resource::object_epoch();
         if self.record_buf_cache_epoch != epoch || self.record_buf_cache.len() > 32_768 {
             self.record_buf_cache.clear();
@@ -2131,44 +2198,38 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp,
             probe_only,
             fast,
+            prepare_tex_idx,
+            has_trace_spec,
             bufs,
             deps,
             ..
         } = self;
+        let part = if work == Work::Draws { draws } else { dispatches };
+        let probe_only = *probe_only;
+        let fast = *fast;
+        let prepare = *prepare_tex_idx;
+        let count = heap.count;
+        let heap_start = heap.start;
+        let slot_idx = part.slot_index(heap, &b.name, fast);
+        part.heaps[slot_idx].draws += 1;
         let ScanPart {
             last_buffer,
             seen_buffers_inline,
             seen_buffers,
+            seen_texture_spans,
             seen_texture_words,
             seen_tables,
             seen_table_slots,
             seen_indices,
-            seen_bits_by_heap,
-            by_heap,
-        } =
-            if work == Work::Draws { draws } else { dispatches };
-        let probe_only = *probe_only;
-        let fast = *fast;
-        let entry = by_heap
-            .entry(heap.start)
-            .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
-        entry.3 += 1;
-        let count = heap.count;
-        let heap_start = heap.start;
-        let seen_bits = if fast {
-            let bits = seen_bits_by_heap.entry(heap_start).or_default();
-            let need = count.div_ceil(64);
-            if bits.len() < need {
-                bits.resize(need, 0);
-            }
-            bits
-        } else {
-            seen_bits_by_heap.entry(heap_start).or_default()
-        };
-        let trace = heap_draw_trace_spec().is_some_and(|(hashes, _)| {
-            hashes.iter().any(|h| b.name.contains(h)) && crate::frame::current().is_multiple_of(17)
-        });
-        let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
+            heaps,
+        } = part;
+        let slot_entry = &mut heaps[slot_idx];
+        let indices_out = &mut slot_entry.indices;
+        let seen_bits = &mut slot_entry.seen_bits;
+        let trace = *has_trace_spec
+            && heap_draw_trace_spec().is_some_and(|(hashes, _)| {
+                hashes.iter().any(|h| b.name.contains(h)) && crate::frame::current().is_multiple_of(17)
+            });
         if prepare || trace {
             let has_tex_idx = b.bake_meta().has_tex_idx;
             let _tex_idx_timer = (deps.is_none() && has_tex_idx)
@@ -2221,6 +2282,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         && let Some(first_addr) = table_addr.checked_add(u64::from(first_off))
                         && let Some(span_len) = prev_off.checked_sub(first_off).and_then(|d| d.checked_add(4))
                     {
+                        if deps.is_none()
+                            && !seen_texture_spans.insert((heap_start, first_addr, valid_slots, s.stride))
+                        {
+                            continue;
+                        }
                         let mut read_span = |ptr: *const u8| {
                             for slot in 0..valid_slots {
                                 let offset = base.wrapping_add(s.byte_offset.wrapping_add(slot * s.stride));
@@ -2237,7 +2303,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     d.words.push((address, Some(word)));
                                 }
                                 let index = texture_index(word);
-                                push_bit_index(index, &mut entry.1, seen_bits, count);
+                                push_bit_index(index, indices_out, seen_bits, count);
                             }
                         };
                         if let Some((_, ptr)) = resolve_linear(memory, map_cache, first_addr, u64::from(span_len)) {
@@ -2267,7 +2333,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         }
                         if read {
                             let index = texture_index(word);
-                            push_bit_index(index, &mut entry.1, seen_bits, count);
+                            push_bit_index(index, indices_out, seen_bits, count);
                         }
                     }
                 }
@@ -2294,9 +2360,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             }
                             if prepare && index < count {
                                 if fast {
-                                    push_bit_index(index, &mut entry.1, seen_bits, count);
+                                    push_bit_index(index, indices_out, seen_bits, count);
                                 } else if seen_indices.insert((heap_start, index)) {
-                                    entry.1.push(index);
+                                    indices_out.push(index);
                                 }
                             }
                         }
@@ -2401,16 +2467,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         let idx = w as usize;
                         if idx < count {
                             if fast {
-                                push_bit_index(idx, &mut entry.1, seen_bits, count);
+                                push_bit_index(idx, indices_out, seen_bits, count);
                             } else if seen_indices.insert((heap_start, idx)) {
-                                entry.1.push(idx);
+                                indices_out.push(idx);
                             }
                         }
                     }
                 }
                 RootRef::View(a) if a != 0 && is_root_cbv(b, slot) => {
                     let _buf_timer = deps.is_none().then(|| ft::Timer::new(Metric::SyncNamedScanBufs));
-                    scan_bytes(&mut entry.1, seen_indices, seen_bits, a, CBV_BYTES, true, "root_cbv");
+                    scan_bytes(indices_out, seen_indices, seen_bits, a, CBV_BYTES, true, "root_cbv");
                 }
                 RootRef::Table(th, at) if th.kind == HeapKind::Resource => {
                     let mut end = table_span_end(b, slot, at, th);
@@ -2872,16 +2938,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         for source in found.drain(..) {
                             match source {
                                 TableSource::Constant(cb_addr, len) => {
-                                    scan_bytes(&mut entry.1, seen_indices, seen_bits, cb_addr, len, false, "table_cbv");
+                                    scan_bytes(indices_out, seen_indices, seen_bits, cb_addr, len, false, "table_cbv");
                                 }
                                 TableSource::ParametersBuf(sb_addr, sb_size) => {
-                                    scan_bytes(&mut entry.1, seen_indices, seen_bits, sb_addr, sb_size as usize, false, "table_params");
+                                    scan_bytes(indices_out, seen_indices, seen_bits, sb_addr, sb_size as usize, false, "table_params");
                                 }
                                 TableSource::Parameters(view) => {
                                     if let Some((sb_addr, sb_size)) = host.view_buffer(&view)
                                         && (sb_size as usize) <= SBUF_BYTES
                                     {
-                                        scan_bytes(&mut entry.1, seen_indices, seen_bits, sb_addr, sb_size as usize, false, "table_params");
+                                        scan_bytes(indices_out, seen_indices, seen_bits, sb_addr, sb_size as usize, false, "table_params");
                                     }
                                 }
                             }
@@ -2897,15 +2963,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     pub(crate) fn found_sorted_by_work(&self) -> [Vec<(u64, Vec<usize>)>; 2] {
         let collect = |part: &ScanPart<B>| {
             let mut out: Vec<(u64, Vec<usize>)> = part
-                .by_heap
+                .heaps
                 .iter()
-                .map(|(&h, (_, ix, _, _))| {
-                    let mut v = ix.clone();
+                .filter(|s| s.heap.is_some() && !s.indices.is_empty())
+                .map(|s| {
+                    let mut v = s.indices.clone();
                     v.sort_unstable();
                     v.dedup();
-                    (h, v)
+                    (s.heap_start, v)
                 })
-                .filter(|(_, v)| !v.is_empty())
                 .collect();
             out.sort_unstable_by_key(|(h, _)| *h);
             out
@@ -2918,8 +2984,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     #[cfg(test)]
     pub(crate) fn found(&self) -> (Vec<usize>, Vec<(u64, usize)>) {
         let parts = [&self.draws, &self.dispatches];
-        let mut indices: Vec<usize> =
-            parts.iter().flat_map(|p| p.by_heap.values()).flat_map(|e| e.1.iter().copied()).collect();
+        let mut indices: Vec<usize> = parts
+            .iter()
+            .flat_map(|p| p.heaps.iter())
+            .filter(|s| s.heap.is_some())
+            .flat_map(|s| s.indices.iter().copied())
+            .collect();
         indices.sort_unstable();
         indices.dedup();
         let mut buffers: Vec<(u64, usize)> = Vec::new();
@@ -2939,9 +3009,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     fn has_index(&self, heap: u64, index: usize) -> bool {
         [&self.draws, &self.dispatches].iter().any(|p| {
             p.seen_indices.contains(&(heap, index))
-                || p.seen_bits_by_heap
-                    .get(&heap)
-                    .is_some_and(|b| b.get(index >> 6).is_some_and(|w| (w >> (index & 63)) & 1 != 0))
+                || p.heaps
+                    .iter()
+                    .find(|s| s.heap_start == heap)
+                    .is_some_and(|s| s.seen_bits.get(index >> 6).is_some_and(|w| (w >> (index & 63)) & 1 != 0))
         })
     }
 
@@ -2957,31 +3028,24 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let fast = self.fast;
         for (heap, indices, name, draws, work) in found {
             let part = if *work == Work::Draws { &mut self.draws } else { &mut self.dispatches };
-            let entry = part
-                .by_heap
-                .entry(heap.start)
-                .or_insert_with(|| (heap.clone(), Vec::new(), name.clone(), 0));
-            entry.3 += draws;
+            let slot_idx = part.slot_index(heap, name, fast);
+            let slot = &mut part.heaps[slot_idx];
+            slot.draws += draws;
             if fast {
-                let bits = part.seen_bits_by_heap.entry(heap.start).or_default();
-                let need = heap.count.div_ceil(64);
-                if bits.len() < need {
-                    bits.resize(need, 0);
-                }
                 for &i in indices {
                     if i < heap.count {
-                        let w = &mut bits[i >> 6];
+                        let w = &mut slot.seen_bits[i >> 6];
                         let m = 1u64 << (i & 63);
                         if (*w & m) == 0 {
                             *w |= m;
-                            entry.1.push(i);
+                            slot.indices.push(i);
                         }
                     }
                 }
             } else {
                 for &i in indices {
                     if part.seen_indices.insert((heap.start, i)) {
-                        entry.1.push(i);
+                        slot.indices.push(i);
                     }
                 }
             }
@@ -2992,19 +3056,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     fn take_found(&mut self) -> HeapFound<B> {
         let mut out = Vec::new();
         for (part, work) in [(&mut self.draws, Work::Draws), (&mut self.dispatches, Work::Dispatches)] {
-            for (heap_start, (heap, indices, name, n)) in part.by_heap.drain() {
-                if let Some(bits) = part.seen_bits_by_heap.get_mut(&heap_start) {
-                    if indices.len() * 4 < bits.len() {
-                        for &idx in &indices {
-                            if let Some(w) = bits.get_mut(idx >> 6) {
-                                *w = 0;
-                            }
-                        }
-                    } else {
-                        bits.fill(0);
-                    }
-                }
-                out.push((heap, indices, name, n, work));
+            for slot in &mut part.heaps {
+                let Some(heap) = slot.heap.take() else { continue };
+                slot.clear_bits();
+                let indices = std::mem::take(&mut slot.indices);
+                let n = std::mem::take(&mut slot.draws);
+                out.push((heap, indices, slot.pipeline.clone(), n, work));
             }
         }
         out
@@ -3088,56 +3145,44 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     return;
                 }
             }
-            let entry = part
-                .by_heap
-                .entry(heap.start)
-                .or_insert_with(|| (heap.clone(), Vec::new(), Rc::from("hints"), 0));
-            entry.3 += 1;
             let count = heap.count;
-            let bits = part.seen_bits_by_heap.entry(heap.start).or_default();
+            let hints_name = Rc::from("hints");
+            let slot_idx = part.slot_index(heap, &hints_name, fast);
+            let slot = &mut part.heaps[slot_idx];
+            slot.draws += 1;
             if fast {
-                let need = count.div_ceil(64);
-                if bits.len() < need {
-                    bits.resize(need, 0);
-                }
                 if let Some((_, ptr)) = resolve_linear(memory, map_cache, addr, max_len as u64) {
-                    scan_ptr_words(ptr, max_len, count, &mut entry.1, bits);
+                    scan_ptr_words(ptr, max_len, count, &mut slot.indices, &mut slot.seen_bits);
                     return;
                 }
                 let n = read_buffer(memory, buf, addr, max_len, true);
                 if n > 0 {
-                    scan_slice_words(&buf[..n], count, &mut entry.1, bits);
+                    scan_slice_words(&buf[..n], count, &mut slot.indices, &mut slot.seen_bits);
                 }
             } else {
                 let n = read_buffer(memory, buf, addr, max_len, true);
                 for &chunk in buf[..n].as_chunks::<4>().0 {
                     let idx = u32::from_le_bytes(chunk) as usize;
                     if idx < count && part.seen_indices.insert((heap.start, idx)) {
-                        entry.1.push(idx);
+                        slot.indices.push(idx);
                     }
                 }
             }
         };
 
+        let hints_name = Rc::from("hints");
         for (heap, idx, work) in &hints.indices {
             if *idx >= heap.count {
                 continue;
             }
             let part = if *work == Work::Draws { &mut *draws } else { &mut *dispatches };
-            let entry = part
-                .by_heap
-                .entry(heap.start)
-                .or_insert_with(|| (heap.clone(), Vec::new(), Rc::from("hints"), 0));
-            entry.3 += 1;
+            let slot_idx = part.slot_index(heap, &hints_name, fast);
+            let slot = &mut part.heaps[slot_idx];
+            slot.draws += 1;
             if fast {
-                let bits = part.seen_bits_by_heap.entry(heap.start).or_default();
-                let need = heap.count.div_ceil(64);
-                if bits.len() < need {
-                    bits.resize(need, 0);
-                }
-                push_bit_index(*idx, &mut entry.1, bits, heap.count);
+                push_bit_index(*idx, &mut slot.indices, &mut slot.seen_bits, heap.count);
             } else if part.seen_indices.insert((heap.start, *idx)) {
-                entry.1.push(*idx);
+                slot.indices.push(*idx);
             }
         }
 
@@ -3350,27 +3395,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _ensure = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncNamedEnsure);
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
-        for (part, work) in [(std::mem::take(&mut scan.draws.by_heap), Work::Draws), (std::mem::take(&mut scan.dispatches.by_heap), Work::Dispatches)] {
-            for (heap_start, (heap, mut indices, pipeline, draws)) in part {
-                // Zero bits for drained indices before restoring scratch.
-                let bits_map = if work == Work::Draws {
-                    &mut scan.draws.seen_bits_by_heap
-                } else {
-                    &mut scan.dispatches.seen_bits_by_heap
-                };
-                if let Some(bits) = bits_map.get_mut(&heap_start) {
-                    if indices.len() * 4 < bits.len() {
-                        for &idx in &indices {
-                            if let Some(w) = bits.get_mut(idx >> 6) {
-                                *w = 0;
-                            }
-                        }
-                    } else {
-                        bits.fill(0);
-                    }
-                }
-                indices.sort_unstable();
-                self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws, work);
+        for (part, work) in [(&mut scan.draws, Work::Draws), (&mut scan.dispatches, Work::Dispatches)] {
+            for slot in &mut part.heaps {
+                let Some(heap) = slot.heap.take() else { continue };
+                slot.clear_bits();
+                slot.indices.sort_unstable();
+                self.ensure_heap_draw_sources(&heap, &slot.indices, &slot.pipeline, slot.draws, work);
+                slot.indices.clear();
+                slot.draws = 0;
             }
         }
         self.restore_bake_scan_scratch(scan);
@@ -5355,5 +5387,43 @@ mod tests {
         // `clear_reuse` zeroes all touched words so the next submission scans fresh.
         s.clear_reuse();
         assert_eq!(s.claim_span(56, 72, u64::MAX, 0), (1u64 << 16) - 1);
+    }
+
+    #[test]
+    fn scan_part_reuses_heap_slots_and_clears_texture_spans() {
+        use crate::native::host::mirror_tests::Recording;
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        scan.draws.seen_texture_spans.insert((0x1000, 0x2000, 16, 4));
+        assert!(!scan.draws.seen_texture_spans.insert((0x1000, 0x2000, 16, 4)));
+        scan.draws.heaps.push(HeapScanSlot {
+            heap_start: 0x1000,
+            heap: None,
+            indices: vec![3, 129],
+            pipeline: Rc::from("p"),
+            draws: 5,
+            seen_bits: vec![1u64 << 3, 0, 1u64 << 1],
+        });
+        scan.clear_reuse(mem.clone(), true);
+        assert!(scan.draws.seen_texture_spans.is_empty());
+        assert_eq!(scan.draws.heaps.len(), 1);
+        assert!(scan.draws.heaps[0].indices.is_empty());
+        assert_eq!(scan.draws.heaps[0].draws, 0);
+        assert!(scan.draws.heaps[0].seen_bits.iter().all(|&w| w == 0));
+
+        // Exceeding 8 distinct heaps drops the inline slot list on clear_reuse to cap memory.
+        for i in 1..=9u64 {
+            scan.draws.heaps.push(HeapScanSlot {
+                heap_start: 0x1000 + i * 0x1000,
+                heap: None,
+                indices: vec![i as usize],
+                pipeline: Rc::from("p"),
+                draws: 1,
+                seen_bits: vec![1u64],
+            });
+        }
+        assert!(scan.draws.heaps.len() > 8);
+        scan.clear_reuse(mem, true);
+        assert!(scan.draws.heaps.is_empty());
     }
 }
