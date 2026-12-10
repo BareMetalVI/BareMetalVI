@@ -20,6 +20,17 @@ struct WorkerShared<'a> {
 unsafe impl Send for WorkerShared<'_> {}
 unsafe impl Sync for WorkerShared<'_> {}
 
+/// Chooses the parallel command-buffer worker budget for a submission of `pass_count` passes.
+/// When `frame_overlap` sets `per > 0` (without an explicit `BAREMETAL_PASSES_PER_BUFFER` override),
+/// cap at 2 chunks so parallel encoding emits the exact same 2 command buffers as serial overlap.
+fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: bool) -> usize {
+    if explicit_per || pass_count < crate::encode_parallel::PARALLEL_MIN_PASSES {
+        return 1;
+    }
+    let max_chunks = if per > 0 { 2 } else { pass_count / 2 };
+    crate::encode_parallel::worker_count(max_chunks)
+}
+
 impl Metal {
     /// Encodes a large render pass using `MTLParallelRenderCommandEncoder` with 2–4 subordinate
     /// encoders created in draw order on the coordinator and encoded in parallel across workers.
@@ -189,16 +200,19 @@ impl Metal {
         guest: &mut Vec<guest::Pending>,
         per: usize,
     ) -> Option<Result<(), SubmitFailure>> {
-        if !self.residency_sets
+        let max_workers = parallel_max_workers(
+            work.passes.len(),
+            per,
+            self.passes_per_buffer.is_some(),
+        );
+        if max_workers < 2
+            || !self.residency_sets
             || !queue.1.get()
             || !guest.is_empty()
             || self.trace_fails
             || self.pass_timing.is_some()
             || self.gate_stats.is_some()
             || indirect_trace().is_some()
-            || per > 0
-            || self.passes_per_buffer.is_some()
-            || work.passes.len() < crate::encode_parallel::PARALLEL_MIN_PASSES
             || !work
                 .passes
                 .iter()
@@ -220,7 +234,6 @@ impl Metal {
                 _ => 1,
             })
             .collect();
-        let max_workers = crate::encode_parallel::worker_count(work.passes.len() / 2);
         let chunks = crate::encode_parallel::plan_pass_chunks(&weights, max_workers);
         if chunks.len() < 2 {
             return None;
@@ -1231,4 +1244,28 @@ fn encode_render_worker(
     e.end();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parallel_max_workers;
+
+    #[test]
+    fn frame_overlap_allows_two_parallel_chunks_while_explicit_per_stays_serial() {
+        // Too few passes stays serial.
+        assert_eq!(parallel_max_workers(3, 0, false), 1);
+        // Explicit BAREMETAL_PASSES_PER_BUFFER stays serial.
+        assert_eq!(parallel_max_workers(32, 8, true), 1);
+        // Automatic frame_overlap (`per > 0, explicit_per == false`) caps at 2 parallel chunks
+        // (matching serial overlap's 2 command buffers with zero extra CBs).
+        let overlap_workers = parallel_max_workers(32, 16, false);
+        let expected_two = crate::encode_parallel::worker_count(2);
+        assert_eq!(overlap_workers, expected_two);
+        // Without frame_overlap (`per == 0`), uses full worker budget up to pass_count / 2.
+        assert_eq!(
+            parallel_max_workers(12, 0, false),
+            crate::encode_parallel::worker_count(6)
+        );
+    }
+}
+
 
