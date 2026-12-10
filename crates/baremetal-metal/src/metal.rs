@@ -804,7 +804,10 @@ impl Metal {
     }
 
     pub(crate) fn passes_per_buffer(&self, passes: usize) -> usize {
-        pass_limit(self.passes_per_buffer, self.frame_overlap && self.pass_timing.is_none(), passes)
+        let overlap = self.frame_overlap
+            && self.pass_timing.is_none()
+            && crate::gfx::current_in_flight() < crate::gfx::PARALLEL_SPLIT_MAX_FLIGHTS;
+        pass_limit(self.passes_per_buffer, overlap, passes)
     }
 
     /// Command buffers committed for submissions so far.

@@ -670,6 +670,7 @@ fn encode_and_commit_chunk(
                     since: std::time::Instant::now(),
                     owed: ready.flight_owed,
                 });
+                update_min_in_flight(&flying, true);
             }
             let commit = Timer::counted(Metric::Commit, Metric::Cbs);
             if let (Some(stamp), Some(started)) = (&ready.committed, commit.started()) {

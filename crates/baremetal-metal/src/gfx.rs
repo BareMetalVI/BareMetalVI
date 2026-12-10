@@ -18,6 +18,12 @@ mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 mod compute_hazards;
+pub(crate) mod frame_pace;
+pub(crate) use frame_pace::current_in_flight;
+pub use frame_pace::{
+    FRAME_BOUNDARY_PACE_TIMEOUT, FRAME_BOUNDARY_TARGET_FLIGHTS, PARALLEL_SPLIT_MAX_FLIGHTS,
+    pace_frame_flights, pace_submit_flights,
+};
 pub(crate) mod guest;
 mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
@@ -4545,6 +4551,7 @@ impl Drop for SubmittingGuard {
 fn update_min_in_flight(flying: &std::collections::VecDeque<Flight>, include_current: bool) {
     use std::sync::atomic::Ordering::{Acquire, Release};
     GLOBAL_FLIGHTS.store(flying.len() as u64, Release);
+    frame_pace::GLOBAL_FRAME_PACER.note_in_flight(flying.len() as u64);
     let in_submit = SUBMITTING.load(Acquire);
     if in_submit <= usize::from(include_current) {
         let min_s = flying.front().map_or_else(|| SERIAL.load(Acquire), |f| f.serial);
@@ -4838,6 +4845,7 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
     // Close the residency/commit gate first so no concurrent submit/present/detile thread can
     // commit a new command buffer during drain or after residency sets are emptied (#357).
     drop(RESIDENCY.stop());
+    frame_pace::GLOBAL_FRAME_PACER.stop();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

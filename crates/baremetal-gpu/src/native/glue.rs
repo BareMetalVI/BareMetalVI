@@ -1859,6 +1859,9 @@ fn submit_now(queue: This, lists: &Lists) {
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    // Cap mid-frame global CB flights strictly outside `TITLE.lock()` (single atomic load fast path
+    // below 42; drains to 38 when a single heavy frame approaches AGX's ~48-CB cliff).
+    baremetal_metal::gfx::pace_submit_flights();
     struct SubmitInProgressGuard;
     impl Drop for SubmitInProgressGuard {
         fn drop(&mut self) {
@@ -3661,6 +3664,10 @@ fn present_now(queue: usize, keys: &[usize]) {
     }
     super::ab::present(presented, &SUBMIT_ORDER);
     super::present_dump::presented(queue, keys);
+    baremetal_metal::gfx::pace_frame_flights(
+        baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS,
+        baremetal_metal::gfx::FRAME_BOUNDARY_PACE_TIMEOUT,
+    );
 }
 
 /// Nanoseconds since the first present, at the last present.
