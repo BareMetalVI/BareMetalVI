@@ -883,6 +883,237 @@ impl PoolTable {
         Some(whole)
     }
 
+    /// Reads `[addr, addr + out.len())` directly from pool backing memory in `PLAIN_READ_MAX`
+    /// chunks when pools back the range, zeroing unmapped gaps and invoking `fallback_span` only
+    /// for mapped segments whose pool lacks a host `base`.
+    ///
+    /// Returns `None` without modifying `out` when no pool mapping overlaps `[addr, end)`,
+    /// `Some(true)` when every byte was mapped and read cleanly, and `Some(false)` otherwise.
+    pub fn read_mapped_plain(
+        &self,
+        addr: usize,
+        out: &mut [u8],
+        mut fallback_span: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<bool> {
+        if out.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(out.len())?;
+        let mut any_mapping = false;
+        let mut whole = true;
+        #[cfg(target_os = "macos")]
+        let mut plain_spans = 0u64;
+        let mut chunk_start = addr;
+        let mut fallbacks: Vec<(usize, usize)> = Vec::new();
+        while chunk_start < end {
+            let chunk_end = end.min(chunk_start.saturating_add(PLAIN_READ_MAX));
+            fallbacks.clear();
+            let mut cur = chunk_start;
+            let mut next_chunk = chunk_end;
+            {
+                let g = self.read();
+                let before = g
+                    .maps
+                    .range(..chunk_start)
+                    .next_back()
+                    .filter(|&(&a, m)| a.saturating_add(m.len) > chunk_start);
+                for (&a, m) in before.into_iter().chain(g.maps.range(chunk_start..chunk_end)) {
+                    let Some(pool) = (m.len > 0).then(|| g.pools.get(&m.pool)).flatten() else {
+                        continue;
+                    };
+                    let start = chunk_start.max(a).max(cur);
+                    let stop = chunk_end.min(a.saturating_add(m.len));
+                    if start >= stop {
+                        continue;
+                    }
+                    if !any_mapping {
+                        if start > addr {
+                            out[..start - addr].fill(0);
+                            whole = false;
+                        }
+                        any_mapping = true;
+                    } else if cur < start {
+                        out[cur - addr..start - addr].fill(0);
+                        whole = false;
+                    }
+                    let rel = start - a;
+                    let seg_len = stop - start;
+                    if pool.base != 0
+                        && let Some(pool_off) = m.offset.checked_add(rel)
+                        && pool_off.checked_add(seg_len).is_some_and(|e| e <= pool.len)
+                    {
+                        // SAFETY: `pool.base + pool_off..+seg_len` is inside the pool's live
+                        // read-write mapping held stable while `g` is held.
+                        unsafe {
+                            copy_volatile(
+                                (pool.base + pool_off) as *const u8,
+                                &mut out[start - addr..stop - addr],
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            plain_spans += 1;
+                        }
+                    } else {
+                        fallbacks.push((start, stop));
+                    }
+                    cur = stop;
+                }
+                if !any_mapping {
+                    match g.maps.range(chunk_end..end).next() {
+                        Some((&next_a, _)) => next_chunk = next_a,
+                        None => return None,
+                    }
+                }
+            }
+            if any_mapping && cur < chunk_end {
+                out[cur - addr..chunk_end - addr].fill(0);
+                whole = false;
+            }
+            for &(start, stop) in &fallbacks {
+                if !fallback_span(start, &mut out[start - addr..stop - addr]) {
+                    whole = false;
+                }
+            }
+            chunk_start = next_chunk;
+        }
+        #[cfg(target_os = "macos")]
+        if plain_spans > 0 {
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::PlainReads,
+                plain_spans,
+            );
+        }
+        any_mapping.then_some(whole)
+    }
+
+    /// Streams `[addr, addr + size)` in `scratch.len().min(PLAIN_READ_MAX)` chunks directly from
+    /// pool backing memory into `scratch` and feeds each chunk to `on_chunk` outside the lock.
+    ///
+    /// Returns `None` without calling `on_chunk` when `scratch` is empty, no mapping overlaps the
+    /// range, or any overlapping pool lacks a host `base`. Otherwise returns `Some(whole)` once
+    /// all bytes are visited or `on_chunk` returns `ControlFlow::Break(())`.
+    pub fn visit_mapped_plain(
+        &self,
+        addr: usize,
+        size: usize,
+        scratch: &mut [u8],
+        mut on_chunk: impl FnMut(&[u8]) -> std::ops::ControlFlow<()>,
+    ) -> Option<bool> {
+        if size == 0 {
+            return Some(true);
+        }
+        if scratch.is_empty() {
+            return None;
+        }
+        let end = addr.checked_add(size)?;
+        {
+            let g = self.read();
+            let before = g
+                .maps
+                .range(..addr)
+                .next_back()
+                .filter(|&(&a, m)| a.saturating_add(m.len) > addr);
+            let mut any = false;
+            for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
+                let Some(pool) = (m.len > 0).then(|| g.pools.get(&m.pool)).flatten() else {
+                    continue;
+                };
+                let start = addr.max(a);
+                let stop = end.min(a.saturating_add(m.len));
+                if start >= stop {
+                    continue;
+                }
+                let rel = start - a;
+                let seg_len = stop - start;
+                if pool.base == 0
+                    || m.offset
+                        .checked_add(rel)
+                        .and_then(|o| o.checked_add(seg_len))
+                        .is_none_or(|e| e > pool.len)
+                {
+                    return None;
+                }
+                any = true;
+            }
+            if !any {
+                return None;
+            }
+        }
+        let chunk_cap = scratch.len().min(PLAIN_READ_MAX);
+        let mut whole = true;
+        #[cfg(target_os = "macos")]
+        let mut plain_spans = 0u64;
+        let mut chunk_start = addr;
+        while chunk_start < end {
+            let chunk_end = end.min(chunk_start.saturating_add(chunk_cap));
+            let n = chunk_end - chunk_start;
+            let buf = &mut scratch[..n];
+            let mut cur = chunk_start;
+            {
+                let g = self.read();
+                let before = g
+                    .maps
+                    .range(..chunk_start)
+                    .next_back()
+                    .filter(|&(&a, m)| a.saturating_add(m.len) > chunk_start);
+                for (&a, m) in before.into_iter().chain(g.maps.range(chunk_start..chunk_end)) {
+                    let Some(pool) = (m.len > 0).then(|| g.pools.get(&m.pool)).flatten() else {
+                        continue;
+                    };
+                    let start = chunk_start.max(a).max(cur);
+                    let stop = chunk_end.min(a.saturating_add(m.len));
+                    if start >= stop {
+                        continue;
+                    }
+                    if cur < start {
+                        buf[cur - chunk_start..start - chunk_start].fill(0);
+                        whole = false;
+                    }
+                    let rel = start - a;
+                    let seg_len = stop - start;
+                    if pool.base != 0
+                        && let Some(pool_off) = m.offset.checked_add(rel)
+                        && pool_off.checked_add(seg_len).is_some_and(|e| e <= pool.len)
+                    {
+                        // SAFETY: `pool.base + pool_off..+seg_len` is inside the pool's live
+                        // read-write mapping held stable while `g` is held.
+                        unsafe {
+                            copy_volatile(
+                                (pool.base + pool_off) as *const u8,
+                                &mut buf[start - chunk_start..stop - chunk_start],
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            plain_spans += 1;
+                        }
+                    } else {
+                        buf[start - chunk_start..stop - chunk_start].fill(0);
+                        whole = false;
+                    }
+                    cur = stop;
+                }
+            }
+            if cur < chunk_end {
+                buf[cur - chunk_start..n].fill(0);
+                whole = false;
+            }
+            if on_chunk(buf).is_break() {
+                break;
+            }
+            chunk_start = chunk_end;
+        }
+        #[cfg(target_os = "macos")]
+        if plain_spans > 0 {
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::PlainReads,
+                plain_spans,
+            );
+        }
+        Some(whole)
+    }
+
     /// Copies `[addr, addr + out.len())` of title memory out of the pool's own mapping when one
     /// pool shows all of it in one contiguous run ([`Self::with_linear_mapping`]); false when it
     /// does not (unmapped bytes, two pools, a gap), when `out` is empty or longer than
@@ -1272,11 +1503,31 @@ impl PoolTlb {
     }
 }
 
-/// Copies `out.len()` bytes from `src` with volatile 8-byte (then 1-byte) loads.
+/// Copies `out.len()` bytes from `src` with volatile 64-byte / 8-byte (then 1-byte) loads.
 ///
 /// # Safety
 /// `src..src + out.len()` must be mapped and readable for the whole call.
-unsafe fn copy_volatile(src: *const u8, out: &mut [u8]) {
+unsafe fn copy_volatile(mut src: *const u8, mut out: &mut [u8]) {
+    if (src as usize) & 15 == 0 && out.len() >= 64 {
+        let (blocks, rest) = out.as_chunks_mut::<64>();
+        let mut p = src.cast::<u128>();
+        for dst in blocks {
+            // SAFETY: in range by the caller's contract and 16-byte aligned.
+            unsafe {
+                let w0 = p.read_volatile().to_ne_bytes();
+                let w1 = p.add(1).read_volatile().to_ne_bytes();
+                let w2 = p.add(2).read_volatile().to_ne_bytes();
+                let w3 = p.add(3).read_volatile().to_ne_bytes();
+                dst[0..16].copy_from_slice(&w0);
+                dst[16..32].copy_from_slice(&w1);
+                dst[32..48].copy_from_slice(&w2);
+                dst[48..64].copy_from_slice(&w3);
+                p = p.add(4);
+            }
+        }
+        src = p.cast::<u8>();
+        out = rest;
+    }
     let (words, tail) = out.as_chunks_mut::<8>();
     if (src as usize) & 7 == 0 {
         let p = src.cast::<u64>();
@@ -2091,6 +2342,220 @@ mod plain_read_tests {
             tlb.resolve_linear(&t, 0x2001_0080, 256),
             Some((1, (p1_moved.base + 0x5_0080) as *const u8))
         );
+    }
+
+    #[test]
+    fn read_mapped_plain_reads_scattered_multi_chunk_and_zeros_holes() {
+        const PAGE: usize = 1 << 16;
+        let mut backing = vec![0u8; 4 * PAGE];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8;
+        }
+        let t = PoolTable::default();
+        let pool = PoolInfo {
+            id: 1,
+            base: backing.as_ptr() as usize,
+            len: backing.len(),
+            memory_entry: None,
+        };
+        t.pool_created(&pool);
+        // Scattered across > PLAIN_READ_MAX with a 64 KiB prefix gap, a 64 KiB middle hole,
+        // and a 64 KiB suffix gap.
+        let va = 0x5000_0000usize;
+        t.mapped(va + PAGE, PAGE, &pool, 2 * PAGE);
+        t.mapped(va + 2 * PAGE, PAGE, &pool, 0);
+        t.mapped(va + 4 * PAGE, PAGE, &pool, 3 * PAGE);
+
+        // Unmapped range returns None and leaves `out` untouched.
+        let mut untouched = vec![0xA5u8; 2 * PAGE];
+        assert_eq!(t.read_mapped_plain(0x6000_0000, &mut untouched, |_, _| unreachable!()), None);
+        assert!(untouched.iter().all(|&b| b == 0xA5));
+
+        // Scattered full read (3 contiguous pages mapped, 0 gaps) returns Some(true) with 0 fallbacks.
+        let mut linear = vec![0xCCu8; 2 * PAGE];
+        let mut fallbacks = 0usize;
+        assert_eq!(
+            t.read_mapped_plain(va + PAGE, &mut linear, |_, _| {
+                fallbacks += 1;
+                true
+            }),
+            Some(true)
+        );
+        assert_eq!(fallbacks, 0);
+        assert_eq!(&linear[..PAGE], &backing[2 * PAGE..3 * PAGE]);
+        assert_eq!(&linear[PAGE..], &backing[..PAGE]);
+
+        // Range with prefix, middle, and suffix holes returns Some(false) and zeros every hole.
+        let mut partial = vec![0xEEu8; 6 * PAGE];
+        assert_eq!(
+            t.read_mapped_plain(va, &mut partial, |_, _| {
+                fallbacks += 1;
+                true
+            }),
+            Some(false)
+        );
+        assert_eq!(fallbacks, 0);
+        assert!(partial[..PAGE].iter().all(|&b| b == 0));
+        assert_eq!(&partial[PAGE..2 * PAGE], &backing[2 * PAGE..3 * PAGE]);
+        assert_eq!(&partial[2 * PAGE..3 * PAGE], &backing[..PAGE]);
+        assert!(partial[3 * PAGE..4 * PAGE].iter().all(|&b| b == 0));
+        assert_eq!(&partial[4 * PAGE..5 * PAGE], &backing[3 * PAGE..4 * PAGE]);
+        assert!(partial[5 * PAGE..].iter().all(|&b| b == 0));
+
+        // Pool without host base (`base == 0`) routes to fallback_span.
+        let no_base = PoolInfo { id: 2, base: 0, len: PAGE, memory_entry: None };
+        t.pool_created(&no_base);
+        t.mapped(0x7000_0000, PAGE, &no_base, 0);
+        let mut fb_out = vec![0u8; PAGE];
+        let mut seen = Vec::new();
+        assert_eq!(
+            t.read_mapped_plain(0x7000_0000, &mut fb_out, |at, dst| {
+                seen.push((at, dst.len()));
+                dst.fill(0x5A);
+                true
+            }),
+            Some(true)
+        );
+        assert_eq!(seen, vec![(0x7000_0000, PAGE)]);
+        assert!(fb_out.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn visit_mapped_plain_matches_read_hash_and_breaks_early() {
+        const PAGE: usize = 1 << 16;
+        let mut backing = vec![0u8; 3 * PAGE];
+        backing[PAGE + 4096] = 0x7F;
+        backing[2 * PAGE + 123] = 0x42;
+        let t = PoolTable::default();
+        let pool = PoolInfo {
+            id: 1,
+            base: backing.as_ptr() as usize,
+            len: backing.len(),
+            memory_entry: None,
+        };
+        t.pool_created(&pool);
+        let va = 0x8000_0000usize;
+        t.mapped(va, PAGE, &pool, 0);
+        t.mapped(va + PAGE, PAGE, &pool, PAGE);
+        // Hole at va + 2*PAGE, mapped at va + 3*PAGE.
+        t.mapped(va + 3 * PAGE, PAGE, &pool, 2 * PAGE);
+
+        let mut expected = vec![0u8; 4 * PAGE];
+        assert_eq!(t.read_mapped_plain(va, &mut expected, |_, _| unreachable!()), Some(false));
+        let expected_hash = crate::native::content_hash::hash(&expected);
+
+        let mut scratch = vec![0u8; 16 << 10];
+        let mut hasher = crate::native::content_hash::Hasher::new();
+        assert_eq!(
+            t.visit_mapped_plain(va, expected.len(), &mut scratch, |chunk| {
+                hasher.update(chunk);
+                std::ops::ControlFlow::Continue(())
+            }),
+            Some(false)
+        );
+        assert_eq!(hasher.finalize(), expected_hash);
+
+        // Early break stops on the chunk containing `backing[PAGE + 4096]` (chunk 4 of 16).
+        let mut chunks_seen = 0usize;
+        let mut found = false;
+        assert_eq!(
+            t.visit_mapped_plain(va, expected.len(), &mut scratch, |chunk| {
+                chunks_seen += 1;
+                if chunk.iter().any(|&b| b != 0) {
+                    found = true;
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            }),
+            Some(true)
+        );
+        assert!(found);
+        assert_eq!(chunks_seen, 5);
+
+        // Pool with `base == 0` returns None without invoking callback.
+        let no_base = PoolInfo { id: 2, base: 0, len: PAGE, memory_entry: None };
+        t.pool_created(&no_base);
+        t.mapped(0x9000_0000, PAGE, &no_base, 0);
+        let mut called = false;
+        assert_eq!(
+            t.visit_mapped_plain(0x9000_0000, PAGE, &mut scratch, |_| {
+                called = true;
+                std::ops::ControlFlow::Continue(())
+            }),
+            None
+        );
+        assert!(!called);
+
+        // Edge cases: empty scratch returns None, size == 0 returns Some(true), overflow returns None.
+        assert_eq!(t.visit_mapped_plain(va, PAGE, &mut [], |_| unreachable!()), None);
+        assert_eq!(t.visit_mapped_plain(va, 0, &mut [], |_| unreachable!()), Some(true));
+        assert_eq!(t.visit_mapped_plain(usize::MAX - 4, 16, &mut scratch, |_| unreachable!()), None);
+        let mut small = [0xAAu8; 16];
+        assert_eq!(t.read_mapped_plain(usize::MAX - 4, &mut small, |_, _| unreachable!()), None);
+        assert!(small.iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn read_and_visit_mapped_plain_handle_concurrent_remaps_and_large_unmapped_ranges() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        const PAGE: usize = 1 << 16;
+        let backing = Arc::new(vec![0x5Au8; 4 * PAGE]);
+        let table = Arc::new(PoolTable::default());
+        let pool = PoolInfo {
+            id: 1,
+            base: backing.as_ptr() as usize,
+            len: backing.len(),
+            memory_entry: None,
+        };
+        table.pool_created(&pool);
+        let va = 0xA000_0000usize;
+        // Map only a tail page after a large unmapped prefix (> 4 chunks) to exercise jump-ahead.
+        table.mapped(va + 5 * PAGE, PAGE, &pool, 2 * PAGE);
+        let mut out = vec![0xEEu8; 6 * PAGE];
+        assert_eq!(table.read_mapped_plain(va, &mut out, |_, _| unreachable!()), Some(false));
+        assert!(out[..5 * PAGE].iter().all(|&b| b == 0));
+        assert!(out[5 * PAGE..].iter().all(|&b| b == 0x5A));
+
+        // Large completely unmapped range returns None without modifying `out`.
+        let mut unmapped_out = vec![0x77u8; 8 * PAGE];
+        assert_eq!(
+            table.read_mapped_plain(0xB000_0000, &mut unmapped_out, |_, _| unreachable!()),
+            None
+        );
+        assert!(unmapped_out.iter().all(|&b| b == 0x77));
+
+        // Concurrent mapper/unmapper racing against plain reads and streaming visits.
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_table = Arc::clone(&table);
+        let writer_done = Arc::clone(&done);
+        let writer_pool = pool.clone();
+        let writer = std::thread::spawn(move || {
+            for iter in 0..400usize {
+                let off = (iter % 3) * PAGE;
+                writer_table.mapped(va + PAGE, PAGE, &writer_pool, off);
+                if iter % 2 == 0 {
+                    writer_table.unmapped(va + PAGE, PAGE);
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+        let mut buf = vec![0u8; 3 * PAGE];
+        let mut scratch = vec![0u8; PLAIN_READ_MAX];
+        while !done.load(Ordering::Acquire) {
+            let _ = table.read_mapped_plain(va + PAGE, &mut buf, |_, dst| {
+                dst.fill(0);
+                true
+            });
+            let _ = table.visit_mapped_plain(va + PAGE, 3 * PAGE, &mut scratch, |chunk| {
+                assert!(chunk.iter().all(|&b| b == 0 || b == 0x5A));
+                std::ops::ControlFlow::Continue(())
+            });
+        }
+        writer.join().expect("writer thread");
     }
 }
 

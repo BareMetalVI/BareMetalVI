@@ -628,16 +628,24 @@ fn read_texture_chunk(
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
-    if let Some(whole) = memory.and_then(|m| {
-        m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
-                true
-            } else {
-                let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
-                false
-            }
-        })
-    }) {
+    let fallback = |span_at: usize, dst: &mut [u8]| {
+        if super::safe_read(span_at as *const u8, dst) {
+            true
+        } else {
+            let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
+            false
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if super::plain_reads() {
+        if let Some(whole) = memory.and_then(|m| m.read_mapped_plain(at, out, fallback)) {
+            return whole;
+        }
+    } else if let Some(whole) = memory.and_then(|m| m.read_mapped_with(at, out, fallback)) {
+        return whole;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(whole) = memory.and_then(|m| m.read_mapped_with(at, out, fallback)) {
         return whole;
     }
     read_texture_bytes_known(at as *const u8, out, known_partial)
@@ -2073,6 +2081,10 @@ fn probe_read(
     mut seen: impl FnMut(&[u8]),
 ) {
     if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
+        #[cfg(target_os = "macos")]
+        if super::plain_reads() && memory.is_some_and(|mem| visit_plain_l1(mem, at, size, scratch, |b| { seen(b); std::ops::ControlFlow::Continue(()) })) {
+            return;
+        }
         const CHUNK: usize = 1 << 20;
         let cap = size.min(CHUNK);
         if scratch.len() < cap {
@@ -2136,6 +2148,13 @@ fn probe_read(
 
 /// Whether any byte of the `size` bytes at `at` is non-zero (#229, path 3: a blank glyph atlas's
 /// first glyph packed near the top misses `probe_nonzero`'s middle sample).
+#[cfg(target_os = "macos")]
+fn visit_plain_l1(mem: &PoolTable, at: usize, size: usize, scratch: &mut Vec<u8>, on_chunk: impl FnMut(&[u8]) -> std::ops::ControlFlow<()>) -> bool {
+    let cap = size.min(super::memory::PLAIN_READ_MAX);
+    if scratch.len() < cap { scratch.resize(cap, 0); }
+    mem.visit_mapped_plain(at, size, &mut scratch[..cap], on_chunk).is_some()
+}
+
 fn probe_nonzero_whole(
     memory: Option<&PoolTable>,
     at: usize,
@@ -2143,6 +2162,13 @@ fn probe_nonzero_whole(
     known_partial: bool,
     scratch: &mut Vec<u8>,
 ) -> bool {
+    #[cfg(target_os = "macos")]
+    if super::plain_reads() && let Some(mem) = memory {
+        let mut found = false;
+        if visit_plain_l1(mem, at, size, scratch, |b| {
+            if !is_all_zero(b) { found = true; std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        }) { return found; }
+    }
     const CHUNK: usize = 1 << 20;
     let cap = size.min(CHUNK);
     if scratch.len() < cap {
