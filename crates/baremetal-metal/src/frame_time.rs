@@ -632,6 +632,15 @@ impl GpuSubmission {
         Self { started, submitted, commit: commit_host_time() }
     }
 
+    /// Starts interval tracking for a present command buffer whose completion handler calls
+    /// [`Self::execution`] (not [`completed`]), so it must not increment `IN_FLIGHT`.
+    pub(crate) fn begin_present(started: Instant) -> Self {
+        let mut tracker = intervals();
+        let submitted = host_clock();
+        tracker.gpu_start(submitted);
+        Self { started, submitted, commit: 0.0 }
+    }
+
     pub(crate) fn execution(&self, first: f64, last: f64) {
         let execution = valid_timestamps(first, last).then(|| Window {
             start: host_nanos(first),
@@ -911,5 +920,15 @@ mod tests {
         for metric in timed.into_iter().chain(counted) {
             assert_eq!(TOTAL.values[metric as usize].load(Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn begin_present_does_not_increment_in_flight() {
+        let before = IN_FLIGHT.load(Relaxed);
+        let sub = GpuSubmission::begin_present(Instant::now());
+        assert_eq!(sub.commit, 0.0);
+        assert_eq!(IN_FLIGHT.load(Relaxed), before);
+        sub.execution(0.0, 0.0);
+        assert_eq!(IN_FLIGHT.load(Relaxed), before);
     }
 }
