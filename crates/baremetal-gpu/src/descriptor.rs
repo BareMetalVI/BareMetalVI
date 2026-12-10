@@ -594,10 +594,11 @@ pub(crate) fn is_null_direct_view(view: &View) -> bool {
     }
 }
 
-/// The direct-path kind of `view`, if its kind may take the path at all. Resource-object UAVs
-/// (`View::Unordered`) and placed texture UAVs (`res[0] > 1`) stay on `VIEWS` so `note_written`
-/// can name the written resource. Placed buffer views (`res[0] == 1`) need no realization and are
-/// skipped by `note_written`, so both SRVs and UAVs take the direct path.
+/// The direct-path kind of `view`, if its kind may take the path at all. Resource-object views
+/// (`View::Shader` and `View::Unordered`, except null ones) and placed texture UAVs (`res[0] > 1`)
+/// stay on `VIEWS`, which keeps the object (`note_written` names the written resource). Placed
+/// buffer views (`res[0] == 1`) need no realization and are skipped by `note_written`, so both
+/// SRVs and UAVs take the direct path.
 #[cfg(target_os = "macos")]
 pub(crate) fn direct_kind(view: &View) -> Option<DirectKind> {
     match view {
@@ -605,7 +606,10 @@ pub(crate) fn direct_kind(view: &View) -> Option<DirectKind> {
         View::Shader(0, d) if d.as_ref().is_none_or(|d| d[1] != 11) => Some(DirectKind::ShaderBuffer),
         View::Unordered(0, 0, _) => Some(DirectKind::ShaderBuffer),
         View::Unordered(_, 0, Some(d)) if d[1] == 1 && d[4] == 0 => Some(DirectKind::ShaderBuffer),
-        View::Shader(_, d) if d.as_ref().is_none_or(|d| d[1] == 1) => Some(DirectKind::ShaderBuffer),
+        // An empty view of a buffer object is the null view. Any other view of a buffer object
+        // stays on `VIEWS`: a direct record keeps the V# but not the object, which left the
+        // player's body missing on some frames (#1066).
+        View::Shader(_, Some(d)) if d[1] == 1 && d[6] == 0 => Some(DirectKind::ShaderBuffer),
         View::Placed(false, res, _) if res[0] == 1 => Some(DirectKind::Placed),
         View::Placed(true, res, d)
             if res[0] == 1
@@ -1988,7 +1992,7 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn direct_guest_accepts_structured_4_8_16_and_placed_uav_and_keeps_explicit_typed_in_views() {
+    fn direct_guest_accepts_placed_structured_4_8_16_and_placed_uav_and_keeps_explicit_typed_in_views() {
         use baremetal_backend::guest_descriptor::{valid_slot, view_range};
         let _on = force_gd_direct(true);
         let (pools, _) = gd_direct_pools();
@@ -2001,18 +2005,8 @@ pub(crate) mod tests {
         let locks_before = VIEW_LOCKS.with(std::cell::Cell::get);
 
         for stride in [4u32, 8, 16] {
-            // Structured SRV on a buffer object.
-            let mut srv_desc = [0u32; 10];
-            (srv_desc[0], srv_desc[1], srv_desc[4], srv_desc[6], srv_desc[7]) = (0, 1, 2, 16, stride);
-            let srv = View::Shader(buffer, Some(srv_desc));
-            record_in_mode(handle, srv, crate::native::GuestMode::On, &pools);
-            let rec: [u8; 12] = slot[..12].try_into().unwrap();
-            assert!(is_direct_guest_record(&rec), "stride {stride} SRV must take direct-guest");
-            assert!(!is_direct_guest_uav_record(&rec));
-            assert!(valid_slot(&slot));
-            assert_eq!(view_range(&slot), (0x7100_0000 + 2 * u64::from(stride), 16 * u64::from(stride)));
-
-            // Placed structured SRV.
+            // Placed structured SRV (a structured SRV of a buffer object stays on `VIEWS`:
+            // `direct_guest_keeps_buffer_object_srvs_in_views`).
             let mut placed_srv_desc = [0u32; 16];
             (placed_srv_desc[0], placed_srv_desc[1], placed_srv_desc[6], placed_srv_desc[7]) = (0, 1, 8, stride);
             (placed_srv_desc[10], placed_srv_desc[11]) = (0x7100_0400, 0);
@@ -2021,6 +2015,7 @@ pub(crate) mod tests {
             let rec: [u8; 12] = slot[..12].try_into().unwrap();
             assert!(is_direct_guest_record(&rec), "stride {stride} placed SRV must take direct-guest");
             assert!(!is_direct_guest_uav_record(&rec));
+            assert!(valid_slot(&slot));
             assert_eq!(view_range(&slot), (0x7100_0400, 8 * u64::from(stride)));
 
             // Placed structured UAV.
@@ -2038,7 +2033,7 @@ pub(crate) mod tests {
         assert_eq!(
             VIEW_LOCKS.with(std::cell::Cell::get),
             locks_before,
-            "stride 4/8/16 SRV, placed SRV, and placed UAV must take 0 VIEW_LOCKS"
+            "stride 4/8/16 placed SRV and placed UAV must take 0 VIEW_LOCKS"
         );
         assert_eq!(with_views(|list, _| list.len()), views_before);
 
@@ -2062,6 +2057,30 @@ pub(crate) mod tests {
         assert!(!is_direct_guest_record(&rec), "explicit typed placed UAV must stay on VIEWS");
         assert_eq!(view_records().get(rec), Ok(&typed_placed_uav));
 
+        drain_direct_guest_handles(|_| {});
+    }
+
+    /// #1066: a direct record decodes to an address range only, so the buffer object behind a
+    /// shader resource view is lost; on the house scene the player's body then read missing or
+    /// black data on most frames. Such views keep their `VIEWS` record, like UAVs of an object.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_guest_keeps_buffer_object_srvs_in_views() {
+        let _on = force_gd_direct(true);
+        let (pools, _) = gd_direct_pools();
+        let buffer = crate::resource::test_buffer_at(0x7100_0000, 0x2000) as usize;
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        for stride in [4u32, 16, 48] {
+            let mut desc = [0u32; 10];
+            // Structured: BUFFER (1), first element 2, count 16.
+            (desc[1], desc[4], desc[6], desc[7]) = (1, 2, 16, stride);
+            let srv = View::Shader(buffer, Some(desc));
+            record_in_mode(handle, srv.clone(), crate::native::GuestMode::On, &pools);
+            let rec: [u8; 12] = slot[..12].try_into().unwrap();
+            assert!(!is_direct_guest_record(&rec), "stride {stride} SRV of a buffer object must stay on VIEWS");
+            assert_eq!(view_records().get(rec), Ok(&srv));
+        }
         drain_direct_guest_handles(|_| {});
     }
 

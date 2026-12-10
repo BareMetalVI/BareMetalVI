@@ -5450,11 +5450,8 @@ fn gd_direct_cpu_mirrors_match_interned_buffer_tables() {
         (uav[4], uav[5]) = (8, 32);
         let mut raw = desc;
         (raw[0], raw[7], raw[8]) = (39, 0, 1);
-        let buffer = crate::resource::test_buffer_at(0x7000_0400, 256);
-        host.register_buffer(buffer as usize, 0x7000_0400, 256);
-        let srv = desc[..10].try_into().unwrap();
+        // Views of a buffer object stay on `VIEWS` (#1066), so only placed views are compared.
         for view in [
-            View::Shader(buffer as usize, Some(srv)),
             View::Placed(false, res, desc),
             View::Placed(true, res, uav),
             View::Placed(false, res, raw),
