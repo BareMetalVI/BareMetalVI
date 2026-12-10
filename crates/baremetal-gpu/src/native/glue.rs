@@ -5249,18 +5249,17 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool
     let Some((stages, graphics)) = crate::pipeline::native_stages(key as This) else {
         return (Pipe::Refused(why::NO_SHADERS), false);
     };
-    let graphics = graphics.map(|g| {
-        if g.names_targets() {
-            (g, false)
+    let mut graphics = graphics.map(|g| {
+        if g.targets_match(&targets.color, targets.depth) {
+            g
         } else {
-            (super::console_state::graphics_state_for(&g, targets.color.clone(), targets.depth), true)
+            super::console_state::graphics_state_for(&g, targets.color.clone(), targets.depth)
         }
     });
-    let console = graphics.as_ref().is_some_and(|g| g.1);
+    let console = graphics.is_some();
     if console && env_set!("BAREMETAL_TRACE_BIND") {
-        tracing::info!(pipeline = key, ?targets, state = ?graphics.as_ref().map(|g| &g.0), "console pipeline state at its draw");
+        tracing::info!(pipeline = key, ?targets, state = ?graphics, "console pipeline state at its draw");
     }
-    let mut graphics = graphics.map(|g| g.0);
     if let (Some(g), Some(write)) = (graphics.as_mut(), debug_depth_always(&stages)) {
         g.debug_depth_always(write);
     }

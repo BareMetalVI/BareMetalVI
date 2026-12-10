@@ -413,6 +413,16 @@ impl Graphics {
         !self.rt_formats.is_empty() || self.depth_format != 0
     }
 
+    /// Whether the state declares target formats that exactly match the active draw targets.
+    /// Standard D3D12 PSOs drawn against different bound attachments (e.g. typeless/SRGB aliases
+    /// or unbound depth) must specialize to the bound targets so Metal's pipeline attachment
+    /// formats match the active `MTLRenderPassDescriptor`.
+    pub fn targets_match(&self, color: &[Format], depth: Option<Format>) -> bool {
+        self.names_targets()
+            && self.color_formats().ok().as_deref() == Some(color)
+            && self.depth_format().ok() == Some(depth)
+    }
+
     /// This state for a draw into the given targets: the console's pipelines name no formats, the
     /// draw's bound targets do.
     pub fn with_targets(mut self, color: Vec<Format>, depth: Option<Format>) -> Self {
@@ -1043,6 +1053,26 @@ mod tests {
         let unknown_dxgi = 0xFFFF_FFFFu32;
         let g = Graphics { rt_formats: vec![unknown_dxgi], ..Default::default() };
         assert_eq!(g.color_formats(), Err(unknown_dxgi));
+    }
+
+    #[test]
+    fn targets_match_detects_standard_pso_attachment_mismatches() {
+        // Standard PSO declaring RGBA8_UNORM + D32_FLOAT.
+        let g = Graphics {
+            rt_formats: vec![28],
+            depth_format: 40,
+            ..Default::default()
+        };
+        assert!(g.targets_match(&[Format::Rgba8Unorm], Some(Format::D32Float)));
+        // Missing depth target (legal in D3D12, invalid in Metal if PSO keeps Depth32Float).
+        assert!(!g.targets_match(&[Format::Rgba8Unorm], None));
+        // Format alias (SRGB vs UNORM) or different RTV count.
+        assert!(!g.targets_match(&[Format::Rgba8UnormSrgb], Some(Format::D32Float)));
+        assert!(!g.targets_match(&[], Some(Format::D32Float)));
+        // Specializing with `with_targets` overrides both color and depth to match the active pass.
+        let specialized = g.with_targets(vec![Format::Rgba8UnormSrgb], None);
+        assert_eq!(specialized.color_formats(), Ok(vec![Format::Rgba8UnormSrgb]));
+        assert_eq!(specialized.depth_format(), Ok(None));
     }
 
     #[test]
