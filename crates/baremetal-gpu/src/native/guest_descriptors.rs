@@ -52,6 +52,11 @@ impl Bits {
         })
     }
 
+    #[inline]
+    fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
     fn indices(&self) -> impl Iterator<Item = u32> + '_ {
         self.0.iter().enumerate().flat_map(|(i, &word)| {
             let mut bits = word;
@@ -65,11 +70,64 @@ impl Bits {
             })
         })
     }
+
+    #[cfg(target_os = "macos")]
+    fn for_each_in_range(&self, start: usize, end: usize, mut f: impl FnMut(usize)) {
+        if start >= end || start / 64 >= self.0.len() { return; }
+        let (first, last) = (start / 64, (end - 1) / 64);
+        for w in first..=last.min(self.0.len() - 1) {
+            let mut bits = self.0[w];
+            if w == first { bits &= !0u64 << (start & 63); }
+            if w == last && (end & 63) != 0 { bits &= (1u64 << (end & 63)) - 1; }
+            while bits != 0 {
+                f(w * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn is_typed_candidate_v(tail: &[u8; 16]) -> bool {
+    let v3 = u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]);
+    let v1 = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+    v3 != CONSTANT_DWORD3 && ((v3 >> 28) & 3) != 3 && matches!((v1 >> 16) & 0x3fff, 4 | 8 | 16)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct DirectTypedCache<D> {
+    memory: u64,
+    entries: HashMap<([u32; 4], bool), (D, bool)>,
+}
+
+#[cfg(target_os = "macos")]
+impl<D> Default for DirectTypedCache<D> {
+    fn default() -> Self { Self { memory: 0, entries: HashMap::new() } }
+}
+
+#[cfg(target_os = "macos")]
+impl<D> DirectTypedCache<D> {
+    const LIMIT: usize = 4096;
+    fn get(&mut self, key: ([u32; 4], bool), memory: u64) -> Option<&(D, bool)> {
+        if self.memory != memory { self.entries.clear(); self.memory = memory; }
+        self.entries.get(&key)
+    }
+    fn insert(&mut self, key: ([u32; 4], bool), memory: u64, value: (D, bool)) {
+        if self.memory != memory || self.entries.len() >= Self::LIMIT {
+            self.entries.clear();
+            self.memory = memory;
+        }
+        self.entries.insert(key, value);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GuestClaim {
     Guest,
+    /// Slot is a direct-guest `stride in {4, 8, 16}` structured buffer already promoted to a
+    /// `texture_buffer` by `materialize_typed_buffers` for the current memory generation.
+    TypedPromoted,
     Cpu,
     ClearAndCpu,
 }
@@ -86,6 +144,14 @@ pub(in crate::native) struct GuestHeap {
     guest_fallback: HashMap<usize, Slot>,
     fallback_bits: Bits,
     fallback_count: usize,
+    promoted_slots: HashMap<usize, Slot>,
+    promoted_bits: Bits,
+    promoted_count: usize,
+    promoted_memory: u64,
+    #[cfg(target_os = "macos")]
+    typed_candidates: Bits,
+    #[cfg(target_os = "macos")]
+    typed_candidates_count: usize,
     active: Bits,
     active_count: usize,
     generation: Option<u64>,
@@ -118,6 +184,10 @@ impl GuestHeap {
             return false;
         }
         self.active_count -= 1;
+        #[cfg(target_os = "macos")]
+        if self.typed_candidates_count != 0 && self.typed_candidates.take(index) {
+            self.typed_candidates_count -= 1;
+        }
         self.guest_dirty.take(index);
         self.last[index] = [0; 32];
         if index < self.spatial_handles.len() {
@@ -127,11 +197,52 @@ impl GuestHeap {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn update_typed_candidate(&mut self, index: usize, tail: &[u8; 16], mode: PrepMode) {
+        if mode == PrepMode::On && is_typed_candidate_v(tail) {
+            if self.typed_candidates.set(index) {
+                self.typed_candidates_count += 1;
+            }
+        } else if self.typed_candidates_count != 0 && self.typed_candidates.take(index) {
+            self.typed_candidates_count -= 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_promoted_memory(&mut self, memory: u64) {
+        if self.promoted_count != 0 && self.promoted_memory != memory {
+            self.promoted_slots.clear();
+            self.promoted_bits.clear();
+            self.promoted_count = 0;
+            self.promoted_memory = memory;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64) {
+        self.sync_promoted_memory(memory);
+        self.promoted_memory = memory;
+        self.deactivate(index);
+        if self.fallback_count != 0 && self.fallback_bits.take(index) {
+            self.fallback_count -= 1;
+            self.guest_fallback.remove(&index);
+        }
+        if self.promoted_bits.set(index) {
+            self.promoted_count += 1;
+        }
+        self.promoted_slots.insert(index, slot);
+    }
+
     #[inline]
     pub(super) fn claim_non_guest(&mut self, index: usize, tag: u32, mode: PrepMode) -> GuestClaim {
         if self.fallback_count != 0 && self.fallback_bits.take(index) {
             self.fallback_count -= 1;
             self.guest_fallback.remove(&index);
+        }
+        if self.promoted_count != 0 && self.promoted_bits.take(index) {
+            self.promoted_count -= 1;
+            self.promoted_slots.remove(&index);
         }
         if self.deactivate(index) && tag != VIEW_TAG && mode == PrepMode::On {
             return GuestClaim::ClearAndCpu;
@@ -140,6 +251,11 @@ impl GuestHeap {
     }
 
     fn mappings_changed(&mut self, changed: Option<&[(usize, usize)]>) {
+        if self.promoted_count != 0 {
+            self.promoted_slots.clear();
+            self.promoted_bits.clear();
+            self.promoted_count = 0;
+        }
         let Some(changed) = changed else {
             for index in self.active.indices() {
                 if self.guest_dirty.set(index as usize) {
@@ -182,6 +298,19 @@ impl GuestHeap {
         let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
         if tag != VIEW_TAG || check == 0 {
             return self.claim_non_guest(index, tag, mode);
+        }
+        if self.promoted_count != 0 && self.promoted_bits.contains(index) {
+            if mode == PrepMode::On
+                && self
+                    .promoted_slots
+                    .get(&index)
+                    .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+            {
+                return GuestClaim::TypedPromoted;
+            }
+            self.promoted_count -= 1;
+            self.promoted_slots.remove(&index);
+            self.promoted_bits.take(index);
         }
         if self.fallback_count != 0 && self.fallback_bits.contains(index) {
             if self
@@ -226,6 +355,8 @@ impl GuestHeap {
             if !was_active && self.active.set(index) {
                 self.active_count += 1;
             }
+            #[cfg(target_os = "macos")]
+            self.update_typed_candidate(index, &tail, mode);
             return if mode == PrepMode::On {
                 GuestClaim::Guest
             } else {
@@ -238,7 +369,7 @@ impl GuestHeap {
 
     #[inline]
     pub(super) fn has_active_or_fallback(&self) -> bool {
-        self.active_count != 0 || self.fallback_count != 0
+        self.active_count != 0 || self.fallback_count != 0 || self.promoted_count != 0
     }
 
     /// Fast path of [`Self::claim_slot_parts`] when the caller already verified `tag == VIEW_TAG`,
@@ -251,6 +382,19 @@ impl GuestHeap {
         tail: [u8; 16],
         mode: PrepMode,
     ) -> GuestClaim {
+        if self.promoted_count != 0 && self.promoted_bits.contains(index) {
+            if mode == PrepMode::On
+                && self
+                    .promoted_slots
+                    .get(&index)
+                    .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+            {
+                return GuestClaim::TypedPromoted;
+            }
+            self.promoted_count -= 1;
+            self.promoted_slots.remove(&index);
+            self.promoted_bits.take(index);
+        }
         if self.fallback_count != 0 && self.fallback_bits.contains(index) {
             if self
                 .guest_fallback
@@ -293,6 +437,8 @@ impl GuestHeap {
         if !was_active && self.active.set(index) {
             self.active_count += 1;
         }
+        #[cfg(target_os = "macos")]
+        self.update_typed_candidate(index, &tail, mode);
         if mode == PrepMode::On {
             GuestClaim::Guest
         } else {
@@ -472,6 +618,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let claim = {
             let mut guest = heap.guest.borrow_mut();
+            guest.sync_promoted_memory(self.memory.generation());
             let claim = match slot {
                 Some(slot) => guest.claim_slot(index, slot, self.guest_mode),
                 None => {
@@ -487,7 +634,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if claim == GuestClaim::ClearAndCpu {
             self.clear_guest_entry(heap, index);
         }
-        claim == GuestClaim::Guest
+        matches!(claim, GuestClaim::Guest | GuestClaim::TypedPromoted)
     }
 
     pub(super) fn clear_guest_entry(&self, heap: &NativeHeap<B>, index: usize) {
@@ -691,8 +838,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // ONE Acquire fence for the entire heap batch!
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let memory = self.memory.generation();
                 {
                     let mut guest = heap.guest.borrow_mut();
+                    guest.sync_promoted_memory(memory);
                     let mirrored = heap.mirrored.borrow();
                     let pending = heap.pending_mirror.borrow();
                     let mut stamps = mirrored.cursor();
@@ -728,7 +877,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
             } else {
+                let memory = self.memory.generation();
                 let mut guest = heap.guest.borrow_mut();
+                guest.sync_promoted_memory(memory);
                 let mirrored = heap.mirrored.borrow();
                 let pending = heap.pending_mirror.borrow();
                 let mut stamps = mirrored.cursor();
@@ -1206,6 +1357,120 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.clear_guest_entry(heap, index);
     }
+
+    /// Promotes direct-guest `stride in {4, 8, 16}` structured buffer views in `heap[start..end]`
+    /// to `texture_buffer` entries on demand when a bound shader uses DXIL `TypedBuffer` ops.
+    ///
+    /// Explicit (`stride == 0`) typed buffers stay on `VIEWS` / `typed_pending` so bindless
+    /// `heap_typed_buffers` and format-aware UAV clears remain unchanged.
+    #[cfg(target_os = "macos")]
+    pub(super) fn promote_direct_guest_typed_range(
+        &self,
+        heap: &NativeHeap<B>,
+        start: usize,
+        end: usize,
+        memory: u64,
+        epoch: u64,
+    ) {
+        if self.guest_mode != PrepMode::On || !self.guest_heap(heap) {
+            return;
+        }
+        let end = end.min(heap.count);
+        if start >= end {
+            return;
+        }
+        let mut to_promote: Vec<(usize, Slot)> = Vec::new();
+        {
+            let mut guest = heap.guest.borrow_mut();
+            guest.sync_promoted_memory(memory);
+            if guest.typed_candidates_count == 0 {
+                return;
+            }
+            guest.typed_candidates.for_each_in_range(start, end, |index| {
+                if let Some(&slot) = guest.last.get(index) {
+                    to_promote.push((index, slot));
+                }
+            });
+        }
+        if to_promote.is_empty() {
+            return;
+        }
+        for (index, slot) in to_promote {
+            let slot_rec: [u8; 12] = slot[..12].try_into().expect("record");
+            let v: [u32; 4] = std::array::from_fn(|i| {
+                u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())
+            });
+            let stride = (v[1] >> 16) & 0x3fff;
+            let format = match stride {
+                4 => Format::R32Float,
+                8 => Format::Rg32Float,
+                16 => Format::Rgba32Float,
+                _ => continue,
+            };
+            let (addr, size) = view_range(&slot);
+            if addr == 0 || size == 0 || size > u64::from(u32::MAX) {
+                continue;
+            }
+            let writable = if crate::descriptor::is_direct_guest_record(&slot_rec) {
+                crate::descriptor::is_direct_guest_uav_record(&slot_rec)
+            } else {
+                crate::descriptor::view_records().get(slot_rec).is_ok_and(|view| {
+                    matches!(
+                        view,
+                        crate::descriptor::View::Unordered(..)
+                            | crate::descriptor::View::Placed(true, ..)
+                    )
+                })
+            };
+            let cache_key = (v, writable);
+            let mut hit = false;
+            if self.cache_mirrors {
+                let mut cache = self.direct_typed_cache.borrow_mut();
+                if let Some((entry, typed)) = cache.get(cache_key, memory) {
+                    self.backend.write_descriptor(&heap.heap, index, entry);
+                    heap.shows_own(index, None);
+                    self.typed_views.set(self.typed_views.get() + u64::from(*typed));
+                    hit = true;
+                }
+            }
+            if !hit {
+                let size_u32 = size as u32;
+                let resolved = self
+                    .resolve_view(addr, size)
+                    .ok()
+                    .map(|v| (v.buf, v.ptr, v.own))
+                    .or_else(|| self.title_alias(addr, size).map(|(b, p, _)| (b, p, None)));
+                let Some((buf, ptr, own_key)) = resolved else {
+                    continue;
+                };
+                let typed = self.backend.write_typed_buffer(
+                    &heap.heap,
+                    index,
+                    &buf,
+                    ptr,
+                    size_u32,
+                    format,
+                    writable,
+                );
+                heap.shows_own(index, own_key);
+                self.typed_views.set(self.typed_views.get() + u64::from(typed));
+                if self.cache_mirrors && own_key.is_none() {
+                    let entry = self.backend.capture_descriptor(&heap.heap, index);
+                    self.direct_typed_cache
+                        .borrow_mut()
+                        .insert(cache_key, memory, (entry, typed));
+                }
+            }
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, stride, 0);
+            }
+            heap.mark_mirrored(index, self.quick_stamp(slot_rec, memory, epoch, None));
+            heap.guest.borrow_mut().mark_typed_promoted(index, slot, memory);
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1223,6 +1488,8 @@ mod tests {
         inner: Recording,
         compact_calls: RefCell<Vec<(Vec<GuestCompactEntry>, u32, u32)>>,
         compact_feedback: RefCell<Option<Vec<(u32, [u32; 4])>>>,
+        typed_writes: RefCell<Vec<(usize, Format, bool)>>,
+        descriptor_writes: RefCell<Vec<usize>>,
         reject_compact: Cell<bool>,
     }
 
@@ -1298,6 +1565,7 @@ mod tests {
             f: Format,
             writable: bool,
         ) -> bool {
+            self.typed_writes.borrow_mut().push((i, f, writable));
             self.inner.write_typed_buffer(h, i, b, p, n, f, writable)
         }
         fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, lod: f32) {
@@ -1384,6 +1652,7 @@ mod tests {
             self.inner.capture_descriptor(h, i)
         }
         fn write_descriptor(&self, h: &Self::Heap, i: usize, e: &Self::Descriptor) {
+            self.descriptor_writes.borrow_mut().push(i);
             self.inner.write_descriptor(h, i, e)
         }
     }
@@ -1481,5 +1750,275 @@ mod tests {
         host.translate_guests();
         assert!(heap.mirrored.borrow().contains_key(&2));
         assert_eq!(heap.heap.borrow()[&2], (0x3000_0400, 128));
+    }
+
+    #[test]
+    fn materialize_typed_buffers_promotes_direct_guest_structured_4_8_16_on_demand() {
+        use crate::descriptor::View;
+
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+
+        let mut res_buf = [0u32; 14];
+        res_buf[0] = 1; // BUFFER
+        let placed_srv = |addr: u64, count: u32, stride: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[6], d[7]) = (0, 1, count, stride);
+            (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+            View::Placed(false, res_buf, d)
+        };
+        let placed_uav = |addr: u64, count: u32, stride: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[4], d[5]) = (0, 1, count, stride);
+            (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+            View::Placed(true, res_buf, d)
+        };
+
+        // Slot 0: stride 4 SRV, slot 1: stride 8 placed UAV, slot 2: stride 16 SRV,
+        // slot 3: stride 32 SRV (not typed-eligible), slot 4: CBV, slot 5: raw placed UAV.
+        let mut raw_uav_desc = [0u32; 16];
+        (raw_uav_desc[0], raw_uav_desc[1], raw_uav_desc[4], raw_uav_desc[8]) = (39, 1, 16, 1);
+        (raw_uav_desc[10], raw_uav_desc[11]) = (0x7000_0A00, 0);
+        let views = [
+            placed_srv(0x7000_0000, 16, 4),
+            placed_uav(0x7000_0200, 16, 8),
+            placed_srv(0x7000_0400, 8, 16),
+            placed_srv(0x7000_0600, 8, 32),
+            View::Constant(0x7000_0800, 256),
+            View::Placed(true, res_buf, raw_uav_desc),
+        ];
+        for (i, v) in views.iter().enumerate() {
+            assert!(crate::descriptor::try_record_direct_guest_in(
+                heap.start + i as u64 * 32,
+                v,
+                &host.memory,
+            ));
+        }
+
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding_raw = Binding {
+            table_entries: vec![(0, 6)],
+            typed_buffers: false,
+            ..Binding::default()
+        };
+        let binding_typed = Binding {
+            table_entries: vec![(0, 6)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+
+        let locks_before = crate::descriptor::VIEW_LOCKS.with(Cell::get);
+        // 1. With typed_buffers == false: zero typed promotions; all 6 slots translate on GPU.
+        host.remirror_tables(&roots, Some(&binding_raw));
+        host.materialize_typed_buffers(&roots, Some(&binding_raw), None);
+        assert_eq!(host.typed_views(), 0);
+        assert!(host.backend.typed_writes.borrow().is_empty());
+        host.translate_guests();
+        let first_gpu: Vec<u32> = host
+            .backend
+            .compact_calls
+            .borrow()
+            .last()
+            .unwrap()
+            .0
+            .iter()
+            .map(|e| e.index)
+            .collect();
+        assert_eq!(first_gpu, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(crate::descriptor::VIEW_LOCKS.with(Cell::get), locks_before);
+
+        // 2. With typed_buffers == true: slots 0, 1, 2 promote on demand with exact formats & writability;
+        //    slots 3, 4, 5 are left alone; zero VIEW_LOCKS taken; GPU does not clobber promoted slots.
+        host.backend.compact_calls.borrow_mut().clear();
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(host.typed_views(), 3);
+        assert_eq!(
+            *host.backend.typed_writes.borrow(),
+            vec![
+                (0, Format::R32Float, false),
+                (1, Format::Rg32Float, true),
+                (2, Format::Rgba32Float, false),
+            ]
+        );
+
+        host.translate_guests();
+        let after_promote_gpu: Vec<u32> = host
+            .backend
+            .compact_calls
+            .borrow()
+            .iter()
+            .flat_map(|(entries, _, _)| entries.iter().map(|e| e.index))
+            .collect();
+        assert!(
+            after_promote_gpu.is_empty(),
+            "promoted slots must not be overwritten by translate_guest_compact"
+        );
+
+        // 3. Re-running remirror_tables + materialize_typed_buffers on unchanged slots does 0 writes.
+        let writes_before = host.backend.typed_writes.borrow().len();
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(host.backend.typed_writes.borrow().len(), writes_before);
+        assert_eq!(crate::descriptor::VIEW_LOCKS.with(Cell::get), locks_before);
+
+        // 4. Overwriting promoted slot 1 with a new direct-guest buffer evicts promotion and
+        //    routes the new descriptor back through GPU translation cleanly.
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 32,
+            &placed_uav(0x7000_0C00, 16, 32),
+            &host.memory,
+        ));
+        host.backend.compact_calls.borrow_mut().clear();
+        host.remirror_tables(&roots, Some(&binding_raw));
+        host.translate_guests();
+        let overwritten_gpu: Vec<u32> = host
+            .backend
+            .compact_calls
+            .borrow()
+            .iter()
+            .flat_map(|(entries, _, _)| entries.iter().map(|e| e.index))
+            .collect();
+        assert_eq!(overwritten_gpu, vec![1]);
+
+        // 5. A pool remap invalidates remaining promoted slots so next typed use re-promotes them.
+        let pool2 = PoolInfo {
+            id: 2,
+            base: 0x4000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        host.memory.mapped(0x7000_0000, pool2.len, &pool2, 0);
+        let writes_before = host.backend.typed_writes.borrow().len();
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(
+            host.backend.typed_writes.borrow().len(),
+            writes_before + 2,
+            "slots 0 and 2 must re-promote against the remapped pool"
+        );
+        assert_eq!(heap.heap.borrow()[&0], (0x4000_0000, 64));
+        assert_eq!(heap.heap.borrow()[&2], (0x4000_0400, 128));
+        assert_eq!(crate::descriptor::VIEW_LOCKS.with(Cell::get), locks_before);
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    #[test]
+    fn bits_for_each_in_range_respects_word_boundaries() {
+        let mut bits = Bits::default();
+        for i in [0usize, 1, 63, 64, 65, 127, 128, 190] {
+            bits.set(i);
+        }
+        let collect = |s: usize, e: usize| {
+            let mut out = Vec::new();
+            bits.for_each_in_range(s, e, |i| out.push(i));
+            out
+        };
+        assert_eq!(collect(0, 0), Vec::<usize>::new());
+        assert_eq!(collect(0, 1), vec![0]);
+        assert_eq!(collect(0, 64), vec![0, 1, 63]);
+        assert_eq!(collect(63, 64), vec![63]);
+        assert_eq!(collect(63, 65), vec![63, 64]);
+        assert_eq!(collect(64, 128), vec![64, 65, 127]);
+        assert_eq!(collect(127, 300), vec![127, 128, 190]);
+        assert_eq!(collect(256, 512), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn typed_candidates_bitmap_and_cache_replay_ring_copies() {
+        use crate::descriptor::View;
+
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+
+        let mut res_buf = [0u32; 14];
+        res_buf[0] = 1; // BUFFER
+        let placed_srv = |addr: u64, count: u32, stride: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[6], d[7]) = (0, 1, count, stride);
+            (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+            View::Placed(false, res_buf, d)
+        };
+
+        // Slot 0: CBV only -> typed_candidates stays 0.
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start,
+            &View::Constant(0x7000_0000, 256),
+            &host.memory,
+        ));
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding_typed = Binding {
+            table_entries: vec![(0, 12)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        host.remirror_tables(&roots, Some(&binding_typed));
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 0);
+
+        // Slot 2: stride 4 SRV -> sets candidate bit 2, then overwriting with CBV clears it.
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 2 * 32,
+            &placed_srv(0x7000_0400, 16, 4),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 1);
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 2 * 32,
+            &View::Constant(0x7000_0800, 256),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 0);
+
+        // Slot 4: stride 8 SRV -> cold promotion calls write_typed_buffer once, clears candidate.
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 4 * 32,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 1);
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 0);
+        assert_eq!(host.backend.typed_writes.borrow().len(), 1);
+        assert!(host.backend.descriptor_writes.borrow().is_empty());
+
+        // Slot 9: fresh dynamic-ring copy of the EXACT SAME stride 8 SRV -> hits direct_typed_cache
+        // via write_descriptor with ZERO additional write_typed_buffer calls.
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 9 * 32,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 1);
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(heap.guest.borrow().typed_candidates_count, 0);
+        assert_eq!(host.backend.typed_writes.borrow().len(), 1);
+        assert_eq!(*host.backend.descriptor_writes.borrow(), vec![9]);
+        assert_eq!(heap.heap.borrow()[&9], (0x3000_1000, 128));
+
+        // Pool remap invalidates direct_typed_cache so a new copy re-resolves against pool2.
+        let pool2 = PoolInfo {
+            id: 2,
+            base: 0x5000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        host.memory.mapped(0x7000_0000, pool2.len, &pool2, 0);
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 10 * 32,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(heap.heap.borrow()[&10], (0x5000_1000, 128));
+        assert!(
+            host.backend.typed_writes.borrow().len() >= 2,
+            "remap must miss stale direct_typed_cache entry"
+        );
+        crate::descriptor::drain_direct_guest_handles(|_| {});
     }
 }

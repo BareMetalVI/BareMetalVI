@@ -567,6 +567,9 @@ fn read_direct_guest_buf<B: DescriptorBackend>(
         } else if !crate::native::safe_read(handle as *const u8, &mut slot) {
             return None;
         }
+        if crate::descriptor::is_direct_guest_uav_record(&slot[..12].try_into().ok()?) {
+            return None;
+        }
         let View::Constant(addr, size) = crate::descriptor::direct_guest_view(&slot)? else {
             return None;
         };
@@ -4744,10 +4747,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             let kind = if rec == [0; 12] {
                                 "zero"
                             } else if is_direct_guest(&rec) {
-                                match read_direct_guest_buf(&self.host, heap, idx, None) {
-                                    Some((_, _, true)) => "cbv",
-                                    Some((_, _, false)) => "buf_or_uav",
-                                    None => "stale_vvie",
+                                #[cfg(target_os = "macos")]
+                                let is_uav = crate::descriptor::is_direct_guest_uav_record(&rec);
+                                #[cfg(not(target_os = "macos"))]
+                                let is_uav = false;
+                                if is_uav {
+                                    "buf_or_uav"
+                                } else {
+                                    match read_direct_guest_buf(&self.host, heap, idx, None) {
+                                        Some((_, _, true)) => "cbv",
+                                        Some((_, _, false)) => "buf_or_uav",
+                                        None => "stale_vvie",
+                                    }
                                 }
                             } else if &rec[..4] == b"vVIE" {
                                 match crate::descriptor::view_records().get(rec) {

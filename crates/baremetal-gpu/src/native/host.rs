@@ -358,6 +358,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     guest_mode: PrepMode,
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
+    #[cfg(target_os = "macos")]
+    direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -1056,6 +1058,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_mode: PrepMode::Off,
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            direct_typed_cache: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -3477,6 +3481,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let guest_heap = self.guest_heap(heap);
             let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
+            if let Some(guest_state) = guest_state.as_deref_mut() {
+                guest_state.sync_promoted_memory(memory);
+            }
             let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
             stale.clear();
             let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
@@ -3548,6 +3555,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             continue;
                         }
+                        GuestClaim::TypedPromoted => continue,
                         GuestClaim::ClearAndCpu => to_clear.push(*index),
                         GuestClaim::Cpu => {}
                     }
@@ -3775,6 +3783,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let guest_heap = self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
+        if let Some(guest_state) = guest_state.as_deref_mut() {
+            guest_state.sync_promoted_memory(dependencies.memory);
+        }
         let mut views = None;
         let mut stamps = mirrored.cursor();
         let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
@@ -3805,6 +3816,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         continue;
                     }
+                    GuestClaim::TypedPromoted => continue,
                     GuestClaim::ClearAndCpu => {
                         to_clear.push(index);
                         cleared_guest = true;
@@ -3944,6 +3956,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let images = self.keep_placed_srv.then(|| heap.images.borrow());
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let mut guest_state = heap.guest.borrow_mut();
+        guest_state.sync_promoted_memory(dependencies.memory);
         let mut views = None;
         let mut stamps = mirrored.cursor();
         let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
@@ -4015,6 +4028,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         continue;
                     }
+                    GuestClaim::TypedPromoted => continue,
                     GuestClaim::ClearAndCpu => {
                         to_clear.push(index);
                         cleared_guest = true;
@@ -5219,15 +5233,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if super::descriptors::tracing_formats() {
                 super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
             }
-            if h.typed_pending.borrow().is_empty() {
-                continue;
+            if !h.typed_pending.borrow().is_empty() {
+                indices.clear();
+                h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+                decode_typed(h, &indices, &mut decoded);
+                for entry in decoded.drain(..) {
+                    promote(h, entry);
+                }
             }
-            indices.clear();
-            h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
-            decode_typed(h, &indices, &mut decoded);
-            for entry in decoded.drain(..) {
-                promote(h, entry);
-            }
+            #[cfg(target_os = "macos")]
+            self.promote_direct_guest_typed_range(h, *at, end, memory, epoch);
         }
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)

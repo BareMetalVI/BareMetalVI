@@ -280,10 +280,16 @@ static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock
 });
 
 /// Sentinel index in bytes 4..8 of a 32-byte descriptor slot for a lock-free single-pool guest
-/// buffer view that bypassed `VIEWS` and `DEFERRED`. The view table never grows to `u32::MAX`
-/// entries, so the index never collides with a live view-table record.
+/// buffer view that bypassed `VIEWS` and `DEFERRED`. The view table never grows to `u32::MAX - 1`
+/// entries, so neither sentinel collides with a live view-table record.
 #[cfg(target_os = "macos")]
 pub(crate) const DIRECT_GUEST_INDEX: u32 = u32::MAX;
+
+/// Sentinel index for a lock-free direct-guest placed buffer UAV (`View::Placed(true, res, _)`
+/// with `res[0] == 1`). Distinguishes writable placed UAVs from read-only CBVs/SRVs so
+/// `materialize_typed_buffers` creates writable `texture_buffer` views and `bake` skips UAVs.
+#[cfg(target_os = "macos")]
+pub(crate) const DIRECT_GUEST_UAV_INDEX: u32 = u32::MAX - 1;
 
 /// The generation word (bytes 8..12) of a direct guest record: a hash of its V#. Every check that
 /// compares only the 12-byte record (mirror stamps, `mirror_current`, pending retries, the
@@ -302,8 +308,16 @@ pub(crate) fn direct_guest_gen(v: [u32; 4]) -> u32 {
 #[cfg(target_os = "macos")]
 #[inline]
 pub(crate) fn is_direct_guest_record(record: &[u8; 12]) -> bool {
+    let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+    let idx = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+    tag == VIEW_TAG && (idx == DIRECT_GUEST_INDEX || idx == DIRECT_GUEST_UAV_INDEX)
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn is_direct_guest_uav_record(record: &[u8; 12]) -> bool {
     u32::from_le_bytes([record[0], record[1], record[2], record[3]]) == VIEW_TAG
-        && u32::from_le_bytes([record[4], record[5], record[6], record[7]]) == DIRECT_GUEST_INDEX
+        && u32::from_le_bytes([record[4], record[5], record[6], record[7]]) == DIRECT_GUEST_UAV_INDEX
 }
 
 /// Set when any shader-visible view heap exceeds `addr::fits(count)` so `host.guest_heap` is
@@ -535,19 +549,22 @@ pub(crate) enum DirectKind {
     ShaderBuffer,
     /// A read-only view of placed buffer memory (no resource object; never realized).
     Placed,
+    /// An unordered access view of placed buffer memory (`res[0] == 1`; `note_written` and
+    /// `uav_clear_regions` only track placed textures with `res[0] > 1`).
+    PlacedUav,
 }
 
-/// The direct-path kind of `view`, if its kind may take the path at all. Unordered access views
-/// (of an object or of placed memory) stay on `VIEWS`: `note_written` reads the resource a
-/// dispatch writes from their `VIEWS` record, and a direct record names none, so the host would
-/// keep treating GPU output (skinning, compute) as title data. Placed buffer views need no
-/// realization (`view_realize` makes nothing of them), so the read-only ones keep the path.
+/// The direct-path kind of `view`, if its kind may take the path at all. Resource-object UAVs
+/// (`View::Unordered`) and placed texture UAVs (`res[0] > 1`) stay on `VIEWS` so `note_written`
+/// can name the written resource. Placed buffer views (`res[0] == 1`) need no realization and are
+/// skipped by `note_written`, so both SRVs and UAVs take the direct path.
 #[cfg(target_os = "macos")]
 pub(crate) fn direct_kind(view: &View) -> Option<DirectKind> {
     match view {
         View::Constant(..) => Some(DirectKind::Constant),
         View::Shader(_, d) if d.as_ref().is_none_or(|d| d[1] == 1) => Some(DirectKind::ShaderBuffer),
         View::Placed(false, res, _) if res[0] == 1 => Some(DirectKind::Placed),
+        View::Placed(true, res, _) if res[0] == 1 => Some(DirectKind::PlacedUav),
         _ => None,
     }
 }
@@ -586,9 +603,14 @@ pub(crate) fn try_record_direct_guest_in(
     if !single_pool_guest_resident(pools, addr, size) {
         return false;
     }
+    let sentinel = if kind == DirectKind::PlacedUav {
+        DIRECT_GUEST_UAV_INDEX
+    } else {
+        DIRECT_GUEST_INDEX
+    };
     let generation = direct_guest_gen(v);
     let [check, ..] =
-        baremetal_backend::guest_descriptor::checked_words([DIRECT_GUEST_INDEX, generation], v);
+        baremetal_backend::guest_descriptor::checked_words([sentinel, generation], v);
     // Same order as `write_slot_ordered` (#151): clear the check word, write the record and the
     // V#, then publish the check, so a reader pairing with Acquire never takes a torn slot.
     // SAFETY: `handle` is a 32-byte resource descriptor slot (samplers have no V#).
@@ -598,7 +620,7 @@ pub(crate) fn try_record_direct_guest_in(
         base.add(3).write_unaligned(0);
         fence(Ordering::Release);
         base.cast::<[u32; 3]>()
-            .write_unaligned([VIEW_TAG, DIRECT_GUEST_INDEX, generation]);
+            .write_unaligned([VIEW_TAG, sentinel, generation]);
         base.add(4).cast::<[u32; 4]>().write_unaligned(v);
         fence(Ordering::Release);
         base.add(3).write_unaligned(check);
@@ -611,7 +633,7 @@ pub(crate) fn try_record_direct_guest_in(
             match kind {
                 DirectKind::Constant => Metric::GdDirectConstant,
                 DirectKind::ShaderBuffer => Metric::GdDirectShader,
-                DirectKind::Placed => Metric::GdDirectPlaced,
+                DirectKind::Placed | DirectKind::PlacedUav => Metric::GdDirectPlaced,
             },
             1,
         );
@@ -1818,16 +1840,31 @@ pub(crate) mod tests {
         assert_eq!(view(handle), Some(View::Constant(0x7000_FF80, 256)));
 
         let mut uav_desc = [0u32; 16];
-        // Structured UAV: format=0, dim=1 (BUFFER), count=8, stride=32 (not 4/8/16 typed-eligible)
+        // Placed buffer UAV: format=0, dim=1 (BUFFER), count=8, stride=32.
         (uav_desc[0], uav_desc[1], uav_desc[4], uav_desc[5]) = (0, 1, 8, 32);
         (uav_desc[10], uav_desc[11]) = (0x7000_0200, 0);
         let placed_uav = View::Placed(true, res_buf, uav_desc);
-        let before_uav = slot;
         assert!(
-            !try_record_direct_guest_in(handle, &placed_uav, &pools),
-            "unordered access views stay on VIEWS (note_written)"
+            try_record_direct_guest_in(handle, &placed_uav, &pools),
+            "placed buffer UAV (res[0] == 1) takes the direct-guest path"
         );
-        assert_eq!(slot, before_uav, "a refused view leaves the slot alone");
+        assert!(valid_slot(&slot));
+        let uav_rec: [u8; 12] = slot[..12].try_into().unwrap();
+        assert!(is_direct_guest_record(&uav_rec));
+        assert!(is_direct_guest_uav_record(&uav_rec));
+        assert_eq!(view_range(&slot), (0x7000_0200, 256));
+        assert_eq!(view(handle), Some(View::Constant(0x7000_0200, 256)));
+        assert_eq!(with_views(|list, _| list.len()), views_before);
+
+        // Placed texture UAV (res[0] > 1) must still stay on VIEWS (note_written tracks it).
+        let mut res_tex_uav = [0u32; 14];
+        res_tex_uav[0] = 3; // TEXTURE2D
+        let before_tex_uav = slot;
+        assert!(
+            !try_record_direct_guest_in(handle, &View::Placed(true, res_tex_uav, uav_desc), &pools),
+            "placed texture UAVs stay on VIEWS (note_written)"
+        );
+        assert_eq!(slot, before_tex_uav, "a refused view leaves the slot alone");
         assert_eq!(with_views(|list, _| list.len()), views_before);
 
         // Corrupted direct-guest check word must return None from view()/direct_guest_view().
@@ -1891,5 +1928,84 @@ pub(crate) mod tests {
         got.sort_unstable();
         got.dedup();
         assert_eq!(got.len(), producers * per_thread);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_guest_accepts_structured_4_8_16_and_placed_uav_and_keeps_explicit_typed_in_views() {
+        use baremetal_backend::guest_descriptor::{valid_slot, view_range};
+        let _on = force_gd_direct(true);
+        let (pools, _) = gd_direct_pools();
+        let buffer = crate::resource::test_buffer_at(0x7100_0000, 0x2000) as usize;
+        let mut res_buf = [0u32; 14];
+        res_buf[0] = 1; // BUFFER
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let views_before = with_views(|list, _| list.len());
+        let locks_before = VIEW_LOCKS.with(std::cell::Cell::get);
+
+        for stride in [4u32, 8, 16] {
+            // Structured SRV on a buffer object.
+            let mut srv_desc = [0u32; 10];
+            (srv_desc[0], srv_desc[1], srv_desc[4], srv_desc[6], srv_desc[7]) = (0, 1, 2, 16, stride);
+            let srv = View::Shader(buffer, Some(srv_desc));
+            record_in_mode(handle, srv, crate::native::GuestMode::On, &pools);
+            let rec: [u8; 12] = slot[..12].try_into().unwrap();
+            assert!(is_direct_guest_record(&rec), "stride {stride} SRV must take direct-guest");
+            assert!(!is_direct_guest_uav_record(&rec));
+            assert!(valid_slot(&slot));
+            assert_eq!(view_range(&slot), (0x7100_0000 + 2 * u64::from(stride), 16 * u64::from(stride)));
+
+            // Placed structured SRV.
+            let mut placed_srv_desc = [0u32; 16];
+            (placed_srv_desc[0], placed_srv_desc[1], placed_srv_desc[6], placed_srv_desc[7]) = (0, 1, 8, stride);
+            (placed_srv_desc[10], placed_srv_desc[11]) = (0x7100_0400, 0);
+            let placed_srv = View::Placed(false, res_buf, placed_srv_desc);
+            record_in_mode(handle, placed_srv, crate::native::GuestMode::On, &pools);
+            let rec: [u8; 12] = slot[..12].try_into().unwrap();
+            assert!(is_direct_guest_record(&rec), "stride {stride} placed SRV must take direct-guest");
+            assert!(!is_direct_guest_uav_record(&rec));
+            assert_eq!(view_range(&slot), (0x7100_0400, 8 * u64::from(stride)));
+
+            // Placed structured UAV.
+            let mut placed_uav_desc = [0u32; 16];
+            (placed_uav_desc[0], placed_uav_desc[1], placed_uav_desc[4], placed_uav_desc[5]) = (0, 1, 12, stride);
+            (placed_uav_desc[10], placed_uav_desc[11]) = (0x7100_0800, 0);
+            let placed_uav = View::Placed(true, res_buf, placed_uav_desc);
+            record_in_mode(handle, placed_uav, crate::native::GuestMode::On, &pools);
+            let rec: [u8; 12] = slot[..12].try_into().unwrap();
+            assert!(is_direct_guest_record(&rec), "stride {stride} placed UAV must take direct-guest");
+            assert!(is_direct_guest_uav_record(&rec), "placed UAV must carry UAV sentinel");
+            assert_eq!(view_range(&slot), (0x7100_0800, 12 * u64::from(stride)));
+        }
+
+        assert_eq!(
+            VIEW_LOCKS.with(std::cell::Cell::get),
+            locks_before,
+            "stride 4/8/16 SRV, placed SRV, and placed UAV must take 0 VIEW_LOCKS"
+        );
+        assert_eq!(with_views(|list, _| list.len()), views_before);
+
+        // Explicit typed buffers (stride == 0, non-raw) must remain on VIEWS for bindless heap_typed_buffers.
+        let mut typed_srv_desc = [0u32; 10];
+        // R32G32B32A32_FLOAT (2), BUFFER (1), count=8, stride=0, flags=0.
+        (typed_srv_desc[0], typed_srv_desc[1], typed_srv_desc[6]) = (2, 1, 8);
+        let typed_srv = View::Shader(buffer, Some(typed_srv_desc));
+        record_in_mode(handle, typed_srv.clone(), crate::native::GuestMode::On, &pools);
+        let rec: [u8; 12] = slot[..12].try_into().unwrap();
+        assert!(!is_direct_guest_record(&rec), "explicit typed SRV must stay on VIEWS");
+        assert_eq!(view_records().get(rec), Ok(&typed_srv));
+
+        let mut typed_placed_uav_desc = [0u32; 16];
+        // R32_UINT (42), BUFFER (1), count=16, stride=0, flags=0.
+        (typed_placed_uav_desc[0], typed_placed_uav_desc[1], typed_placed_uav_desc[4]) = (42, 1, 16);
+        (typed_placed_uav_desc[10], typed_placed_uav_desc[11]) = (0x7100_0C00, 0);
+        let typed_placed_uav = View::Placed(true, res_buf, typed_placed_uav_desc);
+        record_in_mode(handle, typed_placed_uav.clone(), crate::native::GuestMode::On, &pools);
+        let rec: [u8; 12] = slot[..12].try_into().unwrap();
+        assert!(!is_direct_guest_record(&rec), "explicit typed placed UAV must stay on VIEWS");
+        assert_eq!(view_records().get(rec), Ok(&typed_placed_uav));
+
+        drain_direct_guest_handles(|_| {});
     }
 }

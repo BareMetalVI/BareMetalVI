@@ -184,8 +184,8 @@ fn append_keys(records: impl Iterator<Item = [u8; 12]>, keys: &mut Vec<usize>) {
         if record[..4] != view_tag {
             continue;
         }
-        // Direct guest records are read-only buffer views (`descriptor::direct_kind`): UAVs
-        // always have a `VIEWS` record, so a direct record holds no written resource.
+        // Direct guest records cover read-only buffer views and placed buffer UAVs (`res[0] == 1`),
+        // neither of which `unordered_key` tracks (`View::Unordered` and placed texture UAVs stay on `VIEWS`).
         #[cfg(target_os = "macos")]
         if descriptor::is_direct_guest_record(&record) {
             continue;

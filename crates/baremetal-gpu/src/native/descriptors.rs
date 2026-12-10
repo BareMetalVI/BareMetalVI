@@ -182,10 +182,8 @@ pub(crate) fn guest_words(
     };
     let lookup = |_| buffer.filter(|&(addr, _, own)| addr != 0 && !own).map(|(addr, width, _)| (addr, width));
     let words @ [lo, hi, count, _] = buffer_words(view, lookup)?;
-    if let Some((format, stride, flags, writable)) = buffer_format(view, |r| lookup(r).is_some())
-        && (stride != (hi >> 16) & 0x3fff
-            || (flags & FLAG_RAW == 0
-                && (stride == 0 || typed_buffer_format(format, stride, flags, writable).is_some())))
+    if let Some((_, stride, flags, _)) = buffer_format(view, |r| lookup(r).is_some())
+        && (stride != (hi >> 16) & 0x3fff || (flags & FLAG_RAW == 0 && stride == 0))
     {
         return None;
     }
