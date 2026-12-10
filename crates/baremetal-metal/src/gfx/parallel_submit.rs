@@ -1148,7 +1148,7 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
             DrawCall::Rects => 1,
             DrawCall::InstancedRect => 5,
             DrawCall::Mesh { groups: [0, 1, 1] } => 4,
-            DrawCall::Mesh { .. } => 2,
+            DrawCall::Mesh { .. } => 6,
             _ if d.topology == Topology::Rectangles => 3,
             _ => 0,
         };

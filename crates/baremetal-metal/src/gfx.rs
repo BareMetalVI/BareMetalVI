@@ -5663,7 +5663,13 @@ static void gate_one(device const uint *count, device const uint *record, device
     for (uint w = 0; w < at.y; w++) {
         r[w] = at.w == 4u && w > 0u ? 1u : record[w];
     }
-    if (at.w == 2u || at.w == 4u) {
+    // Kind 6, indirect `DispatchMesh`: some title indirect buffers write `(n, 0, 0)` expecting a
+    // 1D mesh grid `(n, 1, 1)` when `n > 0`; promote without affecting compute `Dispatch` (kind 2).
+    if (at.w == 6u && r[0] > 0u && r[1] == 0u && r[2] == 0u) {
+        r[1] = 1u;
+        r[2] = 1u;
+    }
+    if (at.w == 2u || at.w == 4u || at.w == 6u) {
         // Two steps: the product of three words does not fit 64 bits.
         ulong plane = ulong(r[0]) * r[1];
         run = run && plane <= 4194304ul && plane * r[2] <= 4194304ul;
@@ -10632,5 +10638,75 @@ mod unaligned_typed_view_tests {
         let px = |x: usize, y: usize| &pixels[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
         assert_eq!(px(5, 5), &[255, 0, 0, 255]);
         assert_eq!(px(25, 25), &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn indirect_dispatch_mesh_promotes_zero_yz_without_affecting_compute_dispatch() {
+        let m = Metal::new().unwrap();
+        let (buf, ptr) = m.host_buffer(256).unwrap();
+        let cases: &[[u32; 3]] = &[
+            [12, 0, 0],        // 0: kind 6 -> [12, 1, 1]
+            [0, 0, 0],         // 1: kind 6 -> [0, 0, 0]
+            [12, 2, 3],        // 2: kind 6 -> [12, 2, 3]
+            [5_000_000, 0, 0], // 3: kind 6 -> over limit [0, 0, 0]
+            [12, 0, 0],        // 4: kind 2 (compute) -> stays [12, 0, 0]
+            [12, 0, 2],        // 5: kind 6 -> partial zero stays [12, 0, 2]
+        ];
+        // SAFETY: `buf` is 256 bytes of shared memory; 6 * 12 = 72 bytes fit cleanly.
+        unsafe {
+            let dst = ptr.cast::<u32>();
+            for (i, c) in cases.iter().enumerate() {
+                dst.add(i * 4).copy_from_nonoverlapping(c.as_ptr(), 3);
+            }
+        }
+        let rec = |i: usize, kind: u32| GateRecord {
+            count: None,
+            // SAFETY: `i * 16 < 256`.
+            record: (&buf, unsafe { ptr.add(i * 16) }),
+            words: 3,
+            kind,
+            pipe: i as u32,
+        };
+        let records = [
+            rec(0, 6),
+            rec(1, 6),
+            rec(2, 6),
+            rec(3, 6),
+            rec(4, 2),
+            rec(5, 6),
+        ];
+        let (readback, rb_ptr) = m.host_buffer(records.len() * GATE_STRIDE).unwrap();
+        let q = m.create_queue().unwrap();
+        let cb = q.0.commandBuffer().unwrap();
+        let e = cb.computeCommandEncoder().unwrap();
+        let (out, off) = m.encode_gates(&e, &records, false).unwrap();
+        e.endEncoding();
+        let b = cb.blitCommandEncoder().unwrap();
+        // SAFETY: `off + records.len() * GATE_STRIDE` fits inside `out` and `readback`.
+        unsafe {
+            b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &out,
+                off,
+                &readback.buf,
+                0,
+                records.len() * GATE_STRIDE,
+            );
+        }
+        b.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let read_out = |i: usize| -> [u32; 3] {
+            // SAFETY: `readback` holds `records.len() * GATE_STRIDE` bytes after completion.
+            unsafe {
+                let p = rb_ptr.add(i * GATE_STRIDE).cast::<u32>();
+                [*p, *p.add(1), *p.add(2)]
+            }
+        };
+        assert_eq!(read_out(0), [12, 1, 1], "indirect DispatchMesh (n, 0, 0) promotes to (n, 1, 1)");
+        assert_eq!(read_out(1), [0, 0, 0], "indirect DispatchMesh (0, 0, 0) stays zero");
+        assert_eq!(read_out(2), [12, 2, 3], "indirect DispatchMesh (n, y, z) unchanged");
+        assert_eq!(read_out(3), [0, 0, 0], "over-limit indirect DispatchMesh still gated to zero");
+        assert_eq!(read_out(4), [12, 0, 0], "compute Dispatch (n, 0, 0) must remain unchanged");
+        assert_eq!(read_out(5), [12, 0, 2], "indirect DispatchMesh with nonzero z must not promote");
     }
 }
