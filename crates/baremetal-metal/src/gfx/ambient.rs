@@ -9,6 +9,9 @@ type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 
 const CELLS: usize = 64 * 36;
 const POINTS: usize = 160 * 90;
+/// Cap on the constant fallback ambient intensity when sky tracking is requested (`sky_gain > 0`)
+/// but no sky texture has been captured yet, preventing a flat `0.6` exposure blowout.
+const SKY_ABSENT_MAX_LEVEL: f32 = 0.25;
 #[path = "ambient_shader.rs"]
 mod shader;
 use shader::SOURCE;
@@ -22,6 +25,7 @@ pub(crate) struct Ambient {
     pipelines: std::collections::HashMap<(&'static str, bool), Result<State, String>>,
     reported: std::collections::HashSet<(&'static str, bool)>,
     refused: std::collections::HashSet<&'static str>,
+    sky_missing_warned: bool,
 }
 
 const PRECOMPILE_PIPELINES: [(&str, bool); 13] = [
@@ -150,6 +154,7 @@ impl Ambient {
             )
         };
         desc.setUsage(MTLTextureUsage::ShaderRead);
+        desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
         let texture = metal
             .dev
             .newTextureWithDescriptor(&desc)
@@ -167,7 +172,8 @@ impl Ambient {
                     metal.dev.newBufferWithBytes_length_options(
                         NonNull::from(bytes.as_slice()).cast(),
                         bytes.len(),
-                        MTLResourceOptions::StorageModeShared,
+                        MTLResourceOptions::StorageModeShared
+                            | MTLResourceOptions::HazardTrackingModeUntracked,
                     )
                 }
                 .ok_or("no ambient estimate buffer")
@@ -292,7 +298,7 @@ impl Metal {
             }
             AmbientStage::Raise if depth.is_some() && pass.gather => &[
                 ("place_cells", [64, 36, 1], [8, 4, 1]),
-                ("gather_light", [160, 90, 1], [8, 2, 1]),
+                ("gather_light", [160, 96, 1], [8, 8, 1]),
                 ("raise_light", grid, [8, 8, 1]),
             ],
             AmbientStage::Raise => &[("raise_light", grid, [8, 8, 1])],
@@ -312,6 +318,7 @@ impl Metal {
             .collect::<Result<Vec<_>, _>>()?;
         let dummy = ambient.dummy(self)?;
         let mut constants = pass.constants;
+        let mut sky_missing_gain = 0.0f32;
         let data: &[u32] = match &mut constants {
             AmbientConstants::VolumeScale(words) => words,
             AmbientConstants::Estimate(words) => {
@@ -321,6 +328,13 @@ impl Metal {
                 if let Some(sky) = &sky {
                     words[26..28].copy_from_slice(&[sky.width() as u32, sky.height() as u32]);
                 } else {
+                    let sky_gain = f32::from_bits(words[20]);
+                    if sky_gain > 0.0 {
+                        sky_missing_gain = sky_gain;
+                        for word in &mut words[23..26] {
+                            *word = f32::from_bits(*word).min(SKY_ABSENT_MAX_LEVEL).to_bits();
+                        }
+                    }
                     words[20] = 0;
                 }
                 words
@@ -333,11 +347,28 @@ impl Metal {
                 if let Some(sky) = &sky {
                     words[15..17].copy_from_slice(&[sky.width() as u32, sky.height() as u32]);
                 } else {
+                    let sky_gain = f32::from_bits(words[8]);
+                    if sky_gain > 0.0 {
+                        sky_missing_gain = sky_gain;
+                        words[0] = f32::from_bits(words[0]).min(SKY_ABSENT_MAX_LEVEL).to_bits();
+                    }
                     words[8] = 0;
                 }
                 words
             }
         };
+        if matches!(pass.stage, AmbientStage::Raise)
+            && sky_missing_gain > 0.0
+            && !ambient.sky_missing_warned
+        {
+            ambient.sky_missing_warned = true;
+            tracing::warn!(
+                stage = pass.stage.label(),
+                sky_gain = sky_missing_gain,
+                fallback_max_level = SKY_ABSENT_MAX_LEVEL,
+                "native ambient sky texture missing while sky_gain > 0; clamping constant fallback"
+            );
+        }
         let buffers = if matches!(pass.constants, AmbientConstants::Estimate(_)) {
             Some(ambient.buffers(self)?)
         } else {
@@ -647,5 +678,106 @@ mod tests {
                 "ambient pipeline ({name}, depth={depth}) was not precompiled"
             );
         }
+    }
+
+    #[test]
+    fn ambient_sky_absent_fallback_clamps_level_and_marks_warning_once() {
+        let metal = Metal::new().unwrap().with_residency_sets(false);
+        let light = texture(&metal, Format::R32Uint, TexDim::D2);
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+
+        let submit_constant = |serial: u64, level: f32, sky_gain: f32| {
+            let mut words = [0; 17];
+            words[..4].copy_from_slice(&[level, 1.0, 1.0, 1.0].map(f32::to_bits));
+            words[8] = sky_gain.to_bits();
+            words[12] = 1.0f32.to_bits();
+            let raise = AmbientPass {
+                stage: AmbientStage::Raise,
+                image: light.clone(),
+                depth: None,
+                constants: AmbientConstants::Constant(words),
+                gather: false,
+            };
+            metal
+                .submit_passes(
+                    &queue,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[Pass::Ambient(&raise)],
+                        signals: &[(&fence, serial)],
+                    },
+                )
+                .unwrap();
+            assert!(metal.wait(&fence, serial, 5000));
+            unpack(packed_pixel(&metal, &light))
+        };
+
+        // Explicit sky-off (gain == 0): keeps requested level and does not warn.
+        assert_eq!(submit_constant(1, 0.5, 0.0), [0.5; 3]);
+        assert!(!metal.ambient.borrow().sky_missing_warned);
+
+        // Sky requested (gain > 0) while sky is absent: clamps 0.6 down to SKY_ABSENT_MAX_LEVEL
+        // and latches the one-shot warning flag.
+        assert_eq!(submit_constant(2, 0.6, 0.36), [SKY_ABSENT_MAX_LEVEL; 3]);
+        assert!(metal.ambient.borrow().sky_missing_warned);
+
+        // Lower explicit level stays lower rather than being raised.
+        assert_eq!(submit_constant(3, 0.125, 0.36), [0.125; 3]);
+        assert!(metal.ambient.borrow().sky_missing_warned);
+    }
+
+    #[test]
+    fn ambient_estimate_sky_absent_fallback_clamps_floor_and_marks_warning() {
+        let metal = Metal::new().unwrap().with_residency_sets(false);
+        let radiance = texture(&metal, Format::Rg11b10Float, TexDim::D2);
+        let light = texture(&metal, Format::Rgb9e5Float, TexDim::D2);
+        metal.upload_texture(&radiance, 0, 0, &[0; 8 * 8 * 4], 32, 0);
+        metal.upload_texture(&light, 0, 0, &[0; 8 * 8 * 4], 32, 0);
+
+        let mut words = [0; 29];
+        for (index, value) in [
+            (0, 1.0f32),
+            (5, 0.04),
+            (20, 0.36),
+            (22, 0.4),
+            (23, 0.5),
+            (24, 0.5),
+            (25, 0.5),
+        ] {
+            words[index] = value.to_bits();
+        }
+        let keep = AmbientPass {
+            stage: AmbientStage::Keep,
+            image: radiance,
+            depth: None,
+            constants: AmbientConstants::Estimate(words),
+            gather: false,
+        };
+        let raise = AmbientPass {
+            stage: AmbientStage::Raise,
+            image: light.clone(),
+            depth: None,
+            constants: AmbientConstants::Estimate(words),
+            gather: false,
+        };
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        metal
+            .submit_passes(
+                &queue,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Ambient(&keep), Pass::Ambient(&raise)],
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
+        assert_eq!(
+            unpack(packed_pixel(&metal, &light)),
+            [SKY_ABSENT_MAX_LEVEL; 3]
+        );
+        assert!(metal.ambient.borrow().sky_missing_warned);
     }
 }

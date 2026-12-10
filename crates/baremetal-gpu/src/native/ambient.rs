@@ -45,6 +45,62 @@ fn valid_hash(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// If `bytes` is a guessed graphics DXBC container whose `ACCC` `FSPG` part ends with an `RTS0`
+/// root-signature trailer (`graphics::container_with_root`), reconstructs the pre-trailer
+/// `container_with_inputs` bytes and returns the first 16 hex chars of their BLAKE3 digest.
+/// This keeps `BAREMETAL_AMBIENT_SKY_PASS` hashes recorded before root-signature attachment
+/// matching while still allowing explicit full-container hashes.
+fn fspg_without_root_hash(bytes: &[u8]) -> Option<String> {
+    use baremetal_shader::{Container, FourCC};
+
+    if bytes.len() < 0x20 || &bytes[..4] != b"DXBC" {
+        return None;
+    }
+    let container = Container::parse(bytes).ok()?;
+    let part = container.part(FourCC::ACCC)?.data;
+    if !part.starts_with(baremetal_shader::emit::graphics::MAGIC) || part.len() < 24 {
+        return None;
+    }
+    let u32_le = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(part.get(at..at + 4)?.try_into().ok()?))
+    };
+    let code_len = u32_le(8)? as usize;
+    let meta_len = u32_le(12)? as usize;
+    let after_meta = 16usize.checked_add(code_len)?.checked_add(meta_len)?;
+    let trailer_at = part.len().checked_sub(8)?;
+    if part.get(trailer_at + 4..)? != b"RTS0" {
+        return None;
+    }
+    let root_size = u32_le(trailer_at)? as usize;
+    if trailer_at.checked_sub(root_size)? != after_meta.checked_add(8)? {
+        return None;
+    }
+    let ps_input = u32_le(after_meta)?;
+    let user_sgprs = u32_le(after_meta + 4)?;
+    let stripped_len = if user_sgprs != 0 {
+        after_meta + 8
+    } else if ps_input != 0 {
+        after_meta + 4
+    } else {
+        after_meta
+    };
+    let stripped_part = &part[..stripped_len];
+    let parts: Vec<(FourCC, &[u8])> = container
+        .parts
+        .iter()
+        .map(|p| {
+            let data = if p.fourcc == FourCC::ACCC {
+                stripped_part
+            } else {
+                p.data
+            };
+            (p.fourcc, data)
+        })
+        .collect();
+    let rebuilt = baremetal_shader::dxbc::build(&parts);
+    Some(blake3::hash(&rebuilt).to_hex()[..16].to_owned())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Role {
     Resolve,
@@ -129,13 +185,21 @@ impl Settings {
             Some(if stream { streamed } else { console }.to_owned())
         };
         let default_selector = |key: &str| match (mode.trim(), key) {
-            ("1", "BAREMETAL_AMBIENT_PASS") => {
+            ("1" | "estimate", "BAREMETAL_AMBIENT_PASS") => {
                 pick("546300fd7f197dfe:5.22", "34fb51b8a0312e82:5.22")
             }
-            ("1", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
+            ("1" | "estimate", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
                 pick("2843d1ad7bad2a96:5.5", "6fad2980c2774c90:5.5")
             }
-            ("1", "BAREMETAL_AMBIENT_SKY_PASS") => pick("816c71f1835ba589", "a7cfe758751c20aa"),
+            ("estimate", "BAREMETAL_AMBIENT_RADIANCE_PASS") if !stream => {
+                Some("bbdaa9795ee289a6:5.2".to_owned())
+            }
+            ("estimate", "BAREMETAL_AMBIENT_AIR_PASS") if !stream => {
+                Some("7642806bb14db28e:5.4".to_owned())
+            }
+            ("1" | "estimate", "BAREMETAL_AMBIENT_SKY_PASS") => {
+                pick("816c71f1835ba589", "a7cfe758751c20aa")
+            }
             _ => None,
         };
         let get = |key: &str| get(key).or_else(|| default_selector(key));
@@ -219,7 +283,11 @@ impl Settings {
                 if self.sky[0] > 0.0
                     && self.sky_hash.as_deref().map_or_else(
                         || named(b"ps_sky_paraboloid_reflection"),
-                        |selected| selected.eq_ignore_ascii_case(hash),
+                        |selected| {
+                            selected.eq_ignore_ascii_case(hash)
+                                || fspg_without_root_hash(bytes)
+                                    .is_some_and(|stripped| selected.eq_ignore_ascii_case(&stripped))
+                        },
                     ) =>
             {
                 Some(Role::Sky)
@@ -598,5 +666,166 @@ mod tests {
             entry: 22,
         };
         assert_eq!(Binding::parse("0123456789ABCDEF:r1.22"), Some(expected));
+    }
+
+    #[test]
+    fn fspg_with_rts0_trailer_matches_pre_trailer_sky_hash() {
+        use baremetal_shader::HwStage;
+        use baremetal_shader::emit::graphics::{container_with_inputs, container_with_root};
+
+        // Minimal valid GFX10 pixel shader: v_mov_b32 v0, 1.0; exp mrt0 v0..v0 done vm; s_endpgm.
+        let code: Vec<u8> = [0x7E00_02F2u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let meta = [0u8; 0x10];
+        let root = b"RTS0-fake-root-signature-payload";
+
+        for (ps_input, user_sgprs) in [
+            (None, None),
+            (Some(0x8080), None),
+            (None, Some(13)),
+            (Some(0x8080), Some(13)),
+        ] {
+            let without =
+                container_with_inputs(HwStage::Ps, &code, &meta, ps_input, user_sgprs).unwrap();
+            let with = container_with_root(
+                HwStage::Ps,
+                &code,
+                &meta,
+                ps_input,
+                user_sgprs,
+                Some(root),
+            )
+            .unwrap();
+            let old_hash = blake3::hash(&without).to_hex()[..16].to_owned();
+            let new_hash = blake3::hash(&with).to_hex()[..16].to_owned();
+            assert_ne!(old_hash, new_hash);
+            assert_eq!(fspg_without_root_hash(&without), None);
+            assert_eq!(
+                fspg_without_root_hash(&with).as_deref(),
+                Some(old_hash.as_str()),
+                "ps_input={ps_input:?}, user_sgprs={user_sgprs:?}"
+            );
+
+            // Configured with the pre-RTS0 hash: matches both old and new containers.
+            let old_sel = Settings::read(|key| match key {
+                "BAREMETAL_AMBIENT" => Some("1".into()),
+                "BAREMETAL_AMBIENT_SKY_PASS" => Some(old_hash.clone()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(old_sel.role("pixel", &without, &old_hash), Some(Role::Sky));
+            assert_eq!(old_sel.role("pixel", &with, &new_hash), Some(Role::Sky));
+
+            // Configured with an explicit full-container hash: still matches directly.
+            let new_sel = Settings::read(|key| match key {
+                "BAREMETAL_AMBIENT" => Some("1".into()),
+                "BAREMETAL_AMBIENT_SKY_PASS" => Some(new_hash.clone()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(new_sel.role("pixel", &with, &new_hash), Some(Role::Sky));
+
+            // Unrelated hash still rejects the container.
+            let other = Settings::read(|key| match key {
+                "BAREMETAL_AMBIENT" => Some("1".into()),
+                "BAREMETAL_AMBIENT_SKY_PASS" => Some("0000000000000000".into()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(other.role("pixel", &with, &new_hash), None);
+        }
+    }
+
+    #[test]
+    fn estimate_mode_populates_default_console_and_stream_selectors() {
+        let console = Settings::read(|key| match key {
+            "BAREMETAL_AMBIENT" => Some("estimate".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(console.estimate);
+        assert_eq!(
+            console.resolve,
+            Some(Binding {
+                hash: "546300fd7f197dfe".into(),
+                table: Table::Sgpr(5),
+                entry: 22,
+            })
+        );
+        assert_eq!(
+            console.reflect,
+            Some(Binding {
+                hash: "2843d1ad7bad2a96".into(),
+                table: Table::Sgpr(5),
+                entry: 5,
+            })
+        );
+        assert_eq!(
+            console.radiance,
+            Some(Binding {
+                hash: "bbdaa9795ee289a6".into(),
+                table: Table::Sgpr(5),
+                entry: 2,
+            })
+        );
+        assert_eq!(
+            console.air_pass,
+            Some(Binding {
+                hash: "7642806bb14db28e".into(),
+                table: Table::Sgpr(5),
+                entry: 4,
+            })
+        );
+        assert_eq!(console.sky_hash.as_deref(), Some("816c71f1835ba589"));
+        assert_eq!(
+            console.role("compute", b"", "546300fd7f197dfe"),
+            Some(Role::Resolve)
+        );
+        assert_eq!(
+            console.role("compute", b"", "2843d1ad7bad2a96"),
+            Some(Role::Reflection)
+        );
+        assert_eq!(
+            console.role("compute", b"", "bbdaa9795ee289a6"),
+            Some(Role::Radiance)
+        );
+        assert_eq!(
+            console.role("compute", b"", "7642806bb14db28e"),
+            Some(Role::Air)
+        );
+        assert_eq!(
+            console.role("pixel", b"", "816c71f1835ba589"),
+            Some(Role::Sky)
+        );
+
+        let stream = Settings::read(|key| match key {
+            "BAREMETAL_AMBIENT" => Some("estimate".into()),
+            "BAREMETAL_CONSOLE_PIPELINES" => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            stream.role("compute", b"", "34fb51b8a0312e82"),
+            Some(Role::Resolve)
+        );
+        assert_eq!(
+            stream.role("compute", b"", "6fad2980c2774c90"),
+            Some(Role::Reflection)
+        );
+        assert_eq!(stream.sky_hash.as_deref(), Some("a7cfe758751c20aa"));
+        assert_eq!(
+            stream.role("compute", b"CS_CacheScreenSpaceRadiance", "0000000000000000"),
+            Some(Role::Radiance)
+        );
+        assert_eq!(
+            stream.role(
+                "compute",
+                b"CS_AccumulateLocalLightInscatteringVolume",
+                "0000000000000000"
+            ),
+            Some(Role::Air)
+        );
     }
 }
