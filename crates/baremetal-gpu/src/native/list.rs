@@ -2287,6 +2287,8 @@ pub enum Cmd<B: GraphicsBackend> {
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
     Barrier,
+    /// Title-recorded buffer-only barrier (`BUFFER_GROUP`): orders buffers without texture cache flush.
+    BufferBarrier,
     #[cfg(target_os = "macos")]
     Ambient {
         request: super::ambient::Request,
@@ -2304,14 +2306,16 @@ pub enum Cmd<B: GraphicsBackend> {
 }
 
 impl<B: GraphicsBackend> Cmd<B> {
-    /// Counts marker visits in queue order, including repeated submissions of the recording.
-    pub(super) fn submit_barrier(&self) -> bool {
-        let barrier = matches!(self, Self::Barrier);
+    /// Counts marker visits in queue order and returns the barrier kind (`None` for non-barriers).
+    pub(super) fn submit_barrier_kind(&self) -> Option<baremetal_backend::backend::BarrierBefore> {
+        let kind = match self {
+            Self::Barrier => baremetal_backend::backend::BarrierBefore::Title,
+            Self::BufferBarrier => baremetal_backend::backend::BarrierBefore::TitleBuffers,
+            _ => return None,
+        };
         #[cfg(target_os = "macos")]
-        if barrier {
-            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
-        }
-        barrier
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
+        Some(kind)
     }
 }
 
@@ -2445,6 +2449,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records: *records,
             },
             Cmd::Barrier => Cmd::Barrier,
+            Cmd::BufferBarrier => Cmd::BufferBarrier,
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
@@ -2874,7 +2879,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))
     }
 
     pub fn barrier(&mut self) {
@@ -2884,7 +2889,18 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn barrier_buffers(&mut self) {
+        self.cmds.push(Cmd::BufferBarrier);
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier | Cmd::BufferBarrier))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_full_barrier(&self) -> bool {
         matches!(self.cmds.last(), Some(Cmd::Barrier))
     }
 

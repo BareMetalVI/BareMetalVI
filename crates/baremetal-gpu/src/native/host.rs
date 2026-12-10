@@ -6560,7 +6560,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -6680,7 +6680,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -7095,7 +7095,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::BufferBarrier => {}
         }
         Ok(())
     }
@@ -7226,8 +7226,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 pending_barrier = BarrierBefore::Required;
             }
             for (ci, c) in l.cmds.iter().enumerate() {
-            if c.submit_barrier() {
-                pending_barrier = pending_barrier.max(BarrierBefore::Title);
+            if let Some(kind) = c.submit_barrier_kind() {
+                pending_barrier = pending_barrier.max(kind);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -7361,7 +7361,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Ambient { .. } => "ambient",
                             #[cfg(target_os = "macos")]
                             Cmd::Upscale { .. } => "upscale",
-                            Cmd::Barrier => "barrier",
+                            Cmd::Barrier | Cmd::BufferBarrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -7426,7 +7426,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Ambient { .. } => Group::Ambient(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Upscale { .. } => Group::Upscale(i),
-                    Cmd::Barrier => unreachable!(),
+                    Cmd::Barrier | Cmd::BufferBarrier => unreachable!(),
                 });
                 i = j;
             }

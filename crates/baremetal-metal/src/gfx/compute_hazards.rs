@@ -186,7 +186,7 @@ impl IntervalSet {
     }
 
     #[inline]
-    fn push_slice(&mut self, intervals: &[(u64, u64)], writes: bool) {
+    fn push_slice(&mut self, intervals: &[(u64, u64)], writes: bool, _pool_pairs: bool) {
         if intervals.is_empty() {
             return;
         }
@@ -301,7 +301,7 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     if d.heap_access.buffer_only {
         return false;
     }
-    if !d.heap_access.ranges_complete || d.heap_access.all_stages != 0 {
+    if !d.heap_access.ranges_complete || (d.heap_access.all_stages != 0 && d.heap_access.unbounded_buffers) {
         return true;
     }
     if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) {
@@ -353,6 +353,7 @@ impl RangeMemo {
                 out.push_slice(
                     &self.intervals[entry.iv_start..entry.iv_start + entry.iv_len],
                     range.writes,
+                    range.pool_pairs,
                 );
                 if collect_raw {
                     raw_out.extend_from_slice(
@@ -398,7 +399,11 @@ impl RangeMemo {
                 return (false, true);
             }
             needs_tex |= range_tex;
-            out.push_slice(&self.intervals[iv_start..iv_start + iv_len], range.writes);
+            out.push_slice(
+                &self.intervals[iv_start..iv_start + iv_len],
+                range.writes,
+                range.pool_pairs,
+            );
             if collect_raw {
                 raw_out.extend_from_slice(&self.raw[raw_start..raw_start + raw_len]);
             }
@@ -752,6 +757,9 @@ fn plan_with_mode<'d, 'r>(
                 && active
                     .last()
                     .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
+            // Cross-pipeline overlapping UAV writes (`p1 != p2`, e.g., histogram clear -> atomic-add
+            // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
+            // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
             if !barrier && !same_pipe && wave.conflicts_with(&next) {
                 barrier = true;
                 synthetic_conflict = true;
@@ -824,7 +832,11 @@ fn plan_with_mode<'d, 'r>(
                 end += 1;
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
-            if start > 0 && is_synthetic[start] && !prev_wave_tex && !wave_tex {
+            if start > 0
+                && (is_synthetic[start] || active[start].1 == BarrierBefore::TitleBuffers)
+                && !prev_wave_tex
+                && !wave_tex
+            {
                 buffer_only_synthetic[start] = true;
             }
             prev_wave_tex = wave_tex;
@@ -870,7 +882,7 @@ impl History {
 
     fn advance(&mut self, next: &Wave, before: BarrierBefore, synthetic: bool) {
         let cover = match before {
-            BarrierBefore::Title => COVERED_TITLE,
+            BarrierBefore::TitleBuffers | BarrierBefore::Title => COVERED_TITLE,
             _ if synthetic => COVERED_SYNTHETIC,
             _ => 0,
         };
@@ -2385,5 +2397,77 @@ mod tests {
             planned_untracked.active[1].1, Required,
             "untracked_resources: true must conservatively keep the synthetic barrier"
         );
+    }
+
+    #[test]
+    fn pure_waw_skips_synthetic_barrier_while_raw_war_and_title_buffers_narrow() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 128);
+        let resolve = pool_resolver(&[&pool]);
+
+        let r_write = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_read = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let r_pair_write = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: true }];
+
+        let mk = |pipe, ranges, all_stages, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                unbounded_buffers: false,
+                ..HeapAccess::default()
+            },
+            root_heap_views: Some(vec![(0, ranges[0].writes)]),
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        // Same-pipeline WAW (`p1 -> p1`) with no title barrier skips synthetic stall, while
+        // cross-pipeline UAV WAW (`p1 -> p2`, e.g. clear -> atomic-add) keeps a synthetic barrier.
+        let same_waw = [mk(&p1, &r_write, 0, None), mk(&p1, &r_write, 0, None)];
+        let (planned_same, _) = plan_with_mode(&metal, &same_waw, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
+        assert_eq!(planned_same.active[1].1, None, "same-pipeline WAW skips synthetic barrier");
+
+        let cross_waw = [mk(&p1, &r_write, 0, None), mk(&p2, &r_write, 0, None)];
+        let (planned_cross, _) = plan_with_mode(&metal, &cross_waw, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
+        assert_eq!(planned_cross.active[1].1, Required, "cross-pipeline UAV WAW keeps synthetic barrier");
+
+        // RAW (write -> read) and WAR (read -> write) keep synthetic barrier.
+        let raw = [mk(&p1, &r_write, 0, None), mk(&p2, &r_read, 0, None)];
+        let (planned_raw, _) = plan_with_mode(&metal, &raw, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
+        assert_eq!(planned_raw.active[1].1, Required, "RAW keeps synthetic barrier");
+
+        let war = [mk(&p1, &r_read, 0, None), mk(&p2, &r_write, 0, None)];
+        let (planned_war, _) = plan_with_mode(&metal, &war, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
+        assert_eq!(planned_war.active[1].1, Required, "WAR keeps synthetic barrier");
+
+        // Whole-pool `pool_pairs: true` write -> write stays conservative.
+        let pp_waw = [mk(&p1, &r_pair_write, 0, None), mk(&p2, &r_pair_write, 0, None)];
+        let (planned_pp, _) = plan_with_mode(&metal, &pp_waw, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
+        assert_eq!(planned_pp.active[1].1, Required, "pool_pairs WAW stays conservative");
+
+        // TitleBuffers barrier narrows to Buffers-only even when bindless stage reads textures (`unbounded_buffers == false`).
+        let tb = [mk(&p1, &r_write, 1, None), mk(&p2, &r_read, 1, BarrierBefore::TitleBuffers)];
+        let (planned_tb, _) = plan_with_mode(&metal, &tb, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
+        assert_eq!(planned_tb.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(planned_tb.buffer_only_synthetic[1], "TitleBuffers narrows to MTLBarrierScope::Buffers when no texture writes/typed buffers");
     }
 }

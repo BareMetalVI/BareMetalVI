@@ -3149,7 +3149,7 @@ mod tests {
                         Cmd::Dispatch { groups: [1, 1, 1], .. } => "d1",
                         Cmd::Dispatch { groups: [2, 1, 1], .. } => "d2",
                         Cmd::Dispatch { groups: [3, 1, 1], .. } => "d3",
-                        Cmd::Barrier => "barrier",
+                        Cmd::Barrier | Cmd::BufferBarrier => "barrier",
                         _ => "other",
                     })
                     .collect();
@@ -3169,7 +3169,7 @@ mod tests {
                     Cmd::Dispatch { groups: [1, 1, 1], .. } => "d1",
                     Cmd::Dispatch { groups: [2, 1, 1], .. } => "d2",
                     Cmd::Dispatch { groups: [3, 1, 1], .. } => "d3",
-                    Cmd::Barrier => "barrier",
+                    Cmd::Barrier | Cmd::BufferBarrier => "barrier",
                     _ => "other",
                 })
                 .collect::<Vec<_>>()

@@ -143,7 +143,7 @@ impl Wave {
             a.iter()
                 .any(|x| b.iter().any(|y| x.start < y.end && y.start < x.end))
         };
-        if before == BarrierBefore::Title
+        if before.is_title()
             && !self.unknown
             && !next.unknown
             && !overlap(&self.writes, &next.reads)
@@ -180,7 +180,7 @@ fn plan_waves<T: Copy>(
     if mode == DependencyMode::Off
         || !active
             .iter()
-            .any(|&(_, before)| before == BarrierBefore::Title)
+            .any(|&(_, before)| before.is_title())
     {
         return 0;
     }

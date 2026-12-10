@@ -1487,6 +1487,39 @@ fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BufferBarrierHeader {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    _rest: [u8; 24],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<BufferBarrierHeader>() == 40);
+
+/// Pure read-only `D3D12_BARRIER_ACCESS` bits (excludes `COMMON = 0`, `NO_ACCESS`, and all writes).
+#[cfg(target_os = "macos")]
+const READ_ONLY_BARRIER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x400 | 0x1000 | 0x4000 | 0x1_0000;
+
+/// Returns `true` when an enhanced barrier entry requires GPU ordering on Metal.
+///
+/// Only strictly pure read-to-read transitions (both sides non-zero subsets of read-only access
+/// bits, excluding `COMMON = 0`, `NO_ACCESS`, and every write access) or `sync_before == 0` are
+/// elided; all RAW, WAR, WAW, and unknown/common transitions keep ordering.
+#[cfg(target_os = "macos")]
+#[inline]
+fn enhanced_access_orders(sync_before: u32, access_before: u32, access_after: u32) -> bool {
+    if sync_before == 0 {
+        return false;
+    }
+    let pure_read = |a: u32| a != 0 && (a & !READ_ONLY_BARRIER_ACCESS) == 0;
+    !(pure_read(access_before) && pure_read(access_after))
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -1509,37 +1542,53 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             return;
         };
         let ownership = crate::native::textures::barrier_ownership();
-        let mut orders = false;
+        let mut full_orders = false;
+        let mut buf_orders = false;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
                 continue;
             }
             match g.kind {
-                GLOBAL_GROUP | BUFFER_GROUP => orders = true,
+                GLOBAL_GROUP => full_orders = true,
+                BUFFER_GROUP => {
+                    let Some(bbs) = title_items(g.barriers.cast::<BufferBarrierHeader>(), g.count, BARRIERS_REFUSED)
+                    else {
+                        full_orders = true;
+                        continue;
+                    };
+                    if bbs.iter().any(|b| enhanced_access_orders(b.sync_before, b.access_before, b.access_after)) {
+                        buf_orders = true;
+                    }
+                }
                 TEXTURE_GROUP => {
                     // Its entries unread when refused: ordered on all of them.
                     let Some(tbs) = title_items(g.barriers.cast::<TextureBarrier>(), g.count, BARRIERS_REFUSED)
                     else {
-                        orders = true;
+                        full_orders = true;
                         continue;
                     };
                     for tb in tbs {
-                        if tb.sync_before != 0 {
-                            orders = true;
+                        if enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
+                            || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
+                        {
+                            full_orders = true;
                         }
                         if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
                     }
                 }
-                _ => orders = true,
+                _ => full_orders = true,
             }
         }
+        let orders = full_orders || buf_orders;
         if crate::native::pass_on() {
             crate::native::glue::pass_note_barrier(this, &describe_groups(groups, orders));
         }
-        if orders {
+        if full_orders {
             crate::native::glue::barrier(this);
+        } else if buf_orders {
+            crate::native::glue::barrier_buffers(this);
         }
     }
     let _ = (this, count);
@@ -2185,8 +2234,14 @@ mod tests {
         assert_eq!(cmds_len(), 1);
 
         reset_cmds();
-        let dummy_buf = [0u8; 40];
-        let g_buf = BarrierGroup { kind: 2, count: 1, barriers: dummy_buf.as_ptr() };
+        let buf_init = [0u8; 40];
+        let g_buf_init = BarrierGroup { kind: 2, count: 1, barriers: buf_init.as_ptr() };
+        barrier_groups(list, 1, (&raw const g_buf_init).cast());
+        assert_eq!(cmds_len(), 0);
+
+        let mut buf_sync = [0u8; 40];
+        buf_sync[..4].copy_from_slice(&8u32.to_le_bytes());
+        let g_buf = BarrierGroup { kind: 2, count: 1, barriers: buf_sync.as_ptr() };
         barrier_groups(list, 1, (&raw const g_buf).cast());
         assert_eq!(cmds_len(), 1);
 
@@ -2226,7 +2281,10 @@ mod tests {
         assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 3);
         let buffer = BarrierGroup { kind: 2, count: u32::MAX, barriers: items.as_ptr() };
         assert_eq!(recorded(&|| barrier_groups(list, 1, (&raw const buffer).cast())), 1);
-        assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 3, "a buffer group's count is not checked");
+        assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 4, "a buffer group's count is checked now that its entries are read");
+        let global = BarrierGroup { kind: 0, count: u32::MAX, barriers: items.as_ptr() };
+        assert_eq!(recorded(&|| barrier_groups(list, 1, (&raw const global).cast())), 1);
+        assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 4, "a global group's count is not checked");
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
@@ -2408,5 +2466,31 @@ mod tests {
             describe_groups(&groups, true),
             "api=Barrier kept=true g=[buffer:1{s0x10>0x10 a0x8>0x8 0x2000;} global:1{s0x0>0x10 a0x0>0x8 0x0;} ]"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn enhanced_access_orders_elides_only_pure_read_to_read_transitions() {
+        const SRV: u32 = 0x80;
+        const COPY_SRC: u32 = 0x400;
+        const DSV_READ: u32 = 0x40;
+        const UAV: u32 = 0x10;
+        const RT: u32 = 0x8;
+        const COPY_DST: u32 = 0x800;
+        const COMMON: u32 = 0;
+        const NO_ACCESS: u32 = 0x8000_0000;
+
+        // Pure read -> read transitions need no Metal barrier.
+        assert!(!enhanced_access_orders(0x10, SRV, COPY_SRC));
+        assert!(!enhanced_access_orders(0x10, DSV_READ, SRV));
+        assert!(!enhanced_access_orders(0, UAV, SRV), "sync_before=0 never orders");
+
+        // RAW, WAR, WAW, COMMON, and NO_ACCESS must keep ordering.
+        assert!(enhanced_access_orders(0x10, UAV, SRV), "RAW must order");
+        assert!(enhanced_access_orders(0x10, SRV, UAV), "WAR must order");
+        assert!(enhanced_access_orders(0x10, RT, COPY_DST), "WAW must order");
+        assert!(enhanced_access_orders(0x10, COMMON, SRV), "COMMON before must order");
+        assert!(enhanced_access_orders(0x10, SRV, COMMON), "COMMON after must order");
+        assert!(enhanced_access_orders(0x10, NO_ACCESS, SRV), "NO_ACCESS must order");
     }
 }

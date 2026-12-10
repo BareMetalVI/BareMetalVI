@@ -139,6 +139,9 @@ impl Default for HeapAccess<'_> {
 pub enum BarrierBefore {
     #[default]
     None,
+    /// Title-recorded buffer-only barrier (`BUFFER_GROUP`): orders buffers without texture cache flush
+    /// when adjacent waves do not touch texture/typed-buffer aliases.
+    TitleBuffers,
     Title,
     Required,
 }
@@ -146,6 +149,10 @@ pub enum BarrierBefore {
 impl BarrierBefore {
     pub fn is_set(self) -> bool {
         self != Self::None
+    }
+
+    pub fn is_title(self) -> bool {
+        matches!(self, Self::TitleBuffers | Self::Title)
     }
 }
 
