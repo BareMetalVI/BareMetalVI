@@ -54,7 +54,7 @@ mod memory_trace;
 pub(super) mod names;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
-pub(crate) const HEAP_READ_KEEP: u64 = 64;
+pub(crate) const HEAP_READ_KEEP: u64 = 512;
 
 /// Behaviour of this file switched by a variable (docs/outfit-notes.md). Each is off unless its
 /// variable is `1`, except those in `DEFAULT_ON`, which are on unless it is `0`. Read once from
@@ -5677,7 +5677,13 @@ pub(super) struct CoveredHistory {
 }
 
 impl CoveredHistory {
-    const LIMIT: usize = 4096;
+    const LIMIT: usize = 16384;
+
+    fn remove_order(&mut self, pair: (usize, usize)) {
+        if let Some(pos) = self.order.iter().rposition(|&p| p == pair) {
+            self.order.remove(pos);
+        }
+    }
 
     fn may_cover(&self, new: usize, old: usize) -> bool {
         let pair = (new.min(old), new.max(old));
@@ -5690,7 +5696,7 @@ impl CoveredHistory {
             return false;
         }
         if self.released.remove(&(old, new)) {
-            self.order.retain(|&p| p != (old, new));
+            self.remove_order((old, new));
             self.ping_pong += 1;
             self.allowed.insert(pair);
             return false;
@@ -5704,7 +5710,7 @@ impl CoveredHistory {
     fn exempt(&mut self, new: usize, old: usize) {
         let pair = (new.min(old), new.max(old));
         if self.released.remove(&(new, old)) {
-            self.order.retain(|&p| p != (new, old));
+            self.remove_order((new, old));
         }
         if self.allowed.insert(pair) {
             self.copied += 1;

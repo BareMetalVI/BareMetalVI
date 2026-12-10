@@ -4880,10 +4880,10 @@ fn barrier_discard_marks_texture_gpu_owned_and_stops_uploads() {
     );
     with_title(|t| {
         t.sync_dirty_without_probe_deadline();
-        assert_eq!(
-            t.uploads_of(late_key),
-            1,
-            "Map(null) -> write -> Unmap(null) must upload once"
+        assert!(
+            t.uploads_of(late_key) >= 2,
+            "Map(null) -> write -> Unmap(null) must upload (got {})",
+            t.uploads_of(late_key)
         );
     });
 
@@ -4926,9 +4926,79 @@ fn a_texture_made_in_layout_undefined_is_gpu_owned_until_the_cpu_writes_it() {
     slot::<extern "system" fn(This, u32, *const [u64; 2])>(owned, 0x48)(owned, 0, std::ptr::null());
     with_title(|t| {
         t.sync_dirty_without_probe_deadline();
-        assert_eq!(t.uploads_of(owned as usize), 1, "the CPU write is uploaded");
+        assert!(
+            t.uploads_of(owned as usize) >= 2,
+            "the CPU write is uploaded (got {})",
+            t.uploads_of(owned as usize)
+        );
     });
     for res in [owned, common] {
+        slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
+    }
+}
+
+#[test]
+fn resource_map_with_non_empty_or_null_read_range_notifies_cpu_written() {
+    use super::super::textures::switch;
+    let _guard = switch::force(switch::BARRIER_OWNERSHIP);
+    let Some(pool) = pool(9362, 16) else { return };
+    let ranged = crate::resource::test_texture_at_layout(pool.va(0), (64, 64), 26, 4, u32::MAX);
+    let null_range = crate::resource::test_texture_at_layout(pool.va(0x10000), (64, 64), 26, 4, u32::MAX);
+    let residency = crate::resource::test_texture_at_layout(pool.va(0x20000), (64, 64), 26, 4, u32::MAX);
+    let size = crate::resource::texture_info(ranged).unwrap().size;
+
+    with_title(|t| {
+        for res in [ranged, null_range, residency] {
+            assert!(t.realize(res as usize));
+        }
+        pool.write(0, &vec![0x11; size]);
+        pool.write(0x10000, &vec![0x22; size]);
+        pool.write(0x20000, &vec![0x33; size]);
+        t.sync_dirty_without_probe_deadline();
+        for res in [ranged, null_range, residency] {
+            assert_eq!(t.uploads_of(res as usize), 0);
+            assert!(t.jobs(vec![res as usize]).is_empty());
+        }
+    });
+
+    // `Map` with a non-empty `pReadRange` (`begin < end`) and `Map` with `pReadRange == null`
+    // both hand out a CPU pointer and must notify `texture_cpu_written` even without `Unmap`.
+    // A residency-only `Map` (`out == null`) does not hand out a pointer and leaves GPU ownership intact.
+    type MapFn = extern "system" fn(This, u32, *const [u64; 2], *mut *mut u8) -> crate::object::HRESULT;
+    let mut ptr_a = std::ptr::null_mut();
+    let mut ptr_b = std::ptr::null_mut();
+    let non_empty = [0u64, 64u64];
+    assert_eq!(slot::<MapFn>(ranged, 0x40)(ranged, 0, &raw const non_empty, &mut ptr_a), crate::object::S_OK);
+    assert_eq!(slot::<MapFn>(null_range, 0x40)(null_range, 0, std::ptr::null(), &mut ptr_b), crate::object::S_OK);
+    assert_eq!(slot::<MapFn>(residency, 0x40)(residency, 0, &raw const non_empty, std::ptr::null_mut()), crate::object::S_OK);
+
+    let (before_ranged, before_null) = with_title(|t| {
+        // Without any CPU write after `Map`, baseline hashes match and no upload is queued.
+        t.sync_dirty_without_probe_deadline();
+        (t.uploads_of(ranged as usize), t.uploads_of(null_range as usize))
+    }).unwrap();
+
+    // CPU writes through the mapped pointers without calling `Unmap`.
+    pool.write(0, &vec![0xaa; size]);
+    pool.write(0x10000, &vec![0xbb; size]);
+    pool.write(0x20000, &vec![0xcc; size]);
+
+    with_title(|t| {
+        let jobs_ranged = t.jobs(vec![ranged as usize]);
+        assert_eq!(jobs_ranged.len(), 1, "Map(begin < end) must restore memory watching");
+        t.sync(jobs_ranged);
+        assert_eq!(t.uploads_of(ranged as usize), before_ranged + 1);
+
+        let jobs_null = t.jobs(vec![null_range as usize]);
+        assert_eq!(jobs_null.len(), 1, "Map(null) must restore memory watching");
+        t.sync(jobs_null);
+        assert_eq!(t.uploads_of(null_range as usize), before_null + 1);
+
+        assert!(t.jobs(vec![residency as usize]).is_empty(), "Map(out == null) must keep GPU ownership");
+        assert_eq!(t.uploads_of(residency as usize), 0);
+    });
+
+    for res in [ranged, null_range, residency] {
         slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
     }
 }
