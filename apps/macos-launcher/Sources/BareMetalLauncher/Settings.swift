@@ -88,6 +88,7 @@ struct SettingsData: Codable {
     var quick = QuickSettings()
     /// Switches beyond the simple settings: the preset's own and those set on the Switches page.
     var switchValues: [String: String] = [:]
+    var pinnedSwitches: [String] = []
     var userPresets: [LauncherPreset] = []
     /// "neonSunset" (the default), "oceanDrive" or "midnightChrome".
     var theme = "neonSunset"
@@ -124,6 +125,9 @@ struct SettingsData: Codable {
         cacheDirectory = try c.decodeIfPresent(String.self, forKey: .cacheDirectory)
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? d.presetID
         switchValues = try c.decodeIfPresent([String: String].self, forKey: .switchValues) ?? [:]
+        var seenPins = Set<String>()
+        pinnedSwitches = (try c.decodeIfPresent([String].self, forKey: .pinnedSwitches) ?? [])
+            .filter { seenPins.insert($0).inserted }
         userPresets = (try? c.decodeIfPresent([LauncherPreset].self, forKey: .userPresets)) ?? []
         quick = (try? c.decodeIfPresent(QuickSettings.self, forKey: .quick)) ?? d.quick
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? d.theme
@@ -260,6 +264,23 @@ final class SettingsStore {
     func setSwitch(_ name: String, _ value: String?) {
         if let value { data.switchValues[name] = value } else { data.switchValues.removeValue(forKey: name) }
         markCustom()
+    }
+
+    func isSwitchPinned(_ name: String) -> Bool {
+        data.pinnedSwitches.contains(name)
+    }
+
+    func pinSwitch(_ name: String) {
+        guard !data.pinnedSwitches.contains(name) else { return }
+        data.pinnedSwitches.append(name)
+    }
+
+    func unpinSwitch(_ name: String) {
+        data.pinnedSwitches.removeAll { $0 == name }
+    }
+
+    func togglePinSwitch(_ name: String) {
+        if isSwitchPinned(name) { unpinSwitch(name) } else { pinSwitch(name) }
     }
 
     private func save() {

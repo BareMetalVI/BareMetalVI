@@ -9,7 +9,13 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drawerOpen = false
     @State private var drawerTab = DrawerTab.live
-    @State private var quickOpen = true
+    @State private var quickChoice: Bool?
+
+    private var quickOpen: Bool {
+        quickChoice ?? (model.activePreset == nil
+            || model.activePreset?.showQuickSettings == true
+            || !model.settings.data.pinnedSwitches.isEmpty)
+    }
 
     init(drawerOpen: Bool = false, drawerTab: DrawerTab = .live) {
         _drawerOpen = State(initialValue: drawerOpen)
@@ -82,7 +88,7 @@ struct HomeView: View {
                 help: quickOpen ? "Hide quick settings" : "Show quick settings",
                 active: quickOpen
             ) {
-                quickOpen.toggle()
+                quickChoice = !quickOpen
             }
         }
         .disabled(model.needsGameFolder)
@@ -120,7 +126,7 @@ struct HomeView: View {
                 .foregroundStyle(theme.inkPrimary.opacity(0.78))
                 .padding(.top, 5)
 
-            PresetRow()
+            PresetDropdown()
                 .disabled(model.needsGameFolder)
                 .opacity(model.needsGameFolder ? 0.45 : 1)
                 .padding(.top, 24)
@@ -326,87 +332,89 @@ struct HomeView: View {
     }
 }
 
-/// Presets supported by the current build.
-struct PresetRow: View {
+struct PresetDropdown: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hover = false
 
     var body: some View {
         let settings = model.settings
-        WrapLayout(spacing: 7, rowSpacing: 7) {
-            ForEach(model.availablePresets) { preset in
-                PresetChip(
-                    symbol: preset.symbol,
-                    title: preset.name,
-                    selected: settings.data.presetID == preset.id,
-                    help: chipHelp(preset)
-                ) {
-                    settings.apply(preset)
-                }
+        let active = model.activePreset
+        let activeSymbol = active?.symbol ?? "slider.horizontal.below.square.and.square.filled"
+        let activeTitle = active?.name ?? "Custom"
+        let activeHelp = active.map(presetHelp) ?? "Your own switches: Custom opens the full switch list."
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: activeSymbol)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.accentSoft)
+                Text(activeTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.inkPrimary.opacity(0.92))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.inkSecondary)
             }
-            PresetChip(
-                symbol: "slider.horizontal.below.square.and.square.filled",
-                title: "Custom",
-                selected: model.activePreset == nil,
-                help: "Your own switches: opens the full switch list."
-            ) {
-                settings.markCustom()
-                model.settingsPage = .switches
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                theme.controlSurface.opacity(hover ? 0.95 : 0.85),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.white.opacity(hover ? 0.18 : 0.09), lineWidth: 1)
+            )
+            .overlay {
+                Menu {
+                    Picker("Preset", selection: Binding(
+                        get: { model.activePreset?.id ?? "custom" },
+                        set: { id in
+                            if let preset = model.availablePresets.first(where: { $0.id == id }) {
+                                settings.apply(preset)
+                            }
+                        }
+                    )) {
+                        ForEach(model.availablePresets) { preset in
+                            Label(preset.name, systemImage: preset.symbol).tag(preset.id)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                    Divider()
+                    Button("Custom", systemImage: "slider.horizontal.below.square.and.square.filled") {
+                        settings.markCustom()
+                        model.settingsPage = .switches
+                    }
+                } label: {
+                    Color.clear
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .accessibilityLabel("Preset: \(activeTitle)")
+            }
+            .onHover { hover = $0 }
+            .help(activeHelp)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+
+            if let warning = active?.warning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
-    private func chipHelp(_ preset: LauncherPreset) -> String {
+    private func presetHelp(_ preset: LauncherPreset) -> String {
         var lines = [preset.summary]
         let switches = preset.allSwitches().sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         lines.append(switches.isEmpty ? "Sets no switch." : "Sets: " + switches.joined(separator: " "))
         if let console = preset.console { lines.append("Console: --console \(console.rawValue)") }
         if let warning = preset.warning { lines.append("Note: " + warning) }
         return lines.joined(separator: "\n")
-    }
-}
-
-struct PresetChip: View {
-    @Environment(\.theme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var symbol: String
-    var title: String
-    var selected: Bool
-    var help: String
-    var action: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(selected ? theme.accentSoft : theme.inkSecondary)
-                Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? theme.inkPrimary : theme.inkPrimary.opacity(0.76))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(selected
-                        ? theme.controlSurface.opacity(0.96)
-                        : theme.canvasBottom.opacity(hover ? 0.78 : 0.62))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        selected ? theme.accentSoft.opacity(0.65) : Color.white.opacity(hover ? 0.18 : 0.10),
-                        lineWidth: 1
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .help(help)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
     }
 }
 
@@ -469,6 +477,7 @@ struct PlayButton: View {
 struct QuickPanel: View {
     @Environment(AppModel.self) private var model
     @Environment(\.theme) private var theme
+    @State private var addingSwitch = false
 
     var body: some View {
         let settings = model.settings
@@ -479,16 +488,21 @@ struct QuickPanel: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.inkPrimary)
                 Spacer()
-                Text(model.activePreset?.name ?? "Custom")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.accentSoft)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(theme.accent.opacity(0.28), lineWidth: 1)
-                    )
+                HStack(spacing: 5) {
+                    Image(systemName: model.activePreset?.symbol ?? "slider.horizontal.below.square.and.square.filled")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(model.activePreset?.name ?? "Custom")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(theme.accentSoft)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(theme.accent.opacity(0.28), lineWidth: 1)
+                )
             }
             .padding(.horizontal, 16)
             .frame(height: 50)
@@ -549,13 +563,51 @@ struct QuickPanel: View {
                         }
                     }
 
-                    QuickLine(row: QuickHelp.window, sets: ["WindowMode=\(quick.windowMode.rawValue)"], showDivider: false) {
+                    QuickLine(
+                        row: QuickHelp.window,
+                        sets: ["WindowMode=\(quick.windowMode.rawValue)"],
+                        showDivider: !settings.data.pinnedSwitches.isEmpty
+                    ) {
                         Picker("", selection: binding(\.windowMode)) {
                             ForEach(QuickSettings.WindowMode.allCases) { Text($0.title).tag($0) }
                         }
                     }
+
+                    ForEach(Array(settings.data.pinnedSwitches.enumerated()), id: \.element) { index, name in
+                        PinnedSwitchLine(
+                            name: name,
+                            info: model.switches.first { $0.name == name },
+                            showDivider: index < settings.data.pinnedSwitches.count - 1
+                        )
+                    }
                 }
                 .padding(.vertical, 4)
+            }
+
+            Hairline(darkStage: true)
+            Button {
+                addingSwitch = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("Add switch…")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Spacer()
+                }
+                .foregroundStyle(theme.accentSoft)
+                .padding(.horizontal, 16)
+                .frame(height: 38)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.switches.isEmpty)
+            .opacity(model.switches.isEmpty ? 0.45 : 1)
+            .help(model.switches.isEmpty ? "Select a build with docs/switches.md to pin switches." : "Pin a switch to Quick settings")
+            .popover(isPresented: $addingSwitch, arrowEdge: .leading) {
+                AddQuickSwitchPopover()
+                    .environment(model)
+                    .environment(\.theme, theme)
             }
         }
         .foregroundStyle(theme.inkPrimary)
@@ -662,6 +714,149 @@ struct QuickLine<Control: View>: View {
                 }
             }
         }
+    }
+}
+
+struct PinnedSwitchLine: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var name: String
+    var info: SwitchInfo?
+    var showDivider = true
+    @State private var expanded = false
+
+    var body: some View {
+        let settings = model.settings
+        let value = settings.data.switchValues[name]
+        let shortName = info?.shortName ?? String(name.dropFirst("BAREMETAL_".count))
+
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "switch.2")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 16)
+                    Text(shortName)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(theme.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 6)
+                    control(value: value)
+                    Button { settings.unpinSwitch(name) } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.inkSecondary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove from Quick settings")
+                }
+
+                Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { expanded.toggle() } } label: {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(info?.purpose ?? "Not listed in this build's docs/switches.md")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.inkSecondary.opacity(0.86))
+                            .lineSpacing(1.5)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.inkSecondary.opacity(0.65))
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .padding(.top, 2)
+                    }
+                    .padding(.leading, 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Show the switch this sets")
+
+                if expanded {
+                    Text(value.map { "\(name)=\($0)" } ?? "Build default (no extra switches)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(value == nil ? theme.inkSecondary : theme.accentSoft)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 9).padding(.vertical, 6)
+                        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.white.opacity(0.06), lineWidth: 1))
+                        .padding(.leading, 24).padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+
+            if showDivider { Hairline(darkStage: true).padding(.leading, 16) }
+        }
+    }
+
+    @ViewBuilder
+    private func control(value: String?) -> some View {
+        let settings = model.settings
+        let binding = Binding(get: { value ?? "" }, set: { settings.setSwitch(name, $0.isEmpty ? nil : $0) })
+        if let info, info.isBool && (value == nil || value == "1" || value == "0") {
+            Picker("", selection: binding) {
+                Text("Default (\(info.defaultIsOn ? "on" : "off"))").tag("")
+                Text("On").tag("1")
+                if info.zeroTurnsOff { Text("Off").tag("0") }
+            }
+            .labelsHidden().controlSize(.small).fixedSize()
+        } else {
+            TextField(info?.defaultValue ?? "value", text: binding)
+                .textFieldStyle(.roundedBorder).controlSize(.small)
+                .font(.system(size: 11, design: .monospaced)).frame(width: 96)
+        }
+    }
+}
+
+struct AddQuickSwitchPopover: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
+    @State private var query = ""
+
+    var body: some View {
+        let settings = model.settings
+        let filtered = model.switches.filter {
+            $0.matches(query) && ($0.status != "deprecated" || !query.isEmpty || settings.isSwitchPinned($0.name))
+        }
+
+        VStack(spacing: 0) {
+            TextField("Search switches…", text: $query)
+                .textFieldStyle(.roundedBorder).padding(12)
+            Hairline(darkStage: true)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(filtered) { info in
+                        let pinned = settings.isSwitchPinned(info.name)
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(info.shortName)
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(theme.inkPrimary).lineLimit(1)
+                                Text(info.purpose)
+                                    .font(.system(size: 11)).foregroundStyle(theme.inkSecondary).lineLimit(2)
+                            }
+                            Spacer(minLength: 8)
+                            Button { settings.togglePinSwitch(info.name) } label: {
+                                Label(pinned ? "Pinned" : "Add", systemImage: pinned ? "checkmark" : "plus")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.bordered).controlSize(.small).tint(pinned ? theme.accentSoft : nil)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        Hairline(darkStage: true).padding(.leading, 12)
+                    }
+                }
+            }
+        }
+        .frame(width: 360, height: 380)
+        .background(theme.inspectorSurface)
+        .environment(\.colorScheme, .dark)
     }
 }
 
