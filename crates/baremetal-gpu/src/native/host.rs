@@ -981,7 +981,7 @@ pub struct MirrorStamp {
     /// The quick path cleared the slot's auxiliary view state when publishing this stamp.
     quick_buffer: bool,
     /// Written directly into coherent pool slot storage without `Dense` ownership or aux state.
-    direct_pool: bool,
+    direct_pool: Option<[u8; 16]>,
     /// The single key this view names and its version. None uses the global epoch instead
     /// (address-only views, samplers, and UAVs with a separate counter resource).
     resources: Option<(usize, u64)>,
@@ -2325,6 +2325,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut visited = 0u64;
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
+            let mirrored = heap.mirrored.borrow();
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
                 let now = match Self::alias_range(addr, len) {
@@ -2332,13 +2333,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                     None => None,
                 };
-                (now != was).then_some((index, addr, len, was, now))
+                let direct = mirrored.get(&index).is_some_and(|s| s.direct_pool.is_some());
+                (direct || now != was).then_some((index, addr, len, was, now))
             };
             let moved: Vec<_> = match &changed {
                 Some(c) => views.near_overlapping(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
                 None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
             };
-            drop(views);
+            drop((views, mirrored));
             for (index, addr, len, was, now) in moved {
                 #[cfg(test)]
                 FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
@@ -3010,7 +3012,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: false,
             memory_independent: false,
             quick_buffer: false,
-            direct_pool: false,
+            direct_pool: None,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
         }
@@ -3020,6 +3022,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// kind except fixed null buffers, including placed images: glue resolves their backing
     /// memory through the pool table.
     fn mirror_current(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
+        // A direct record's generation hashes its payload. Only a full V# match can reuse it.
+        #[cfg(target_os = "macos")]
+        if crate::descriptor::is_direct_guest_record(&record) {
+            return false;
+        }
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
         if stamp.record != record {
@@ -3035,7 +3042,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.memory != memory {
             return false;
         }
-        if stamp.direct_pool { return true; }
+        if stamp.direct_pool.is_some() { return true; }
         self.stamp_resources_current(stamp, epoch)
     }
 
@@ -3458,6 +3465,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        if self.guest_heap(&heap) && guest_descriptors::unpublished_direct(record, guest_slot.as_ref()) {
+            return Ok(true);
+        }
         if self.guest_claim_or_clear(&heap, index, record, guest_slot) {
             self.forget_guest_stamp(&heap, index);
             return Ok(true);
@@ -3493,10 +3504,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 self.read_direct_guest_slot(&heap, index)
                                     .and_then(|s| crate::descriptor::direct_guest_view(&s))
                             });
-                        Self::classify(
-                            view.as_ref().ok_or(crate::descriptor::RecordError::Stale),
-                            &resources,
-                        )
+                        view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), &resources))
                     }
                     #[cfg(not(target_os = "macos"))]
                     unreachable!()
@@ -3597,6 +3605,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (record, slot)
                 };
                 if let Some(guest_state) = guest_state.as_deref_mut() {
+                    if guest_descriptors::unpublished_direct(record, guest.as_ref()) {
+                        continue;
+                    }
                     let claim = match guest {
                         Some(slot) => match direct_batch.as_mut() {
                             Some(b) => match b.claim_loaded_slot(self, heap, *index, slot, guest_state, memory, epoch) {
@@ -3677,10 +3688,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let view = self
                                 .read_direct_guest_slot(heap, *index)
                                 .and_then(|s| crate::descriptor::direct_guest_view(&s));
-                            Self::classify(
-                                view.as_ref().ok_or(crate::descriptor::RecordError::Stale),
-                                &resources,
-                            )
+                            view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), &resources))
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
                             Self::classify(views.get(record), &resources)
@@ -3822,7 +3830,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
                     _ => None,
                 };
-                Quick::Buffer { addr, size, key, constant: matches!(view, View::Constant(..)), words }
+                let constant = words.is_some_and(|(address, _)| {
+                    address[3] == baremetal_backend::guest_descriptor::CONSTANT_DWORD3
+                });
+                Quick::Buffer { addr, size, key, constant, words }
             }
             Some(_) => Quick::General,
         }
@@ -3865,6 +3876,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let has_pending = !pending.is_empty();
         for index in indices {
             let (record, _, guest) = record_of(index);
+            #[cfg(target_os = "macos")]
+            if guest_heap && guest_descriptors::unpublished_direct(record, guest.as_ref()) {
+                continue;
+            }
             let mut cleared_guest = false;
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 let claim = match guest {
@@ -3946,10 +3961,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 self.read_direct_guest_slot(heap, index)
                                     .and_then(|s| crate::descriptor::direct_guest_view(&s))
                             });
-                        Self::classify(
-                            view.as_ref().ok_or(crate::descriptor::RecordError::Stale),
-                            &resources,
-                        )
+                        view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), &resources))
                     }
                     #[cfg(not(target_os = "macos"))]
                     unreachable!()
@@ -4092,6 +4104,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     head[0], head[1], head[2], head[3], head[4], head[5],
                     head[6], head[7], head[8], head[9], head[10], head[11],
                 ];
+                #[cfg(target_os = "macos")]
+                if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
+                    continue;
+                }
                 let mut cleared_guest = false;
                 let mut guest_tail: Option<[u8; 16]> = None;
                 let is_guest = any_guest
@@ -4109,6 +4125,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         // SAFETY: `cursor + tile_len <= heap.count` and tile Acquire fence already ran.
                         let tail = unsafe { read_volatile_16(tail_ptr) };
+                        if guest_descriptors::direct_record(&record)
+                            && head[12..16] != baremetal_backend::guest_descriptor::slot_check(&head[4..12], &tail).to_le_bytes()
+                        {
+                            continue;
+                        }
                         guest_tail = Some(tail);
                         guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
                     }
@@ -4196,10 +4217,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     self.read_direct_guest_slot(heap, index)
                                         .and_then(|s| crate::descriptor::direct_guest_view(&s))
                                 });
-                            Self::classify(
-                                view.as_ref().ok_or(crate::descriptor::RecordError::Stale),
-                                &resources,
-                            )
+                            view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), &resources))
                         }
                         #[cfg(not(target_os = "macos"))]
                         unreachable!()
@@ -4460,9 +4478,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
             return Ok(false);
         }
-        Self::forget_entry(heap, index);
         #[cfg(target_os = "macos")]
         let direct_guest = crate::descriptor::is_direct_guest_record(&record);
+        #[cfg(target_os = "macos")]
+        let direct_view = if direct_guest {
+            let Some(view) = self.read_direct_guest_slot(heap, index)
+                .filter(|slot| slot[..12] == record)
+                .as_ref().and_then(crate::descriptor::direct_guest_view)
+            else { return Ok(true); };
+            Some(view)
+        } else { None };
+        Self::forget_entry(heap, index);
         #[cfg(not(target_os = "macos"))]
         let direct_guest = false;
         let miss = if direct_guest {
@@ -4475,15 +4501,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let (view, nothing) = if direct_guest {
             #[cfg(target_os = "macos")]
-            {
-                match self
-                    .read_direct_guest_slot(heap, index)
-                    .and_then(|s| crate::descriptor::direct_guest_view(&s))
-                {
-                    Some(view) => (Some(view), Nothing::Unknown),
-                    None => (None, Nothing::Unknown),
-                }
-            }
+            { (direct_view, Nothing::Unknown) }
             #[cfg(not(target_os = "macos"))]
             unreachable!()
         } else {
@@ -4557,7 +4575,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             cacheable = false;
                         } else {
                             // Cross-mapping views benefit from caching their expensive validation.
-                            cacheable |= span.is_some() || wrapped.is_some();
+                            cacheable |= !direct_guest && (span.is_some() || wrapped.is_some());
                         }
                         if let Some(span) = span {
                             heap.spanned.borrow_mut().insert(index, span);
@@ -5208,6 +5226,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let (record, read, guest) = record_of(index);
                 checked += 1;
                 reads_failed += u64::from(!read);
+                #[cfg(target_os = "macos")]
+                if guest_heap && guest_descriptors::unpublished_direct(record, guest.as_ref()) {
+                    continue;
+                }
                 if self.guest_claim_or_clear(h, index, record, guest) {
                     self.forget_guest_stamp(h, index);
                     continue;
@@ -5225,7 +5247,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if ((record == [0; 12] || is_freelist_slot(&record, h.count)) && !has_stamp)
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || non_view_pending
-                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
+                    || !guest_descriptors::direct_record(&record)
+                        && h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
                 {
                     continue;
                 }
@@ -5415,7 +5438,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             #[cfg(target_os = "macos")]
-            self.promote_direct_guest_typed_range(h, *at, end, memory, epoch);
+            self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
         }
         if heap_typed
             && let Some(h) = heap
@@ -7367,6 +7390,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
+        // Like deferred mirrors, take the direct writes before preparing command snapshots.
+        #[cfg(target_os = "macos")]
+        self.claim_queued_guest_views();
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console

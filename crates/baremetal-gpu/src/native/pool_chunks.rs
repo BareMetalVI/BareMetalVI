@@ -44,6 +44,11 @@ impl<Buf> PoolChunks<Buf> {
         Self { chunk_bytes, buffers: RefCell::default(), touched: RefCell::default(), touched_pools: RefCell::default(), generation: Cell::new(0) }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_chunk_bytes_for_test(&mut self, chunk_bytes: u64) {
+        self.chunk_bytes = chunk_bytes;
+    }
+
     #[inline] pub(super) fn enabled(&self) -> bool { self.chunk_bytes != 0 }
     #[inline] pub(super) fn chunk_bytes(&self) -> u64 { self.chunk_bytes }
 

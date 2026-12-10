@@ -123,6 +123,8 @@ pub(crate) fn buffer_words(
         baremetal_backend::guest_descriptor::buffer_words(addr, 0, size, buffer_dword3(true))
     };
     match view {
+        #[cfg(target_os = "macos")]
+        View::DirectBuffer(v, _) => Some(*v),
         View::Constant(addr, size) => Some(constant_words(*addr, *size)),
         // The probe tracers read the structure's address from the descriptor as data (#54). The
         // resource is ignored (D3D12 passes null). shortcut: a placed view of dimension 11 is not
@@ -376,6 +378,11 @@ pub(super) fn stride_word<T, S: std::hash::BuildHasher>(view: &View, resources: 
     }
     let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
     let (format, stride, flags) = match view {
+        #[cfg(target_os = "macos")]
+        View::DirectBuffer(v, _) => {
+            use baremetal_backend::guest_descriptor::{is_null_vsharp, vsharp_range};
+            return if is_null_vsharp(*v) { 0 } else { vsharp_range(*v).2 };
+        }
         View::Constant(..) => return 4,
         View::Shader(r, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[7], d[8]),
         View::Unordered(r, _, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[5], d[8]),
@@ -571,6 +578,11 @@ pub(super) fn decode<T, S: std::hash::BuildHasher>(view: &View, resources: &Hash
         Res::Texture(_) => None,
     };
     match view {
+        #[cfg(target_os = "macos")]
+        View::DirectBuffer(v, _) => {
+            let (addr, size, _) = baremetal_backend::guest_descriptor::vsharp_range(*v);
+            Some(Decoded::Buffer { addr, size: u32::try_from(size).ok()? })
+        }
         View::Constant(addr, size) => Some(Decoded::Buffer {
             addr: *addr,
             size: *size,
@@ -746,6 +758,14 @@ pub(super) fn typed_buffer<T, S: std::hash::BuildHasher>(
     view: &View,
     resources: &HashMap<usize, Res<T>, S>,
 ) -> Option<(Format, bool, bool)> {
+    #[cfg(target_os = "macos")]
+    if let View::DirectBuffer(v, writable) = view {
+        let [_, hi, _, kind] = *v;
+        let stride = (hi >> 16) & 0x3fff;
+        return (kind != CONSTANT_DWORD3 && (kind >> 28) & 3 != 3 && stride != 0)
+            .then(|| typed_buffer_format(0, stride, 0, *writable))
+            .flatten();
+    }
     let (dxgi, stride, flags, writable) = buffer_format(view, |r| registered_buffer(resources, r).is_some())?;
     typed_buffer_format(dxgi, stride, flags, writable)
 }

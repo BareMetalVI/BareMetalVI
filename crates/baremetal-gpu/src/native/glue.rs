@@ -504,12 +504,11 @@ struct PreparedDrain {
 
 /// True when `record` can never resolve to a `VIEWS` entry (`CreatedRealize::Nothing` is
 /// guaranteed): non-`vVIE` records (zero/null/sampler/foreign) and lock-free direct-guest buffer
-/// records (`DIRECT_GUEST_INDEX`).
+/// records.
 #[inline]
 fn is_non_realize_record(record: [u8; 12]) -> bool {
     record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
-        || u32::from_le_bytes([record[4], record[5], record[6], record[7]])
-            == crate::descriptor::DIRECT_GUEST_INDEX
+        || crate::descriptor::is_direct_guest_record(&record)
 }
 
 /// Reusable coalescing scratch (used both off-lock before `TITLE` and for any in-lock tail).
@@ -8976,6 +8975,9 @@ fn non_realize_record_skips_off_heap_deferred_copies_and_prepare_view_locks() {
         DIRECT_GUEST_INDEX.to_le_bytes()[3],
         1, 0, 0, 0,
     ];
+    let mut direct_uav = direct_rec;
+    direct_uav[4..8].copy_from_slice(&crate::descriptor::DIRECT_GUEST_UAV_INDEX.to_le_bytes());
+    assert!(is_non_realize_record(direct_uav));
     let foreign_rec = *b"vSAM\x01\0\0\0\x02\0\0\0";
     let real_rec = [tag[0], tag[1], tag[2], tag[3], 7, 0, 0, 0, 1, 0, 0, 0];
 
@@ -8990,11 +8992,12 @@ fn non_realize_record_skips_off_heap_deferred_copies_and_prepare_view_locks() {
     scratch.queued.push(DeferredOp::Copied { handle: 0x1000, record: [0u8; 12], in_heap: true });
     scratch.queued.push(DeferredOp::Copied { handle: 0x1020, record: foreign_rec, in_heap: true });
     scratch.queued.push(DeferredOp::Copied { handle: 0x1040, record: direct_rec, in_heap: true });
+    scratch.queued.push(DeferredOp::Copied { handle: 0x1060, record: direct_uav, in_heap: true });
     let mut prepared = Vec::new();
     VIEW_LOCKS.set(0);
     let (total, skipped) = scratch.prepare(&mut prepared);
     assert_eq!(VIEW_LOCKS.get(), 0, "non-realize copies must not lock view_records()");
-    assert_eq!((total, skipped, prepared.len()), (3, 0, 3));
+    assert_eq!((total, skipped, prepared.len()), (4, 0, 4));
     for op in &prepared {
         assert!(matches!(
             op,

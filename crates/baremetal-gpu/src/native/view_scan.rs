@@ -22,7 +22,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for first in (0..heap.count).step_by(CHUNK) {
             let views = crate::descriptor::view_records();
             for index in first..heap.count.min(first + CHUNK) {
-                if let Ok(view) = views.get(self.entry_record(heap, index)) {
+                let record = self.entry_record(heap, index);
+                #[cfg(target_os = "macos")]
+                if crate::descriptor::is_direct_guest_record(&record) {
+                    if let Some(view) = self.read_direct_guest_slot(heap, index)
+                        .as_ref().and_then(crate::descriptor::direct_guest_view)
+                    {
+                        f(index, &view);
+                    }
+                    continue;
+                }
+                if let Ok(view) = views.get(record) {
                     f(index, view);
                 }
             }

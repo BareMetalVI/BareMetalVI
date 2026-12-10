@@ -9,6 +9,20 @@ use baremetal_backend::guest_descriptor::{
     valid_slot, view_range,
 };
 
+#[inline]
+pub(super) fn direct_record(record: &[u8; 12]) -> bool {
+    #[cfg(target_os = "macos")]
+    { crate::descriptor::is_direct_guest_record(record) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = record; false }
+}
+
+/// A reader can see the direct header while its publisher is replacing the payload.
+#[cfg(target_os = "macos")]
+pub(super) fn unpublished_direct(record: [u8; 12], slot: Option<&Slot>) -> bool {
+    direct_record(&record) && slot.is_none_or(|s| s[..12] != record || !valid_slot(s))
+}
+
 #[cfg(all(test, target_os = "macos"))]
 pub(super) fn take_guest_slots() -> u64 {
     GUEST_SLOTS.with(Cell::take)
@@ -89,7 +103,7 @@ impl Bits {
 
 #[cfg(target_os = "macos")]
 #[inline]
-fn is_typed_candidate_v(tail: &[u8; 16]) -> bool {
+pub(super) fn is_typed_candidate_v(tail: &[u8; 16]) -> bool {
     let v3 = u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]);
     let v1 = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
     v3 != CONSTANT_DWORD3 && ((v3 >> 28) & 3) != 3 && matches!((v1 >> 16) & 0x3fff, 4 | 8 | 16)
@@ -766,15 +780,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.forget_guest_stamps(heap, &[index]);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn claim_queued_guest_views(&self) {
+        if self.guest_mode == PrepMode::On && crate::descriptor::gd_direct() {
+            self.claim_direct_guest_handles(&self.heaps.borrow());
+        }
+    }
+
     pub(super) fn translate_guests(&self) {
         if self.guest_mode == PrepMode::Off {
             return;
         }
         let heaps = self.heaps.borrow().clone();
-        #[cfg(target_os = "macos")]
-        if self.guest_mode == PrepMode::On && crate::descriptor::gd_direct() {
-            self.claim_direct_guest_handles(&heaps);
-        }
         let generation = self.memory.generation();
         for heap in heaps {
             if self.guest_heap(&heap) {
@@ -837,6 +854,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let heap = &heaps[hi];
+            for &index in &indices {
+                self.clean_tables.invalidate(heap.start, index, index + 1);
+            }
             let readable = self.records_readable(heap);
             stale.clear();
             if let Some((slots_ptr, slot_count)) = self.direct_pool_slots(heap) {
@@ -854,11 +874,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if readable {
                 candidates.clear();
                 {
-                    let guest = heap.guest.borrow();
                     for index in indices {
-                        if guest.guest_dirty.contains(index) {
-                            continue;
-                        }
                         let ptr = (heap.start + index as u64 * 32) as *const u8;
                         // SAFETY: `readable` covers `0..heap.count` and `index < heap.count`.
                         let head = unsafe { super::read_volatile_16(ptr) };
@@ -881,9 +897,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let mut stamps = mirrored.cursor();
                     let has_pending = !pending.is_empty();
                     for &(index, head) in &candidates {
-                        if guest.guest_dirty.contains(index) {
-                            continue;
-                        }
                         let tail_ptr = (heap.start + index as u64 * 32 + 16) as *const u8;
                         // SAFETY: `readable` covers the 32-byte slot and batch Acquire fence ran.
                         let tail = unsafe { super::read_volatile_16(tail_ptr) };
@@ -919,9 +932,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut stamps = mirrored.cursor();
                 let has_pending = !pending.is_empty();
                 for index in indices {
-                    if guest.guest_dirty.contains(index) {
-                        continue;
-                    }
                     let Some(slot) = self.read_guest_slot(heap, index, false) else {
                         continue;
                     };
@@ -1378,18 +1388,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         if let Ok(view) = self.resolve_view(addr, u64::from(size_u32)) {
-            self.backend
-                .write_buffer(&heap.heap, index, &view.buf, view.ptr, size_u32);
-            if let Some(pages) = &*heap.addresses.borrow() {
-                pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
-            }
-            if let Some(pages) = &*heap.strides.borrow() {
-                Self::write_stride_words(pages, index, stride, 0);
-            }
+            self.backend.write_buffer(&heap.heap, index, &view.buf, view.ptr, size_u32);
             heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, None));
+        } else if addr != 0 && size != 0 {
+            // A bindless slot may only be rediscovered when the missing VA is mapped (#1066).
+            heap.title_views.borrow_mut().insert(index, (addr, size, None));
+            self.backend.clear_entry(&heap.heap, index);
+        } else {
+            self.clear_guest_entry(heap, index);
             return;
         }
-        self.clear_guest_entry(heap, index);
+        if let Some(pages) = &*heap.addresses.borrow() {
+            pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
+        }
+        if let Some(pages) = &*heap.strides.borrow() {
+            Self::write_stride_words(pages, index, stride, 0);
+        }
     }
 
     /// Promotes direct-guest `stride in {4, 8, 16}` structured buffer views in `heap[start..end]`
@@ -1401,15 +1415,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn promote_direct_guest_typed_range(
         &self,
         heap: &NativeHeap<B>,
-        start: usize,
-        end: usize,
+        range: std::ops::Range<usize>,
+        mask: Option<u64>,
         memory: u64,
         epoch: u64,
     ) {
         if self.guest_mode != PrepMode::On || !self.guest_heap(heap) {
             return;
         }
-        let end = end.min(heap.count);
+        let start = range.start;
+        let end = range.end.min(heap.count);
         if start >= end {
             return;
         }
@@ -1421,6 +1436,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 return;
             }
             guest.typed_candidates.for_each_in_range(start, end, |index| {
+                if mask.is_some_and(|m| m.checked_shr((index - start) as u32).unwrap_or(0) & 1 == 0) {
+                    return;
+                }
                 if let Some(&slot) = guest.last.get(index) {
                     to_promote.push((index, slot));
                 }
@@ -1712,6 +1730,28 @@ mod tests {
     }
 
     #[test]
+    fn gd_direct_ring_refreshes_a_slot_already_claimed_by_deferred_mirroring() {
+        use crate::descriptor::{self, View};
+        let _on = descriptor::force_gd_direct(true);
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+        descriptor::note_shader_visible_view_heap(heap.start, (records.len() * 32) as u64);
+        let handle = heap.start + 4 * 32;
+
+        descriptor::record_with_guest(handle, View::Constant(0x7000_0100, 256), true);
+        assert!(host.mirror(handle).unwrap());
+        assert!(heap.guest.borrow().guest_dirty.contains(4));
+        assert!(descriptor::try_record_direct_guest_in(handle, &View::Constant(0x7000_0200, 256), &host.memory));
+        host.claim_queued_guest_views();
+        assert!(descriptor::try_record_direct_guest_in(handle, &View::Constant(0x7000_0300, 256), &host.memory));
+        host.translate_guests();
+        assert_eq!(host.backend.compact_calls.borrow()[0].0[0].v[0], 0x7000_0200);
+        host.claim_queued_guest_views();
+        host.translate_guests();
+        assert_eq!(host.backend.compact_calls.borrow()[1].0[0].v[0], 0x7000_0300);
+    }
+
+    #[test]
     fn compact_snapshot_copies_immutable_dirty_slots_isolated_from_live_ring_overwrites() {
         let mut records = [[0u32; 8]; 16];
         let (host, heap) = compact_test_host(&mut records);
@@ -1935,6 +1975,36 @@ mod tests {
         assert_eq!(heap.heap.borrow()[&2], (0x4000_0400, 128));
         assert_eq!(crate::descriptor::VIEW_LOCKS.with(Cell::get), locks_before);
         crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    #[test]
+    fn gd_direct_typed_promotion_respects_the_shader_slot_mask() {
+        use crate::descriptor::{self, View};
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+        let mut res = [0; 14];
+        res[0] = 1;
+        let mut desc = [0; 16];
+        (desc[1], desc[6], desc[7], desc[10]) = (1, 8, 16, 0x7000_0400);
+        for index in 0..2 {
+            let handle = heap.start + index * 32;
+            assert!(descriptor::try_record_direct_guest_in(handle, &View::Placed(false, res, desc), &host.memory));
+        }
+        let mut masks = [0; 16];
+        masks[0] = 1 << 1;
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 2)],
+            typed_buffers: true,
+            typed_buf_masks: Some(masks),
+            ..Binding::default()
+        };
+        host.remirror_tables(&roots, Some(&binding));
+        host.materialize_typed_buffers(&roots, Some(&binding), None);
+        assert_eq!(host.typed_views.get(), 1);
+        assert!(!heap.guest.borrow().promoted_bits.contains(0));
+        assert!(heap.guest.borrow().promoted_bits.contains(1));
+        descriptor::drain_direct_guest_handles(|_| {});
     }
 
     #[test]
