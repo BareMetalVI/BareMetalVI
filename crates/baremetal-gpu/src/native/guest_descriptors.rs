@@ -378,6 +378,12 @@ impl GuestHeap {
         GuestClaim::Cpu
     }
 
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn has_typed_candidates(&self) -> bool {
+        self.typed_candidates_count != 0
+    }
+
     #[inline]
     pub(super) fn has_active_or_fallback(&self) -> bool {
         self.active_count != 0 || self.fallback_count != 0 || self.promoted_count != 0

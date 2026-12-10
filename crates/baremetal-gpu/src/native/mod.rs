@@ -43,6 +43,7 @@ pub(crate) mod descriptor_trace;
 mod fast_trace;
 pub mod descriptors;
 pub(crate) mod dropped_work;
+mod span_mru;
 pub mod freed;
 mod entries;
 pub(super) mod exposure;

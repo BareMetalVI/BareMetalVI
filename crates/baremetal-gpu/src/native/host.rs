@@ -394,6 +394,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     submit_arena: RefCell<arena::SubmitArena<B>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
+    span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
     release_generation: Cell<u64>,
     /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and the pair slots are as they were.
     args_memo: RefCell<ArgsMemo<B>>,
@@ -1095,6 +1096,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             submit_arena: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
+            span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
@@ -1909,6 +1911,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// pool, wraps the title's own virtual pages via [`Self::title_alias`] when the mapped prefix
     /// spans descending or scattered pool pages (even if a reserved buffer's `SizeInBytes` extends
     /// past its mapped tail), and falls back to [`Self::own_buffer`] outside every pool.
+    /// Generation-stamped MRU front-end for [`Self::resolve_span`] on hot VB/IB lookups.
+    fn resolve_span_fast(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
+        let len = len.max(1);
+        crate::native::freed::check(addr, len, "resolve");
+        let generation = self.memory.generation();
+        if self.release_generation.get() == generation
+            && let Some(hit) = self.span_mru.borrow().lookup(addr, len, generation)
+        {
+            return Ok(hit);
+        }
+        let (buf, ptr) = self.resolve_span(addr, len)?;
+        if let Some(m) = self.memory.mapping_at(addr)
+            && addr.checked_add(len).is_some_and(|end| end <= m.at.saturating_add(m.len))
+        {
+            let offset_in_run = (addr - m.at) as usize;
+            let ptr_base = (ptr as usize).wrapping_sub(offset_in_run);
+            self.span_mru.borrow_mut().insert(
+                m.at,
+                m.at.saturating_add(m.len),
+                ptr_base,
+                buf.clone(),
+                self.memory.generation(),
+            );
+        }
+        Ok((buf, ptr))
+    }
+
     pub fn resolve_span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
         let len = len.max(1);
         crate::native::freed::check(addr, len, "resolve");
@@ -1981,6 +2010,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Purge cached descriptor snapshots from earlier pool-table generations now so
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
         self.purge_memory_cache(generation);
+        self.span_mru.borrow_mut().clear();
         let mut kept = Vec::new();
         // A wrap over pages of a released pool no longer matches the mappings there: later
         // mirrors make new ones, while removed wraps stay in `held_pools` until GPU work finishes.
@@ -5255,6 +5285,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
             None => b.typed_buf_masks,
         });
+        #[cfg(target_os = "macos")]
+        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates();
+        #[cfg(not(target_os = "macos"))]
+        let direct_typed_candidates = |_: &NativeHeap<B>| false;
+        let heap_typed = binding.is_some_and(|b| {
+            b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
+        });
+        if !super::descriptors::tracing_formats()
+            && !root.iter().any(|r| {
+                matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource
+                    && (!h.typed_pending.borrow().is_empty() || direct_typed_candidates(h)))
+            })
+            && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
+        {
+            return;
+        }
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         type TypedSpec = (u64, u32, Format, bool);
@@ -5361,9 +5407,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             self.promote_direct_guest_typed_range(h, *at, end, memory, epoch);
         }
-        let heap_typed = binding.is_some_and(|b| {
-            b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
-        });
         if heap_typed
             && let Some(h) = heap
             && h.typed_pending.borrow().has_explicit()
@@ -6629,13 +6672,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let pre_fast = self.twin_copies_before_fast(cmds, cut, true);
                 let fast_copies = self.twin_copies.get();
                 let fast_newer: Vec<u8> = saved_newer.iter().map(|(t, _)| t.newer.get()).collect();
-                let same_pre = pre_legacy.len() == pre_fast.len()
-                    && pre_legacy.iter().zip(&pre_fast).all(|(a, b)| {
-                        a.len() == b.len()
-                            && a.iter()
-                                .zip(b)
-                                .all(|((ta, da, wa), (tb, db, wb))| Rc::ptr_eq(ta, tb) && da == db && wa == wb)
-                    });
+                let same_pre = (pre_fast.is_empty() && pre_legacy.iter().all(Vec::is_empty))
+                    || (pre_legacy.len() == pre_fast.len()
+                        && pre_legacy.iter().zip(&pre_fast).all(|(a, b)| {
+                            a.len() == b.len()
+                                && a.iter()
+                                    .zip(b)
+                                    .all(|((ta, da, wa), (tb, db, wb))| Rc::ptr_eq(ta, tb) && da == db && wa == wb)
+                        }));
                 let same = same_pre
                     && cut == cut_legacy.as_slice()
                     && fast_copies == legacy_copies
@@ -6744,6 +6788,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 self.twin_copies.set(self.twin_copies.get() + out.len() as u64);
                 cut[k] = true;
+                if pre.is_empty() {
+                    pre.resize_with(cmds.len(), Vec::new);
+                }
                 pre[k] = out;
             }
         }
@@ -6760,7 +6807,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut validated_heaps: Vec<(usize, bool, usize, usize)> = Vec::with_capacity(2);
-        let mut pre: Vec<Vec<TwinCopy<B>>> = vec![Vec::new(); cmds.len()];
+        let mut pre: Vec<Vec<TwinCopy<B>>> = Vec::new();
         let mut last_heap: (usize, bool, usize, usize) = (0, false, usize::MAX, 0);
         let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
         for (k, c) in cmds.iter().enumerate() {
@@ -6903,6 +6950,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 self.twin_copies.set(self.twin_copies.get() + out.len() as u64);
                 cut[k] = true;
+                if pre.is_empty() {
+                    pre.resize_with(cmds.len(), Vec::new);
+                }
                 pre[k] = out;
             }
         }
@@ -7175,13 +7225,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !matches!(call, DrawCall::Mesh { .. }) {
                     for &(slot, address, size) in vertex {
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
-                        let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
+                        let (buffer, ptr) = self.resolve_span_fast(address, u64::from(size))?;
                         vertex_slab.push((slot, buffer, ptr));
                     }
                     if matches!(call, DrawCall::Indexed { .. })
                         && let Some((a, size, _)) = index
                     {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span(*a, u64::from(*size))?); }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span_fast(*a, u64::from(*size))?); }
                     }
                 }
                 match binding {
@@ -8108,7 +8158,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if f.committed && !f.refused.contains(&n) {
                     continue;
                 }
-                for (t, _, was) in &pre[k] {
+                for (t, _, was) in pre.get(k).into_iter().flatten() {
                     if !back.iter().any(|b| Rc::ptr_eq(b, t)) {
                         t.newer.set(*was);
                         back.push(t);
