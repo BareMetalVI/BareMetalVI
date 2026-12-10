@@ -279,7 +279,7 @@ pub(super) mod span_pruning;
 mod table_clean;
 #[path = "view_scan.rs"]
 mod view_scan;
-pub use mirror_cache::{DescriptorBackend, GuestFeedback, GuestJob};
+pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
 #[path = "guest_check.rs"]
 mod guest_check;
 #[path = "guest_descriptors.rs"]

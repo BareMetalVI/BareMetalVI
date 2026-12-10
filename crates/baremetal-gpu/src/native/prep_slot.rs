@@ -104,6 +104,10 @@ mod tests {
 
     impl DescriptorBackend for IndirectCapture {
         type Descriptor = ();
+        type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
+        fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+            crate::native::host::DirectHeapWriter::new(self, heap)
+        }
 
         fn capture_descriptor(&self, _: &Self::Heap, _: usize) -> Self::Descriptor {}
 

@@ -1,5 +1,5 @@
 //! Ordered table mirrors with heap state borrowed across consecutive quick entries.
-use super::mirror_cache::PrepMode;
+use super::mirror_cache::{HeapWriteSink as _, PrepMode};
 use super::*;
 
 type Classified = (usize, [u8; 12], Quick);
@@ -150,7 +150,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool = self.last_pool.borrow_mut();
         let pool_chunks = self.pool_chunks.borrow_buffers();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+        let mut writer = self.backend.begin_heap_writes(&heap.heap);
         let mut processed = 0;
+        let mut local_entry_hits = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_pool_last = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_mirror_cached = 0u64;
         for &(index, record, kind) in entries {
             match kind {
                 Quick::Cached(hit_idx) => {
@@ -188,12 +194,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     let direct_typed = if promote_typed && let Some((entry, is_typed)) = c.typed.get() {
-                        self.backend.write_descriptor(&heap.heap, index, entry);
+                        writer.write_descriptor(index, entry);
                         self.typed_views
                             .set(self.typed_views.get() + u64::from(*is_typed));
                         true
                     } else {
-                        self.backend.write_descriptor(&heap.heap, index, &c.entry);
+                        writer.write_descriptor(index, &c.entry);
                         false
                     };
                     if let Some(pages) = &*addresses {
@@ -252,8 +258,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = !pending.is_empty();
                     }
                     #[cfg(target_os = "macos")]
-                    if self.trace_mirrors {
-                        frame_time::count(Metric::MirrorCached, 1);
+                    {
+                        local_mirror_cached += 1;
                     }
                 }
                 Quick::Buffer {
@@ -275,7 +281,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         pool.hits.swap(0, way);
                     }
-                    self.count_quick_resolution(buffer.pool_way.is_none());
+                    if buffer.pool_way.is_none() {
+                        local_entry_hits += 1;
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        {
+                            local_pool_last += 1;
+                        }
+                    }
                     let clean = !mirrored
                         .insert(index, self.quick_stamp(record, memory, epoch, key))
                         .is_some_and(|s| s.quick_buffer);
@@ -313,16 +326,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     // Raw backend writes only touch the backend heap.
                     if let Some(words) = buffer.words {
-                        self.backend.write_buffer_words(
-                            &heap.heap,
-                            index,
-                            &buffer.buf,
-                            words,
-                            size,
-                        );
+                        writer.write_buffer_words(index, &buffer.buf, words, size);
                     } else {
-                        self.backend
-                            .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
+                        writer.write_buffer(index, &buffer.buf, buffer.ptr, size);
                     }
                     if clean {
                         if typed.has_slot_metadata(index) {
@@ -387,13 +393,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 _ => break,
             }
-            #[cfg(target_os = "macos")]
-            if self.trace_mirrors {
-                frame_time::count(Metric::Mirrors, 1);
-            }
             processed += 1;
             if self.resources_epoch.get() != epoch {
                 break;
+            }
+        }
+        drop(writer);
+        if local_entry_hits != 0 {
+            self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
+        }
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            if processed != 0 {
+                frame_time::count(Metric::Mirrors, processed as u64);
+            }
+            if local_mirror_cached != 0 {
+                frame_time::count(Metric::MirrorCached, local_mirror_cached);
+            }
+            if local_entry_hits != 0 {
+                frame_time::count(Metric::EntryCacheHits, local_entry_hits);
+            }
+            if local_pool_last != 0 {
+                frame_time::count(Metric::PoolLast, local_pool_last);
             }
         }
         processed
@@ -489,23 +510,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             words: Some(hit.words),
             pool_way: None,
         })
-    }
-
-    fn count_quick_resolution(&self, ticket_hit: bool) {
-        if ticket_hit {
-            self.entry_hits.set(self.entry_hits.get() + 1);
-        }
-        #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
-            frame_time::count(
-                if ticket_hit {
-                    Metric::EntryCacheHits
-                } else {
-                    Metric::PoolLast
-                },
-                1,
-            );
-        }
     }
 
     #[inline]

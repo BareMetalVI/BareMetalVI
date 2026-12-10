@@ -165,6 +165,10 @@ impl Recording {
 
 impl DescriptorBackend for Recording {
     type Descriptor = RecordedEntry;
+    type HeapWriter<'a> = super::mirror_cache::DirectHeapWriter<'a, Self>;
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+        super::mirror_cache::DirectHeapWriter::new(self, heap)
+    }
     fn take_guest_feedback(&self, _: &Heap) -> GuestFeedback {
         GuestFeedback {
             rejected: self.guest_feedback.borrow_mut().take().unwrap_or_default(),

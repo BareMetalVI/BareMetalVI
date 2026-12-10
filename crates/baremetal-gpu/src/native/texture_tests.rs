@@ -6260,6 +6260,10 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
 
     impl crate::native::host::DescriptorBackend for MockDetileBackend {
         type Descriptor = ();
+        type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
+        fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+            crate::native::host::DirectHeapWriter::new(self, heap)
+        }
         fn capture_descriptor(&self, _: &(), _: usize) {}
         fn write_descriptor(&self, _: &(), _: usize, _: &()) {}
     }

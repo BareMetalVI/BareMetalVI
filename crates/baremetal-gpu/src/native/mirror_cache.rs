@@ -7,8 +7,50 @@ pub use baremetal_backend::guest_descriptor::{GuestCompactJob, GuestFeedback, Gu
 
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
+/// Batched descriptor-heap write sink opened across consecutive `quick_run_prefix` entries.
+pub trait HeapWriteSink<B: DescriptorBackend + ?Sized> {
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor);
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32);
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32);
+}
+
+/// Default pass-through [`HeapWriteSink`] for backends without a specialized batch writer.
+pub struct DirectHeapWriter<'a, B: DescriptorBackend + ?Sized> {
+    backend: &'a B,
+    heap: &'a B::Heap,
+}
+
+impl<'a, B: DescriptorBackend + ?Sized> DirectHeapWriter<'a, B> {
+    #[inline]
+    pub fn new(backend: &'a B, heap: &'a B::Heap) -> Self {
+        Self { backend, heap }
+    }
+}
+
+impl<B: DescriptorBackend + ?Sized> HeapWriteSink<B> for DirectHeapWriter<'_, B> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor) {
+        self.backend.write_descriptor(self.heap, index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32) {
+        self.backend.write_buffer_words(self.heap, index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32) {
+        self.backend.write_buffer(self.heap, index, buffer, ptr, size);
+    }
+}
+
 pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
+    type HeapWriter<'a>: HeapWriteSink<Self>
+    where
+        Self: 'a;
+
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a>;
     /// Collects completed feedback before the host stages this submission's slots.
     fn take_guest_feedback(&self, _heap: &Self::Heap) -> GuestFeedback {
         GuestFeedback::default()
@@ -45,8 +87,44 @@ pub trait DescriptorBackend: GraphicsBackend {
 }
 
 #[cfg(target_os = "macos")]
+impl HeapWriteSink<baremetal_metal::metal::Metal> for baremetal_metal::gfx::HeapWriteBatch<'_> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &baremetal_metal::gfx::Descriptor) {
+        baremetal_metal::gfx::HeapWriteBatch::write_descriptor(self, index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(
+        &mut self,
+        index: usize,
+        buffer: &baremetal_metal::metal::Buffer,
+        words: [u64; 3],
+        size: u32,
+    ) {
+        baremetal_metal::gfx::HeapWriteBatch::write_buffer_words(self, index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(
+        &mut self,
+        index: usize,
+        buffer: &baremetal_metal::metal::Buffer,
+        ptr: *const u8,
+        size: u32,
+    ) {
+        baremetal_metal::gfx::HeapWriteBatch::write_buffer(self, index, buffer, ptr, size);
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
+    type HeapWriter<'a> = baremetal_metal::gfx::HeapWriteBatch<'a>;
+
+    #[inline]
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+        baremetal_metal::metal::Metal::begin_heap_writes(self, heap)
+    }
     fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
         Some(heap.argument_words(index))
     }

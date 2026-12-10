@@ -2978,6 +2978,10 @@ mod gpu_wait_lowering_tests {
 
     impl DescriptorBackend for EventWaitBackend {
         type Descriptor = ();
+        type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
+        fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+            crate::native::host::DirectHeapWriter::new(self, heap)
+        }
         fn capture_descriptor(&self, _: &(), _: usize) {}
         fn write_descriptor(&self, _: &(), _: usize, _: &()) {}
     }

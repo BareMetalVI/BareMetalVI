@@ -1351,6 +1351,10 @@ mod tests {
 
     impl DescriptorBackend for CompactRecording {
         type Descriptor = RecordedEntry;
+        type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
+        fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+            crate::native::host::DirectHeapWriter::new(self, heap)
+        }
         fn take_guest_feedback(&self, _: &Self::Heap) -> GuestFeedback {
             GuestFeedback {
                 rejected_compact: self.compact_feedback.borrow_mut().take().unwrap_or_default(),

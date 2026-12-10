@@ -19,6 +19,8 @@ pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 mod compute_hazards;
 pub(crate) mod guest;
+mod heap_batch;
+pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,

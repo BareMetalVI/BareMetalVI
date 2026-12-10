@@ -51,6 +51,10 @@ pub(super) enum CapturedDescriptor {
 
 impl super::host::DescriptorBackend for Capture {
     type Descriptor = CapturedDescriptor;
+    type HeapWriter<'a> = super::host::DirectHeapWriter<'a, Self>;
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+        super::host::DirectHeapWriter::new(self, heap)
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         if let Some(t) = heap.borrow()[index] { return CapturedDescriptor::Texture(t); }
         let writes = self.buffer_writes.borrow();
