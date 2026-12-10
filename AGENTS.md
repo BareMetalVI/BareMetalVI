@@ -62,13 +62,32 @@ A change under `crates/baremetal-shader` can be checked against every shader the
 | Metal backend | `crates/baremetal-metal/src/` |
 | Setup and run scripts | `tools/macos/` |
 
+## Branches and review
+
+The repository has two branches, and only two. Nobody can create another one here: work in your own fork.
+
+- **`beta`**: every pull request targets `beta`. Experimental fixes land here first and are tested together.
+- **`main`**: tested code only. It moves only through a promotion pull request from `beta`, opened by a maintainer after the `beta` build passed testing. A pull request from a fork against `main` is closed.
+
+A pull request merges into `beta` only when all of these hold (the ruleset enforces the first four):
+
+1. CI is green: `Format, policy and scripts` and `Unit tests (no GPU, no converter)`, on a branch up to date with `beta`.
+2. A code owner (see `.github/CODEOWNERS`) approved it after its last push. A new push dismisses earlier approvals.
+3. Every review thread is resolved.
+4. Squash merge, one commit on `beta`.
+5. It is linked to one issue, changes at most 400 non-test lines, and its evidence block and command outputs are filled in (CONTRIBUTING.md, "Evidence").
+
+A maintainer closes without review a pull request that has no issue, an empty evidence block, red CI, unrelated changes mixed in, or code its author has not read. If a merge to `beta` breaks the build or the game, it is reverted first and fixed afterwards.
+
+`main` needs two approvals, one of them a code owner, and a merge commit, so `beta` and `main` keep the same history.
+
 ## Rules for agents
 
 1. Each human answers for their agents' pull requests and reads the diff before asking for review.
 2. An agent opens an issue only with a repro command on a bench scene or a failing test. Code-review sweeps go into one checklist issue (#528), not many issues.
 3. Agents do not merge, do not add diagnostics to `glue.rs`, `textures.rs`, `gfx.rs` or `native/host.rs`, and do not refactor a file outside their issue.
 4. An agent pull request lists the commands it ran and pastes the tail of each output (the template has the place).
-5. One game run at a time under the lock; claim the issue (assignee, draft PR with `Refs #<issue>`) before work starts, and never start on an issue assigned to someone else. See [docs/multi-agent.md](docs/multi-agent.md) for branch names and the run lock.
+5. One game run at a time under the lock; claim the issue (assignee, draft PR with `Refs #<issue>`) before work starts, and never start on an issue assigned to someone else. See [docs/multi-agent.md](docs/multi-agent.md) for branches and the run lock.
 6. Never force-kill a run and never attach a debugger or sampler to one.
 
 ## How to work
@@ -77,4 +96,4 @@ A change under `crates/baremetal-shader` can be checked against every shader the
 2. Hold one hypothesis at a time and prove it with a trace or dump before changing code.
 3. Fix it in the shared code, with a unit test that fails without the fix.
 4. Put what you learned in the issue, not in `docs/native-host*.md`. Evidence for the PR is in CONTRIBUTING.md, "Evidence".
-5. Branch from `main` and open the pull request against `main`. CI must pass and a human reviews and merges.
+5. Branch from `beta` in your fork and open the pull request against `beta`. CI must pass and a code owner reviews and merges (see "Branches and review").
