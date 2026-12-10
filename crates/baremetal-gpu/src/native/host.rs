@@ -619,6 +619,9 @@ pub(super) struct Contract<B: GraphicsBackend> {
     null: Option<Rc<Pages<B>>>,
     /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
     locks: Option<Rc<Pages<B>>>,
+    /// Shared zeroed 32 KiB fallback sampler-words table when a shader reads `t3, space 2`
+    /// without a bound sampler heap.
+    pub(super) sampler_words: Option<Rc<Pages<B>>>,
     /// A resource heap of the host's own, for shaders that need the pairs and the title bound none.
     heap: Option<Rc<NativeHeap<B>>>,
 }
@@ -629,6 +632,7 @@ impl<B: GraphicsBackend> Default for Contract<B> {
             pairs: Pairs::default(),
             null: None,
             locks: None,
+            sampler_words: None,
             heap: None,
         }
     }
@@ -645,8 +649,8 @@ struct HeldFills<B: GraphicsBackend> {
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
 /// submission has been handed over.
-struct Prep<B: GraphicsBackend> {
-    root: RootArgs,
+pub(super) struct Prep<B: GraphicsBackend> {
+    pub(super) root: RootArgs,
     /// The pixel stage's own arguments.
     ps_root: Option<RootArgs>,
     /// Contiguous `[start, end)` range inside `PrepArena::prep_bufs`.
@@ -2814,6 +2818,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             page_table: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
+            sampler_words: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
@@ -4497,6 +4502,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             self.write_strides(strides, index, view.as_ref());
         }
+        if heap.kind == HeapKind::Sampler
+            && let Some(sampler_words) = &*heap.sampler_words.borrow()
+        {
+            sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
+        }
         let Some(view) = view else {
             let _miss = self.miss_counter(miss, None, None, nothing);
             return Ok(false);
@@ -6023,6 +6033,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             page_table: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
+            sampler_words: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
@@ -7120,6 +7131,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.view_addresses {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs)?; }
                     }
+                    if b.sampler_words {
+                        self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                    }
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                     }
@@ -7192,6 +7206,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if b.view_addresses {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs)?; }
                         }
+                        if b.sampler_words {
+                            self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                        }
                         if b.atomic_locks {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                         }
@@ -7208,6 +7225,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             if ps.view_addresses {
                                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs)?; }
+                            }
+                            if ps.sampler_words {
+                                self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
                             }
                             if ps.atomic_locks {
                                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }

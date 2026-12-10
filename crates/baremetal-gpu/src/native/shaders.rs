@@ -92,6 +92,8 @@ pub fn options() -> Options {
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
+        // Host companion sampler-words side buffer (`t3, space 2`) for #11 sampler-dword reads.
+        sampler_words: true,
         ..Options::default()
     }
 }
@@ -462,6 +464,7 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
         memory,
         memory_writes,
         view_addresses,
+        sampler_words,
         heap,
         heap_writes,
         view_marks,
@@ -470,7 +473,7 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
     } = shader;
     let mut h = blake3::Hasher::new();
     h.update(dxil);
-    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -762,7 +765,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let vs_layout = vs_binding.layout();
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let ps_binding = ps_full
-            .filter(|b| b.memory || b.view_addresses || b.atomic_locks || b.dwords > 0 || !b.views.is_empty());
+            .filter(|b| b.memory || b.view_addresses || b.sampler_words || b.atomic_locks || b.dwords > 0 || !b.views.is_empty());
         let more_dxil: Vec<Vec<u8>> = more.iter().map(|pass| pass.dxil.clone()).collect();
         let desc = RenderPipelineDesc {
             vs: if mesh { &[] } else { &vs.dxil },
@@ -901,5 +904,220 @@ mod tests {
         assert_eq!(stats.refused.len(), 256);
         assert_eq!(stats.refused_past_cap, 44);
         assert_eq!(stats.refusals(), 301);
+    }
+
+    #[test]
+    fn options_enables_sampler_words_and_layout_places_t3_between_view_addresses_and_locks() {
+        use baremetal_backend::backend::RootParam;
+        use baremetal_shader::emit::{MEMORY_SPACE, SAMPLER_WORDS_REG, VIEW_WRITES};
+
+        assert!(super::options().sampler_words);
+        let b = super::Binding {
+            memory: true,
+            view_addresses: true,
+            sampler_words: true,
+            atomic_locks: true,
+            ..super::Binding::default()
+        };
+        let layout = b.layout().expect("layout");
+        assert_eq!(
+            layout.params,
+            vec![
+                RootParam::Srv { register: 0, space: MEMORY_SPACE },
+                RootParam::Srv { register: 1, space: MEMORY_SPACE },
+                RootParam::Srv { register: SAMPLER_WORDS_REG, space: MEMORY_SPACE },
+                RootParam::Uav { register: VIEW_WRITES, space: MEMORY_SPACE },
+            ]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod sampler_words_gpu_tests {
+    use super::*;
+    use crate::native::host::NativeHost;
+    use crate::native::list::NativeList;
+    use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+    use baremetal_backend::backend::ComputeBackend;
+    use baremetal_metal::mem::Alias;
+    use baremetal_metal::metal::Metal;
+    use std::sync::Arc;
+
+    fn run(h: &NativeHost<Metal>, lists: &[&NativeList<Metal>]) {
+        let q = h.backend.create_queue().unwrap();
+        let f = h.backend.create_fence(0).unwrap();
+        h.execute(&q, lists, &[], &[(&f, 1)]).unwrap();
+        assert!(h.backend.wait(&f, 1, 10_000), "GPU did not finish");
+    }
+
+    fn title() -> Option<Title<Metal>> {
+        if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
+            && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        {
+            baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
+            return None;
+        }
+        Some(Title::new(Metal::for_shader_test()?, Arc::new(PoolTable::default())))
+    }
+
+    /// Compute shader that loads a sampler's four console words (`s[24:27]`) from slot 3
+    /// (byte offset `0x30`) of the sampler heap (`s7`) and writes all four dwords directly
+    /// to a raw buffer UAV (`s[8:11]`), triggering Retry 7 (`sampler_words == true`, `t3, space 2`).
+    fn sampler_words_slot3_container() -> Vec<u8> {
+        let code: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (raw UAV from table 0)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0030, // s_load_dwordx4 s[24:27], s[14:15], 0x30 (sampler slot 3)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E0C_0280, // v_mov_b32 v6, 0
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0002, // s_cbranch_scc1 SKIP (lane 0 has v0 == 0; skips sample at runtime)
+            0xF09C_0F08,
+            0x00C4_0600, // image_sample_lz v[6:9], v[0:1], s[16:23], s[24:27]
+            // SKIP: write all four sampler dwords to UAV offsets 0..16.
+            0x7E04_0218, // v_mov_b32 v2, s24
+            0x7E06_0219, // v_mov_b32 v3, s25
+            0x7E08_021A, // v_mov_b32 v4, s26
+            0x7E0A_021B, // v_mov_b32 v5, s27
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0 offset:0
+            0xE070_0004,
+            0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0 offset:4
+            0xE070_0008,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0 offset:8
+            0xE070_000C,
+            0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:12
+            0xBF81_0000, // s_endpgm
+        ];
+        let mut uav = [0u8; 32];
+        uav[0] = 0x41;
+        uav[4..6].copy_from_slice(&[3, 3]);
+        uav[16] = 1;
+        uav[20..23].copy_from_slice(&[4, 4, 0]);
+        crate::pipeline::test_compute_container(code, &[uav], 8)
+    }
+
+    #[test]
+    fn a_compute_shader_reads_sampler_words_from_t3_space2_on_metal() {
+        let container = sampler_words_slot3_container();
+        let cs = translate(&container).expect("sampler-words compute shader translates");
+        assert!(cs.sampler_words, "expected Retry 7 sampler_words flag");
+        let binding = Binding::of(&cs);
+        assert!(binding.sampler_words);
+        let Some(mut t) = title() else { return };
+
+        // Map one 64 KiB pool at a test title VA for the output UAV buffer.
+        const VA: u64 = 0x18_0000_0000;
+        const PAGE: usize = 0x1_0000;
+        let mem = Alias::new(PAGE).unwrap();
+        let pool = PoolInfo { id: 77, base: mem.primary as usize, len: PAGE, memory_entry: None };
+        t.host.memory().pool_created(&pool);
+        t.host.memory().mapped(VA as usize, PAGE, &pool, 0);
+        let read_out = || -> [u32; 4] {
+            // SAFETY: reads 4 dwords from our live mapped `mem` after GPU completion.
+            unsafe {
+                let s = std::slice::from_raw_parts(mem.primary.cast::<u32>(), 4);
+                [s[0], s[1], s[2], s[3]]
+            }
+        };
+
+        // Resource heap (16 entries) holding the output UAV at entry 2.
+        let res_records = vec![0u8; 16 * 32];
+        let res_start = res_records.as_ptr() as u64;
+        let res_heap = t.host.heap(HeapKind::Resource, res_start, 16).unwrap();
+
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut view = [0u32; 16];
+        (view[1], view[4], view[8]) = (1, 64, 1);
+        [view[10], view[11]] = [VA as u32, (VA >> 32) as u32];
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, res_start + 64);
+        assert!(t.host.mirror(res_start + 64).unwrap());
+
+        // Sampler heap (16 entries, 16-byte stride per sampler slot): write a console sampler
+        // (`CreateSamplerX`) at slot 3.
+        let samp_records = vec![0u8; 16 * 16];
+        let samp_start = samp_records.as_ptr() as u64;
+        let samp_heap = t.host.heap(HeapKind::Sampler, samp_start, 16).unwrap();
+        let slot3 = samp_start + 3 * 16;
+
+        let mut cw = [0u32; 27];
+        cw[1] = 0; // mag point
+        cw[2] = 0; // min point
+        cw[3] = 1; // mip point
+        cw[5] = 0; // mode plain
+        cw[6..9].copy_from_slice(&[1, 2, 3]);
+        cw[9] = 1.0f32.to_bits();
+        cw[10] = 5.25f32.to_bits();
+        cw[11] = 0.5f32.to_bits();
+        cw[13] = 1;
+        cw[16] = 4;
+        cw[17..21].copy_from_slice(&[1.0f32; 4].map(f32::to_bits));
+        let want_console = crate::sampler::encode_gfx10_words(&crate::sampler::console_fields(&cw));
+        crate::descriptor::create_sampler_x(std::ptr::null_mut(), &cw, slot3);
+
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "sampler words") else {
+            panic!("compute_pipe failed: {:?}", t.shaders);
+        };
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+
+        let dispatch = |t: &Title<Metal>, sh: Option<&Rc<super::super::list::NativeHeap<Metal>>>| {
+            // Seed sentinel words so we know the shader actually wrote fresh data.
+            // SAFETY: inside `mem`'s mapped page before GPU dispatch.
+            unsafe {
+                std::slice::from_raw_parts_mut(mem.primary.cast::<u32>(), 4).fill(0xDEAD_BEEF);
+            }
+            let mut l = NativeList::default();
+            l.set_heaps(Some(&res_heap), sh);
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_table(0, &res_heap, 2);
+            l.dispatch(1, 1, 1).unwrap();
+            run(&t.host, &[&l]);
+            read_out()
+        };
+
+        // 1. Initial lazy populate via `each_view` reads the console sampler at slot 3.
+        assert_eq!(dispatch(&t, Some(&samp_heap)), want_console);
+
+        // 2. Updating slot 3 to a D3D12 anisotropic sampler and mirroring updates `t3, space 2`.
+        let mut dw = [0u32; 13];
+        dw[0] = 0x55; // D3D12_FILTER_ANISOTROPIC
+        dw[1..4].copy_from_slice(&[4, 5, 3]);
+        dw[4] = (-2.0f32).to_bits();
+        dw[5] = 8;
+        dw[6] = 4;
+        dw[7..11].copy_from_slice(&[1.0f32; 4].map(f32::to_bits));
+        dw[11] = 0.0f32.to_bits();
+        dw[12] = f32::MAX.to_bits();
+        let want_d3d = crate::sampler::encode_gfx10_words(&crate::sampler::d3d12_fields(&dw));
+        crate::descriptor::create_sampler(std::ptr::null_mut(), &dw, slot3);
+        assert!(t.host.mirror(slot3).unwrap());
+        assert_eq!(dispatch(&t, Some(&samp_heap)), want_d3d);
+
+        // 3. Replaying the cached console sampler record via `mirror_cache::cached_mirror`
+        //    must also update `heap.sampler_words`.
+        let slot4 = samp_start + 4 * 16;
+        crate::descriptor::create_sampler_x(std::ptr::null_mut(), &cw, slot4);
+        assert!(t.host.mirror(slot4).unwrap());
+        let rec4 = super::super::host::record_at(slot4);
+        // SAFETY: `slot3` lies inside our live `samp_records` buffer.
+        unsafe { std::ptr::copy_nonoverlapping(rec4.as_ptr(), slot3 as *mut u8, 12); }
+        assert!(t.host.mirror(slot3).unwrap());
+        assert_eq!(dispatch(&t, Some(&samp_heap)), want_console);
+
+        // 4. Dispatching with no bound sampler heap (`heaps.1 == None`) binds the shared zeroed
+        //    32 KiB fallback buffer and reads `[0, 0, 0, 0]`.
+        assert_eq!(dispatch(&t, None), [0, 0, 0, 0]);
+
+        drop((res_records, samp_records, mem));
     }
 }

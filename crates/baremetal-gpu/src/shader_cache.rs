@@ -368,6 +368,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // shortcut: this key has no options; integer targets are made on the native host only.
         integer_targets: 0,
         pixel_reads: None,
+        // Companion sampler-words table (`t3, space 2`) is enabled for #11 sampler-dword reads.
+        sampler_words: true,
     };
     let translate =
         |c: &[u8]| baremetal_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
@@ -444,7 +446,7 @@ fn cached(
     ((converter.translate)(container), false)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
 const STAGES: [HwStage; 8] = [
@@ -503,6 +505,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         memory,
         memory_writes,
         view_addresses,
+        sampler_words,
         heap,
         heap_writes,
         view_marks,
@@ -557,7 +560,8 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*sampler_words) << 6,
     );
     word(&mut out, splits.len() as u32);
     for &(a, b) in splits {
@@ -665,6 +669,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         memory: memory & 1 != 0,
         memory_writes: memory & 2 != 0,
         view_addresses: memory & 4 != 0,
+        sampler_words: memory & 64 != 0,
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
@@ -700,6 +705,7 @@ mod tests {
             memory: true,
             memory_writes: true,
             view_addresses: true,
+            sampler_words: true,
             heap: true,
             heap_writes: true,
             view_marks: true,
@@ -960,6 +966,7 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH1"), None);
+        assert_eq!(decode(b"VSH2"), None);
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);

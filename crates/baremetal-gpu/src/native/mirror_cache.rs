@@ -437,6 +437,7 @@ pub(super) struct CachedMirror<E> {
     /// The image metadata word (`descriptors::image_word`).
     pub(super) image_word: u32,
     pub(super) address: [u32; 8],
+    pub(super) sampler_words: [u32; 4],
 }
 
 impl<E> CachedMirror<E> {
@@ -658,6 +659,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
+        if heap.kind == HeapKind::Sampler
+            && let Some(pages) = &*heap.sampler_words.borrow()
+        {
+            pages.write_at(4 * index, &c.sampler_words);
+        }
         let mut any_view = false;
         if let Some(span) = c.span {
             heap.spanned.borrow_mut().insert(index, span);
@@ -731,6 +737,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             stride: self.stride_word(Some(view)),
             image_word: self.image_word(view),
             address: self.address_words(Some(view)),
+            sampler_words: Self::sampler_word_entry(Some(view)),
         });
         let mut cache = self.mirror_cache.borrow_mut();
         let mut idx = self.mirror_cache_index.borrow_mut();
@@ -823,6 +830,67 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let _ = c.typed.set((self.backend.capture_descriptor(&heap.heap, index), typed));
         }
     }
+
+    /// Four console GFX10 sampler words (`SQ_IMG_SAMP_WORD0..3`) for `view`, or zeros for any
+    /// empty or non-sampler slot.
+    pub(super) fn sampler_word_entry(view: Option<&crate::descriptor::View>) -> [u32; 4] {
+        use crate::descriptor::View;
+        match view {
+            Some(View::ConsoleSampler(w)) => {
+                crate::sampler::encode_gfx10_words(&crate::sampler::console_fields(w))
+            }
+            Some(View::Sampler(w)) => {
+                crate::sampler::encode_gfx10_words(&crate::sampler::d3d12_fields(w))
+            }
+            _ => [0; 4],
+        }
+    }
+
+    /// Shared zeroed 32 KiB companion sampler-words table for shaders executed without a bound
+    /// sampler heap.
+    fn empty_sampler_words(&self) -> Result<Rc<super::addr::Pages<B>>, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.sampler_words.is_none() {
+            let bytes = (baremetal_shader::emit::HEAP_SAMPLERS as usize) * 16;
+            c.sampler_words = Some(Rc::new(super::addr::Pages::new(&self.backend, bytes)?));
+        }
+        Ok(c.sampler_words.clone().expect("made above"))
+    }
+
+    /// The companion sampler-words table of sampler `heap` (the translator's root SRV `t3` in
+    /// `MEMORY_SPACE`, four dwords per sampler-heap slot, 32 KiB for `HEAP_SAMPLERS` entries).
+    /// Lazily allocated on first use from current heap records and kept current by mirroring.
+    fn sampler_words(&self, heap: &NativeHeap<B>) -> Result<Rc<super::addr::Pages<B>>, String> {
+        if let Some(made) = &*heap.sampler_words.borrow() {
+            return Ok(made.clone());
+        }
+        let count = (baremetal_shader::emit::HEAP_SAMPLERS as usize).max(heap.count);
+        let pages = Rc::new(super::addr::Pages::new(&self.backend, count * 16)?);
+        self.each_view(heap, |index, view| {
+            pages.write_at(4 * index, &Self::sampler_word_entry(Some(view)));
+        });
+        *heap.sampler_words.borrow_mut() = Some(pages.clone());
+        Ok(pages)
+    }
+
+    /// What a shader that reads samplers' console words as data is given after the view addresses:
+    /// the companion sampler-words table of the bound sampler heap (or a zeroed 32 KiB fallback
+    /// when no sampler heap is bound).
+    pub(super) fn sampler_word_args(
+        &self,
+        heap: Option<&Rc<NativeHeap<B>>>,
+        p: &mut super::Prep<B>,
+        bufs: &mut Vec<Rc<B::Buffer>>,
+    ) -> Result<(), String> {
+        let table = match heap {
+            Some(h) => self.sampler_words(h)?,
+            None => self.empty_sampler_words()?,
+        };
+        let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+        bufs.push(table.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -857,6 +925,7 @@ mod mirror_cache_map_tests {
             stride: 0,
             image_word: 0,
             address: [0; 8],
+            sampler_words: [0; 4],
         })
     }
 

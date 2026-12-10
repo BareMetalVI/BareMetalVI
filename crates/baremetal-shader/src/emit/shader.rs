@@ -45,6 +45,9 @@ pub const NULL_BUFFER_VIEW: u32 = HEAP_VIEWS - 2;
 /// The view-mark table's register: `t2` (a raw root SRV) in
 /// [`MEMORY_SPACE`] (`emit`, "Write marks").
 pub const VIEW_MARKS: u32 = 2;
+/// The sampler-words table's register: `t3` (a raw root SRV) in
+/// [`MEMORY_SPACE`]: four dwords per sampler-heap index (#11).
+pub const SAMPLER_WORDS_REG: u32 = 3;
 /// The written-pages bitmap of buffer views: `u1` (a raw root UAV) in
 /// [`MEMORY_SPACE`].
 pub const VIEW_WRITES: u32 = 1;
@@ -148,6 +151,9 @@ pub(crate) struct Shader {
     pub memory_dirty: Option<V>,
     /// The view addresses' handle, once a descriptor's address is read.
     pub view_addresses: Option<V>,
+    /// The sampler-words table's handle (`t3` in [`MEMORY_SPACE`]), once a
+    /// sampler descriptor's words are read as data.
+    pub sampler_words: Option<V>,
     /// The view-mark table's and the buffer views' written-pages bitmap's
     /// handles, once a write through a view is marked.
     pub view_marks: Option<V>,
@@ -229,6 +235,7 @@ impl Shader {
             memory: None,
             memory_dirty: None,
             view_addresses: None,
+            sampler_words: None,
             view_marks: None,
             view_writes: None,
             view_index: std::collections::HashMap::new(),
@@ -510,6 +517,17 @@ impl Shader {
         h
     }
 
+    /// The handle of the sampler-words table (`t3` in [`MEMORY_SPACE`], a raw
+    /// buffer: per sampler-heap index, four dwords), made in the entry block.
+    pub fn sampler_words_handle(&mut self) -> V {
+        if let Some(h) = self.sampler_words {
+            return h;
+        }
+        let h = self.memory_space_handle(SAMPLER_WORDS_REG, false);
+        self.sampler_words = Some(h);
+        h
+    }
+
     /// The handle of the buffer views' written-pages bitmap (`u1` in
     /// [`MEMORY_SPACE`], a raw buffer), made in the entry block.
     pub fn view_writes_handle(&mut self) -> V {
@@ -677,6 +695,7 @@ impl Shader {
             || self.memory.is_some()
             || self.memory_dirty.is_some()
             || self.view_addresses.is_some()
+            || self.sampler_words.is_some()
             || self.view_marks.is_some()
             || self.view_writes.is_some()
         {
@@ -737,6 +756,7 @@ impl Shader {
                 || self.memory.is_some()
                 || self.view_addresses.is_some()
                 || self.view_marks.is_some()
+                || self.sampler_words.is_some()
             {
                 let ty = self
                     .m
@@ -751,6 +771,7 @@ impl Shader {
                     .chain(self.memory.map(|_| (MEMORY_SPACE, 0)))
                     .chain(self.view_addresses.map(|_| (MEMORY_SPACE, 1)))
                     .chain(self.view_marks.map(|_| (MEMORY_SPACE, VIEW_MARKS)))
+                    .chain(self.sampler_words.map(|_| (MEMORY_SPACE, SAMPLER_WORDS_REG)))
                     .collect();
                 for (n, (space, slot)) in all.into_iter().enumerate() {
                     let ops = vec![

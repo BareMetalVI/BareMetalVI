@@ -347,7 +347,8 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         user_data: l.user_data, samplers: l.samplers, static_samplers: vec![],
         root_cbvs: l.root_cbvs, root_srvs: l.root_srvs, root_uavs: l.root_uavs,
         memory: l.memory, memory_writes: l.memory_writes, view_addresses: l.view_addresses,
-        heap: l.heap, heap_writes: l.heap_writes, view_marks: l.view_marks,
+        sampler_words: l.sampler_words, heap: l.heap, heap_writes: l.heap_writes,
+        view_marks: l.view_marks,
     }
 }
 
@@ -1296,9 +1297,10 @@ fn a_samplers_dword_a_mask_join_finds_on_an_edge_is_refused() {
         );
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    // The host's options: 32-lane waves, as in the sweep.
+    // Without the companion sampler-words table (`sampler_words: false`), every edge stays refused.
     let options = Options {
         wave32_host: true,
+        sampler_words: false,
         ..Default::default()
     };
     let refused = |r: u32, edge: Edge| {
@@ -1384,9 +1386,10 @@ fn a_samplers_dword_a_spill_lane_holds_is_refused() {
         );
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    // The host's options: 32-lane waves, as in the sweep.
+    // Without the companion sampler-words table (`sampler_words: false`), every edge stays refused.
     let options = Options {
         wave32_host: true,
+        sampler_words: false,
         ..Default::default()
     };
     let refused = |r: u32, edge: Edge| {
@@ -1465,9 +1468,10 @@ fn a_samplers_dword_a_data_join_finds_on_an_edge_is_refused() {
         );
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    // The host's options: 32-lane waves, as in the sweep.
+    // Without the companion sampler-words table (`sampler_words: false`), every edge stays refused.
     let options = Options {
         wave32_host: true,
+        sampler_words: false,
         ..Default::default()
     };
     let refused = |r: u32, edge: Edge| {
@@ -1557,10 +1561,14 @@ fn a_mask_swapped_through_a_samplers_dword_is_the_mask() {
         wave32_host: true,
         ..Default::default()
     };
+    let no_sw = Options {
+        sampler_words: false,
+        ..options
+    };
     for r in 24..28 {
         let dword = (r - 24) as usize;
         let made = translate_with(&program(r, true), options);
-        assert!(made.is_ok(), "dword {dword}: {:?}", made.err());
+        assert!(made.as_ref().is_ok_and(|s| !s.sampler_words), "dword {dword}: {:?}", made.err());
         // Not in the fourth try (data joins) alone: only in the last one.
         {
             let _dead = super::Raised::new(&lower::DEAD_LANES);
@@ -1572,7 +1580,7 @@ fn a_mask_swapped_through_a_samplers_dword_is_the_mask() {
                 "dword {dword}: {err:?}"
             );
         }
-        let err = translate_with(&program(r, false), options).err();
+        let err = translate_with(&program(r, false), no_sw).err();
         assert!(
             matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
             "dword {dword}: {err:?}"
@@ -1658,6 +1666,7 @@ fn a_samplers_dword_a_loop_keeps_in_a_spill_lane_is_that_dword() {
     };
     let options = Options {
         wave32_host: true,
+        sampler_words: false,
         ..Default::default()
     };
     let refused = |r: u32, mask: bool| {
@@ -1774,9 +1783,13 @@ fn a_compare_under_a_narrowed_exec_replaces_every_lanes_bit() {
         ..Default::default()
     };
     let made = translate_with(&program(true, false), options);
-    assert!(made.is_ok(), "{:?}", made.err());
+    assert!(made.as_ref().is_ok_and(|s| !s.sampler_words), "{:?}", made.err());
+    let no_sw = Options {
+        sampler_words: false,
+        ..options
+    };
     for (compare, skip) in [(false, false), (true, true)] {
-        let err = translate_with(&program(compare, skip), options).err();
+        let err = translate_with(&program(compare, skip), no_sw).err();
         assert!(
             matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[3]),
             "compare {compare}, skip {skip}: {err:?}"
@@ -7603,4 +7616,454 @@ fn a_discarding_pixel_program_both_forms_refuse_takes_the_host_lanes_retry() {
         err.to_string().contains("data, on the host's lanes"),
         "{err}"
     );
+}
+
+/// Extract PSV0 resource bindings as `(kind, space, lower_reg, upper_reg, dxil_kind)` tuples from
+/// an emitted DXIL container.
+fn psv_bindings(dxil: &[u8]) -> Vec<(u32, u32, u32, u32, u32)> {
+    use crate::dxbc::u32_at;
+    let c = Container::parse(dxil).unwrap();
+    let psv = c.part(FourCC::PSV0).unwrap().data;
+    let info_size = u32_at(psv, 0).unwrap() as usize;
+    let count = u32_at(psv, 4 + info_size).unwrap() as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let rec_size = u32_at(psv, 8 + info_size).unwrap() as usize;
+    let base = 12 + info_size;
+    (0..count)
+        .map(|i| {
+            let at = base + i * rec_size;
+            (
+                u32_at(psv, at).unwrap(),
+                u32_at(psv, at + 4).unwrap(),
+                u32_at(psv, at + 8).unwrap(),
+                u32_at(psv, at + 12).unwrap(),
+                u32_at(psv, at + 16).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Reading sampler dwords 0..3 as data across direct reads, PHI joins, and spill lanes translates
+/// via Retry 7 (`t3, space 2` raw SRV loads at the clamped sampler-heap index) when
+/// `options.sampler_words == true`, and refuses with `SAMPLER_WORDS[dword]` when `false` (#11).
+#[test]
+fn sampler_words_retry_translates_phi_joins_and_spill_lanes_via_t3_space2() {
+    use crate::native::tests::{fspx, fspx_resource};
+
+    let t3_space2 = (4u32, super::MEMORY_SPACE, super::SAMPLER_WORDS_REG, super::SAMPLER_WORDS_REG, 11u32);
+    let with_sw = Options {
+        wave32_host: true,
+        sampler_words: true,
+        ..Default::default()
+    };
+    let without_sw = Options {
+        sampler_words: false,
+        ..with_sw
+    };
+
+    // 1. PHI data join reading sampler dword 0..3 across a uniform branch.
+    let phi_program = |r: u32| {
+        let code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0001, // s_cbranch_scc1 JOIN
+            0xBE80_031E | (r << 16), // s_mov_b32 s<r>, s30
+            0x7E04_0200 | r, // JOIN: v_mov_b32 v2, s<r>
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+
+    // 2. Spill lane (`v_writelane_b32` / `v_readlane_b32`) holding sampler dword 0..3 across a branch.
+    let spill_program = |r: u32| {
+        let code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0005, // s_cbranch_scc1 SPILL
+            0xD4C4_001C,
+            0x0002_0088, // v_cmp_gt_u32 s28, 8, v0
+            0xD761_0003,
+            0x0001_001C, // v_writelane_b32 v3, s28, 0
+            0xBF82_0002, // s_branch JOIN
+            0xD761_0003, // SPILL:
+            0x0001_0000 | r, // v_writelane_b32 v3, s<r>, 0
+            0xD760_001D, // JOIN:
+            0x0001_0103, // v_readlane_b32 s29, v3, 0
+            0xD501_0002,
+            0x0075_E480, // v_cndmask_b32 v2, 0, 1.0, s29
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+
+    for r in 24..28u32 {
+        let dword = (r - 24) as usize;
+        for (label, container) in [("phi", phi_program(r)), ("spill", spill_program(r))] {
+            let ok = translate_with(&container, with_sw)
+                .unwrap_or_else(|e| panic!("{label} dword {dword}: {e}"));
+            assert!(ok.sampler_words, "{label} dword {dword}: sampler_words must be true");
+            let bindings = psv_bindings(&ok.dxil);
+            assert!(
+                bindings.contains(&t3_space2),
+                "{label} dword {dword}: expected t3 space 2 in PSV0, got {bindings:?}"
+            );
+            let err = translate_with(&container, without_sw).err();
+            assert!(
+                matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword]),
+                "{label} dword {dword}: expected refusal when sampler_words=false, got {err:?}"
+            );
+        }
+    }
+
+    // 3. Execute lowered DXIL in the bitcode interpreter to prove exact byte offset & clamping
+    //    to `HEAP_SAMPLERS - 1` (2047):
+    //    - static offset 32 (sampler 2) -> reads dword `2 * 4 + dword`
+    //    - out-of-bounds static offset 2050 * 16 = 32800 -> clamped to `2047 * 4 + dword`
+    //    - dynamic sampler index from user data (`s6 << 4`): in-bounds (5) and OOB (9999 -> 2047)
+    let direct_code = |offset: u32, dynamic: bool, r: u32| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+        ];
+        if dynamic {
+            code.extend([
+                0x8F1E_8406, // s_lshl_b32 s30, s6, 4 (user-data index * 16)
+                0xF408_0607,
+                (30u32 << 25) | (offset & 0x001F_FFFF), // s_load_dwordx4 s[24:27], s[14:15], s30 offset:...
+            ]);
+        } else {
+            code.extend([
+                0xF408_0607,
+                0xFA00_0000 | (offset & 0x001F_FFFF), // s_load_dwordx4 s[24:27], s[14:15], offset
+            ]);
+        }
+        code.extend([
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E04_0200 | r, // v_mov_b32 v2, s<r>
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        code
+    };
+
+    let lower_direct = |code: Vec<u32>, dynamic: bool| {
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        };
+        let mut layout = vec![
+            table,
+            RootParam { root: RootType::SamplerHeap, user_data: 7, slot: 1, ..table },
+        ];
+        if dynamic {
+            layout.push(RootParam { root: RootType::Constants, user_data: 6, slot: 2, ..table });
+        }
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [32, 1, 1] }),
+            code: bytes_of(&code),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let _words = super::Raised::new(&lower::SAMPLER_WORDS_LOAD);
+        lower::lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: true,
+            volume_uav_range: false,
+            view_marks: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            builder_fenced: false,
+        })
+        .unwrap()
+    };
+
+    // Populate a mock 2048-entry sampler-words table where every dword has a distinct sentinel.
+    let mut table = vec![0u32; (super::HEAP_SAMPLERS * 4) as usize];
+    for idx in 0..super::HEAP_SAMPLERS {
+        for dw in 0..4u32 {
+            table[(idx * 4 + dw) as usize] = 0xA000_0000 | (idx << 4) | dw;
+        }
+    }
+
+    for (label, offset, expected_idx) in [
+        ("in-bounds sampler 2", 32u32, 2u32),
+        ("clamped OOB sampler 2050", 2050 * 16, super::HEAP_SAMPLERS - 1),
+    ] {
+        for dword in 0..4u32 {
+            let lowered = lower_direct(direct_code(offset, false, 24 + dword), false);
+            assert!(lowered.sampler_words, "{label} dword {dword}");
+            assert!(psv_bindings(&lowered.dxil).contains(&t3_space2));
+            let exec = lowered.values.as_ref().unwrap().run(32, &table, false);
+            let expected_slot = (expected_idx * 4 + dword) as usize;
+            assert!(
+                exec.reads.iter().all(|&r| r == expected_slot) && !exec.reads.is_empty(),
+                "{label} dword {dword}: expected reads at dword {expected_slot}, got {:?}",
+                &exec.reads[..exec.reads.len().min(4)]
+            );
+            assert_eq!(exec.output[0], table[expected_slot], "{label} dword {dword}");
+        }
+    }
+
+    // Dynamic sampler-heap index: in-bounds (5) and OOB (9999 -> clamped to 2047).
+    for dword in 0..4u32 {
+        let lowered = lower_direct(direct_code(0, true, 24 + dword), true);
+        assert!(lowered.sampler_words, "dynamic dword {dword}");
+        assert!(psv_bindings(&lowered.dxil).contains(&t3_space2));
+        for (raw_idx, expected_idx) in [(5u32, 5u32), (9999u32, super::HEAP_SAMPLERS - 1)] {
+            let mut ud = [0u32; 8];
+            ud[6] = raw_idx;
+            let exec = lowered
+                .values
+                .as_ref()
+                .unwrap()
+                .run_with_user_data(32, &table, false, &ud);
+            let expected_slot = (expected_idx * 4 + dword) as usize;
+            assert_eq!(exec.output[0], table[expected_slot], "dynamic idx {raw_idx} dword {dword}");
+        }
+    }
+
+    // Dynamic sampler-heap index through full `translate_with` also translates via t3, space 2
+    // and refuses when `options.sampler_words == false`.
+    for dword in 0..4u32 {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0x8F1E_841E, // s_lshl_b32 s30, s30, 4 (index * 16)
+            0xF408_0607,
+            30u32 << 25, // s_load_dwordx4 s[24:27], s[14:15], s30
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+            0x7E04_0200 | (24 + dword), // v_mov_b32 v2, s<r>
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let _ = &mut code;
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        let ok = translate_with(&container, with_sw)
+            .unwrap_or_else(|e| panic!("dynamic dword {dword}: {e}"));
+        assert!(ok.sampler_words);
+        assert!(psv_bindings(&ok.dxil).contains(&t3_space2));
+        let err = translate_with(&container, without_sw).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[dword as usize]),
+            "dynamic dword {dword}: {err:?}"
+        );
+    }
+}
+
+/// Shaders that already translate in tries 1..6 (normal sampling and Retry 5 `SAMPLER_SWAPS`)
+/// must NOT emit `t3, space 2` and must produce byte-identical DXIL with `sampler_words == true`
+/// vs `sampler_words == false` (#11 zero-regression invariant).
+#[test]
+fn sampler_words_retry_does_not_emit_t3_on_shaders_passing_tries_1_to_6() {
+    use crate::native::tests::{fspx, fspx_resource};
+
+    let t3_space2 = (4u32, super::MEMORY_SPACE, super::SAMPLER_WORDS_REG, super::SAMPLER_WORDS_REG, 11u32);
+    let with_sw = Options {
+        wave32_host: true,
+        sampler_words: true,
+        ..Default::default()
+    };
+    let without_sw = Options {
+        sampler_words: false,
+        ..with_sw
+    };
+
+    // Case 1: Try 1 — ordinary SamplerHeap `image_sample_lz` with no data read of sampler dwords.
+    let plain = {
+        let code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+
+    // Case 2: Try 5 (`SAMPLER_SWAPS`) — 3-XOR swap through a sampler's dword.
+    let xor = |d: u32, a: u32, b: u32| 0x8900_0000 | (d << 16) | (b << 8) | a;
+    let swap = {
+        let r = 24u32;
+        let code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+            0xBE8C_0306, // s_mov_b32 s12, s6 (resource heap)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0
+            0xBE8E_0307, // s_mov_b32 s14, s7 (sampler heap)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[14:15], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27]
+            0xD4C4_001D,
+            0x0002_0088, // v_cmp_gt_u32 s29, 8, v0
+            0xD4C4_001F,
+            0x0002_0084, // v_cmp_gt_u32 s31, 4, v0
+            0x7E3C_0500, // v_readfirstlane_b32 s30, v0
+            0xBF06_801E, // s_cmp_eq_u32 s30, 0
+            0xBF85_0006, // s_cbranch_scc1 JOIN
+            xor(29, 29, r),
+            xor(r, 29, r),
+            xor(29, 29, r),
+            xor(r, r, 31),
+            xor(31, r, 31),
+            xor(r, r, 31),
+            0x7E04_021F, // JOIN: v_mov_b32 v2, s31
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x0604_0504, // v_add_f32 v2, v4, v2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let part = fspx(
+            &bytes_of(&code),
+            8 << 1,
+            [32, 1, 1],
+            true,
+            &[fspx_resource(3, 3, 0, 0, 4, 0)],
+        );
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+
+    for (label, container) in [("try1-plain", plain), ("try5-xor-swap", swap)] {
+        let a = translate_with(&container, with_sw).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let b = translate_with(&container, without_sw).unwrap_or_else(|e| panic!("{label} off: {e}"));
+        assert!(!a.sampler_words, "{label}: must not set sampler_words");
+        assert!(!psv_bindings(&a.dxil).contains(&t3_space2), "{label}: must not declare t3 space 2");
+        assert_eq!(a.dxil, b.dxil, "{label}: DXIL must be byte-identical");
+    }
 }

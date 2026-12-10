@@ -301,9 +301,9 @@ pub use heap_access::{StageHeapAccess, classify_heap_access};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
-    VIEW_WRITES_BYTES,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE,
+    VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
+    VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
 /// The loop limit without an override: 2^14.
@@ -419,6 +419,10 @@ pub struct HostShader {
     /// sizes from their descriptors: the host binds the view addresses `t1`
     /// in [`MEMORY_SPACE`] (module notes, "View addresses").
     pub view_addresses: bool,
+    /// Whether it reads sampler descriptors' console words as data: the host
+    /// binds the sampler-words table `t`[`SAMPLER_WORDS_REG`] in
+    /// [`MEMORY_SPACE`] (four dwords per sampler-heap index, #11).
+    pub sampler_words: bool,
     /// Whether it takes descriptors from the resource heap at indices it
     /// computes (root type 5, not through a table): the host cannot tell
     /// which views it reads, so every view in the heap must be current.
@@ -543,7 +547,7 @@ impl BarrierFence {
 }
 
 /// How a translation is made.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Use the native heap's W range metadata for 3D unordered views.
     pub volume_uav_range: bool,
@@ -662,6 +666,47 @@ pub struct Options {
     /// room: the program exports those halves and no others, and no `TEXCOORD` the pixel shader
     /// does not read (but those [`Self::copy_params`] copy), so they fit.
     pub pixel_reads: Option<(u32, u64)>,
+    /// Retry shaders still refused for a sampler descriptor's dword as data by reading the host's
+    /// companion sampler-words table (`t`[`SAMPLER_WORDS_REG`] in [`MEMORY_SPACE`], #11).
+    /// On by default; hosts without the table set it `false`.
+    pub sampler_words: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            volume_uav_range: false,
+            lds_bounds: false,
+            lds_first_init: false,
+            wide_loop_exits: false,
+            water_tile_lighting: false,
+            quad_sample_mask: false,
+            frame_seconds_at: None,
+            no_if_convert: false,
+            barrier_fence: BarrierFence::Translator,
+            no_sync_loops: false,
+            no_comm_waves: false,
+            bvh_no_hit: false,
+            shadow_occlusion: false,
+            builder_fenced: false,
+            view_marks: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            particle_local_waves: false,
+            paired_waves: false,
+            zero_copy_memory: false,
+            native_f16: false,
+            rect_list: false,
+            extra_params: 0,
+            copy_params: [0; 32],
+            thread_counts: false,
+            integer_targets: 0,
+            pixel_reads: None,
+            sampler_words: true,
+        }
+    }
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -1200,7 +1245,9 @@ fn emit_kept(
 ) -> Result<HostShader, EmitFailure> {
     // Fail fast on provably irrecoverable sampler-dword data reads BEFORE running expensive
     // `SHADER_OPT` (bit 512), paired-wave, or multi-round lockstep retry passes.
-    if let Some(err) = early_sampler_dword_refusal(native, p, st, res) {
+    if !options.sampler_words
+        && let Some(err) = early_sampler_dword_refusal(native, p, st, res)
+    {
         return Err(EmitFailure::from(err));
     }
 
@@ -1334,7 +1381,7 @@ fn emit_retried(
             r => r,
         }
     };
-    retry_dead_lanes_with(hints, &mut tries)
+    retry_dead_lanes_with(hints, options.sampler_words, &mut tries)
 }
 
 /// Whether `e` is the refusal of a lane-mask join whose data a host lane has no bit of.
@@ -1344,11 +1391,12 @@ fn host_lanes(e: &ShaderError) -> bool {
 
 #[cfg(test)]
 fn retry_dead_lanes(mut emit: impl FnMut() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
-    retry_dead_lanes_with(SamplerRetryHints::all(), &mut emit)
+    retry_dead_lanes_with(SamplerRetryHints::all(), false, &mut emit)
 }
 
 fn retry_dead_lanes_with(
     hints: SamplerRetryHints,
+    sampler_words: bool,
     emit: &mut dyn FnMut() -> Result<HostShader, ShaderError>,
 ) -> Result<HostShader, EmitFailure> {
     match emit() {
@@ -1385,7 +1433,7 @@ fn retry_dead_lanes_with(
                     if r.is_err() {
                         let _swaps = Raised::new(&lower::SAMPLER_SWAPS);
                         let last = if hints.has_xor_swap { Some(emit()) } else { None };
-                        let sampler = match &last {
+                        let mut sampler = match &last {
                             Some(res) => matches!(res, Err(ShaderError::Unsupported { what, .. })
                                 if lower::SAMPLER_WORDS.contains(what)),
                             None => matches!(&r, Err(ShaderError::Unsupported { what, .. })
@@ -1396,6 +1444,15 @@ fn retry_dead_lanes_with(
                         }
                         if r.is_err() && sampler && hints.has_writelane {
                             let _spills = Raised::new(&lower::SAMPLER_SPILL_JOINS);
+                            let spill = emit();
+                            sampler = matches!(&spill, Err(ShaderError::Unsupported { what, .. })
+                                if lower::SAMPLER_WORDS.contains(what));
+                            r = spill.or(r);
+                        }
+                        // Retry 7: only after tries 1..6 still refused for a sampler's dword,
+                        // read sampler words from the host's companion raw SRV (`t3, space 2`, #11).
+                        if r.is_err() && sampler && sampler_words {
+                            let _words = Raised::new(&lower::SAMPLER_WORDS_LOAD);
                             r = emit().or(r);
                         }
                     }
@@ -1704,6 +1761,7 @@ fn emit_fast(
         memory: l.memory,
         memory_writes: l.memory_writes,
         view_addresses: l.view_addresses,
+        sampler_words: l.sampler_words,
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
@@ -2424,6 +2482,7 @@ mod tests {
             memory: false,
             memory_writes: false,
             view_addresses: false,
+            sampler_words: false,
             heap: false,
             heap_writes: false,
             view_marks: false,
@@ -2443,6 +2502,7 @@ mod tests {
                 memory: false,
                 memory_writes: false,
                 view_addresses: false,
+                sampler_words: false,
                 heap: false,
                 heap_writes: false,
                 view_marks: false,
@@ -2533,7 +2593,8 @@ mod tests {
                 let samplers = lower::SAMPLER_JOINS.get()
                     || lower::SAMPLER_DATA_JOINS.get()
                     || lower::SAMPLER_SWAPS.get()
-                    || lower::SAMPLER_SPILL_JOINS.get();
+                    || lower::SAMPLER_SPILL_JOINS.get()
+                    || lower::SAMPLER_WORDS_LOAD.get();
                 match (attempts.get(), lower::DEAD_LANES.get(), lower::HOST_LANE_JOINS.get(), samplers) {
                     (1, false, false, false) => Err(first()),
                     (2, true, true, false) if made => Ok(shader.clone()),
@@ -2616,6 +2677,7 @@ mod tests {
                     && !lower::SAMPLER_DATA_JOINS.get()
                     && !lower::SAMPLER_SWAPS.get()
                     && !lower::SAMPLER_SPILL_JOINS.get()
+                    && !lower::SAMPLER_WORDS_LOAD.get()
             );
             match r {
                 Ok(made) => assert!(made_by != 0 && made == shader),
@@ -2629,6 +2691,82 @@ mod tests {
         }
     }
 
+    /// Retry 7 (`lower::SAMPLER_WORDS_LOAD`) runs ONLY when `sampler_words == true` AND tries
+    /// 1..6 still refused for a sampler's dword, never earlier, and resets to `false` after.
+    #[test]
+    fn retry_7_loads_sampler_words_only_after_earlier_tries_refuse_for_sampler_words() {
+        let shader = triangle_mesh(TRIANGLE).unwrap();
+        let refused = |offset, what| ShaderError::Unsupported { offset, what };
+        for (made_by, why) in [
+            (3, lower::SAMPLER_WORDS[1]),
+            (6, lower::SAMPLER_WORDS[1]),
+            (7, lower::SAMPLER_WORDS[1]),
+            (0, lower::SAMPLER_WORDS[1]),
+            (0, UNMADE_MASK_JOIN),
+        ] {
+            let attempts = std::cell::Cell::new(0);
+            let mut emit = || {
+                attempts.set(attempts.get() + 1);
+                assert!(!lower::HOST_LANE_JOINS.get());
+                let switches = (
+                    lower::DEAD_LANES.get(),
+                    lower::SAMPLER_JOINS.get(),
+                    lower::SAMPLER_DATA_JOINS.get(),
+                    lower::SAMPLER_SWAPS.get(),
+                    lower::SAMPLER_SPILL_JOINS.get(),
+                    lower::SAMPLER_WORDS_LOAD.get(),
+                );
+                match (attempts.get(), switches) {
+                    (1, (false, false, false, false, false, false)) => {
+                        Err(refused(4, lower::SAMPLER_WORDS[0]))
+                    }
+                    (2, (true, false, false, false, false, false)) => {
+                        Err(refused(8, lower::HOST_LANES))
+                    }
+                    (3, (true, true, false, false, false, false))
+                    | (4, (true, true, true, false, false, false))
+                    | (5, (true, true, true, true, false, false))
+                    | (6, (true, true, true, true, true, false))
+                    | (7, (true, true, true, true, false, true))
+                        if attempts.get() == made_by =>
+                    {
+                        Ok(shader.clone())
+                    }
+                    (3, (true, true, false, false, false, false))
+                    | (4, (true, true, true, false, false, false))
+                    | (5, (true, true, true, true, false, false))
+                    | (6, (true, true, true, true, true, false))
+                    | (7, (true, true, true, true, false, true)) => Err(refused(16, why)),
+                    tried => panic!("try {tried:?}"),
+                }
+            };
+            let r = retry_dead_lanes_with(SamplerRetryHints::all(), true, &mut emit);
+            // A fifth try refused for anything but a sampler's dword gets no sixth or seventh.
+            let tries = match (made_by, why) {
+                (0, UNMADE_MASK_JOIN) => 5,
+                (0, _) => 7,
+                _ => made_by,
+            };
+            assert_eq!(attempts.get(), tries);
+            assert!(
+                !lower::DEAD_LANES.get()
+                    && !lower::SAMPLER_JOINS.get()
+                    && !lower::SAMPLER_DATA_JOINS.get()
+                    && !lower::SAMPLER_SWAPS.get()
+                    && !lower::SAMPLER_SPILL_JOINS.get()
+                    && !lower::SAMPLER_WORDS_LOAD.get()
+            );
+            match r {
+                Ok(made) => assert!(made_by != 0 && made == shader),
+                Err(failure) => {
+                    assert_eq!(made_by, 0);
+                    assert_eq!(failure.error, refused(4, lower::SAMPLER_WORDS[0]));
+                    assert!(!failure.unmade_mask_join);
+                }
+            }
+        }
+    }
+
     #[test]
     fn direct_sampler_dword_data_read_refuses_before_shader_opt_and_lockstep_passes() {
         use crate::native::tests::{fspx, fspx_resource};
@@ -2636,6 +2774,7 @@ mod tests {
         let bytes_of = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let options = Options {
             wave32_host: true,
+            sampler_words: false,
             ..Default::default()
         };
 
@@ -2735,6 +2874,7 @@ mod tests {
         let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
         let options = Options {
             wave32_host: true,
+            sampler_words: false,
             ..Default::default()
         };
 
@@ -2798,17 +2938,20 @@ mod tests {
             crate::dxbc::build(&[(FourCC::ACCC, &part)])
         };
 
-        // Low half clean (s24 = 1), high half dead sampler dword 1 (s25): reading s28 succeeds.
+        // Low half clean (s24 = 1), high half dead sampler dword 1 (s25): reading s28 succeeds
+        // without triggering Retry 7 (`sampler_words == false`).
         let low_clean = translate_with(&build(24, 28), options);
-        assert!(low_clean.is_ok(), "clean low half must translate: {:?}", low_clean.err());
+        assert!(low_clean.as_ref().is_ok_and(|s| !s.sampler_words), "clean low half must translate: {:?}", low_clean.err());
 
-        // High half clean (s25 = 1), low half dead sampler dword 0 (s24): reading s29 succeeds.
+        // High half clean (s25 = 1), low half dead sampler dword 0 (s24): reading s29 succeeds
+        // without triggering Retry 7 (`sampler_words == false`).
         let high_clean = translate_with(&build(25, 29), options);
-        assert!(high_clean.is_ok(), "clean high half must translate: {:?}", high_clean.err());
+        assert!(high_clean.as_ref().is_ok_and(|s| !s.sampler_words), "clean high half must translate: {:?}", high_clean.err());
 
-        // Reading the still-tainted half (s29 when s25 held sampler dword 1) still fails fast.
+        // Reading the still-tainted half (s29 when s25 held sampler dword 1) still fails fast
+        // when `sampler_words == false`.
         lockstep::RETRY_CALLS.set(0);
-        let tainted_half = translate_with(&build(24, 29), options).err();
+        let tainted_half = translate_with(&build(24, 29), Options { sampler_words: false, ..options }).err();
         assert!(
             matches!(tainted_half, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[1]),
             "tainted high half must fail fast with dword 1: {tainted_half:?}"

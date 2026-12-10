@@ -262,6 +262,10 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// entry, see `NativeHost::view_addresses`), made the first time a shader reads them and kept
     /// current by every mirrored write after that.
     pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
+    /// The sampler words (the translator's root SRV `t3` of the memory space: four dwords an
+    /// entry, see `NativeHost::sampler_words`), made the first time a shader reads them and kept
+    /// current by every mirrored write after that.
+    pub sampler_words: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
     /// Successful mirrors, including the mappings/resource identities they resolved against.
     pub mirrored: std::cell::RefCell<MirrorStamps>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
@@ -794,8 +798,11 @@ pub struct Binding {
     /// The shader reads views' title addresses or texture sizes from their descriptors: the
     /// heap's view addresses (`t1` of the memory space) follow the page table, if any.
     pub view_addresses: bool,
+    /// The shader reads samplers' console words (`SQ_IMG_SAMP_WORD0..3`) as data: the sampler
+    /// heap's words (`t3` of the memory space) follow the view addresses, if any.
+    pub sampler_words: bool,
     /// The shader's 64-bit image atomics take lock words (`emit`, "Atomic locks"): a zeroed
-    /// buffer of `VIEW_WRITES_BYTES` (`u1` of the memory space) follows the view addresses.
+    /// buffer of `VIEW_WRITES_BYTES` (`u1` of the memory space) follows the sampler words.
     pub atomic_locks: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
@@ -864,6 +871,7 @@ impl Default for Binding {
             views: Vec::new(),
             memory: false,
             view_addresses: false,
+            sampler_words: false,
             atomic_locks: false,
             ps: None,
             root_views: false,
@@ -905,6 +913,7 @@ pub struct BindingMeta {
     pub dwords: usize,
     pub memory: bool,
     pub view_addresses: bool,
+    pub sampler_words: bool,
     pub atomic_locks: bool,
     pub root_views: bool,
     pub typed_buffers: bool,
@@ -947,6 +956,7 @@ impl Binding {
                     dwords: self.dwords,
                     memory: self.memory,
                     view_addresses: self.view_addresses,
+                    sampler_words: self.sampler_words,
                     atomic_locks: self.atomic_locks,
                     root_views: self.root_views,
                     typed_buffers: self.typed_buffers,
@@ -1171,6 +1181,7 @@ impl Binding {
                 .collect(),
             memory: shader.memory,
             view_addresses: shader.view_addresses,
+            sampler_words: shader.sampler_words,
             // The host translates without write marks: `view_marks` is the lock words.
             atomic_locks: shader.view_marks,
             ps: None,
@@ -1214,7 +1225,7 @@ impl Binding {
 
     /// The root signature the converter lays the argument buffer out by, in the order
     /// `NativeHost::translated_args` fills it: the user-data block, the views, the page table, the
-    /// view addresses.
+    /// view addresses, the sampler words, the atomic locks.
     /// `None` when the shader has no arguments (it takes its own signature, if it has one).
     pub fn layout(&self) -> Option<RootLayout> {
         use baremetal_shader::emit::{MEMORY_SPACE, ROOT_CBV_SPACE, USER_DATA_SPACE};
@@ -1243,6 +1254,12 @@ impl Binding {
         if self.view_addresses {
             params.push(RootParam::Srv {
                 register: 1,
+                space: MEMORY_SPACE,
+            });
+        }
+        if self.sampler_words {
+            params.push(RootParam::Srv {
+                register: baremetal_shader::emit::SAMPLER_WORDS_REG,
                 space: MEMORY_SPACE,
             });
         }

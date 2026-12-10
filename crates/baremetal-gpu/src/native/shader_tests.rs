@@ -41,6 +41,7 @@ fn host_shader(stage: HwStage, dxil: Vec<u8>) -> HostShader {
         memory: false,
         memory_writes: false,
         view_addresses: false,
+        sampler_words: false,
         heap: false,
         heap_writes: false,
         view_marks: false,

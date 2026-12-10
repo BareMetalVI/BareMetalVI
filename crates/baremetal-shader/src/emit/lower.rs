@@ -104,6 +104,8 @@ pub(crate) struct Lowered {
     /// Reads buffer views' addresses or texture views' sizes from
     /// descriptors (the view addresses).
     pub view_addresses: bool,
+    /// Reads sampler descriptors' console words as data (`t3` in [`MEMORY_SPACE`]).
+    pub sampler_words: bool,
     /// Takes descriptors from the resource heap itself (root type 5, not
     /// a table), and whether as unordered access views.
     pub heap: bool,
@@ -499,6 +501,12 @@ thread_local! {
     /// ([`Lower::sampler_edge`], `Lower::stale_spills`): only a proof that no lane reads it
     /// serves them (#126).
     pub(super) static SAMPLER_SPILL_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Set while `emit_retried` translates once more (Retry 7) a program whose earlier tries
+    /// still refused for a sampler's dword: [`Lower::view_addresses`] then loads sampler-heap
+    /// dwords from the host's companion raw buffer (`t3` in `MEMORY_SPACE`) at the clamped
+    /// sampler-heap index instead of marking them missing (#11).
+    pub(super) static SAMPLER_WORDS_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
     /// lockstep retry refused the program: each lane keeps the value of the edge it took.
@@ -2871,6 +2879,7 @@ impl<'a> Lower<'a> {
         let memory = self.s.memory.is_some();
         let memory_writes = self.s.memory_dirty.is_some();
         let view_addresses = self.s.view_addresses.is_some();
+        let sampler_words = self.s.sampler_words.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         let splits = self
             .split_inputs
@@ -2921,6 +2930,7 @@ impl<'a> Lower<'a> {
             memory,
             memory_writes,
             view_addresses,
+            sampler_words,
             heap: self.heap[0],
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
@@ -2993,7 +3003,8 @@ impl<'a> Lower<'a> {
                 || !self.wave_joins.is_empty()
                 || !self.data_joins.is_empty()
                 || self.s.pixel
-                || self.s.mesh.is_some())
+                || self.s.mesh.is_some()
+                || sampler_words)
             .then(|| self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
@@ -10539,6 +10550,26 @@ impl<'a> Lower<'a> {
             .ok_or("a descriptor read only as data")?;
         let root = self.x.native.layout.get(a.param).map(|p| p.root);
         if root == Some(RootType::SamplerHeap) {
+            if SAMPLER_WORDS_LOAD.get() {
+                let samplers = self.s.sampler_words_handle();
+                for k in 0..count {
+                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                        let index = self.heap_index(site, k as u8, true)?;
+                        let c = self.cur;
+                        let last = self.s.m.i32(super::HEAP_SAMPLERS - 1);
+                        let over = self.s.m.cmp(c, pred::IUGT, index, last);
+                        let index = self.s.m.select(c, over, last, index);
+                        let four = self.s.m.i32(4);
+                        let at = self.s.m.bin(c, Bin::Shl, index, four);
+                        let word = (a.offset / 4 + k) % 4;
+                        let off = self.s.m.i32(4 * word);
+                        let at = self.s.m.bin(c, Bin::Add, at, off);
+                        let val = self.raw_dword(samplers, at);
+                        self.vals.insert(v, Val::I32(val));
+                    }
+                }
+                return Ok(());
+            }
             // No table holds a sampler's console words: each dword is missing by name (#102).
             for k in 0..count {
                 if let Some(v) = inst.write(Reg::S(code + k as u8)) {
