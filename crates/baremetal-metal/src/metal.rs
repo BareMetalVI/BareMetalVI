@@ -323,7 +323,9 @@ impl Queue {
         }
     }
 }
-pub struct Fence(
+pub type Fence = std::sync::Arc<FenceEvents>;
+
+pub struct FenceEvents(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
     #[allow(dead_code)]
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -393,11 +395,11 @@ impl FenceState {
     }
 }
 
-impl Fence {
+impl FenceEvents {
     pub(crate) fn new(
         event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
         initial: u64,
-    ) -> Fence {
+    ) -> Self {
         event.setSignaledValue(initial);
         let mut epochs = std::collections::VecDeque::with_capacity(2);
         epochs.push_back(FenceEpoch {
@@ -407,7 +409,7 @@ impl Fence {
             last_target: initial,
             waiters: Vec::new(),
         });
-        Fence(
+        Self(
             event,
             std::sync::Mutex::new(FenceState {
                 epochs,
@@ -1142,6 +1144,47 @@ impl Compiler {
     }
 }
 
+/// The Metal device and creation settings shared with the title's handle registry.
+pub struct SyncDevice<D = Dev> {
+    dev: D,
+    ordered: bool,
+}
+
+impl Metal {
+    fn sync_device(&self) -> SyncDevice<&Dev> {
+        SyncDevice { dev: &self.dev, ordered: self.residency_sets && !self.pool_sets }
+    }
+
+    pub fn shared_sync_device(&self) -> SyncDevice {
+        let sync = self.sync_device();
+        SyncDevice { dev: sync.dev.clone(), ordered: sync.ordered }
+    }
+}
+
+impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
+    pub fn create_queue(&self) -> Result<Queue, String> {
+        // Default MTLCommandQueue allows 64 uncompleted command buffers; a single world frame
+        // submits ~70-90 CBs, so give each queue 256 slots to avoid driver-side ring stalls.
+        const QUEUE_MAX_COMMAND_BUFFERS: usize = 256;
+        let q = self
+            .dev.borrow()
+            .newCommandQueueWithMaxCommandBufferCount(QUEUE_MAX_COMMAND_BUFFERS)
+            .or_else(|| self.dev.borrow().newCommandQueue())
+            .ok_or("newCommandQueue failed")?;
+        queue_made();
+        let order = crate::gfx::track_event(self.dev.borrow().newSharedEvent().ok_or("newSharedEvent failed")?);
+        // With the heaps' sets alone the host orders the queue's work from the start; with the
+        // pool's set too, from when that set joins the queue (`make_resident`).
+        let ordered = self.ordered;
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
+    }
+
+    pub fn create_fence(&self, initial: u64) -> Result<Fence, String> {
+        let e = crate::gfx::track_event(self.dev.borrow().newSharedEvent().ok_or("newSharedEvent failed")?);
+        Ok(std::sync::Arc::new(FenceEvents::new(e, initial)))
+    }
+}
+
 impl ComputeBackend for Metal {
     type Queue = Queue;
     type Fence = Fence;
@@ -1150,25 +1193,11 @@ impl ComputeBackend for Metal {
     type Heap = crate::gfx::Heap;
 
     fn create_queue(&self) -> Result<Queue, String> {
-        // Default MTLCommandQueue allows 64 uncompleted command buffers; a single world frame
-        // submits ~70-90 CBs, so give each queue 256 slots to avoid driver-side ring stalls.
-        const QUEUE_MAX_COMMAND_BUFFERS: usize = 256;
-        let q = self
-            .dev
-            .newCommandQueueWithMaxCommandBufferCount(QUEUE_MAX_COMMAND_BUFFERS)
-            .or_else(|| self.dev.newCommandQueue())
-            .ok_or("newCommandQueue failed")?;
-        queue_made();
-        let order = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
-        // With the heaps' sets alone the host orders the queue's work from the start; with the
-        // pool's set too, from when that set joins the queue (`make_resident`).
-        let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
+        self.sync_device().create_queue()
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
-        let e = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
-        Ok(Fence::new(e, initial))
+        self.sync_device().create_fence(initial)
     }
 
     fn allocated_bytes(&self) -> u64 {
@@ -1471,7 +1500,28 @@ impl ComputeBackend for Metal {
         .map_err(|e| e.to_string())
     }
 
+    fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
+        let Some((event, raw)) = fence.encode_wait(value) else {
+            return true;
+        };
+        event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
+    }
+
     fn signal(&self, fence: &Fence, value: u64) {
+        self.sync_device().signal(fence, value);
+    }
+
+    fn completed(&self, fence: &Fence) -> u64 {
+        self.sync_device().completed(fence)
+    }
+
+    fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        self.sync_device().blocker(fence, value)
+    }
+}
+
+impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
+    pub fn signal(&self, fence: &Fence, value: u64) {
         let mut s = fence.1.lock().unwrap_or_else(|e| e.into_inner());
         s.gc_and_completed();
         let can_advance_in_place = s.epochs.len() == 1
@@ -1493,7 +1543,7 @@ impl ComputeBackend for Metal {
                 s.retire_active_waiters();
                 s.epochs.pop_back();
             }
-            if let Some(ev) = self.dev.newSharedEvent() {
+            if let Some(ev) = self.dev.borrow().newSharedEvent() {
                 let ev = crate::gfx::track_event(ev);
                 ev.setSignaledValue(value);
                 s.epochs.push_back(FenceEpoch {
@@ -1517,7 +1567,7 @@ impl ComputeBackend for Metal {
         });
     }
 
-    fn completed(&self, fence: &Fence) -> u64 {
+    pub fn completed(&self, fence: &Fence) -> u64 {
         if fence.2.load(Ordering::Acquire) {
             let raw = fence.0.signaledValue();
             if raw < (1 << 62) {
@@ -1531,14 +1581,7 @@ impl ComputeBackend for Metal {
             .gc_and_completed()
     }
 
-    fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
-        let Some((event, raw)) = fence.encode_wait(value) else {
-            return true;
-        };
-        event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
-    }
-
-    fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+    pub fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
         let Some((event, raw)) = fence.encode_wait(value) else {
             return Some(Box::new(|_| true));
         };

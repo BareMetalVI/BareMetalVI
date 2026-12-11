@@ -95,8 +95,8 @@ pub(crate) fn initial(this: This) -> u64 {
     fence(this).initial
 }
 
-/// Synchronises the title's copy of the fence with the native host's current value (called under
-/// the title lock, so CPU `Signal`s and GPU completions apply in order, including rewinds).
+/// Synchronises the title's copy of the fence with the native host's current value. Callers
+/// serialize the backend read and this write with CPU signals, including rewinds.
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_host(this: This, value: u64) {
     set_if(this, |now| now != value, value);
