@@ -165,6 +165,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DUMP_TITLE` | list | unset | value | diagnostic | `<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images (needs `BAREMETAL_TRACE_TARGETS`) |
 | `BAREMETAL_ENTRIES_PAGE_LIVE` | enum | 1 | value | experimental | 1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16) |
 | `BAREMETAL_FAST_HASH` | enum | 1 | value | experimental | 1 uses multiply hashing for hot GPU cache and residency lookup keys (#537, expires 2026-12-16) |
+| `BAREMETAL_FENCE_OFFLOCK` | bool | off | only 1 | experimental | Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31) |
 | `BAREMETAL_FOLLOW_CHANGED` | bool | on | unless 0 | kill switch | 0 re-tests every heap view over title memory, not only views over ranges the pool table changed |
 | `BAREMETAL_FOLLOW_POOL_VIEWS` | bool | on | unless 0 | kill switch | 0 stops following heap buffer views of a pool run when the title maps other pool pages under them |
 | `BAREMETAL_GD_DIRECT` | bool | on | unless 0 | kill switch | 0: read-only buffer views go through record_with_guest instead of the lock-free direct guest path (#148) |

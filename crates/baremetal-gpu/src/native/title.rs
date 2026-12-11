@@ -764,6 +764,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) shared_by_view: HashMap<usize, usize>,
     #[cfg(target_os = "macos")]
     pub(super) upload_in_flight: bool,
+    pub(super) handles: super::fence_access::Factories<B>,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     /// Host-only fence used by `signal_internal` / `poll_internal`: not a title COM fence, so
@@ -921,6 +922,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
+            handles: Default::default(),
             queues: Default::default(),
             fences: Default::default(),
             #[cfg(target_os = "macos")]
@@ -945,7 +947,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(q) = self.queues.get(&key) {
             return Ok(q.clone());
         }
-        let q = Rc::new(self.host.backend.create_queue()?);
+        let q = Rc::new((self.handles.queue)(&self.host.backend, key)?);
         self.queues.insert(key, q.clone());
         Ok(q)
     }
@@ -957,7 +959,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         // At the value a CPU Signal gave it while it could not be made (#486).
         let at = self.unmade.cpu.get(&key).copied().unwrap_or(initial);
-        let f = Rc::new(self.host.backend.create_fence(at)?);
+        let f = Rc::new((self.handles.fence)(&self.host.backend, key, at)?);
         self.unmade.cpu.remove(&key);
         self.fences.insert(key, f.clone());
         Ok(f)
@@ -965,6 +967,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The title released fence `key`.
     pub fn forget_fence(&mut self, key: usize) {
+        (self.handles.pause)();
         if !self.unmade.signals.is_empty() || !self.unmade.waits.is_empty() {
             // Held items take the fence if it was made since (without asking the backend), and
             // what is left moves to a ghost key.
@@ -1037,6 +1040,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Every title fence with a backend fence and the value it has completed: what the title's own
     /// copy of the value (read from memory) is raised to.
     pub fn completed(&mut self) -> Vec<(usize, u64)> {
+        (self.handles.pause)();
         let values: Vec<(usize, u64)> = self
             .fences
             .iter()
@@ -1055,6 +1059,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::copy_back`], counted on the frame line: `copy_back` (time), `copy_back_bytes` (#2).
     fn copy_back_counted(&mut self) {
+        (self.handles.pause)();
         #[cfg(target_os = "macos")]
         let (_timer, bytes) = (Timer::new(Metric::CopyBack), self.stats.copied_back_bytes);
         self.copy_back();
@@ -1067,6 +1072,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Fence `key`'s completed value (made with `initial` if it has no backend fence yet).
     pub fn fence_value(&mut self, key: usize, initial: u64) -> u64 {
+        (self.handles.pause)();
         let value = match self.fence(key, initial) {
             Ok(f) => self.host.backend.completed(&f),
             Err(_) => self.unmade.cpu.get(&key).copied().unwrap_or(initial),
@@ -1078,6 +1084,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
     pub fn signal_cpu(&mut self, key: usize, initial: u64, value: u64) {
+        (self.handles.pause)();
         match self.fence(key, initial) {
             Ok(f) => {
                 self.host.backend.signal(&f, value);
@@ -1132,6 +1139,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        (self.handles.pause)();
         let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
             self.stats.segments += 1;
@@ -1166,6 +1174,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
     /// until submission succeeds, including when no earlier work is held.
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
+        (self.handles.pause)();
         let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
         if value > r.0 {
             *r = (value, std::time::Instant::now());
@@ -1196,6 +1205,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `self.fences` (so [`Self::completed`] never reports a non-COM pointer to `sync_host`).
     #[cfg(target_os = "macos")]
     pub(crate) fn signal_internal(&mut self, queue: usize, value: u64) -> Result<(), String> {
+        (self.handles.pause)();
         let q = self.queue(queue)?;
         let f = match &self.internal_fence {
             Some(f) => f.clone(),
@@ -1226,6 +1236,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Queue waits remain on the CPU unless the backend supports error-safe event waits and a
     /// bounded committed producer can safely satisfy them on the GPU (evaluated in [`Self::pump`]).
     pub fn wait_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
+        (self.handles.pause)();
         // A fence the backend cannot make now is at its initial value: the wait is held as usual
         // and its fence made at a later pump (#486).
         let made = self.fence(fence, initial);
@@ -1314,6 +1325,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn publish_fence_access(&self) {
+        super::fence_access::publish(|state| {
+            state.pump_needed = self.holds() || self.host.holds_fills();
+            state.copy_back = self.back.has_pending();
+            state.unmade = !self.unmade.cpu.is_empty()
+                || !self.unmade.waits.is_empty() || !self.unmade.signals.is_empty();
+            let lower = self.lower.borrow();
+            state.lower.clear();
+            state.lower.extend(self.fences.iter().filter_map(|(&key, f)| {
+                (lower.committed_signals.contains_key(&(Rc::as_ptr(f) as usize))
+                    || lower.pending_gpu_waits.values().flatten().any(|(wait, _)| Rc::ptr_eq(f, wait)))
+                .then_some(key)
+            }));
+        });
+    }
+
     /// A conservative O(1) summary published before releasing TITLE. GPU completion can
     /// discharge these obligations but cannot create one; every producer holds TITLE.
     #[cfg(target_os = "macos")]
@@ -1347,6 +1375,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
+        if !self.held.is_empty() || self.host.holds_fills() {
+            (self.handles.pause)();
+        }
         self.host.pay_held_fills();
         if self.held.is_empty() {
             if !self.prepared_held.is_empty() {
@@ -1367,6 +1398,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let Title {
             host,
+            handles,
             queues,
             waiting,
             lower,
@@ -1744,7 +1776,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // when the work came, is made now: dropped, the work lost its value writes (#532).
             let q = match queues.get(&queue) {
                 Some(q) => q.clone(),
-                None => match host.backend.create_queue() {
+                None => match (handles.queue)(&host.backend, queue) {
                     Ok(q) => queues.entry(queue).or_insert(Rc::new(q)).clone(),
                     Err(e) => {
                         // Never reaches the GPU: paid on the CPU, as a submission that never
@@ -2310,6 +2342,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        (self.handles.pause)();
         self.pump();
         if self.surface.is_none() {
             return Ok(false);
