@@ -192,26 +192,19 @@ impl Metal {
     /// Coordinator / worker parallel multi-CB encoding path for multi-pass submissions (`W3-02`).
     /// Returns `None` when the submission should use the serial path.
     ///
-    /// Requires `queue.1.get()` (`set_on_queue` / ordered queue) so `queue.3` stays consistent with
-    /// the serial path (`gfx.rs` only signals `queue.2` when `ordered == true`), and requires
-    /// `guest.is_empty()` so guest-bearing submissions stay on one CB with `fuse_guest` instead of
-    /// doubling CB count and residency-set kernel scheduling overhead (`kernel` 168 -> 4268 ms).
+    /// Requires an ordered queue for the chunk event chain. Guest work can split by opt-in
+    /// when there are enough draws and dispatches to amortize the extra command buffers.
     pub(super) fn try_submit_passes_parallel(
         &self,
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         guest: &mut Vec<guest::Pending>,
         per: usize,
+        allow_guest: bool,
     ) -> Option<Result<(), SubmitFailure>> {
-        let max_workers = parallel_max_workers(
-            work.passes.len(),
-            per,
-            self.passes_per_buffer.is_some(),
-        );
-        if max_workers < 2
+        if (!guest.is_empty() && !allow_guest)
             || !self.residency_sets
             || !queue.1.get()
-            || !guest.is_empty()
             || self.trace_fails
             || self.pass_timing.is_some()
             || self.gate_stats.is_some()
@@ -226,6 +219,25 @@ impl Metal {
         #[cfg(test)]
         if REFUSE_BLITS.with(|r| r.get() != 0) {
             return None;
+        }
+        let max_workers =
+            parallel_max_workers(work.passes.len(), per, self.passes_per_buffer.is_some());
+        if max_workers < 2 {
+            return None;
+        }
+        if !guest.is_empty() {
+            let encode_weight: usize = work
+                .passes
+                .iter()
+                .map(|p| match p {
+                    Pass::Compute(d) => d.len(),
+                    Pass::Render(rp) => rp.draws.len(),
+                    _ => 0,
+                })
+                .sum();
+            if encode_weight < 128 {
+                return None;
+            }
         }
         let weights: Vec<usize> = work
             .passes
@@ -245,7 +257,20 @@ impl Metal {
         Some(self.submit_passes_parallel_chunks(queue, work, guest, &chunks))
     }
 
-    pub(crate) fn submit_passes_parallel_chunks(
+    #[cfg(test)]
+    pub(crate) fn try_submit_guest_parallel_for_test(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+    ) -> Option<Result<(), SubmitFailure>> {
+        let mut guest = self.guest.pending.take();
+        assert!(!guest.is_empty());
+        let result = self.try_submit_passes_parallel(queue, work, &mut guest, 0, true);
+        self.guest.pending.replace(guest);
+        result
+    }
+
+    fn submit_passes_parallel_chunks(
         &self,
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
@@ -283,8 +308,8 @@ impl Metal {
             }
         }
 
-        // 3. Serial Coordinator: allocate all CBs before touching queue state, enqueue them
-        //    in strict FIFO order, attach residency sets, and pre-assign monotonic event tickets.
+        // 3. Serial Coordinator: allocate all CBs, attach residency sets, and finish any
+        //    fallible guest encoding before enqueuing the CBs and reserving event tickets.
         let mut cbs = Vec::with_capacity(num_chunks);
         for _ in 0..num_chunks {
             let cb = self
@@ -299,23 +324,11 @@ impl Metal {
                 initial_waits.push(pair);
             }
         }
-        let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
-            Vec::with_capacity(work.signals.len());
-        let mut signal_error: Option<String> = None;
-        for (f, v) in work.signals {
-            match f.encode_signal(&self.dev, *v) {
-                Ok(pairs) => final_signals.extend(pairs),
-                Err(e) => {
-                    signal_error.get_or_insert_with(|| e.to_string());
-                }
-            }
-        }
         let base_seq = queue.3.get();
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
         for cb in &cbs {
-            cb.enqueue();
             for set in &sets {
                 cb.useResidencySet(set);
             }
@@ -335,12 +348,28 @@ impl Metal {
             }
             let guest_order =
                 set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
+            // Carry the guest encoder's fence into the worker in place of the serial
+            // fused compute encoder's buffer barrier.
             self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
                 .map_err(SubmitFailure::uncommitted)?;
             chunk0_pre_fence = guest_order
-                .and_then(Order::take_single_fence)
+                .and_then(Order::take_guest_fence)
                 .map(crate::encode_parallel::SendObj);
             chunk0_waits_encoded = true;
+        }
+        let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+            Vec::with_capacity(work.signals.len());
+        let mut signal_error: Option<String> = None;
+        for (f, v) in work.signals {
+            match f.encode_signal(&self.dev, *v) {
+                Ok(pairs) => final_signals.extend(pairs),
+                Err(e) => {
+                    signal_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        for cb in &cbs {
+            cb.enqueue();
         }
         queue.3.set(base_seq + num_chunks as u64);
 
