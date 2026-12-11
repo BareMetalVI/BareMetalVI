@@ -1,5 +1,5 @@
 //! Ordered table mirrors with heap state borrowed across consecutive quick entries.
-use super::mirror_cache::{HeapWriteSink as _, PrepMode};
+use super::mirror_cache::PrepMode;
 use super::*;
 
 type Classified = (usize, [u8; 12], Quick);
@@ -30,6 +30,11 @@ impl Switch {
             mode,
             differences: Cell::new(0),
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_off(&self) -> bool {
+        self.mode == PrepMode::Off
     }
 
     pub(super) fn mode(&self, descriptor_trace: bool) -> PrepMode {
@@ -75,6 +80,37 @@ impl TypedPromote {
     }
 }
 
+struct LazyWriter<'a, B: DescriptorBackend> {
+    backend: &'a B,
+    heap: &'a B::Heap,
+    writer: Option<B::HeapWriter<'a>>,
+}
+
+impl<'a, B: DescriptorBackend> LazyWriter<'a, B> {
+    #[inline]
+    fn get(&mut self) -> &mut B::HeapWriter<'a> {
+        self.writer
+            .get_or_insert_with(|| self.backend.begin_heap_writes(self.heap))
+    }
+}
+
+impl<B: DescriptorBackend> mirror_cache::HeapWriteSink<B> for LazyWriter<'_, B> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor) {
+        self.get().write_descriptor(index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32) {
+        self.get().write_buffer_words(index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32) {
+        self.get().write_buffer(index, buffer, ptr, size);
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn run_quick(
         &self,
@@ -89,7 +125,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && !matches!(kind, Quick::General) {
-                let n = self.quick_run_prefix(heap, entries, cached_hits, views, deps, promote_typed, fast);
+                let n = match fast {
+                    PrepMode::Off => self.quick_run_prefix::<0, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        self.backend.begin_heap_writes(&heap.heap),
+                    ),
+                    PrepMode::On => self.quick_run_prefix::<1, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        LazyWriter {
+                            backend: &self.backend,
+                            heap: &heap.heap,
+                            writer: None,
+                        },
+                    ),
+                    PrepMode::Verify => self.quick_run_prefix::<2, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        self.backend.begin_heap_writes(&heap.heap),
+                    ),
+                };
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -113,7 +181,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         None
     }
 
-    fn quick_run_prefix(
+    fn quick_run_prefix<const FAST: u8, W: mirror_cache::HeapWriteSink<B>>(
         &self,
         heap: &NativeHeap<B>,
         entries: &[Classified],
@@ -121,7 +189,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         (memory, epoch): (u64, u64),
         promote_typed: TypedPromote,
-        fast: PrepMode,
+        mut writer: W,
     ) -> usize {
         struct AuxViews<'a> {
             spanned: std::cell::RefMut<'a, super::super::list::SpannedEntries>,
@@ -231,8 +299,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cache = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let pool_chunks = self.pool_chunks.borrow_buffers();
-        let begin_writes = || self.backend.begin_heap_writes(&heap.heap);
-        let mut writer = (fast != PrepMode::On).then(begin_writes);
         let freed_views = crate::descriptor::freed_views();
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
@@ -241,7 +307,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let mut local_mirror_cached = 0u64;
         for &(index, record, kind) in entries {
-            let verify_foreign = matches!(kind, Quick::VerifyForeign);
+            let verify_foreign = FAST == 2 && matches!(kind, Quick::VerifyForeign);
             let kind = if verify_foreign {
                 Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
             } else {
@@ -259,7 +325,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
-                    let writer = writer.get_or_insert_with(begin_writes);
                     let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
                         writer.write_descriptor(index, entry);
                         self.typed_views
@@ -374,7 +439,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         title.remove(&index);
                     }
                     // Raw backend writes only touch the backend heap.
-                    let writer = writer.get_or_insert_with(begin_writes);
                     if let Some(words) = buffer.words {
                         writer.write_buffer_words(index, &buffer.buf, words, size);
                     } else {
@@ -404,7 +468,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         addresses.as_deref(),
                         strides.as_deref(),
                     );
-                    let before = verify_foreign.then(snapshot);
+                    let before = (FAST == 2 && verify_foreign).then(snapshot);
                     let previous = mirrored.remove(&index);
                     let prev_pending = if record != [0; 12]
                         && super::is_freelist_slot(&record, heap.count)
@@ -430,7 +494,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !already_zeroed {
                         tables(index, kind);
                     }
-                    if let Some(before) = before
+                    if FAST == 2
+                        && let Some(before) = before
                         && (!already_zeroed || removed_views || before != snapshot()
                             || mirrored.contains_key(&index)
                             || pending.get(&index) != Some(&(record, memory, epoch)))
