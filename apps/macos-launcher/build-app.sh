@@ -25,8 +25,24 @@ swift build -c release --arch arm64
 bin=$(swift build -c release --arch arm64 --show-bin-path)/BareMetalLauncher
 app="$out/BareMetalVI Launcher.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/BareMetalLauncher"
+# The app icon is best effort: an actool too old for Icon Composer's .icon format leaves the
+# launcher without it rather than failing the build.
+icon_ok=0
+if [[ -d "$here/baremetal.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  # shellcheck source=../../tools/macos/native-binary.sh
+  source "$here/../../tools/macos/native-binary.sh"
+  icon_log=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-log.XXXXXX")
+  if compile_baremetal_icon "$here/baremetal.icon" "$app/Contents/Resources" >"$icon_log" 2>&1 &&
+    [[ -f "$app/Contents/Resources/Assets.car" ]]; then
+    icon_ok=1
+  else
+    echo "Could not compile the app icon; building without it. actool said:" >&2
+    sed 's/^/  /' "$icon_log" >&2
+  fi
+  rm -f "$icon_log"
+fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -57,5 +73,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+if (( icon_ok )); then
+  /usr/bin/plutil -insert CFBundleIconFile -string baremetal "$app/Contents/Info.plist"
+  /usr/bin/plutil -insert CFBundleIconName -string baremetal "$app/Contents/Info.plist"
+fi
 /usr/bin/codesign --force --sign - "$app" >/dev/null 2>&1
 echo "Built $app"

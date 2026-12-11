@@ -65,6 +65,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("crates/baremetal-shader/src/emit/lower.rs", "hand-written translator source, over the size limit"),
     ("tools/swizzle/gen_xor_tables.py", "script that generates the swizzle tables"),
     ("tools/swizzle/xor_reference.py", "reference model for the swizzle tests"),
+    (
+        "apps/macos-launcher/baremetal.icon/Assets/baremetal.png",
+        "original BareMetalVI app icon artwork (anvil + hammer + VI)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

@@ -39,6 +39,60 @@ final class QuickTests: XCTestCase {
             """#.utf8))
         XCTAssertEqual(run.commit, "abc1234")
     }
+
+    @MainActor
+    func testPinnedSwitchesPersistAndDoNotChangePreset() throws {
+        let older = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"presetID":"play"}"#.utf8))
+        XCTAssertEqual(older.pinnedSwitches, [])
+        let doubled = try JSONDecoder().decode(SettingsData.self, from: Data(
+            #"{"pinnedSwitches":["BAREMETAL_FAST_HASH","BAREMETAL_GD_DIRECT","BAREMETAL_FAST_HASH"]}"#.utf8))
+        XCTAssertEqual(doubled.pinnedSwitches, ["BAREMETAL_FAST_HASH", "BAREMETAL_GD_DIRECT"])
+
+        let store = SettingsStore(persisting: false)
+        XCTAssertEqual(store.data.presetID, "play")
+
+        store.pinSwitch("BAREMETAL_ARGS_MEMO")
+        store.pinSwitch("BAREMETAL_ARGS_MEMO")
+        XCTAssertEqual(store.data.pinnedSwitches, ["BAREMETAL_ARGS_MEMO"])
+        XCTAssertTrue(store.isSwitchPinned("BAREMETAL_ARGS_MEMO"))
+        XCTAssertEqual(store.data.presetID, "play")
+        XCTAssertNil(store.data.launchSwitches["BAREMETAL_ARGS_MEMO"])
+
+        let encoded = try JSONEncoder().encode(store.data)
+        let decoded = try JSONDecoder().decode(SettingsData.self, from: encoded)
+        XCTAssertEqual(decoded.pinnedSwitches, ["BAREMETAL_ARGS_MEMO"])
+
+        store.togglePinSwitch("BAREMETAL_ARGS_MEMO")
+        XCTAssertEqual(store.data.pinnedSwitches, [])
+        XCTAssertFalse(store.isSwitchPinned("BAREMETAL_ARGS_MEMO"))
+
+        store.pinSwitch("BAREMETAL_ENCODE_DEDUP")
+        store.unpinSwitch("BAREMETAL_ENCODE_DEDUP")
+        XCTAssertEqual(store.data.pinnedSwitches, [])
+    }
+
+    func testShowQuickSettingsDefaultsFalseAndDecodesFromPreset() throws {
+        let minimal = try JSONDecoder().decode(
+            LauncherPreset.self,
+            from: Data(#"{"id":"x","name":"X"}"#.utf8)
+        )
+        XCTAssertFalse(minimal.showQuickSettings)
+
+        let explicit = try JSONDecoder().decode(
+            LauncherPreset.self,
+            from: Data(#"{"id":"y","name":"Y","showQuickSettings":true}"#.utf8)
+        )
+        XCTAssertTrue(explicit.showQuickSettings)
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let shipped = LauncherPreset.shipped(repository: repoRoot)
+        let debugPreset = try XCTUnwrap(shipped.first { $0.id == "debug" })
+        let playPreset = try XCTUnwrap(shipped.first { $0.id == "play" })
+        XCTAssertTrue(debugPreset.showQuickSettings)
+        XCTAssertFalse(playPreset.showQuickSettings)
+    }
 }
 
 final class ConsoleModelTests: XCTestCase {

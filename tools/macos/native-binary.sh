@@ -157,6 +157,58 @@ launcher_resolve_icon() (
   printf '%s\n' "$cache"
 )
 
+compile_baremetal_icon() (
+  local icon_src="$1" out_dir="$2" partial_plist="${3:-}"
+  local tmp_plist=""
+  if [[ -z "$partial_plist" ]]; then
+    tmp_plist=$(mktemp "${TMPDIR:-/tmp}/baremetal-icon-plist.XXXXXX") || return 1
+    trap 'rm -f "$tmp_plist"' EXIT
+    partial_plist="$tmp_plist"
+  fi
+  xcrun actool "$icon_src" \
+    --compile "$out_dir" \
+    --output-format human-readable-text --errors \
+    --output-partial-info-plist "$partial_plist" \
+    --app-icon baremetal --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en --target-device mac \
+    --minimum-deployment-target 14.0 --platform macosx
+)
+
+launcher_compile_default_icon() (
+  local bin="$1" root icon_src cache stamp fingerprint scratch actool failed attempt
+  root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || return 1
+  icon_src="$root/apps/macos-launcher/baremetal.icon"
+  [[ -d "$icon_src" ]] || return 1
+  actool=$(xcrun --find actool 2>/dev/null) || return 1
+  cache="${bin}.default-icon"
+  stamp="$cache/sha256"
+  failed="$cache/failed"
+  # NUL-separated and relative, so spaces in the checkout path neither split names nor
+  # change the fingerprint.
+  fingerprint=$(cd "$icon_src" && find . -type f -print0 | LC_ALL=C sort -z |
+    xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}') || return 1
+  [[ -n "$fingerprint" ]] || return 1
+  # An actool that cannot compile this icon is not asked again until the icon or actool changes.
+  attempt="$fingerprint $(/usr/bin/stat -f %m "$actool" 2>/dev/null)"
+  [[ -f "$failed" && "$(cat "$failed" 2>/dev/null)" == "$attempt" ]] && return 1
+  if [[ ! -f "$cache/Assets.car" || ! -f "$cache/baremetal.icns" || ! -f "$stamp" || "$(cat "$stamp" 2>/dev/null)" != "$fingerprint" ]]; then
+    scratch=$(mktemp -d "$(dirname "$bin")/.default-icon.XXXXXX") || return 1
+    trap 'rm -rf "$scratch"' EXIT
+    compile_baremetal_icon "$icon_src" "$scratch" "$scratch/partial.plist" >/dev/null 2>&1 &&
+      [[ -f "$scratch/Assets.car" && -f "$scratch/baremetal.icns" ]] &&
+      mkdir -p "$cache" &&
+      mv -f "$scratch/Assets.car" "$cache/Assets.car" &&
+      mv -f "$scratch/baremetal.icns" "$cache/baremetal.icns" &&
+      printf '%s\n' "$fingerprint" > "$stamp" &&
+      rm -f "$failed" || {
+      mkdir -p "$cache" && printf '%s\n' "$attempt" > "$failed"
+      return 1
+    }
+  fi
+  printf '%s\n' "$cache"
+)
+
 # Serialize writes to a bundle across setup, launches, and the Settings panel.
 stage_native_bundle() {
   local script="${BASH_SOURCE[0]}"
@@ -180,6 +232,8 @@ stage_native_bundle_locked() {
   local app_bin="$macos/baremetal"
   local plist="$contents/Info.plist"
   local icon="$contents/Resources/AppIcon.icns"
+  local default_car="$contents/Resources/Assets.car"
+  local default_icns="$contents/Resources/baremetal.icns"
   local source_icon="${BAREMETAL_APP_ICON-$(launcher_settings_dir)/AppIcon.icns}"
   local stamp="${bundle}.sha256"
   local src_hash
@@ -251,11 +305,34 @@ PLIST
     fi
   fi
   if [[ -n "$source_icon" ]]; then
+    if [[ -e "$default_car" || -e "$default_icns" ]]; then
+      rm -f "$stamp" "$default_car" "$default_icns" || return 1
+      changed=1
+    fi
     /usr/bin/plutil -insert CFBundleIconFile -string AppIcon.icns "$plist.tmp" || return 1
-  elif [[ -e "$icon" ]]; then
-    rm -f "$stamp" || return 1
-    rm -f "$icon" || return 1
-    changed=1
+  else
+    if [[ -e "$icon" ]]; then
+      rm -f "$stamp" "$icon" || return 1
+      changed=1
+    fi
+    local default_dir=""
+    if [[ -z "${BAREMETAL_APP_ICON+x}" ]] && default_dir=$(launcher_compile_default_icon "$bin"); then
+      mkdir -p "$contents/Resources" || return 1
+      if ! cmp -s "$default_dir/Assets.car" "$default_car" || ! cmp -s "$default_dir/baremetal.icns" "$default_icns"; then
+        rm -f "$stamp" || return 1
+        cp -X "$default_dir/Assets.car" "$default_car.tmp" && mv -f "$default_car.tmp" "$default_car" &&
+          cp -X "$default_dir/baremetal.icns" "$default_icns.tmp" && mv -f "$default_icns.tmp" "$default_icns" || {
+          rm -f "$default_car.tmp" "$default_icns.tmp"
+          return 1
+        }
+        changed=1
+      fi
+      /usr/bin/plutil -insert CFBundleIconFile -string baremetal "$plist.tmp" || return 1
+      /usr/bin/plutil -insert CFBundleIconName -string baremetal "$plist.tmp" || return 1
+    elif [[ -e "$default_car" || -e "$default_icns" ]]; then
+      rm -f "$stamp" "$default_car" "$default_icns" || return 1
+      changed=1
+    fi
   fi
   if [[ ! -f "$plist" ]] || ! cmp -s "$plist.tmp" "$plist"; then
     rm -f "$stamp" || return 1

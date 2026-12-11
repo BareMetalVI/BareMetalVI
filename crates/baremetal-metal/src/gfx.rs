@@ -22,6 +22,7 @@ pub(crate) mod frame_pace;
 pub(crate) use frame_pace::current_in_flight;
 pub use frame_pace::{
     FRAME_BOUNDARY_PACE_TIMEOUT, FRAME_BOUNDARY_TARGET_FLIGHTS, PARALLEL_SPLIT_MAX_FLIGHTS,
+    PRE_COMMIT_HIGH_WATER,
     pace_frame_flights, pace_submit_flights,
 };
 pub(crate) mod guest;

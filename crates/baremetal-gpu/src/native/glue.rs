@@ -3708,9 +3708,29 @@ fn present_now(queue: usize, keys: &[usize]) {
     super::ab::present(presented, &SUBMIT_ORDER);
     super::present_dump::presented(queue, keys);
     baremetal_metal::gfx::pace_frame_flights(
-        baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS,
+        frame_pace_target(),
         baremetal_metal::gfx::FRAME_BOUNDARY_PACE_TIMEOUT,
     );
+}
+
+/// `BAREMETAL_FRAME_PACE_TARGET`, read once: the in-flight command buffers a present waits down to.
+fn frame_pace_target() -> u64 {
+    static TARGET: OnceLock<u64> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let default = baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS;
+        let Ok(raw) = baremetal_core::switches::FRAME_PACE_TARGET.var() else { return default };
+        // Above the pre-commit high water the boundary wait would never run.
+        match raw.trim().parse::<u64>() {
+            Ok(n) if n <= baremetal_metal::gfx::PRE_COMMIT_HIGH_WATER => {
+                tracing::info!(target_flights = n, "frame boundary pacing (BAREMETAL_FRAME_PACE_TARGET)");
+                n
+            }
+            _ => {
+                tracing::warn!(raw, default, "BAREMETAL_FRAME_PACE_TARGET is not 0..=42: keeping the default");
+                default
+            }
+        }
+    })
 }
 
 /// Nanoseconds since the first present, at the last present.

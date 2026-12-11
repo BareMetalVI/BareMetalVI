@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::frame_time::{Metric, Timer};
+
 /// Target in-flight CB ceiling at a frame boundary before starting the next frame's submissions.
 /// Leaves ~40 CBs of headroom for the upcoming frame (~24–32 CBs) to stay strictly below
 /// `MAX_GLOBAL_GPU_WAIT_FLIGHTS` (48) and Apple AGX's ~48–56 CB scheduling cliff.
@@ -131,6 +133,9 @@ pub(crate) fn current_in_flight() -> u64 {
 
 /// Frame-boundary pace hook called from `present_now` outside `TITLE.lock()`.
 pub fn pace_frame_flights(target: u64, timeout: Duration) {
+    // Counts only the presents that wait: `pace` returns at once at or below `target`.
+    let _wait = (current_in_flight() > target)
+        .then(|| Timer::counted(Metric::PaceFrame, Metric::PaceFrameWaits));
     GLOBAL_FRAME_PACER.pace(target, timeout);
 }
 
@@ -139,6 +144,8 @@ pub fn pace_frame_flights(target: u64, timeout: Duration) {
 /// (38) whenever global flights approach AGX's ~48-CB scheduling cliff, without ever holding
 /// `TITLE.lock()` during a slow-frame wait and covering parallel chunk commits via `FLIGHTS`.
 pub fn pace_submit_flights() {
+    let _wait = (current_in_flight() >= PRE_COMMIT_HIGH_WATER)
+        .then(|| Timer::counted(Metric::PaceSubmit, Metric::PaceSubmitWaits));
     GLOBAL_FRAME_PACER.pace_if_above(PRE_COMMIT_HIGH_WATER, PRE_COMMIT_TARGET, PRE_COMMIT_TIMEOUT);
 }
 

@@ -168,6 +168,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FENCE_OFFLOCK` | bool | off | only 1 | experimental | Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31) |
 | `BAREMETAL_FOLLOW_CHANGED` | bool | on | unless 0 | kill switch | 0 re-tests every heap view over title memory, not only views over ranges the pool table changed |
 | `BAREMETAL_FOLLOW_POOL_VIEWS` | bool | on | unless 0 | kill switch | 0 stops following heap buffer views of a pool run when the title maps other pool pages under them |
+| `BAREMETAL_FRAME_PACE_TARGET` | int | 8 | value | experimental | In-flight command buffers a present waits down to before the next frame, 0..=42 (#1023, expires 2026-12-24) |
 | `BAREMETAL_GD_DIRECT` | bool | on | unless 0 | kill switch | 0: read-only buffer views go through record_with_guest instead of the lock-free direct guest path (#148) |
 | `BAREMETAL_GFX_PAGE_TABLE` | bool | on | unless 0 | kill switch | 0 refuses described graphics pipelines whose shaders read title memory at computed addresses |
 | `BAREMETAL_GUEST_DESCRIPTORS` | enum | 1 | value | stable | 1: buffer views carry their console descriptor in the heap slot; 0: CPU mirror only; verify: compare both (#46, #173) |
