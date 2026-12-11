@@ -220,7 +220,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |
-| `BAREMETAL_REMIRROR_FAST` | enum | off | value | experimental | 1 reuses foreign descriptor clears and defers setup for empty mirror batches. verify compares foreign reuse with legacy (#1073, expires 14 days after merge) |
+| `BAREMETAL_REMIRROR_FAST` | enum | off | value | experimental | 1 reuses foreign descriptor clears and defers empty mirror setup; verify checks it against legacy (expires 2026-12-25) |
 | `BAREMETAL_COMPUTE_COMPILE_OFFLOCK` | bool | on | unless 0 | kill switch | 0: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs under the title and list locks again (#1) |
 | `BAREMETAL_RENDER_COMPILE_OFFLOCK` | bool | on | unless 0 | kill switch | 0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again |
 | `BAREMETAL_RESOURCE_REGISTRY` | enum | 1 | value | experimental | 1 checks live resources in a sharded registry instead of safe_read; verify compares (#1, expires 2026-12-17) |
