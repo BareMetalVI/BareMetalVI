@@ -336,8 +336,8 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MSC_TARGET` | enum | off | value | experimental | 1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15) |
 | `BAREMETAL_MSC_UNALIGNED_TYPED` | bool | on | unless 0 | kill switch | 0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path) |
 | `BAREMETAL_NO_PIPELINE_ARCHIVE` | bool | off | number | kill switch | Turns off the on-disk Metal binary pipeline archive; the plain library cache still works |
-| `BAREMETAL_PARALLEL_ENCODE_GUEST` | bool | off | only 1 | experimental | Splits ordered Metal submissions with guest descriptors when they have at least 4 passes and 128 draws plus dispatches (W3-02, expires 14 days after merge) |
-| `BAREMETAL_PARALLEL_RENDER_MIN_DRAWS` | int | 256 | value | experimental | Minimum draws for parallel render encoding within one pass; positive values below 16 use 16, invalid or zero values use 256 (W3-02, expires 14 days after merge) |
+| `BAREMETAL_PARALLEL_ENCODE_GUEST` | bool | off | only 1 | experimental | Splits guest-descriptor submissions over command buffers at 4+ passes and 128+ draws (W3-02, expires 2026-12-25) |
+| `BAREMETAL_PARALLEL_RENDER_MIN_DRAWS` | int | 256 | value | experimental | Draws in one pass before parallel render encoding; under 16 uses 16, 0 or bad uses 256 (W3-02, expires 2026-12-25) |
 | `BAREMETAL_PASSES_PER_BUFFER` | int | 0 | value | experimental | Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0 |
 | `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |
 | `BAREMETAL_PRESENT_INTERPOLATION` | enum | off | value | experimental | check: encode a MetalFX in-between frame per present, log counts; on: also show it (#153, expires 14 days after merge) |

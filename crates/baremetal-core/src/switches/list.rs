@@ -590,9 +590,9 @@ super::switches! {
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
         "Turns off the on-disk Metal binary pipeline archive; the plain library cache still works";
     PARALLEL_ENCODE_GUEST: Bool = "off", Metal, Experimental, OnlyOne,
-        "Splits ordered Metal submissions with guest descriptors when they have at least 4 passes and 128 draws plus dispatches (W3-02, expires 14 days after merge)";
+        "Splits guest-descriptor submissions over command buffers at 4+ passes and 128+ draws (W3-02, expires 2026-12-25)";
     PARALLEL_RENDER_MIN_DRAWS: Int = "256", Metal, Experimental, Value,
-        "Minimum draws for parallel render encoding within one pass; positive values below 16 use 16, invalid or zero values use 256 (W3-02, expires 14 days after merge)";
+        "Draws in one pass before parallel render encoding; under 16 uses 16, 0 or bad uses 256 (W3-02, expires 2026-12-25)";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
