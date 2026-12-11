@@ -5426,6 +5426,55 @@ fn batch_mirror_follows_a_rewritten_direct_guest_slot() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn gd_direct_cpu_mirrors_match_interned_buffer_tables() {
+    use crate::descriptor::{self, View};
+
+    for quick in [false, true] {
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::Off;
+        (host.dense_entries, host.fast_buffers) = (quick, quick);
+        let mut records = [[0u32; 8]; 4];
+        let start = records.as_mut_ptr() as u64;
+        let heap = host.heap(HeapKind::Resource, start, 4).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+        host.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+        let addresses = host.view_addresses(&heap).unwrap();
+        let strides = host.view_strides(&heap).unwrap();
+        let mut res = [0; 14];
+        res[0] = 1;
+        let mut desc = [0; 16];
+        (desc[1], desc[6], desc[7], desc[10]) = (1, 8, 32, 0x7000_0400);
+        let mut uav = desc;
+        (uav[4], uav[5]) = (8, 32);
+        let mut raw = desc;
+        (raw[0], raw[7], raw[8]) = (39, 0, 1);
+        let buffer = crate::resource::test_buffer_at(0x7000_0400, 256);
+        host.register_buffer(buffer as usize, 0x7000_0400, 256);
+        let srv = desc[..10].try_into().unwrap();
+        for view in [
+            View::Shader(buffer as usize, Some(srv)),
+            View::Placed(false, res, desc),
+            View::Placed(true, res, uav),
+            View::Placed(false, res, raw),
+        ] {
+            descriptor::record_with_guest(start, view.clone(), true);
+            assert!(host.mirror(start).unwrap());
+            let expected = unsafe { (*addresses.ptr().cast::<[u32; 8]>(), *strides.ptr().cast::<u32>()) };
+            let mut staging = [0u8; 32];
+            let src = staging.as_mut_ptr() as u64;
+            assert!(descriptor::try_record_direct_guest_in(src, &view, &host.memory));
+            let dst = start + 32;
+            descriptor::copy_simple(std::ptr::null_mut(), 1, dst, src, 0);
+            assert!(host.mirror_expected_batch(&[(heap.clone(), 1, dst, true, record_at(dst))]).is_empty());
+            let actual = unsafe { (*addresses.ptr().cast::<[u32; 8]>().add(1), *strides.ptr().cast::<u32>().add(1)) };
+            assert_eq!(actual, expected, "quick {quick}, {view:?}");
+        }
+        descriptor::drain_direct_guest_handles(|_| {});
+    }
+}
+
 #[test]
 fn materialize_typed_buffers_uses_inline_metadata_without_view_locks() {
     use crate::descriptor::View;

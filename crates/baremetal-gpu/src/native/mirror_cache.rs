@@ -905,7 +905,7 @@ mod mirror_cache_map_tests {
                 fixed_null: false,
                 memory_independent: true,
                 quick_buffer: false,
-                direct_pool: false,
+                direct_pool: None,
                 resources: None,
                 epoch: Cell::new(1),
             }),

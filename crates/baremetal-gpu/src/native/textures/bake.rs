@@ -567,15 +567,12 @@ fn read_direct_guest_buf<B: DescriptorBackend>(
         } else if !crate::native::safe_read(handle as *const u8, &mut slot) {
             return None;
         }
-        if crate::descriptor::is_direct_guest_uav_record(&slot[..12].try_into().ok()?) {
-            return None;
-        }
-        let View::Constant(addr, size) = crate::descriptor::direct_guest_view(&slot)? else {
+        let View::DirectBuffer(v, false) = crate::descriptor::direct_guest_view(&slot)? else {
             return None;
         };
-        let dword3 = u32::from_le_bytes([slot[28], slot[29], slot[30], slot[31]]);
-        let is_cbv = dword3 == baremetal_backend::guest_descriptor::CONSTANT_DWORD3;
-        Some((addr, size, is_cbv))
+        let (addr, size, _) = baremetal_backend::guest_descriptor::vsharp_range(v);
+        let is_cbv = v[3] == baremetal_backend::guest_descriptor::CONSTANT_DWORD3;
+        (addr != 0 && size != 0).then_some((addr, size as u32, is_cbv))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -656,8 +653,16 @@ unsafe fn load_vvie_head(handle: u64) -> Option<([u8; 12], u32)> {
 }
 
 #[inline]
+fn guest_buffer_readable(record_id: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    { record_id[..4] != crate::descriptor::DIRECT_GUEST_UAV_INDEX.to_le_bytes() }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = record_id; true }
+}
+
+#[inline]
 unsafe fn decode_guest_buf_body(handle: u64, record_id: &[u8], check: u32, fenced: bool) -> Option<(u64, u64, bool)> {
-    if check == 0 {
+    if check == 0 || !guest_buffer_readable(record_id) {
         return None;
     }
     if !fenced {
@@ -702,7 +707,8 @@ type GuestBufCache = HashMap<u64, (u32, u64, u64, bool)>;
 /// As [`decode_guest_buf`].
 #[inline]
 unsafe fn decode_guest_buf_cached(cache: &mut GuestBufCache, handle: u64, record_id: &[u8], check: u32) -> Option<(u64, u64, bool)> {
-    if let Some(&(c, addr, size, cbv)) = cache.get(&handle)
+    if guest_buffer_readable(record_id)
+        && let Some(&(c, addr, size, cbv)) = cache.get(&handle)
         && c == check
     {
         return Some((addr, size, cbv));
@@ -2701,7 +2707,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         let Some((rec, check)) = (unsafe { load_vvie_head(handle) }) else {
                                             continue;
                                         };
-                                        if guest_on && check != 0 {
+                                        if guest_on && check != 0 && guest_buffer_readable(&rec[4..12]) {
                                             if let Some(&(c, addr, size, is_cbv)) = guest_buf_cache.get(&handle)
                                                 && c == check
                                             {
@@ -4751,13 +4757,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                         .then(|| read_direct_guest_buf(&self.host, th, e, None))
                                         .flatten();
                                     // Copied out: the view table's lock ends with this statement (#13).
-                                    let cbv = match direct {
-                                        Some((addr, size, true)) => Some((addr, size)),
-                                        Some((_, _, false)) => None,
-                                        None => match crate::descriptor::view_records().get(rec) {
+                                    let cbv = if is_direct_guest(&rec) {
+                                        direct.and_then(|(addr, size, cbv)| cbv.then_some((addr, size)))
+                                    } else {
+                                        match crate::descriptor::view_records().get(rec) {
                                             Ok(&View::Constant(cb_addr, cb_size)) => Some((cb_addr, cb_size)),
                                             _ => None,
-                                        },
+                                        }
                                     };
                                     if let Some((cb_addr, cb_size)) = cbv
                                         && cb_addr != 0
@@ -4785,7 +4791,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                     } else if is_ps_bounded_table_sbuf(b, slot, k)
                                         && let Some((sb_addr, sb_size)) = direct
                                             .and_then(|(a, s, is_cbv)| (!is_cbv).then_some((a, s)))
-                                            .or_else(|| self.host.entry_buffer(th, e))
+                                            .or_else(|| (!is_direct_guest(&rec)).then(|| self.host.entry_buffer(th, e)).flatten())
                                         && (sb_size as usize) <= SBUF_BYTES
                                     {
                                         let len = sb_size as usize;
@@ -5115,6 +5121,21 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { decode_guest_buf_cached(&mut cache, handle, &mem[4..12], new_check) }, Some((0x2000, 32, true)));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gd_direct_bake_does_not_scan_placed_buffer_uavs_as_srvs() {
+        use baremetal_backend::guest_descriptor::{buffer_dword3, buffer_words, checked_words};
+        let v = buffer_words(0x7000_0100, 16, 8, buffer_dword3(false));
+        let id = [crate::descriptor::DIRECT_GUEST_UAV_INDEX, 1];
+        let [check, v0, v1, v2, v3] = checked_words(id, v);
+        let slot = [u32::from_le_bytes(*b"vVIE"), id[0], id[1], check, v0, v1, v2, v3];
+        let handle = slot.as_ptr() as u64;
+        let id_bytes: [u8; 8] = [id[0].to_le_bytes(), id[1].to_le_bytes()].concat().try_into().unwrap();
+        let mut cache = GuestBufCache::default();
+        assert_eq!(unsafe { decode_guest_buf_cached(&mut cache, handle, &id_bytes, check) }, None);
+        assert_eq!(unsafe { decode_guest_buf_body(handle, &id_bytes, check, false) }, None);
     }
 
     /// The span's mask answers as the list of bounded accesses does for every offset inside the

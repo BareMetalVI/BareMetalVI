@@ -108,6 +108,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
     let mut words: Vec<HashSet<u32>> = vec![HashSet::new(); 30];
     for (view, _) in list {
         let k = match view {
+            View::DirectBuffer(..) => continue,
             View::Constant(..) => 0,
             View::Shader(..) => 1,
             View::Unordered(..) => 2,

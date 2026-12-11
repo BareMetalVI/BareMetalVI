@@ -562,7 +562,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: false,
             memory_independent: false,
             quick_buffer: true,
-            direct_pool: false,
+            direct_pool: None,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
         }

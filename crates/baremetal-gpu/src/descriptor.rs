@@ -233,6 +233,9 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
+    /// Buffer view decoded from an inline V# record.
+    #[cfg(target_os = "macos")]
+    DirectBuffer([u32; 4], bool),
     /// Shader resource: resource, description (none: the resource's own).
     Shader(usize, Option<[u32; 10]>),
     /// Unordered access: resource, counter resource, description.
@@ -291,10 +294,8 @@ pub(crate) const DIRECT_GUEST_INDEX: u32 = u32::MAX;
 #[cfg(target_os = "macos")]
 pub(crate) const DIRECT_GUEST_UAV_INDEX: u32 = u32::MAX - 1;
 
-/// The generation word (bytes 8..12) of a direct guest record: a hash of its V#. Every check that
-/// compares only the 12-byte record (mirror stamps, `mirror_current`, pending retries, the
-/// note-written memo, copy coalescing) then tells two direct views apart, as it tells two `VIEWS`
-/// entries apart; rewriting a slot with the same V# keeps the same record.
+/// The generation word (bytes 8..12) fingerprints the V# for record-level readers.
+/// Its 32 bits are only a hint. A coherent mirror compares the full payload before reuse.
 #[cfg(target_os = "macos")]
 #[inline]
 pub(crate) fn direct_guest_gen(v: [u32; 4]) -> u32 {
@@ -326,26 +327,19 @@ pub(crate) fn is_direct_guest_uav_record(record: &[u8; 12]) -> bool {
 static HAS_NON_GUEST_VIEW_HEAP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Decodes a lock-free direct-guest 32-byte descriptor slot into `View::Constant(addr, size)`
-/// (validating `VIEW_TAG`, the sentinel index `DIRECT_GUEST_INDEX`, and the FNV check word).
-/// Used by `descriptor::view`, `descriptor::with_view`, and Wave 2 host/bake CBV inspection.
+/// Decodes a published direct buffer without reconstructing a D3D12 view description.
 #[cfg(target_os = "macos")]
 pub(crate) fn direct_guest_view(slot: &[u8; 32]) -> Option<View> {
-    let record: [u8; 12] = slot[..12].try_into().ok()?;
-    if !is_direct_guest_record(&record) || !baremetal_backend::guest_descriptor::valid_slot(slot) {
+    use baremetal_backend::guest_descriptor::{is_null_vsharp, valid_slot, vsharp_range};
+
+    let record = slot[..12].try_into().ok()?;
+    if !is_direct_guest_record(&record) || !valid_slot(slot) {
         return None;
     }
-    let v: [u32; 4] = std::array::from_fn(|i| {
-        u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().expect("4 bytes"))
-    });
-    if baremetal_backend::guest_descriptor::is_null_vsharp(v) {
-        return Some(View::Constant(0, 0));
-    }
-    let (addr, size) = baremetal_backend::guest_descriptor::view_range(slot);
-    if addr == 0 || size == 0 || size > u64::from(u32::MAX) {
-        return None;
-    }
-    Some(View::Constant(addr, size as u32))
+    let v = std::array::from_fn(|i| u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap()));
+    let (addr, size, _) = vsharp_range(v);
+    (is_null_vsharp(v) || (addr != 0 && size != 0 && u32::try_from(size).is_ok()))
+        .then_some(View::DirectBuffer(v, is_direct_guest_uav_record(&record)))
 }
 
 #[cfg(target_os = "macos")]
@@ -842,20 +836,6 @@ fn write_slot_ordered(handle: u64, words: [u32; 3], guest: bool, sampler: bool, 
     }
 }
 
-#[cfg(target_os = "macos")]
-fn clear_guest_words(handle: u64, view: &View) {
-    let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
-    // SAFETY: the caller's slot holds 32 bytes for views and 16 bytes for samplers.
-    unsafe {
-        let tail = (handle as *mut u8).add(12);
-        if sampler {
-            tail.cast::<u32>().write_unaligned(0);
-        } else {
-            tail.cast::<[u32; 5]>().write_unaligned([0; 5]);
-        }
-    }
-}
-
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     /// [`gd_direct`] forced on or off on this thread by a test ([`force_gd_direct`]).
@@ -924,10 +904,8 @@ pub(crate) fn record_in_mode(
             return;
         }
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::GdDirectRejected, 1);
-        // Non-eligible buffer view (typed buffer, multi-pool/unmapped span):
-        // clear bytes 12..32 so a previously-direct slot never stays claimed on GPU.
-        clear_guest_words(handle, &view);
-        record_in_views(handle, view, false);
+        // The regular guest path owns validation and fallback for rejected direct ranges.
+        record_in_views(handle, view, true);
         return;
     }
     record_with_guest(handle, view, mode != crate::native::GuestMode::Off);
@@ -1781,7 +1759,22 @@ pub(crate) mod tests {
         assert!(is_direct_guest_record(&record), "BAREMETAL_GD_DIRECT on takes the direct path");
         assert_eq!(DIRECT_RECORDS.with(std::cell::Cell::get), pushes + 1, "one direct ring push");
         assert_eq!(view_records().get(record), Err(RecordError::Stale), "no VIEWS entry");
-        assert_eq!(direct_guest_view(&slot), Some(cbv));
+        assert_eq!(direct_guest_view(&slot), Some(View::DirectBuffer([0x7100_0100, 16 << 16, 16, 0x2403c], false)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gd_direct_rejected_range_keeps_the_interned_guest_payload() {
+        use baremetal_backend::guest_descriptor::valid_slot;
+        let (pools, _) = gd_direct_pools();
+        let view = View::Constant(0x7101_ff00, 512);
+        let mut fallback = [0u8; 32];
+        let mut reference = [0u8; 32];
+        record_with_guest(reference.as_mut_ptr() as u64, view.clone(), true);
+        let _on = force_gd_direct(true);
+        record_in_mode(fallback.as_mut_ptr() as u64, view, crate::native::GuestMode::On, &pools);
+        assert!(valid_slot(&fallback));
+        assert_eq!(fallback, reference);
     }
 
     /// A buffer UAV recorded with the direct path on keeps its `VIEWS` record (and its V#), so
@@ -1826,7 +1819,7 @@ pub(crate) mod tests {
         assert_ne!(rec(&a), rec(&b), "another V#, another record");
         assert_eq!(rec(&a), rec(&c), "the same V#, the same record");
         assert!(baremetal_backend::guest_descriptor::valid_slot(&b));
-        assert_eq!(direct_guest_view(&b), Some(View::Constant(0x7100_0200, 256)));
+        assert_eq!(direct_guest_view(&b), Some(View::DirectBuffer([0x7100_0200, 16 << 16, 16, 0x2403c], false)));
     }
 
     #[cfg(target_os = "macos")]
@@ -1881,9 +1874,9 @@ pub(crate) mod tests {
         assert!(valid_slot(&slot));
         assert!(is_direct_guest_record(&slot[..12].try_into().unwrap()));
         assert_eq!(view_range(&slot), (0x7000_0100, 256));
-        assert_eq!(direct_guest_view(&slot), Some(View::Constant(0x7000_0100, 256)));
-        assert_eq!(view(handle), Some(View::Constant(0x7000_0100, 256)));
-        assert_eq!(with_view(handle, |v| v.cloned()), Some(View::Constant(0x7000_0100, 256)));
+        assert_eq!(direct_guest_view(&slot), Some(View::DirectBuffer([0x7000_0100, 16 << 16, 16, 0x2403c], false)));
+        assert_eq!(view(handle), Some(View::DirectBuffer([0x7000_0100, 16 << 16, 16, 0x2403c], false)));
+        assert_eq!(with_view(handle, |v| v.cloned()), Some(View::DirectBuffer([0x7000_0100, 16 << 16, 16, 0x2403c], false)));
         assert_eq!(
             view_records().get(slot[..12].try_into().unwrap()),
             Err(RecordError::Stale),
@@ -1900,7 +1893,7 @@ pub(crate) mod tests {
         assert!(try_record_direct_guest_in(handle, &placed_srv, &pools));
         assert!(valid_slot(&slot));
         assert_eq!(view_range(&slot), (0x7000_FF80, 256));
-        assert_eq!(view(handle), Some(View::Constant(0x7000_FF80, 256)));
+        assert_eq!(view(handle), Some(View::DirectBuffer([0x7000_FF80, 0, 256, baremetal_backend::guest_descriptor::buffer_dword3(true)], false)));
 
         let mut uav_desc = [0u32; 16];
         // Placed buffer UAV: format=0, dim=1 (BUFFER), count=8, stride=32.
@@ -1916,7 +1909,7 @@ pub(crate) mod tests {
         assert!(is_direct_guest_record(&uav_rec));
         assert!(is_direct_guest_uav_record(&uav_rec));
         assert_eq!(view_range(&slot), (0x7000_0200, 256));
-        assert_eq!(view(handle), Some(View::Constant(0x7000_0200, 256)));
+        assert_eq!(view(handle), Some(View::DirectBuffer([0x7000_0200, 32 << 16, 8, baremetal_backend::guest_descriptor::buffer_dword3(false)], true)));
         assert_eq!(with_views(|list, _| list.len()), views_before);
 
         // Placed texture UAV (res[0] > 1) must still stay on VIEWS (note_written tracks it).
@@ -2106,8 +2099,8 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 direct_guest_view(&slot),
-                Some(View::Constant(0, 0)),
-                "direct-guest null slot decodes to null CBV on CPU fallback"
+                Some(View::DirectBuffer(baremetal_backend::guest_descriptor::NULL_VSHARP, false)),
+                "CPU fallback preserves the explicit null V#"
             );
             let v: [u32; 4] = std::array::from_fn(|i| {
                 u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())

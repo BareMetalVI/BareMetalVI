@@ -7,10 +7,9 @@
 //! compact snapshot sort, `refuse_guest_slots`, Metal staging, or `encode_guest`).
 
 use super::*;
-use baremetal_backend::guest_descriptor::{CONSTANT_DWORD3, VIEW_TAG, slot_check, valid_slot};
-
-/// Explicit null V# (`[0, 0, 0, CONSTANT_DWORD3]`) written directly as a zero entry.
-const NULL_VSHARP: [u32; 4] = [0, 0, 0, CONSTANT_DWORD3];
+use baremetal_backend::guest_descriptor::{NULL_VSHARP, VIEW_TAG, slot_check, vsharp_range};
+#[cfg(target_os = "macos")]
+use baremetal_backend::guest_descriptor::valid_slot;
 
 #[derive(Clone, Copy, Default)]
 struct MruEntry { va_start: u64, va_end: u64, gpu_delta: u64, generation: u64, valid: bool }
@@ -97,14 +96,6 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         guest_state: &mut GuestHeap,
         dependencies: table_clean::Dependencies,
     ) -> Option<(GuestClaim, Option<[u8; 16]>)> {
-        let record = record_of(head);
-        if prev_stamp.is_some_and(|s| {
-            s.direct_pool
-                && same_record(&s.record, &record)
-                && host.stamp_current(s, dependencies.memory, dependencies.resources)
-        }) {
-            return None;
-        }
         // SAFETY: caller verified `index < heap.count`, readability, and tile Acquire fence.
         let tail = unsafe { read_volatile_16(tail_ptr) };
         self.claim_parts(
@@ -131,11 +122,6 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         let tail: [u8; 16] = slot[16..].try_into().expect("16 bytes");
         let mirrored = heap.mirrored.borrow();
         let prev = mirrored.get(&index);
-        if prev.is_some_and(|s| {
-            s.direct_pool && same_record(&s.record, &record_of(head)) && host.stamp_current(s, memory, resources)
-        }) {
-            return None;
-        }
         let has_pending = heap.pending_mirror.borrow().contains_key(&index);
         self.claim_parts(host, heap, index, head, tail, prev, has_pending, guest_state, memory, resources)
     }
@@ -158,10 +144,18 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         let record = record_of(head);
         let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
         if check != slot_check(&head[4..12], &tail) {
+            if guest_descriptors::direct_record(&record) {
+                return None;
+            }
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
             return Some(GuestClaim::Cpu);
+        }
+        if prev_stamp.is_some_and(|s| {
+            s.direct_pool == Some(tail) && s.record == record && host.stamp_current(s, memory, resources)
+        }) {
+            return None;
         }
         if index < self.slot_count
             && let Some(stamp) = host.try_write_direct_vsharp(
@@ -172,8 +166,8 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
-            guest_state.clear_fallback(index);
-            if let Some(prev) = prev_stamp && !prev.direct_pool {
+            guest_state.claim_non_guest(index, VIEW_TAG, PrepMode::On);
+            if let Some(prev) = prev_stamp && prev.direct_pool.is_none() {
                 self.release.push(index);
                 if !prev.quick_buffer { self.cleanup.push(index); }
             }
@@ -213,10 +207,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[inline]
-    fn direct_pool_stamp(record: [u8; 12], memory: u64, epoch: u64, fixed_null: bool) -> MirrorStamp {
+    fn direct_pool_stamp(record: [u8; 12], tail: [u8; 16], memory: u64, epoch: u64, fixed_null: bool) -> MirrorStamp {
         MirrorStamp {
             record, memory, fixed_null, memory_independent: false,
-            quick_buffer: true, direct_pool: true, resources: None, epoch: Cell::new(epoch),
+            quick_buffer: true, direct_pool: Some(tail), resources: None, epoch: Cell::new(epoch),
         }
     }
 
@@ -241,19 +235,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]),
             u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]),
         ];
+        // Keep structured views that can be promoted on the GuestHeap path.
+        #[cfg(target_os = "macos")]
+        if guest_descriptors::is_typed_candidate_v(&tail) {
+            return None;
+        }
         if v == NULL_VSHARP {
             // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
             unsafe { slots_ptr.add(index).write([0, 0, 0]) };
             if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
             if let Some(pages) = strides { Self::write_stride_words(pages, index, 0, 0); }
-            return Some(Self::direct_pool_stamp(record, memory, epoch, true));
+            heap.title_views.borrow_mut().remove(&index);
+            return Some(Self::direct_pool_stamp(record, tail, memory, epoch, true));
         }
-        let element = (v[1] >> 16) & 0x3fff;
-        let cbv = v[3] == CONSTANT_DWORD3;
-        let raw = ((v[3] >> 28) & 3) == 3;
-        let stride = if cbv || raw { 4 } else { element };
-        let addr = (u64::from(v[1] & 0xffff) << 32) | u64::from(v[0]);
-        let size = u64::from(v[2]) * u64::from(if raw { 1 } else if cbv { 16 } else { element });
+        let (addr, size, stride) = vsharp_range(v);
         if addr == 0 || size == 0 || size > u64::from(u32::MAX) { return None; }
         let end = addr.checked_add(size)?;
         if end > (1u64 << 40) || ((end - 1) >> 16) - (addr >> 16) >= 2048 { return None; }
@@ -270,7 +265,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         unsafe { slots_ptr.add(index).write([gpu_addr, 0, size]) };
         if let Some(pages) = addresses { pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]); }
         if let Some(pages) = strides { Self::write_stride_words(pages, index, stride, 0); }
-        Some(Self::direct_pool_stamp(record, memory, epoch, false))
+        // Bindless slots may never appear in a root table. Follow their VA on remaps (#1066).
+        heap.title_views.borrow_mut().insert(index, (addr, size, None));
+        Some(Self::direct_pool_stamp(record, tail, memory, epoch, false))
     }
 
     fn resolve_direct_pool_gpu(
@@ -286,16 +283,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_at = m.offset.checked_add(addr - m.at)?;
         let pool_end = pool_at.checked_add(size)?;
         if pool_end > m.pool_len { return None; }
-        let chunk = pool_at / addr::CHUNK;
-        if (pool_end - 1) / addr::CHUNK != chunk { return None; }
-        let chunk_start = chunk * addr::CHUNK;
+        let chunk_bytes = if self.pool_chunks.enabled() { self.pool_chunks.chunk_bytes() } else { addr::CHUNK };
+        let chunk = pool_at / chunk_bytes;
+        if (pool_end - 1) / chunk_bytes != chunk { return None; }
+        let chunk_start = chunk * chunk_bytes;
         let lo_pool = m.offset.max(chunk_start);
-        let hi_pool = m.offset.saturating_add(m.len).min(chunk_start.saturating_add(addr::CHUNK)).min(m.pool_len);
+        let hi_pool = m.offset.saturating_add(m.len).min(chunk_start.saturating_add(chunk_bytes)).min(m.pool_len);
         if lo_pool >= hi_pool { return None; }
         let va_start = m.at + (lo_pool - m.offset);
         let va_end = m.at + (hi_pool - m.offset);
-        let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize).ok()?;
         let key = addr::PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk };
+        // Use the allocation held resident by the pair, including with chunked pools (#1066).
+        let (buf, _, _) = self.pair_buffer(&key).ok()?;
+        self.pool_chunks.note_mapping_addr(&m, addr);
         let registered = self.contract.borrow_mut().pairs.pair(key).is_some();
         if !registered || !self.ensure_pairs_written(heap) {
             return None;
@@ -308,10 +308,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn finish_direct_overwrites(&self, heap: &NativeHeap<B>, release: &[usize], cleanup: &[usize]) {
-        if !release.is_empty() {
-            let mut title = heap.title_views.borrow_mut();
-            if !title.is_empty() { for &index in release { title.remove(&index); } }
-        }
         self.cleanup_overwritten_views(heap, cleanup);
         if !release.is_empty() { self.backend.release_entries(&heap.heap, release); }
     }
@@ -334,16 +330,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (mut release, mut cleanup) = (Vec::new(), Vec::new());
         if readable {
             candidates.clear();
-            let mirrored = heap.mirrored.borrow();
-            let mut stamps = mirrored.cursor();
             for &index in indices {
                 // SAFETY: `readable` covers `0..heap.count` and `index < heap.count`.
                 let head = unsafe { read_volatile_16((heap.start + index as u64 * 32) as *const u8) };
                 if head[..4] != view_tag || head[12..16] == [0; 4] { continue; }
-                let record = record_of(head);
-                if stamps.get(index).is_some_and(|s| {
-                    s.direct_pool && same_record(&s.record, &record) && self.stamp_current(s, memory, epoch)
-                }) { continue; }
                 candidates.push((index, head));
             }
             if candidates.is_empty() { return; }
@@ -354,11 +344,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.guest.borrow_mut(), heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut(),
             );
             let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+            guest.sync_promoted_memory(memory);
             let has_pending = !pending.is_empty();
             let mut apply = |index: usize, head: [u8; 16], tail: [u8; 16]| {
                 let record = record_of(head);
                 if mirrored.get(&index).is_some_and(|s| {
-                    s.direct_pool && same_record(&s.record, &record) && self.stamp_current(s, memory, epoch)
+                    s.direct_pool == Some(tail) && s.record == record && self.stamp_current(s, memory, epoch)
                 }) { return; }
                 if index < slot_count
                     && let Some(stamp) = self.try_write_direct_vsharp(
@@ -367,8 +358,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     )
                 {
                     if guest.deactivate(index) { self.backend.clear_guest_active(&heap.heap, index); }
-                    guest.clear_fallback(index);
-                    if let Some(prev) = mirrored.insert(index, stamp) && !prev.direct_pool {
+                    guest.claim_non_guest(index, VIEW_TAG, PrepMode::On);
+                    if let Some(prev) = mirrored.insert(index, stamp) && prev.direct_pool.is_none() {
                         release.push(index);
                         if !prev.quick_buffer { cleanup.push(index); }
                     }
@@ -760,6 +751,123 @@ mod tests {
     }
 
     #[test]
+    fn gd_direct_late_tables_include_the_inline_words() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        heap.addresses.borrow_mut().take();
+        heap.strides.borrow_mut().take();
+        let v = struct_vsharp(0x7000_0400, 8, 32);
+        write_guest_slot(&mut records[3], u32::MAX, 1, v);
+        let handle = heap.start + 3 * 32;
+        assert!(host.mirror_expected_batch(&[(heap.clone(), 3, handle, true, record_at(handle))]).is_empty());
+        let addresses = host.view_addresses(&heap).unwrap();
+        let strides = host.view_strides(&heap).unwrap();
+        assert_eq!(unsafe { *addresses.ptr().cast::<[u32; 4]>().add(6) }, v);
+        assert_eq!(unsafe { *strides.ptr().cast::<u32>().add(3) }, 32);
+        assert_eq!(heap.heap.slots[3], [0x3000_0400, 0, 256]);
+    }
+
+    #[test]
+    fn gd_direct_bindless_slot_is_retranslated_after_pool_remap() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        let v = cbv_vsharp(0x7000_0400, 256);
+        write_guest_slot(&mut records[3], u32::MAX, 1, v);
+        let handle = heap.start + 3 * 32;
+        assert!(host.mirror_expected_batch(&[(heap.clone(), 3, handle, true, record_at(handle))]).is_empty());
+        host.follow_title_pages();
+        assert_eq!(heap.heap.slots[3], [0x3000_0400, 0, 256]);
+
+        host.memory.unmapped(0x7000_0000, 0x2_0000);
+        host.follow_title_pages();
+        host.translate_guests();
+        assert_eq!(heap.heap.slots[3][2], 0);
+        let addresses = host.view_addresses(&heap).unwrap();
+        let strides = host.view_strides(&heap).unwrap();
+        assert_eq!(unsafe { *addresses.ptr().cast::<[u32; 4]>().add(6) }, v);
+        assert_eq!(unsafe { *strides.ptr().cast::<u32>().add(3) }, 4);
+
+        let pool = PoolInfo { id: 2, base: 0x5000_0000, len: 0x2_0000, memory_entry: None };
+        host.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+        host.follow_title_pages();
+        host.translate_guests();
+        assert_eq!(heap.heap.slots[3], [0x5000_0400, 0, 256]);
+    }
+
+    #[test]
+    fn gd_direct_coherent_slot_uses_the_resident_chunk_pair() {
+        let mut records = [[0u32; 8]; 16];
+        let (mut host, heap) = setup_direct_host(&mut records);
+        host.pool_chunks.set_chunk_bytes_for_test(addr::PAGE);
+        let handle = heap.start;
+        write_guest_slot(&mut records[0], u32::MAX, 1, cbv_vsharp(0x7001_0100, 256));
+        assert!(host.mirror_expected_batch(&[(heap.clone(), 0, handle, true, record_at(handle))]).is_empty());
+        assert_eq!(heap.heap.slots[0], [0x3001_0100, 0, 256]);
+        assert!(host.contract.borrow().pairs.keys.iter().flatten().any(|key| key.chunk == 1));
+        assert!(host.buffers.borrow().is_empty(), "the coherent slot uses the pair's chunk allocation");
+    }
+
+    #[test]
+    fn gd_direct_coherent_stamp_requires_matching_vsharp() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        let pool = PoolInfo { id: 2, base: 0x5000_0000, len: 0x2_0000, memory_entry: None };
+        host.memory.mapped(0x7e7b_0000, 0x1_0000, &pool, 0);
+        host.memory.mapped(0x8132_0000, 0x1_0000, &pool, 0x1_0000);
+        let handle = heap.start;
+        let first = [0x7e7b_0180, 16 << 16, 0x1ba, CONSTANT_DWORD3];
+        let second = [0x8132_8dc0, 16 << 16, 0x2cb, CONSTANT_DWORD3];
+        let generation = crate::descriptor::direct_guest_gen(first);
+        assert_eq!(crate::descriptor::direct_guest_gen(second), generation);
+        write_guest_slot(&mut records[0], u32::MAX, generation, first);
+        let record = record_at(handle);
+        assert!(host.mirror_expected_batch(&[(heap.clone(), 0, handle, true, record)]).is_empty());
+        assert_eq!(heap.heap.slots[0], [0x5000_0180, 0, 0x1ba0]);
+
+        write_guest_slot(&mut records[0], u32::MAX, generation, second);
+        assert_eq!(record_at(handle), record);
+        assert!(host.mirror_expected_batch(&[(heap.clone(), 0, handle, true, record)]).is_empty());
+        assert_eq!(heap.heap.slots[0], [0x5001_8dc0, 0, 0x2cb0]);
+    }
+
+    #[test]
+    fn gd_direct_incomplete_publication_keeps_the_active_guest_slot() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding { table_entries: vec![(0, 1)], ..Binding::default() };
+        write_guest_slot(&mut records[0], u32::MAX, 1, cbv_vsharp(0x9000_0000, 256));
+        host.remirror_tables(&roots, Some(&binding));
+        assert!(heap.guest.borrow().has_active_or_fallback());
+
+        let check = records[0][3];
+        for invalid in [0, check ^ 2] {
+            records[0][3] = invalid;
+            host.remirror_tables(&roots, Some(&binding));
+            assert!(heap.guest.borrow().has_active_or_fallback());
+            assert!(heap.heap.cleared_guest_active.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn gd_direct_coherent_typed_uav_can_still_be_promoted() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        write_guest_slot(&mut records[0], u32::MAX - 1, 1, struct_vsharp(0x7000_0400, 8, 16));
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        host.remirror_tables(&roots, Some(&binding));
+        host.materialize_typed_buffers(&roots, Some(&binding), None);
+        assert_eq!(host.typed_views.get(), 1);
+        host.translate_guests();
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 128]);
+    }
+
+    #[test]
     fn direct_vsharp_overwriting_texture_slot_releases_old_dense_entry() {
         let mut records = [[0u32; 8]; 16];
         let (host, heap) = setup_direct_host(&mut records);
@@ -774,7 +882,7 @@ mod tests {
                 fixed_null: false,
                 memory_independent: true,
                 quick_buffer: false,
-                direct_pool: false,
+                direct_pool: None,
                 resources: None,
                 epoch: Cell::new(host.resources_epoch.get()),
             },
@@ -833,7 +941,7 @@ mod tests {
         // Slot 2 was written immediately via the direct coherent path; slots 0 and 1 fell back
         // to GuestHeap for standard span / fallback handling.
         assert_eq!(heap.heap.slots[2], [0x4000_0100, 0, 64]);
-        assert!(heap.mirrored.borrow().get(&2).is_some_and(|s| s.direct_pool));
+        assert!(heap.mirrored.borrow().get(&2).is_some_and(|s| s.direct_pool.is_some()));
         assert!(heap.mirrored.borrow().get(&0).is_none());
         assert!(heap.mirrored.borrow().get(&1).is_none());
         assert!(heap.guest.borrow().has_active_or_fallback(), "fallback slots claimed by GuestHeap");
@@ -895,7 +1003,8 @@ mod tests {
             &host.memory,
         ));
 
-        // Drain via translate_guests without even scanning via remirror_tables.
+        // Drain without scanning a bound table.
+        host.claim_queued_guest_views();
         host.translate_guests();
 
         assert_eq!(host.backend.compact_calls.get(), 0);
@@ -903,8 +1012,8 @@ mod tests {
         assert!(!heap.guest.borrow().has_active_or_fallback());
         assert_eq!(heap.heap.slots[4], [0x3000_0500, 0, 256]);
         assert_eq!(heap.heap.slots[5], [0x3000_1200, 0, 512]);
-        assert!(heap.mirrored.borrow().get(&4).is_some_and(|s| s.direct_pool));
-        assert!(heap.mirrored.borrow().get(&5).is_some_and(|s| s.direct_pool));
+        assert!(heap.mirrored.borrow().get(&4).is_some_and(|s| s.direct_pool.is_some()));
+        assert!(heap.mirrored.borrow().get(&5).is_some_and(|s| s.direct_pool.is_some()));
         crate::descriptor::drain_direct_guest_handles(|_| {});
     }
 
@@ -921,6 +1030,6 @@ mod tests {
         assert_eq!(host.backend.guest_calls.get(), 0);
         assert!(!heap.guest.borrow().has_active_or_fallback());
         assert_eq!(heap.heap.slots[3], [0x3000_0800, 0, 1024]);
-        assert!(heap.mirrored.borrow().get(&3).is_some_and(|s| s.direct_pool));
+        assert!(heap.mirrored.borrow().get(&3).is_some_and(|s| s.direct_pool.is_some()));
     }
 }
