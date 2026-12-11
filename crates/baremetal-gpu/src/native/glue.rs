@@ -10,6 +10,7 @@
 //! work and fence values along.
 
 use super::dispatch_how::How;
+use super::fence_access;
 use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
@@ -204,6 +205,9 @@ impl Drop for TitleGuard {
             {
                 ready_memory = t.0.host.take_ready_memory();
             }
+            if let Some(t) = guard.as_ref() {
+                t.0.publish_fence_access();
+            }
             let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
             TIMER_PENDING.store(pending, Ordering::Release);
             if super::timer_wake::enabled() {
@@ -354,6 +358,10 @@ thread_local! {
 /// Never held by background `holder` threads that only acquire [`TITLE`].
 #[cfg(test)]
 static TITLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+#[path = "fence_access_tests.rs"]
+mod fence_access_tests;
 
 #[derive(Clone, Copy)]
 enum DeferredOp {
@@ -1122,6 +1130,7 @@ fn with_title_untraced<R>(
                 );
                 let mut title = Title::new(metal, pools().clone());
                 title.set_texture_budget(budget);
+                fence_access::install(&mut title);
                 super::list_local::reset_all();
                 *guard = Some(Shared(title, TitleDeferScratch::default()));
                 TITLE_READY.store(true, Ordering::Release);
@@ -1709,19 +1718,24 @@ fn run_job(job: Job) {
             }
         }
         Job::Signal { queue, fence, initial, value } => {
+            fence_access::prepare_queue(queue);
             with_title_kind(Metric::HoldFence, |t| {
                 let _ = t.ensure_queue(queue);
                 t.signal_queue(queue, fence, initial, value);
             });
         }
         Job::Wait { queue, fence, initial, value } => {
+            fence_access::prepare_queue(queue);
             with_title_kind(Metric::HoldFence, |t| {
                 let _ = t.ensure_queue(queue);
                 t.wait_queue(queue, fence, initial, value);
             });
         }
         Job::QueueReleased(queue) => {
-            with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
+            with_title_kind(Metric::HoldResource, |t| {
+                t.forget_queue(queue);
+                fence_access::forget_queue(queue);
+            });
         }
         Job::Present { queue, keys } => {
             present_now(queue, &keys);
@@ -1881,6 +1895,7 @@ fn submit_now(queue: This, lists: &Lists) {
     }
     SUBMIT_IN_PROGRESS.store(true, Ordering::Release);
     let _submit_in_progress = SubmitInProgressGuard;
+    fence_access::prepare_queue(queue as usize);
     let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -2076,6 +2091,9 @@ pub(crate) fn queue_released(queue: This) {
 
 /// `ID3D12Fence::Signal`.
 pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
+    if fence_access::signal(fence, value).is_some() {
+        return true;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         t.signal_cpu(fence as usize, initial, value);
@@ -2089,6 +2107,9 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
 /// completed fence values immediately on unlock) instead of stalling the polling thread.
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
+    if fence_access::read(fence, None).is_some() {
+        return;
+    }
     if FAILED.load(Ordering::Relaxed) {
         return;
     }
@@ -2124,7 +2145,10 @@ pub(crate) fn fence_released(fence: This) {
     if let Some(w) = submit_worker() {
         flush(w);
     }
-    with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
+    with_title_kind(Metric::HoldResource, |t| {
+        t.forget_fence(fence as usize);
+        fence_access::forget_fence(fence as usize);
+    });
 }
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
@@ -2141,7 +2165,10 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
             Poll,
             Block(Box<dyn FnOnce(u64) -> bool>),
         }
-        let step = with_title_kind(Metric::HoldFence, |t| {
+        let offlock = fence_access::read(fence, Some(value)).map(|(done, blocker)| {
+            if done >= value { Step::Reached } else { blocker.map_or(Step::Poll, Step::Block) }
+        });
+        let step = offlock.or_else(|| with_title_kind(Metric::HoldFence, |t| {
             t.pump();
             let done = t.fence_value(fence as usize, initial);
             crate::fence::sync_host(fence, done);
@@ -2150,7 +2177,7 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
             } else {
                 t.blocker(fence as usize, initial, value).map_or(Step::Poll, Step::Block)
             }
-        });
+        }));
         let left = timeout.saturating_sub(start.elapsed());
         match step {
             None => return false,
@@ -3310,7 +3337,11 @@ fn concurrent_resource_lifecycle_and_recording_do_not_stall_during_submission() 
         started.elapsed() < std::time::Duration::from_secs(2),
         "resource lifecycle, recording, or fence_poll stalled while TITLE was held during submission"
     );
-    assert!(REFRESH_DUE.load(Ordering::Acquire), "contended fence_poll during submission must arm REFRESH_DUE");
+    assert!(
+        REFRESH_DUE.load(Ordering::Acquire)
+            || (fence_access::enabled() && crate::fence::value(fence) == 42),
+        "contended fence_poll must publish directly or arm REFRESH_DUE"
+    );
     assert!(RESOURCE_HANDOFF_ANY.load(Ordering::Acquire), "resource ops queued off-lock");
 
     // Release the holder: `TitleGuard::drop` runs `refresh()` for `REFRESH_DUE` -> syncs fence!
@@ -3657,6 +3688,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
 }
 
 fn present_now(queue: usize, keys: &[usize]) {
+    fence_access::prepare_queue(queue);
     let mut prepared = prepare_deferred_offlock();
     let shown = with_title_draining_kind(Metric::HoldOther, &mut prepared, |t| {
         super::ic_trace::present(t);

@@ -255,6 +255,8 @@ super::switches! {
         "1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16)";
     FAST_HASH: Enum = "1", Gpu, Experimental, Value,
         "1 uses multiply hashing for hot GPU cache and residency lookup keys (#537, expires 2026-12-16)";
+    FENCE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31)";
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -589,6 +591,10 @@ super::switches! {
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
         "Turns off the on-disk Metal binary pipeline archive; the plain library cache still works";
+    PARALLEL_ENCODE_GUEST: Bool = "off", Metal, Experimental, OnlyOne,
+        "Splits guest-descriptor submissions over command buffers at 4+ passes and 128+ draws (W3-02, expires 2026-12-25)";
+    PARALLEL_RENDER_MIN_DRAWS: Int = "256", Metal, Experimental, Value,
+        "Draws in one pass before parallel render encoding; under 16 uses 16, 0 or bad uses 256 (W3-02, expires 2026-12-25)";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
