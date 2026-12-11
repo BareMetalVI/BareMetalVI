@@ -229,9 +229,10 @@ impl<'a> Order<'a> {
         self
     }
 
-    /// Extracts the updated single `MTLFence` from a single-fence `Order`.
-    fn take_single_fence(self) -> Option<MtlFence> {
+    /// Takes the update from the guest encoder, including the wave fallback if allocation failed.
+    fn take_guest_fence(self) -> Option<MtlFence> {
         self.single.and_then(|(f, started)| started.get().then_some(f))
+            .or_else(|| self.prev_wave.into_inner().pop())
     }
 
     fn next_fence(&self) -> Option<MtlFence> {
@@ -3306,7 +3307,9 @@ impl GraphicsBackend for Metal {
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
         let per = self.passes_per_buffer(work.passes.len());
-        if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per) {
+        let allow_guest = !guest.is_empty()
+            && baremetal_core::switch_on!(baremetal_core::switches::PARALLEL_ENCODE_GUEST);
+        if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
             return res;
         }
         let pieces = if per > 0 && work.passes.len() > per {
@@ -6254,7 +6257,7 @@ impl Metal {
             && !self.trace_fails
             && self.pass_timing.is_none()
             && self.gate_stats.is_none()
-            && rp.draws.len() >= crate::encode_parallel::PARALLEL_RENDER_MIN_DRAWS
+            && rp.draws.len() >= crate::encode_parallel::parallel_render_min_draws()
         {
             return self.encode_render_parallel_on_coordinator(
                 cb,

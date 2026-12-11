@@ -2,7 +2,7 @@
 //!
 //! Splits large multi-pass submissions across 2–4 worker threads into FIFO-enqueued
 //! `MTLCommandBuffer`s ordered by monotonic `MTLSharedEvent` tickets and a strict
-//! [`MonotonicCommitGate`], and splits single large render passes (`>= 256` draws)
+//! [`MonotonicCommitGate`], and splits single large render passes (256 draws by default)
 //! across subordinate encoders of an `MTLParallelRenderCommandEncoder`.
 //!
 //! Thread-safety contract:
@@ -40,8 +40,20 @@ pub(crate) const PARALLEL_MIN_PASSES: usize = 4;
 /// Maximum concurrent encode workers (sized for Apple Silicon P-cores without oversubscription).
 pub(crate) const PARALLEL_MAX_WORKERS: usize = 4;
 
-/// Minimum draw count in a single render pass before splitting with `MTLParallelRenderCommandEncoder`.
-pub(crate) const PARALLEL_RENDER_MIN_DRAWS: usize = 256;
+/// Minimum draw count in a render pass before splitting with `MTLParallelRenderCommandEncoder`.
+pub(crate) fn parallel_render_min_draws() -> usize {
+    static MIN_DRAWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_DRAWS.get_or_init(|| {
+        let raw = baremetal_core::switches::PARALLEL_RENDER_MIN_DRAWS.var();
+        parse_parallel_render_min_draws(raw.ok().as_deref())
+    })
+}
+
+fn parse_parallel_render_min_draws(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n != 0)
+        .map_or(256, |n| n.max(16))
+}
 
 /// Returns the number of parallel workers to use for `max_chunks` pieces (`1..=PARALLEL_MAX_WORKERS`).
 pub(crate) fn worker_count(max_chunks: usize) -> usize {
@@ -872,6 +884,33 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn render_threshold_parses_positive_counts_and_falls_back() {
+        use baremetal_core::switches::PARALLEL_RENDER_MIN_DRAWS;
+
+        assert_eq!(parse_parallel_render_min_draws(None), 256);
+        assert_eq!(
+            parse_parallel_render_min_draws(Some(PARALLEL_RENDER_MIN_DRAWS.default)),
+            256
+        );
+        for raw in ["", "invalid", "0", "-1", "18446744073709551616"] {
+            assert_eq!(parse_parallel_render_min_draws(Some(raw)), 256);
+        }
+        for (raw, expected) in [("1", 16), ("16", 16), ("64", 64), ("96", 96)] {
+            assert_eq!(parse_parallel_render_min_draws(Some(raw)), expected);
+        }
+    }
+
+    #[test]
+    fn guest_parallel_encoding_requires_opt_in() {
+        use baremetal_core::switches::PARALLEL_ENCODE_GUEST;
+        use std::ffi::OsStr;
+
+        assert!(!PARALLEL_ENCODE_GUEST.on_for(None));
+        assert!(!PARALLEL_ENCODE_GUEST.on_for(Some(OsStr::new("0"))));
+        assert!(PARALLEL_ENCODE_GUEST.on_for(Some(OsStr::new("1"))));
+    }
+
+    #[test]
     fn plan_pass_chunks_balances_weights_and_preserves_order() {
         assert_eq!(plan_pass_chunks(&[], 4), Vec::<Range<usize>>::new());
         assert_eq!(plan_pass_chunks(&[10], 4), Vec::from([0..1]));
@@ -1505,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_multi_cb_with_guest_descriptors_preserves_ordering_and_outputs() {
+    fn guest_parallel_eligibility_and_chunk_zero_ordering() {
         use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
         use crate::metal::{Metal, Pipeline};
         use crate::resources::{BlitOp, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
@@ -1518,9 +1557,11 @@ mod tests {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
+        let mut metal = metal.with_residency_sets(true);
         if !metal.residency_sets() {
             return;
         }
+        metal.passes_per_buffer = None;
         // Compute kernel: reads uint32 array at descriptor slot 0 (`src`, populated by GPU guest
         // descriptor translation!), writes `src[i] + 1` to descriptor slot 1 (`dst`).
         let src = r#"
@@ -1582,18 +1623,21 @@ mod tests {
             table_ptr.cast::<u32>().add(at + 1).write(0x1_0000);
         }
         let src_v = buffer_words(0x1_0000, 0, BYTES as u32, buffer_dword3(true));
-        let fallbacks = metal.translate_guest_compact(
-            &heap,
-            &GuestCompactJob {
-                entries: &[GuestCompactEntry { index: 0, v: src_v }],
-                max_index: 0,
-                table: Some(&table),
-                pairs_first: FIRST,
-                addresses: None,
-                strides: None,
-            },
-        );
-        assert!(fallbacks.is_empty());
+        let stage_guest = || {
+            let fallbacks = metal.translate_guest_compact(
+                &heap,
+                &GuestCompactJob {
+                    entries: &[GuestCompactEntry { index: 0, v: src_v }],
+                    max_index: 0,
+                    table: Some(&table),
+                    pairs_first: FIRST,
+                    addresses: None,
+                    strides: None,
+                },
+            );
+            assert!(fallbacks.is_empty());
+        };
+        stage_guest();
 
         let ranges = [
             HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
@@ -1625,8 +1669,7 @@ mod tests {
             count: None,
             barrier_before: BarrierBefore::Title,
         };
-        // 1. Default `submit_passes` MUST keep guest-bearing submissions on a single CB
-        //    (avoiding 2x CB/residency-set kernel overhead and preserving `fuse_guest`).
+        // Small submissions stay on a single CB even with guest parallelism enabled.
         let d_batch: Vec<_> = (0..12).map(|_| mk_dispatch()).collect();
         let passes = [
             Pass::Blit(vec![BlitOp::Fill { dst: (&buf_a, ptr_a), len: BYTES, value: 0x05 }]),
@@ -1639,17 +1682,10 @@ mod tests {
             Pass::Compute(&d_batch),
         ];
 
+        let work = PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] };
         let committed_before = metal.committed.get();
-        metal
-            .submit_passes(
-                &queue,
-                &PassSubmission {
-                    waits: &[],
-                    passes: &passes,
-                    signals: &[(&fence, 1)],
-                },
-            )
-            .unwrap();
+        assert!(metal.try_submit_guest_parallel_for_test(&queue, &work).is_none());
+        metal.submit_passes(&queue, &work).unwrap();
         let committed_delta = metal.committed.get() - committed_before;
         assert_eq!(
             committed_delta, 1,
@@ -1684,6 +1720,76 @@ mod tests {
         // SAFETY: GPU finished (`fence2` reached 1); `ptr_b` holds `N` u32s.
         let out2 = unsafe { std::slice::from_raw_parts(ptr_b.cast::<u32>(), N) };
         assert_eq!(out2, &vec![0x0505_0505u32 + 4; N]);
+
+        // Start with a valid stale descriptor so the first compute pass must see the
+        // chunk 0 guest update to read buf_a. Each subsequent pass consumes the last result.
+        metal.write_buffer(&heap, 0, &buf_b, ptr_b, BYTES as u32);
+        stage_guest();
+        let heavy: Vec<_> = (0..64).map(|_| mk_dispatch()).collect();
+        let short = [Pass::Compute(&heavy), Pass::Compute(&heavy), Pass::Compute(&heavy)];
+        let short_work = PassSubmission { waits: &[], passes: &short, signals: &[] };
+        assert!(metal.try_submit_guest_parallel_for_test(&queue, &short_work).is_none());
+
+        let copy_back = || Pass::Blit(vec![BlitOp::Copy {
+            src: (&buf_b, ptr_b),
+            dst: (&buf_a, ptr_a),
+            len: BYTES,
+        }]);
+        let mut large = [
+            Pass::Compute(&heavy[..31]),
+            copy_back(),
+            Pass::Compute(&heavy[..32]),
+            copy_back(),
+            Pass::Compute(&heavy[..32]),
+            copy_back(),
+            Pass::Compute(&heavy[..32]),
+        ];
+        let below_threshold = PassSubmission { waits: &[], passes: &large, signals: &[] };
+        assert!(metal.try_submit_guest_parallel_for_test(&queue, &below_threshold).is_none());
+        large[0] = Pass::Compute(&heavy[..32]);
+
+        // Release the submission wait and previous queue ticket in both orders.
+        for (run, release_queue_first) in [false, true].into_iter().enumerate() {
+            if run > 0 {
+                metal.write_buffer(&heap, 0, &buf_b, ptr_b, BYTES as u32);
+                stage_guest();
+            }
+            let base = queue.3.get() + 1;
+            queue.3.set(base);
+            let gate = metal.create_fence(0).unwrap();
+            let value = 2 + run as u64;
+            let work = PassSubmission {
+                waits: &[(&gate, 1)],
+                passes: &large,
+                signals: &[(&fence, value)],
+            };
+            let before_parallel = metal.committed.get();
+            let result = metal.try_submit_guest_parallel_for_test(&queue, &work);
+            let release_queue = || queue.2.setSignaledValue(queue.2.signaledValue().max(base));
+            let release_submission = || metal.signal(&gate, 1);
+            let blocked = if release_queue_first {
+                release_queue();
+                let blocked = !metal.wait(&fence, value, 20);
+                release_submission();
+                blocked
+            } else {
+                release_submission();
+                let blocked = !metal.wait(&fence, value, 20);
+                release_queue();
+                blocked
+            };
+
+            result.expect("128 dispatches should split across command buffers").unwrap();
+            assert!(metal.wait(&fence, value, 5000));
+            assert!(blocked);
+            let chunks = metal.committed.get() - before_parallel;
+            assert!(chunks >= 2);
+            assert_eq!(queue.3.get(), base + chunks);
+            assert_eq!(queue.2.signaledValue(), base + chunks);
+            // SAFETY: the last chunk signaled the fence after all readback writes.
+            let out = unsafe { std::slice::from_raw_parts(ptr_b.cast::<u32>(), N) };
+            assert_eq!(out, &[0x0505_0505u32 + 7 + 3 * run as u32; N]);
+        }
     }
 
     #[test]
