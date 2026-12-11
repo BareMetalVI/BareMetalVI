@@ -45,29 +45,29 @@ final class QuickTests: XCTestCase {
         let older = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"presetID":"play"}"#.utf8))
         XCTAssertEqual(older.pinnedSwitches, [])
         let doubled = try JSONDecoder().decode(SettingsData.self, from: Data(
-            #"{"pinnedSwitches":["BAREMETAL_B","BAREMETAL_A","BAREMETAL_B"]}"#.utf8))
-        XCTAssertEqual(doubled.pinnedSwitches, ["BAREMETAL_B", "BAREMETAL_A"])
+            #"{"pinnedSwitches":["BAREMETAL_FAST_HASH","BAREMETAL_GD_DIRECT","BAREMETAL_FAST_HASH"]}"#.utf8))
+        XCTAssertEqual(doubled.pinnedSwitches, ["BAREMETAL_FAST_HASH", "BAREMETAL_GD_DIRECT"])
 
         let store = SettingsStore(persisting: false)
         XCTAssertEqual(store.data.presetID, "play")
 
-        store.pinSwitch("BAREMETAL_FOO")
-        store.pinSwitch("BAREMETAL_FOO")
-        XCTAssertEqual(store.data.pinnedSwitches, ["BAREMETAL_FOO"])
-        XCTAssertTrue(store.isSwitchPinned("BAREMETAL_FOO"))
+        store.pinSwitch("BAREMETAL_ARGS_MEMO")
+        store.pinSwitch("BAREMETAL_ARGS_MEMO")
+        XCTAssertEqual(store.data.pinnedSwitches, ["BAREMETAL_ARGS_MEMO"])
+        XCTAssertTrue(store.isSwitchPinned("BAREMETAL_ARGS_MEMO"))
         XCTAssertEqual(store.data.presetID, "play")
-        XCTAssertNil(store.data.launchSwitches["BAREMETAL_FOO"])
+        XCTAssertNil(store.data.launchSwitches["BAREMETAL_ARGS_MEMO"])
 
         let encoded = try JSONEncoder().encode(store.data)
         let decoded = try JSONDecoder().decode(SettingsData.self, from: encoded)
-        XCTAssertEqual(decoded.pinnedSwitches, ["BAREMETAL_FOO"])
+        XCTAssertEqual(decoded.pinnedSwitches, ["BAREMETAL_ARGS_MEMO"])
 
-        store.togglePinSwitch("BAREMETAL_FOO")
+        store.togglePinSwitch("BAREMETAL_ARGS_MEMO")
         XCTAssertEqual(store.data.pinnedSwitches, [])
-        XCTAssertFalse(store.isSwitchPinned("BAREMETAL_FOO"))
+        XCTAssertFalse(store.isSwitchPinned("BAREMETAL_ARGS_MEMO"))
 
-        store.pinSwitch("BAREMETAL_BAR")
-        store.unpinSwitch("BAREMETAL_BAR")
+        store.pinSwitch("BAREMETAL_ENCODE_DEDUP")
+        store.unpinSwitch("BAREMETAL_ENCODE_DEDUP")
         XCTAssertEqual(store.data.pinnedSwitches, [])
     }
 
