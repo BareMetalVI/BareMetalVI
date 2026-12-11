@@ -46,6 +46,7 @@ pub(crate) mod dropped_work;
 mod span_mru;
 pub mod freed;
 mod entries;
+mod fence_access;
 pub(super) mod exposure;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;
@@ -108,6 +109,11 @@ pub use glue::{
 /// For the window title: generated pictures shown, with `BAREMETAL_PRESENT_INTERPOLATION=on`.
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::present::generated_shown;
+
+#[cfg(target_os = "macos")]
+fn fence_offlock() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::FENCE_OFFLOCK)
+}
 
 /// Whether small reads of pool-backed title memory skip the kernel call
 /// (`BAREMETAL_PLAIN_READS`, off by default; [`memory::PoolTable::read_plain`]).

@@ -255,6 +255,8 @@ super::switches! {
         "1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16)";
     FAST_HASH: Enum = "1", Gpu, Experimental, Value,
         "1 uses multiply hashing for hot GPU cache and residency lookup keys (#537, expires 2026-12-16)";
+    FENCE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31)";
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
