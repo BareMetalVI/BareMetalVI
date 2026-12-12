@@ -584,6 +584,7 @@ impl Metal {
                         Ok(()) => {
                             let mut st = self.metalfx_framegen.borrow_mut();
                             st.presented += 1;
+                            crate::present_interp::note_framegen_shown();
                             if st.presented == 1 || st.presented.is_multiple_of(64) {
                                 tracing::info!(
                                     presented = st.presented,

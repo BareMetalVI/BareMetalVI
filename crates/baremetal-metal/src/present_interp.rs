@@ -54,6 +54,15 @@ pub fn generated_shown() -> Option<u64> {
     SHOWING.load(Relaxed).then(|| SHOWN.load(Relaxed))
 }
 
+/// A generated picture put on screen by the submit-time frame-generation path
+/// (`BAREMETAL_FRAME_GENERATION=1` / `BAREMETAL_METALFX_DIRECT=1`): counted for the window
+/// title exactly like the present-time interpolator's own pictures. That path stands down
+/// while this one presents (and vice versa), so the title never double-counts.
+pub(crate) fn note_framegen_shown() {
+    SHOWING.store(true, Relaxed);
+    SHOWN.fetch_add(1, Relaxed);
+}
+
 /// Real frames per log line.
 const LOG_EVERY: u64 = 64;
 
