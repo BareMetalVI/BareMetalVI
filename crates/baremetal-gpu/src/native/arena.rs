@@ -321,7 +321,7 @@ impl PassSlabs {
             }
             Pass::Compute(_) | Pass::ClearColorRects { .. } => {}
             #[cfg(target_os = "macos")]
-            Pass::Ambient(_) | Pass::Upscale(_) => {}
+            Pass::Ambient(_) | Pass::Upscale(_) | Pass::FrameGen(_) => {}
         }
     }
 
