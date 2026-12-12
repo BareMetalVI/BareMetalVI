@@ -85,6 +85,9 @@ pub struct Metal {
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
+    /// `BAREMETAL_FRAME_GENERATION=1`'s MetalFX frame interpolator.
+    #[cfg(target_os = "macos")]
+    pub(crate) metalfx_framegen: std::cell::RefCell<crate::gfx::metalfx_framegen::FrameGenState>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -717,6 +720,8 @@ impl Metal {
             ambient: std::cell::RefCell::new(ambient),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
+            #[cfg(target_os = "macos")]
+            metalfx_framegen: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),

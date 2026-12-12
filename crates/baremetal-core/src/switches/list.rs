@@ -29,6 +29,8 @@ super::switches! {
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+    FRAME_GENERATION: Bool = "off", App, Experimental, Number,
+        "Enables Apple MetalFX FrameInterpolator (one interpolated frame between rendered frames, 2x displayed at most, +1 frame latency); refuses counted where jitter/reset/camera are not threaded; default off";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
@@ -39,6 +41,8 @@ super::switches! {
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    METALFX_DIRECT: Bool = "off", App, Experimental, Number,
+        "MetalFX host-side direct mode (picker=6, no title FFX): temporal scaler upscales the final targets to the title output size and the FrameInterpolator adds in-between frames, with host estimates (jitter 0, reset on first frame/scene change, estimated camera) instead of refusing; for measuring only, ghosting risk documented";
     NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,

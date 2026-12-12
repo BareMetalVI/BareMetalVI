@@ -7499,23 +7499,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Vec::new()
         };
         #[cfg(target_os = "macos")]
-        let upscale: Vec<(usize, UpscalePass<Rc<B::Texture>>)> =
-            if super::metalfx::on() && groups.iter().any(|g| matches!(g, Group::Upscale(_))) {
-                groups
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(n, group)| {
-                        let Group::Upscale(k) = group else { return None };
-                        let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
-                        super::metalfx::pass(*constants, inputs, root, |root, at, write| {
-                            self.ambient_image(root, at, write)
-                        })
-                        .map(|pass| (n, pass))
+        let (upscale_on, framegen_on) = (super::metalfx::on(), super::metalfx::framegen_on());
+        #[cfg(target_os = "macos")]
+        let (upscale, framegen): (
+            Vec<(usize, UpscalePass<Rc<B::Texture>>)>,
+            Vec<(usize, FrameGenPass<Rc<B::Texture>>)>,
+        ) = if (upscale_on || framegen_on)
+            && groups.iter().any(|g| matches!(g, Group::Upscale(_)))
+        {
+            groups
+                .iter()
+                .enumerate()
+                .filter_map(|(n, group)| {
+                    let Group::Upscale(k) = group else { return None };
+                    let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
+                    super::metalfx::pass(*constants, inputs, root, |root, at, write| {
+                        self.ambient_image(root, at, write)
                     })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                    .map(|(upscale_pass, framegen_pass)| ((n, upscale_pass), (n, framegen_pass)))
+                })
+                .unzip()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // A chain frame-generation pass pushed below (at the `Upscale` group, from the recorded
+        // FidelityFX pass) and the draw-target one must never encode twice in one submission.
+        #[cfg(target_os = "macos")]
+        let mut chain_framegen = false;
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
@@ -7537,8 +7547,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 #[cfg(target_os = "macos")]
                 Group::Upscale(_) => {
-                    let Some((_, pass)) = upscale.iter().find(|(idx, _)| *idx == n) else { continue };
-                    Pass::Upscale(pass)
+                    // The upscale (when asked) and, right after it, the interpolated frame
+                    // (`BAREMETAL_FRAME_GENERATION=1`): both from the one recorded chain pass.
+                    if upscale_on {
+                        if let Some((_, pass)) = upscale.iter().find(|(idx, _)| *idx == n) {
+                            passes.push(Pass::Upscale(pass));
+                        }
+                    }
+                    if framegen_on {
+                        if let Some((_, pass)) = framegen.iter().find(|(idx, _)| *idx == n) {
+                            passes.push(Pass::FrameGen(pass));
+                            chain_framegen = true;
+                        }
+                    }
+                    continue;
                 }
                 Group::Compute(..) => {
                     let (s, e) = compute_spans[n];
@@ -7799,6 +7821,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     })
                 }
             });
+        }
+        // The interpolated frame (`BAREMETAL_FRAME_GENERATION=1`): this submission's draws choose
+        // the frame's colour, depth and motion vectors and the output it writes, and the pass runs
+        // after everything else in the submission. Declared before `passes`, which borrows it.
+        #[cfg(target_os = "macos")]
+        let (framegen_pass, direct_pass) = if framegen_on {
+            let draws: Vec<(Vec<std::rc::Rc<B::Texture>>, Option<std::rc::Rc<B::Texture>>)> = cmds
+                .iter()
+                .filter_map(|c| match c {
+                    Cmd::Draw { targets, .. } => Some((targets.color.to_vec(), targets.depth.clone())),
+                    _ => None,
+                })
+                .collect();
+            let refs: Vec<(&[std::rc::Rc<B::Texture>], Option<&std::rc::Rc<B::Texture>>)> = draws
+                .iter()
+                .map(|(colour, depth)| (colour.as_slice(), depth.as_ref()))
+                .collect();
+            let threaded = super::metalfx::last_constants();
+            // Direct mode (picker=6, no chain): the host temporal scaler on the same final
+            // targets, built before the interpolator pass so its scene-change reset is read
+            // once. Never beside the chain upscale (`UPSCALER=9` owns that path).
+            let direct_pass = if super::metalfx::direct() && !upscale_on {
+                self.backend.direct_upscale_pass(&refs, threaded.map(|c| (c.jitter, c.reset)))
+            } else {
+                None
+            };
+            (self.backend.framegen_pass(&refs, threaded.map(|c| (c.jitter, c.reset))), direct_pass)
+        } else {
+            (None, None)
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(pass) = &direct_pass {
+            passes.push(Pass::Upscale(pass));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(pass) = &framegen_pass && !chain_framegen {
+            passes.push(Pass::FrameGen(pass));
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]

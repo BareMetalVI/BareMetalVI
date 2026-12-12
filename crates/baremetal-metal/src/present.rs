@@ -442,8 +442,10 @@ impl PresentBackend for Metal {
         objc2::rc::autoreleasepool(|_| {
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
-            let src = first.view_without_srgb(self);
-            let Some((drawable, real_at)) = self.generated(queue, surface, hdr, &src, &sources[1..], drawable)? else {
+        let base = first.view_without_srgb(self);
+        let direct = self.direct_base_frame(sources);
+        let src = direct.as_ref().unwrap_or(&base);
+        let Some((drawable, real_at)) = self.generated(queue, surface, hdr, src, &sources[1..], drawable)? else {
                 // The drawable worker presents the real picture.
                 if counting_green() {
                     surface.green.borrow_mut().presented();
@@ -485,6 +487,20 @@ impl PresentBackend for Metal {
             };
             cb.commit();
             drop(commit_gate);
+            if direct.is_some() {
+                let mut st = self.metalfx_framegen.borrow_mut();
+                st.direct_written = false;
+                st.direct_presented += 1;
+                if st.direct_presented == 1 || st.direct_presented.is_multiple_of(64) {
+                    tracing::info!(
+                        direct_presented = st.direct_presented,
+                        scaled = ?(src.width(), src.height()),
+                        frames = surface.frames.get(),
+                        "metalfx direct: scaled frames presented as base"
+                    );
+                }
+            }
+            self.present_framegen(queue, surface, sources, hdr);
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
                 if let Some((buf, bgra)) = probe {
@@ -496,6 +512,132 @@ impl PresentBackend for Metal {
             surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
+    }
+}
+
+impl Metal {
+    /// Direct mode's base frame: the temporal scaler's private output written this frame,
+    /// shown instead of the title's own upscaled output (overlays composited over it as over
+    /// the title's). `None` (not written, refused, or direct mode off) leaves the caller's
+    /// normal base in charge. The written flag is consumed only by a successful scaled present
+    /// (see the call site): a refused encode clears it at encode time, and the next frame's
+    /// encode rewrites it before its present, so a still-set flag never shows a refused frame.
+    fn direct_base_frame(&self, sources: &[&Texture]) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        if !baremetal_core::switches::METALFX_DIRECT.on() {
+            return None;
+        }
+        let st = self.metalfx_framegen.borrow();
+        let (Some(scaled), true) = (st.direct_output.clone(), st.direct_written) else { return None };
+        if sources.first().is_some_and(|first| std::ptr::eq(*first, &*scaled)) {
+            return None;
+        }
+        Some(scaled.metal().clone())
+    }
+
+    /// After the base frame, under `BAREMETAL_FRAME_GENERATION=1`, shows the interpolated
+    /// frame MetalFX just wrote, with the base's overlay planes composited over it as over the
+    /// base: twice the displayed frames, one frame behind. A drawable that does not come (or
+    /// any error) degrades to the base frame alone, said once, so presents never stall here.
+    /// Stands down while their interpolation owns presentation (`PRESENT_INTERPOLATION=on`).
+    fn present_framegen(&self, queue: &Queue, surface: &Surface, sources: &[&Texture], hdr: bool) {
+        if !(baremetal_core::switches::FRAME_GENERATION.on()
+            || baremetal_core::switches::METALFX_DIRECT.on())
+        {
+            return;
+        }
+        if surface.interp.borrow().mode() != crate::present_pair::Mode::Off {
+            return;
+        }
+        let Some(interpolated) = self.metalfx_framegen.borrow().output.clone() else {
+            // Nothing written (or cleared after a refusal): the base frame stands alone, counted.
+            self.metalfx_framegen.borrow_mut().missed += 1;
+            return;
+        };
+        if sources.first().is_some_and(|first| std::ptr::eq(*first, &*interpolated)) {
+            return;
+        }
+        // Direct mode's interpolated frame is 1:1 at the render size (a larger interpolator
+        // output holds only the input-sized upper-left region); the present shader's
+        // full-screen triangle stretches it over the drawable, exactly as it stretches every source.
+        let mut shown: Vec<&Texture> = vec![&interpolated];
+        shown.extend(sources.iter().skip(1).copied());
+        // The drawable worker answers asynchronously, as it does for the base present's
+        // caller, so poll briefly for the second drawable instead of losing the race; past
+        // the deadline the base frame stands alone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+        loop {
+            match next_drawable(surface, hdr) {
+                Ok(Some(drawable)) => {
+                    let target = drawable.texture();
+                    let Some(cb) = queue.0.commandBuffer() else {
+                        self.metalfx_framegen.borrow_mut().refused += 1;
+                        break;
+                    };
+                    let out = (|| -> Result<(), String> {
+                        self.draw_planes(surface, &cb, &target, interpolated.metal(), &shown[1..])?;
+                        let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
+                        cb.presentDrawable(presentable);
+                        cb.commit();
+                        Ok(())
+                    })();
+                    match out {
+                        Ok(()) => {
+                            let mut st = self.metalfx_framegen.borrow_mut();
+                            st.presented += 1;
+                            if st.presented == 1 || st.presented.is_multiple_of(64) {
+                                tracing::info!(
+                                    presented = st.presented,
+                                    written = st.written,
+                                    refused = st.refused,
+                                    missed = st.missed,
+                                    short = st.short,
+                                    frames = surface.frames.get(),
+                                    base = ?sources.first().map(|source| source.dimensions()),
+                                    interpolated = ?interpolated.dimensions(),
+                                    drawable = ?(target.width(), target.height()),
+                                    "metalfx framegen: interpolated frames presented"
+                                );
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            self.metalfx_framegen.borrow_mut().refused += 1;
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                tracing::warn!(%error, "metalfx framegen: interpolated frame not presented; base frame only");
+                            });
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let mut st = self.metalfx_framegen.borrow_mut();
+                        st.short += 1;
+                        if st.short.is_multiple_of(64) {
+                            tracing::info!(
+                                short = st.short,
+                                written = st.written,
+                                refused = st.refused,
+                                missed = st.missed,
+                                presented = st.presented,
+                                "metalfx framegen: no drawable for the interpolated frame; base frame only"
+                            );
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                Err(error) => {
+                    self.metalfx_framegen.borrow_mut().refused += 1;
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(%error, "metalfx framegen: interpolated frame not presented; base frame only");
+                    });
+                    break;
+                }
+            }
+        }
     }
 }
 

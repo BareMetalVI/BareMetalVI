@@ -12,6 +12,8 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
+#[cfg(target_os = "macos")]
+pub(crate) mod metalfx_framegen;
 pub mod metalfx_upscale;
 mod buffer_batch;
 mod compute_barriers;
@@ -1122,6 +1124,11 @@ fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitc
 }
 
 impl Texture {
+    /// The host Metal texture itself.
+    pub(crate) fn metal(&self) -> &Retained<ProtocolObject<dyn MTLTexture>> {
+        &self.tex
+    }
+
     /// Width and height of mip 0 of the host Metal texture.
     pub fn dimensions(&self) -> (usize, usize) {
         (self.meta.width, self.meta.height)
@@ -2736,6 +2743,22 @@ impl ResourceBackend for Metal {
         MTLResource::allocatedSize(&*t.tex) as u64
     }
 
+    fn framegen_pass(
+        &self,
+        draws: &[(&[Rc<Texture>], Option<&Rc<Texture>>)],
+        threaded: Option<([f32; 2], bool)>,
+    ) -> Option<FrameGenPass<Rc<Texture>>> {
+        self.framegen_inputs(draws, threaded)
+    }
+
+    fn direct_upscale_pass(
+        &self,
+        draws: &[(&[Rc<Texture>], Option<&Rc<Texture>>)],
+        threaded: Option<([f32; 2], bool)>,
+    ) -> Option<UpscalePass<Rc<Texture>>> {
+        self.direct_upscale_inputs(draws, threaded)
+    }
+
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
         let mtl_format = pixel_format(d.format);
         let ty = tex_type(d.dim);
@@ -3393,6 +3416,10 @@ impl GraphicsBackend for Metal {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
+                Pass::FrameGen(pass) => {
+                    self.encode_framegen(&cb, pass, order);
+                    Ok(())
+                }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
@@ -3419,7 +3446,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::FrameGen(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {

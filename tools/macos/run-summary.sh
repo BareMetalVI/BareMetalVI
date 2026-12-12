@@ -184,6 +184,16 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     if (match(line, /mesh_drawn=[0-9]+/)) mr_dr = substr(line, RSTART + 11, RLENGTH - 11) + 0
     mr_seen = 1
   }
+  # MetalFX frame generation counters, from its last periodic written line (the encode-side
+  # report every 64 encodes; encode_cpu_us/encode_timed are 0 unless BAREMETAL_TRACE_FRAME_TIME
+  # timed the encodes).
+  if (line ~ /metalfx framegen: interpolated frames written/) {
+    mf_seen = 1
+    mf_written = kvnum(line, "written"); mf_refused = kvnum(line, "refused")
+    mf_missed = kvnum(line, "missed"); mf_presented = kvnum(line, "presented")
+    mf_short = kvnum(line, "short")
+    mf_cpu = kvnum(line, "encode_cpu_us"); mf_timed = kvnum(line, "encode_timed")
+  }
   # Work dropped or zeroed that no other line counts (#17; BAREMETAL_TRACE_FRAME_TIME): totals for
   # the run, from its last line.
   if (line ~ /dropped or zeroed work so far/) {
@@ -369,6 +379,12 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   emit("row", "slow translations", ntr + 0)
   emit("row", "slow translation s", sprintf("%.1f", trtot / 1000))
   if (mr_seen) emit("row", "mesh refused (no pipeline)", mr_np + 0)
+  if (mf_seen) {
+    emit("row", "metalfx written", mf_written + 0)
+    emit("row", "metalfx presented", mf_presented + 0)
+    emit("row", "metalfx encode_cpu_us", mf_cpu + 0)
+    emit("row", "metalfx encode_timed", mf_timed + 0)
+  }
   if (dz_seen) {
     emit("row", "depth rect clears dropped", dz_rect)
     emit("row", "texture reads assumed zero", dz_tex)
@@ -479,6 +495,12 @@ END {
       k = top(mpn, nmp, 10, ix)
       for (i = 1; i <= k; i++) printf "  %6d  %s\n", mpn[ix[i]], substr(mpk[ix[i]], 1, 150)
     } else if (mr_np + mr_ol + mr_cv) print "  (BAREMETAL_TRACE_TARGETS=1 names their pipelines)"
+    print ""
+  }
+
+  if (mf_seen) {
+    printf "-- metalfx framegen (last periodic line): written %d, refused %d, missed %d, presented %d, short %d\n", mf_written, mf_refused, mf_missed, mf_presented, mf_short
+    printf "  encode CPU (BAREMETAL_TRACE_FRAME_TIME): %d us total over %d timed encodes (%.1f us/encode)\n", mf_cpu, mf_timed, mf_timed ? mf_cpu / mf_timed : 0
     print ""
   }
 
@@ -650,6 +672,7 @@ baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 @ESC@[2m2026-01-01T00:00:08.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal: run totals: peak_footprint_mb=24800
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
 baremetal_metal::frame_time: frame time: wall=999.0 prep=999.0
+@ESC@[2m2026-01-01T00:00:08.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_metal::gfx::metalfx_framegen: metalfx framegen: interpolated frames written written=320 refused=0 missed=3 presented=318 short=0 encode_cpu_us=45000 encode_timed=320
 @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::ab: ab phase 1: BAREMETAL_PLAIN_READS=0
 baremetal_metal::frame_time: frame time: wall=800.0 ab_phase=1 ab_settled=0 prep=800.0
 baremetal_metal::frame_time: frame time: wall=50.0 ab_phase=1 ab_settled=1 prep=2.0 copy_back=1.0
@@ -689,6 +712,8 @@ LOG2
   chk 'prewarm: 8192 shaders, 31 MB of DXIL, from t=+3.0s to t=+3.0s'
   chk 'slow translations (20 ms or more): 2, total 82.9 s; slowest 10:'
   chk '82912 ms  hash=0123456789abcdef stage=Ms size=250000'; chk '25 ms  hash=fedcba9876543210 stage=refused size=1000'
+  chk '-- metalfx framegen (last periodic line): written 320, refused 0, missed 3, presented 318, short 0'
+  chk 'encode CPU (BAREMETAL_TRACE_FRAME_TIME): 45000 us total over 320 timed encodes (140.6 us/encode)'
   chk '-- dropped or zeroed work (last line): depth rect clears 3, texture reads assumed zero 17, shader refusals 300, unimplemented imports returned 0 5'
   printf '%s\n' "$out" | grep -q 'N .*dropped or zeroed work so far' && { echo "self-test FAIL: the dropped or zeroed line counted as a warning"; ok=0; }
   printf '%s\n' "$cmp" | grep -q 'shader refusals (total) *300 *- *changed' || { echo "self-test FAIL: compare shader refusals"; ok=0; }

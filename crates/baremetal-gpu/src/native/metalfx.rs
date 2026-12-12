@@ -11,6 +11,7 @@
 
 use super::glue::MetalList;
 use super::list::{Cmd, Root};
+use baremetal_backend::resources::FrameGenPass;
 use baremetal_backend::resources::GraphicsBackend;
 use baremetal_backend::resources::UpscalePass;
 use baremetal_metal::metal::Metal;
@@ -97,6 +98,33 @@ thread_local! {
     static INPUTS: RefCell<Option<(usize, Vec<Option<Root<Metal>>>)>> = const { RefCell::new(None) };
     /// The list a FidelityFX chain began in and has not ended in.
     static OPEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The last FidelityFX constants read at an output pass (jitter/reset), for the draw-target
+    /// frame-generation path, whose draws carry no such CBV (#745).
+    static LAST: std::cell::Cell<Option<Constants>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most recently read FidelityFX constants, if the compute chain has run on this thread.
+pub(super) fn last_constants() -> Option<Constants> {
+    LAST.with(|c| c.get())
+}
+
+/// Whether `BAREMETAL_FRAME_GENERATION=1` asks for the interpolated frame beside the upscale
+/// (#745's chain recorded for it either way; without `BAREMETAL_UPSCALER=9` FidelityFX's own
+/// output is kept and only the interpolation is added). `BAREMETAL_METALFX_DIRECT=1` also
+/// enables it (host-side direct mode on the final targets, no title FFX needed).
+pub(super) fn framegen_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        baremetal_core::switches::FRAME_GENERATION.on() || direct()
+    })
+}
+
+/// Whether `BAREMETAL_METALFX_DIRECT=1` runs MetalFX host-side on the final targets with
+/// host estimates (jitter 0, generous reset, estimated camera) instead of refusing for
+/// unthreaded title inputs. Measuring only; ghosting risk documented at the switch.
+pub(super) fn direct() -> bool {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    *DIRECT.get_or_init(|| baremetal_core::switches::METALFX_DIRECT.on())
 }
 
 /// Whether a dispatch of `hash` in list `key` is one of FidelityFX's that `9` leaves out, and
@@ -136,7 +164,7 @@ pub(super) fn skip(l: &MetalList) -> bool {
 /// and [`after`] run: only FidelityFX's programs, the only ones they act on (#16). Every other
 /// dispatch stays list-local under `9` and `9-check`.
 pub(super) fn takes_lock(l: &MetalList) -> bool {
-    on() && crate::pipeline::compute_shader(l.pipeline as crate::object::This)
+    (on() || framegen_on()) && crate::pipeline::compute_shader(l.pipeline as crate::object::This)
         .is_some_and(|shader| in_chain(&shader.hash))
 }
 
@@ -199,6 +227,7 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
                 return;
             };
             if let Some(constants) = constants(&root).map(|c| Constants { left_out, ..c }) {
+                LAST.set(Some(constants));
                 l.list.cmds.push(Cmd::Upscale {
                     constants,
                     inputs,
@@ -252,14 +281,16 @@ fn shape<B: GraphicsBackend>(root: &Option<Root<B>>) -> String {
     }
 }
 
-/// The pass for one recorded check, its textures found by `image(root, entry, write)` as the
-/// submission binds them; `None` (said once, and counted) when one is missing.
-pub(super) fn pass<B: GraphicsBackend, T>(
+/// The passes for one recorded check, their textures found by `image(root, entry, write)` as the
+/// submission binds them; `None` (said once, and counted) when one is missing. The frame
+/// generation pass takes the same inputs: the interpolator reads what the upscaler reads, and
+/// its output is the upscaler's output size.
+pub(super) fn pass<B: GraphicsBackend, T: Clone>(
     constants: Constants,
     inputs: &[Option<Root<B>>],
     root: &[Option<Root<B>>],
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
-) -> Option<UpscalePass<T>> {
+) -> Option<(UpscalePass<T>, FrameGenPass<T>)> {
     let [color, depth, motion] = [COLOR, DEPTH, MOTION].map(|at| image(inputs, at, false));
     let output = image(root, OUT, true);
     let bound = [&color, &depth, &motion, &output].map(Option::is_some);
@@ -277,16 +308,31 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     };
     compare_at_submission(constants, self::constants(root));
     let (jitter, reset, replace) = (constants.jitter, constants.reset, asked() == Some(true));
-    Some(UpscalePass {
-        color,
-        depth,
-        motion,
-        output,
-        jitter,
-        reset,
-        replace,
-        left_out: constants.left_out,
-    })
+    Some((
+        UpscalePass {
+            color: color.clone(),
+            depth: depth.clone(),
+            motion: motion.clone(),
+            output: output.clone(),
+            jitter,
+            reset,
+            replace,
+            left_out: constants.left_out,
+            direct: false,
+        },
+        FrameGenPass {
+            color,
+            depth,
+            motion,
+            output,
+            // The chain carries the title's jitter and reset (read above); it carries no camera
+            // parameters, and none are threaded anywhere yet (#745): the interpolator fails
+            // closed on `camera: None`, counted, until they are.
+            jitter: Some(jitter),
+            reset: Some(reset),
+            camera: None,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -468,8 +514,10 @@ mod tests {
             Some(format!("{side} {}.{} {write}", at.0, at.1))
         };
         let other: Vec<Option<Root<Metal>>> = vec![None; 4];
-        let pass = pass(constants, &none, &other, named).expect("all bound");
+        let (pass, framegen) = pass(constants, &none, &other, named).expect("all bound");
         assert_eq!(pass.color, "main 1.3 false");
+        assert_eq!(framegen.color, "main 1.3 false");
+        assert_eq!(framegen.camera, None);
         assert_eq!(pass.depth, "main 1.2 false");
         assert_eq!(pass.motion, "main 1.1 false");
         assert_eq!(pass.output, "output 0.2 true");

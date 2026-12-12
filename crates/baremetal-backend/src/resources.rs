@@ -456,6 +456,32 @@ pub trait ResourceBackend: ComputeBackend {
     fn texture_bytes(&self, _tex: &Self::Texture) -> u64 {
         0
     }
+    /// The frame-interpolation inputs of this submission's draws
+    /// (`BAREMETAL_FRAME_GENERATION=1`): each draw's colour targets and its depth target, the
+    /// backend choosing the frame's colour, depth and motion vectors at the render size (a frame
+    /// spans several submissions, so they are remembered across them) and the output whose size
+    /// the interpolated frame takes. `None` where the backend has none, or this submission does
+    /// not write the frame's output.
+    fn framegen_pass(
+        &self,
+        _draws: &[(&[std::rc::Rc<Self::Texture>], Option<&std::rc::Rc<Self::Texture>>)],
+        _threaded: Option<([f32; 2], bool)>,
+    ) -> Option<FrameGenPass<std::rc::Rc<Self::Texture>>> {
+        None
+    }
+    /// The host-side direct temporal-upscale inputs of this submission's draws
+    /// (`BAREMETAL_METALFX_DIRECT=1` on a picker=6 lift, no FidelityFX chain): the same
+    /// colour/depth/motion scene selection as [`Self::framegen_pass`], a backend-owned private
+    /// output at the title output's size, and the threaded jitter/reset where the chain read
+    /// them (host estimates otherwise). `None` where the backend has none, or this submission
+    /// does not write the frame's output.
+    fn direct_upscale_pass(
+        &self,
+        _draws: &[(&[std::rc::Rc<Self::Texture>], Option<&std::rc::Rc<Self::Texture>>)],
+        _threaded: Option<([f32; 2], bool)>,
+    ) -> Option<UpscalePass<std::rc::Rc<Self::Texture>>> {
+        None
+    }
     fn create_texture_view(
         &self,
         tex: &Self::Texture,
@@ -1035,12 +1061,51 @@ pub struct UpscalePass<T> {
     pub replace: bool,
     /// FidelityFX's own dispatches were left out this frame: only MetalFX writes the output.
     pub left_out: bool,
+    /// Host-side direct mode (`BAREMETAL_METALFX_DIRECT=1`, picker=6): the scaler wrote the
+    /// backend's private `output` from the draws' final targets; presentation shows that
+    /// output as the base frame instead of the title's own upscaled output. Not the
+    /// FidelityFX-replacing path, so it never sets the host's left-out state.
+    pub direct: bool,
+}
+
+/// Camera parameters frame interpolation reads for the frame (`MTLFXFrameInterpolator`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameGenCamera {
+    /// Near plane distance.
+    pub near: f32,
+    /// Far plane distance.
+    pub far: f32,
+    /// Vertical field of view in degrees.
+    pub fov_degrees: f32,
+}
+
+/// MetalFX frame interpolation (`BAREMETAL_FRAME_GENERATION=1`): the same colour, depth and
+/// motion the temporal upscaler reads and the output it writes to (its size and format fix the
+/// interpolator's output; the backend writes it into a private texture of that shape), with that
+/// frame's jitter and history reset. The interpolated frame is shown after the base frame; the
+/// HUD is not interpolated but composited over both at presentation.
+///
+/// `jitter` and `reset` are threadable from the FidelityFX constants (CBV 3 +0x18/+0x48) once
+/// that chain has run; `camera` is `None` where no source exposes it — no near/far/fov source
+/// has been identified on either path (#745): the draw path's roots are descriptor tables/views.
+/// The backend then fails closed, counted as a refusal naming the missing input, rather than
+/// inventing values the interpolator would ghost on. The interpolator inserts exactly one frame
+/// between two rendered frames: at most twice the displayed rate, one frame of latency.
+pub struct FrameGenPass<T> {
+    pub color: T,
+    pub depth: T,
+    pub motion: T,
+    pub output: T,
+    pub jitter: Option<[f32; 2]>,
+    pub reset: Option<bool>,
+    pub camera: Option<FrameGenCamera>,
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
+    FrameGen(&'a FrameGenPass<std::rc::Rc<B::Texture>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
