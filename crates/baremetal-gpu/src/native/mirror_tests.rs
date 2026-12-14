@@ -5,6 +5,13 @@ use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 use baremetal_backend::guest_descriptor::GuestEntry;
 
+impl<B: DescriptorBackend> NativeHost<B> {
+    pub(in crate::native) fn evict_test_mirrors(&self) {
+        self.mirror_cache.take();
+        self.mirror_cache_index.take();
+    }
+}
+
 #[derive(Default)]
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
@@ -5237,6 +5244,33 @@ fn check_cached_typed_mirror(mode: mirror_cache::PrepMode) {
     );
     h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_typed), None);
     assert_eq!(h.backend.writes.get(), writes_before + 1, "no second write needed");
+
+    // An earlier encoded dispatch may still read slot 2. Refresh the same
+    // descriptor for a pass that does not itself read typed buffers.
+    heap.mirrored.borrow_mut().remove(&2);
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_raw));
+    assert_eq!(
+        h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 2)],
+        EntryDetail::Buffer(Some((Format::Rgba32Float, false))),
+        "same explicit buffer lost its typed view during an unrelated table refresh"
+    );
+    assert!(!heap.typed_pending.borrow().contains(2));
+
+    // Repeating the same operation without the mirror cache must preserve
+    // the bound view too. Replacing it with a different view must not.
+    h.cache_mirrors = false;
+    heap.mirrored.borrow_mut().remove(&2);
+    assert!(h.mirror(start + 64).unwrap());
+    let slot = (std::ptr::from_ref(&heap.heap) as usize, 2);
+    assert_eq!(h.backend.details.borrow()[&slot], EntryDetail::Buffer(Some((Format::Rgba32Float, false))),
+        "uncached refresh demoted the same explicit view");
+    assert!(!heap.typed_pending.borrow().contains(2));
+    desc[10] = 0x7000_0200;
+    crate::descriptor::record(start + 64, View::Placed(false, res, desc));
+    assert!(h.mirror(start + 64).unwrap());
+    assert_eq!(h.backend.details.borrow()[&slot], EntryDetail::Buffer(None));
+    assert!(heap.typed_pending.borrow().contains(2));
+    assert_eq!(h.backend.argument_words(&heap.heap, 2), Some([0x3000_0200, 0, 128]));
 }
 
 #[test]
