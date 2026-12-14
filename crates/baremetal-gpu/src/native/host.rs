@@ -3975,6 +3975,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && let Some(c) = cache.get(&record)
                         && c.kind == heap.kind
                         && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
+                        && !c.needs_live_view_check(&self.backend, &heap.heap, index)
                         && c.span.is_none_or(|(key, ver)| {
                             spans
                                 .as_deref()
@@ -4266,6 +4267,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && let Some(c) = cache.get(&record)
                         && c.kind == heap.kind
                         && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
+                        && !c.needs_live_view_check(&self.backend, &heap.heap, index)
                         && c.span.is_none_or(|(key, ver)| {
                             spans
                                 .as_deref()
@@ -4684,13 +4686,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return Err(e.into());
                     }
                 };
-                self.backend
-                    .write_buffer(&heap.heap, index, &buf, ptr, size);
                 let typed_info = typed_buffer(&view, &resources);
+                // A cache miss can still be a refresh of an explicit typed view
+                // that is in use on the GPU. A raw entry would clear its texture.
+                let retained = typed_info.is_some_and(|(format, writable, explicit)| {
+                    explicit && self.backend.contains_typed_view(
+                        &heap.heap, index, &buf, ptr, size, (format, writable),
+                    )
+                });
+                if retained {
+                    // Don't publish a promoted entry as the lazy raw snapshot for
+                    // this record. Another slot may not need a texture at all.
+                    cacheable = false;
+                } else {
+                    self.backend.write_buffer(&heap.heap, index, &buf, ptr, size);
+                }
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
-                match typed_info {
+                match typed_info.filter(|_| !retained) {
                     Some((fmt, writable, is_explicit)) => {
                         heap.typed_pending.borrow_mut().set_with_meta(
                             index,

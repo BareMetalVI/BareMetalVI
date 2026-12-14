@@ -1466,6 +1466,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         assert!(t.host.mirror(start).unwrap());
         let views_before = t.host.typed_views();
         assert!(heap.typed_pending.borrow().contains(0));
+        assert_eq!(heap.heap.argument_words(0)[1], 0, "{label}: rebind retained a different view");
 
         // Running `pso_raw` first must not materialize `texture_buffer` views.
         let mut l_raw = NativeList::default();
