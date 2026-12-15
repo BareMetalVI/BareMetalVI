@@ -277,13 +277,34 @@ fn builder_container(bytes: &[u8]) -> (bool, bool) {
 
 /// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
 #[cfg(target_os = "macos")]
+static FIRST_BINDS: Mutex<Option<crate::prewarm::FirstBinds>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
 fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> R {
-    static LIST: Mutex<Option<crate::prewarm::FirstBinds>> = Mutex::new(None);
-    let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = FIRST_BINDS.lock().unwrap_or_else(|e| e.into_inner());
     f(list.get_or_insert_with(|| {
         let text = crate::shader_cache::first_binds_file().and_then(|p| std::fs::read_to_string(p).ok());
         crate::prewarm::FirstBinds::parse(text.as_deref().unwrap_or(""))
     }))
+}
+
+/// Serialize the snapshot and rename so a periodic writer cannot replace a newer exit
+/// snapshot. Readers and new binds can still use the list while the file is written.
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_first_binds() {
+    let Some(path) = crate::shader_cache::first_binds_file() else {
+        return;
+    };
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = FIRST_BINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(crate::prewarm::FirstBinds::take_pending);
+    if let Some(text) = pending {
+        crate::prewarm::write(path, &text);
+    }
 }
 
 impl Shader {
@@ -846,15 +867,15 @@ pub(crate) fn bound(this: This) {
     }
     // For the next run's prewarm: these first.
     #[cfg(target_os = "macos")]
-    if let Some(path) = crate::shader_cache::first_binds_file() {
+    if crate::shader_cache::first_binds_file().is_some() {
         let due = with_first_binds(|l| {
             for shader in &p.shaders {
                 l.add(&shader.hash);
             }
             l.due()
         });
-        if let Some(text) = due {
-            crate::prewarm::write(path, &text);
+        if due {
+            flush_first_binds();
         }
     }
 }
@@ -1601,7 +1622,10 @@ mod tests {
         const CHILD: &str = "FIRST_BINDS_EXIT_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "pipeline::tests::exit_persists_partial_first_binds_without_an_archive"])
+                .args([
+                    "--exact",
+                    "pipeline::tests::exit_persists_partial_first_binds_without_an_archive",
+                ])
                 .env(CHILD, "1")
                 .env_remove("BAREMETAL_NO_SHADER_CACHE")
                 .output()
@@ -1627,7 +1651,10 @@ mod tests {
         });
         assert_eq!(std::fs::read_to_string(path).unwrap(), old);
         assert_eq!(crate::save_pipeline_archives(std::time::Duration::ZERO), 0);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "00000000000000ab\n00000000000000cd\n");
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "00000000000000ab\n00000000000000cd\n"
+        );
     }
 
     /// The slow-translation line names a container by the hash the pipeline lines print.
