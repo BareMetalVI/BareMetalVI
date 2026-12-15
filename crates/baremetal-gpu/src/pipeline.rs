@@ -1593,6 +1593,43 @@ mod changed_descriptor_tests {
 
 #[cfg(test)]
 mod tests {
+    // The pipeline cache and its first-bind list are process-wide. Use a child so this
+    // test cannot install a cache in the test runner or inherit another test's list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exit_persists_partial_first_binds_without_an_archive() {
+        const CHILD: &str = "FIRST_BINDS_EXIT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::tests::exit_persists_partial_first_binds_without_an_archive"])
+                .env(CHILD, "1")
+                .env_remove("BAREMETAL_NO_SHADER_CACHE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::shader_cache::use_native_cache(dir.path().to_owned()).unwrap();
+        let path = crate::shader_cache::first_binds_file().unwrap();
+        let old = "00000000000000ab\n";
+        std::fs::write(path, old).unwrap();
+        super::with_first_binds(|list| {
+            assert!(list.contains("00000000000000ab"));
+            assert!(list.add("00000000000000cd"));
+            assert!(!list.add("00000000000000cd"));
+        });
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+        assert_eq!(crate::save_pipeline_archives(std::time::Duration::ZERO), 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "00000000000000ab\n00000000000000cd\n");
+    }
+
     /// The slow-translation line names a container by the hash the pipeline lines print.
     #[cfg(target_os = "macos")]
     #[test]
