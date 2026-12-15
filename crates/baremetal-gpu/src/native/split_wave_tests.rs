@@ -26,6 +26,48 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
 
+// Own GFX10 programs assembled for gfx1030, wave32. RDNA 2 ISA, V_WRITELANE_B32
+// (opcode 865) takes a scalar and writes the selected lane regardless of EXEC.
+fn masked_lane_write32(op: &[u32], user: u32, target: usize, value: u32) {
+    let mut words = vec![
+        0x7E04_0300, // v_mov_b32 v2, v0
+        V_LSHLREV_V1_2_V0,
+        0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBE88_3C6A, // s_and_saveexec_b32 s8, vcc_lo  (only lane 0 enabled)
+    ];
+    words.extend_from_slice(op);
+    words.push(0xBEFE_0308); // s_mov_b32 exec_lo, s8
+    words.extend(GLOBAL_STORE_V2_AT_V1);
+    words.push(S_ENDPGM);
+    assert_eq!(refusal32(&words), None);
+    let got = run32(&words, user);
+    if got.is_empty() {
+        return;
+    }
+    let mut expected: Vec<_> = (0..32u32).collect();
+    expected[target] = value;
+    assert_eq!(got, expected, "user={user} target={target}");
+}
+
+#[test]
+fn writelane_control_vector_mov_obeys_exec_on_gpu() {
+    masked_lane_write32(&[0x7E04_02A5], 0, 0, 37); // v_mov_b32 v2, 37
+}
+
+#[test]
+fn writelane_to_constant_lane_outside_exec_on_gpu() {
+    // v_writelane_b32 v2, s4, 7
+    masked_lane_write32(&[0xD761_0002, 0x0201_0E04], 0x51CE, 7, 0x51CE);
+}
+
+#[test]
+fn writelane_to_selected_lane_outside_exec_on_gpu() {
+    // v_writelane_b32 v2, 37, s4
+    for lane in [0u32, 7, 31] {
+        masked_lane_write32(&[0xD761_0002, 0x0200_08A5], lane, lane as usize, 37);
+    }
+}
+
 /// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
 /// lockstep does not take).
 fn refusal(words: &[u32]) -> Option<String> {
