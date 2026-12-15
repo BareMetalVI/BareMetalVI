@@ -12133,10 +12133,12 @@ impl<'a> Lower<'a> {
         // A pixel program's first lane read under a guard: the guard, lowered only if used (#147).
         self.first_lane_inside =
             self.x.st.guards[b][i].filter(|_| self.s.pixel && name == "v_readfirstlane_b32");
-        // A scalar result (`v_readlane`, `v_readfirstlane`) is written
-        // whatever EXEC holds.
+        // Scalar results ignore EXEC. V_WRITELANE_B32 (RDNA 2 ISA, opcode
+        // 865) writes its selected VGPR lane even if that lane is inactive.
+        // Keep the predicate for whether the wave reached this instruction.
         let mut guard = match v.dst {
             Some(Operand::Scalar { .. }) => None,
+            _ if name == "v_writelane_b32" => self.predicate_guard(None),
             _ => self.guard(b, i)?,
         };
         if let Some(d) = v.dpp {
