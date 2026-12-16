@@ -298,29 +298,26 @@ fn native_halves_declare_native_16_bit_types() {
         let data = c.part(baremetal_shader::FourCC::SFI0).expect("SFI0").data;
         u64::from_le_bytes(data[..8].try_into().unwrap())
     };
-    let native = translate_io(
-        FMA16,
-        4,
-        0,
-        64,
-        Options {
-            native_f16: true,
-            ..shaders::options()
-        },
-    );
-    let f32_path = translate_io(
-        FMA16,
-        4,
-        0,
-        64,
-        Options {
-            native_f16: false,
-            ..shaders::options()
-        },
-    );
-    // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS, and only with native halves.
-    assert_ne!(sfi0(&native) & 0x4_0000, 0);
-    assert_eq!(sfi0(&f32_path) & 0x4_0000, 0);
+    let uses_native = |program: &[u32], native_f16| {
+        let cs = translate_io(
+            program,
+            4,
+            0,
+            64,
+            Options {
+                native_f16,
+                ..shaders::options()
+            },
+        );
+        sfi0(&cs) & 0x4_0000 != 0 // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS
+    };
+    for program in [FMA16, PACKED_FMA] {
+        assert!(uses_native(program, true));
+        assert!(!uses_native(program, false));
+    }
+    let mut rtz = PACKED_FMA.to_vec();
+    rtz.insert(6, 0xBFA4_000C); // s_round_mode 12: all four instructions round toward zero
+    assert!(!uses_native(&rtz, true));
 }
 
 // Synthetic gfx1030 assembly, wave64. Same data and destination addresses as FMA16.
