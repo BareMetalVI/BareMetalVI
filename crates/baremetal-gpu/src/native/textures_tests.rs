@@ -1,5 +1,72 @@
 use super::*;
 
+/// A non-tail write followed by a packed-tail write. Compare every mip on
+/// the device even when the upload contains only a subset of them.
+#[test]
+fn offlock_sync_retains_part_hashes_between_uploads() {
+    use baremetal_formats::texture::Swizzle;
+    use baremetal_metal::metal::Metal;
+    if !subresource::on() {
+        return;
+    }
+    let Some(device) = baremetal_metal::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let mut tiled = vec![0u8; 22 * 65536];
+    let key = crate::resource::test_texture_at(
+        tiled.as_ptr() as u64,
+        (512, 512),
+        10,
+        28,
+        Swizzle::SW_64KB_D_X.0,
+        0,
+    );
+    let info = crate::resource::texture_info(key).unwrap();
+    let key = key as usize;
+    let layout = info.layout.clone();
+    assert_eq!(info.size, tiled.len());
+    assert_eq!(layout.first_tail_mip, 3);
+    let mut expected: Vec<_> = (0..10usize)
+        .map(|i| vec![0x20 + i as u8; 4 * (512 >> i) * (512 >> i)])
+        .collect();
+    let mut title = Title::new(device, Default::default());
+    title.texture_created(key, info);
+    assert!(title.realize(key));
+    let mut observed = Vec::new();
+    for (index, change) in [None, Some(2), Some(1), Some(6), Some(2)].into_iter().enumerate() {
+        for (mip, data) in expected.iter_mut().enumerate() {
+            if change.is_none() || change == Some(mip) {
+                data[0] += 1;
+                layout.tile(&mut tiled, mip as u32, 0, data, (512 >> mip) * 4, data.len()).unwrap();
+            }
+        }
+        let jobs = title.jobs(vec![key]);
+        let prepared = prepare(&jobs);
+        let ready = &prepared.ready[0];
+        assert!(ready.parts.is_some());
+        let (levels, _, status) = ready.levels.as_ref().unwrap();
+        assert!(status.is_ok(), "step {index}: {status:?}");
+        observed.push(levels.iter().map(|l| l.mip).collect::<Vec<_>>());
+        let pending = title.begin_sync_apply(prepared);
+        assert!(pending.has_uploads());
+        execute_sync_uploads(&pending);
+        title.finish_sync_apply(pending);
+        assert!(!title.upload_in_flight);
+        let tex = title.texture_of(key).unwrap();
+        for (mip, data) in expected.iter().enumerate() {
+            let mut out = vec![0; data.len()];
+            title.host.backend.read_texture(&tex, mip, 0, &mut out, (512 >> mip) * 4, 0);
+            assert!(out == *data, "step {index}, mip {mip}");
+        }
+        let unchanged = prepare(&title.jobs(vec![key]));
+        assert!(unchanged.ready[0].levels.is_none());
+        assert!(!title.begin_sync_apply(unchanged).has_uploads());
+    }
+    assert_eq!(observed, vec![
+        (0..10).collect::<Vec<_>>(), vec![2], vec![1], (3..10).collect(), vec![2],
+    ], "off-lock uploads must preserve the comparison base");
+}
+
 #[test]
 fn covered_clear_history_is_bounded_and_keeps_exemptions() {
     let mut h = CoveredHistory::default();
