@@ -55,6 +55,8 @@ pub(crate) mod bvh_copy_trace;
 #[cfg(target_os = "macos")]
 mod dispatch_how;
 #[cfg(target_os = "macos")]
+mod compute_warmup;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;

@@ -5515,29 +5515,14 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
-    // A queued Metal compile owns a copy of its DXIL (#8). Bound the queue and release each
-    // batch's original translations as soon as its pipelines are ready.
-    const BATCH_SIZE: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
-    let (mut made, mut failed, mut completed) = (0, 0, 0);
-    let mut shaders = shaders.into_iter();
-    'batches: loop {
-        let batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
-        if batch.is_empty() {
-            break;
-        }
-        let mut left: Vec<_> = batch.iter().collect();
-        while !left.is_empty() {
-            let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break 'batches };
-            (left, made, failed) = (still, made + m, failed + f);
-            done.store(completed + batch.len() - left.len(), Ordering::Relaxed);
-            if !left.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-        completed += batch.len();
-    }
+    let (made, failed) = super::compute_warmup::prepare(
+        shaders,
+        done,
+        |jobs| with_title(|t| t.prepare_compute_round(jobs)),
+        std::thread::sleep,
+    );
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
     PreparedCompute {

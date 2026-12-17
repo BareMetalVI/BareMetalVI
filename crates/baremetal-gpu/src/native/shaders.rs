@@ -557,11 +557,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
     /// what the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
-    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
+    pub fn prepare_compute_round<T: std::borrow::Borrow<(String, HostShader)>>(
+        &mut self,
+        shaders: Vec<T>,
+    ) -> (Vec<T>, usize, usize) {
         let (mut made, mut failed) = (0, 0);
         let left = shaders
             .into_iter()
-            .filter(|(name, shader)| {
+            .filter(|job| {
+                let (name, shader) = job.borrow();
                 let key = compute_key(shader);
                 let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
