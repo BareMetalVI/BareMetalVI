@@ -26,6 +26,8 @@
 //! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
 //! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
 
+pub(super) mod burst;
+
 use std::rc::Rc;
 use baremetal_backend::backend::ComputeBackend;
 

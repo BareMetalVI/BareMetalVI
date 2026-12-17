@@ -2392,3 +2392,144 @@ fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() 
         assert_eq!(f.get(0x6_0000, 32), want, "{label}");
     }
 }
+
+#[test]
+fn address_table_snapshot_reads_new_mappings_and_shared_blocks_on_metal() {
+    use std::rc::Rc;
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = shader(COMPUTED, 4);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "addr") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let slots = vec![0u32; 8 * 8];
+    let heap = t
+        .host
+        .heap(HeapKind::Resource, slots.as_ptr() as u64, 8)
+        .unwrap();
+    for i in 0..40usize {
+        let va = (0x100 + i) << 28;
+        t.host.memory().mapped(va, 65536, &f.info, 0x9_0000);
+    }
+    let mut saved = Vec::new();
+    // Keep each table alive. Even if the GPU is already done with a previous use,
+    // a prepared draw may still have a reference to the same allocation.
+    for i in 0..16usize {
+        let src = 0x2_0000 + (i % 3) * 65536;
+        t.host.memory().mapped(VA_A as usize, 65536, &f.info, src);
+        let table = t.host.memory_table(&heap).unwrap();
+        if i >= 10 {
+            let dst = 0x6_0000;
+            f.put(0x2_0000, &[CANARY; 3 * 65536 / 4]);
+            f.put(dst, &[CANARY; 2048 / 4]);
+            prepare_computed(&f, src, dst);
+            let [a, b] = halves(VA_A);
+            let [c, d] = halves(VA_A + 0x4_0000);
+            let mut list = NativeList::default();
+            list.set_compute_pipeline(&pso);
+            list.set_compute_root_constants(0, &[a, b, c, d]);
+            list.set_heaps(Some(&heap), None);
+            list.dispatch(1, 1, 1).unwrap();
+            super::run(&t.host, &[&list]);
+            check_computed(&f, src, dst);
+            assert!(Rc::ptr_eq(&heap.table.borrow().as_ref().unwrap().1, &table));
+        }
+        saved.push(table);
+    }
+    for pair in saved[10..].windows(2) {
+        assert!(Rc::ptr_eq(&pair[0].buf, &pair[1].buf));
+        assert_ne!(pair[0].ptr(), pair[1].ptr());
+    }
+    assert_eq!(t.shaders.refusals(), 0);
+}
+
+#[test]
+fn address_table_snapshot_guest_jobs_read_the_correct_pair_on_metal() {
+    use baremetal_backend::backend::ComputeBackend;
+    use baremetal_backend::guest_descriptor::{
+        GuestCompactEntry, GuestCompactJob, GuestEntry, GuestJob, VIEW_TAG, buffer_dword3,
+        buffer_words, checked_words,
+    };
+    use baremetal_backend::resources::{GraphicsBackend, PassSubmission};
+    use std::rc::Rc;
+
+    let Some(t) = title() else { return };
+    let f = Fixture::new(&t);
+    let m = &t.host.backend;
+    let queue = m.create_queue().unwrap();
+    let fence = m.create_fence(0).unwrap();
+    let slots = [0u32; 8 * 8];
+    let heap = t
+        .host
+        .heap(HeapKind::Resource, slots.as_ptr() as u64, 8)
+        .unwrap();
+    for i in 0..40usize {
+        let va = (0x100 + i) << 28;
+        t.host.memory().mapped(va, 65536, &f.info, 0x9_0000);
+    }
+    let mut held = Vec::new();
+    for step in 0..14 {
+        let offset = 0x3_0000 + (step % 4) * 65536;
+        t.host
+            .memory()
+            .mapped(VA_A as usize, 65536, &f.info, offset);
+        held.push(t.host.memory_table(&heap).unwrap());
+        if step < 10 {
+            continue;
+        }
+        let base = t.host.guest_memory_table(&heap).unwrap();
+        t.host.write_pairs(&heap).unwrap();
+        let pair = heap.heap.argument_words(10)[0];
+        assert_ne!(pair, 0);
+        let v = buffer_words(VA_A + 128, 0, 256, buffer_dword3(true));
+        let (index, pairs_first) = (step as u32 - 10, heap.count as u32);
+        let table = Some(base.buf.as_ref());
+        let fallback = if step % 2 == 0 {
+            let entries = [GuestCompactEntry { index, v }];
+            let job = GuestCompactJob {
+                entries: &entries,
+                max_index: index,
+                table,
+                pairs_first,
+                addresses: None,
+                strides: None,
+            };
+            m.translate_guest_compact(&heap.heap, &job)
+        } else {
+            let [check, lo, hi, count, kind] = checked_words([index, 1], v);
+            let words = [VIEW_TAG, index, 1, check, lo, hi, count, kind];
+            let mut slot = [0; 32];
+            for (bytes, word) in slot.chunks_exact_mut(4).zip(words) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            let entries = [GuestEntry { index, slot }];
+            let job = GuestJob {
+                entries: &entries,
+                table,
+                pairs_first,
+                addresses: None,
+                strides: None,
+                verify: false,
+            };
+            m.translate_guest(&heap.heap, &job)
+        };
+        assert!(fallback.is_empty());
+        let value = u64::from(index) + 1;
+        m.submit_passes(
+            &queue,
+            &PassSubmission {
+                waits: &[],
+                passes: &[],
+                signals: &[(&fence, value)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, value, 5000));
+        assert_eq!(
+            heap.heap.argument_words(index as usize),
+            [pair + offset as u64 + 128, 0, 256]
+        );
+    }
+    assert!(Rc::ptr_eq(&held[10].buf, &held[13].buf));
+}

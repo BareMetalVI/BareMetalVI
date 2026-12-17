@@ -695,6 +695,7 @@ pub(super) struct TableSlot<B: GraphicsBackend> {
 /// ring (triple-buffered, up to 4 slots) so streaming remaps patch only dirty 32 KiB L2 blocks.
 pub(super) struct HeapPageTable<B: GraphicsBackend> {
     cache: addr::PageTableCache,
+    burst: Option<addr::burst::Burst<B>>,
     pub(super) ring: Vec<TableSlot<B>>,
     pub(super) current: Option<usize>,
 }
@@ -703,6 +704,7 @@ impl<B: GraphicsBackend> Default for HeapPageTable<B> {
     fn default() -> Self {
         Self {
             cache: addr::PageTableCache::new(),
+            burst: None,
             ring: Vec::new(),
             current: None,
         }
@@ -5805,15 +5807,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let align = if need_bytes >= 262_144 { 262_144 } else { 65536 };
             let max_bytes = need_bytes.max(align).saturating_mul(2);
             let current = pt.current;
+            // An idle buffer of the wrong size must be replaceable. Otherwise
+            // growth past all ten allocations would trap even a fully drained
+            // queue in the overflow path for every subsequent generation.
+            let mut replace_idx = None;
             let idle_slot = pt.ring.iter().enumerate().position(|(idx, slot)| {
-                current != Some(idx)
-                    && Rc::strong_count(&slot.pages) == 1
-                    && Rc::strong_count(&slot.pages.buf) == 1
-                    && slot.pages.byte_len() >= need_bytes
-                    && slot.pages.byte_len() <= max_bytes
-                    && span_may_go(slot.submitted_at, slot.work_mark, now, |m| {
+                let fits = (need_bytes..=max_bytes).contains(&slot.pages.byte_len());
+                if current == Some(idx)
+                    || (!fits && (pt.ring.len() < 6 || replace_idx.is_some()))
+                    || Rc::strong_count(&slot.pages) != 1
+                    || Rc::strong_count(&slot.pages.buf) != 1
+                    || !span_may_go(slot.submitted_at, slot.work_mark, now, |m| {
                         self.backend.work_done(m)
                     })
+                {
+                    return false;
+                }
+                if !fits {
+                    replace_idx = Some(idx);
+                }
+                fits
             });
             let work_mark = self.backend.work_mark();
             // Stamp the outgoing current slot at retirement time so it cannot be reused
@@ -5822,6 +5835,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 pt.ring[prev].submitted_at = now;
                 pt.ring[prev].work_mark = work_mark;
             }
+            // If all ten slots are still live, different commands may need thousands
+            // of immutable versions in the same submission. Keep the ring intact and
+            // share unchanged L2 blocks across the overflow versions instead.
+            if idle_slot.is_none()
+                && replace_idx.is_none()
+                && pt.ring.len() >= 10
+                && need_bytes >= (1 << 20)
+            {
+                let HeapPageTable { cache, burst, .. } = &mut *pt;
+                if let Some(table) =
+                    addr::burst::Burst::publish(burst, &self.backend, cache.words(), &dirty)
+                {
+                    pt.current = None;
+                    *heap.table.borrow_mut() = Some((generation, table.clone()));
+                    return Ok(table);
+                }
+            }
+            // The next overflow must start from the latest complete CPU table.
+            pt.burst = None;
             let chosen_idx = if let Some(idx) = idle_slot {
                 let HeapPageTable { cache, ring, .. } = &mut *pt;
                 let words = cache.words();
@@ -5854,19 +5886,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     work_mark,
                     pending_runs: Some(Vec::new()),
                 };
-                // Replace an idle undersized/oversized slot if the ring already has >= 6 slots.
-                let replace_idx = (pt.ring.len() >= 6)
-                    .then(|| {
-                        pt.ring.iter().enumerate().position(|(idx, slot)| {
-                            current != Some(idx)
-                                && Rc::strong_count(&slot.pages) == 1
-                                && Rc::strong_count(&slot.pages.buf) == 1
-                                && span_may_go(slot.submitted_at, slot.work_mark, now, |m| {
-                                    self.backend.work_done(m)
-                                })
-                        })
-                    })
-                    .flatten();
                 if let Some(idx) = replace_idx {
                     pt.ring[idx] = new_slot;
                     idx
@@ -5906,6 +5925,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The table it replaces stays with the submissions that read it ([`Pages`]).
         *heap.table.borrow_mut() = Some((generation, table.clone()));
         Ok(table)
+    }
+
+    /// Guest translation binds a whole buffer at offset zero. Normal draws can
+    /// point into a shared allocation. Give guest readers the canonical layout
+    /// once per generation, keeping all already prepared views alive and intact.
+    pub(super) fn guest_memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        let table = self.memory_table(heap)?;
+        let pt = heap.page_table.borrow();
+        if !pt.burst.as_ref().is_some_and(|b| b.shares_storage(&table)) {
+            return Ok(table);
+        }
+        let words = pt.cache.words();
+        let base = Rc::new(Pages::new(&self.backend, std::mem::size_of_val(words))?);
+        base.write(words);
+        *heap.table.borrow_mut() = Some((pt.cache.generation(), base.clone()));
+        Ok(base)
     }
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
