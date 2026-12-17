@@ -999,7 +999,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let table = if compact.is_empty() {
                 None
             } else {
-                self.memory_table(heap)
+                self.guest_memory_table(heap)
                     .and_then(|table| self.write_pairs(heap).map(|()| table))
                     .ok()
             };
@@ -1128,7 +1128,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let table = if entries.is_empty() {
             None
         } else {
-            self.memory_table(heap)
+            self.guest_memory_table(heap)
                 .and_then(|table| self.write_pairs(heap).map(|()| table))
                 .ok()
         };
