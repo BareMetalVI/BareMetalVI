@@ -935,6 +935,9 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
 - `event_wait`: for the title's fence events set in the interval, the time from
   `SetEventOnCompletion` to the set, whether or not the title blocked on them.
 - `origin_wait`: the frame thread's sleeps to the next origin tick (`frame::wait`).
+- `guest_wait`: time guest threads spent blocked in a host wait the HLE times (`Sleep`,
+  `WaitForSingleObject/Ex`, `WaitForMultipleObjects/Ex`, `SleepConditionVariableCS/SRW`,
+  `WaitOnAddress`), summed across threads (#1023).
 
 Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or unset): one
 atomic load per command buffer and per pump. Test:
