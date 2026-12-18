@@ -56,6 +56,9 @@ pub use baremetal_metal::gfx::stop_gpu;
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
+/// The frame-time trace, for the HLE's guest waits (#1023).
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::frame_time;
 
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]

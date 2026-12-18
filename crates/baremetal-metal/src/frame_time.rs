@@ -560,8 +560,9 @@ static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT_MAX: AtomicU64 = AtomicU64::new(0);
 /// Nanoseconds this frame: queue heads held on a memory value, on a fence, on an action (a
 /// present waiting for its drawable, a signal retried); title fence events from
-/// SetEventOnCompletion to set; the frame thread's sleep to the next origin tick.
-static WAITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// SetEventOnCompletion to set; the frame thread's sleep to the next origin tick; guest threads
+/// blocked in a host wait (the HLE charges `Guest`).
+static WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 #[derive(Clone, Copy)]
 pub enum Wait {
@@ -570,6 +571,7 @@ pub enum Wait {
     HeldAction,
     Event,
     Origin,
+    Guest,
 }
 
 pub fn waited(kind: Wait, time: Duration) {
@@ -617,8 +619,8 @@ fn idle_report() -> String {
     let w: Vec<f64> = WAITS.iter().map(|w| w.swap(0, Relaxed) as f64 / 1e6).collect();
     let max = IN_FLIGHT_MAX.swap(IN_FLIGHT.load(Relaxed), Relaxed);
     format!(
-        " gpu_busy={busy:.1} idle_starved={starved:.1} idle_sched={sched:.1} sched_lat={lat:.1} in_flight_max={max} held_value={:.1} held_fence={:.1} held_action={:.1} event_wait={:.1} origin_wait={:.1}",
-        w[0], w[1], w[2], w[3], w[4]
+        " gpu_busy={busy:.1} idle_starved={starved:.1} idle_sched={sched:.1} sched_lat={lat:.1} in_flight_max={max} held_value={:.1} held_fence={:.1} held_action={:.1} event_wait={:.1} origin_wait={:.1} guest_wait={:.1}",
+        w[0], w[1], w[2], w[3], w[4], w[5]
     )
 }
 
