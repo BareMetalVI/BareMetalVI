@@ -98,7 +98,9 @@ dependencies = [
  "clap",
  "memchr",
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
+ "objc2-io-kit",
  "tracing",
  "walkdir",
 ]
@@ -536,7 +538,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
 ]
 
@@ -582,6 +586,16 @@ dependencies = [
  "block2",
  "libc",
  "objc2",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "bitflags",
  "objc2-core-foundation",
 ]
 
