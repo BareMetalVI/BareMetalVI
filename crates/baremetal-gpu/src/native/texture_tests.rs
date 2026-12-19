@@ -664,19 +664,19 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     let key = res as usize;
     with_title(|t| {
         assert!(t.realize(key));
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 1);
     });
     pool.write(0, &vec![0xABu8; info.size]);
     with_title(|t| {
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 2);
     });
     // Write in page 3, which the 8 sampled pages skip.
     pool.write(3 * 4096 + 100, &[7u8; 16]);
     with_title(|t| {
         let found = (1..=2 * crate::native::textures::WHOLE_EVERY).any(|_| {
-            t.sync_dirty();
+            t.sync_dirty_without_probe_deadline();
             t.uploads_of(key) == 3
         });
         assert!(found, "missed-sample write uploaded");
