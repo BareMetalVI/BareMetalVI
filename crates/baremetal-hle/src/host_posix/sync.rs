@@ -360,7 +360,7 @@ fn sleep_condition(
     let ticket = word.load(Ordering::SeqCst);
     release();
     let deadline = (ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
-    loop {
+    super::guest_wait(|| loop {
         // A wake between the load and the wait changes the word, and the
         // wait returns at once. A spurious return leaves the word alone:
         // with a deadline, only a changed word is a wake, so the wait goes
@@ -392,7 +392,7 @@ fn sleep_condition(
         // returns at once on EFAULT-type errors, so back off instead of
         // spinning until the deadline.
         std::thread::sleep(Duration::from_micros(100));
-    }
+    })
 }
 
 pub extern "system" fn SleepConditionVariableCS(cv: *mut c_void, cs: *mut u8, ms: u32) -> i32 {
@@ -559,16 +559,18 @@ pub extern "system" fn WaitOnAddress(
         stripe.push(Arc::clone(&waiter));
         waiter
     };
-    while waiter.woken.load(Ordering::Acquire) == 0 {
-        let left = match deadline {
-            None => None,
-            Some(d) => match d.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => Some(left),
-                _ => break,
-            },
-        };
-        wait_on_address(&waiter.woken, 0, left);
-    }
+    super::guest_wait(|| {
+        while waiter.woken.load(Ordering::Acquire) == 0 {
+            let left = match deadline {
+                None => None,
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Some(left),
+                    _ => break,
+                },
+            };
+            wait_on_address(&waiter.woken, 0, left);
+        }
+    });
     if waiter.woken.load(Ordering::Acquire) != 0 {
         return 1;
     }

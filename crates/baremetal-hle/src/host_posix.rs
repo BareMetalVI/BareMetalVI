@@ -116,7 +116,7 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
-    sleep_with(ms, std::thread::yield_now, thread::sleep);
+    guest_wait(|| sleep_with(ms, std::thread::yield_now, thread::sleep));
 }
 
 fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {
@@ -125,6 +125,18 @@ fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {
     } else {
         sleep(Duration::from_millis(u64::from(ms)));
     }
+}
+
+/// Charges time a guest thread blocks in a host wait to `Wait::Guest` in the frame-time idle split
+/// (`BAREMETAL_TRACE_FRAME_TIME=2`): the title's own waits, not the GPU's (#1023).
+pub(crate) fn guest_wait<T>(f: impl FnOnce() -> T) -> T {
+    if !baremetal_gpu::frame_time::idle_enabled() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let out = f();
+    baremetal_gpu::frame_time::waited(baremetal_gpu::frame_time::Wait::Guest, started.elapsed());
+    out
 }
 
 #[test]
@@ -791,7 +803,7 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
-    let got = object.wait(timeout);
+    let got = guest_wait(|| object.wait(timeout));
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0
@@ -879,7 +891,7 @@ pub extern "system" fn WaitForMultipleObjects(
         }
         // SAFETY: `arr[..n]` was initialized immediately above.
         let slice = unsafe { std::slice::from_raw_parts(arr.as_ptr().cast::<Waitable>(), n) };
-        let res = sync::wait_multiple(slice, wait_all != 0, timeout);
+        let res = guest_wait(|| sync::wait_multiple(slice, wait_all != 0, timeout));
         // SAFETY: drop initialized elements in place before returning.
         unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(arr.as_mut_ptr().cast::<Waitable>(), n)) };
         res
@@ -894,7 +906,7 @@ pub extern "system" fn WaitForMultipleObjects(
             set_error(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         };
-        sync::wait_multiple(&objects, wait_all != 0, timeout)
+        guest_wait(|| sync::wait_multiple(&objects, wait_all != 0, timeout))
     };
     if let Some(&h) = handles.get(r as usize) {
         watched(h as usize, "multi wait got it", count);
