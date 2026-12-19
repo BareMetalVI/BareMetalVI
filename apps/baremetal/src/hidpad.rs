@@ -8,8 +8,8 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use baremetal_hle::modules::gameinput::ControllerSnapshot;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRunLoop, CFString};
@@ -35,11 +35,25 @@ pub(crate) fn snapshot() -> Option<ControllerSnapshot> {
     *pad()
 }
 
-/// Starts reading virtual gamepads on the main run loop. Call once, from the
-/// main thread, before the window's event loop runs.
+/// Starts the reader on a thread of its own. Call once, from any thread.
+///
+/// The host's event loop is `nextEventMatchingMask:` by hand and never runs
+/// the main `CFRunLoop`, so a manager scheduled there would never get a
+/// callback: the reader runs its own loop instead.
 pub(crate) fn start() {
-    // SAFETY: IOHIDManager calls on the main thread; the manager lives for the
-    // process (forgotten below) and its callbacks only touch `PAD`, `VIRTUAL`.
+    let spawned = std::thread::Builder::new()
+        .name("hidpad".into())
+        .spawn(read_virtual_pads);
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "controller: HID pad reader did not start");
+    }
+}
+
+/// Reads virtual gamepads on this thread's run loop until the process exits.
+fn read_virtual_pads() {
+    // SAFETY: the manager is created, scheduled and opened on this thread's
+    // run loop; it lives for the process (forgotten below) and its callbacks
+    // only touch `PAD` and `VIRTUAL`.
     unsafe {
         let manager = IOHIDManager::new(None, 0);
         let page_key = CFString::from_static_str("DeviceUsagePage");
@@ -51,13 +65,16 @@ pub(crate) fn start() {
         manager.set_device_matching(Some(matching));
         manager.register_device_matching_callback(Some(device_matched), std::ptr::null_mut());
         manager.register_device_removal_callback(Some(device_removed), std::ptr::null_mut());
-        if let Some(run_loop) = CFRunLoop::main() {
-            let mode = CFString::from_static_str("kCFRunLoopCommonModes");
-            manager.schedule_with_run_loop(&run_loop, &mode);
-        }
+        let Some(run_loop) = CFRunLoop::current() else {
+            tracing::warn!("controller: no run loop for the HID pad reader");
+            return;
+        };
+        let mode = CFString::from_static_str("kCFRunLoopDefaultMode");
+        manager.schedule_with_run_loop(&run_loop, &mode);
         manager.open(0);
         // The reader lives as long as the process.
         std::mem::forget(manager);
+        CFRunLoop::run();
     }
 }
 
