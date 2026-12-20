@@ -5,6 +5,7 @@
 //!   0xjohnnydev/VIctory-macOS-halfwave50, GPL-3.0): the dwords of one console load
 //!   (`s_buffer_load_dwordx2` to `x16` from a raw view, `global_load_dwordx2` to `x4`) are read
 //!   by one `rawBufferLoad` for every four of them instead of one each ([`Lower::wide_dwords`]).
+//!   Scalar raw views on the zero-copy Metal path keep one call per word for range checks.
 //! - **128, quad swaps** (notmytempo's `quad_pick`, credit ryriiiigh, carried by the same fork
 //!   as `VICTORY_QUAD_SWAP=1`): a quad permutation with a constant pattern that is the identity,
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
@@ -26,7 +27,7 @@
 //! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
-use crate::emit::bitcode::{Attr, Bin, V};
+use crate::emit::bitcode::{Attr, Bin, V, pred};
 use crate::ir::Program;
 use crate::native::{NativeProgram, StageIo};
 
@@ -160,6 +161,31 @@ impl Lower<'_> {
                     .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, kind])
             }
         })
+    }
+
+    /// A raw dword in a Metal view. Grouped raw loads check only the first
+    /// dword on this host. Give each dword its own load, keeping the upper
+    /// end of a vector from wrapping to the beginning of the view.
+    pub(super) fn metal_view_word(&mut self, h: V, base: V, k: u32) -> V {
+        if k == 0 {
+            return self.raw_dword(h, base);
+        }
+        let delta = 4 * k;
+        if let Some(value) = self.s.m.int_value(base) {
+            let Some(offset) = (value as u32).checked_add(delta) else {
+                return self.s.m.i32(0);
+            };
+            let byte = self.s.m.i32(offset);
+            return self.raw_dword(h, byte);
+        }
+        let c = self.cur;
+        let delta = self.s.m.i32(delta);
+        let byte = self.s.m.bin(c, Bin::Add, base, delta);
+        let wrapped = self.s.m.cmp(c, pred::IULT, byte, base);
+        // No view with a u32 byte size contains a dword at this aligned offset.
+        let invalid = self.s.m.i32(u32::MAX - 3);
+        let byte = self.s.m.select(c, wrapped, invalid, byte);
+        self.raw_dword(h, byte)
     }
 
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers, read in the current
