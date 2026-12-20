@@ -59,7 +59,8 @@ Exit: with the default launcher command and no switches, the exterior and charac
 
 Owner: unowned, wanted.
 
-- [#1119](../../../issues/1119) The lifted title self-exits ~4 minutes into the world with exit 0 (P0 for the whole-game mission; the stalled 21573rd container is suspect 1)
+- [#1119](../../../issues/1119) The lifted title self-exits ~4 minutes into the world with exit 0 (closed; the stalled 21573rd container is suspect 1)
+- [#1121](../../../issues/1121) A beat ends with nothing following: the whole-game loop has no continuation after the prologue (P0 for the whole-game mission)
 - [#8](../../../issues/8) Metal runs out of GPU memory on 16 GB Macs after the menus
 - [#9](../../../issues/9) World freezes about 2 minutes in: a job thread spins on a lookup for a freed object
 - [#18](../../../issues/18) Metal's compiler service crashes on some world pipelines
