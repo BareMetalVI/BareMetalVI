@@ -1,5 +1,6 @@
 #!/bin/bash
-# Measurement harness v0: run a scene headless a few times, print one Markdown row per run.
+# Measurement harness v0: run a scene headless a few times, print one Markdown row per run, and
+# append the table to the repo root's status.md (M0's exit test; bench.sh is the only writer).
 # Usage: tools/macos/bench.sh <scene> <game folder> [--runs N] [--seconds S]
 #          BENCH_PROFILES=<dir> holds <scene>/data.clean (copied fresh per run, passed as
 #          BAREMETAL_DATA_DIR) and optionally <scene>/keys (its content is passed as BAREMETAL_KEYS).
@@ -142,4 +143,12 @@ for i in $(seq 1 "$runs"); do
   [ -f "$here/../../$log" ] || { echo "run $i left no log" >&2; exit 1; }
   logs+=("$here/../../$log")
 done
-table "$scene" headless "${logs[@]}"
+rows=$(table "$scene" headless "${logs[@]}")
+printf '%s\n' "$rows"
+# M0's exit test fills status.md with these rows, and bench.sh is the only writer: a full bench
+# run appends its table to the repo root's status.md, with a header when it creates the file.
+status="$here/../../status.md"
+if [ ! -f "$status" ]; then
+  printf '# Bench status\n\nNumbers written by tools/macos/bench.sh and nowhere else.\n\n' > "$status"
+fi
+printf '%s\n\n' "$rows" >> "$status"
