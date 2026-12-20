@@ -141,13 +141,15 @@ def ssim(a, b, width, height, win=8):
     return total / count if count else 0.0
 
 
-def mean_err(width, height, channels, px_a, px_b, mask):
+def mean_err(width, height, channels_a, px_a, channels_b, px_b, mask):
+    # Each image strides by its own channels (a PNG reference may be RGBA, a dump RGB).
     total = count = 0
     for i in range(width * height):
         if mask is not None and mask[i] == 0:
             continue
+        base_a, base_b = i * channels_a, i * channels_b
         for c in range(3):
-            total += abs(px_a[i * channels + c] - px_b[i * channels + c])
+            total += abs(px_a[base_a + c] - px_b[base_b + c])
             count += 1
     return total / count if count else 0.0
 
@@ -169,7 +171,7 @@ def main(argv):
     lum_a = luminance(rw, rh, rc, rp)
     lum_b = luminance(aw, ah, ac, ap)
     mask = [mp[i * mc] for i in range(rw * rh)] if mp is not None else None
-    print(f"ssim={ssim(lum_a, lum_b, rw, rh):.4f} mean_err={mean_err(rw, rh, rc, rp, ap, mask):.2f}")
+    print(f"ssim={ssim(lum_a, lum_b, rw, rh):.4f} mean_err={mean_err(rw, rh, rc, rp, ac, ap, mask):.2f}")
 
 
 if __name__ == "__main__":
