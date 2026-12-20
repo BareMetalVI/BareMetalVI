@@ -10550,6 +10550,12 @@ impl<'a> Lower<'a> {
             .ok_or("a descriptor read only as data")?;
         let root = self.x.native.layout.get(a.param).map(|p| p.root);
         if root == Some(RootType::SamplerHeap) {
+            if std::env::var_os("BAREMETAL_SAMPLER_SEEDS").is_some() {
+                eprintln!(
+                    "sampler seed: site={site:?} at={:#x} inst={} heap_offset={:#x} dwords={count}",
+                    inst.machine.offset, inst.name(), a.offset
+                );
+            }
             if SAMPLER_WORDS_LOAD.get() {
                 let samplers = self.s.sampler_words_handle();
                 for k in 0..count {

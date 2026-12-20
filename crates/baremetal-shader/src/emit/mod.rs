@@ -1910,6 +1910,7 @@ mod tests {
             "BAREMETAL_PC_DXC",
             "BAREMETAL_DXIL",
             "BAREMETAL_DEBUG_MISSING",
+            "BAREMETAL_SAMPLER_SEEDS",
         ];
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
