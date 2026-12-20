@@ -80,7 +80,9 @@ fn main() -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
             let unknown: Vec<_> = stub.iter().filter(|(r, _)| !known.contains(r)).collect();
-            for (r, e) in unknown.iter().take(20) {
+            // BMVI_ALL_STUBS prints every stubbed function: the known list takes all of them, not a sample.
+            let show = if std::env::var_os("BMVI_ALL_STUBS").is_some() { usize::MAX } else { 20 };
+            for (r, e) in unknown.iter().take(show) {
                 eprintln!("  stub {r:#x}: {e}");
             }
             if !unknown.is_empty() {
