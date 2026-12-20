@@ -161,10 +161,31 @@ fi
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
 export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
 export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
-# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
-if [[ -z "${BAREMETAL_KEYS+x}" ]]; then
-  export BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)"
+# Menu-aware key schedule (#1119): unless BAREMETAL_KEYS or BAREMETAL_KEYS_FILE is set, a
+# watcher appends Enter (the pad's A) every 2 s while the title is in its menus and stops
+# at world start — the first draws report whose count grew by at least 1000, the bench
+# heuristic. The old static recipe (Enter every 2 s from 4 s to 80 s) skipped dialogue
+# into a beat that ended with nothing following, and the run self-exited ~4 min in.
+keys_file=""
+if [[ -z "${BAREMETAL_KEYS+x}" && -z "${BAREMETAL_KEYS_FILE+x}" ]]; then
+  keys_file="$run_dir/live-keys"
+  : > "$keys_file"
+  export BAREMETAL_KEYS_FILE="$keys_file"
 fi
+
+menu_keys() {
+  local p=0 r
+  while true; do
+    sleep 2
+    kill -0 "$pid" 2>/dev/null || return 0
+    r=$(sed "s/$(printf '\033')\\[[0-9;]*m//g" "$log" | awk '
+      /native draws so far/ && match($0, / recorded=[0-9]+/) { print substr($0, RSTART + 10, RLENGTH - 10) + 0 }' | tail -1)
+    [[ -n "$r" ]] || continue
+    if (( p > 0 && r - p >= 1000 )); then return 0; fi
+    p=$r
+    echo Enter >> "$keys_file"
+  done
+}
 export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"
 export BAREMETAL_SETTINGS_BINARY="$bin"
 export BAREMETAL_SETTINGS_ICON_PATH="$settings_dir/AppIcon.icns"
@@ -181,6 +202,7 @@ echo "Log: $log"
 
 "$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
 pid=$!
+if [[ -n "$keys_file" ]]; then menu_keys & keys_pid=$!; fi
 timer=""
 if (( decimal_seconds > 0 )); then
   # The marker tells run-summary.sh that the limit, not a crash, ended the run.
