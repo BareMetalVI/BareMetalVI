@@ -643,6 +643,8 @@ super::switches! {
         "Emits each pixel export store right after its value (the old order) to compare pictures";
     GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
+    LAYOUT: Bool = "off", Shader, Diagnostic, Set,
+        "disasm tool: names root parameters and tags scalar reads with the root parameter holding the address (#1123)";
     LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
         "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
     LDS_FIRST_INIT: Bool = "on", Shader, KillSwitch, UnlessZero,
@@ -659,6 +661,8 @@ super::switches! {
         "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
     PROVE_MESH_SPILL_COPIES: Bool = "on", Shader, KillSwitch, Number,
         "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
+    SAMPLER_SEEDS: Bool = "off", Shader, Diagnostic, Set,
+        "Prints every sampler-heap seed load (site, offset, heap offset, dwords) at the missing-value branch (#1123)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "1024", Shader, Experimental, Value,
