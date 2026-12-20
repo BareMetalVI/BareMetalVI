@@ -156,17 +156,26 @@ type DepthTextures<T> = RefCell<CacheMap<usize, (Rc<T>, TextureDesc)>>;
 /// A pool mapping resolved, its buffer, and the mapping's signature if asked for.
 pub(super) type PoolWay<Buf> = (Mapping, Rc<Buf>, usize, usize, Option<u64>);
 /// Pool mappings resolved last, most recent first, for one pool-table generation: a buffer view
-/// that fits one of them needs no search and no buffer lookup.
+/// that fits one of them needs no search and no buffer lookup. When `BAREMETAL_POOL_DIRECT_CACHE=1`
+/// is enabled, a 64-slot direct-mapped table backs the 4-way MRU list so ring heaps alternating
+/// across dozens of pools avoid `PoolTable` locks and `BTreeMap` searches.
 struct PoolHits<Buf> {
     generation: u64,
     /// Each with the signature of its mapping ([`super::memory::PoolTable::signature`]), which
     /// is that of every view the mapping holds; `None` if not asked for.
     hits: [Option<PoolWay<Buf>>; POOL_WAYS],
+    /// 64-slot direct-mapped cache populated lazily when `BAREMETAL_POOL_DIRECT_CACHE=1`.
+    direct: Vec<Option<PoolWay<Buf>>>,
 }
 const POOL_WAYS: usize = 4;
+const POOL_DIRECT_WAYS: usize = 64;
+#[inline]
+fn pool_direct_slot(addr: u64) -> usize {
+    (((addr >> 20) ^ (addr >> 26)) as usize) & (POOL_DIRECT_WAYS - 1)
+}
 impl<Buf> Default for PoolHits<Buf> {
     fn default() -> Self {
-        Self { generation: u64::MAX, hits: Default::default() }
+        Self { generation: u64::MAX, hits: Default::default(), direct: Vec::new() }
     }
 }
 type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
@@ -397,6 +406,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     submit_arena: RefCell<arena::SubmitArena<B>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
+    /// `BAREMETAL_POOL_DIRECT_CACHE=1`: back `last_pool` with a 64-slot direct-mapped table.
+    pool_direct_cache: bool,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
     release_generation: Cell<u64>,
     /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and the pair slots are as they were.
@@ -1104,6 +1115,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             submit_arena: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
+            pool_direct_cache: baremetal_core::switches::POOL_DIRECT_CACHE.on(),
             span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
@@ -1576,7 +1588,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         // The reference remembers one mapping; a ring heap's views alternate over a few pools.
         let ways = if self.dense_entries { POOL_WAYS } else { 1 };
+        let use_direct = self.pool_direct_cache && self.dense_entries;
+        let direct_slot = if use_direct { pool_direct_slot(addr) } else { 0 };
         let mut matched_way: Option<(usize, Mapping, Option<u64>)> = None;
+        let mut matched_direct: Option<(usize, Mapping, Option<u64>)> = None;
         {
             let mut last = self.last_pool.borrow_mut();
             if last.generation == generation {
@@ -1599,6 +1614,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                 }
+                if use_direct
+                    && matched_way.is_none()
+                    && let Some(Some((m, buf, buf_start, buf_end, sig))) = last.direct.get(direct_slot)
+                    && fits(m)
+                {
+                    let ptr_u = m.base + m.offset as usize + (addr - m.at) as usize;
+                    let need_end = ptr_u.saturating_add(len.max(1) as usize);
+                    if ptr_u >= *buf_start && need_end <= *buf_end {
+                        let found = (buf.clone(), ptr_u as *const u8, signature(m, *sig));
+                        #[cfg(target_os = "macos")]
+                        if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
+                        return Ok(Some(found));
+                    }
+                    if self.pool_chunks.enabled() {
+                        matched_direct = Some((direct_slot, *m, *sig));
+                    }
+                }
             }
         }
         if let Some((way, m, of_mapping)) = matched_way {
@@ -1606,8 +1638,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (buf, buf_start, buf_end) = self.pool_buffer_span(m.pool, m.base, m.pool_len as usize, off, len as usize)?;
             let mut last = self.last_pool.borrow_mut();
             if last.generation == generation {
-                last.hits[way] = Some((m, buf.clone(), buf_start, buf_end, of_mapping));
+                let entry = (m, buf.clone(), buf_start, buf_end, of_mapping);
+                last.hits[way] = Some(entry.clone());
                 if way != 0 { last.hits.swap(0, way); }
+                if use_direct && last.direct.len() == POOL_DIRECT_WAYS {
+                    last.direct[direct_slot] = Some(entry);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
+            return Ok(Some((buf, (m.base + off) as *const u8, signature(&m, of_mapping))));
+        }
+        if let Some((slot, m, of_mapping)) = matched_direct {
+            let off = (m.offset + (addr - m.at)) as usize;
+            let (buf, buf_start, buf_end) = self.pool_buffer_span(m.pool, m.base, m.pool_len as usize, off, len as usize)?;
+            let mut last = self.last_pool.borrow_mut();
+            if last.generation == generation && last.direct.len() == POOL_DIRECT_WAYS {
+                last.direct[slot] = Some((m, buf.clone(), buf_start, buf_end, of_mapping));
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
@@ -1625,9 +1672,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let of_mapping = self.pool_mapping_signature(&m, generation);
         let mut last = self.last_pool.borrow_mut();
         if last.generation != generation {
-            *last = PoolHits { generation, hits: Default::default() };
+            last.generation = generation;
+            last.hits = Default::default();
+            last.direct.fill(None);
         }
-        super::pool_chunks::PoolChunks::record_pool_hit(&mut last.hits, ways, (m, buf.clone(), buf_start, buf_end, of_mapping));
+        let entry = (m, buf.clone(), buf_start, buf_end, of_mapping);
+        if use_direct {
+            if last.direct.is_empty() {
+                last.direct.resize(POOL_DIRECT_WAYS, None);
+            }
+            last.direct[direct_slot] = Some(entry.clone());
+        }
+        super::pool_chunks::PoolChunks::record_pool_hit(&mut last.hits, ways, entry);
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
         Ok(Some((buf, ptr, signature(&m, of_mapping))))

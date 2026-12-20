@@ -1251,6 +1251,44 @@ fn the_pool_list_resolves_alternating_pools_and_follows_the_table() {
 }
 
 #[test]
+fn pool_direct_cache_hits_past_four_ways_and_clears_on_remap_or_release() {
+    let mut h = NativeHost::new(Recording::default());
+    h.dense_entries = true;
+    h.pool_direct_cache = true;
+    let pools: Vec<_> = (0..16)
+        .map(|i| PoolInfo { id: 1 + i, base: 0x3000_0000 + (i << 24), len: 65536, memory_entry: None })
+        .collect();
+    for (i, pool) in pools.iter().enumerate() {
+        h.memory.mapped(0x7000_0000 + (i << 20), 65536, pool, 0);
+    }
+    // Warm all 16 distinct 1 MiB regions (exceeding the 4-way MRU hits array).
+    for (i, pool) in pools.iter().enumerate() {
+        let addr = 0x7000_0000 + ((i as u64) << 20) + 0x100;
+        let ptr = h.resolve_pool_cached(addr, 64).unwrap().unwrap().1 as usize;
+        assert_eq!(ptr, pool.base + 0x100);
+    }
+    assert_eq!(h.last_pool.borrow().direct.iter().flatten().count(), 16);
+    // Repeated round-robin across all 16 pools must match `memory.resolve` and keep direct slots intact.
+    for round in 0..4 {
+        for (i, pool) in pools.iter().enumerate() {
+            let addr = 0x7000_0000 + ((i as u64) << 20) + (round * 64);
+            let ptr = h.resolve_pool_cached(addr, 64).unwrap().unwrap().1 as usize;
+            assert_eq!(ptr, pool.base + (round * 64) as usize);
+        }
+    }
+    // Remapping invalidates stale entries on next lookup.
+    let moved = PoolInfo { id: 99, base: 0x5000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x7000_0000, 65536, &moved, 0);
+    assert_eq!(h.resolve_pool_cached(0x7000_0020, 16).unwrap().unwrap().1 as usize, moved.base + 0x20);
+    assert_eq!(h.last_pool.borrow().direct.iter().flatten().count(), 1);
+    // Pool release clears both MRU and direct cache immediately.
+    h.memory.pool_released(&moved);
+    h.forget_released();
+    assert_eq!(h.last_pool.borrow().direct.len(), 0);
+    assert!(h.resolve_pool_cached(0x7000_0020, 16).unwrap().is_none());
+}
+
+#[test]
 fn unrelated_resources_do_not_rewrite_a_mirrored_table_entry() {
     let h = NativeHost::new(Recording::default());
     let (texture, other) = (Rc::new(11), Rc::new(22));
