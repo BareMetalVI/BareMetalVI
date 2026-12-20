@@ -10,10 +10,10 @@ the repository (one per bench scene); this tool reads two files and prints one l
 
     ssim=<0..1> mean_err=<0..255>
 
-Shortcuts, marked as such: 8-bit RGB/RGBA, non-interlaced PNGs only (the pass trace's dumps and
-sips' output); uniform-window SSIM rather than a Gaussian one; no colour-management, the dumps
-are compared as stored. A scene's mask, when it has none, scores the whole frame -- name that
-in the issue the score enters.
+Shortcuts, marked as such: 8-bit RGB/RGBA non-interlaced PNGs and binary P6 PPMs (the pass
+trace's dumps are PPM; sips converts when a screen capture is compared); uniform-window SSIM
+rather than a Gaussian one; no colour-management, the dumps are compared as stored. A scene's
+mask, when it has none, scores the whole frame -- name that in the issue the score enters.
 """
 import struct
 import sys
@@ -23,8 +23,10 @@ import zlib
 def read_png(path):
     with open(path, "rb") as fh:
         data = fh.read()
+    if data[:4] == b"P6\n" or data[:2] == b"P6":
+        return read_ppm(data, path)
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        sys.exit(f"{path}: not a PNG")
+        sys.exit(f"{path}: not a PNG nor a P6 PPM (the pass trace's dumps are PPM)")
     pos = 8
     width = height = depth = ctype = None
     idat = bytearray()
@@ -34,7 +36,7 @@ def read_png(path):
         body = data[pos + 8:pos + 8 + length]
         if kind == b"IHDR":
             width, height, depth, ctype, comp, filt, interlace = struct.unpack(">IIBBBBB", body)
-            if depth != 8 or interlace != 0 or ctype not in (2, 6):
+            if depth != 8 or interlace != 0 or ctype not in (2, 6):  # PPM takes its own reader
                 sys.exit(f"{path}: need 8-bit RGB/RGBA, non-interlaced (got depth={depth} type={ctype} interlace={interlace})")
             if comp or filt:
                 sys.exit(f"{path}: unsupported compression/filter method")
@@ -78,6 +80,31 @@ def read_png(path):
         out[y * stride:(y + 1) * stride] = line
         prev = line
     return width, height, channels, out
+
+
+def read_ppm(data, path):
+    # P6 only, binary, 255 max: the pass trace's dumps and nothing else.
+    pos = 0
+    fields = []
+    while len(fields) < 4:
+        while pos < len(data) and data[pos:pos + 1].isspace():
+            pos += 1
+        if data[pos:pos + 1] == b"#":
+            while pos < len(data) and data[pos] not in b"\n\r":
+                pos += 1
+            continue
+        start = pos
+        while pos < len(data) and not data[pos:pos + 1].isspace():
+            pos += 1
+        fields.append(data[start:pos])
+    width, height, maximum = (int(f) for f in fields[1:4])
+    pos += 1
+    if maximum != 255:
+        sys.exit(f"{path}: PPM max {maximum}, need 255")
+    px = data[pos:pos + width * height * 3]
+    if len(px) != width * height * 3:
+        sys.exit(f"{path}: truncated PPM")
+    return width, height, 3, bytearray(px)
 
 
 def luminance(width, height, channels, px):
