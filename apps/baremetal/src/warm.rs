@@ -504,6 +504,9 @@ fn translate(
     let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
     let kept = Mutex::new(Vec::new());
+    // Which containers a worker has finished: a progress line whose count did not move names the
+    // ones still in flight, so a stalled container is in the logs (#1119: its id was not).
+    let finished = Mutex::new(vec![false; files.len()]);
     let started = Instant::now();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))
@@ -512,7 +515,8 @@ fn translate(
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let job = jobs.get(index);
-                        let Some(file) = files.get(job.map_or(index, |job| job.index)) else {
+                        let file_index = job.map_or(index, |job| job.index);
+                        let Some(file) = files.get(file_index) else {
                             break;
                         };
                         let measurement = job.map(|job| (*job, Instant::now()));
@@ -558,22 +562,35 @@ fn translate(
                             }
                         }
                         progress.done.fetch_add(1, Ordering::Relaxed);
+                        finished.lock().unwrap_or_else(|e| e.into_inner())[file_index] = true;
                     }
                 })
             })
             .collect();
-        // A line every 10 s: a cold cache takes minutes.
+        // A line every 10 s: a cold cache takes minutes. A line whose count did not move since the
+        // last one names the containers still in flight (#1119).
         let mut shown = Instant::now();
+        let mut last_done = usize::MAX;
         while log && !workers.iter().all(|w| w.is_finished()) {
             std::thread::sleep(Duration::from_millis(100));
             if shown.elapsed() >= Duration::from_secs(10) {
                 shown = Instant::now();
                 let done: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-                eprintln!(
-                    "{done} of {} containers, {:.0} s",
-                    files.len(),
-                    started.elapsed().as_secs_f64()
-                );
+                let secs = started.elapsed().as_secs_f64();
+                if done == last_done {
+                    let pending: Vec<String> = finished
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| !**f)
+                        .map(|(i, _)| files[i].file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string())
+                        .collect();
+                    eprintln!("{done} of {} containers, {secs:.0} s; stalled on {}", files.len(), pending.join(", "));
+                } else {
+                    eprintln!("{done} of {} containers, {secs:.0} s", files.len());
+                }
+                last_done = done;
             }
         }
     });
