@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
 use baremetal_gpu::clock;
@@ -605,7 +605,9 @@ fn new_handle(object: Object) -> *mut c_void {
             _ => "other",
         };
         let chain = native::dump::caller_chain();
-        if matches!(object, Object::Semaphore(_)) {
+        // #1121: events join the ledger — the beat-end ask rides an event the ledger
+        // used to skip, so its taken count was never visible.
+        if matches!(object, Object::Semaphore(_) | Object::Event(_)) {
             lock(&LEDGER).insert(handle, (chain.iter().take(4).copied().collect(), 0, 0));
             static START: std::sync::Once = std::sync::Once::new();
             START.call_once(|| {
@@ -615,6 +617,24 @@ fn new_handle(object: Object) -> *mut c_void {
                     rows.sort_by_key(|r| r.0);
                     for (h, (chain, rel, got)) in rows {
                         tracing::warn!("ledger {h:#x} made at {chain:x?}: released {rel}, taken {got}");
+                    }
+                    // #1121: which thread is inside which wait right now, and for how
+                    // long — a wait that never completes names itself on this line.
+                    for (tid, handles, secs) in blocked_rows() {
+                        let kinds: Vec<&str> = handles
+                            .iter()
+                            .map(|h| {
+                                handle_get(*h as *mut c_void, |o| match o {
+                                    Some(Object::Event(_)) => "event",
+                                    Some(Object::Semaphore(_)) => "semaphore",
+                                    Some(Object::Thread(_)) => "thread",
+                                    Some(Object::Mutex(_)) => "mutex",
+                                    Some(Object::Timer(_)) => "timer",
+                                    _ => "?",
+                                })
+                            })
+                            .collect();
+                        tracing::warn!("thread {tid} blocked on {handles:x?} {kinds:?} for {secs:.0} s");
                     }
                 });
             });
@@ -791,7 +811,12 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
-    let got = object.wait(timeout);
+    let got = {
+        blocked_enter(&[handle as usize]);
+        let got = object.wait(timeout);
+        blocked_exit();
+        got
+    };
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0
@@ -801,6 +826,29 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
 }
 
 static LEDGER: LazyLock<Mutex<HashMap<usize, (Vec<usize>, u64, u64)>>> = LazyLock::new(Default::default);
+
+/// `BAREMETAL_TRACE_HANDLES`: the wait each thread is inside right now and since when (#1121).
+/// The ledger's 4 s loop dumps it; a thread inside one wait for minutes is the beat-end ask.
+static BLOCKED: LazyLock<Mutex<HashMap<u32, (Vec<usize>, Instant)>>> = LazyLock::new(Default::default);
+
+fn blocked_enter(handles: &[usize]) {
+    if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HANDLES) {
+        lock(&BLOCKED).insert(thread::current_id(), (handles.to_vec(), Instant::now()));
+    }
+}
+
+fn blocked_exit() {
+    if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HANDLES) {
+        lock(&BLOCKED).remove(&thread::current_id());
+    }
+}
+
+fn blocked_rows() -> Vec<(u32, Vec<usize>, f64)> {
+    lock(&BLOCKED)
+        .iter()
+        .map(|(tid, (handles, since))| (*tid, handles.clone(), since.elapsed().as_secs_f64()))
+        .collect()
+}
 
 static WATCHED: LazyLock<Mutex<std::collections::HashSet<usize>>> = LazyLock::new(Default::default);
 
@@ -879,7 +927,9 @@ pub extern "system" fn WaitForMultipleObjects(
         }
         // SAFETY: `arr[..n]` was initialized immediately above.
         let slice = unsafe { std::slice::from_raw_parts(arr.as_ptr().cast::<Waitable>(), n) };
+        blocked_enter(&handles.iter().map(|&h| h as usize).collect::<Vec<_>>());
         let res = sync::wait_multiple(slice, wait_all != 0, timeout);
+        blocked_exit();
         // SAFETY: drop initialized elements in place before returning.
         unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(arr.as_mut_ptr().cast::<Waitable>(), n)) };
         res
@@ -894,7 +944,10 @@ pub extern "system" fn WaitForMultipleObjects(
             set_error(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         };
-        sync::wait_multiple(&objects, wait_all != 0, timeout)
+        blocked_enter(&handles.iter().map(|&h| h as usize).collect::<Vec<_>>());
+        let res = sync::wait_multiple(&objects, wait_all != 0, timeout);
+        blocked_exit();
+        res
     };
     if let Some(&h) = handles.get(r as usize) {
         watched(h as usize, "multi wait got it", count);
