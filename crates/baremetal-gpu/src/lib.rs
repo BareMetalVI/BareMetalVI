@@ -56,6 +56,11 @@ pub use baremetal_metal::gfx::stop_gpu;
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
+/// The guest descriptor refusal census of the run (`baremetal_metal::guest_reject::census`,
+/// #1124): the refusal log caps at 16 full entries and the frame-time counters reset with every
+/// report, so the app logs this census — which never resets — at exit.
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::guest_reject::census as guest_reject_census;
 
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]

@@ -231,6 +231,9 @@ fn shutdown_gpu() {
             let (in_flight, left) =
                 baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
             tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+            // The refusals the log cap hides (#1124): one census line after the drain, when the
+            // translation counters are final.
+            tracing::warn!("{}", baremetal_gpu::guest_reject_census());
         },
         save_pipelines_before_exit,
         baremetal_gpu::native::silent::flush,
