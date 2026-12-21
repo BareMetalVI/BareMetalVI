@@ -672,6 +672,9 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    // #1121: an event's signal counts in the ledger like a semaphore's release,
+    // so "released N, taken M" reads the same for both kinds.
+    watched(handle as usize, "release", 1);
     e.set();
     sync::signalled();
     1
