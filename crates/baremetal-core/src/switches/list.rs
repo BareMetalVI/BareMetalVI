@@ -269,6 +269,8 @@ super::switches! {
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
     GUEST_DESCRIPTORS: Enum = "1", Gpu, Stable, Value,
         "1: buffer views carry their console descriptor in the heap slot; 0: CPU mirror only; verify: compare both (#46, #173)";
+    GUEST_MIXED: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0 accepts a descriptor whose later 64 KiB pages name another pair instead of refusing it (#1132)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,

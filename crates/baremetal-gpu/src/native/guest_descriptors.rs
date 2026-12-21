@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
 use baremetal_backend::guest_descriptor::GuestDifferenceKind;
+use baremetal_backend::guest_descriptor::GuestReject;
 pub(in crate::native) use baremetal_backend::guest_descriptor::Slot;
 use baremetal_backend::guest_descriptor::{
     CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestEntry, VIEW_TAG, slot_check,
@@ -1207,10 +1208,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .map_or((1, u64::MAX), |[gpu, _, size]| (gpu, u64::from(size as u32)))
         };
         let mut refused = Vec::new();
+        // #1132: the fallback below re-mirrors the guest's own words anyway, so a mixed
+        // refusal costs a re-mirror and a clean-table invalidation without changing the
+        // picture; with the switch off, accept it instead and stop paying that.
+        let mixed_demoted = !baremetal_core::switches::GUEST_MIXED.on();
         compact.retain(|entry| {
             let Err(reason) = check.check(entry.v, base) else {
                 return true;
             };
+            if mixed_demoted && reason == GuestReject::Mixed {
+                return true;
+            }
             #[cfg(target_os = "macos")]
             baremetal_metal::guest_reject::note(entry.index, entry.v, Some(reason), false);
             #[cfg(not(target_os = "macos"))]
