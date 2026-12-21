@@ -205,6 +205,8 @@ impl Metal {
         if (!guest.is_empty() && !allow_guest)
             || !self.residency_sets
             || !queue.1.get()
+            // Keep submissions on the serial path until the configured pool set is ready (#1138).
+            || (self.pool_sets && !queue.5.get())
             || self.trace_fails
             || self.pass_timing.is_some()
             || self.gate_stats.is_some()

@@ -1022,8 +1022,8 @@ mod tests {
         let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
         metal.write_buffer(&heap, 0, &buf_a, ptr_a, BYTES as u32);
         metal.write_buffer(&heap, 1, &buf_b, ptr_b, BYTES as u32);
-        // Make queue ordered (`set_on_queue = true`) so per-chunk fences + order events are exercised.
-        queue.1.set(true);
+        // Exercise the same pool attachment used before parallel submission (#1138).
+        metal.make_resident(&queue, &[]).unwrap();
 
         let ranges = [
             HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
@@ -1598,7 +1598,7 @@ mod tests {
 
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
-        queue.1.set(true);
+        metal.make_resident(&queue, &[]).unwrap();
 
         const N: usize = 64;
         const BYTES: usize = N * 4;

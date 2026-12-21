@@ -3348,8 +3348,8 @@ impl GraphicsBackend for Metal {
         // command buffer starts after the previous one finished, and each encoder after the one
         // before.
         let fence_on_barrier = fence_on_barrier();
-        let set_on_queue = queue.1.get();
-        let ordered = set_on_queue;
+        let set_on_queue = queue.5.get();
+        let ordered = queue.1.get();
         let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4));
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
