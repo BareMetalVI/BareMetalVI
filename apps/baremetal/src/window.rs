@@ -1208,6 +1208,17 @@ unsafe fn event_loop(
                     poll_controller();
                 }
                 let _: () = msg_send![app, updateWindows];
+                // #1133: a windowed run's window can come up miniaturized — the window server
+                // then holds its Dock thumbnail, AX sees no window, and the occlusion gate
+                // hides the presents for the whole run. During the launch grace, put it back
+                // on screen once; a later genie by the player survives.
+                static LAUNCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                let launch = LAUNCH.get_or_init(|| now);
+                let mini: Bool = msg_send![window, isMiniaturized];
+                if now.duration_since(*launch) < Duration::from_secs(20) && mini.as_bool() {
+                    let _: () = msg_send![window, setMiniaturized: Bool::NO];
+                    let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                }
                 let shown: Bool = msg_send![window, isVisible];
                 let minimized: Bool = msg_send![window, isMiniaturized];
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
