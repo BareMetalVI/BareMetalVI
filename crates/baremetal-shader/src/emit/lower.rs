@@ -25,6 +25,7 @@ use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod bvh;
+mod cube_address;
 mod lds_prefix;
 mod halves;
 mod lds_bounds;
@@ -16599,6 +16600,16 @@ impl<'a> Lower<'a> {
             }
         });
         let whole = extra + gradients;
+        // Work from the unpacked address list so offsets, explicit gradients
+        // and non-sequential VGPRs are handled by the same logic as the sample.
+        let cube_array = !*a16
+            && !*unorm
+            && matches!(kind, 5 | 7)
+            && (name.starts_with("image_sample") || name.starts_with("image_gather4"))
+            && regs.get(whole + 2)
+                .and_then(|&r| inst.read(Reg::V(r)))
+                .is_some_and(|v| self.packed_cube(v));
+        let kind = if cube_array { 5 } else { kind };
         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> {
             let packed = *a16 && k >= whole;
             let r = *regs
@@ -16632,7 +16643,9 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        // DXIL ResourceKind::TextureCubeArray = 9. The address still consumes three VGPRs.
+        let view_kind = if cube_array { 9 } else { kind };
+        let props = (view_kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // DXIL's atomic operations on a 32-bit integer texture UAV; the
             // old value returns with glc. Sub is the add of the negation.
@@ -16997,7 +17010,7 @@ impl<'a> Lower<'a> {
                 if *unorm || op == 81 {
                     return Err("a cube sample with texel coordinates or a level query");
                 }
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+                let dir = self.cube_direction(cs[0], cs[1], cs[2], cube_array.then_some(&mut cs[3]));
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {
@@ -17383,9 +17396,7 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    fn cube_direction(&mut self, s: V, t: V, face: V, slice: Option<&mut V>) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -17400,6 +17411,15 @@ impl<'a> Lower<'a> {
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
         let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let f = if let Some(out) = slice {
+            let shift = self.s.m.i32(3);
+            let layer = self.s.m.bin(c, Bin::LShr, f, shift);
+            *out = self.s.m.cast(c, Cast::UiToFp, layer, self.s.t.f32);
+            let mask = self.s.m.i32(7);
+            self.s.m.bin(c, Bin::And, f, mask)
+        } else {
+            f
+        };
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
