@@ -496,7 +496,7 @@ super::switches! {
     TRACE_HEAP_SET: Int = "unset", Gpu, Diagnostic, Value,
         "Frames: every 64 frames reports heap residency, including entries no bound table named for that long";
     TRACE_HOLD: Bool = "off", Gpu, Diagnostic, Set,
-        "Logs each queue head when it is first found held and when it goes on";
+        "Logs each queue head when it is first found held and when it goes on; 2: what each submission waited for and wrote";
     TRACE_IC: Int = "unset", Gpu, Diagnostic, Value,
         "Traces the irradiance cache verify pass one frame in N; empty or 0 is off; a non-number means 16";
     TRACE_KIT: Bool = "off", Gpu, Diagnostic, Set,
@@ -571,6 +571,8 @@ super::switches! {
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
+    VALUE_EVENTS: Enum = "0", Gpu, Experimental, Value,
+        "1: an event per queue for the memory values it writes; 2: also no limit on waits (#23, expires 14 days after merge)";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,

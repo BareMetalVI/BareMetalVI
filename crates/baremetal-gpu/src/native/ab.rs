@@ -28,10 +28,11 @@ pub(super) enum Switch {
     SubmitLookahead,
     SyncNamedThreads,
     HitSkip,
+    ValueEvents,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 17] = [
+    const ALL: [(Self, switches::Switch); 18] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -49,6 +50,7 @@ impl Switch {
         (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
         (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
         (Self::HitSkip, switches::HIT_SKIP),
+        (Self::ValueEvents, switches::VALUE_EVENTS),
     ];
 
     /// The switch whose full name is `name`.
@@ -142,6 +144,8 @@ impl Schedule {
                 Switch::DrawDistance | Switch::CrowdDensity | Switch::TrafficDensity => {
                     super::title_scales::holds_for(registered.name)
                 }
+                // 1 is the value of the launch.
+                Switch::ValueEvents => super::title::value_events_at_launch() != 0,
                 _ => true,
             };
             if !ready {
@@ -414,6 +418,7 @@ mod tests {
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
+            "VALUE_EVENTS=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",

@@ -66,6 +66,15 @@ What the frame's command buffers wait for on the GPU before they start:
 - `lone_signals`, `lone_waits`: command buffers without any list, for a title Signal by itself and
   for the GPU waits before a present; they are part of `executes`. `execute_lone`: the submit
   thread's time in them.
+- `value_event_early`: memory values whose event was past their number before the list that writes
+  them had run, because another queue's later write was done first. A list waiting for one could
+  start too early. Counted when a pump sees it, so there may be more. 0 with
+  `BAREMETAL_VALUE_EVENTS`.
+- `value_events_own`: command buffers that raised their own queue's event for the values they
+  write (`BAREMETAL_VALUE_EVENTS=1`, `2`).
+- `value_waits_ahead`: waits for a value put on the GPU more than 8 command buffers ahead of its
+  writer (`BAREMETAL_VALUE_EVENTS=2`). `value_ahead_saved`: how much sooner that was than with the
+  limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
 
 ## Baseline counters (#2)
 
