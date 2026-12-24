@@ -672,7 +672,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
     #[cfg(target_os = "macos")]
-    pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
+    pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, Rc<super::textures::bake::HeldScan<B>>, u32)>,
+    /// What the scan of the submission in progress found, for its lists that will be held.
+    #[cfg(target_os = "macos")]
+    pub(super) held_first: Option<Rc<super::textures::bake::HeldScan<B>>>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -880,6 +883,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_reval_scratch: Default::default(),
             #[cfg(target_os = "macos")]
             held_scanned: Default::default(),
+            #[cfg(target_os = "macos")]
+            held_first: None,
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -1140,12 +1145,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         (self.handles.pause)();
+        #[cfg(target_os = "macos")]
+        let first = self.held_first.take();
         let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
             let seg = Rc::new(list);
             let ptr = Rc::as_ptr(&seg) as usize;
+            #[cfg(target_os = "macos")]
+            if let Some(scan) = &first {
+                self.held_scanned.insert(ptr, (Rc::downgrade(&seg), self.sync_serial, scan.clone(), 0));
+            }
             if !waits.is_empty() {
                 lower.segment_waits.insert(ptr, waits.clone());
             }

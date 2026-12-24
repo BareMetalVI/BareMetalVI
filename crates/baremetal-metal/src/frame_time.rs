@@ -131,6 +131,10 @@ metrics! {
     SyncNamedEnsure => ("sync_named_ensure", Ms),
     BakeHeldScanned => ("bake_held_scanned", Count),
     BakeHeldSkipped => ("bake_held_skipped", Count),
+    // Of those, the ones served by the scan of their own submission.
+    BakeHeldKept => ("bake_held_kept", Count),
+    // Their buffers that held something else by then and were searched again.
+    BakeHeldChangedBufs => ("bake_held_changed_bufs", Count),
     BakeHeldRevalidated => ("bake_held_revalidated", Count),
     BakeHeldChanged => ("bake_held_changed", Count),
     BakeSkipMissed => ("bake_skip_missed", Count),
@@ -493,7 +497,9 @@ impl Metric {
                     | Self::SubmitBusy | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
-                    | Self::SyncNamed | Self::SyncNamedListScan
+                    | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
+                    | Self::BakeHeldScanned | Self::BakeHeldSkipped | Self::BakeHeldKept
+                    | Self::BakeHeldChangedBufs
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
@@ -1085,7 +1091,11 @@ mod tests {
     #[test]
     fn the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw() {
         use Metric::*;
-        let kept = [LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws];
+        let kept = [
+            LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws,
+            SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
+            BakeHeldChangedBufs,
+        ];
         let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
         for metric in kept {
             assert!(wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);

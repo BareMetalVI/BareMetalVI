@@ -1633,6 +1633,9 @@ impl<J: Send + 'static> Fifo<J> {
                     let idle = Timer::new(Metric::SubmitIdle);
                     let Ok(job) = rx.recv() else { break };
                     drop(idle);
+                    if super::ab::scheduled() {
+                        PENDING_JOBS.done();
+                    }
                     run(job);
                     queued.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -1646,6 +1649,9 @@ impl<J: Send + 'static> Fifo<J> {
     fn push(&self, job: J) -> Result<(), J> {
         let depth = self.depth.fetch_add(1, Ordering::AcqRel) + 1;
         frame_time::maximum(Metric::SubmitQueueDepth, depth as u64);
+        if super::ab::scheduled() {
+            PENDING_JOBS.queue(|| if lookahead_frame() { usize::MAX } else { SUBMIT_QUEUE });
+        }
         self.tx.send(job).map_err(|e| {
             self.depth.fetch_sub(1, Ordering::AcqRel);
             e.0
@@ -1664,40 +1670,59 @@ static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
 /// else does, as WinMac bounds its queue (`present` in its `metal/queue.rs`, GPL-3.0).
 fn lookahead_frame() -> bool {
     static FRAME: OnceLock<bool> = OnceLock::new();
-    *FRAME.get_or_init(|| baremetal_core::switches::SUBMIT_LOOKAHEAD.value() == "frame")
+    let launch = *FRAME.get_or_init(|| baremetal_core::switches::SUBMIT_LOOKAHEAD.value() == "frame");
+    super::ab::Switch::SubmitLookahead.enabled(launch)
 }
 
-/// Whether a present is queued and has not run.
-struct PendingPresent(Mutex<bool>, std::sync::Condvar);
+/// How many are queued that the submit thread has not got to.
+struct Pending(Mutex<usize>, std::sync::Condvar);
 
-static PENDING_PRESENT: PendingPresent = PendingPresent(Mutex::new(false), std::sync::Condvar::new());
+/// Presents not yet run.
+static PENDING_PRESENT: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+/// Jobs not yet taken, in a run that may switch the look-ahead: its channel has room for a whole
+/// frame, so the 48-job bound of the phases without is kept here.
+static PENDING_JOBS: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
 
-impl PendingPresent {
-    fn queue(&self) {
+impl Pending {
+    /// Waits until fewer than `limit` are pending, then counts one more. A limit that a switch
+    /// changes meanwhile holds from the next one done.
+    fn queue(&self, limit: impl Fn() -> usize) {
         let pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *self.1.wait_while(pending, |p| *p).unwrap_or_else(|e| e.into_inner()) = true;
+        *self.1.wait_while(pending, |p| *p >= limit()).unwrap_or_else(|e| e.into_inner()) += 1;
     }
 
     fn done(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        drop(pending);
         self.1.notify_one();
     }
 }
 
 #[cfg(test)]
 #[test]
-fn a_present_waits_for_the_one_before_it() {
-    static PENDING: PendingPresent = PendingPresent(Mutex::new(false), std::sync::Condvar::new());
-    PENDING.queue();
+fn a_present_or_job_waits_until_fewer_than_its_limit_are_pending() {
+    static PENDING: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+    static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+    let without_limit = |n| (0..n).for_each(|_| PENDING.queue(|| usize::MAX));
+    without_limit(3);
     let (tx, queued) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        PENDING.queue();
-        tx.send(()).unwrap();
+        for _ in 0..2 {
+            PENDING.queue(|| LIMIT.load(Ordering::Relaxed));
+            tx.send(()).unwrap();
+        }
     });
-    assert!(queued.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+    PENDING.done();
+    assert!(queued.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "two are left");
     PENDING.done();
     queued.recv().unwrap();
-    assert!(*PENDING.0.lock().unwrap());
+    // A switch lifts the limit of one that waits.
+    without_limit(2);
+    LIMIT.store(usize::MAX, Ordering::Relaxed);
+    PENDING.done();
+    queued.recv().unwrap();
+    assert_eq!(*PENDING.0.lock().unwrap(), 4);
 }
 
 thread_local! {
@@ -1715,7 +1740,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
                 return None;
             }
             // shortcut: 1024 jobs, a stop for a load that never presents; raise it if a frame has more.
-            let capacity = if lookahead_frame() { 1024 } else { SUBMIT_QUEUE };
+            let capacity = if lookahead_frame() || super::ab::scheduled() { 1024 } else { SUBMIT_QUEUE };
             Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 baremetal_platform::thread::promote_submit_thread();
@@ -1735,8 +1760,8 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
 fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
     let presenter = PRESENTS_HERE.get().then(|| Timer::new(Metric::SubmitEnqueuePresenter));
-    if lookahead_frame() && matches!(job, Job::Present { .. }) {
-        PENDING_PRESENT.queue();
+    if matches!(job, Job::Present { .. }) {
+        PENDING_PRESENT.queue(|| if lookahead_frame() { 1 } else { usize::MAX });
     }
     let pushed = w.push(Queued(job));
     drop((presenter, timer));

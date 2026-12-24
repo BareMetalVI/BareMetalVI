@@ -242,7 +242,7 @@ impl Prepared {
             |visit| lists.each(|l| list_local::named_inputs(l, visit)),
         )
     }
-    fn scan(
+    pub(super) fn scan(
         memory: &PoolTable,
         fast: bool,
         guest: bool,
@@ -548,6 +548,45 @@ impl Prepared {
                     })
             })
             .collect()
+    }
+    /// `found`, which [`Self::found`] gave, with all it depends on (`BAREMETAL_BAKE_HELD_FIRST`).
+    /// Right after it, under the same hold of `TITLE`.
+    pub(in crate::native) fn keep<B: PresentBackend + DescriptorBackend>(
+        self,
+        title: &Title<B>,
+        found: HeapFound<B>,
+    ) -> Option<HeldScan<B>> {
+        let mut first: Vec<held_first::Entries<B>> = Vec::new();
+        for (addr, slot, readable) in &self.slots {
+            if !readable {
+                return None;
+            }
+            let known = held_first::entry_at(&first, *addr);
+            let (heap, at) = known.or_else(|| title.host.heap_at(*addr))?;
+            let head = slot[..16].try_into().expect("16 bytes");
+            let hash = held_first::entry_hash(at, head);
+            held_first::add(&mut first, &heap, at >> 6, 1 << (at & 63), hash);
+        }
+        let read = |b: Read| BufRec {
+            addr: b.addr,
+            len: b.len,
+            fallback: b.root,
+            hash: b.hash,
+            src: "early",
+            pool: None,
+        };
+        Some(HeldScan {
+            found,
+            fp: 0,
+            bufs: self.buffers.into_iter().map(read).collect(),
+            deps: HeldDeps {
+                records: Vec::new(),
+                words: self.words.into_iter().collect(),
+                hash_mode: HeldHashMode::Fast,
+                pool_gen: title.host.memory().generation(),
+                first: Some(first),
+            },
+        })
     }
     /// Whether the heap slots read still hold what the scan read. Only after [`Self::current`],
     /// under `TITLE`: the heaps are the same and as readable.
