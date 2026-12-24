@@ -323,6 +323,8 @@ mod quick_run;
 #[cfg(target_os = "macos")]
 #[path = "slot_runs.rs"]
 mod slot_runs;
+#[cfg(target_os = "macos")]
+pub(super) use slot_runs::Handed;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
@@ -2859,6 +2861,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
             pure: Default::default(),
+            #[cfg(target_os = "macos")]
+            handed: Default::default(),
         });
         self.heaps.borrow_mut().push(heap.clone());
         Ok(heap)
@@ -6149,6 +6153,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
             pure: Default::default(),
+            #[cfg(target_os = "macos")]
+            handed: Default::default(),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
         Ok(heap)
@@ -7470,7 +7476,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.take_told_slots();
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
-        let _slots = self.take_slots(lists);
+        self.take_slots(lists);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console
