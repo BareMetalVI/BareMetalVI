@@ -398,7 +398,7 @@ super::switches! {
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMALL_CUTS: Enum = "0", Gpu, Experimental, Value,
-        "1 indexes followed buffer views only where mappings change; verify counts missed ones (expires 2027-01-15)";
+        "1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15)";
     SUBMIT_LOOKAHEAD: Enum = "off", Gpu, Experimental, Value,
         "frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,

@@ -386,6 +386,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
     direct_pool_mru: RefCell<direct_vsharp::DirectPoolMru>,
+    /// The stamps a table scan collects, empty between scans: kept so that no table grows its own.
+    direct_stamps: RefCell<Vec<(usize, MirrorStamp)>>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -1097,6 +1099,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
+            direct_stamps: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -3579,7 +3582,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 guest_state.sync_promoted_memory(memory);
             }
-            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
             let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
             stale.clear();
             let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
@@ -4106,7 +4109,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         guest_state.sync_promoted_memory(dependencies.memory);
         let mut batch_ready = FAST != 1;
         let mut direct_batch = (FAST != 1)
-            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
+            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c)))
             .flatten();
         let mut views = None;
         let mut stamps = mirrored.cursor();
@@ -4164,7 +4167,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let tail_ptr = (tile_base + i as u64 * 32 + 16) as *const u8;
                     if FAST == 1 && !batch_ready {
                         batch_ready = true;
-                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
                     }
                     if let Some(b) = direct_batch.as_mut() {
                         let Some((c, tail)) = b.claim_tile_slot(

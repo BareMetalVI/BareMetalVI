@@ -337,6 +337,8 @@ metrics! {
     // Views written over another range since the last look that it files, and its walks over every view.
     FollowFiled => ("follow_filed", Count),
     FollowRebuilds => ("follow_rebuilds", Count),
+    // Room in the stamp list the table scans share: 0 while each has its own.
+    StampsKept => ("stamps_kept", Count),
     SmallCutsMismatch => ("small_cuts_mismatch", Count),
     Released => ("released", Ms),
     Resident => ("resident", Ms),
@@ -457,7 +459,7 @@ impl Metric {
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
-                    | Self::FollowFiled | Self::FollowRebuilds | Self::SmallCutsMismatch
+                    | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
