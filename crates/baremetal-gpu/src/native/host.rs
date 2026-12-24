@@ -2956,7 +2956,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         #[cfg(target_os = "macos")]
-        if super::textures::bake::named_offlock::offlock_mode() != super::textures::bake::named_offlock::Mode::Off {
+        if super::textures::bake::named_offlock::offlock_launch() != super::textures::bake::named_offlock::Mode::Off {
             self.memory.named_buffers.update(key, super::descriptors::registered_buffer(&self.resources.borrow(), key));
         }
         let mut versions = self.resource_versions.borrow_mut();

@@ -30,6 +30,7 @@ mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
 mod rec;
+pub use rec::set_encode_thread;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,
@@ -3316,7 +3317,8 @@ impl GraphicsBackend for Metal {
         let allow_guest = !guest.is_empty()
             && baremetal_core::switch_on!(baremetal_core::switches::PARALLEL_ENCODE_GUEST);
         // Diagnostics that read encoders back, and passes MetalFX encodes, keep Metal's own.
-        let record = rec::mode() != rec::Mode::Off
+        let mode = rec::mode();
+        let record = mode != rec::Mode::Off
             && self.residency_sets
             && !self.trace_fails
             && self.pass_timing.is_none()
@@ -3325,7 +3327,7 @@ impl GraphicsBackend for Metal {
         if !record && let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
             return res;
         }
-        let recorded = |cb| if record { rec::record(cb, rec::mode()) } else { cb };
+        let recorded = |cb| if record { rec::record(cb, mode) } else { cb };
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };

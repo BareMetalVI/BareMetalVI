@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -42,15 +43,29 @@ pub(super) enum Mode {
     Thread,
 }
 
+/// An A/B phase's choice: 0 the launch's, 1 off, 2 on.
+static LIVE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_encode_thread(on: Option<bool>) {
+    LIVE.store(on.map_or(0, |on| 1 + u8::from(on)), Relaxed);
+}
+
+/// The mode for the next submission.
 pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(
-        || match baremetal_core::switches::ENCODE_THREAD.value().as_str() {
-            "1" => Mode::Thread,
-            "inline" => Mode::Inline,
-            _ => Mode::Off,
-        },
-    )
+    let launch =
+        *MODE.get_or_init(
+            || match baremetal_core::switches::ENCODE_THREAD.value().as_str() {
+                "1" => Mode::Thread,
+                "inline" => Mode::Inline,
+                _ => Mode::Off,
+            },
+        );
+    match (LIVE.load(Relaxed), launch) {
+        (1, _) => Mode::Off,
+        (2, Mode::Off) => Mode::Thread,
+        _ => launch,
+    }
 }
 
 /// The encoder a replay is making calls on.
