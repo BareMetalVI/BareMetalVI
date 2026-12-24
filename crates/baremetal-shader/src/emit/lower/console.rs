@@ -71,7 +71,11 @@ impl Lower<'_> {
         let (any, set) = match name {
             "s_cbranch_scc0" | "s_cbranch_scc1" => {
                 let v = inst.read(Reg::Scc).ok_or("a branch's SCC")?;
-                let scc = self.scc_bit(v)?;
+                let scalar = matches!(self.vals.get(&v), Some(Val::Bit(_)));
+                let scc = match self.lone.get(&b) {
+                    Some(&(m, _)) if !scalar => self.boolean(m, c)?,
+                    _ => self.scc_bit(v)?,
+                };
                 (scc, name == "s_cbranch_scc1")
             }
             "s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_execz" | "s_cbranch_execnz" => {
@@ -87,7 +91,10 @@ impl Lower<'_> {
                     .masks
                     .get(&lo)
                     .ok_or("a branch on an untracked mask")?;
-                (if self.communicating { self.any_mask(lo)? } else { self.any_lane(m)? }, name.ends_with("nz"))
+                let any = if self.lone.contains_key(&b) { self.boolean(m, c)? }
+                    else if self.communicating { self.any_mask(lo)? }
+                    else { self.any_lane(m)? };
+                (any, name.ends_with("nz"))
             }
             _ => return Err("a branch the console flow does not model"),
         };
@@ -131,16 +138,7 @@ impl Lower<'_> {
                 .ok_or("an SCC the emitter did not compute")?;
             return self.any_mask(value);
         }
-        let mask = inst
-            .write(Reg::S(EXEC))
-            .and_then(|w| self.x.st.masks.get(&w).copied())
-            .or_else(|| {
-                inst.writes
-                    .iter()
-                    .filter(|w| matches!(w.0, Reg::S(_)))
-                    .find_map(|w| self.x.st.masks.get(&w.1).copied())
-            })
-            .ok_or("an SCC the emitter did not compute")?;
+        let mask = lone_skip::scc_mask(self.x.st, inst).ok_or("an SCC the emitter did not compute")?;
         self.any_lane(mask)
     }
 

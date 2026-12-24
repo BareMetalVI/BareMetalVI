@@ -287,6 +287,8 @@ mod wave32_tests;
 #[cfg(test)]
 mod console_tests;
 #[cfg(test)]
+mod lone_skip_tests;
+#[cfg(test)]
 mod synchronized_tests;
 #[cfg(test)]
 mod communicating_tests;
@@ -626,6 +628,10 @@ pub struct Options {
     /// Typed loads' UNORM and SNORM codes without an integer division, the same bits
     /// (`Lower::split_norm`). Also on with `BAREMETAL_SHADER_OPT` bit 1048576.
     pub short_norms: bool,
+    /// A branch over code that does nothing for a lane that is off is taken by each lane alone,
+    /// without asking the rest of its console wave (`lower/lone_skip.rs`, #745). Also on with
+    /// `BAREMETAL_SHADER_OPT` bit 2097152.
+    pub lone_skips: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -711,6 +717,7 @@ impl Default for Options {
             native_wave32: false,
             short_legacy_mul: false,
             short_norms: false,
+            lone_skips: false,
             zero_copy_memory: false,
             native_f16: false,
             rect_list: false,

@@ -5,6 +5,29 @@
 use super::*;
 
 impl Module {
+    /// Per block, whether it holds an operation another lane takes part in: a group barrier, a
+    /// wave operation or a quad one.
+    pub(crate) fn cross_lane_blocks(&self) -> Vec<bool> {
+        let live = self.live();
+        self.blocks.iter().map(|b| b.body.iter().any(|&i| live[i as usize] && matches!(
+            &self.insts[i as usize].op, Op::Call(f, _) if {
+                let name = &self.funcs[*f as usize].name;
+                name == "dx.op.barrier" || name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad")
+            }))).collect()
+    }
+
+    /// Whether a block on the way from `first` to `last` (both counted) is in `set`.
+    pub(crate) fn any_between(&self, first: usize, last: usize, set: &[bool]) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut work = vec![first];
+        while let Some(b) = work.pop() {
+            if !seen.insert(b) { continue; }
+            if set[b] { return true; }
+            if b != last { work.extend(successors(self.blocks[b].term).iter().copied()); }
+        }
+        false
+    }
+
     /// Batch independent scalar exchanges in one straight-line block. Scratch
     /// banks are disjoint and bounded by the caller's allocation. A later store
     /// depending on an earlier read ends the batch; resource accesses and other

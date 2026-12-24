@@ -5039,3 +5039,65 @@ fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal(
         assert_eq!(got, want, "data={data} limit={limit}");
     }
 }
+
+/// Code only some lanes need, jumped over by each lane alone (`Options::lone_skips`, #745), gives
+/// what asking both halves of the wave first gives, for cut-offs that leave a half, a wave or
+/// nothing on; the wave's halves meet again at a count in the same pass of a loop.
+#[test]
+fn lanes_that_skip_code_alone_meet_their_wave_again() {
+    let w = [
+        0xBE89_03FFu32, 77, // s_mov_b32 s9, 77
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0xBE8E_0382, // s_mov_b32 s14, 2
+        0x7D88_00BC, // loop: v_cmp_gt_u32 vcc, 60, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(2),
+        0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0x7D88_0004, // v_cmp_gt_u32 vcc, s4, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(1),
+        0x4A04_0500, // v_add_nc_u32 v2, v0, v2
+        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+        0x7D88_049E, // v_cmp_gt_u32 vcc, 30, v2
+        0xBE8F_106A, // s_bcnt1_i32_b64 s15, vcc
+        0x4A04_040F, // v_add_nc_u32 v2, s15, v2
+        0x808E_810E, // s_sub_u32 s14, s14, 1
+        0xBF07_800E, // s_cmp_lg_u32 s14, 0
+        0xBF85_FFEF, // s_cbranch_scc1 loop
+        0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let made = |lone_skips| {
+        let options = baremetal_shader::emit::Options { lone_skips, ..fast_path() };
+        translate_wave(&w, 5, 0, 128, true, options)
+    };
+    let (shared, lone) = (made(false), made(true));
+    assert_ne!(shared.dxil, lone.dxil);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for cut in [0u32, 1, 20, 32, 50, 64, 100, 128] {
+        let mut want = vec![5u32; 128];
+        for _ in 0..2 {
+            for (lane, x) in want.iter_mut().enumerate().take(cut as usize) {
+                *x += lane as u32;
+            }
+            for wave in want.chunks_mut(64) {
+                let few = wave.iter().filter(|&&x| x < 30).count() as u32;
+                wave.iter_mut().for_each(|x| *x += few);
+            }
+        }
+        for (lane, x) in want.iter_mut().enumerate() {
+            *x += if lane < 64 { 40 } else { 77 };
+        }
+        for (name, cs) in [("shared", &shared), ("lone", &lone)] {
+            dispatch(&mut t, cs, &[0, 0, c, d, cut], false);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            assert_eq!(f.get(DST, 128), want, "{name}, lanes below {cut}");
+        }
+    }
+}

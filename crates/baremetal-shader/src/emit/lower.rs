@@ -32,6 +32,7 @@ mod lds_first_init;
 mod wide_loops;
 mod sample_mask;
 mod console;
+mod lone_skip;
 mod predicate;
 pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
@@ -82,6 +83,8 @@ pub(crate) struct Lowered {
     pub predicated: bool,
     #[cfg(test)]
     pub synchronized: bool,
+    #[cfg(test)]
+    pub lone_skips: usize,
     #[cfg(test)]
     pub values: Option<super::bitcode::TestProgram>,
     #[cfg(test)]
@@ -247,6 +250,9 @@ enum Stop {
     /// proof ([`Lower::dead_pair_on_edge`]) before asking for it as a mask, and the unread-edges
     /// proof follows a read straight after a join inside a loop (#102).
     DataJoin(Value),
+    /// Branches (by block) decided by each lane alone over code that turned out to exchange with
+    /// other lanes: redo with the console wave's shared answer there (`lone_skip.rs`).
+    SharedSkips(Vec<usize>),
     Fail(ShaderError),
 }
 
@@ -396,12 +402,15 @@ fn lower_program_with(
     // Joins the host-lanes retry refused for data on an edge: known as such in the next try
     // (`Stop::DataJoin`), so programs that translate without it keep their code (#102).
     let mut data_joins = Set::default();
+    let mut shared_skips = Set::default();
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host | Flow::Native32), options.particle_local_waves);
         lower.wave_joins.clone_from(&wave_joins);
         lower.data_joins.clone_from(&data_joins);
+        lower.lone_skips = options.lone_skips || shader_opt::on(shader_opt::LONE_SKIPS);
+        lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
@@ -437,6 +446,7 @@ fn lower_program_with(
             Err(Stop::DataJoin(v)) => {
                 data_joins.insert(v);
             }
+            Err(Stop::SharedSkips(blocks)) => shared_skips.extend(blocks),
             Err(Stop::Fail(ShaderError::Unsupported {
                 what: "an opaque lane mask" | "a constant lane mask" | FIRST_LANE_ACROSS_HALVES,
                 ..
@@ -903,6 +913,12 @@ struct Lower<'a> {
     native_f16: bool,
     /// [`Options::short_norms`](super::Options).
     short_norms: bool,
+    /// [`Options::lone_skips`](super::Options).
+    lone_skips: bool,
+    /// Branches each lane decides by its own bit of a mask, and those that must not
+    /// (`lone_skip.rs`).
+    lone: Map<usize, (Bool, bool)>,
+    shared_skips: Set<usize>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1919,6 +1935,9 @@ impl<'a> Lower<'a> {
             frame_seconds_at: None,
             native_f16: false,
             short_norms: false,
+            lone_skips: false,
+            lone: Map::default(),
+            shared_skips: Set::default(),
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2906,15 +2925,20 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         // Console flow executes the whole-wave instructions directly.
         if !self.console_cf { self.find_sections(); }
+        if self.lone_skips && self.console_cf {
+            self.lone = self.lone_skips(&order);
+        }
         if self.synchronized {
             self.lower_synchronized(&order)?;
         } else if self.predication.is_some() {
             self.lower_predicated(&order)?;
+            self.check_lone_skips()?;
         } else if let Some(vid_val) = self.rect_vertex_id() {
             self.run_rect_by_id(&order, vid_val)?;
         } else {
             self.lower_blocks(&order, self.s.entry)?;
             self.each_lane(|l| l.fill_phis())?;
+            self.check_lone_skips()?;
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;
@@ -2975,6 +2999,8 @@ impl<'a> Lower<'a> {
             predicated: self.predication.is_some(),
             #[cfg(test)]
             synchronized: self.synchronized,
+            #[cfg(test)]
+            lone_skips: self.lone.len(),
             #[cfg(test)]
             uniform_barriers: self.s.m.calls_on_all_paths("dx.op.barrier"),
             #[cfg(test)]
@@ -3058,7 +3084,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: (self.synchronized
+            values: (self.console_cf
                 || self.paired
                 || self.lds_first_init
                 || !self.wave_joins.is_empty()

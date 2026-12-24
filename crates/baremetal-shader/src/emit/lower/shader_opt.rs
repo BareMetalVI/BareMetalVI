@@ -27,11 +27,15 @@
 //! - **1048576, shorter normalized formats** (WinMac, sahib453/WinMac #75): a typed load's UNORM or
 //!   SNORM code of up to 16 bits becomes the nearest float with a product and a multiply-add
 //!   instead of an integer division and its rounding ([`Lower::split_norm`]).
+//! - **2097152, lanes skip alone** (#745): a branch that jumps over code no lane of the console
+//!   wave needs is decided by each lane's own bit, without the ballots and group barriers that ask
+//!   both halves of the wave, where that code does nothing for a lane that is off
+//!   (`lone_skip.rs`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288 and
-//! 1048576 keep every value. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576 and
+//! 2097152 keep every value. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -50,6 +54,8 @@ pub(super) const NATIVE_WAVE32: u32 = 262144;
 pub(super) const LEGACY_MUL: u32 = 524288;
 /// The bit of the shorter normalized formats (`Lower::split_norm`).
 pub(super) const SHORT_NORMS: u32 = 1048576;
+/// The bit of the branches each lane decides alone (`lone_skip.rs`).
+pub(super) const LONE_SKIPS: u32 = 2097152;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute
