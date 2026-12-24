@@ -342,6 +342,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // The paired form is for 32-lane hosts.
         paired_waves: false,
         native_wave32: false,
+        short_legacy_mul: false,
+        short_norms: false,
         // The D3D12 host copies title memory: it needs the pages marked.
         zero_copy_memory: false,
         rect_list: false,

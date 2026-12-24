@@ -195,7 +195,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_NAMES_ONCE_A_FRAME` | enum | 1 | value | experimental | 1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17) |
 | `BAREMETAL_NAMES_SKIP_PROTECTED` | bool | on | unless 0 | kill switch | 0 restores the old names-path test that counts every covered copy, heap-read or not |
 | `BAREMETAL_NARROW_WAVES` | enum | auto | value | deprecated | `0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only) |
-| [`BAREMETAL_NATIVE_F16`](#baremetal_native_f16) | bool | off | number | experimental | 1: 16-bit float multiply-adds as one native half operation (#708, expires 14 days after merge); in the shader cache key |
+| [`BAREMETAL_NATIVE_F16`](#baremetal_native_f16) | bool | off | number | experimental | 1: 16-bit float arithmetic with native half operations (#708, expires 14 days after merge); in the shader cache key |
 | `BAREMETAL_NO_COMM_WAVES` | bool | off | number | kill switch | Turns off the communicating multi-wave fallback of the translator; part of the shader cache key |
 | `BAREMETAL_NO_CPU_WARN` | bool | off | set, not empty, not 0 | stable | Turns off the background monitor that warns when other processes compete for the CPU |
 | `BAREMETAL_NO_IF_CONVERT` | bool | off | number | kill switch | Turns off the translator's acyclic if-conversion fallback; part of the shader cache key |
@@ -770,7 +770,7 @@ The native ambient port extends the dispatch hooks from #246. See #54.
 
 ### BAREMETAL_NATIVE_F16
 
-Translate 16-bit float multiply-adds as one native half operation.
+Translate 16-bit float arithmetic with native half operations.
 
 ## Default
 
@@ -785,6 +785,8 @@ Off.
 By default `v_fma_f16`, `v_fmac_f16`, `v_mad_f16` and `v_mac_f16` widen each half to f32 (`legacyF16ToF32`), multiply-add in f32 and narrow back (`narrow16`): two roundings, and several instructions where the console runs one. With the switch on, `Lower::fma16_native` takes the sources' 16 bits as `half` (`abs` clears and `neg` flips the sign bit), emits one `dx.op.tertiary.f16` FMad, `dx.op.unary.f16` Saturate for `clamp`, and writes the result's bits to the destination's half. `omod` is refused as before. A module that uses `half` or `i16` declares native 16-bit types: DXC's 16-bit data layout (`i16:16`, `f16:16`, `i8:8`), the `LowPrecisionPresent` and `UseNativeLowPrecision` flags and SFI0 bit 0x40000. Modules without 16-bit types are written exactly as before.
 
 Metal runs the converter's half FMad fused, with half denormals kept in and out. `f16_fma_tests::native_half_multiply_adds_round_once_on_the_gpu` (baremetal-gpu) checks 20,480 results bit for bit against the exact sum rounded once, and `the_f32_path_double_rounds_where_native_halves_do_not` shows a tie (0x3C01) that the f32 path rounds to 0x3C00.
+
+`v_pk_fma_f16` and `v_pk_fmac_f16` in compute programs do the same (#1104). `v_add_f16`, `v_sub_f16`, `v_subrev_f16`, `v_mul_f16`, `v_pk_add_f16` and `v_pk_mul_f16` without `clamp` are one half operation each, and every other f32 result narrowed to a half (`v_cvt_f16_f32`, `v_fma_mixlo_f16`, the 16-bit minimum, root and the rest) is narrowed by the GPU's own conversion instead of about 20 integer operations. These give the bits of the default path: on an M5 Pro every f32 was converted and every pair of halves was added, subtracted and multiplied. Only a NaN's sign and payload differ (always 0x7E00). Where the program's MODE rounds 16-bit results toward zero, nothing changes: Metal's halves round to nearest even only.
 
 Guess (#708, marked in `Lower::fma16_native`): the console's MODE could flush f16 denormals. The translation keeps them, as RDNA2's default mode does and as the f32 path already did.
 
@@ -810,8 +812,11 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 | 128 | A constant quad permutation in a pixel or mesh program (DPP `quad_perm`, `ds_swizzle_b32` in its quad mode or in a bit-mask mode that stays in the quad) is one quad operation when it is the identity (no read), a broadcast (one `QuadReadLaneAt`) or a swap across X, Y or the diagonal (one `QuadReadAcross*`). Other patterns keep the four `QuadReadLaneAt`s and selects. | notmytempo's `quad_pick` (credit ryriiiigh), carried by the same fork as `VICTORY_QUAD_SWAP=1`. |
 | 512 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. On a 32-lane host the fast path runs the wave as two host waves that meet at group barriers with UAV fences; lockstep, already the translation of such programs when the fast path refuses them, needs fewer for some programs and more for others. On a 21,571-program corpus it is kept for 47 programs: group barriers 2,769 → 1,794, fences 1,571 → 586, branches +1.5%. Where lockstep refuses or has as many barriers or more, the output is as before. | #745 (B3.3). |
 | 1024 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. Guessed shaders and rasterizer-ordered views keep their ordinary path. | Halfwave's early-depth lowering, restricted to the declared order (#757, bulbulogludemir). |
+| 262144 | A wave64 compute program proven not to need 64-lane waves runs as 32-lane host waves, each a wave of its own, on the per-lane path. The proof refuses a program that reads other lanes or a lane mask as a number, branches on VCC or on a mask-made SCC, writes scalar memory, sends messages, reads the group info, keeps a scalar from a loop lanes leave apart, has a title barrier some thread skips, or passes LDS between lanes of one console wave. A first-lane read must read a value the same in both halves. Elsewhere the output is as before. On a 21,579-program corpus 65 compute programs change, all from console flow taken only for their first-lane reads. | #745 (C3.1) |
+| 524288 | `v_mul_legacy_f32` in fewer operations where the operands are proven not to need all five. A pass over the finished module (`emit/bitcode/legacy_mul.rs`) finds what each float can be. If neither factor can be an infinity or a NaN, one is a nonzero number, or both are one value but for its sign, the product is one multiply-add with +0. If only one factor is known to be finite, it is that and one select. Other products stay as they were. The bits are the same, a NaN's payload aside. On an M5 Pro a chain of the full form takes 2.3 times a plain product, the two short forms 1.0 and 1.2 times. | #745 |
+| 1048576 | A typed load's UNORM or SNORM code of up to 16 bits becomes the nearest float with one product and one multiply-add. Without the bit it takes an integer division and its own rounding, about 20 operations a channel. The result is the same for every code of every width. | WinMac (sahib453/WinMac #75), there for 2, 8, 10 and 16 bits. |
 
-Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Bit 512 chooses between two existing translations of the same program. Bit 1024 only adds the early-depth flag. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
+Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Bit 512 chooses between two existing translations of the same program. Bit 1024 only adds the early-depth flag. Bits 262144, 524288 and 1048576 keep every value. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
 ## How to judge it
 

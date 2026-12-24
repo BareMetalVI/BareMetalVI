@@ -407,12 +407,14 @@ fn lower_program_with(
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
         lower.native32 = matches!(flow, Flow::Native32);
+        lower.s.short_legacy_mul = options.short_legacy_mul || shader_opt::on(shader_opt::LEGACY_MUL);
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
         lower.native_f16 = options.native_f16;
+        lower.short_norms = options.short_norms || shader_opt::on(shader_opt::SHORT_NORMS);
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -899,6 +901,8 @@ struct Lower<'a> {
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
+    /// [`Options::short_norms`](super::Options).
+    short_norms: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1108,6 +1112,28 @@ pub(crate) fn debug_id_colour(code: &[u8]) -> [u8; 3] {
     let h = code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     let [r, g, b, _] = h.to_le_bytes();
     [r, g, b]
+}
+
+/// `1 / (2^w - 1)` as its first `24 - w` bits, which times any code of `w` bits is exact, and the
+/// rest (`w` up to 16).
+fn norm_parts(w: u32) -> (f32, f32) {
+    let whole = 1.0 / ((1u64 << w) - 1) as f64;
+    let dropped = 53 - (24 - w);
+    let hi = f64::from_bits(whole.to_bits() >> dropped << dropped);
+    (hi as f32, (whole - hi) as f32)
+}
+
+#[test]
+fn split_norms_give_the_nearest_float_of_every_code() {
+    for w in 1..=16 {
+        let (hi, lo) = norm_parts(w);
+        let d = (1i32 << w) - 1;
+        for a in -d..=d {
+            // One f64 quotient rounded to f32: no code's is within an f64 ulp of a tie.
+            let (x, want) = (a as f32, (f64::from(a) / f64::from(d)) as f32);
+            assert_eq!(x.mul_add(hi, x * lo).to_bits(), want.to_bits(), "{a} of {w} bits");
+        }
+    }
 }
 
 /// Whether a compute program reads other lanes or lane masks as numbers, so its lanes are the
@@ -1892,6 +1918,7 @@ impl<'a> Lower<'a> {
             shadow_occlusion: false,
             frame_seconds_at: None,
             native_f16: false,
+            short_norms: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -5815,6 +5842,15 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, hi_any, fh, fl)
     }
 
+    /// Whether 16-bit results round once in the host's own halves ([`Options::native_f16`](super::Options)):
+    /// not where MODE rounds them toward zero, which Metal's halves cannot (#708). Apple's
+    /// conversion from f32 and its half sum, difference and product are nearest even with denormal
+    /// halves kept: every f32 and every pair of halves was checked on an M5 Pro. Only a NaN's
+    /// payload differs from [`Self::narrow16`]'s own.
+    fn native16(&self) -> bool {
+        self.native_f16 && self.mode16 != Some(3)
+    }
+
     /// `f` as an f16 in the low bits, rounded as the program's MODE says at
     /// this point: toward zero where it set that for 16-bit results (the
     /// title does around its 16-bit interpolation), else to nearest even;
@@ -5823,6 +5859,12 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
+        if self.native16() {
+            let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+            let h = self.s.m.cast(self.cur, Cast::FpTrunc, f, f16t);
+            let bits = self.s.m.cast(self.cur, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -5842,15 +5884,6 @@ impl<'a> Lower<'a> {
             let one = k(self, 1);
             let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
             let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-    /// Whether 16-bit results round once in the host's own halves ([`Options::native_f16`](super::Options)):
-    /// not where MODE rounds them toward zero, which Metal's halves cannot (#708). Apple's
-    /// conversion from f32 and its half sum, difference and product are nearest even with denormal
-    /// halves kept: every f32 and every pair of halves was checked on an M5 Pro. Only a NaN's
-    /// payload differs from [`Self::narrow16`]'s own.
-    fn native16(&self) -> bool {
-        self.native_f16 && self.mode16 != Some(3)
-    }
-
             let half = k(self, 0xFFF);
             let up = self.s.m.bin(c, Bin::Add, rebased, half);
             let up = self.s.m.bin(c, Bin::Add, up, lsb);
@@ -5859,12 +5892,6 @@ impl<'a> Lower<'a> {
         let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
         let normal = self.s.m.select(c, over, big, normal);
-        if self.native16() {
-            let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
-            let h = self.s.m.cast(self.cur, Cast::FpTrunc, f, f16t);
-            let bits = self.s.m.cast(self.cur, Cast::Bitcast, h, i16t);
-            return self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32);
-        }
         let infinity = k(self, 0x7F80_0000);
         let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
         let normal = self.s.m.select(c, is_inf, inf, normal);
@@ -11131,6 +11158,16 @@ impl<'a> Lower<'a> {
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
+                // Exact for every code, the ends included.
+                Numeric::Unorm if self.short_norms && w <= 16 => self.split_norm(field, w),
+                Numeric::Snorm if self.short_norms && w <= 17 => {
+                    let s = signed(self);
+                    // The lowest value is -1.0 too, as is the one above it.
+                    let floor = self.s.m.i32(((1u32 << (w - 1)) - 1).wrapping_neg());
+                    let below = self.s.m.cmp(c, pred::SLT, s, floor);
+                    let s = self.s.m.select(c, below, floor, s);
+                    self.split_norm(s, w - 1)
+                }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -11212,6 +11249,19 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes `-d <= a <= d`: the
+    /// product by the first bits of `1 / d` is exact, and one multiply-add gives it the rest
+    /// ([`norm_parts`]). Ported from WinMac (sahib453/WinMac, `split_norm` in `lower/buffer.rs`,
+    /// #75 there), and to every width up to 16.
+    fn split_norm(&mut self, a: V, w: u32) -> V {
+        let (hi, lo) = norm_parts(w);
+        let (hi, lo) = (self.s.m.f32(hi.to_bits()), self.s.m.f32(lo.to_bits()));
+        let f = self.s.m.cast(self.cur, Cast::SiToFp, a, self.s.t.f32);
+        let rest = self.s.m.bin(self.cur, Bin::Mul, f, lo);
+        let r = self.fmad(f, hi, rest);
+        self.as_int(r)
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
@@ -13849,6 +13899,14 @@ impl<'a> Lower<'a> {
         self.write_half(inst, bits, guard)
     }
 
+    /// One operation on two native halves, the result's bits in the low half of an i32.
+    fn bin16_bits(&mut self, op: Bin, a: V, b: V) -> V {
+        let r = self.s.m.bin(self.cur, op, a, b);
+        let i16t = self.s.m.int(16);
+        let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i16t);
+        self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)
+    }
+
     /// Fuse three native halves and return the result's bits in the low half of an i32.
     fn fma16_bits(&mut self, args: [V; 3], clamp: bool) -> V {
         let c = self.cur;
@@ -13899,14 +13957,6 @@ impl<'a> Lower<'a> {
             "v_rndne_f16",
             "v_sin_f16",
             "v_cos_f16",
-    /// One operation on two native halves, the result's bits in the low half of an i32.
-    fn bin16_bits(&mut self, op: Bin, a: V, b: V) -> V {
-        let r = self.s.m.bin(self.cur, op, a, b);
-        let i16t = self.s.m.int(16);
-        let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i16t);
-        self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)
-    }
-
             "v_cvt_f16_u16",
             "v_cvt_f16_i16",
         ];
@@ -13972,6 +14022,12 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if self.native16()
+            && !v.clamp
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            return self.fma16_native(inst, name, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -14022,12 +14078,6 @@ impl<'a> Lower<'a> {
                 "v_min3_f16" => {
                     let t = self.max_min(false, a, b);
                     self.max_min(false, t, acc)
-        if self.native16()
-            && !v.clamp
-            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
-        {
-            return self.fma16_native(inst, name, guard);
-        }
                 }
                 _ => self.med3(a, b, acc),
             };
@@ -14332,6 +14382,8 @@ impl<'a> Lower<'a> {
             && self.mode16 == Some(0)
             && self.x.native.stage == HwStage::Cs
             && matches!(op, "fma_f16" | "fmac_f16");
+        let native = native_fma
+            || self.native16() && !v.clamp && matches!(op, "add_f16" | "mul_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
             let neg = if high { v.neg_hi } else { v.neg };
@@ -14366,6 +14418,9 @@ impl<'a> Lower<'a> {
             }
             let r = if native_fma {
                 self.fma16_bits([xs[0], xs[1], xs[2]], v.clamp)
+            } else if native {
+                let op = if op == "add_f16" { Bin::Add } else { Bin::Mul };
+                self.bin16_bits(op, xs[0], xs[1])
             } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
@@ -14382,8 +14437,6 @@ impl<'a> Lower<'a> {
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
-        let native = native_fma
-            || self.native16() && !v.clamp && matches!(op, "add_f16" | "mul_f16");
                     let t = l.s.m.bin(c, Bin::Shl, x, k16);
                     l.s.m.bin(c, Bin::AShr, t, k16)
                 };
@@ -14418,9 +14471,6 @@ impl<'a> Lower<'a> {
                     _ => {
                         let p = match op {
                             "max_u16" => pred::IUGT,
-            } else if native {
-                let op = if op == "add_f16" { Bin::Add } else { Bin::Mul };
-                self.bin16_bits(op, xs[0], xs[1])
                             "min_u16" => pred::IULT,
                             "max_i16" => pred::SGT,
                             _ => pred::SLT,

@@ -139,6 +139,8 @@ pub(crate) struct Shader {
     /// `a` and `b` and when `a` is taken. An operation on `a` runs on both,
     /// and the result is chosen.
     pub sampler_choices: Vec<(V, V, V)>,
+    /// Shorten legacy multiplies when finishing (`bitcode/legacy_mul.rs`).
+    pub short_legacy_mul: bool,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -229,6 +231,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             sampler_choices: Vec::new(),
+            short_legacy_mul: false,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -648,6 +651,9 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.short_legacy_mul {
+            self.m.shorten_legacy_mul();
+        }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
         // The flags of what lowering made, as the module writes it: what only

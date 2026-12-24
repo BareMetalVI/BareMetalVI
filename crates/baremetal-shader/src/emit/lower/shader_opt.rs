@@ -22,10 +22,16 @@
 //!   requests depth-before-shader and its inputs and outputs support that order.
 //! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
 //!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
+//! - **524288, shorter legacy multiply** (#745): `v_mul_legacy_f32` as one multiply-add with +0, or
+//!   that and one select, where its operands are proven not to need more (`bitcode/legacy_mul.rs`).
+//! - **1048576, shorter normalized formats** (WinMac, sahib453/WinMac #75): a typed load's UNORM or
+//!   SNORM code of up to 16 bits becomes the nearest float with a product and a multiply-add
+//!   instead of an integer division and its rounding ([`Lower::split_norm`]).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bit 262144 keeps every lane's values. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288 and
+//! 1048576 keep every value. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -40,6 +46,10 @@ pub(super) const QUAD_SWAP: u32 = 128;
 pub(super) const LOCKSTEP_FIRST: u32 = 512;
 /// The bit of the 32-lane waves of proven wave64 compute (`native32.rs`).
 pub(super) const NATIVE_WAVE32: u32 = 262144;
+/// The bit of the shorter legacy multiplies (`bitcode/legacy_mul.rs`).
+pub(super) const LEGACY_MUL: u32 = 524288;
+/// The bit of the shorter normalized formats (`Lower::split_norm`).
+pub(super) const SHORT_NORMS: u32 = 1048576;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute

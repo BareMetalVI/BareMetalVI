@@ -12,6 +12,7 @@ use crate::structure::Map;
 mod rect;
 mod synchronized;
 mod exchanges;
+mod legacy_mul;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]
@@ -104,8 +105,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
-    Bitcast = 11,
     FpTrunc = 7,
+    Bitcast = 11,
 }
 
 /// Compare predicates: floats 0-15, integers 32-41.
