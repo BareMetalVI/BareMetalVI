@@ -36,7 +36,7 @@ pub(super) struct Written {
 pub(super) struct CleanTables {
     active: Cell<bool>,
     /// Every table of the submission's commands is clean under these.
-    covered: Cell<Option<Dependencies>>,
+    pub covered: Cell<Option<Dependencies>>,
     entries: RefCell<HashMap<Heap, Clean>>,
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
