@@ -15,15 +15,17 @@ pub(super) enum Switch {
     TextureHelpers,
     EncodeThread,
     SyncNamedOfflock,
+    ArgPlan,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 5] = [
+    const ALL: [(Self, switches::Switch); 6] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
+        (Self::ArgPlan, switches::ARG_PLAN),
     ];
 
     fn bit(self) -> u8 {

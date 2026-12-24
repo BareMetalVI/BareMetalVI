@@ -314,6 +314,8 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "arena.rs"]
 mod arena;
+#[path = "arg_plan.rs"]
+pub(super) mod arg_plan;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "quick_run.rs"]
@@ -405,6 +407,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and the pair slots are as they were.
     args_memo: RefCell<ArgsMemo<B>>,
     args_memo_on: bool,
+    arg_plan: super::command_verify::PrepMode,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
@@ -1111,8 +1114,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
+            arg_plan: super::command_verify::PrepMode::read(&baremetal_core::switches::ARG_PLAN),
             #[cfg(target_os = "macos")]
-            trace_mirrors: frame_time::enabled(),
+            trace_mirrors: frame_time::detailed(),
             memory,
             buffers: RefCell::default(),
             pool_chunks,
@@ -7217,7 +7221,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(b) => {
                     {
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                        self.translated_args(root, b, heaps.0.as_ref(), *threads, None, p, bufs, root_cbv_reads)?;
+                        self.stage_args(root, b, heaps.0.as_ref(), *threads, None, p, bufs, root_cbv_reads)?;
                     }
                     if b.memory {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7294,7 +7298,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(b) => {
                         {
                             #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                            self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads)?;
+                            self.stage_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads)?;
                         }
                         if b.memory {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7312,7 +7316,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
                             {
                                 #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                                self.translated_args(
+                                self.stage_args(
                                     root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, p, bufs, root_cbv_reads,
                                 )?;
                             }
