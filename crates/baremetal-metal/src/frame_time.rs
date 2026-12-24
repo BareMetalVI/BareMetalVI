@@ -848,6 +848,7 @@ pub fn report(phase: Option<Phase>) {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     let snapshot = TOTAL.snapshot();
+    crate::pass_timing::frame_ended(snapshot.values[Metric::Draws as usize]);
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };

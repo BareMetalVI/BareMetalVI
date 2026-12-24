@@ -3296,6 +3296,7 @@ impl GraphicsBackend for Metal {
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
+            crate::pass_timing::name(key, name);
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
     }
@@ -3324,7 +3325,7 @@ impl GraphicsBackend for Metal {
         let record = mode != rec::Mode::Off
             && self.residency_sets
             && !self.trace_fails
-            && self.pass_timing.is_none()
+            && self.pass_timing.as_ref().is_none_or(|t| t.records())
             && self.gate_stats.is_none()
             && !work.passes.iter().any(|p| matches!(p, Pass::Upscale(_) | Pass::Ambient(_)));
         if !record && let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
@@ -3375,6 +3376,15 @@ impl GraphicsBackend for Metal {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
+        // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
+        *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
+            (Some(t), None) => t.samples(&self.dev, work.passes.len()),
+            (Some(t), Some(_)) => {
+                t.unsampled();
+                None
+            }
+            (None, _) => None,
+        };
         let fuse_guest = !guest.is_empty()
             && matches!(
                 work.passes.first(),
@@ -3423,19 +3433,15 @@ impl GraphicsBackend for Metal {
         // event. A piece the GPU fails pays its own share on the CPU, once ([`Owed`]), so the
         // later pieces still run and nothing is paid twice.
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
-        // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
-        *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
-            (Some(t), None) => t.samples(&self.dev, work.passes.len()),
-            (Some(t), Some(_)) => {
-                t.unsampled();
-                None
-            }
-            (None, _) => None,
-        };
         let mut first = 0;
         let mut wave_has_render = false;
         for (n, pass) in work.passes.iter().enumerate() {
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            if matches!(pass, Pass::Upscale(_) | Pass::Ambient(_))
+                && let Some(s) = self.samples.borrow_mut().as_mut()
+            {
+                s.miss();
+            }
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -3674,7 +3680,7 @@ impl GraphicsBackend for Metal {
         let timed = self
             .pass_timing
             .as_ref()
-            .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+            .map(|t| (t.sink(&self.dev, queue_id, work.passes.len()), self.samples.borrow_mut().take()));
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -3689,10 +3695,7 @@ impl GraphicsBackend for Metal {
                 );
             }
             if let Some((sink, samples)) = &timed {
-                match done.error() {
-                    None => sink.add(samples, done.GPUEndTime() - done.GPUStartTime()),
-                    Some(_) => sink.unsampled(),
-                }
+                sink.done(done, samples.as_ref());
             }
             trace_done(serial, done);
             let failed_cb = crate::encode_parallel::cb_failed(done);
@@ -3749,6 +3752,9 @@ impl GraphicsBackend for Metal {
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+        }
+        if !record {
+            crate::pass_timing::committing(&cb);
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit_gate);
@@ -5168,10 +5174,7 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
             return Err("no blit encoder (test)".to_string());
         }
-        let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let n = ops.iter().filter(|o| nonzero(o)).count();
-            s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
-        });
+        let timed = self.samples.borrow_mut().as_mut().and_then(|s| s.blit(ops.iter().filter(|o| nonzero(o)).count()));
         encode_blit_core(
             &self.dev,
             cb,
@@ -6031,9 +6034,9 @@ impl Metal {
             && active.iter().all(|(d, _)| d.heap_access.buffer_only);
         let barriers = ComputeBarriers::new(mode, active, barriers_enabled);
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
-            let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
+            let programs = active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize);
+            let facts = crate::pass_timing::Facts::compute(active.iter().map(|(d, before)| (*before, d.indirect.is_some())));
+            s.compute(dispatch_type, programs, |k| self.pipe_name(k), facts)
         });
         let e = Encoding(
             match &timed {
@@ -6254,7 +6257,15 @@ impl Metal {
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
-            let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+            let class = crate::pass_timing::Class::Gates;
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| s.ours(class, records.len()));
+            let c = Encoding(
+                match &timed {
+                    Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                    None => cb.computeCommandEncoder(),
+                }
+                .ok_or("no compute encoder")?,
+            );
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
@@ -6272,9 +6283,8 @@ impl Metal {
             (Some((g, base_off)), gf)
         };
         if let Some(s) = self.samples.borrow_mut().as_mut() {
-            let ids = crate::pass_timing::tally(rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
-            let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.render(&desc, crate::pass_timing::key("render", "draws", rp.draws.len(), &pipes));
+            let programs = rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
+            s.render(&desc, programs, |k| self.pipe_name(k), parallel_submit::render_class(rp, rt_size));
         }
         let gated_ref = gated.as_ref().map(|(g, off)| (&**g, *off));
         if self.residency_sets
@@ -7501,6 +7511,107 @@ mod render_target_tests {
     use super::*;
     use objc2_foundation::NSString;
 
+    /// `BAREMETAL_PASS_TIMING=summary`: each encoder of a submission is timed under its class, ours
+    /// too, on the calling thread and through the encode thread.
+    #[test]
+    fn the_pass_summary_accounts_for_every_encoder() {
+        use crate::backend::{BarrierBefore, Dispatch};
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        for encode_thread in [false, true] {
+            set_encode_thread(Some(encode_thread));
+            let m = Metal::new().unwrap().with_residency_sets(true).with_pass_timing(Some(1));
+            let Some(timing) = &m.pass_timing else {
+                eprintln!("no timestamp counters at stage boundaries; skipped");
+                return;
+            };
+            let target = m.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::Rgba8Unorm, 64, 32) }).unwrap();
+            let (buf, at) = m.host_buffer(256).unwrap();
+            // SAFETY: 256 shared bytes the GPU does not use yet.
+            unsafe { at.cast::<[u32; 4]>().write([3, 1, 0, 0]) };
+            let source = NSString::from_str("kernel void no_work() {}");
+            let library = m.dev.newLibraryWithSource_options_error(&source, None).unwrap();
+            let function = library.newFunctionWithName(&NSString::from_str("no_work")).unwrap();
+            let kernel = crate::metal::Pipeline(m.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), None, true);
+            m.name_pipeline(&kernel, "compute no_work");
+            let dispatch = |barrier_before| Dispatch {
+                pipeline: &kernel,
+                root: RootArgs::default(),
+                resources: vec![],
+                heaps: Heaps::default(),
+                heap_access: Default::default(),
+                root_heap_views: Some(vec![]),
+                groups: [1; 3],
+                threads_per_group: [1; 3],
+                indirect: None,
+                count: None,
+                barrier_before,
+            };
+            let dispatches = [dispatch(BarrierBefore::None), dispatch(BarrierBefore::Title), dispatch(BarrierBefore::None)];
+            let green = green_pipeline(&m, false, None);
+            let render = |clear, draws| Pass::Render(RenderPass { color: vec![ColorTarget { texture: &target, clear }], depth: None, draws, barrier_before: true });
+            let draw = Draw {
+                pipeline: &green,
+                topology: Topology::Triangles,
+                state: DrawState::default(),
+                root: RootArgs::default(),
+                fragment_root: None,
+                object_root: None,
+                heaps: Heaps::default(),
+                heap_access: Default::default(),
+                resources: vec![],
+                vertex_buffers: vec![],
+                index_buffer: None,
+                call: DrawCall::Arrays { vertex_count: 0, instance_count: 0, first_vertex: 0, first_instance: 0 },
+                indirect: Some((&buf, at)),
+                count: None,
+            };
+            let rects = [ClearRect { left: 0, top: 0, right: 16, bottom: 16 }];
+            let passes = [
+                // SAFETY: inside the buffer.
+                Pass::Blit(vec![BlitOp::Fill { dst: (&buf, unsafe { at.add(64) }), len: 64, value: 7 }]),
+                Pass::Compute(&dispatches),
+                render(Some([0.0; 4]), vec![]),
+                render(None, vec![draw]),
+                Pass::ClearColorRects { target: &target, color: [1.0, 0.0, 0.0, 1.0], rects: &rects },
+            ];
+            let (queue, fence) = (m.create_queue().unwrap(), m.create_fence(0).unwrap());
+            // Leaves samples for four passes: the first submission's go on in a second sample buffer,
+            // which the next one shares while both are in flight.
+            drop(timing.samples(&m.dev, 509));
+            for frame in [1, 2] {
+                m.submit_passes(&queue, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, frame)] }).unwrap();
+            }
+            m.submit_passes(&queue, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 3)] }).unwrap();
+            assert!(m.wait(&fence, 3, 5000));
+            // The completed handler runs after the fence: wait for it.
+            let start = std::time::Instant::now();
+            let ([totals, classes, sizes, programs], gaps, list) = loop {
+                match timing.summary(3) {
+                    Some(lines) => break lines,
+                    None => assert!(start.elapsed().as_secs() < 5, "the command buffers were not counted"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            eprintln!("encode thread {encode_thread}: {totals}\n{classes}\n{sizes}\n{programs}\n{gaps}");
+            assert!(programs.contains(" programs=2 "), "the kernel and the triangle: {programs}");
+            let item = |name| list[0].split(" [").find(|item| item.starts_with(name)).unwrap_or_else(|| panic!("{name} in {list:?}"));
+            assert!(item("compute no_work: ms=").ends_with(" runs=3.000 passes=1.000]"), "{list:?}");
+            assert!(item("0x").ends_with(" runs=1.000 passes=1.000]"), "the triangle has no name: {list:?}");
+            assert!(gaps.contains(" buffers=1.5 empty=0.5 "), "{gaps}");
+            for want in [" passes=7.0 ", " missed=0.0 ", " no_draws=2.0 ", " barriers_title=1.0 ", " barriers_ours=0.0 ", " waits_encoder=6.0 ", " waits_buffer=1.0 ", " loads=1.0 ", " stores=3.0 "] {
+                assert!(totals.contains(want), "{want:?} in {totals}");
+            }
+            for (class, passes, jobs) in [("blit", 2, 2), ("compute 2-9", 1, 3), ("gates", 1, 1), ("render 64x32 1c", 1, 1), ("render 64x32 1c no draws", 1, 0), ("render 16x16 1c no draws", 1, 0)] {
+                let row = classes.split('[').find_map(|row| row.strip_prefix(&format!("{class}: "))).unwrap_or_else(|| panic!("{class} in {classes}"));
+                assert!(row.contains(&format!(" passes={passes}.0 jobs={jobs}.0")), "{class}: {row}");
+            }
+            let value = |key: &str| -> f64 { totals.split_once(&format!(" {key}=")).unwrap().1.split(' ').next().unwrap().parse().unwrap() };
+            assert_eq!(value("outside"), 0.0, "the samples are in the clock of the command buffer: {totals}");
+            assert!(value("busy") > 0.0 && value("idle") < value("busy"), "{totals}");
+        }
+        set_encode_thread(None);
+    }
+
     fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f64; 4]>, viewports: &[Option<Viewport>]) {
         let pipeline = green_pipeline(metal, false, None);
         let draws: Vec<_> = viewports.iter().map(|&viewport| (&pipeline, DrawState { viewport, ..Default::default() })).collect();
@@ -7760,7 +7871,7 @@ mod owed_tests {
         // Declared first, so dropped after the region: a recovery of every flight
         // (`a_lost_command_buffer_pays_what_it_owes`) must not pay these fills once it is unmapped.
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let m = Metal::new().unwrap().with_pass_timing();
+        let m = Metal::new().unwrap().with_pass_timing(None);
         let Some(timing) = &m.pass_timing else {
             eprintln!("no timestamp counters at stage boundaries; skipped");
             return;
