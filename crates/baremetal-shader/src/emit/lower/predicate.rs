@@ -254,15 +254,25 @@ impl Lower<'_> {
         if self.x.p.thread_counts {
             self.launched();
         }
+        // Where lanes skip alone, no ballot cuts the chain of edges any more, and Metal's compiler
+        // took minutes over it (#745): a block every path from its dominator meets at runs where
+        // that one did.
+        let mut ons: Map<usize, V> = Map::default();
+        let idom = if self.lone.is_empty() { Vec::new() } else { crate::ir::idoms(&self.x.p.blocks, order, &self.rpo) };
         for (n, &b) in order.iter().enumerate() {
             self.cur_ir = b;
             self.cur = self.block[b].expect("reachable");
-            let mut on = self.s.m.bool(b == 0);
-            for &q in &self.x.p.blocks[b].preds {
-                if let Some(&edge) = self.predication.as_ref().unwrap().edges.get(&(q, b)) {
-                    on = self.s.m.bin(self.cur, Bin::Or, on, edge);
+            let met = idom.get(b).filter(|&&d| d != b && self.meets(d, b)).map(|d| ons[d]);
+            let on = met.unwrap_or_else(|| {
+                let mut on = self.s.m.bool(b == 0);
+                for &q in &self.x.p.blocks[b].preds {
+                    if let Some(&edge) = self.predication.as_ref().unwrap().edges.get(&(q, b)) {
+                        on = self.s.m.bin(self.cur, Bin::Or, on, edge);
+                    }
                 }
-            }
+                on
+            });
+            ons.insert(b, on);
             self.predication.as_mut().unwrap().on = Some(on);
             self.mode16 = self.round16[b];
             for i in 0..self.x.p.blocks[b].insts.len() {
@@ -301,6 +311,18 @@ impl Lower<'_> {
             return Err(unsupported(0, "a value outside its predicated definition"));
         }
         Ok(())
+    }
+
+    /// Whether every path from block `d` of this acyclic program comes to block `b`.
+    fn meets(&self, d: usize, b: usize) -> bool {
+        let (mut seen, mut work) = (Set::default(), vec![d]);
+        while let Some(q) = work.pop() {
+            if q == b || !seen.insert(q) { continue; }
+            let next = self.x.p.blocks[q].exit.successors();
+            if next.is_empty() { return false; }
+            work.extend(next);
+        }
+        true
     }
 
     /// Do not speculate a resource access from a wave's skipped arm. Resource operands

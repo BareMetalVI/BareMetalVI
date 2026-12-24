@@ -63,6 +63,13 @@ impl Module {
 }
 
 impl TestProgram {
+    /// How many ORs of two bits are written.
+    pub(crate) fn bit_ors(&self) -> usize {
+        self.blocks.iter().flat_map(|b| &b.body).map(|&i| &self.insts[i as usize])
+            .filter(|i| matches!(i.op, Op::Bin(Bin::Or, ..)) && self.types[i.ty.0 as usize] == TypeDef::Int(1))
+            .count()
+    }
+
     /// Shrink a compiled safety limit for an escape-path value test. This only
     /// changes the constant; all emitted control flow and rendezvous still run.
     pub(crate) fn replace_i32_constant(&mut self, from: u32, to: u32) {

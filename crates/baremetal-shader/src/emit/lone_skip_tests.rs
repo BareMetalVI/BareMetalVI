@@ -105,6 +105,33 @@ fn a_mask_joined_after_the_skip_keeps_every_lanes_bit() {
     }
 }
 
+/// Metal's compiler took over a minute on programs with many such skips in a row while the guard
+/// of each join was the OR of its edges, each made of the guard before.
+#[test]
+fn a_join_of_a_flattened_skip_runs_where_the_skip_ran() {
+    let body = |skips| {
+        let mut body = LANE_40.to_vec();
+        body.push(0x7E04_0285); // v_mov_b32 v2, 5
+        for _ in 0..skips {
+            body.extend([
+                below(20),
+                0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+                0xBF88_0001, // s_cbranch_execz +1
+                0x4A04_0483, // v_add_nc_u32 v2, 3, v2
+                0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+            ]);
+        }
+        body.push(0x4A04_0409); // v_add_nc_u32 v2, s9, v2
+        body
+    };
+    assert_eq!(compare("a row of skips", &body(4)), 4);
+    let ors = |skips| {
+        let options = Options { lone_skips: true, ..Options::default() };
+        lower_body_options(&body(skips), 128, 0, options).unwrap().values.unwrap().bit_ors()
+    };
+    assert_eq!(ors(8) - ors(4), 4, "one for each s_or_b64");
+}
+
 #[test]
 fn code_a_lane_that_is_off_needs_keeps_the_shared_answer() {
     let cases: [(&str, &[u32]); 5] = [
