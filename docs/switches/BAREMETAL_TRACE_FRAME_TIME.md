@@ -13,9 +13,9 @@ Off.
 - `2`: the frame line plus the GPU idle split below.
 - `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
   comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
-  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds` and `draws`
-  (`Metric::light`). A field it does not measure is left out of the line, not written as 0. Barrier
-  hazard tracking for compute dispatches still runs. Test:
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws` and the
+  counts of passes (`Metric::light`). A field it does not measure is left out of the line, not
+  written as 0. Barrier hazard tracking for compute dispatches still runs. Test:
   `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 
 With any of them, every 64 presents a `dropped or zeroed work so far` line also gives run totals

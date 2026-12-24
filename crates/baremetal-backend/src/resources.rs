@@ -465,6 +465,22 @@ pub trait ResourceBackend: ComputeBackend {
     fn is_texture_view_of(&self, _view: &Self::Texture, _texture: &Self::Texture) -> bool {
         false
     }
+    /// What `t` shares with every view of the same texture and with nothing else. `None` when its
+    /// texels are title memory, which other work reaches under other names, or the backend can't tell.
+    fn texture_id(&self, _t: &Self::Texture) -> Option<usize> {
+        None
+    }
+    /// The [`Self::texture_id`] of what entry `index` of a resource heap shows (for a buffer, an id
+    /// no texture has).
+    fn entry_texture_id(&self, _heap: &Self::Heap, _index: usize) -> Option<usize> {
+        None
+    }
+    /// Which of a render pass's `attachments` is the very view `target`, if clearing it as the pass
+    /// loads it does what a pass of its own would: only when every attachment has the target's
+    /// size, sample count and number of layers.
+    fn clearable_attachment(&self, _target: &Self::Texture, _attachments: &[&Self::Texture]) -> Option<usize> {
+        None
+    }
     /// A render attachment that addresses every array slice selected by the view.
     fn create_layered_target_view(
         &self,

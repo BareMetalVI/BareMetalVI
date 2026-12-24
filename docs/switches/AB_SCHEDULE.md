@@ -10,9 +10,10 @@ second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`,
-`BAREMETAL_COMPUTE_BARRIER_AFTER`, and `BAREMETAL_SYNC_NAMED_OFFLOCK`. Started
-helpers wait idle while off. `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the
-list given at launch, or the default one.
+`BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_RENDER_FOLD_CLEARS`, and
+`BAREMETAL_SYNC_NAMED_OFFLOCK`. Started helpers wait idle while off.
+`BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
+default one.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
 scan reads is kept from the start, also while a phase has it off.
 

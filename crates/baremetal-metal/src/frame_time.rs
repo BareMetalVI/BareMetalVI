@@ -342,6 +342,10 @@ metrics! {
     PassesRender => ("passes_render", Count),
     PassesBlit => ("passes_blit", Count),
     PassesClear => ("passes_clear", Count),
+    // Clears that the pass drawing next did as it loaded its target, and the compute encoders
+    // that check indirect records ahead of a render pass (#526).
+    ClearsFolded => ("clears_folded", Count),
+    GateEncoders => ("gate_encoders", Count),
     Dispatches => ("dispatches", Count),
     BarrierCalls => ("barrier_calls", Count),
     BarrierCallsKept => ("barrier_calls_kept", Count),
@@ -443,8 +447,8 @@ impl Metric {
     }
 
     /// Measured by the light level: what is timed at most once per lock hold, submission, list or
-    /// command buffer, and the plain counts of commands and draws. `cpu_union` needs every metric
-    /// of [`Self::samples_cpu`].
+    /// command buffer, and the plain counts of commands, draws and passes. `cpu_union` needs every
+    /// metric of [`Self::samples_cpu`].
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -461,6 +465,8 @@ impl Metric {
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
+                    | Self::PassesCompute | Self::PassesRender | Self::PassesBlit | Self::PassesClear
+                    | Self::ClearsFolded | Self::GateEncoders
             )
     }
 }
@@ -602,9 +608,10 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = wants(level(), metric).then(Instant::now);
+        let level = level();
+        let started = wants(level, metric).then(Instant::now);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
-        Self { started, metric, count, _cpu: cpu }
+        Self { started, metric, count: count.filter(|&c| wants(level, c)), _cpu: cpu }
     }
 
     #[inline]
@@ -618,9 +625,10 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(started) = self.started {
             TOTAL.add(self.metric, nanos(started.elapsed()));
-            if let Some(count) = self.count {
-                TOTAL.add(count, 1);
-            }
+        }
+        // On its own at the light level, which counts passes but does not time them.
+        if let Some(count) = self.count {
+            TOTAL.add(count, 1);
         }
     }
 }
@@ -1033,8 +1041,8 @@ mod tests {
     #[test]
     fn the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw() {
         use Metric::*;
-        let kept = [LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws];
-        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
+        let kept = [LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws, PassesRender, ClearsFolded];
+        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, EncRender, ListLocal];
         for metric in kept {
             assert!(wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);
         }

@@ -1247,6 +1247,7 @@ pub(super) fn finish_gate_compute_fence(
     c: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     order: Ordering<'_>,
 ) -> Option<MtlFence> {
+    frame_time::count(Metric::GateEncoders, 1);
     match order {
         Some(o) if o.single.is_some() => {
             o.update_compute(c);
