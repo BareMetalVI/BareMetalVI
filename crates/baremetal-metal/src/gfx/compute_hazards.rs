@@ -807,7 +807,8 @@ fn plan_with_mode_scratch<'d, 'r>(
         memo,
         synthetic,
     } = scratch;
-    let trace = enabled && buffer_barriers && frame_time::enabled();
+    // Classified only for the level that prints it; the barriers are the same without.
+    let trace = enabled && buffer_barriers && frame_time::detailed();
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
         Vec::with_capacity(dispatches.len());
     is_synthetic.reserve(dispatches.len());
