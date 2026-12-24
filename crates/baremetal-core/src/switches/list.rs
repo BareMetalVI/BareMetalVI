@@ -165,6 +165,8 @@ super::switches! {
         "gain,minimum,power of the light sampled from the sky reflection image; off uses the fixed level (#54)", requires AMBIENT;
     AMBIENT_SKY_PASS: String = "per pipeline profile", Gpu, Stable, Value,
         "16-digit pixel shader hash of the draw that writes the sky reflection image; unset in estimate mode (#54)", requires AMBIENT;
+    ARG_PLAN: Enum = "0", Gpu, Experimental, Value,
+        "1 writes shader arguments from a plan made once per pipeline; verify compares with today's walk (exp. 2027-01-07)";
     ARGS_MEMO: Bool = "on", Gpu, Experimental, UnlessZero,
         "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command";
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,

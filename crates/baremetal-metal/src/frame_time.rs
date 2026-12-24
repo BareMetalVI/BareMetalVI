@@ -109,6 +109,8 @@ metrics! {
     ResourceRegistryMismatch => ("resource_registry_mismatch", Count),
     DrainDeferredFastOps => ("drain_deferred_fast_ops", Count),
     DrainDeferredFastSkipped => ("drain_deferred_fast_skipped", Count),
+    ArgPlanStages => ("arg_plan_stages", Count),
+    ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
     TwinFastMismatch => ("twin_fast_mismatch", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
