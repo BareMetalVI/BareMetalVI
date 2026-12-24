@@ -629,8 +629,9 @@ pub struct Options {
     pub zero_copy_memory: bool,
     /// 16-bit float multiply-adds (`v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, `v_mac_f16`) run as one
     /// native `half` multiply-add, rounded once as the console's fused one is, instead of in f32
-    /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
-    /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
+    /// and narrowed to a half (#708). This also applies to `v_pk_fma_f16` and `v_pk_fmac_f16`
+    /// in compute shaders with known nearest-even rounding (#1103). The module then declares
+    /// native 16-bit types. Off by default, enabled with `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a

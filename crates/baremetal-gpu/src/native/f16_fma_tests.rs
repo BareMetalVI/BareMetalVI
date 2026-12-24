@@ -298,18 +298,64 @@ fn native_halves_declare_native_16_bit_types() {
         let data = c.part(baremetal_shader::FourCC::SFI0).expect("SFI0").data;
         u64::from_le_bytes(data[..8].try_into().unwrap())
     };
-    let native = translate_io(
-        FMA16,
-        4,
-        0,
-        64,
-        Options {
-            native_f16: true,
-            ..shaders::options()
-        },
-    );
-    let f32_path = translate_io(
-        FMA16,
+    let uses_native = |program: &[u32], native_f16| {
+        let cs = translate_io(
+            program,
+            4,
+            0,
+            64,
+            Options {
+                native_f16,
+                ..shaders::options()
+            },
+        );
+        sfi0(&cs) & 0x4_0000 != 0 // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS
+    };
+    for program in [FMA16, PACKED_FMA] {
+        assert!(uses_native(program, true));
+        assert!(!uses_native(program, false));
+    }
+    let mut rtz = PACKED_FMA.to_vec();
+    rtz.insert(6, 0xBFA4_000C); // s_round_mode 12: all four instructions round toward zero
+    assert!(!uses_native(&rtz, true));
+}
+
+// Synthetic gfx1030 assembly, wave64. Same data and destination addresses as FMA16.
+// Both op_sel arrays, both negate masks, VOP2 accumulation, and the final clamp are observable.
+const PACKED_FMA: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xDC30_8000,
+    0x0200_0001, // global_load_dword v2, v1, s[0:1]
+    0xDC30_8100,
+    0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:256
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xCC0E_5004,
+    0x0C0E_0502, // v_pk_fma_f16 v4, v2, v2, v3 op_sel:[0,1,0] op_sel_hi:[1,0,1]
+    0x7E0A_0303, // v_mov_b32_e32 v5, v3
+    0x780A_0502, // v_pk_fmac_f16 v5, v2, v2
+    0xCC0E_4206,
+    0xBC0A_0702, // v_pk_fma_f16 v6, v2, v3, v2 neg_lo:[1,0,1] neg_hi:[0,1,0]
+    0xCC0E_D007,
+    0x0C0E_0702, // v_pk_fma_f16 v7, v2, v3, v3 op_sel:[0,1,0] op_sel_hi:[1,0,1] clamp
+    0xDC70_8000,
+    0x0002_0401, // global_store_dword v1, v4, s[2:3]
+    0xDC70_8100,
+    0x0002_0501, // global_store_dword v1, v5, s[2:3] offset:256
+    0xDC70_8200,
+    0x0002_0601, // global_store_dword v1, v6, s[2:3] offset:512
+    0xDC70_8300,
+    0x0002_0701, // global_store_dword v1, v7, s[2:3] offset:768
+    0xBF81_0000, // s_endpgm
+];
+
+// 47 * 47 + 2^-14 lies just above the midpoint between 2208 and 2210.
+// Going through f32 erases the addend, so rounding again gives 2208.
+const ACC_TIE: [u16; 4] = [0x51E0, 0x51E0, 0x0400, 0x0400];
+
+#[test]
+fn packed_multiply_add_preserves_the_f32_path_when_disabled() {
+    let shader = translate_io(
+        PACKED_FMA,
         4,
         0,
         64,
@@ -318,7 +364,110 @@ fn native_halves_declare_native_16_bit_types() {
             ..shaders::options()
         },
     );
-    // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS, and only with native halves.
-    assert_ne!(sfi0(&native) & 0x4_0000, 0);
-    assert_eq!(sfi0(&f32_path) & 0x4_0000, 0);
+    let mut cases = [TIE; 64];
+    cases[1] = ACC_TIE;
+    let out = run(&shader, &cases);
+    if out.is_empty() {
+        return;
+    }
+    assert_eq!(out[0][0], 0x3C00_3C00);
+    assert_eq!(out[1][1], 0x6850_6850);
+}
+
+#[test]
+fn packed_multiply_add_rounds_once_with_native_halves() {
+    let input = inputs(4 * 4096);
+    let mut cases: Vec<[u16; 4]> = input
+        .chunks_exact(4)
+        .map(|h| [h[0], h[1], h[2], h[3]])
+        .collect();
+    cases[0] = TIE;
+    cases[1] = [0x8000, 0x0000, 0x8000, 0x0000];
+    cases[2] = [0x7BFF, 0x7BFF, 0xFBFF, 0x3555];
+    cases[3] = [0x0001, 0x3E00, 0x0000, 0x8000];
+    cases[4] = [0x3C01, 0xC001, 0xBC01, 0x3C02];
+    cases[5] = ACC_TIE;
+    let cs = translate_io(
+        PACKED_FMA,
+        4,
+        0,
+        64,
+        Options {
+            native_f16: true,
+            ..shaders::options()
+        },
+    );
+    let got = run(&cs, &cases);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got.len(), cases.len());
+    assert_eq!(
+        [got[0][0], got[5][1]],
+        [0x3C01_3C01, 0x6851_6851],
+        "v_pk_fma_f16 and v_pk_fmac_f16 should round once in both halves"
+    );
+    let clamp = |v: u16| {
+        if is_nan(v) || v & 0x8000 != 0 {
+            0
+        } else {
+            v.min(0x3c00)
+        }
+    };
+    let mut mismatches = 0;
+    let mut checked = 0;
+    for (&[a, b, c, d], out) in cases.iter().zip(got) {
+        let expected = [
+            [fma16(a, b, c), fma16(b, a, d)],
+            [fma16(a, a, c), fma16(b, b, d)],
+            [fma16(a ^ 0x8000, c, a ^ 0x8000), fma16(b, d ^ 0x8000, b)],
+            [clamp(fma16(a, d, c)), clamp(fma16(b, c, d))],
+        ];
+        for (op, (word, want)) in out.into_iter().zip(expected).enumerate() {
+            for (lane, w) in want.into_iter().enumerate() {
+                let v = (word >> (16 * lane)) as u16;
+                checked += 1;
+                if v == w || (is_nan(v) && is_nan(w)) || (op == 3 && w == 0 && v == 0x8000) {
+                    continue;
+                }
+                if mismatches < 6 {
+                    eprintln!(
+                        "packed inputs {:x?} op={op} lane={lane} got={v:04x} expected={w:04x}",
+                        [a, b, c, d]
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "{checked} half results");
+}
+
+/// A single shader changes mode in both directions. Both lanes and both the
+/// three-source instruction and the accumulating form see a value 3/4 ULP above 1.
+#[test]
+fn packed_multiply_add_respects_round_mode_changes() {
+    let mut program = PACKED_FMA.to_vec();
+    program.insert(8, 0xBFA4_0000); // s_round_mode 0, before the accumulator
+    program.insert(6, 0xBFA4_000C); // s_round_mode 12, before the first operation
+    let shader = translate_io(
+        &program,
+        4,
+        0,
+        64,
+        Options {
+            native_f16: true,
+            ..shaders::options()
+        },
+    );
+    let cases = [[0x3c00, 0x3c00, 0x1200, 0x1200]; 64];
+    let result = run(&shader, &cases);
+    if result.is_empty() {
+        return;
+    }
+    assert_eq!(result.len(), 64);
+    for out in result {
+        assert_eq!(out[0], 0x3c00_3c00, "RTZ");
+        assert_eq!(out[1], 0x3c01_3c01, "back to nearest even");
+    }
 }

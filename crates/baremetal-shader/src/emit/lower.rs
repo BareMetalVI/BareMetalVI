@@ -13824,16 +13824,24 @@ impl<'a> Lower<'a> {
         let [Some(a), Some(b), Some(acc)] = halves else {
             unreachable!()
         };
+        let bits = self.fma16_bits([a, b, acc], v.clamp);
+        self.write_half(inst, bits, guard)
+    }
+
+    /// Fuse three native halves and return the result's bits in the low half of an i32.
+    fn fma16_bits(&mut self, args: [V; 3], clamp: bool) -> V {
+        let c = self.cur;
+        let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
         // Guess (#708): the console's MODE could flush f16 denormals; this keeps them in and out,
         // as RDNA2's default mode does and as the f32 path already did.
-        let mut r = self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc]);
-        if v.clamp {
+        let mut r = self
+            .s
+            .op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &args);
+        if clamp {
             r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
         }
         let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
-        let i32t = self.s.t.i32;
-        let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
-        self.write_half(inst, bits, guard)
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
@@ -14261,7 +14269,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
-    /// 16-bit operation does, f16 through f32 as in [`Self::valu16`].
+    /// 16-bit operation does, including the native half option for compute FMAs.
     fn packed16(&mut self, inst: &Inst, op: &str, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -14283,8 +14291,15 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        // Native FMad rounds once to nearest even. Keep narrow16 for other
+        // modes and where control flow leaves the mode unknown (#1103).
+        let native_fma = self.native_f16
+            && self.mode16 == Some(0)
+            && self.x.native.stage == HwStage::Cs
+            && matches!(op, "fma_f16" | "fmac_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
+            let neg = if high { v.neg_hi } else { v.neg };
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = if op == "fmac_f16" {
@@ -14292,11 +14307,19 @@ impl<'a> Lower<'a> {
                 } else {
                     self.packed_src(inst, k, high, float)?
                 };
-                if float {
+                if native_fma {
+                    let mut bits = h;
+                    if neg >> k & 1 != 0 {
+                        let sign = self.s.m.i32(0x8000);
+                        bits = self.s.m.bin(c, Bin::Xor, bits, sign);
+                    }
+                    let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+                    let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+                    xs.push(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+                } else if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-                    let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
                         f = self.s.m.bin(c, Bin::Sub, z, f);
@@ -14306,7 +14329,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native_fma {
+                self.fma16_bits([xs[0], xs[1], xs[2]], v.clamp)
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
