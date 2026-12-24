@@ -347,7 +347,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PARALLEL_ENCODE_GUEST` | bool | off | only 1 | experimental | Splits guest-descriptor submissions over command buffers at 4+ passes and 128+ draws (W3-02, expires 2026-12-25) |
 | `BAREMETAL_PARALLEL_RENDER_MIN_DRAWS` | int | 256 | value | experimental | Draws in one pass before parallel render encoding; under 16 uses 16, 0 or bad uses 256 (W3-02, expires 2026-12-25) |
 | `BAREMETAL_PASSES_PER_BUFFER` | int | 0 | value | experimental | Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0 |
-| `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |
+| `BAREMETAL_PASS_TIMING` | enum | off | value | diagnostic | 1 logs the slowest passes by GPU time every 10 s; summary files all of it by pass class (summary/8: one frame in 8) |
 | `BAREMETAL_PRESENT_INTERPOLATION` | enum | off | value | experimental | check: encode a MetalFX in-between frame per present, log counts; on: also show it (#153, expires 14 days after merge) |
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |
 | [`BAREMETAL_TEXBUF_WINDOW`](#baremetal_texbuf_window) | bool | on | number | kill switch | Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23) |

@@ -794,11 +794,11 @@ impl Metal {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
     }
 
-    /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`); off if the GPU
-    /// cannot sample timestamps at stage boundaries.
+    /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`), as the summary of
+    /// one frame in `every` if given; off if the GPU cannot sample timestamps at stage boundaries.
     #[cfg(test)]
-    pub(crate) fn with_pass_timing(mut self) -> Metal {
-        self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
+    pub(crate) fn with_pass_timing(mut self, every: Option<u64>) -> Metal {
+        self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev, every);
         self
     }
 

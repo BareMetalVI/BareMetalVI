@@ -1,5 +1,6 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use crate::pass_timing::{Class, Facts};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
 struct WorkerShared<'a> {
@@ -1157,6 +1158,21 @@ pub(super) fn prepare_render_pass_desc(
         }
     }
     Ok(Some((desc, rt_size, targetless)))
+}
+
+/// What pass timing's summary files `rp` under, with the loads and stores chosen above.
+pub(super) fn render_class(rp: &RenderPass<'_, Metal>, size: (usize, usize)) -> (Class, Facts) {
+    let color = rp.color.iter().map(|c| (c.texture, c.clear.is_some()));
+    let targets = || color.clone().chain(rp.depth.iter().map(|d| (d.texture, d.clear.is_some())));
+    let bytes = |t: &Texture| t.format.row_bytes(size.0) * size.1 * t.target_layers * t.meta.sample_count;
+    let class = Class::Render {
+        size,
+        colors: rp.color.len(),
+        depth: rp.depth.is_some(),
+        samples: targets().map(|(t, _)| t.meta.sample_count).max().unwrap_or(1),
+        draws: !rp.draws.is_empty(),
+    };
+    (class, Facts::render(rp.draws.len(), targets().map(|(t, cleared)| (bytes(t), cleared))))
 }
 
 /// Clamps float clear values to the representable integer range for integer `MTLPixelFormat`s.

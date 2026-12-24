@@ -611,8 +611,8 @@ super::switches! {
         "Draws in one pass before parallel render encoding; under 16 uses 16, 0 or bad uses 256 (W3-02, expires 2026-12-25)";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
-    PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
-        "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
+    PASS_TIMING: Enum = "off", Metal, Diagnostic, Value,
+        "1 logs the slowest passes by GPU time every 10 s; summary files all of it by pass class (summary/8: one frame in 8)";
     PRESENT_INTERPOLATION: Enum = "off", Metal, Experimental, Value,
         "check: encode a MetalFX in-between frame per present, log counts; on: also show it (#153, expires 14 days after merge)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,

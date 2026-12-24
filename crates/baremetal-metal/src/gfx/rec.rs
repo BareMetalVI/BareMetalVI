@@ -204,6 +204,28 @@ define_class!(
             });
             Some(self.retain())
         }
+        #[unsafe(method_id(computeCommandEncoderWithDescriptor:))]
+        fn begin_compute_with(&self, desc: &MTLComputePassDescriptor) -> Option<Retained<Self>> {
+            let desc = desc.retain();
+            self.push(move |p| {
+                p.begin(
+                    p.cb.computeCommandEncoderWithDescriptor(&desc)
+                        .map(Encoder::Compute),
+                )
+            });
+            Some(self.retain())
+        }
+        #[unsafe(method_id(blitCommandEncoderWithDescriptor:))]
+        fn begin_blit_with(&self, desc: &MTLBlitPassDescriptor) -> Option<Retained<Self>> {
+            let desc = desc.retain();
+            self.push(move |p| {
+                p.begin(
+                    p.cb.blitCommandEncoderWithDescriptor(&desc)
+                        .map(Encoder::Blit),
+                )
+            });
+            Some(self.retain())
+        }
         #[unsafe(method_id(blitCommandEncoder))]
         fn begin_blit(&self) -> Option<Retained<Self>> {
             self.push(|p| p.begin(p.cb.blitCommandEncoder().map(Encoder::Blit)));
@@ -715,6 +737,7 @@ impl Job {
                 tracing::warn!("Metal would not make a recorded encoder: its calls are dropped")
             });
         }
+        crate::pass_timing::committing(&self.cb);
         self.cb.commit();
     }
 }
