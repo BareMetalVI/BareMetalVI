@@ -333,6 +333,26 @@ pub struct PoolTable {
     published_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
+    #[cfg(target_os = "macos")]
+    pub(super) named_buffers: NamedBuffers,
+}
+
+/// The registered buffers' title ranges by resource, for the scan that runs without `TITLE`
+/// (`textures::bake::named_offlock`). Kept only with its switch on.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(super) struct NamedBuffers(
+    pub(super) std::sync::RwLock<baremetal_core::fast_hash::HashMap<usize, super::descriptors::Res<()>>>,
+);
+#[cfg(target_os = "macos")]
+impl NamedBuffers {
+    pub(super) fn update(&self, key: usize, range: Option<(u64, u64)>) {
+        let mut buffers = self.0.write().unwrap_or_else(|e| e.into_inner());
+        match range {
+            Some((addr, size)) => buffers.insert(key, super::descriptors::Res::Buffer(addr, size)),
+            None => buffers.remove(&key),
+        };
+    }
 }
 
 impl Default for PoolTable {
@@ -344,6 +364,8 @@ impl Default for PoolTable {
             has_released: AtomicBool::new(false),
             has_va_aliases: AtomicBool::new(false),
             published_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            named_buffers: Default::default(),
             #[cfg(target_os = "macos")]
             mapping_hull: [
                 std::sync::atomic::AtomicUsize::new(0),

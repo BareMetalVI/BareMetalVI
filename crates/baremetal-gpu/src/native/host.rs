@@ -2955,6 +2955,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn resources_changed(&self, key: usize) {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::named_offlock::offlock_mode() != super::textures::bake::named_offlock::Mode::Off {
+            self.memory.named_buffers.update(key, super::descriptors::registered_buffer(&self.resources.borrow(), key));
+        }
         let mut versions = self.resource_versions.borrow_mut();
         if self.resources.borrow().contains_key(&key) {
             versions.insert(key, epoch);
@@ -8616,7 +8620,7 @@ fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize>
         .max()
 }
 
-fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
+pub(super) fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
     let mut count = floor;
     let Ok(slot) = u8::try_from(slot) else {
         return count;

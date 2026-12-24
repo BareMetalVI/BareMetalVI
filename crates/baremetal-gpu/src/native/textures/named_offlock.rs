@@ -1,0 +1,747 @@
+//! The scan of a submission's lists for the textures they name, run on its own thread before the
+//! submit thread takes the job (`BAREMETAL_SYNC_NAMED_OFFLOCK`). `TITLE` is not held, so what the
+//! scan learnt of the registered resources is checked again under it ([`Prepared::current`]).
+use super::super::switch::{
+    self, BAKE_SOURCES, TABLE_TEXTURE_INDICES, TABLE_TEXTURE_INDICES_FROM_VIEWS,
+};
+pub(in crate::native) use super::FastMode as Mode;
+use super::*;
+use crate::native::{
+    descriptors,
+    glue::{self, Lists, MetalTitle},
+    list::HeapMeta,
+    list_local,
+    memory::NamedBuffers,
+};
+use baremetal_backend::guest_descriptor as guest;
+use std::sync::{Arc, OnceLock};
+
+pub(in crate::native) fn offlock_mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match baremetal_core::switches::SYNC_NAMED_OFFLOCK
+            .value()
+            .as_str()
+        {
+            "1" => Mode::On,
+            "verify" => Mode::Verify,
+            _ => Mode::Off,
+        }
+    })
+}
+pub(in crate::native) enum Param<'a> {
+    View(u64),
+    Table(&'a Arc<HeapMeta>, usize),
+    Constants(&'a [u32]),
+}
+pub(in crate::native) struct Recording<'a> {
+    pub binding: Option<&'a Binding>,
+    pub heap: Option<&'a Arc<HeapMeta>>,
+    pub dispatch: bool,
+    pub len: usize,
+    pub param: &'a dyn Fn(usize) -> Option<Param<'a>>,
+}
+impl Recording<'_> {
+    // The list owns each Rc for this borrow. Read only immutable fields and never clone the Rc.
+    pub(in crate::native) fn record<B: GraphicsBackend>(
+        cmd: &Cmd<B>,
+        visit: &mut dyn FnMut(Recording<'_>),
+    ) {
+        let (binding, root, heaps, dispatch) = match cmd {
+            Cmd::Draw {
+                binding,
+                root,
+                heaps,
+                ..
+            } => (binding.as_deref(), root, heaps, false),
+            Cmd::Dispatch {
+                pso, root, heaps, ..
+            } => (pso.binding.as_ref(), root, heaps, true),
+            _ => return,
+        };
+        visit(Recording {
+            binding,
+            heap: heaps.0.as_ref().map(|h| &h.meta),
+            dispatch,
+            len: root.len(),
+            param: &|i| {
+                Some(match root.get(i)?.as_ref()? {
+                    Root::View(a) => Param::View(*a),
+                    Root::Constants(words) => Param::Constants(words),
+                    Root::Table(h, at) => Param::Table(&h.meta, *at),
+                })
+            },
+        });
+    }
+}
+type Buffer = (u64, u32, bool);
+struct Slot(Option<usize>, Option<Buffer>, Option<Buffer>);
+/// The resources looked up, with the buffer range each had (`None`: no buffer).
+type Seen = HashMap<usize, Option<(u64, u64)>>;
+fn decode_slot(
+    data: &[u8; 32],
+    buffers: &NamedBuffers,
+    seen: &mut Seen,
+    fast_guest: bool,
+    views: &mut Option<crate::descriptor::ViewRecords>,
+) -> Slot {
+    let record = data[..12].try_into().expect("12 bytes");
+    if vvie_ticket(&record).is_none() {
+        return Slot(None, None, None);
+    }
+    let cbv = data[28..] == guest::CONSTANT_DWORD3.to_le_bytes();
+    let guest = (fast_guest && guest::valid_slot(data)).then(|| {
+        let (addr, size) = guest::view_range(data);
+        (addr, size.min(u64::from(u32::MAX)) as u32, cbv)
+    });
+    if is_direct_guest(&record) {
+        let raw = match crate::descriptor::direct_guest_view(data) {
+            Some(View::Constant(addr, size))
+                if !crate::descriptor::is_direct_guest_uav_record(&record) =>
+            {
+                Some((addr, size, cbv))
+            }
+            _ => None,
+        };
+        return Slot(None, raw, guest.or(raw));
+    }
+    let Ok(view) = views
+        .get_or_insert_with(crate::descriptor::view_records)
+        .get(record)
+    else {
+        return Slot(None, None, guest);
+    };
+    // Taken after the view table's lock, never before it: the writer takes no other lock.
+    let buffers = &*buffers.0.read().unwrap_or_else(|e| e.into_inner());
+    if let View::Shader(r, _) | View::Unordered(r, ..) = view {
+        seen.entry(*r)
+            .or_insert_with(|| descriptors::registered_buffer(buffers, *r));
+    }
+    // The map holds every Res::Buffer: a resource it lacks can still be a texture.
+    let named = match view {
+        View::Shader(r, _) | View::Unordered(r, ..) if !buffers.contains_key(r) => Some(*r),
+        View::Placed(_, res, d) if res[0] > 1 => Some(super::super::placed_key(
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            res,
+        )),
+        _ => None,
+    };
+    let buffer = match descriptors::decode(view, buffers) {
+        Some(descriptors::Decoded::Buffer { addr, size }) if addr != 0 && size != 0 => {
+            Some((addr, size, matches!(view, View::Constant(..))))
+        }
+        _ => None,
+    };
+    Slot(
+        named.filter(|_| guest.is_none()),
+        buffer.filter(|b| b.2 || matches!(view, View::Shader(..) | View::Placed(false, ..))),
+        guest.or(buffer),
+    )
+}
+type Batch = (Arc<HeapMeta>, Box<str>, u64, Vec<usize>, Vec<u64>);
+#[derive(Default)]
+pub(in crate::native) struct Prepared {
+    names: HashSet<usize>,
+    batches: [Vec<Batch>; 2],
+    guest_heaps: HashMap<usize, (Arc<HeapMeta>, bool)>,
+    resources: Seen,
+}
+impl Prepared {
+    pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<Self> {
+        let _timer = ft::Timer::new(Metric::SyncNamedOfflockScan);
+        Self::scan(
+            glue::pools(),
+            scan_fast_mode() == FastMode::On,
+            crate::descriptor::guest_mode() != crate::native::GuestMode::Off,
+            |visit| lists.each(|l| list_local::named_inputs(l, visit)),
+        )
+    }
+    fn scan(
+        memory: &PoolTable,
+        fast: bool,
+        guest: bool,
+        visit: impl FnOnce(&mut dyn FnMut(Recording<'_>)),
+    ) -> Option<Self> {
+        let mut out = Self::default();
+        let mut words = HashMap::default();
+        let mut read_word = |addr| {
+            *words.entry(addr).or_insert_with(|| {
+                let mut bytes = [0; 4];
+                read_title_bytes(memory, addr, &mut bytes).then_some(bytes)
+            })
+        };
+        let (mut slots, mut bytes) = (HashMap::default(), Vec::new());
+        let guest = fast
+            && guest
+            && std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0")
+            && std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0");
+        let mut table =
+            |slots: &mut HashMap<_, _>, h: &Arc<HeapMeta>, range: std::ops::Range<usize>| {
+                let id = Arc::as_ptr(h) as usize;
+                if range.clone().all(|i| slots.contains_key(&(id, i))) {
+                    return true;
+                }
+                bytes.resize(range.len() * 32, 0);
+                let addr = h.start + range.start as u64 * h.step;
+                // The legacy names pass can retry individual table spans after a failed merged read.
+                if !crate::native::safe_read(addr as *const u8, &mut bytes) {
+                    return false;
+                }
+                let guest = guest
+                    && out
+                        .guest_heaps
+                        .entry(id)
+                        .or_insert_with(|| {
+                            (h.clone(), crate::native::readable(h.start, h.end - h.start))
+                        })
+                        .1;
+                let mut views = None;
+                for (i, data) in range.zip(bytes.as_chunks::<32>().0) {
+                    slots.entry((id, i)).or_insert_with(|| {
+                        decode_slot(
+                            data,
+                            &memory.named_buffers,
+                            &mut out.resources,
+                            guest,
+                            &mut views,
+                        )
+                    });
+                }
+                true
+            };
+        let (mut buf, mut ignored, mut seen, mut tables) = (
+            Vec::new(),
+            (Vec::new(), Vec::new()),
+            HashSet::default(),
+            HashSet::default(),
+        );
+        let mut complete = true;
+        let bake = switch::on(BAKE_SOURCES);
+        let (index_sources, wide) = (
+            switch::on(TABLE_TEXTURE_INDICES),
+            switch::on(TABLE_TEXTURE_INDICES_FROM_VIEWS),
+        );
+        visit(&mut |Recording {
+                        binding,
+                        heap,
+                        dispatch,
+                        len,
+                        param,
+                    }| {
+            if !complete {
+                return;
+            }
+            let active = heap.zip(binding).filter(|(_, b)| bake && is_heap_draw(b));
+            let (count, indices, bits) = if let Some((h, b)) = active {
+                let batches = &mut out.batches[usize::from(dispatch)];
+                let i = batches
+                    .iter()
+                    .position(|batch| batch.0.start == h.start)
+                    .unwrap_or_else(|| {
+                        batches.push((
+                            h.clone(),
+                            b.name.as_ref().into(),
+                            0,
+                            Vec::new(),
+                            Vec::new(),
+                        ));
+                        batches.len() - 1
+                    });
+                let (_, _, draws, indices, bits) = &mut batches[i];
+                *draws += 1;
+                (h.count, indices, bits)
+            } else {
+                (0, &mut ignored.0, &mut ignored.1)
+            };
+            if count != 0
+                && index_sources
+                && let Some(shader) = binding
+            {
+                let mut raw = |slot: u8, entry: u32, cbv: bool| {
+                    let Param::Table(h, at) = param(usize::from(slot))? else {
+                        return None;
+                    };
+                    let i = at.checked_add(entry as usize)?;
+                    if h.kind != HeapKind::Resource || i >= h.count {
+                        return None;
+                    }
+                    if !table(&mut slots, h, i..i + 1) {
+                        complete = false;
+                        return None;
+                    }
+                    let (addr, size, constant) = slots[&(Arc::as_ptr(h) as usize, i)].1?;
+                    (cbv || !constant).then_some((addr, size))
+                };
+                for (_, source) in texture_index_sources(shader).filter(|(_, s)| !s.wide || wide) {
+                    let base = match source.base_view {
+                        Some((slot, entry)) => raw(slot, entry, true)
+                            .and_then(|(addr, size)| {
+                                index_word_address(addr, size, source.dword.checked_mul(4)?)
+                            })
+                            .and_then(&mut read_word)
+                            .map(u32::from_le_bytes),
+                        None => match param(usize::from(source.constants)) {
+                            Some(Param::Constants(words)) => {
+                                words.get(source.dword as usize).copied()
+                            }
+                            _ => None,
+                        },
+                    };
+                    let Some(base) = base else { continue };
+                    let Some((addr, size)) = raw(source.table, source.entry, false) else {
+                        continue;
+                    };
+                    for i in texture_index_slots(source)
+                        .map_while(|s| {
+                            index_word_address(
+                                addr,
+                                size,
+                                (base & s.mask).wrapping_add(s.byte_offset),
+                            )
+                        })
+                        .filter_map(&mut read_word)
+                        .map(texture_index)
+                    {
+                        push_bit_index(i, indices, bits, count);
+                    }
+                }
+            }
+            for slot in 0..len {
+                let mut scan_buffer = |addr, len, fallback| {
+                    if count == 0
+                        || addr == 0
+                        || len == 0
+                        || !seen.insert((dispatch, heap.map(|h| h.start), addr, len))
+                    {
+                        return;
+                    }
+                    let n = read_buffer(memory, &mut buf, addr, len, fallback);
+                    scan_slice_words(&buf[..n], count, indices, bits);
+                };
+                match param(slot) {
+                    Some(Param::Constants(words)) if count != 0 => {
+                        for &w in words {
+                            push_bit_index(w as usize, indices, bits, count);
+                        }
+                    }
+                    Some(Param::View(a)) if binding.is_some_and(|b| is_root_cbv(b, slot)) => {
+                        scan_buffer(a, CBV_BYTES, true)
+                    }
+                    Some(Param::Table(h, at)) if h.kind == HeapKind::Resource => {
+                        let end = at
+                            .saturating_add(crate::native::host::table_check_count(
+                                slot, binding, 16,
+                            ))
+                            .min(h.count);
+                        let span = end.saturating_sub(at);
+                        let id = Arc::as_ptr(h) as usize;
+                        if span == 0
+                            || !tables.insert((
+                                dispatch,
+                                id,
+                                at,
+                                end,
+                                active.map(|(h, b)| (h.start, std::ptr::from_ref(b), slot)),
+                            ))
+                        {
+                            continue;
+                        }
+                        let want = active
+                            .filter(|_| fast && span <= 64 && slot < 16)
+                            .and_then(|(_, b)| b.bake_meta().bake_buf_masks)
+                            .map_or(u64::MAX, |m| m[slot]);
+                        let sbuf = active.map_or(0, |(_, b)| ps_sbuf_mask_for_slot(b, slot, span));
+                        if !table(&mut slots, h, at..end) {
+                            complete = false;
+                            return;
+                        }
+                        for i in at..end {
+                            let &Slot(name, _, buffer) = &slots[&(id, i)];
+                            out.names.extend(name);
+                            let offset = i - at;
+                            let skip = offset < 64 && want >> offset & 1 == 0;
+                            match buffer.filter(|_| !skip) {
+                                Some((addr, size, true)) => {
+                                    scan_buffer(addr, (size as usize).min(CBV_BYTES), false)
+                                }
+                                Some((addr, size, false))
+                                    if size as usize <= SBUF_BYTES
+                                        && binding.is_some_and(|b| {
+                                            is_sbuf_offset(b, slot, offset, sbuf)
+                                        }) =>
+                                {
+                                    scan_buffer(addr, size as usize, false)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        complete.then_some(out)
+    }
+    /// Whether the resources and heaps are still what the scan took them for: a resource made
+    /// just before the submission may not have been registered yet.
+    pub(in crate::native) fn current(&self, title: &MetalTitle) -> bool {
+        let memory = title.host.memory();
+        let buffers = memory
+            .named_buffers
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.resources
+            .iter()
+            .all(|(&r, &range)| descriptors::registered_buffer(&buffers, r) == range)
+            && self.guest_heaps.values().all(|(meta, readable)| {
+                title.host.heap_at(meta.start).is_some_and(|(heap, _)| {
+                    Arc::ptr_eq(meta, &heap.meta)
+                        && *readable == title.host.records_readable_heap(&heap)
+                })
+            })
+    }
+    pub(in crate::native) fn names(&self, title: &MetalTitle, lists: &Lists<'_>) -> HashSet<usize> {
+        let mut names = title
+            .host
+            .resources_named(title.held.segments().map(|l| &**l));
+        names.extend(self.names.iter().copied());
+        if offlock_mode() == Mode::Verify {
+            let locked = list_local::scan_names_for_lists(title, lists);
+            count_missed("names", locked.difference(&names).count());
+            names.extend(locked);
+        }
+        names
+    }
+    pub(in crate::native) fn found(
+        self,
+        title: &MetalTitle,
+    ) -> Option<HeapFound<baremetal_metal::metal::Metal>> {
+        if !self.current(title)
+            || (offlock_mode() == Mode::On
+                && (scan_fast_mode() == FastMode::Verify || heap_draw_trace_spec().is_some()))
+        {
+            return None;
+        }
+        self.batches
+            .into_iter()
+            .zip([Work::Draws, Work::Dispatches])
+            .flat_map(|(batches, work)| {
+                batches
+                    .into_iter()
+                    .map(move |(meta, name, draws, indices, _)| {
+                        let (heap, _) = title.host.heap_at(meta.start)?;
+                        Arc::ptr_eq(&meta, &heap.meta).then_some((
+                            heap,
+                            indices,
+                            Rc::from(name),
+                            draws,
+                            work,
+                        ))
+                    })
+            })
+            .collect()
+    }
+}
+
+fn index_word_address(addr: u64, size: u32, offset: u32) -> Option<u64> {
+    if offset.checked_add(4)? > size {
+        return None;
+    }
+    addr.checked_add(u64::from(offset))
+}
+
+/// `verify`: a submission whose locked scan found `missed` names or indices the earlier one did
+/// not. What only the earlier scan found costs an upload at most and is not counted.
+pub(in crate::native) fn count_missed(kind: &'static str, missed: usize) {
+    if missed == 0 {
+        return;
+    }
+    ft::count(Metric::SyncNamedOfflockMismatch, 1);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let count = LOGGED.fetch_add(1, Relaxed) + 1;
+    if count.is_power_of_two() {
+        tracing::warn!(
+            kind,
+            missed,
+            count,
+            "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: the early scan missed what the locked scan found"
+        );
+    }
+}
+
+/// How many indices of `locked` are not in `early`; both as `found_sorted_by_work` gives them.
+pub(in crate::native) fn missed(
+    early: &[Vec<(u64, Vec<usize>)>; 2],
+    locked: &[Vec<(u64, Vec<usize>)>; 2],
+) -> usize {
+    locked
+        .iter()
+        .zip(early)
+        .flat_map(|(l, e)| {
+            l.iter().map(move |(heap, indices)| {
+                let have = e
+                    .iter()
+                    .find(|(h, _)| h == heap)
+                    .map_or(&[][..], |(_, v)| v);
+                indices
+                    .iter()
+                    .filter(|i| have.binary_search(i).is_err())
+                    .count()
+            })
+        })
+        .sum()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording as Backend;
+    use crate::native::list::NativeList;
+    use crate::native::list::{ComputePso, StageHeapAccess};
+    use crate::native::title::Title;
+    use baremetal_backend::resources::Topology;
+
+    #[test]
+    fn only_what_the_locked_scan_alone_found_is_missed() {
+        let early = [vec![(1, vec![2, 5]), (9, vec![1])], vec![]];
+        assert_eq!(missed(&early, &[vec![(1, vec![5])], vec![]]), 0);
+        assert_eq!(
+            missed(&early, &[vec![(1, vec![3, 5])], vec![(1, vec![5])]]),
+            2
+        );
+    }
+
+    #[test]
+    fn unreadable_table_requests_legacy_scan() {
+        let heap = Arc::new(HeapMeta::new(HeapKind::Resource, 0, 16));
+        let prepared = Prepared::scan(&PoolTable::default(), false, false, |visit| {
+            visit(Recording {
+                binding: None,
+                heap: None,
+                dispatch: false,
+                len: 1,
+                param: &|_| Some(Param::Table(&heap, 0)),
+            });
+        });
+        assert!(prepared.is_none());
+    }
+
+    #[test]
+    fn wide_table_keeps_names_and_cbvs_but_respects_parameter_mask() {
+        let memory = Arc::new(PoolTable::default());
+        let title = Title::new(Backend::default(), memory.clone());
+        let mut records = [0u64; 80 * 4];
+        let heap = title
+            .host
+            .heap(HeapKind::Resource, records.as_mut_ptr() as u64, 80)
+            .unwrap();
+        let cbv = [7u32];
+        let parameters = [9u32];
+        let address = parameters.as_ptr() as u64;
+        title.host.register_buffer(10, address, 4);
+        memory.named_buffers.update(10, Some((address, 4)));
+        crate::descriptor::record(heap.start, View::Shader(10, None));
+        crate::descriptor::record(heap.start + 32, View::Constant(cbv.as_ptr() as u64, 4));
+        let mut res = [0; 14];
+        res[0] = 3;
+        let mut desc = [0; 16];
+        desc[10] = 0x10000;
+        let placed_key = super::super::super::placed_key(0x10000, &res);
+        crate::descriptor::record(heap.start + 72 * 32, View::Placed(false, res, desc));
+
+        let binding = Binding {
+            heap: true,
+            table_entries: vec![(0, 80)],
+            ps_heap_access: Some(StageHeapAccess {
+                bounded: vec![StageHeapElem::Table {
+                    slot: 0,
+                    offset: 0,
+                    writes: false,
+                }],
+                ..Default::default()
+            }),
+            bake_buf_masks: Some([0; 16]),
+            ..Binding::default()
+        };
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(binding)));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.draw_indirect(0x100, false).unwrap();
+        for fast in [false, true] {
+            let mut legacy = HeapDrawScan::new_fast(memory.clone(), fast);
+            legacy.visit_native_list(&title, &list);
+            let prepared = Prepared::scan(&memory, fast, false, |visit| {
+                for cmd in &list.cmds {
+                    Recording::record(cmd, visit);
+                }
+            })
+            .unwrap();
+            assert_eq!(legacy.found().0, vec![7]);
+            assert_eq!(prepared.batches[0][0].3, vec![7]);
+            assert_eq!(
+                prepared.names,
+                title.host.resources_named([&list].into_iter())
+            );
+            assert_eq!(prepared.names, [placed_key].into_iter().collect());
+        }
+    }
+
+    #[test]
+    fn checked_guest_slot_overrides_bake_source_but_not_raw_view() {
+        let mut data = [0u8; 32];
+        let memory = PoolTable::default();
+        crate::descriptor::record_in_mode(
+            data.as_mut_ptr() as u64,
+            View::Shader(10, None),
+            crate::native::GuestMode::Off,
+            &memory,
+        );
+        let record_id = std::array::from_fn(|i| {
+            u32::from_le_bytes(data[4 + i * 4..8 + i * 4].try_into().unwrap())
+        });
+        let tail = guest::checked_words(
+            record_id,
+            guest::buffer_words(0x2000, 0, 4, guest::buffer_dword3(true)),
+        );
+        for (dst, word) in data[12..].chunks_exact_mut(4).zip(tail) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        let buffers = NamedBuffers::default();
+        buffers.update(10, Some((0x1000, 4)));
+        let Slot(_, raw, source) =
+            decode_slot(&data, &buffers, &mut Seen::default(), true, &mut None);
+        assert_eq!(raw, Some((0x1000, 4, false)));
+        assert_eq!(source, Some((0x2000, 4, false)));
+        let Slot(name, _, source) = decode_slot(
+            &data,
+            &NamedBuffers::default(),
+            &mut Seen::default(),
+            false,
+            &mut None,
+        );
+        assert_eq!(name, Some(10));
+        assert_eq!(source, None);
+        let Slot(name, _, _) = decode_slot(
+            &data,
+            &NamedBuffers::default(),
+            &mut Seen::default(),
+            true,
+            &mut None,
+        );
+        assert_eq!(name, None);
+    }
+
+    #[test]
+    fn verify_matches_draws_dispatches_and_indirect_records() {
+        let memory = Arc::new(PoolTable::default());
+        let title = Title::new(Backend::default(), memory.clone());
+        let mut heap_records = [0u64; 32 * 4];
+        let heap = title
+            .host
+            .heap(HeapKind::Resource, heap_records.as_mut_ptr() as u64, 32)
+            .unwrap();
+        let root_cbv = {
+            let mut words = [0u32; CBV_BYTES / 4];
+            words[1] = 9;
+            words
+        };
+        let table_cbv = [11u32];
+        let parameters = [13u32];
+        let index_buffer = [0xf000_000f_u32];
+        // With the CPU backend these are the same title addresses the legacy scan reads.
+        crate::descriptor::record(heap.start, View::Constant(table_cbv.as_ptr() as u64, 4));
+        title
+            .host
+            .register_buffer(10, parameters.as_ptr() as u64, 4);
+        title
+            .host
+            .register_buffer(12, index_buffer.as_ptr() as u64, 4);
+        memory
+            .named_buffers
+            .update(10, Some((parameters.as_ptr() as u64, 4)));
+        memory
+            .named_buffers
+            .update(12, Some((index_buffer.as_ptr() as u64, 4)));
+        crate::descriptor::record(heap.start + 32, View::Shader(10, None));
+        crate::descriptor::record(heap.start + 64, View::Shader(12, None));
+        crate::descriptor::record(heap.start + 96, View::Shader(16, None));
+
+        let binding = Binding {
+            heap: true,
+            views: vec![(0, crate::native::list::View::Cbv)],
+            ps_heap_access: Some(StageHeapAccess {
+                bounded: vec![StageHeapElem::Table {
+                    slot: 1,
+                    offset: 1,
+                    writes: false,
+                }],
+                ..Default::default()
+            }),
+            texture_indices: vec![StageTextureIndex {
+                table: 1,
+                entry: 2,
+                constants: 2,
+                dword: 0,
+                mask: u32::MAX,
+                byte_offset: 0,
+                base_view: None,
+                stride: 0,
+                wide: false,
+            }],
+            ..Binding::default()
+        };
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(binding.clone())));
+        list.set_graphics_root_view(0, root_cbv.as_ptr() as u64);
+        list.set_graphics_root_table(1, &heap, 0);
+        list.set_graphics_root_constants(2, &[0, 3]);
+        list.draw_indirect(0x100, false).unwrap();
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding),
+        }));
+        list.set_compute_root_view(0, root_cbv.as_ptr() as u64);
+        list.set_compute_root_table(1, &heap, 0);
+        list.set_compute_root_constants(2, &[0, 5]);
+        list.dispatch(1, 1, 1).unwrap();
+        list.dispatch_indirect(0x200).unwrap();
+
+        for fast in [false, true] {
+            let mut legacy = HeapDrawScan::new_fast(memory.clone(), fast);
+            legacy.visit_native_list(&title, &list);
+            let prepared = Prepared::scan(&memory, fast, false, |visit| {
+                for cmd in &list.cmds {
+                    Recording::record(cmd, visit);
+                }
+            })
+            .unwrap();
+            let mut offlock = HeapDrawScan::new_fast(memory.clone(), fast);
+            for (batches, work) in prepared
+                .batches
+                .into_iter()
+                .zip([Work::Draws, Work::Dispatches])
+            {
+                for (_, name, draws, indices, _) in batches {
+                    offlock.absorb(
+                        &title,
+                        &vec![(heap.clone(), indices, Rc::from(name), draws, work)],
+                    );
+                }
+            }
+            assert_eq!(
+                offlock.found_sorted_by_work(),
+                legacy.found_sorted_by_work()
+            );
+            assert_eq!(offlock.found().0, vec![0, 3, 5, 9, 11, 13, 15]);
+            assert_eq!(
+                prepared.names,
+                title.host.resources_named([&list].into_iter())
+            );
+        }
+    }
+}

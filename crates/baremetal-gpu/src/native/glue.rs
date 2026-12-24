@@ -14,6 +14,7 @@ use super::fence_access;
 use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
+use super::textures::bake::named_offlock::{self, Prepared};
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -1551,7 +1552,7 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 enum Job {
     /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
     /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
-    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
+    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)>, names: Option<Box<Prepared>> },
     /// The list was reset or released: its kept recording goes.
     ForgetList(usize),
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
@@ -1663,7 +1664,10 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             if !cfg!(test) && !baremetal_core::switches::SUBMIT_THREAD.on() {
                 return None;
             }
-            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
+            let early_names = named_offlock::offlock_mode() != named_offlock::Mode::Off;
+            // With the scan thread in front, the two queues share the one lookahead.
+            let capacity = if early_names { SUBMIT_QUEUE / 2 } else { SUBMIT_QUEUE };
+            let submit = Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 let _busy = Timer::new(Metric::SubmitBusy);
                 let kind = job.kind();
@@ -1673,9 +1677,32 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
-            })
+            })?;
+            if early_names { scan_worker(submit) } else { Some(submit) }
         })
         .as_ref()
+}
+
+/// `BAREMETAL_SYNC_NAMED_OFFLOCK`: the thread in front of `submit`. Every job goes through it in
+/// order; a submission leaves with the scan of its lists done.
+fn scan_worker(submit: Fifo<Queued>) -> Option<Fifo<Queued>> {
+    Fifo::spawn("baremetal scan", SUBMIT_QUEUE / 2, move |Queued(mut job)| {
+        if let Job::Submit { lists, names, .. } = &mut job {
+            // A list executed again is kept by the submit thread: the locked scan reads it.
+            let fresh: Option<Vec<&MetalList>> = lists.iter().map(|(_, l)| l.as_ref()).collect();
+            // As on the submit thread: a dead thread would hang the title in a fence wait.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fresh.and_then(|l| Prepared::prepare(&Lists::Owned(&l))))) {
+                Ok(found) => *names = found.map(Box::new),
+                Err(_) => {
+                    tracing::error!("the scan thread panicked: aborting");
+                    std::process::abort();
+                }
+            }
+        }
+        if let Err(Queued(job)) = submit.push(Queued(job)) {
+            run_job(job);
+        }
+    })
 }
 
 fn enqueue(w: &Fifo<Queued>, job: Job) {
@@ -1706,11 +1733,11 @@ fn flush(w: &Fifo<Queued>) {
 
 fn run_job(job: Job) {
     match job {
-        Job::Submit { queue, lists } => KEPT.with_borrow_mut(|kept| {
+        Job::Submit { queue, lists, names } => KEPT.with_borrow_mut(|kept| {
             let (keys, replaced) = kept.store(lists);
             replaced.into_iter().for_each(super::list_local::retire_list);
             let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
-            submit_now(queue as This, &Lists::Owned(&recordings));
+            submit_now(queue as This, &Lists::Owned(&recordings), names.map(|n| *n));
         }),
         Job::ForgetList(list) => {
             if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
@@ -1820,10 +1847,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // Move completed draw/clear marks to `PENDING_DREW` without acquiring `TITLE`; the submit
         // worker drains them before sync/probes so `submit` never blocks the title thread.
         defer_drew();
-        enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
+        enqueue(w, Job::Submit { queue: queue as usize, lists: taken, names: None });
         return;
     }
-    submit_now(queue, &Lists::Live(lists));
+    submit_now(queue, &Lists::Live(lists), None);
 }
 
 /// Moves recorded draw/clear targets from [`DREW`] into [`PENDING_DREW`] without touching `TITLE`.
@@ -1878,7 +1905,7 @@ pub(crate) fn forget_list(this: This) {
     }
 }
 
-fn submit_now(queue: This, lists: &Lists) {
+fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -1931,7 +1958,7 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = t.keep_submission_names(lists, |_| Vec::new());
+                named = t.keep_submission_names(lists, names);
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
@@ -3225,7 +3252,7 @@ fn non_submit_title_locks_do_not_drain_deferred_mirrors_and_submit_drains_in_ord
 
     // Submitting drains all deferred ops in strict write order before prep/execute.
     let q = crate::queue::test_queue(false);
-    submit_now(q, &Lists::Live(&[]));
+    submit_now(q, &Lists::Live(&[]), None);
     assert!(DEFERRED.lock().unwrap().is_empty(), "submit_now must drain DEFERRED");
     assert!(!DEFERRED_ANY.load(Ordering::Acquire));
 

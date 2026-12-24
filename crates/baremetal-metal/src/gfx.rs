@@ -29,6 +29,7 @@ pub(crate) mod guest;
 mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
+mod rec;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,
@@ -655,6 +656,10 @@ impl Heap {
             if let Some(ptr) = NonNull::new(to_add.as_mut_ptr()) {
                 // SAFETY: `to_add` holds live `MTLAllocation` pointers retained by `dense`/legacy maps.
                 unsafe { set.addAllocations_count(ptr, to_add.len()) };
+            }
+            if !to_remove.is_empty() {
+                // A command buffer not committed yet may still use them through this set.
+                rec::drain(std::time::Duration::from_secs(1));
             }
             if let Some(ptr) = NonNull::new(to_remove.as_mut_ptr()) {
                 // SAFETY: `to_remove` holds live retired `MTLAllocation` pointers still owned until `finish_commit`.
@@ -3310,9 +3315,17 @@ impl GraphicsBackend for Metal {
         let per = self.passes_per_buffer(work.passes.len());
         let allow_guest = !guest.is_empty()
             && baremetal_core::switch_on!(baremetal_core::switches::PARALLEL_ENCODE_GUEST);
-        if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
+        // Diagnostics that read encoders back, and passes MetalFX encodes, keep Metal's own.
+        let record = rec::mode() != rec::Mode::Off
+            && self.residency_sets
+            && !self.trace_fails
+            && self.pass_timing.is_none()
+            && self.gate_stats.is_none()
+            && !work.passes.iter().any(|p| matches!(p, Pass::Upscale(_) | Pass::Ambient(_)));
+        if !record && let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
             return res;
         }
+        let recorded = |cb| if record { rec::record(cb, rec::mode()) } else { cb };
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
@@ -3323,7 +3336,7 @@ impl GraphicsBackend for Metal {
             None
         };
         let _submitting = SubmittingGuard::enter();
-        let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
+        let mut cb = recorded(self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
         if self.trace_fails {
@@ -3498,7 +3511,7 @@ impl GraphicsBackend for Metal {
                 });
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
-                cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
+                cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))).map(recorded) {
                     Ok(cb) => {
                         if let Some(o) = order {
                             o.reset_piece();
@@ -4651,7 +4664,8 @@ pub(crate) fn work_mark() -> u64 {
 
 /// Whether Metal has reported on every committed command buffer with a serial below `mark`
 /// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
-/// that asks, so none below `mark` is still being encoded.
+/// that asks, so none below `mark` is still being encoded; one handed to the encode thread
+/// (`rec`) is already in flight.
 pub(crate) fn work_done(mark: u64) -> bool {
     if MIN_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) >= mark {
         return true;
@@ -4872,6 +4886,10 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
     // Close the residency/commit gate first so no concurrent submit/present/detile thread can
     // commit a new command buffer during drain or after residency sets are emptied (#357).
     drop(RESIDENCY.stop());
+    // What was handed off before that is committed first: its flights are waited for below.
+    if !rec::drain(std::time::Duration::from_secs(2)) {
+        tracing::warn!("stop: the encode thread is still encoding");
+    }
     frame_pace::GLOBAL_FRAME_PACER.stop();
     let events: Vec<_> = EVENTS
         .lock()
@@ -6259,7 +6277,9 @@ impl Metal {
             && self.pass_timing.is_none()
             && self.gate_stats.is_none()
             && rp.draws.len() >= crate::encode_parallel::parallel_render_min_draws()
+            && !rec::recorded(cb)
         {
+            frame_time::count(Metric::EncRenderParallel, 1);
             return self.encode_render_parallel_on_coordinator(
                 cb,
                 rp,
