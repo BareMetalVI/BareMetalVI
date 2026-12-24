@@ -3987,6 +3987,54 @@ mod cap_tests {
 }
 
 #[cfg(test)]
+mod pending_typed_tests {
+    use super::*;
+
+    /// Guest descriptors keep no ordered slots: a slot's bits, metadata and drains must not depend on
+    /// them, for writers that ask `has_slot_metadata` before they clear a slot, as all of them do.
+    #[test]
+    fn slots_are_the_same_without_the_ordered_set() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let (mut kept, mut dropped) = (PendingTyped::new(true), PendingTyped::new(false));
+        let (mut drained, mut skipped) = (0, 0);
+        for step in 0..40_000 {
+            let (index, len, explicit) = (random(300), random(90), random(4) == 0);
+            let spec = (step as u64, 16, baremetal_backend::resources::Format::R32Uint, explicit);
+            let (op, mask) = (random(8), random(usize::MAX) as u64);
+            let mut outs = [Vec::new(), Vec::new()];
+            skipped += usize::from(op > 4 && kept.has_slot_metadata(index) != dropped.has_slot_metadata(index));
+            for (p, out) in [&mut kept, &mut dropped].into_iter().zip(&mut outs) {
+                match op {
+                    0 | 1 => p.set_with_meta(index, [step as u8; 12], spec, explicit),
+                    2 => p.set(index, true, explicit),
+                    3 => p.drain_range(index, index + len, out),
+                    4 if len < 20 => p.drain_explicit(out),
+                    4 => p.drain_mask(index, index + len, mask, out),
+                    _ if p.has_slot_metadata(index) => p.set(index, false, false),
+                    _ => {}
+                }
+            }
+            assert_eq!(outs[0], outs[1], "step {step}");
+            for &index in &outs[0] {
+                assert_eq!(kept.take_meta(index), dropped.take_meta(index), "step {step}");
+            }
+            drained += outs[0].len();
+            assert_eq!((&kept.typed, kept.typed_count), (&dropped.typed, dropped.typed_count));
+            assert_eq!((&kept.explicit, kept.explicit_count), (&dropped.explicit, dropped.explicit_count));
+            assert_eq!(kept.meta, dropped.meta, "step {step}");
+            assert!(kept.meta.keys().all(|&index| kept.contains(index)), "step {step}: metadata without a pending bit");
+        }
+        assert!(drained > 5000 && skipped > 500, "{drained} drained, {skipped} clears skipped");
+    }
+}
+
+#[cfg(test)]
 mod title_view_tests {
     use super::TitleViews;
 
