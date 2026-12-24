@@ -3369,6 +3369,93 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
     crate::descriptor::forget(key);
 }
 
+/// Two hosts over one heap, one reading every slot each submission and one only the told slots: after any mix of
+/// writes, texture lifetimes, remapped memory and foreign bytes, every slot that holds a view shows the same thing on both.
+#[test]
+#[cfg(target_os = "macos")]
+fn told_slots_show_what_a_full_scan_shows() {
+    use crate::descriptor::{View, record};
+    use super::super::told_slots::Checked;
+    const SLOTS: usize = 64;
+    let mut records = vec![[0u32; 8]; SLOTS];
+    let start = records.as_mut_ptr() as u64;
+    let host = || {
+        let h = NativeHost::new(Recording::default());
+        let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        (h, heap)
+    };
+    let (told, told_heap) = host();
+    let (full, full_heap) = host();
+    const MEMORY: usize = 0x7000_0000;
+    let pools = [1, 2].map(|id| PoolInfo { id, base: 0x3000_0000 * id, len: 65536, memory_entry: None });
+    *told.clean_tables.told.borrow_mut() = Some(Checked::new(start, SLOTS, false));
+    let keys: Vec<usize> = (0..6).map(|k| start as usize ^ (0x7011_0000 + k)).collect();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as usize % n
+    };
+    let (mut skipped, mut shown) = (0, 0);
+    for step in 0..3000 {
+        for _ in 0..random(4) {
+            let (i, key) = (random(SLOTS), keys[random(keys.len())]);
+            match random(12) {
+                0..=2 => record(start + i as u64 * 32, View::Shader(key, None)),
+                3 | 4 => record(start + i as u64 * 32, View::Constant((MEMORY + 256 * random(8)) as u64, 256)),
+                10 => {
+                    let pool = random(pools.len());
+                    for h in [&told, &full] { h.memory.mapped(MEMORY, 65536, &pools[pool], 0); }
+                    continue;
+                }
+                11 => { for h in [&told, &full] { h.memory.unmapped(MEMORY, 65536); } continue; }
+                // The title's memory reused for something else: nothing tells of it.
+                5 | 6 => {
+                    // SAFETY: slot `i` of `records`, which outlives the hosts.
+                    unsafe { (start as *mut [u32; 8]).add(i).write_volatile([0xaaaa_0000 + step; 8]) };
+                    continue;
+                }
+                7 => {
+                    let texture = Rc::new(step as usize + 1);
+                    let shown_again = random(2) == 0;
+                    for h in [&told, &full] {
+                        h.register_texture(key, &texture);
+                        if shown_again { h.remirror_shown(key); }
+                    }
+                    continue;
+                }
+                8 => { for h in [&told, &full] { h.release_resource(key); } continue; }
+                _ => { for h in [&told, &full] { h.evict_texture(key); } continue; }
+            }
+            // The mark, as the next submission takes it.
+            told.clean_tables.told.borrow_mut().as_mut().unwrap().clear(i, i + 1);
+        }
+        let (at, len) = (random(SLOTS - 16), 1 + random(24));
+        let binding = Binding { table_entries: vec![(0, len)], ..Binding::default() };
+        skipped += (at..at + len).filter(|&i| told.clean_tables.told.borrow().as_ref().unwrap().settled(i)).count();
+        for (h, heap) in [(&told, &told_heap), (&full, &full_heap)] {
+            h.refresh_spans();
+            h.follow_title_pages();
+            let _scope = h.clean_tables.begin(true);
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+        }
+        for i in at..(at + len).min(SLOTS) {
+            // SAFETY: as above.
+            if unsafe { (start as *const [u32; 8]).add(i).read_volatile() }[0] == baremetal_backend::guest_descriptor::VIEW_TAG {
+                shown += 1;
+                // A null view names the host's own null buffer.
+                let entry = |heap: &NativeHeap<Recording>| heap.heap.borrow().get(&i).copied().filter(|e| e.1 != 0);
+                assert_eq!(entry(&told_heap), entry(&full_heap), "step {step} slot {i}");
+            }
+        }
+    }
+    assert!(skipped > 1000 && shown > 1000, "{skipped} settled, {shown} compared");
+    assert!(told.quick_mirrored.get() < full.quick_mirrored.get(), "foreign bytes are not mirrored again");
+    for key in keys { crate::descriptor::forget(key); }
+}
+
 #[test]
 fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     use crate::descriptor::{View, record};

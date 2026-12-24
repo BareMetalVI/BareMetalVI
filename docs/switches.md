@@ -257,6 +257,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TIMER_COMPLETION_WAKE` | bool | on | unless 0 | experimental | Wakes the host progress thread on Metal completion and polls less often for fences alone (#627) |
 | `BAREMETAL_TIMER_IDLE` | bool | on | unless 0 | kill switch | 0: the 1 ms host timer refreshes on every tick even when nothing is pending |
 | `BAREMETAL_TIMER_NONBLOCK` | bool | on | unless 0 | kill switch | 0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder |
+| `BAREMETAL_TOLD_SLOTS` | enum | off | value | experimental | 1 scans only descriptor slots the title's stores tell of (lift must tell them); verify compares (expires 2027-01-15) |
 | `BAREMETAL_TRACE_BIND` | bool | off | set | diagnostic | Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw |
 | [`BAREMETAL_TRACE_BVH_COPIES`](#baremetal_trace_bvh_copies) | bool | off | number | diagnostic | Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure (needs `BAREMETAL_BVH_BUILDER`) |
 | `BAREMETAL_TRACE_CONTENT` | string | unset | value | diagnostic | &lt;dir&gt;[,&lt;seconds&gt;[,&lt;format&gt;]]: dumps content draws' tables and textures, from that second, one format only |

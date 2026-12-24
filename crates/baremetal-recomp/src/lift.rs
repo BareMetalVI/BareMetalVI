@@ -54,6 +54,48 @@ pub struct Unit {
     pub failed: Vec<(u64, String)>,
 }
 
+/// The call [`lift_core`] puts after a store [`told_store`] accepts.
+pub const TOLD_MARK: &str = "rt_told_mark(";
+
+/// What a unit with such a store needs: the cells the host fills (`native::told_slots::Cells` in `baremetal-gpu`; a
+/// zero length marks nothing) and the mark. Kept out of rt.h, which every unit of a title is built against. The slot's
+/// byte, then its chunk's, are released after the store, so whoever takes a mark sees the record. The host publishes
+/// `len` last.
+const TOLD_C: &str = "typedef struct { u64 start, len; u8 *slots, *chunks; } RtTold;
+extern RtTold rt_told;
+static inline void rt_told_mark(const void *p) {
+  u64 len = __atomic_load_n(&rt_told.len, __ATOMIC_ACQUIRE), at = (u64)p - rt_told.start;
+  if (at >= len) return;
+  __atomic_store_n(&rt_told.slots[at >> 5], 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&rt_told.chunks[at >> 12], 1, __ATOMIC_RELEASE);
+}
+";
+
+/// The definition of the cells and `n`, the number of stores that mark, for the one unit that holds them.
+pub fn told_definition(n: usize) -> String {
+    format!("{TOLD_C}RtTold rt_told;\nconst unsigned rt_told_n = {n};\n")
+}
+
+/// Whether the last of `ins` is the title's plain store of a descriptor record into a table of a shader-visible heap,
+/// which no device call reports: `and r32, 7FE0h` (the slot's byte offset in the table), `vmovups ymm, [record]`,
+/// `vmovups [table + r], ymm`. The shape and what it means are from WinMac (sahib453/WinMac, GPL-3.0-or-later),
+/// crates/winmac-loader/src/descriptor_sites.rs, which found these stores to be the only ones of that shape.
+pub fn told_store(ins: &[Instruction]) -> bool {
+    let [.., and, load, store] = ins else { return false };
+    and.mnemonic() == Mnemonic::And
+        && and.op0_register().is_gpr32()
+        && matches!(and.op1_kind(), OpKind::Immediate32 | OpKind::Immediate8to32)
+        && and.immediate(1) as u32 == 0x7fe0
+        && and.next_ip() == load.ip()
+        && load.next_ip() == store.ip()
+        && load.code() == iced_x86::Code::VEX_Vmovups_ymm_ymmm256
+        && load.op1_kind() == OpKind::Memory
+        && store.code() == iced_x86::Code::VEX_Vmovups_ymmm256_ymm
+        && store.op0_kind() == OpKind::Memory
+        && store.op1_register() == load.op0_register()
+        && [store.memory_base(), store.memory_index()].contains(&and.op0_register().full_register())
+}
+
 /// One translation unit of a split build: bodies only, `#include "rt.h"`, declarations just for the
 /// functions it calls. The dispatch table is emitted once by `table_unit`.
 pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
@@ -98,6 +140,9 @@ pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
         }
     }
     let _ = writeln!(u.c, "#define IMAGE_BASE {:#x}ull\n#include \"rt.h\"", ctx.image_base);
+    if body.contains(TOLD_MARK) {
+        u.c.push_str(TOLD_C);
+    }
     for n in &called {
         let _ = writeln!(u.c, "void {n}(Cpu *c);");
     }
@@ -161,7 +206,7 @@ pub fn lift_unit(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
     let mut u = Unit::default();
     let _ = writeln!(
         u.c,
-        "#define IMAGE_BASE {:#x}ull\n{RT_HEADER}",
+        "#define IMAGE_BASE {:#x}ull\n{RT_HEADER}\n{TOLD_C}RtTold rt_told;",
         ctx.image_base
     );
     for f in funcs {
@@ -1788,9 +1833,16 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let n = f.ins.len();
     let mut stmts = Vec::with_capacity(n);
     let mut errs = vec![];
-    for i in f.ins {
+    for (k, i) in f.ins.iter().enumerate() {
         l.o.clear();
-        if let Err(e) = l.insn(i, &labels) {
+        let lifted = l.insn(i, &labels).and_then(|()| {
+            if told_store(&f.ins[..=k]) {
+                let at = l.addr(i)?;
+                l.emit(&format!("{TOLD_MARK}{at});"));
+            }
+            Ok(())
+        });
+        if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
                 return (String::new(), errs);
@@ -2223,6 +2275,30 @@ mod tests {
         let f = FuncIn { entries: vec![entry + 1], ..f };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("void f_{:x}(Cpu *c) {{ (void)c; rt_trap(", entry + 1 - BASE)), "{c}");
+    }
+
+    #[test]
+    fn a_descriptor_table_store_tells_its_slot_and_no_other_store_does() {
+        const BASE: u64 = 0x1_4000_0000;
+        let lifted = |mask: i32, stored: iced_x86::code_asm::AsmRegisterYmm| {
+            let mut a = CodeAssembler::new(64).unwrap();
+            a.and(r9d, mask).unwrap();
+            a.vmovups(ymm0, ymmword_ptr(rax)).unwrap();
+            a.vmovups(ymmword_ptr(r9 + rsi), stored).unwrap();
+            a.ret().unwrap();
+            let bytes = a.assemble(BASE).unwrap();
+            let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, BASE, DecoderOptions::NONE).iter().collect();
+            let is_func = |va: u64| va == BASE;
+            let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
+            let f = FuncIn { begin_va: BASE, end_va: BASE + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
+            lift_part(&ctx, &[f]).c
+        };
+        let c = lifted(0x7fe0, ymm0);
+        let body = &c[c.find("void f_0(Cpu *c) {").unwrap()..];
+        assert_eq!(body.matches(TOLD_MARK).count(), 1, "{body}");
+        assert!(body.find("+ 16, xh0)").unwrap() < body.find(TOLD_MARK).unwrap(), "the mark follows the store: {body}");
+        assert!(!lifted(0x7fc0, ymm0).contains(TOLD_MARK));
+        assert!(!lifted(0x7fe0, ymm1).contains(TOLD_MARK));
     }
 
     #[test]

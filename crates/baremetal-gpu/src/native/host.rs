@@ -322,6 +322,9 @@ mod quick_run;
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[cfg(target_os = "macos")]
+#[path = "told_scan.rs"]
+mod told_scan;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
@@ -2965,6 +2968,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             versions.remove(&key);
         }
+        drop(versions);
+        #[cfg(target_os = "macos")]
+        self.untell_resource(key);
     }
 
     pub(crate) fn resource_version(&self, key: usize) -> u64 {
@@ -5075,6 +5081,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let mut views = self.quick_views.replace(quick_run::Views::new());
         views.clear();
+        #[cfg(target_os = "macos")]
+        let mut scanned_told = None;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let slot_promote = if !promote_typed {
@@ -5128,6 +5136,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 gaps.clear();
                 gaps.push((*at, end));
             }
+            #[cfg(target_os = "macos")]
+            if self.clean_tables.told.borrow().as_ref().is_some_and(|t| t.start == h.start) {
+                scanned_told = Some(scanned_told == Some(true) || !gaps.is_empty());
+                frame_time::count(Metric::ToldSlotsScanned, gaps.iter().map(|g| (g.1 - g.0) as u64).sum());
+            }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
@@ -5140,6 +5153,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            #[cfg(target_os = "macos")]
+            let told_before = self.told_before(h, *at, end);
             let mut complete = true;
             let mut whole_all = true;
             let mut reads_failed = 0;
@@ -5311,13 +5326,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             if live && complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            }) {
+                self.clean_tables.mark(table, dependencies);
+                #[cfg(target_os = "macos")]
+                self.settle_told(h, table, dependencies);
+            }
+            #[cfg(target_os = "macos")]
+            self.told_after(h, told_before);
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
         }
+        #[cfg(target_os = "macos")]
+        if scanned_told == Some(false) { frame_time::count(Metric::ToldDrawsSkipped, 1); }
         views.clear();
         self.quick_views.replace(views);
     }
@@ -7439,6 +7462,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        #[cfg(target_os = "macos")]
+        self.take_told_slots();
         self.prep_scope.set(self.prep_scope.get() + 1);
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
