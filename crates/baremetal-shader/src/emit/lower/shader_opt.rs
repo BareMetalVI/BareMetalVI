@@ -31,11 +31,16 @@
 //!   wave needs is decided by each lane's own bit, without the ballots and group barriers that ask
 //!   both halves of the wave, where that code does nothing for a lane that is off
 //!   (`lone_skip.rs`).
+//! - **67108864, lanes alike** (#745): a mesh program's `v_readfirstlane_b32` reads the lane's own
+//!   value, without the group-shared exchange and its two group barriers, where every lane is
+//!   proven to hold the same one (`bitcode/same_lanes.rs`).
+//! - **268435456, lanes alike checked**: with 67108864, keeps the exchanges and counts the lanes
+//!   that hold another value all the same (`Lower::check_first_lane`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576 and
-//! 2097152 keep every value. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576,
+//! 2097152 and 67108864 keep every value. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};

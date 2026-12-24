@@ -356,6 +356,8 @@ metrics! {
     InterpEncodes => ("interp_encodes", Count),
     InterpShown => ("interp_shown", Count),
     InterpGpu => ("interp_gpu", Ms),
+    SameLaneDiffers => ("same_lane_differs", Count),
+    SameLaneChecks => ("same_lane_checks", Count),
 }
 
 impl Metric {

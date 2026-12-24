@@ -5934,6 +5934,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
         let locks = self.lock_words()?;
+        super::fast_trace::same_lanes_checked(&locks);
         let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
         bufs.push(locks.buf.clone());
         p.untracked_resources = true;
