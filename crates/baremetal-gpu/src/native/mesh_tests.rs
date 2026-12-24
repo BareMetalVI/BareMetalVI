@@ -177,24 +177,19 @@ fn a_mesh_first_lane_read_under_a_narrowed_exec_reads_the_first_lane_on() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
-/// The mesh stage gets its root arguments: the triangle program with its corners scaled by the
-/// root constant in user data dword 0 (s8 of a mesh program), 1.0. Without them it reads 0 and
-/// draws nothing.
-#[test]
-fn a_mesh_shader_reads_its_root_constants() {
+/// The triangle program with `scale` before its v4, drawn with the root constant 1.0 in user data
+/// dword 0 (s8 of a mesh program), covers the target. `None` without a GPU.
+fn draw_scaled(scale: &[u32]) -> Option<Title<Metal>> {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
-    words.splice(at..at, [
-        0x1004_0408, // v_mul_f32 v2, s8, v2
-        0x1006_0608, // v_mul_f32 v3, s8, v3
-    ]);
+    words.splice(at..at, scale.iter().copied());
     let mut meta = [0; 0x30];
     meta[12..15].copy_from_slice(&[0x40, 0, 1]);
     meta[0x10] = 0x41;
     meta[0x14] = 2; // Root constants in slot 0, user data dword 0.
     let ms = translate_with(HwStage::Vs, &words, &meta);
     let ps = translate(HwStage::Ps, RED);
-    let Some(mut t) = title() else { return };
+    let mut t = title()?;
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
         panic!("{:?}", t.shaders);
@@ -204,6 +199,34 @@ fn a_mesh_shader_reads_its_root_constants() {
     list.dispatch_mesh(1, 1, 1).unwrap();
     super::run(&t.host, &[&list]);
     assert!(pixels(&t, &color).iter().all(|p| *p == [255, 128, 128, 255]), "{:?}", pixels(&t, &color));
+    Some(t)
+}
+
+/// The mesh stage gets its root arguments: the triangle program with its corners scaled by the
+/// root constant, 1.0. Without them it reads 0 and draws nothing.
+#[test]
+fn a_mesh_shader_reads_its_root_constants() {
+    draw_scaled(&[
+        0x1004_0408, // v_mul_f32 v2, s8, v2
+        0x1006_0608, // v_mul_f32 v3, s8, v3
+    ]);
+}
+
+/// The same through a first-lane read of a value every lane holds. To be run with
+/// `BAREMETAL_SHADER_OPT` bit 67108864 too, which drops the read's exchange between the two host
+/// waves, and with bit 268435456 on top, which counts the group's one check and no lane that differs.
+#[test]
+fn a_mesh_first_lane_read_all_lanes_share_draws_the_same() {
+    let Some(t) = draw_scaled(&[
+        0x7E18_0208, // v_mov_b32 v12, s8
+        0x7E24_050C, // v_readfirstlane_b32 s18, v12
+        0x1004_0412, // v_mul_f32 v2, s18, v2
+        0x1006_0612, // v_mul_f32 v3, s18, v3
+    ]) else { return };
+    let words = t.host.lock_words().unwrap();
+    // SAFETY: the buffer's first two dwords, which the GPU is done with.
+    let counts = unsafe { words.ptr().cast::<[u32; 2]>().read() };
+    assert_eq!(counts, [0, baremetal_shader::emit::check_same_lanes().into()]);
 }
 
 /// `ExecuteIndirect` of `DispatchMesh` with a count buffer: the record (one group) and the count
