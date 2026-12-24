@@ -88,6 +88,8 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub lone_skips: usize,
     #[cfg(test)]
+    pub walked: bool,
+    #[cfg(test)]
     pub values: Option<super::bitcode::TestProgram>,
     #[cfg(test)]
     pub uniform_barriers: bool,
@@ -326,7 +328,8 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let trace = *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some());
     // Every lane on its own branches, where the per-lane form as it stands is refused or not exact.
     let walked = || {
-        if parts.native.stage != HwStage::Cs || !shader_opt::on(shader_opt::REAL_BRANCHES) {
+        let on = options.shader_opt & shader_opt::REAL_BRANCHES != 0 || shader_opt::on(shader_opt::REAL_BRANCHES);
+        if parts.native.stage != HwStage::Cs || !on {
             return None;
         }
         let made = walk::exact(parts, guessed, keep, options);
@@ -3042,6 +3045,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             lone_skips: self.lone.len(),
             #[cfg(test)]
+            walked: walk::taken(),
+            #[cfg(test)]
             uniform_barriers: self.s.m.calls_on_all_paths("dx.op.barrier"),
             #[cfg(test)]
             guarded_buffer_reads: ["dx.op.rawBufferLoad.f32", "dx.op.cbufferLoadLegacy.i32"]
@@ -3125,6 +3130,7 @@ impl<'a> Lower<'a> {
             .concat(),
             #[cfg(test)]
             values: (self.console_cf
+                || self.x.native.stage == HwStage::Cs
                 || self.paired
                 || self.lds_first_init
                 || !self.wave_joins.is_empty()

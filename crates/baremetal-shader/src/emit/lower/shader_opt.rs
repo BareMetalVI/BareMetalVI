@@ -46,9 +46,9 @@
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
 //! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576,
-//! 2097152 and 33554432 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change shading a
-//! little, and leave alone the programs that place a vertex or write depth. Other bits mean nothing
-//! yet.
+//! 2097152 and 33554432 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change
+//! shading a little, and leave alone the programs that place a vertex or write depth. Other bits
+//! mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};

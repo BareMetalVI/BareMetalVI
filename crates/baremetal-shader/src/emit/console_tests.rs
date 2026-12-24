@@ -46,7 +46,7 @@ pub(super) fn with_body_parts<R>(
 
 /// `body` between [`lower_body`]'s prologue and epilogue, as a wave64 compute program of
 /// `threads` with `lds_bytes` of LDS.
-fn body_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
+pub(super) fn body_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
     let mut words = vec![
         0xBE82_0300,
         0xBE83_0380,

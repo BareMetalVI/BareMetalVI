@@ -546,6 +546,7 @@ impl TestProgram {
                         let arg = |n, lane| self.get(&lanes[lane], args[n])[0];
                         match name {
                             "dx.op.waveGetLaneIndex" => vec![(id - start) as u64],
+                            "dx.op.waveAllTrue" => vec![u64::from((start..end).all(|l| arg(1, l) != 0))],
                             "dx.op.waveReadLaneFirst.i32" => vec![arg(1, start)],
                             "dx.op.waveReadLaneAt.i32" => vec![arg(1, start + arg(2, id) as usize)],
                             "dx.op.waveActiveBallot" => vec![

@@ -289,6 +289,8 @@ mod console_tests;
 #[cfg(test)]
 mod lone_skip_tests;
 #[cfg(test)]
+mod walk_tests;
+#[cfg(test)]
 mod synchronized_tests;
 #[cfg(test)]
 mod communicating_tests;
@@ -633,7 +635,8 @@ pub struct Options {
     /// `BAREMETAL_SHADER_OPT` bit 2097152.
     pub lone_skips: bool,
     /// Bits of `BAREMETAL_SHADER_OPT` this translation has whatever the variable says
-    /// (`lower/shader_opt.rs`): the inexact maths, 4194304, 8388608 and 16777216.
+    /// (`lower/shader_opt.rs`): the inexact maths, 4194304, 8388608 and 16777216, and the real
+    /// branches, 33554432.
     pub shader_opt: u32,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
