@@ -104,12 +104,22 @@ impl Lower<'_> {
 
     /// Whether every thread of the group (both halves of a console wave)
     /// reaches IR block `ir` together.
-    fn exchange_site(&self, ir: usize) -> Result<(), Why> {
+    pub(super) fn exchange_site(&self, ir: usize) -> Result<(), Why> {
         // Both wave-wide forms bring every thread to each exchange.
         if self.console_cf || self.once[ir] || self.x.st.lockstep {
             return Ok(());
         }
+        // (the walked form's look for the skips round such places goes on past them)
+        if super::walk::asked([ir]) {
+            return Ok(());
+        }
         Err(super::DIVERGENT_EXCHANGE)
+    }
+
+    /// Whether the group is one console wave, whose number in it is 0: in the walked form it is
+    /// written so, and what the wave reads there is then plainly the same in the whole group.
+    fn one_wave(&self) -> bool {
+        super::walk::on() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 64)
     }
 
     /// The group-shared slot `index`.
@@ -276,7 +286,7 @@ impl Lower<'_> {
         let slot = self.xchg_slot(at, mine);
         self.s.m.store(at, slot, x);
         self.xchg_barrier(at);
-        let pair = self.s.m.bin(at, Bin::LShr, f, six);
+        let pair = if self.one_wave() { self.s.m.i32(0) } else { self.s.m.bin(at, Bin::LShr, f, six) };
         let lo_at = self.s.m.bin(at, Bin::Shl, pair, one);
         let hi_at = self.s.m.bin(at, Bin::Add, lo_at, one);
         let (lo_p, hi_p) = (self.xchg_slot(at, lo_at), self.xchg_slot(at, hi_at));
@@ -457,7 +467,7 @@ impl Lower<'_> {
         self.s.m.store(c, slot, value);
         self.xchg_barrier(c);
         let (k63, not63) = (self.s.m.i32(63), self.s.m.i32(!63));
-        let wave = self.s.m.bin(c, Bin::And, f, not63);
+        let wave = if self.one_wave() { z } else { self.s.m.bin(c, Bin::And, f, not63) };
         let lane = self.s.m.bin(c, Bin::And, lane, k63);
         let src = self.s.m.bin(c, Bin::Or, wave, lane);
         let index = if self.communicating {
@@ -521,6 +531,9 @@ impl Lower<'_> {
         if !split {
             let lane = self.lockstep_first_lane(inst)?;
             return Ok(Some(self.wide_read_lane(a, lane)?));
+        }
+        if self.alone() {
+            return Ok(Some(a));
         }
         if !self.halves {
             // Lowered again with the console's lanes, which turn the halves on.

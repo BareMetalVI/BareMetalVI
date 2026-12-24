@@ -1,0 +1,792 @@
+//! Real branches for compute whose lanes read each other in code only some of them run (#745,
+//! `BAREMETAL_SHADER_OPT` bit 33554432).
+//!
+//! The console's compiler puts `s_cbranch_execz` round code no lane of the wave is left for. The
+//! per-lane form makes it a branch on the lane's own bit, so the lanes outside EXEC go round the
+//! code and no group barrier can stand there. A program that reads across its two 32-lane halves in
+//! such code is refused, and the console flow, if-conversion or schedule then runs all of it in
+//! step: a program counter or a guard for every block, and every live value selected at every join.
+//!
+//! Here the group votes on the skips round those reads, and only on those: it goes round the code
+//! where no lane of it is left, else every lane walks it, its EXEC bit clear where it would have
+//! gone round, as it does on the console while another lane of its wave is inside. Vector
+//! instructions keep EXEC as their guard there. Every other branch stays the lane's own.
+//!
+//! The form is taken only where each lane does in it what it did before:
+//!
+//! 1. the skip goes round a region of one way in and one way out whose scalars nothing after it
+//!    reads, and that writes no memory from scalars and changes no mode ([`skip`]);
+//! 2. a lane outside the EXEC the skip tested does nothing in the region that anything sees, comes
+//!    out of it outside EXEC, and reads no memory the console would not ([`idle`], [`reads_apart`]);
+//! 3. every read across the halves is exchanged, or gives the same in both (`Lower::exchange_site`
+//!    refuses the others), and every lane write in code some lanes skip is read back only as the
+//!    spilled SGPR it is ([`lanes_exact`]);
+//! 4. every group barrier is met by every thread of the group: an exchange stands only in the
+//!    blocks the group runs together ([`together`]), and the finished module is checked again for
+//!    it on its own (`Module::group_meets_barriers`).
+//!
+//! Where one fails, the program is lowered as it was.
+//!
+//! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later): the regions, [`idle`] and its whole-wave
+//! rule from crates/winmac-shader/src/ir/walk.rs and emit/walk.rs, the blocks the group runs together
+//! from emit/lower/together.rs and emit/lower/lds_rounds.rs. New here: the vote, the rules for
+//! scalar loads and loops, and the check of the module.
+
+use super::*;
+use crate::ir::VCC;
+
+/// How often a program is opened further: an exchange made in opened code can uncover the next.
+const ROUNDS: usize = 4;
+
+/// What the lowering of a program in this form knows beyond the program.
+#[derive(Default)]
+struct Walk {
+    /// The blocks the whole group runs together ([`together`]).
+    together: Vec<bool>,
+    /// The blocks of the regions opened so far.
+    opened: Vec<bool>,
+    /// While [`exact`] looks for the places to open: the blocks where the lowering needed the whole
+    /// group and only some lanes run.
+    asked: Option<Vec<usize>>,
+}
+
+thread_local! {
+    static WALK: std::cell::RefCell<Option<Walk>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `lower` as a lowering in this form: its result, and the places it asked for.
+fn within<T>(walk: Walk, lower: impl FnOnce() -> T) -> (T, Vec<usize>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WALK.set(None);
+        }
+    }
+    let _reset = Reset;
+    WALK.set(Some(walk));
+    let made = lower();
+    (made, WALK.take().and_then(|w| w.asked).unwrap_or_default())
+}
+
+/// Whether a lowering that only looks for the places to open is running; it then goes on past
+/// `blocks`, and is thrown away.
+pub(super) fn asked(blocks: impl IntoIterator<Item = usize>) -> bool {
+    WALK.with_borrow_mut(|w| {
+        w.as_mut().and_then(|w| w.asked.as_mut()).map(|a| a.extend(blocks)).is_some()
+    })
+}
+
+/// Whether a lowering in this form is running whose result may be taken.
+pub(super) fn taken() -> bool {
+    WALK.with_borrow(|w| w.as_ref().is_some_and(|w| w.asked.is_none()))
+}
+
+/// Whether a lowering in this form is running.
+pub(super) fn on() -> bool {
+    WALK.with_borrow(Option::is_some)
+}
+
+/// Whether `inst` of block `b` reads memory in code opened to lanes that went round it: they may hold
+/// no address or descriptor for it, so it goes behind a branch on the lane's EXEC bit.
+pub(super) fn reads_apart(b: usize, inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+        && !inst.writes.is_empty()
+        && WALK.with_borrow(|w| w.as_ref().is_some_and(|w| w.opened[b]))
+}
+
+/// Adds the blocks the whole group runs together to `once`, in this form.
+pub(super) fn add_together(once: &mut [bool]) {
+    WALK.with_borrow(|w| {
+        for (o, t) in once.iter_mut().zip(w.iter().flat_map(|w| &w.together)) {
+            *o |= t;
+        }
+    });
+}
+
+/// [`split_wave_barriers_in`] in this form: barriers can also stand where the whole group runs
+/// together, and accesses of one and the same thread need none between them. `None` outside it.
+pub(super) fn lds_barriers(x: &Parts, uniform: &[bool]) -> Option<Option<Set<(usize, usize)>>> {
+    let mut uniform = uniform.to_vec();
+    on().then(|| add_together(&mut uniform))?;
+    let mut threads = Map::default();
+    for (b, block) in x.p.blocks.iter().enumerate() {
+        for i in (0..block.insts.len()).filter(|&i| matches!(block.insts[i].fields, Fields::Ds { .. })) {
+            threads.extend(only_thread(x, b, i).map(|t| ((b, i), t)));
+        }
+    }
+    let made = split_wave_barriers_by(x.p, &uniform, &|b, i| threads.get(&(b, i)).copied());
+    Some(made.or_else(|apart| asked(apart).then(Set::default).ok_or(())).ok())
+}
+
+/// The one thread of the group that runs instruction `i` of block `b`, by its number: every other
+/// was turned away by a compare of a thread's own number with that constant.
+fn only_thread(x: &Parts, b: usize, i: usize) -> Option<u32> {
+    let (p, st) = (x.p, x.st);
+    let StageIo::Cs(cs) = &x.native.io else { return None };
+    // (a number along X names one thread only in a group of one row)
+    if cs.threads[1] != 1 || cs.threads[2] != 1 {
+        return None;
+    }
+    let mut facts = vec![(st.reach[b], true)];
+    facts.extend(st.guards[b][i].map(|g| (g, true)));
+    p.blocks.iter().flat_map(|q| &q.insts).find_map(|c| {
+        let Fields::Valu(f) = &c.fields else { return None };
+        let (Operand::Const(k), Operand::Vector { reg, .. }) = (f.src.first()?, f.src.get(1)?) else { return None };
+        let own = x.io.inputs.iter().any(|n| Some(n.0) == c.read(Reg::V(*reg)) && matches!(n.1, Input::ThreadIdInGroup(0)));
+        let equal = matches!(c.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32");
+        (own && equal && plain(c)).then(|| crate::resource::inline(*k))?.filter(|_| {
+            c.writes.iter().any(|w| st.bools.decides(&facts, Atom::Lane(w.1)) == Some(true))
+        })
+    })
+}
+
+/// Whether a vector instruction takes its operands as they are.
+fn plain(i: &Inst) -> bool {
+    matches!(&i.fields, Fields::Valu(f)
+        if f.neg == 0 && f.abs == 0 && f.opsel == 0 && f.sdwa.is_none() && f.dpp.is_none())
+}
+
+/// A skip the whole group takes together or not at all.
+struct Skip {
+    /// The blocks it goes round.
+    inside: Vec<bool>,
+    /// EXEC as it tests it, and at the end of each block of the region that leaves for the join.
+    exec: Value,
+    leaves: Vec<(usize, Value)>,
+    /// The block where the region joins the code after it; none where the skipped lanes only end.
+    join: Option<usize>,
+}
+
+/// Compute program `x` in the per-lane form, as it stands or else with the skips round its exchanges
+/// voted on by the group, if it is exact there.
+pub(super) fn exact(
+    x: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::super::Options,
+) -> Result<Lowered, Why> {
+    if !x.wave32_host || !x.native.wave64 {
+        return Err("not a wave the host splits");
+    }
+    // `emit::unrolled` makes such a loop straight, with its constants worked out, in this form too.
+    let cycle = cycle_blocks(x.p);
+    if x.p.blocks.iter().zip(&cycle).any(|(b, c)| *c && b.insts.iter().any(|i| i.name() == "s_barrier")) {
+        return Err("a title barrier in a loop");
+    }
+    let why = |e: ShaderError| match e {
+        ShaderError::Unsupported { what, .. } => what,
+        _ => "malformed code",
+    };
+    let n = x.p.blocks.len();
+    let mut skips: std::collections::BTreeMap<usize, Skip> = Default::default();
+    let mut form: Option<(Structured, Resources)> = None;
+    for _ in 0..=ROUNDS {
+        let mut now = x.clone();
+        if let Some((st, res)) = &form {
+            (now.st, now.res) = (st, res);
+        }
+        let met = together(&now);
+        idle(&now, &met, skips.values())?;
+        let opened: Vec<bool> = (0..n).map(|b| skips.values().any(|s| s.inside[b])).collect();
+        let lower = || lower_program_with(&now, guessed, Flow::Host, keep, options).map_err(why);
+        let walk = |asked| Walk { together: met.clone(), opened: opened.clone(), asked };
+        let refused = if lanes_exact(&now, &met) {
+            match within(walk(None), lower).0 {
+                Ok(made) => return Ok(made),
+                Err(why) => why,
+            }
+        } else {
+            "a lane access in code some lanes skip"
+        };
+        let (made, asked) = within(walk(Some(Vec::new())), lower);
+        made?;
+        let found = skips.len();
+        for b in (0..n).filter(|b| !skips.contains_key(b)).collect::<Vec<_>>() {
+            skips.extend(skip(x.p, b).filter(|s| asked.iter().any(|&a| s.inside[a])).map(|s| (b, s)));
+        }
+        if skips.len() == found {
+            return Err(refused);
+        }
+        let votes = skips.keys().map(|&b| (b, false)).collect();
+        let st = crate::structure::structure_wide_host(x.p, votes).map_err(why)?;
+        let res = crate::resource::track_graphics(x.p, &x.native.layout, HwStage::Cs, Some(&st), x.zero_copy_memory)
+            .map_err(why)?;
+        form = Some((st, res));
+    }
+    Err("exchanges behind too many skips")
+}
+
+/// Whether the scalar load at `at` only names descriptors: no instruction reads what it gives but
+/// those that take a descriptor there, so the host does nothing before they run (`Lower::smem`).
+fn names_descriptors(p: &Program, res: &Resources, at: Site) -> bool {
+    use crate::resource::{CODE, MEMORY, USER_DATA};
+    let load = &p.blocks[at.0].insts[at.1];
+    let mine = |v: Value| load.writes.iter().any(|w| w.1 == v);
+    let as_number = |i: &Inst| match &i.fields {
+        Fields::Smem { soffset, .. } | Fields::Buffer { soffset, .. } => {
+            matches!(soffset, Operand::Scalar { code, .. } if i.read(Reg::S(*code)).is_some_and(mine))
+        }
+        Fields::Image { .. } => false,
+        _ => i.reads.iter().any(|r| mine(r.1)),
+    };
+    load.name().starts_with("s_load_dword")
+        && res.scalar.iter().any(|s| s.0 == at && ![CODE, MEMORY, USER_DATA].contains(&s.1.param))
+        && p.blocks.iter().all(|b| !b.phis.iter().any(|f| f.args.iter().any(|&a| mine(a))) && !b.insts.iter().any(as_number))
+}
+
+/// Whether the scalar load at `at` reads a place the program has whichever way it goes: a descriptor
+/// of the root signature's at a fixed place, at a fixed offset.
+fn fixed_place(p: &Program, res: &Resources, at: Site) -> bool {
+    use crate::resource::{Address, MEMORY};
+    let address = |a: &Address| a.param != MEMORY && a.dynamic.is_none();
+    let scalar = |site: Site| res.scalar.iter().find(|s| s.0 == site).is_none_or(|s| address(&s.1));
+    let source = |s: &Source| s.leaves().into_iter().all(|s| match s {
+        Source::Loaded { load, .. } => scalar(*load),
+        Source::Built { address: a, .. } => address(a),
+        Source::Constant(_) => true,
+        _ => false,
+    });
+    let inst = &p.blocks[at.0].insts[at.1];
+    let plain = !matches!(&inst.fields, Fields::Smem { soffset, .. } if !matches!(soffset, Operand::Scalar { code: NULL, .. }));
+    plain && scalar(at) && res.descriptors.iter().filter(|d| d.site == at).all(|d| source(&d.source))
+}
+
+/// Whether the per-lane form gives each lane access the console's value or refuses it. A lane read
+/// or write ignores EXEC, so a lane that is elsewhere counts too. Between 32-lane halves such a read
+/// is refused; inside one host wave it is not. A write reaches a lane on another path only as a
+/// spilled SGPR, which its reads take from the SGPR itself (`Structured::restored`).
+fn lanes_exact(x: &Parts, together: &[bool]) -> bool {
+    let p = x.p;
+    let StageIo::Cs(cs) = &x.native.io else { return false };
+    let threads = cs.threads.iter().product::<u32>();
+    let every = if threads <= 64 { wave_blocks(p, x.st) } else { once_blocks(p) };
+    p.blocks.iter().enumerate().filter(|&(b, _)| !every[b] && !together[b]).all(|(b, block)| {
+        let sections: Vec<_> = super::super::wave::section_ranges(p, b).collect();
+        block.insts.iter().enumerate().filter(|(i, _)| !sections.iter().any(|s| s.contains(i))).all(|(_, inst)| {
+            match inst.name() {
+                "v_readlane_b32" => threads > 32 || restored(x.st, inst),
+                "v_writelane_b32" => only_spilled(p, x.st, inst.writes[0].1),
+                _ => true,
+            }
+        })
+    })
+}
+
+fn restored(st: &Structured, inst: &Inst) -> bool {
+    inst.name() == "v_readlane_b32" && inst.writes.iter().all(|w| st.restored.contains_key(&w.1))
+}
+
+/// Whether VGPR value `v` is read only by lane writes that keep it, and by reads of its lanes that
+/// give the spilled SGPR.
+fn only_spilled(p: &Program, st: &Structured, v: Value) -> bool {
+    let mut work = vec![v];
+    let mut seen = Set::default();
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        for block in &p.blocks {
+            work.extend(block.phis.iter().filter(|f| f.args.contains(&v)).map(|f| f.value));
+            for inst in block.insts.iter().filter(|i| i.reads.iter().any(|r| r.1 == v)) {
+                match inst.name() {
+                    "v_writelane_b32" => work.push(inst.writes[0].1),
+                    _ if restored(st, inst) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The blocks every thread of the group runs as often as every other, all in one order: those no
+/// branch leads round but one the whole group takes alike. From a branch that lanes or waves take
+/// apart, no block counts before its post-dominator, where their ways meet; a branch made of SCC
+/// values that are the group's own ([`group_values`]) sends every thread the same way. So any two
+/// threads always have the same such block next. The two lean on each other (a loop's counter is the
+/// group's because its head is run together, and that is because the counter decides the way out),
+/// so they start from every block, and what is left holds by induction over the group's steps.
+///
+/// (WinMac, emit/lower/lds_rounds.rs, `met_with`, and together.rs)
+fn together(x: &Parts) -> Vec<bool> {
+    let (p, st) = (x.p, x.st);
+    let n = p.blocks.len();
+    let after = postdominators(&successors(p));
+    // An end no path comes to: nothing is known to be met past there.
+    if after[..n].contains(&usize::MAX) || p.blocks.iter().any(|b| b.exit == Exit::Indirect) {
+        return vec![false; n];
+    }
+    let rounds: Vec<(Bool, Vec<usize>)> = (0..n)
+        .filter_map(|d| {
+            let LaneExit::Branch { when, .. } = st.exits[d] else { return None };
+            let mut seen = vec![false; n];
+            let mut work = p.blocks[d].exit.successors();
+            while let Some(b) = work.pop() {
+                if b != after[d] && !std::mem::replace(&mut seen[b], true) {
+                    work.extend(p.blocks[b].exit.successors());
+                }
+            }
+            Some((when, (0..n).filter(|&b| seen[b]).collect()))
+        })
+        .collect();
+    let mut met = vec![true; n];
+    loop {
+        let same = group_values(x, &met);
+        let alike = |when: Bool| {
+            // (every voted branch of this form is the whole group's, `Lower::group_skip`)
+            st.bools.support(when).iter().all(|a| match a {
+                Atom::Uniform(v) => same.contains(v),
+                Atom::HostBranch(_) => true,
+                _ => false,
+            })
+        };
+        let mut now = vec![true; n];
+        for (_, round) in rounds.iter().filter(|r| !alike(r.0)) {
+            round.iter().for_each(|&b| now[b] = false);
+        }
+        if now == met {
+            return met;
+        }
+        met = now;
+    }
+}
+
+/// The scalar values that are the same in every thread of a group, `met` the blocks it runs
+/// together: SGPRs the hardware sets (not the wave's own index), what scalar instructions make of
+/// such values and constants, what a scalar load reads at such an address, and the joins of them
+/// where the group comes as one.
+///
+/// The loads rest on memory that does not change while the group runs: D3D12 allows no write to a
+/// buffer a dispatch reads as a constant or shader resource. A program that writes memory by
+/// address, or the buffer itself, has none.
+fn group_values(x: &Parts, met: &[bool]) -> Set<Value> {
+    let p = x.p;
+    let stores = |i: &Inst| i.name().contains("store") || i.name().contains("atomic");
+    let by_address = p.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
+    let source = |site: Site| {
+        x.res.descriptors.iter().find(|d| d.site == site && d.role == Role::Resource).map(|d| &d.source)
+    };
+    let written: Vec<&Source> = x
+        .res
+        .descriptors
+        .iter()
+        .filter(|d| d.role == Role::Resource && stores(&p.blocks[d.site.0].insts[d.site.1]))
+        .map(|d| &d.source)
+        .collect();
+    let set = x.io.initialized_sgprs.unwrap_or(0).min(VCC);
+    let own = |v: Value| x.io.inputs.iter().any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
+    let inputs = p.inputs.iter().filter(|&&(r, v)| matches!(r, Reg::S(c) if c < set) && !own(v));
+    let read = |at: Site| {
+        let name = p.blocks[at.0].insts[at.1].name();
+        !by_address
+            && (name.starts_with("s_load_dword")
+                || name.starts_with("s_buffer_load_dword") && source(at).is_some_and(|s| !written.contains(&s)))
+    };
+    made_of(p, inputs.map(|i| i.1).collect(), &read, &|b| met[b] && p.blocks[b].preds.iter().all(|&q| met[q]))
+}
+
+/// The scalar values made of constants alone, the counters of loops too (`rank`: the blocks' order):
+/// a join at a loop's head with one way in from outside. In every lane they are the same at the same
+/// pass, whatever brought the lane there.
+fn counted(p: &Program, rank: &[usize]) -> Set<Value> {
+    made_of(p, Set::default(), &|_| false, &|b| p.blocks[b].preds.iter().filter(|&&q| rank[q] < rank[b]).count() == 1)
+}
+
+/// The scalar values made of `from` and constants by scalar instructions (never of EXEC or another
+/// lane mask), by the loads `read` allows, and by joins in the blocks `join` names.
+fn made_of(p: &Program, from: Set<Value>, read: &dyn Fn(Site) -> bool, join: &dyn Fn(usize) -> bool) -> Set<Value> {
+    let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < VCC);
+    // (all taken to hold first, as in `together`)
+    let mut joins: Vec<&Phi> = (0..p.blocks.len())
+        .filter(|&b| join(b))
+        .flat_map(|b| p.blocks[b].phis.iter().filter(|f| scalar(f.reg)))
+        .collect();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    loop {
+        let mut made = from.clone();
+        made.extend(joins.iter().map(|f| f.value));
+        // A value's instruction comes before its uses there, but for joins.
+        for &b in &order {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let pure = match inst.fields {
+                    Fields::Sop { .. } => {
+                        !["s_getreg", "s_setreg", "s_movrel", "s_setpc", "s_swappc", "s_call", "s_rfe", "s_subvector", "s_wqm"]
+                            .iter()
+                            .any(|n| inst.name().starts_with(n))
+                    }
+                    Fields::Smem { .. } => read((b, i)),
+                    _ => false,
+                };
+                let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+                if pure && inst.reads.iter().all(|r| !exec(r.0) && made.contains(&r.1)) {
+                    made.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        let held = joins.len();
+        joins.retain(|f| f.args.iter().all(|a| made.contains(a)));
+        if joins.len() == held {
+            return made;
+        }
+    }
+}
+
+impl Lower<'_> {
+    /// The vote of the whole group on the skip at the end of block `b`, `none` whether no lane of this
+    /// host wave is left: it goes round the code where no lane of it is.
+    pub(super) fn group_skip(&mut self, b: usize, at: usize, none: V) -> Result<V, Why> {
+        if !self.halves {
+            return Err(FIRST_LANE_ACROSS_HALVES);
+        }
+        self.exchange_site(b)?;
+        let t = self.s.m.bool(true);
+        let some = self.s.m.bin(at, Bin::Xor, none, t);
+        let (some, _) = self.group_vote(at, some, None);
+        let none = self.s.m.bin(at, Bin::Xor, some, t);
+        self.votes.insert(b, none);
+        Ok(none)
+    }
+
+    /// In this form, the loops with a way back no condition guards, by header, each with a branch
+    /// that every pass comes to and the block it leaves the loop for. The iteration limit goes there
+    /// ([`LOOP_LIMIT`]): a lane it stops leaves as any other does, where one that ended the program
+    /// would be missing at the group barriers after the loop.
+    pub(super) fn pass_exits(&self) -> Map<usize, (usize, usize)> {
+        if !on() {
+            return Map::default();
+        }
+        let loops = wide_loops::natural_loops(self.x.p, &self.rpo);
+        loops
+            .into_iter()
+            .filter_map(|(head, body)| {
+                let back = |b: usize| matches!(self.x.st.exits[b], LaneExit::Jump(t) if t == head) && self.rpo[head] <= self.rpo[b];
+                let latches: Vec<usize> = body.iter().copied().filter(|&b| back(b)).collect();
+                let out = body.iter().filter_map(|&b| match self.x.st.exits[b] {
+                    LaneExit::Branch { taken, not_taken, .. } => match (body.contains(&taken), body.contains(&not_taken)) {
+                        (false, true) => Some((b, taken)),
+                        (true, false) => Some((b, not_taken)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let every = out.filter(|e| latches.iter().all(|&q| self.dominates(e.0, q)));
+                (!latches.is_empty()).then_some((head, every.min_by_key(|e| self.rpo[e.0])?))
+            })
+            .collect()
+    }
+
+    /// The condition `cond` of the branch at the end of block `b`, with the limit of the loops it
+    /// stops ([`Self::pass_exits`]).
+    pub(super) fn limited_exit(&mut self, b: usize, mut cond: V, taken: usize) -> V {
+        let mut loops: Vec<_> = self.pass_exits.iter().filter(|e| e.1.0 == b).map(|(&head, e)| (head, e.1)).collect();
+        loops.sort_unstable();
+        for (head, out) in loops {
+            let (passes, limit) = (self.counters[&head].0, self.s.m.i32(super::super::loop_limit()));
+            let (p, op) = if out == taken { (pred::IUGE, Bin::Or) } else { (pred::IULT, Bin::And) };
+            let limited = self.s.m.cmp(self.cur, p, passes, limit);
+            cond = self.s.m.bin(self.cur, op, cond, limited);
+        }
+        cond
+    }
+
+    /// Whether one lane of a console wave at most runs the instruction being lowered, in this form:
+    /// the one thread of [`only_thread`], or every lane that comes to it passed a compare of its own
+    /// number in the wave with one number of the wave. What it reads of the first lane is then its own.
+    pub(super) fn alone(&self) -> bool {
+        let (p, st, b) = (self.x.p, self.x.st, self.cur_ir);
+        if !on() || st.guards[b][self.here].is_some() {
+            return false;
+        }
+        if only_thread(self.x, b, self.here).is_some() {
+            return true;
+        }
+        let reach = [(st.reach[b], true)];
+        // The instruction every lane that comes here ran for its VGPR value `v`, and what it reads.
+        let made = |v: Value, name: &str| {
+            let (b, i) = self.def_site(v)?;
+            let inst = &p.blocks[b].insts[i];
+            let Fields::Valu(f) = &inst.fields else { return None };
+            let ran = st.guards[b][i].is_none_or(|g| !st.bools.meet(&[reach[0], (g, false)]));
+            (inst.name() == name && plain(inst) && ran).then_some((inst, &f.src))
+        };
+        let constant = |o: &Operand| matches!(*o, Operand::Const(c) if crate::resource::inline(c).is_some());
+        let is = |o: &Operand, x: u32| matches!(*o, Operand::Const(c) if crate::resource::inline(c) == Some(x));
+        let number = |v: Value| {
+            made(v, "v_mbcnt_hi_u32_b32").is_some_and(|(hi, src)| match &src[..] {
+                [all, Operand::Vector { reg, .. }] => {
+                    is(all, u32::MAX)
+                        && hi
+                            .read(Reg::V(*reg))
+                            .and_then(|v| made(v, "v_mbcnt_lo_u32_b32"))
+                            .is_some_and(|(_, src)| matches!(&src[..], [all, none] if is(all, u32::MAX) && is(none, 0)))
+                }
+                _ => false,
+            })
+        };
+        p.wave64
+            && p.blocks.iter().flat_map(|q| &q.insts).any(|c| {
+                let Fields::Valu(f) = &c.fields else { return false };
+                let of_number = match &f.src[..] {
+                    [one, Operand::Vector { reg, .. }] | [Operand::Vector { reg, .. }, one] => {
+                        (matches!(one, Operand::Scalar { .. }) || constant(one)) && c.read(Reg::V(*reg)).is_some_and(number)
+                    }
+                    _ => false,
+                };
+                matches!(c.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
+                    && plain(c)
+                    && of_number
+                    && c.writes.iter().any(|w| st.bools.decides(&reach, Atom::Lane(w.1)) == Some(true))
+            })
+    }
+}
+
+/// The `s_cbranch_execz` at the end of block `b`, if the lanes it turns away can walk its region.
+fn skip(p: &Program, b: usize) -> Option<Skip> {
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else { return None };
+    let test = p.blocks[b].insts.last()?;
+    if test.name() != "s_cbranch_execz" || taken == not_taken {
+        return None;
+    }
+    let ends = |x: usize| {
+        p.blocks[x].exit == Exit::End && p.blocks[x].insts.iter().all(|i| matches!(i.fields, Fields::Sopp { .. }))
+    };
+    let join = (!ends(taken)).then_some(taken);
+    let mut inside = vec![false; p.blocks.len()];
+    let mut work = vec![not_taken];
+    while let Some(x) = work.pop() {
+        if Some(x) == join || inside[x] || join.is_none() && ends(x) {
+            continue;
+        }
+        let block = &p.blocks[x];
+        let writes = |i: &Inst| {
+            matches!(i.fields, Fields::Smem { .. }) && (i.name().contains("store") || i.name().contains("atomic"))
+        };
+        let mode = |i: &Inst| ["s_setreg", "s_round_mode", "s_denorm_mode"].iter().any(|n| i.name().starts_with(n));
+        // (the masks are known by the low dword)
+        let half = |i: &Inst| i.write(Reg::S(EXEC)).is_some() != i.write(Reg::S(EXEC + 1)).is_some();
+        // A way back to the skip, a way out past the join, or a write or mode a wave with no lane
+        // left does not make.
+        if x == b || block.exit == Exit::Indirect || block.exit == Exit::End && join.is_some()
+            || block.insts.iter().any(|i| writes(i) || mode(i) || half(i))
+        {
+            return None;
+        }
+        inside[x] = true;
+        work.extend(block.exit.successors());
+    }
+    let mut leaves = Vec::new();
+    if let Some(j) = join {
+        if (0..inside.len()).any(|x| inside[x] && p.blocks[x].preds.iter().any(|&q| q != b && !inside[q])) {
+            return None;
+        }
+        for f in &p.blocks[j].phis {
+            let from = || p.blocks[j].preds.iter().copied().zip(f.args.iter().copied());
+            match f.reg {
+                Reg::V(_) => {}
+                // (without a join of EXEC there, it is unread or what the skip tested)
+                Reg::S(EXEC) => leaves = from().filter(|a| inside[a.0]).collect(),
+                Reg::S(r) if r == EXEC + 1 => {}
+                // Lanes that went round kept the scalars from before; now they have the region's.
+                _ => {
+                    let before = from().find(|a| a.0 == b)?.1;
+                    if from().any(|a| inside[a.0] && a.1 != before) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(Skip { inside, exec: test.read(Reg::S(EXEC))?, leaves, join })
+}
+
+/// Refuses a region a lane outside the EXEC its skip tested would do something in that anything
+/// sees, or might not come out of: no instruction there that touches memory can run in it, what
+/// whole-wave code leaves in its VGPRs is not read after the region ([`unread_after`]), it leaves
+/// outside EXEC, it goes round no loop but as often as the whole group does or as constants count
+/// ([`counted`]), and a scalar load there reads a place a wave with no lane inside could have read:
+///
+/// - one every way through the program has ([`fixed_place`]), or none at all ([`names_descriptors`]);
+/// - one only lanes inside that EXEC come to, whose wave reads it on the console;
+/// - in a block the whole group runs (`met`), one that is the same in all of it. The group is there
+///   because a lane of it voted for the region, and every branch since then sends all its waves the
+///   same way, so that lane's wave reads this very place on the console.
+fn idle<'s>(x: &Parts, met: &[bool], skips: impl Iterator<Item = &'s Skip>) -> Result<(), Why> {
+    let (p, st) = (x.p, x.st);
+    let mask = |v: Value| st.masks.get(&v).or_else(|| st.other.get(&v)).copied();
+    let same = group_values(x, met);
+    let mut rank = vec![usize::MAX; p.blocks.len()];
+    for (n, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+        rank[b] = n;
+    }
+    let counts = counted(p, &rank);
+    for s in skips {
+        let tested = mask(s.exec).ok_or("a skip on an untracked mask")?;
+        let joins = joins_inside(p, st, s, tested, &mask);
+        // Whether a lane at block `at` can meet `fact` outside that EXEC.
+        let outside = |at: usize, fact: (Bool, bool)| {
+            let mut all = vec![(st.reach[at], true), fact, (tested, false)];
+            all.extend(joins.iter().map(|&j| (j, false)));
+            st.bools.meet(&all)
+        };
+        let mut left = Set::default();
+        for b in (0..p.blocks.len()).filter(|&b| s.inside[b]) {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let vgprs = || inst.writes.iter().filter_map(|w| if let Reg::V(v) = w.0 { Some(v) } else { None });
+                match inst.fields {
+                    Fields::Sop { .. } | Fields::Sopp { .. } => {}
+                    Fields::Smem { .. } => {
+                        let alike = met[b] && inst.reads.iter().all(|r| same.contains(&r.1));
+                        if !(alike
+                            || names_descriptors(p, x.res, (b, i))
+                            || fixed_place(p, x.res, (b, i))
+                            || !outside(b, (Bool::TRUE, true)))
+                        {
+                            return Err("a scalar load only the skipped code has an address for");
+                        }
+                    }
+                    _ if inst.name() == "v_writelane_b32" => {
+                        if !spilled_inside(p, st, s, inst) {
+                            return Err("a lane write in the skipped code read after it");
+                        }
+                    }
+                    _ if inst.read(Reg::S(EXEC)).is_none() && vgprs().next().is_none() => {}
+                    _ if inst.read(Reg::S(EXEC)).is_some()
+                        && !outside(b, (st.guards[b][i].unwrap_or(Bool::TRUE), true)) => {}
+                    Fields::Valu(_) if inst.read(Reg::S(EXEC)).is_some() => left.extend(vgprs()),
+                    _ => return Err("a lane outside EXEC would act in the code opened to it"),
+                }
+            }
+            let ways = match st.exits[b] {
+                LaneExit::Jump(t) => vec![(t, (Bool::TRUE, true))],
+                LaneExit::Branch { when, taken, not_taken } => vec![(taken, (when, true)), (not_taken, (when, false))],
+                _ => vec![],
+            };
+            let mut back = ways.iter().filter(|w| s.inside[w.0] && rank[w.0] <= rank[b]);
+            let known = |when: Bool| {
+                when != Bool::TRUE
+                    && st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(v) if counts.contains(v)))
+            };
+            if back.any(|w| !(met[b] && met[w.0]) && !known(w.1.0) && outside(b, w.1)) {
+                return Err("a loop in the skipped code a lane outside EXEC might not leave");
+            }
+        }
+        if !left.is_empty() && s.join.is_some_and(|j| !unread_after(p, st, j, &left)) {
+            return Err("whole-wave results of the skipped code read after it");
+        }
+        if !s.leaves.iter().all(|&(b, e)| mask(e).is_some_and(|m| !outside(b, (m, true)))) {
+            return Err("a lane outside EXEC would come out of the skipped code inside it");
+        }
+    }
+    Ok(())
+}
+
+/// Whether the SGPR lane write `inst` of the region of `s` spills is restored there only: a wave
+/// that went round it kept what the lane held.
+fn spilled_inside(p: &Program, st: &Structured, s: &Skip, inst: &Inst) -> bool {
+    let lane = |i: &Inst| match &i.fields {
+        Fields::Valu(f) => crate::resource::lane_of(*f.src.get(1)?, p.wave64),
+        _ => None,
+    };
+    let Some(mine) = lane(inst) else { return false };
+    let mut work = vec![inst.writes[0].1];
+    let mut seen = Set::default();
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        for (b, block) in p.blocks.iter().enumerate() {
+            work.extend(block.phis.iter().filter(|f| f.args.contains(&v)).map(|f| f.value));
+            for i in block.insts.iter().filter(|i| i.reads.iter().any(|r| r.1 == v)) {
+                match (i.name(), lane(i)) {
+                    ("v_writelane_b32", Some(k)) if k == mine => {}
+                    ("v_writelane_b32", Some(_)) => work.push(i.writes[0].1),
+                    ("v_readlane_b32", Some(k)) if restored(st, i) && (k != mine || s.inside[b]) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether no lane reads, from block `join` on, what is in a VGPR of `left` there. An instruction
+/// every lane that reaches it runs ends that, a guarded one only for a later read under its guard.
+/// Reads of other lanes (DPP, lane reads) see lanes that are elsewhere too: only whole-wave code
+/// ends it for them. Over the program's edges and its per-lane form's, so every way a lane goes.
+fn unread_after(p: &Program, st: &Structured, join: usize, left: &Set<u8>) -> bool {
+    let mut seen = Set::default();
+    let mut work: Vec<(usize, Vec<u8>)> = vec![(join, left.iter().copied().collect())];
+    while let Some((b, mut held)) = work.pop() {
+        held.retain(|&v| seen.insert((b, v)));
+        let mut under: Map<u8, Bool> = Map::default();
+        // Written in every lane that is here, not in those elsewhere.
+        let mut here = Set::default();
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if held.is_empty() {
+                break;
+            }
+            if matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
+                continue;
+            }
+            let Some(reads) = crate::ir::operand_vgprs(inst, p.wave64) else { return false };
+            let guard = st.guards[b][i].filter(|&g| g != Bool::TRUE);
+            let across = !matches!(&inst.fields, Fields::Valu(f) if f.dpp.is_none() && !inst.name().contains("lane"))
+                && !matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. });
+            if reads.iter().any(|v| {
+                held.contains(v) && (across || !here.contains(v)) && (guard.is_none() || under.get(v) != guard.as_ref())
+            }) {
+                return false;
+            }
+            let whole = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e)) == Some(&Bool::TRUE);
+            for v in inst.writes.iter().filter_map(|w| if let Reg::V(v) = w.0 { Some(v) } else { None }) {
+                match guard {
+                    None if whole => held.retain(|&h| h != v),
+                    None => drop(here.insert(v)),
+                    Some(g) => drop(under.insert(v, g)),
+                }
+            }
+        }
+        let mut next = p.blocks[b].exit.successors();
+        match st.exits[b] {
+            LaneExit::Jump(t) => next.push(t),
+            LaneExit::Branch { taken, not_taken, .. } => next.extend([taken, not_taken]),
+            _ => {}
+        }
+        // (those written only here may still be read in lanes that were elsewhere)
+        held.retain(|v| !here.contains(v));
+        work.extend(next.into_iter().map(|t| (t, held.clone())));
+    }
+    true
+}
+
+/// The lane-mask joins in the region of `s` (each a mask of its own, an [`Atom::Phi`]) that hold no
+/// lane outside `tested`: all are taken to, then those go that take in a mask which, the others still
+/// granted, can hold such a lane. What is left holds at every step of a lane, as a join's value is
+/// one of its incoming masks, made of masks that held it before.
+fn joins_inside(
+    p: &Program, st: &Structured, s: &Skip, tested: Bool, mask: &dyn Fn(Value) -> Option<Bool>,
+) -> Vec<Bool> {
+    let own = |f: &Phi| {
+        mask(f.value).filter(|&m| {
+            matches!(st.bools.node(m), Some((Atom::Phi(v), Bool::FALSE, Bool::TRUE)) if v == f.value)
+        })
+    };
+    let mut joins: Vec<(usize, &Phi, Bool)> = (0..p.blocks.len())
+        .filter(|&b| s.inside[b])
+        .flat_map(|b| p.blocks[b].phis.iter().map(move |f| (b, f)))
+        .filter_map(|(b, f)| own(f).map(|m| (b, f, m)))
+        .collect();
+    loop {
+        let granted: Vec<(Bool, bool)> = joins.iter().map(|j| (j.2, false)).collect();
+        let before = joins.len();
+        joins.retain(|&(b, f, _)| {
+            p.blocks[b].preds.iter().zip(&f.args).all(|(&q, &a)| {
+                mask(a).is_some_and(|m| {
+                    let mut all = vec![(st.reach[q], true), (m, true), (tested, false)];
+                    all.extend(&granted);
+                    !st.bools.meet(&all)
+                })
+            })
+        });
+        if joins.len() == before {
+            return joins.iter().map(|j| j.2).collect();
+        }
+    }
+}

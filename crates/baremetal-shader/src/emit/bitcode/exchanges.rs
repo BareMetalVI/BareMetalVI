@@ -112,6 +112,124 @@ impl Module {
         }
     }
 
+    /// Whether every thread of a group comes to its barriers as often as every other, and in one
+    /// order, by this code alone: none stands between a branch the group can part at and the block
+    /// where the ways meet again. Only a branch on values the group plainly shares keeps it together
+    /// ([`Self::group_shared`]), or one round a barrier of the title's own (`title`: their blocks),
+    /// which it may only put where the whole group goes.
+    pub(crate) fn group_meets_barriers(&self, title: &[usize]) -> bool {
+        let plan = self.plan();
+        let mut next = vec![Vec::new(); self.blocks.len()];
+        for &b in &plan.layout {
+            next[b] = successors(self.term(b)).iter().map(|&q| plan.to(q)).collect();
+        }
+        let meet = super::super::lower::postdominators(&next);
+        if plan.layout.iter().any(|&b| meet[b] == usize::MAX) {
+            return false;
+        }
+        let mut rounds = Vec::new();
+        for &b in &plan.layout {
+            let Some(Term::CondBr(on, ..)) = self.term(b) else { continue };
+            let mut round = std::collections::HashSet::new();
+            let mut work = next[b].clone();
+            while let Some(q) = work.pop() {
+                if q != meet[b] && round.insert(q) {
+                    work.extend(&next[q]);
+                }
+            }
+            if !title.iter().any(|t| round.contains(&plan.to(*t))) {
+                rounds.push((on, round));
+            }
+        }
+        // As `walk::together`: every block to begin with, then without those a parting goes round.
+        let mut met = vec![true; self.blocks.len()];
+        loop {
+            let shared = self.group_shared(&plan, &next, &met);
+            let mut now = vec![true; self.blocks.len()];
+            for (_, round) in rounds.iter().filter(|r| !shared(r.0)) {
+                round.iter().for_each(|&b| now[b] = false);
+            }
+            if now == met {
+                break;
+            }
+            met = now;
+        }
+        plan.layout.iter().all(|&b| {
+            met[b] || !self.blocks[b].body.iter().any(|&i| plan.live[i as usize] && self.is_barrier(i))
+        })
+    }
+
+    /// The values every thread of a group has alike where the group is together, `met` the blocks
+    /// it runs so: constants, the group's id, reads of read-only buffers and pure operations at such
+    /// values, reads of one slot of the exchange array (written before a barrier, read after it and
+    /// before the next), and the joins of them where the group comes as one.
+    fn group_shared(&self, plan: &Plan, next: &[Vec<usize>], met: &[bool]) -> impl Fn(V) -> bool + use<'_> {
+        let mut whole = met.to_vec();
+        for &b in plan.layout.iter().filter(|&&b| !met[b]) {
+            next[b].iter().for_each(|&q| whole[q] = false);
+        }
+        let read_only = |h: V| {
+            let V::Inst(h) = h else { return false };
+            let Op::Call(f, args) = &self.insts[h as usize].op else { return false };
+            let V::Const(props) = args[args.len() - 1] else { return false };
+            self.funcs[*f as usize].name == "dx.op.annotateHandle"
+                && matches!(&self.consts[props as usize].1, Const::Aggregate(x)
+                    if matches!(self.consts[x[0] as usize].1, Const::Int(k) if k & 0x1000 == 0))
+        };
+        // (joins are taken to hold first)
+        let mut same = vec![true; self.insts.len()];
+        loop {
+            let mut changed = false;
+            for &b in &plan.layout {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    let has = |v: V| match v {
+                        V::Inst(j) => same[j as usize],
+                        V::Const(c) => !matches!(self.consts[c as usize].1, Const::Undef),
+                        _ => false,
+                    };
+                    let op = &self.insts[i as usize].op;
+                    let mut all = true;
+                    for_each_operand(op, |v| all &= has(v));
+                    let holds = same[i as usize]
+                        && match op {
+                            Op::Phi(from) => {
+                                whole[b] && from.iter().filter(|e| plan.edge(self, e.1, b)).all(|e| has(e.0))
+                            }
+                            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => all,
+                            Op::Call(f, args) => {
+                                let f = &self.funcs[*f as usize];
+                                let own = ["dx.op.thread", "dx.op.flattenedThread", "dx.op.wave", "dx.op.quad"];
+                                let read = ["dx.op.cbufferLoad", "dx.op.rawBufferLoad", "dx.op.bufferLoad"];
+                                if read.iter().any(|n| f.name.starts_with(n)) {
+                                    // (a raw view's element offset is there, but undefined)
+                                    let unused = |v: V| matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef));
+                                    read_only(args[1]) && has(args[1]) && has(args[2])
+                                        && args[3..].iter().all(|&v| has(v) || unused(v))
+                                } else {
+                                    all && f.attr == Some(Attr::ReadNone) && !own.iter().any(|n| f.name.starts_with(n))
+                                }
+                            }
+                            Op::Gep(_, V::Global(g), at) => {
+                                self.globals[*g as usize].name == "xchg" && at.iter().all(|&v| has(v))
+                            }
+                            // (only a slot's address holds as one, above)
+                            Op::Load(from) => has(*from),
+                            _ => false,
+                        };
+                    changed |= std::mem::replace(&mut same[i as usize], holds) != holds;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        move |v| match v {
+            V::Inst(j) => same[j as usize],
+            V::Const(c) => !matches!(self.consts[c as usize].1, Const::Undef),
+            _ => false,
+        }
+    }
+
     fn is_barrier(&self, i: u32) -> bool {
         matches!(&self.insts[i as usize].op, Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.barrier"
             && self.int_value(args[1]).is_some_and(|mode| mode & 1 != 0))

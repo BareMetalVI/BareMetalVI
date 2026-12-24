@@ -343,32 +343,7 @@ impl Lower<'_> {
         if self.synchronized && lds_memory(inst) {
             // Both halves finish the previous LDS access before either starts
             // this one. All operand exchanges precede the lane/resource guard.
-            let guard = self
-                .guard(b, i)
-                .map_err(|w| unsupported(inst.machine.offset, w))?;
-            let mut old = Vec::new();
-            for &(reg, v) in &inst.writes {
-                let value = inst
-                    .read(reg)
-                    .and_then(|v| self.i32_of(v).ok())
-                    .unwrap_or_else(|| self.s.m.i32(0));
-                old.push((v, value));
-            }
-            let at = self.begin_guarded(guard);
-            self.inst(b, i)?;
-            let mut outputs = Vec::new();
-            let mut values = Vec::new();
-            for (v, outside) in old {
-                if let Some(Val::I32(x)) = self.vals.get(&v).copied() {
-                    outputs.push(v);
-                    values.push((x, outside));
-                }
-            }
-            for (v, x) in outputs.into_iter().zip(self.end_guarded(at, &values)) {
-                self.vals.insert(v, Val::I32(x));
-            }
-            self.floats.clear();
-            return Ok(());
+            return self.guarded_inst(b, i);
         }
         if !matches!(
             inst.fields,
@@ -406,6 +381,37 @@ impl Lower<'_> {
         }
         // A cast of an earlier register made while forming an address/coordinate belongs
         // to this guard; a later instruction must form its own cast outside it.
+        self.floats.clear();
+        Ok(())
+    }
+
+    /// An instruction behind a real branch on its guard: the other lanes keep the registers it writes.
+    pub(super) fn guarded_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let inst = &self.x.p.blocks[b].insts[i];
+        let guard = self
+            .guard(b, i)
+            .map_err(|w| unsupported(inst.machine.offset, w))?;
+        let mut old = Vec::new();
+        for &(reg, v) in &inst.writes {
+            let value = inst
+                .read(reg)
+                .and_then(|v| self.i32_of(v).ok())
+                .unwrap_or_else(|| self.s.m.i32(0));
+            old.push((v, value));
+        }
+        let at = self.begin_guarded(guard);
+        self.inst(b, i)?;
+        let mut outputs = Vec::new();
+        let mut values = Vec::new();
+        for (v, outside) in old {
+            if let Some(Val::I32(x)) = self.vals.get(&v).copied() {
+                outputs.push(v);
+                values.push((x, outside));
+            }
+        }
+        for (v, x) in outputs.into_iter().zip(self.end_guarded(at, &values)) {
+            self.vals.insert(v, Val::I32(x));
+        }
         self.floats.clear();
         Ok(())
     }
