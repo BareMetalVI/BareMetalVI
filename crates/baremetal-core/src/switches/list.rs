@@ -437,6 +437,8 @@ super::switches! {
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
+    TOLD_SLOTS: Enum = "off", Gpu, Experimental, Value,
+        "1 scans only descriptor slots the title's stores tell of (lift must tell them); verify compares (expires 2027-01-15)";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,

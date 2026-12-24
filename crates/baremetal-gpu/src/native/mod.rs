@@ -87,6 +87,7 @@ pub mod shaders;
 pub mod silent;
 pub mod state;
 pub mod textures;
+pub mod told_slots;
 #[cfg(target_os = "macos")]
 mod timer_wake;
 #[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS

@@ -399,6 +399,11 @@ impl GuestHeap {
     }
 
     #[inline]
+    /// Whether the GPU reads slot `index` from the title's own record.
+    pub(super) fn claims(&self, index: usize) -> bool {
+        self.active.contains(index) && !self.promoted_bits.contains(index)
+    }
+
     pub(super) fn has_active_or_fallback(&self) -> bool {
         self.active_count != 0 || self.fallback_count != 0 || self.promoted_count != 0
     }
