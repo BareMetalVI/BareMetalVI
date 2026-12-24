@@ -381,8 +381,6 @@ impl Module {
     /// multiply-add and a select, and stayed.
     pub(crate) fn shorten_legacy_mul(&mut self, loose: bool) -> [u32; 3] {
         let known = if loose { self.loose_ranges() } else { self.float_ranges() };
-        let (i32t, f32t) = (self.int(32), self.float());
-        let ty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
         let mut done = [0; 3];
         for b in 0..self.blocks.len() {
             let body = std::mem::take(&mut self.blocks[b].body);
@@ -397,6 +395,8 @@ impl Module {
                         let m = if loose {
                             product
                         } else {
+                            let (i32t, f32t) = (self.int(32), self.float());
+                            let ty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
                             self.ptr(ty);
                             let f = self.function("dx.op.tertiary.f32", ty, Some(Attr::ReadNone), false);
                             let code = self.i32(46);
@@ -443,5 +443,67 @@ mod tests {
         assert!(!m.nan && m.nonzero() && m.hi == f64::INFINITY);
         assert_eq!(Range { nan: true, ..r(5.0, 6.0) }.extreme(r(0.0, 1.0), true), r(0.0, 6.0));
         assert_eq!(r(-3.0, 2.0).abs(), r(0.0, 3.0));
+    }
+
+    /// `Lower::legacy_mul` of two factors made of two inputs `p` and `q`, in a loop: how many the
+    /// loose form writes as the plain product, as that with one test, and leaves.
+    #[test]
+    fn a_loose_product_keeps_a_test_beside_an_infinity_the_program_makes() {
+        fn unary(m: &mut Module, b: usize, code: u32, x: V) -> V {
+            let (i32t, f32t) = (m.int(32), m.float());
+            let ty = m.func_ty(f32t, vec![i32t, f32t]);
+            let f = m.function("dx.op.unary.f32", ty, Some(Attr::ReadNone), false);
+            let code = m.i32(code);
+            m.call(b, f, vec![code, x])
+        }
+        fn inverse(m: &mut Module, b: usize, x: V) -> V {
+            let one = m.f32(1f32.to_bits());
+            m.bin(b, Bin::SDiv, one, x)
+        }
+        const ABS: u32 = 6;
+        const EXP: u32 = 21;
+        const LOG: u32 = 23;
+        const RSQ: u32 = 25;
+        type Make = fn(&mut Module, usize, V, V) -> (V, V);
+        // `carried`: the first factor is instead `p` plus the sum of it over the loop's passes.
+        let count = |carried: bool, make: Make| {
+            let mut m = Module::default();
+            let (i32t, f32t) = (m.int(32), m.float());
+            let (entry, body) = (m.new_block(), m.new_block());
+            let ty = m.func_ty(f32t, vec![i32t]);
+            let load = m.function("dx.op.loadInput.f32", ty, Some(Attr::ReadNone), false);
+            let code = m.i32(4);
+            let (p, q) = (m.call(entry, load, vec![code]), m.call(entry, load, vec![code]));
+            m.terminate(entry, Term::Br(body));
+            let sum = m.phi(body, f32t);
+            let (mut x, y) = make(&mut m, body, p, q);
+            let next = m.bin(body, Bin::Add, sum, x);
+            m.set_phi(sum, vec![(p, entry), (next, body)]);
+            if carried {
+                x = sum;
+            }
+            let zero = m.f32(0);
+            let (xz, yz) = (m.cmp(body, pred::OEQ, x, zero), m.cmp(body, pred::OEQ, y, zero));
+            let either = m.bin(body, Bin::Or, xz, yz);
+            let product = m.bin(body, Bin::Mul, x, y);
+            m.select(body, either, zero, product);
+            m.terminate(body, Term::Br(body));
+            m.shorten_legacy_mul(true)
+        };
+        assert_eq!(count(false, |_, _, p, q| (p, q)), [1, 0, 0], "inputs are taken for finite");
+        assert_eq!(count(true, |_, _, p, q| (p, q)), [1, 0, 0], "and so are their sums");
+        assert_eq!(count(false, |m, b, p, q| (unary(m, b, RSQ, p), q)), [0, 1, 0]);
+        assert_eq!(count(true, |m, b, p, q| (unary(m, b, RSQ, p), q)), [0, 1, 0], "through the loop");
+        assert_eq!(count(false, |m, b, p, q| (unary(m, b, RSQ, p), unary(m, b, RSQ, q))), [0, 0, 1]);
+        assert_eq!(count(false, |m, b, p, q| (unary(m, b, LOG, p), q)), [0, 1, 0]);
+        assert_eq!(count(false, |m, b, p, q| (inverse(m, b, p), q)), [0, 1, 0]);
+        // A power, `exp2(2 * log2(|p|))`, is finite again.
+        let power: Make = |m, b, p, q| {
+            let size = unary(m, b, ABS, p);
+            let (l, two) = (unary(m, b, LOG, size), m.f32(2f32.to_bits()));
+            let l = m.bin(b, Bin::Mul, l, two);
+            (unary(m, b, EXP, l), q)
+        };
+        assert_eq!(count(false, power), [1, 0, 0]);
     }
 }
