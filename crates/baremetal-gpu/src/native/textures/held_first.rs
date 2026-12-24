@@ -188,6 +188,10 @@ mod tests {
             assert_eq!(scan.found_sorted_by_work(), plain.found_sorted_by_work());
             let mut first = scan.noted().unwrap();
             assert!(scan.noted().is_none());
+            // What another scan read has no notes here.
+            scan.note_reads();
+            scan.absorb(&title, &Vec::new());
+            assert!(scan.noted().is_none());
             if early {
                 let read = Prepared::scan(&memory, true, false, |visit| {
                     for cmd in lists.iter().flat_map(|l| &l.cmds) {

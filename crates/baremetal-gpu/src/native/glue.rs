@@ -1650,7 +1650,7 @@ impl<J: Send + 'static> Fifo<J> {
         let depth = self.depth.fetch_add(1, Ordering::AcqRel) + 1;
         frame_time::maximum(Metric::SubmitQueueDepth, depth as u64);
         if super::ab::scheduled() {
-            PENDING_JOBS.queue(if lookahead_frame() { usize::MAX } else { SUBMIT_QUEUE });
+            PENDING_JOBS.queue(|| if lookahead_frame() { usize::MAX } else { SUBMIT_QUEUE });
         }
         self.tx.send(job).map_err(|e| {
             self.depth.fetch_sub(1, Ordering::AcqRel);
@@ -1684,10 +1684,11 @@ static PENDING_PRESENT: Pending = Pending(Mutex::new(0), std::sync::Condvar::new
 static PENDING_JOBS: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
 
 impl Pending {
-    /// Waits until fewer than `limit` are pending, then counts one more.
-    fn queue(&self, limit: usize) {
+    /// Waits until fewer than `limit` are pending, then counts one more. A limit that a switch
+    /// changes meanwhile holds from the next one done.
+    fn queue(&self, limit: impl Fn() -> usize) {
         let pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *self.1.wait_while(pending, |p| *p >= limit).unwrap_or_else(|e| e.into_inner()) += 1;
+        *self.1.wait_while(pending, |p| *p >= limit()).unwrap_or_else(|e| e.into_inner()) += 1;
     }
 
     fn done(&self) {
@@ -1702,18 +1703,26 @@ impl Pending {
 #[test]
 fn a_present_or_job_waits_until_fewer_than_its_limit_are_pending() {
     static PENDING: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
-    // Phases without a limit left three; the next has one of two.
-    (0..3).for_each(|_| PENDING.queue(usize::MAX));
+    static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+    let without_limit = |n| (0..n).for_each(|_| PENDING.queue(|| usize::MAX));
+    without_limit(3);
     let (tx, queued) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        PENDING.queue(2);
-        tx.send(()).unwrap();
+        for _ in 0..2 {
+            PENDING.queue(|| LIMIT.load(Ordering::Relaxed));
+            tx.send(()).unwrap();
+        }
     });
     PENDING.done();
     assert!(queued.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "two are left");
     PENDING.done();
     queued.recv().unwrap();
-    assert_eq!(*PENDING.0.lock().unwrap(), 2);
+    // A switch lifts the limit of one that waits.
+    without_limit(2);
+    LIMIT.store(usize::MAX, Ordering::Relaxed);
+    PENDING.done();
+    queued.recv().unwrap();
+    assert_eq!(*PENDING.0.lock().unwrap(), 4);
 }
 
 thread_local! {
@@ -1751,7 +1760,7 @@ fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
     let presenter = PRESENTS_HERE.get().then(|| Timer::new(Metric::SubmitEnqueuePresenter));
     if matches!(job, Job::Present { .. }) {
-        PENDING_PRESENT.queue(if lookahead_frame() { 1 } else { usize::MAX });
+        PENDING_PRESENT.queue(|| if lookahead_frame() { 1 } else { usize::MAX });
     }
     let pushed = w.push(Queued(job));
     drop((presenter, timer));

@@ -3041,6 +3041,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     /// Adds what an earlier scan found, each kind of work to its own part.
     pub(crate) fn absorb(&mut self, title: &Title<B>, found: &HeapFound<B>) {
+        // Read by another scan: the notes of this one do not cover it.
+        self.deps = None;
         if found.is_empty() {
             return;
         }
