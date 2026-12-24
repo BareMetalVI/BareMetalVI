@@ -5137,9 +5137,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 gaps.push((*at, end));
             }
             #[cfg(target_os = "macos")]
-            if self.clean_tables.told.borrow().as_ref().is_some_and(|t| t.start == h.start) {
-                scanned_told = Some(scanned_told == Some(true) || !gaps.is_empty());
-                frame_time::count(Metric::ToldSlotsScanned, gaps.iter().map(|g| (g.1 - g.0) as u64).sum());
+            if let Some(n) = self.told_unsettled(h, *at, end, &gaps) {
+                scanned_told = Some(scanned_told == Some(true) || n != 0);
+                frame_time::count(Metric::ToldSlotsScanned, n);
             }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
@@ -7462,9 +7462,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        self.prep_scope.set(self.prep_scope.get() + 1);
         #[cfg(target_os = "macos")]
         self.take_told_slots();
-        self.prep_scope.set(self.prep_scope.get() + 1);
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
         self.claim_queued_guest_views();

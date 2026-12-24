@@ -181,6 +181,8 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     pub(super) fn finish(self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
         drop((self.addresses, self.strides));
         if !self.stamps.is_empty() {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::MirrorDirect, self.stamps.len() as u64);
             let mut mirrored = heap.mirrored.borrow_mut();
             for (index, stamp) in self.stamps { mirrored.insert(index, stamp); }
         }

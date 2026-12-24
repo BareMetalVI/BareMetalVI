@@ -19,6 +19,10 @@ use super::command_verify::PrepMode;
 const SLOT: u64 = 32;
 const CHUNK: usize = 128;
 
+/// What marked a slot: the lifted code's stores write 1 (`TOLD_C`), the title's copies and our device calls these.
+const COPY: u8 = 2;
+const DEVICE: u8 = 3;
+
 /// `RtTold` of the lifted code (`TOLD_C` in `baremetal-recomp`'s lift.rs).
 #[repr(C)]
 #[derive(Default)]
@@ -32,6 +36,12 @@ pub struct Cells {
 
 /// The lifted title's cells, set only with the switch on: null marks nothing here.
 static CELLS: AtomicPtr<Cells> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether the title's `memcpy` and `memmove` must be ours, to tell the view records they copy: it ships its own
+/// `vcruntime140.dll`, whose lifted copies tell nothing.
+pub fn wants_copies() -> bool {
+    mode() != PrepMode::Off
+}
 
 pub(super) fn mode() -> PrepMode {
     static MODE: std::sync::OnceLock<PrepMode> = std::sync::OnceLock::new();
@@ -79,11 +89,19 @@ pub(crate) fn heap_released(start: u64) {
     }
 }
 
-/// `len` bytes were written at `at`, by a copy or a device call.
+/// The title copied `len` bytes to `at`.
 #[inline]
 pub fn copied(at: u64, len: usize) {
     if let Some(cells) = cells() {
-        cells.copied(at, len);
+        cells.wrote(at, len, COPY);
+    }
+}
+
+/// A device call of ours wrote the `len` bytes at `at`.
+#[inline]
+pub(crate) fn recorded(at: u64, len: usize) {
+    if let Some(cells) = cells() {
+        cells.wrote(at, len, DEVICE);
     }
 }
 
@@ -113,7 +131,7 @@ impl Cells {
         }
     }
 
-    fn copied(&self, at: u64, len: usize) {
+    fn wrote(&self, at: u64, len: usize, by: u8) {
         let Some((start, slots, chunks)) = self.maps() else { return };
         let end = at.saturating_add(len as u64).min(start + slots.len() as u64 * SLOT);
         if at >= end || end <= start {
@@ -122,23 +140,26 @@ impl Cells {
         for i in (at.max(start) - start) / SLOT..(end - start).div_ceil(SLOT) {
             // SAFETY: a slot of the title's live heap, part of which was just written.
             if unsafe { ((start + i * SLOT) as *const u32).read_volatile() } == VIEW_TAG {
-                slots[i as usize].store(1, Release);
+                slots[i as usize].store(by, Release);
                 chunks[i as usize / CHUNK].store(1, Release);
             }
         }
     }
 
-    /// Takes every mark, giving each slot to `f`. The chunk's byte goes first, so a mark made meanwhile either shows
+    /// Takes every mark, giving each slot and what marked it to `f`. The chunk's byte goes first, so a mark made meanwhile either shows
     /// in the slots read next or leaves its chunk marked for the next taking.
-    fn take(&self, mut f: impl FnMut(usize)) {
+    fn take(&self, mut f: impl FnMut(usize, u8)) {
         let Some((_, slots, chunks)) = self.maps() else { return };
         for (c, chunk) in chunks.iter().enumerate() {
             if chunk.load(Relaxed) == 0 || chunk.swap(0, Acquire) == 0 {
                 continue;
             }
             for (i, slot) in slots.iter().enumerate().skip(c * CHUNK).take(CHUNK) {
-                if slot.load(Relaxed) != 0 && slot.swap(0, Acquire) != 0 {
-                    f(i);
+                if slot.load(Relaxed) != 0 {
+                    match slot.swap(0, Acquire) {
+                        0 => {}
+                        by => f(i, by),
+                    }
                 }
             }
         }
@@ -148,6 +169,18 @@ impl Cells {
 /// Whether slot `index` holds a mark not taken yet.
 pub(super) fn marked(index: usize) -> bool {
     cells().and_then(Cells::maps).is_some_and(|(_, slots, _)| slots.get(index).is_some_and(|s| s.load(Acquire) != 0))
+}
+
+/// What one taking of the marks found.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Taken {
+    pub slots: u64,
+    /// Of them, told by the title's copies.
+    pub copied: u64,
+    /// Told with the record their entry already shows: left settled.
+    pub kept: u64,
+    /// Told over a changed record no table was scanned for: a mirror made when it was told would have been wasted.
+    pub unread: u64,
 }
 
 /// The slots of the told heap a scan has settled: scanned again now, today's path would find nothing to do.
@@ -161,8 +194,11 @@ pub(super) struct Checked<D> {
     under: Vec<u64>,
     words: std::ops::Range<usize>,
     dependencies: Option<D>,
-    /// `verify`: each settled slot's bytes when it was settled.
+    /// Told with a record its entry does not show, and in no table scanned since.
+    unread: Vec<u64>,
+    /// `verify`: each settled slot's bytes when it was settled or last looked at, and what marked it last (0: nothing).
     pub seen: Vec<[u8; 32]>,
+    pub by: Vec<u8>,
 }
 
 impl<D: PartialEq + Copy> Checked<D> {
@@ -182,20 +218,38 @@ impl<D: PartialEq + Copy> Checked<D> {
             under: vec![0; words],
             words: 0..0,
             dependencies: None,
+            unread: vec![0; words],
             seen: vec![[0; 32]; if verify { count } else { 0 }],
+            by: vec![0; if verify { count } else { 0 }],
         }
     }
 
-    /// Takes the marks made since the last time: their slots are read again. Returns how many.
-    pub fn take(&mut self) -> u64 {
-        let mut n = 0;
+    /// Takes the marks made since the last time. Their slots are read again, but for a settled one that still holds
+    /// what its entry shows (`same`).
+    pub fn take(&mut self, mut same: impl FnMut(usize) -> bool) -> Taken {
+        let mut n = Taken::default();
         if let Some(cells) = cells() {
-            cells.take(|i| {
-                n += 1;
-                self.clear(i, i + 1);
+            cells.take(|i, by| {
+                n.slots += 1;
+                n.copied += u64::from(by == COPY);
+                if self.verify {
+                    self.by[i] = by;
+                }
+                self.tell(i, same(i), &mut n);
             });
         }
         n
+    }
+
+    pub(super) fn tell(&mut self, i: usize, same: bool, n: &mut Taken) {
+        if same && self.settled(i) {
+            n.kept += 1;
+            return;
+        }
+        self.clear(i, i + 1);
+        let (word, bit) = (&mut self.unread[i >> 6], 1 << (i & 63));
+        n.unread += u64::from(*word & bit != 0);
+        *word = if same { *word & !bit } else { *word | bit };
     }
 
     pub fn clear(&mut self, first: usize, end: usize) {
@@ -267,6 +321,7 @@ impl<D: PartialEq + Copy> Checked<D> {
                 continue;
             }
             let (word, bit) = (i >> 6, 1 << (i & 63));
+            self.unread[word] &= !bit;
             if keeps(i) {
                 self.keep[word] |= bit;
             } else {
@@ -291,26 +346,26 @@ mod tests {
         let cells = Cells::default();
         let taken = |cells: &Cells| {
             let mut t = Vec::new();
-            cells.take(|i| t.push(i));
+            cells.take(|i, by| t.push((i, by)));
             t
         };
-        cells.copied(start, 64);
+        cells.wrote(start, 64, COPY);
         assert!(taken(&cells).is_empty(), "no heap yet");
         cells.adopt(start, COUNT);
         for i in [2, 3, 127, 128, 299] {
             heap.0[i][0] = VIEW_TAG;
         }
-        cells.copied(start + 32, 3 * 32);
-        assert_eq!(taken(&cells), [2, 3], "slot 1 holds no view");
+        cells.wrote(start + 32, 3 * 32, COPY);
+        assert_eq!(taken(&cells), [(2, COPY), (3, COPY)], "slot 1 holds no view");
         assert!(taken(&cells).is_empty());
         // Part of a slot, across a chunk, and past both ends of the heap.
-        cells.copied(start + 127 * 32 + 16, 32);
-        assert_eq!(taken(&cells), [127, 128]);
-        cells.copied(start - 64, 64);
-        cells.copied(start + COUNT as u64 * 32, 64);
+        cells.wrote(start + 127 * 32 + 16, 32, DEVICE);
+        assert_eq!(taken(&cells), [(127, DEVICE), (128, DEVICE)]);
+        cells.wrote(start - 64, 64, COPY);
+        cells.wrote(start + COUNT as u64 * 32, 64, COPY);
         assert!(taken(&cells).is_empty());
-        cells.copied(start - 64, (COUNT + 4) * 32);
-        assert_eq!(taken(&cells), [2, 3, 127, 128, 299]);
+        cells.wrote(start - 64, (COUNT + 4) * 32, COPY);
+        assert_eq!(taken(&cells), [2, 3, 127, 128, 299].map(|i| (i, COPY)));
     }
 
     #[test]
@@ -336,6 +391,18 @@ mod tests {
         assert_eq!(gaps(&c, 10, 15), [(11, 12), (13, 14)]);
         c.settle(10, 200, 2, |_| false);
         assert!(gaps(&c, 10, 200).is_empty());
+        let mut n = Taken::default();
+        c.tell(20, true, &mut n);
+        assert!(gaps(&c, 10, 200).is_empty(), "told what it shows");
+        c.tell(20, false, &mut n);
+        c.tell(20, false, &mut n);
+        assert_eq!(gaps(&c, 10, 200), [(20, 21)]);
+        assert_eq!((n.kept, n.unread), (1, 1));
+        c.settle(20, 21, 2, |_| false);
+        c.tell(20, false, &mut n);
+        c.tell(20, true, &mut n);
+        assert_eq!(gaps(&c, 10, 200), [(20, 21)], "not settled: read whatever it holds");
+        assert_eq!((n.kept, n.unread), (1, 2), "the scan read the one before");
         c.clear(0, usize::MAX);
         assert_eq!(gaps(&c, 0, 300), [(0, 300)], "past the heap nothing is settled");
     }

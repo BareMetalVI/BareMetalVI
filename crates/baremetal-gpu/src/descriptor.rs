@@ -679,7 +679,7 @@ pub(crate) fn try_record_direct_guest_in(
         fence(Ordering::Release);
         base.add(3).write_unaligned(check);
     }
-    crate::native::told_slots::copied(handle, 32);
+    crate::native::told_slots::recorded(handle, 32);
     #[cfg(test)]
     DIRECT_RECORDS.with(|n| n.set(n.get() + 1));
     {
@@ -945,7 +945,7 @@ fn record_in_views(handle: u64, view: View, guest: bool) {
     #[cfg(target_os = "macos")]
     write_slot_ordered(handle, words, guest, guest_sampler, guest_vsharp);
     #[cfg(target_os = "macos")]
-    crate::native::told_slots::copied(handle, 16);
+    crate::native::told_slots::recorded(handle, 16);
     #[cfg(not(target_os = "macos"))]
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -1228,7 +1228,7 @@ fn copy_range(count: u32, dst: u64, src: u64, kind: u32) -> Option<(u64, u32, u6
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
         #[cfg(target_os = "macos")]
-        crate::native::told_slots::copied(dst, len as usize);
+        crate::native::told_slots::recorded(dst, len as usize);
         return Some((dst, count, step));
     }
     None
