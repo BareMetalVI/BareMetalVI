@@ -32,17 +32,20 @@ mod lds_first_init;
 mod wide_loops;
 mod sample_mask;
 mod console;
+mod lone_skip;
 mod predicate;
 pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
 mod early_depth;
+mod fast_math;
 #[cfg(test)]
 mod early_depth_tests;
 mod shader_opt;
 mod builder;
 pub(in crate::emit) use shader_opt::lockstep_first;
+mod native32;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
 
@@ -81,6 +84,8 @@ pub(crate) struct Lowered {
     pub predicated: bool,
     #[cfg(test)]
     pub synchronized: bool,
+    #[cfg(test)]
+    pub lone_skips: usize,
     #[cfg(test)]
     pub values: Option<super::bitcode::TestProgram>,
     #[cfg(test)]
@@ -246,6 +251,9 @@ enum Stop {
     /// proof ([`Lower::dead_pair_on_edge`]) before asking for it as a mask, and the unread-edges
     /// proof follows a read straight after a join inside a loop (#102).
     DataJoin(Value),
+    /// Branches (by block) decided by each lane alone over code that turned out to exchange with
+    /// other lanes: redo with the console wave's shared answer there (`lone_skip.rs`).
+    SharedSkips(Vec<usize>),
     Fail(ShaderError),
 }
 
@@ -291,6 +299,8 @@ enum Flow {
     Host,
     Console,
     SplitLdsRetry,
+    /// [`Flow::Host`] for a wave64 program `native32.rs` proved: no retry with the console's lanes.
+    Native32,
 }
 
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
@@ -304,6 +314,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
         return wide_loops::lower_host(parts, guessed, keep, options);
+    }
+    if let Some(lowered) = native32::lower(parts, guessed, keep, options) {
+        return Ok(lowered);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -390,22 +403,33 @@ fn lower_program_with(
     // Joins the host-lanes retry refused for data on an edge: known as such in the next try
     // (`Stop::DataJoin`), so programs that translate without it keep their code (#102).
     let mut data_joins = Set::default();
+    let mut shared_skips = Set::default();
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host), options.particle_local_waves);
+        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host | Flow::Native32), options.particle_local_waves);
         lower.wave_joins.clone_from(&wave_joins);
         lower.data_joins.clone_from(&data_joins);
+        let bit = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
+        lower.lone_skips = options.lone_skips || bit(shader_opt::LONE_SKIPS);
+        let loose = |b| !fast_math::exact(parts.native.stage, parts.io) && bit(b);
+        lower.loose_math = loose(shader_opt::LOOSE_MATH);
+        lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
+        lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
+        lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
+        lower.native32 = matches!(flow, Flow::Native32);
+        lower.s.short_legacy_mul = options.short_legacy_mul || shader_opt::on(shader_opt::LEGACY_MUL);
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
         lower.native_f16 = options.native_f16;
+        lower.short_norms = options.short_norms || shader_opt::on(shader_opt::SHORT_NORMS);
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -428,10 +452,11 @@ fn lower_program_with(
             Err(Stop::DataJoin(v)) => {
                 data_joins.insert(v);
             }
+            Err(Stop::SharedSkips(blocks)) => shared_skips.extend(blocks),
             Err(Stop::Fail(ShaderError::Unsupported {
                 what: "an opaque lane mask" | "a constant lane mask" | FIRST_LANE_ACROSS_HALVES,
                 ..
-            })) if !console && parts.native.stage == HwStage::Cs => {
+            })) if !console && parts.native.stage == HwStage::Cs && !matches!(flow, Flow::Native32) => {
                 console = true;
                 // Joins the first try gave up on for a first lane read have one now.
                 bad.retain(|_, why| *why != FIRST_LANE_ACROSS_HALVES);
@@ -887,9 +912,22 @@ struct Lower<'a> {
     shadow_occlusion: bool,
     lds_bounds: bool,
     lds_first_init: bool,
+    /// Lowered for `native32.rs`: each 32-lane host wave is a wave of its own.
+    native32: bool,
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
+    /// [`Options::short_norms`](super::Options).
+    short_norms: bool,
+    /// [`Options::lone_skips`](super::Options).
+    lone_skips: bool,
+    /// Bits 8388608 and 16777216 of `BAREMETAL_SHADER_OPT` (`fast_math.rs`).
+    loose_math: bool,
+    loose_minmax: bool,
+    /// Branches each lane decides by its own bit of a mask, and those that must not
+    /// (`lone_skip.rs`).
+    lone: Map<usize, (Bool, bool)>,
+    shared_skips: Set<usize>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1099,6 +1137,94 @@ pub(crate) fn debug_id_colour(code: &[u8]) -> [u8; 3] {
     let h = code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     let [r, g, b, _] = h.to_le_bytes();
     [r, g, b]
+}
+
+/// `1 / (2^w - 1)` as its first `24 - w` bits, which times any code of `w` bits is exact, and the
+/// rest (`w` up to 16).
+fn norm_parts(w: u32) -> (f32, f32) {
+    let whole = 1.0 / ((1u64 << w) - 1) as f64;
+    let dropped = 53 - (24 - w);
+    let hi = f64::from_bits(whole.to_bits() >> dropped << dropped);
+    (hi as f32, (whole - hi) as f32)
+}
+
+#[test]
+fn split_norms_give_the_nearest_float_of_every_code() {
+    for w in 1..=16 {
+        let (hi, lo) = norm_parts(w);
+        let d = (1i32 << w) - 1;
+        for a in -d..=d {
+            // One f64 quotient rounded to f32: no code's is within an f64 ulp of a tie.
+            let (x, want) = (a as f32, (f64::from(a) / f64::from(d)) as f32);
+            assert_eq!(x.mul_add(hi, x * lo).to_bits(), want.to_bits(), "{a} of {w} bits");
+        }
+    }
+}
+
+/// Whether a compute program reads other lanes or lane masks as numbers, so its lanes are the
+/// console's (`Lower::new`; `native32.rs` refuses these).
+fn reads_console_lanes(x: &Parts, cs: &crate::native::ComputeIo) -> bool {
+    let insts = || x.p.blocks.iter().flat_map(|b| &b.insts);
+    let compute_sample_quad = x.wave32_host
+        && matches!(cs.threads, [8, 4 | 8, 1] | [4, 4, 2])
+        && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o"));
+    compute_sample_quad
+        || insts().any(|i| {
+            let n = i.name();
+            n.starts_with("ds_swizzle")
+                || n.contains("permute")
+                || n.starts_with("v_permlane")
+                || n.starts_with("v_mbcnt")
+                || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                // One atomic per console wave; addresses by console lane.
+                || matches!(n, "ds_append" | "ds_consume")
+                || n.contains("addtid")
+                || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                || reads_mask_as_data(x.st, i)
+                // A select read only through a join would take 0 there (nothing to retry on).
+                || selects_by_lane_set(x.st, i, x.native.wave64)
+        })
+        || {
+            // Masks held as numbers or constant lane sets: the lane
+            // tests its own bit by its console lane.
+            let whens = x.st.exits.iter().filter_map(|e| match *e {
+                LaneExit::Branch { when, .. } => Some(when),
+                _ => None,
+            });
+            let mut all: Vec<Bool> =
+                x.st.guards
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .chain(whens)
+                    .collect();
+            all.sort_unstable();
+            all.dedup();
+            all.into_iter().any(|g| {
+                x.st.bools
+                    .support(g)
+                    .iter()
+                    .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
+            })
+        }
+}
+
+/// The bodies of the loops that lanes can leave at different passes ([`Lower::lane_loops`]), by
+/// each block's place in reverse postorder (`usize::MAX`: unreached).
+fn lane_loops(p: &Program, st: &Structured, rpo: &[usize]) -> Vec<Set<usize>> {
+    wide_loops::natural_loops(p, rpo)
+        .into_values()
+        .filter(|body| {
+            body.iter().any(|&b| match st.exits[b] {
+                LaneExit::Branch { when, taken, not_taken } => {
+                    (!body.contains(&taken) || !body.contains(&not_taken))
+                        && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
+                }
+                _ => false,
+            })
+        })
+        .collect()
 }
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
@@ -1569,49 +1695,7 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            let compute_sample_quad = x.wave32_host
-                && matches!(cs.threads, [8, 4 | 8, 1] | [4, 4, 2])
-                && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o"));
-            console_lanes = console || console_cf || compute_sample_quad
-                || insts().any(|i| {
-                    let n = i.name();
-                    n.starts_with("ds_swizzle")
-                        || n.contains("permute")
-                        || n.starts_with("v_permlane")
-                        || n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        // One atomic per console wave; addresses by console lane.
-                        || matches!(n, "ds_append" | "ds_consume")
-                        || n.contains("addtid")
-                        || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-                        || reads_mask_as_data(x.st, i)
-                        // A select read only through a join would take 0 there (nothing to retry on).
-                        || selects_by_lane_set(x.st, i, x.native.wave64)
-                })
-                || {
-                    // Masks held as numbers or constant lane sets: the lane
-                    // tests its own bit by its console lane.
-                    let whens = x.st.exits.iter().filter_map(|e| match *e {
-                        LaneExit::Branch { when, .. } => Some(when),
-                        _ => None,
-                    });
-                    let mut all: Vec<Bool> =
-                        x.st.guards
-                            .iter()
-                            .flatten()
-                            .flatten()
-                            .copied()
-                            .chain(whens)
-                            .collect();
-                    all.sort_unstable();
-                    all.dedup();
-                    all.into_iter().any(|g| {
-                        x.st.bools
-                            .support(g)
-                            .iter()
-                            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
-                    })
-                };
+            console_lanes = console || console_cf || reads_console_lanes(x, &cs);
             let wave = if x.native.wave64 { 64 } else { 32 };
             let lanes = cs.threads.iter().product::<u32>();
             let one_wave = lanes <= wave;
@@ -1855,9 +1939,16 @@ impl<'a> Lower<'a> {
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
             lds_first_init: false,
+            native32: false,
             shadow_occlusion: false,
             frame_seconds_at: None,
             native_f16: false,
+            short_norms: false,
+            lone_skips: false,
+            loose_math: false,
+            loose_minmax: false,
+            lone: Map::default(),
+            shared_skips: Set::default(),
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2845,15 +2936,20 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         // Console flow executes the whole-wave instructions directly.
         if !self.console_cf { self.find_sections(); }
+        if self.lone_skips && self.console_cf {
+            self.lone = self.lone_skips(&order);
+        }
         if self.synchronized {
             self.lower_synchronized(&order)?;
         } else if self.predication.is_some() {
             self.lower_predicated(&order)?;
+            self.check_lone_skips()?;
         } else if let Some(vid_val) = self.rect_vertex_id() {
             self.run_rect_by_id(&order, vid_val)?;
         } else {
             self.lower_blocks(&order, self.s.entry)?;
             self.each_lane(|l| l.fill_phis())?;
+            self.check_lone_skips()?;
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;
@@ -2914,6 +3010,8 @@ impl<'a> Lower<'a> {
             predicated: self.predication.is_some(),
             #[cfg(test)]
             synchronized: self.synchronized,
+            #[cfg(test)]
+            lone_skips: self.lone.len(),
             #[cfg(test)]
             uniform_barriers: self.s.m.calls_on_all_paths("dx.op.barrier"),
             #[cfg(test)]
@@ -2997,7 +3095,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: (self.synchronized
+            values: (self.console_cf
                 || self.paired
                 || self.lds_first_init
                 || !self.wave_joins.is_empty()
@@ -4524,21 +4622,7 @@ impl<'a> Lower<'a> {
     /// from its header back to the sources of its back edges) with a per-lane branch out of it,
     /// one whose condition is not uniform (an EXEC or VCC test).
     fn lane_loops(&self) -> &Vec<Set<usize>> {
-        self.lane_loops.get_or_init(|| {
-            let (p, st) = (self.x.p, self.x.st);
-            wide_loops::natural_loops(p, &self.rpo)
-                .into_values()
-                .filter(|body| {
-                    body.iter().any(|&b| match st.exits[b] {
-                        LaneExit::Branch { when, taken, not_taken } => {
-                            (!body.contains(&taken) || !body.contains(&not_taken))
-                                && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
-                        }
-                        _ => false,
-                    })
-                })
-                .collect()
-        })
+        self.lane_loops.get_or_init(|| lane_loops(self.x.p, self.x.st, &self.rpo))
     }
 
     /// Both dwords of the lane mask joined by phi `i` of block `b` (`lo`, its low dword's
@@ -5469,6 +5553,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if self.loose_math {
+            return f;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -5531,6 +5618,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if self.loose_minmax {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
         self.max_min_flushed(max, a, b)
     }
@@ -5795,6 +5885,15 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, hi_any, fh, fl)
     }
 
+    /// Whether 16-bit results round once in the host's own halves ([`Options::native_f16`](super::Options)):
+    /// not where MODE rounds them toward zero, which Metal's halves cannot (#708). Apple's
+    /// conversion from f32 and its half sum, difference and product are nearest even with denormal
+    /// halves kept: every f32 and every pair of halves was checked on an M5 Pro. Only a NaN's
+    /// payload differs from [`Self::narrow16`]'s own.
+    fn native16(&self) -> bool {
+        self.native_f16 && self.mode16 != Some(3)
+    }
+
     /// `f` as an f16 in the low bits, rounded as the program's MODE says at
     /// this point: toward zero where it set that for 16-bit results (the
     /// title does around its 16-bit interpolation), else to nearest even;
@@ -5803,6 +5902,12 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
+        if self.native16() {
+            let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+            let h = self.s.m.cast(self.cur, Cast::FpTrunc, f, f16t);
+            let bits = self.s.m.cast(self.cur, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -5933,6 +6038,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.loose_minmax {
+            return self.loose_med3(a, b, third);
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
@@ -5971,6 +6079,9 @@ impl<'a> Lower<'a> {
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
+        if self.loose_math {
+            return self.loose_trig(x, cosine);
+        }
         let c = self.cur;
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
@@ -6040,7 +6151,7 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let m = self.arith(Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -7251,13 +7362,15 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 let k = self.s.m.f32(factor.to_bits());
                 let r = self.ftz(f);
-                let r = self.s.m.bin(c, Bin::Mul, r, k);
-                let x = self.as_int(r);
-                let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-                let e = self.s.m.bin(c, Bin::And, x, exp);
-                let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
-                let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
+                f = self.arith(Bin::Mul, r, k);
+                if !self.loose_math {
+                    let x = self.as_int(f);
+                    let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+                    let e = self.s.m.bin(c, Bin::And, x, exp);
+                    let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
+                    let x = self.s.m.select(c, tiny, zero, x);
+                    f = self.as_float(x);
+                }
             }
         }
         if v.clamp {
@@ -11096,6 +11209,16 @@ impl<'a> Lower<'a> {
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
+                // Exact for every code, the ends included.
+                Numeric::Unorm if self.short_norms && w <= 16 => self.split_norm(field, w),
+                Numeric::Snorm if self.short_norms && w <= 17 => {
+                    let s = signed(self);
+                    // The lowest value is -1.0 too, as is the one above it.
+                    let floor = self.s.m.i32(((1u32 << (w - 1)) - 1).wrapping_neg());
+                    let below = self.s.m.cmp(c, pred::SLT, s, floor);
+                    let s = self.s.m.select(c, below, floor, s);
+                    self.split_norm(s, w - 1)
+                }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -11177,6 +11300,19 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes `-d <= a <= d`: the
+    /// product by the first bits of `1 / d` is exact, and one multiply-add gives it the rest
+    /// ([`norm_parts`]). Ported from WinMac (sahib453/WinMac, `split_norm` in `lower/buffer.rs`,
+    /// #75 there), and to every width up to 16.
+    fn split_norm(&mut self, a: V, w: u32) -> V {
+        let (hi, lo) = norm_parts(w);
+        let (hi, lo) = (self.s.m.f32(hi.to_bits()), self.s.m.f32(lo.to_bits()));
+        let f = self.s.m.cast(self.cur, Cast::SiToFp, a, self.s.t.f32);
+        let rest = self.s.m.bin(self.cur, Bin::Mul, f, lo);
+        let r = self.fmad(f, hi, rest);
+        self.as_int(r)
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
@@ -12684,10 +12820,10 @@ impl<'a> Lower<'a> {
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
+                    "v_add_f32" => self.arith(Bin::Add, a, bb),
+                    "v_sub_f32" => self.arith(Bin::Sub, a, bb),
+                    "v_subrev_f32" => self.arith(Bin::Sub, bb, a),
+                    "v_mul_f32" => self.arith(Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
@@ -12724,8 +12860,8 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let m = self.arith(Bin::Mul, a, bb);
+                        self.arith(Bin::Add, m, acc)
                     }
                     _ => self.legacy_fma(a, bb, acc),
                 };
@@ -12738,8 +12874,8 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
+                let m = self.arith(Bin::Mul, a, bb);
+                let r = self.arith(Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12761,7 +12897,7 @@ impl<'a> Lower<'a> {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.arith(Bin::SDiv, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -12790,6 +12926,9 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
+                if let Some(r) = self.loose_integer(name, a) {
+                    return int(self, r);
+                }
                 let floor = name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32";
                 let x = a;
                 if floor {
@@ -13760,7 +13899,8 @@ impl<'a> Lower<'a> {
     /// clears and `neg` flips the sign bit, as the console's modifiers do, so NaNs keep their
     /// bits), `dx.op.tertiary.f16` FMad, saturated for `clamp`, and its bits written to the
     /// destination's half. Rounded once, as the console's fused multiply-add is; the f32 path
-    /// rounds the sum to f32 and again to f16.
+    /// rounds the sum to f32 and again to f16. Also `v_add_f16`, `v_sub_f16`, `v_subrev_f16` and
+    /// `v_mul_f16` without `clamp`, which give the f32 path's bits ([`Self::native16`]).
     fn fma16_native(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -13771,8 +13911,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
         let accumulates = matches!(name, "v_fmac_f16" | "v_mac_f16");
-        let mut halves = [None; 3];
-        for (k, half) in halves.iter_mut().enumerate() {
+        let sum = matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16");
+        let mut halves = Vec::new();
+        for k in 0..if sum { 2 } else { 3 } {
             let bits = if k == 2 && accumulates {
                 // The accumulator is the destination's half that is written, as in `valu16_op`.
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -13799,21 +13940,41 @@ impl<'a> Lower<'a> {
                 x
             };
             let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
-            *half = Some(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+            halves.push(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
         }
-        let [Some(a), Some(b), Some(acc)] = halves else {
-            unreachable!()
+        let bits = match (name, &halves[..]) {
+            ("v_add_f16", &[a, b]) => self.bin16_bits(Bin::Add, a, b),
+            ("v_sub_f16", &[a, b]) => self.bin16_bits(Bin::Sub, a, b),
+            ("v_subrev_f16", &[a, b]) => self.bin16_bits(Bin::Sub, b, a),
+            (_, &[a, b]) => self.bin16_bits(Bin::Mul, a, b),
+            (_, &[a, b, acc]) => self.fma16_bits([a, b, acc], v.clamp),
+            _ => unreachable!(),
         };
+        self.write_half(inst, bits, guard)
+    }
+
+    /// One operation on two native halves, the result's bits in the low half of an i32.
+    fn bin16_bits(&mut self, op: Bin, a: V, b: V) -> V {
+        let r = self.arith(op, a, b);
+        let i16t = self.s.m.int(16);
+        let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i16t);
+        self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)
+    }
+
+    /// Fuse three native halves and return the result's bits in the low half of an i32.
+    fn fma16_bits(&mut self, args: [V; 3], clamp: bool) -> V {
+        let c = self.cur;
+        let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
         // Guess (#708): the console's MODE could flush f16 denormals; this keeps them in and out,
         // as RDNA2's default mode does and as the f32 path already did.
-        let mut r = self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc]);
-        if v.clamp {
+        let mut r = self
+            .s
+            .op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &args);
+        if clamp {
             r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
         }
         let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
-        let i32t = self.s.t.i32;
-        let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
-        self.write_half(inst, bits, guard)
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
@@ -13915,6 +14076,12 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if self.native16()
+            && !v.clamp
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            return self.fma16_native(inst, name, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -13927,7 +14094,7 @@ impl<'a> Lower<'a> {
             };
             return float_result(self, r);
         }
-        if self.native_f16 && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") {
+        if self.native16() && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") {
             return self.fma16_native(inst, name, guard);
         }
         if float3.contains(&name) {
@@ -14241,7 +14408,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
-    /// 16-bit operation does, f16 through f32 as in [`Self::valu16`].
+    /// 16-bit operation does, including the native half option for compute FMAs.
     fn packed16(&mut self, inst: &Inst, op: &str, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -14263,8 +14430,17 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        // Native FMad rounds once to nearest even. Keep narrow16 for other
+        // modes and where control flow leaves the mode unknown (#1103).
+        let native_fma = self.native_f16
+            && self.mode16 == Some(0)
+            && self.x.native.stage == HwStage::Cs
+            && matches!(op, "fma_f16" | "fmac_f16");
+        let native = native_fma
+            || self.native16() && !v.clamp && matches!(op, "add_f16" | "mul_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
+            let neg = if high { v.neg_hi } else { v.neg };
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = if op == "fmac_f16" {
@@ -14272,11 +14448,19 @@ impl<'a> Lower<'a> {
                 } else {
                     self.packed_src(inst, k, high, float)?
                 };
-                if float {
+                if native {
+                    let mut bits = h;
+                    if neg >> k & 1 != 0 {
+                        let sign = self.s.m.i32(0x8000);
+                        bits = self.s.m.bin(c, Bin::Xor, bits, sign);
+                    }
+                    let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+                    let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+                    xs.push(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+                } else if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-                    let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
                         f = self.s.m.bin(c, Bin::Sub, z, f);
@@ -14286,7 +14470,12 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native_fma {
+                self.fma16_bits([xs[0], xs[1], xs[2]], v.clamp)
+            } else if native {
+                let op = if op == "add_f16" { Bin::Add } else { Bin::Mul };
+                self.bin16_bits(op, xs[0], xs[1])
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -22307,7 +22496,7 @@ impl<'a> Lower<'a> {
                 && self.x.wave32_host
                 && !self.x.st.lockstep
                 && self.x.native.stage == HwStage::Cs
-                && !self.x.native.wave64
+                && (!self.x.native.wave64 || self.native32)
                 && !PER_LANE_SCALAR_JOINS.get()
                 && phi.args.iter().all(|a| {
                     !self.x.st.masks.contains_key(a) && !self.x.st.highs.contains_key(a)

@@ -1,5 +1,6 @@
-//! `BAREMETAL_SHADER_OPT`: exact translator speed-ups, off by default (an experiment and a
-//! translation switch, so part of the shader cache key). A bitmask, decimal or `0x` hex:
+//! `BAREMETAL_SHADER_OPT`: translator speed-ups, off by default (an experiment and a translation
+//! switch, so part of the shader cache key), exact but for the three loose ones. A bitmask, decimal
+//! or `0x` hex:
 //!
 //! - **64, wide loads** (64bitMango `759c4d6b`, carried by the Halfwave fork line,
 //!   0xjohnnydev/VIctory-macOS-halfwave50, GPL-3.0): the dwords of one console load
@@ -20,10 +21,31 @@
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //! - **1024, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
+//!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
+//! - **524288, shorter legacy multiply** (#745): `v_mul_legacy_f32` as one multiply-add with +0, or
+//!   that and one select, where its operands are proven not to need more (`bitcode/legacy_mul.rs`).
+//! - **1048576, shorter normalized formats** (WinMac, sahib453/WinMac #75): a typed load's UNORM or
+//!   SNORM code of up to 16 bits becomes the nearest float with a product and a multiply-add
+//!   instead of an integer division and its rounding ([`Lower::split_norm`]).
+//! - **2097152, lanes skip alone** (#745): a branch that jumps over code no lane of the console
+//!   wave needs is decided by each lane's own bit, without the ballots and group barriers that ask
+//!   both halves of the wave, where that code does nothing for a lane that is off
+//!   (`lone_skip.rs`).
+//! - **4194304, loose legacy multiply** (#745, after WinMac, sahib453/WinMac): `v_mul_legacy_f32`
+//!   as the plain product wherever the program makes no infinity or NaN for it itself
+//!   (`bitcode/legacy_mul.rs`).
+//! - **8388608, loose maths** (#745, WinMac): fused products and sums, approximate reciprocals, no
+//!   flush of denormals (`fast_math.rs`).
+//! - **16777216, loose minimum and maximum** (#745, WinMac): the host's own, which of two zeros may
+//!   give either (`fast_math.rs`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576 and
+//! 2097152 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change shading a
+//! little, and leave alone the programs that place a vertex or write depth. Other bits mean nothing
+//! yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -36,6 +58,19 @@ pub(super) const WIDE_LOADS: u32 = 64;
 pub(super) const QUAD_SWAP: u32 = 128;
 /// The bit of one wave in lockstep first.
 pub(super) const LOCKSTEP_FIRST: u32 = 512;
+/// The bit of the 32-lane waves of proven wave64 compute (`native32.rs`).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
+/// The bit of the shorter legacy multiplies (`bitcode/legacy_mul.rs`).
+pub(super) const LEGACY_MUL: u32 = 524288;
+/// The bit of the shorter normalized formats (`Lower::split_norm`).
+pub(super) const SHORT_NORMS: u32 = 1048576;
+/// The bit of the branches each lane decides alone (`lone_skip.rs`).
+pub(super) const LONE_SKIPS: u32 = 2097152;
+/// The bits of the inexact multiply (`bitcode/legacy_mul.rs`), maths, and minimum and maximum
+/// (`fast_math.rs`).
+pub(super) const LOOSE_LEGACY_MUL: u32 = 4194304;
+pub(super) const LOOSE_MATH: u32 = 8388608;
+pub(super) const LOOSE_MINMAX: u32 = 16777216;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute
