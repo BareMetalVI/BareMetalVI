@@ -77,8 +77,11 @@ metrics! {
     SyncNamedOfflockChanged => ("sync_named_offlock_changed", Count),
     // Submissions scanned again under the lock: a heap slot or an index word changed.
     SyncNamedOfflockMoved => ("sync_named_offlock_moved", Count),
-    // `verify`: mismatches that a buffer written between the recheck and the locked scan explains.
+    // `verify`: mismatches the early scan finds when run again: written between the recheck and
+    // the locked scan.
     SyncNamedOfflockRaced => ("sync_named_offlock_raced", Count),
+    // `verify`: submissions where the locked scan itself missed an index written while it ran.
+    SyncNamedOfflockLockedRaced => ("sync_named_offlock_locked_raced", Count),
     SyncNamedOfflockHits => ("sync_named_offlock_hits", Count),
     SyncNamedOfflockStale => ("sync_named_offlock_stale", Count),
     SyncNamedOfflockMismatch => ("sync_named_offlock_mismatch", Count),
