@@ -36,6 +36,16 @@ pub(crate) fn arg_plan_mismatch(name: &str, planned: usize, reference: usize) {
     }
 }
 
+/// `BAREMETAL_SMALL_CUTS=verify`: `what` went wrong for heap entry `index`.
+pub(crate) fn small_cuts_mismatch(what: &str, index: usize) {
+    #[cfg(target_os = "macos")]
+    frame_time::count(Metric::SmallCutsMismatch, 1);
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(what, index, "BAREMETAL_SMALL_CUTS=verify: disagreed with the reference");
+    }
+}
+
 /// `BAREMETAL_TWIN_FAST`: a fast twin pass over `cmds` commands.
 pub(crate) fn twin_fast_pass(cmds: usize) {
     #[cfg(target_os = "macos")]

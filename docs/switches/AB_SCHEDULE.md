@@ -21,6 +21,7 @@ scan reads is kept from the start, also while a phase has it off. So must
 while a phase waits on the shared ones. The last three must also be set at launch, to
 their scale: in a schedule `1` is that scale and `0` the title's own. People and
 vehicles come and go slowly, so give those two long phases.
+`BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

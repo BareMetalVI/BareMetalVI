@@ -21,10 +21,11 @@ pub(super) enum Switch {
     DrawDistance,
     CrowdDensity,
     TrafficDensity,
+    SmallCuts,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 11] = [
+    const ALL: [(Self, switches::Switch); 12] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -36,6 +37,7 @@ impl Switch {
         (Self::DrawDistance, switches::DRAW_DISTANCE),
         (Self::CrowdDensity, switches::CROWD_DENSITY),
         (Self::TrafficDensity, switches::TRAFFIC_DENSITY),
+        (Self::SmallCuts, switches::SMALL_CUTS),
     ];
 
     /// The switch whose full name is `name`.

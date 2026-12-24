@@ -386,6 +386,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
     direct_pool_mru: RefCell<direct_vsharp::DirectPoolMru>,
+    /// The stamps a table scan collects, empty between scans: kept so that no table grows its own.
+    direct_stamps: RefCell<Vec<(usize, MirrorStamp)>>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -408,6 +410,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     args_memo: RefCell<ArgsMemo<B>>,
     args_memo_on: bool,
     arg_plan: super::command_verify::PrepMode,
+    small_cuts: super::command_verify::PrepMode,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
@@ -1096,6 +1099,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
+            direct_stamps: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -1115,6 +1119,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
             arg_plan: super::command_verify::PrepMode::read(&baremetal_core::switches::ARG_PLAN),
+            small_cuts: super::command_verify::PrepMode::read(&baremetal_core::switches::SMALL_CUTS),
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::detailed(),
             memory,
@@ -2334,8 +2339,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: CacheMap<(u64, u64), Option<u64>> = CacheMap::default();
         let mut visited = 0u64;
+        let cuts = super::ab::Switch::SmallCuts.enabled(self.small_cuts != PrepMode::Off);
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
+            views.skip_quiet(cuts);
             let mirrored = heap.mirrored.borrow();
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
@@ -2348,7 +2355,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 (direct || now != was).then_some((index, addr, len, was, now))
             };
             let moved: Vec<_> = match &changed {
-                Some(c) => views.near_overlapping(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+                Some(c) => {
+                    let near = views.near_overlapping(c);
+                    if self.small_cuts == PrepMode::Verify {
+                        views.missed(c, &near).for_each(|i| super::fast_trace::small_cuts_mismatch("a view over changed pages", i));
+                    }
+                    near.into_iter().filter_map(|i| check(i, views.get(&i)?)).collect()
+                }
                 None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
             };
             drop((views, mirrored));
@@ -3569,7 +3582,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 guest_state.sync_promoted_memory(memory);
             }
-            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
             let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
             stale.clear();
             let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
@@ -4096,7 +4109,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         guest_state.sync_promoted_memory(dependencies.memory);
         let mut batch_ready = FAST != 1;
         let mut direct_batch = (FAST != 1)
-            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
+            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c)))
             .flatten();
         let mut views = None;
         let mut stamps = mirrored.cursor();
@@ -4154,7 +4167,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let tail_ptr = (tile_base + i as u64 * 32 + 16) as *const u8;
                     if FAST == 1 && !batch_ready {
                         batch_ready = true;
-                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
                     }
                     if let Some(b) = direct_batch.as_mut() {
                         let Some((c, tail)) = b.claim_tile_slot(

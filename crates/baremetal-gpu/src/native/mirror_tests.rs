@@ -1752,6 +1752,12 @@ fn a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans() {
 /// view outside it (cutting a longer mapping does, and only the full walk sees that: by design).
 #[test]
 fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
+    for cuts in [PrepMode::Off, PrepMode::On, PrepMode::Verify] {
+        follow_and_walk(cuts);
+    }
+}
+
+fn follow_and_walk(cuts: PrepMode) {
     const PAGE: usize = 65536;
     const PAGES: usize = 1024;
     const VA: usize = 0x7_4000_0000;
@@ -1764,7 +1770,8 @@ fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
         seed ^= seed << 17;
         seed
     };
-    let h = NativeHost::new(Recording::default());
+    let mut h = NativeHost::new(Recording::default());
+    h.small_cuts = cuts;
     for k in 0..PAGES {
         h.memory.mapped(VA + k * PAGE, PAGE, &pool, k * PAGE);
     }

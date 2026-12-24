@@ -67,14 +67,16 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
 
 impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     #[inline]
-    pub(super) fn new(heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+    pub(super) fn new(host: &NativeHost<B>, heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+        let stamps = host.direct_stamps.take();
+        debug_assert!(stamps.is_empty(), "a scan left its stamps behind");
         Self {
             slots_ptr,
             slot_count,
             pairs_ready: false,
             addresses: heap.addresses.borrow(),
             strides: heap.strides.borrow(),
-            stamps: Vec::new(),
+            stamps,
             release: Vec::new(),
             cleanup: Vec::new(),
             pending_clear: Vec::new(),
@@ -178,13 +180,21 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         Some(guest_state.claim_verified_slot_parts(index, head, tail, host.guest_mode))
     }
 
-    pub(super) fn finish(self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
+    pub(super) fn finish(mut self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
         drop((self.addresses, self.strides));
         if !self.stamps.is_empty() {
             #[cfg(target_os = "macos")]
             baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::MirrorDirect, self.stamps.len() as u64);
             let mut mirrored = heap.mirrored.borrow_mut();
-            for (index, stamp) in self.stamps { mirrored.insert(index, stamp); }
+            for (index, stamp) in self.stamps.drain(..) { mirrored.insert(index, stamp); }
+        }
+        // A heap filled at once while loading must not leave its list behind (80 bytes a stamp).
+        if self.stamps.capacity() <= 1 << 16
+            && super::super::ab::Switch::SmallCuts.enabled(host.small_cuts != PrepMode::Off)
+        {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::maximum(baremetal_metal::frame_time::Metric::StampsKept, self.stamps.capacity() as u64);
+            host.direct_stamps.replace(self.stamps);
         }
         if !self.pending_clear.is_empty() {
             let mut pending = heap.pending_mirror.borrow_mut();
@@ -725,6 +735,35 @@ mod tests {
             [0x9999, 0, 1],
             "unchanged direct_pool stamp skips rewrite"
         );
+    }
+
+    /// `BAREMETAL_SMALL_CUTS`: scans that share one stamp list leave the same stamps and slots as scans with
+    /// a list each, and hand the list on empty.
+    #[test]
+    fn scans_sharing_a_stamp_list_leave_what_scans_with_their_own_do() {
+        let scans = |cuts: PrepMode| {
+            let mut records = [[0u32; 8]; 16];
+            let (mut host, heap) = setup_direct_host(&mut records);
+            host.small_cuts = cuts;
+            let mut left = Vec::new();
+            for (scan, slots) in [(0, 16), (1, 5), (2, 16), (3, 1)] {
+                for i in 0..slots {
+                    let at = 0x7000_0000 + (scan * 16 + i) * 256;
+                    write_guest_slot(&mut records[i as usize], u32::MAX, (scan * 16 + i) as u32, cbv_vsharp(at, 256));
+                }
+                let binding = Binding { table_entries: vec![(0, 16)], ..Binding::default() };
+                host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+                assert!(host.direct_stamps.borrow().is_empty());
+                assert_eq!(host.direct_stamps.borrow().capacity() > 0, cuts != PrepMode::Off);
+                let stamps: Vec<_> = (0..16).map(|i| heap.mirrored.borrow().get(&i).cloned()).collect();
+                assert!(stamps.iter().all(|s| s.as_ref().is_some_and(|s| s.direct_pool.is_some())));
+                // Not the null views behind the heap: their buffer lies elsewhere in each host.
+                left.push((stamps, heap.heap.slots[..16].to_vec()));
+                assert!(left.len() == 1 || left[left.len() - 2] != left[left.len() - 1], "scan {scan} read no slot again");
+            }
+            left
+        };
+        assert_eq!(scans(PrepMode::Off), scans(PrepMode::On));
     }
 
     #[test]
