@@ -69,6 +69,8 @@ metrics! {
     SyncBudget => ("sync_budget", Ms),
     SyncNamed => ("sync_named", Ms),
     SyncNamedOfflockScan => ("sync_named_offlock_scan", Ms),
+    // The submit thread waiting for a scan that had begun.
+    SyncNamedOfflockWait => ("sync_named_offlock_wait", Ms),
     SyncNamedOfflockHits => ("sync_named_offlock_hits", Count),
     SyncNamedOfflockStale => ("sync_named_offlock_stale", Count),
     SyncNamedOfflockMismatch => ("sync_named_offlock_mismatch", Count),
@@ -134,7 +136,11 @@ metrics! {
     PaceFrameWaits => ("pace_frame_waits", Count),
     PaceSubmit => ("pace_submit", Ms),
     PaceSubmitWaits => ("pace_submit_waits", Count),
+    // The submit thread with no job to run.
+    SubmitIdle => ("submit_idle", Ms),
     SubmitEnqueue => ("submit_enqueue", Ms),
+    // Of it, on the title thread that presents: the others' waits overlap.
+    SubmitEnqueuePresenter => ("submit_enqueue_presenter", Ms),
     DrainDeferred => ("drain_deferred", Ms),
     DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),

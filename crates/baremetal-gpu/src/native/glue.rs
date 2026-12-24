@@ -14,7 +14,7 @@ use super::fence_access;
 use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
-use super::textures::bake::named_offlock::{self, Prepared};
+use super::textures::bake::named_offlock::{self, Early, Prepared, Taken};
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -1552,7 +1552,9 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 enum Job {
     /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
     /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
-    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)>, names: Option<Box<Prepared>> },
+    ///
+    /// `Err` with `BAREMETAL_SYNC_NAMED_OFFLOCK`: shared with the thread that scans them early.
+    Submit { queue: usize, lists: Result<Taken, Arc<Early>> },
     /// The list was reset or released: its kept recording goes.
     ForgetList(usize),
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
@@ -1627,7 +1629,10 @@ impl<J: Send + 'static> Fifo<J> {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                for job in rx {
+                loop {
+                    let idle = Timer::new(Metric::SubmitIdle);
+                    let Ok(job) = rx.recv() else { break };
+                    drop(idle);
                     run(job);
                     queued.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -1655,6 +1660,51 @@ const SUBMIT_QUEUE: usize = 48;
 
 static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
 
+/// `BAREMETAL_SUBMIT_LOOKAHEAD=frame`: a present waits until the one before it has run, and nothing
+/// else does, as WinMac bounds its queue (`present` in its `metal/queue.rs`, GPL-3.0).
+fn lookahead_frame() -> bool {
+    static FRAME: OnceLock<bool> = OnceLock::new();
+    *FRAME.get_or_init(|| baremetal_core::switches::SUBMIT_LOOKAHEAD.value() == "frame")
+}
+
+/// Whether a present is queued and has not run.
+struct PendingPresent(Mutex<bool>, std::sync::Condvar);
+
+static PENDING_PRESENT: PendingPresent = PendingPresent(Mutex::new(false), std::sync::Condvar::new());
+
+impl PendingPresent {
+    fn queue(&self) {
+        let pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *self.1.wait_while(pending, |p| *p).unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    fn done(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.1.notify_one();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_present_waits_for_the_one_before_it() {
+    static PENDING: PendingPresent = PendingPresent(Mutex::new(false), std::sync::Condvar::new());
+    PENDING.queue();
+    let (tx, queued) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        PENDING.queue();
+        tx.send(()).unwrap();
+    });
+    assert!(queued.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+    PENDING.done();
+    queued.recv().unwrap();
+    assert!(*PENDING.0.lock().unwrap());
+}
+
+thread_local! {
+    /// Set on the title thread that presents.
+    static PRESENTS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn submit_worker() -> Option<&'static Fifo<Queued>> {
     if !production() {
         return None;
@@ -1664,10 +1714,9 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             if !cfg!(test) && !baremetal_core::switches::SUBMIT_THREAD.on() {
                 return None;
             }
-            let early_names = named_offlock::offlock_mode() != named_offlock::Mode::Off;
-            // With the scan thread in front, the two queues share the one lookahead.
-            let capacity = if early_names { SUBMIT_QUEUE / 2 } else { SUBMIT_QUEUE };
-            let submit = Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
+            // shortcut: 1024 jobs, a stop for a load that never presents; raise it if a frame has more.
+            let capacity = if lookahead_frame() { 1024 } else { SUBMIT_QUEUE };
+            Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 let _busy = Timer::new(Metric::SubmitBusy);
                 let kind = job.kind();
@@ -1677,38 +1726,19 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
-            })?;
-            if early_names { scan_worker(submit) } else { Some(submit) }
+            })
         })
         .as_ref()
 }
 
-/// `BAREMETAL_SYNC_NAMED_OFFLOCK`: the thread in front of `submit`. Every job goes through it in
-/// order; a submission leaves with the scan of its lists done.
-fn scan_worker(submit: Fifo<Queued>) -> Option<Fifo<Queued>> {
-    Fifo::spawn("baremetal scan", SUBMIT_QUEUE / 2, move |Queued(mut job)| {
-        if let Job::Submit { lists, names, .. } = &mut job {
-            // A list executed again is kept by the submit thread: the locked scan reads it.
-            let fresh: Option<Vec<&MetalList>> = lists.iter().map(|(_, l)| l.as_ref()).collect();
-            // As on the submit thread: a dead thread would hang the title in a fence wait.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fresh.and_then(|l| Prepared::prepare(&Lists::Owned(&l))))) {
-                Ok(found) => *names = found.map(Box::new),
-                Err(_) => {
-                    tracing::error!("the scan thread panicked: aborting");
-                    std::process::abort();
-                }
-            }
-        }
-        if let Err(Queued(job)) = submit.push(Queued(job)) {
-            run_job(job);
-        }
-    })
-}
-
 fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
+    let presenter = PRESENTS_HERE.get().then(|| Timer::new(Metric::SubmitEnqueuePresenter));
+    if lookahead_frame() && matches!(job, Job::Present { .. }) {
+        PENDING_PRESENT.queue();
+    }
     let pushed = w.push(Queued(job));
-    drop(timer);
+    drop((presenter, timer));
     // The thread is gone: run it here.
     if let Err(Queued(job)) = pushed {
         run_job(job);
@@ -1733,11 +1763,12 @@ fn flush(w: &Fifo<Queued>) {
 
 fn run_job(job: Job) {
     match job {
-        Job::Submit { queue, lists, names } => KEPT.with_borrow_mut(|kept| {
+        Job::Submit { queue, lists } => KEPT.with_borrow_mut(|kept| {
+            let (lists, names) = lists.map_or_else(|early| early.take(), |lists| (lists, None));
             let (keys, replaced) = kept.store(lists);
             replaced.into_iter().for_each(super::list_local::retire_list);
             let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
-            submit_now(queue as This, &Lists::Owned(&recordings), names.map(|n| *n));
+            submit_now(queue as This, &Lists::Owned(&recordings), names);
         }),
         Job::ForgetList(list) => {
             if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
@@ -1766,6 +1797,7 @@ fn run_job(job: Job) {
         }
         Job::Present { queue, keys } => {
             present_now(queue, &keys);
+            PENDING_PRESENT.done();
         }
         Job::Flush(done) => {
             let _ = done.send(());
@@ -1847,7 +1879,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // Move completed draw/clear marks to `PENDING_DREW` without acquiring `TITLE`; the submit
         // worker drains them before sync/probes so `submit` never blocks the title thread.
         defer_drew();
-        enqueue(w, Job::Submit { queue: queue as usize, lists: taken, names: None });
+        let lists = if named_offlock::offlock_mode() == named_offlock::Mode::Off { Ok(taken) } else { Err(Early::start(taken)) };
+        enqueue(w, Job::Submit { queue: queue as usize, lists });
         return;
     }
     submit_now(queue, &Lists::Live(lists), None);
@@ -3708,6 +3741,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     super::exposure::presented();
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
+    PRESENTS_HERE.set(true);
     send(Job::Present { queue: queue as usize, keys });
     drop(present);
     super::textures::maybe_log_watch_trace(false);

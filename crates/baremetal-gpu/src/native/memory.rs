@@ -1529,7 +1529,7 @@ impl PoolTlb {
 ///
 /// # Safety
 /// `src..src + out.len()` must be mapped and readable for the whole call.
-unsafe fn copy_volatile(mut src: *const u8, mut out: &mut [u8]) {
+pub(super) unsafe fn copy_volatile(mut src: *const u8, mut out: &mut [u8]) {
     if (src as usize) & 15 == 0 && out.len() >= 64 {
         let (blocks, rest) = out.as_chunks_mut::<64>();
         let mut p = src.cast::<u128>();

@@ -1626,11 +1626,11 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
 
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
-pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists, prepared: Option<named_offlock::Prepared>) {
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists, mut prepared: Option<named_offlock::Prepared>) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
-    let found = prepared.and_then(|p| p.found(t));
+    let found = prepared.as_mut().and_then(|p| p.found(t));
     if named_offlock::offlock_mode() != named_offlock::Mode::Off {
         use baremetal_metal::frame_time::{Metric, count};
         count(if found.is_some() { Metric::SyncNamedOfflockHits } else { Metric::SyncNamedOfflockStale }, 1);
@@ -1816,7 +1816,12 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
         Some(found) if verify => {
             let mut early = HeapDrawScan::new_fast(t.host.memory(), fast_mode == FastMode::On);
             early.absorb(t, &found);
-            named_offlock::count_missed("indices", named_offlock::missed(&early.found_sorted_by_work(), &scan.found_sorted_by_work()));
+            let (early, locked) = (early.found_sorted_by_work(), scan.found_sorted_by_work());
+            let missed = named_offlock::missed(&early, &locked).count();
+            named_offlock::count_missed("indices", missed);
+            if let Some(p) = prepared.filter(|_| missed != 0) {
+                p.explain(t, lists, &early, &locked);
+            }
         }
         Some(found) => scan.absorb(t, &found),
         None => {}

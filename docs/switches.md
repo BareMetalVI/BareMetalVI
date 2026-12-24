@@ -235,6 +235,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SKIP_DRAWS` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored |
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
+| `BAREMETAL_SUBMIT_LOOKAHEAD` | enum | off | value | experimental | frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07) |
 | `BAREMETAL_SUBMIT_THREAD` | bool | on | unless 0 | kill switch | Runs submissions, queue signals and waits, and presents on a "baremetal submit" thread behind a bounded queue (macOS) |
 | `BAREMETAL_SPAN_PRUNE` | bool | on | unless 0 | kill switch | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
@@ -436,8 +437,11 @@ Start with the file absent. When the scene is ready, atomically rename a file
 containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
-Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`, and
-`BAREMETAL_TEXTURE_HELPERS`. Started helpers wait idle while off.
+Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
+`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, and
+`BAREMETAL_SYNC_NAMED_OFFLOCK`. Started helpers wait idle while off.
+`BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
+scan reads is kept from the start, also while a phase has it off.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

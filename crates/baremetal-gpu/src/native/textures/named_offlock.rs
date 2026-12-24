@@ -1,6 +1,7 @@
-//! The scan of a submission's lists for the textures they name, run on its own thread before the
-//! submit thread takes the job (`BAREMETAL_SYNC_NAMED_OFFLOCK`). `TITLE` is not held, so what the
-//! scan learnt of the registered resources is checked again under it ([`Prepared::current`]).
+//! The scan of a submission's lists for the textures they name, run on its own thread while the
+//! submit thread is busy with earlier jobs (`BAREMETAL_SYNC_NAMED_OFFLOCK`; [`Early`]). `TITLE` is
+//! not held, so what the scan learnt of the registered resources is checked again under it
+//! ([`Prepared::current`]).
 use super::super::switch::{
     self, BAKE_SOURCES, TABLE_TEXTURE_INDICES, TABLE_TEXTURE_INDICES_FROM_VIEWS,
 };
@@ -8,15 +9,25 @@ pub(in crate::native) use super::FastMode as Mode;
 use super::*;
 use crate::native::{
     descriptors,
-    glue::{self, Lists, MetalTitle},
+    glue::{self, Lists, MetalList, MetalTitle},
     list::HeapMeta,
     list_local,
-    memory::NamedBuffers,
+    memory::{NamedBuffers, copy_volatile},
 };
 use baremetal_backend::guest_descriptor as guest;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
+/// The mode for the next submission: the launch's, unless an A/B phase has it off.
 pub(in crate::native) fn offlock_mode() -> Mode {
+    let launch = offlock_launch();
+    if crate::native::ab::Switch::SyncNamedOfflock.enabled(launch != Mode::Off) {
+        launch
+    } else {
+        Mode::Off
+    }
+}
+/// The mode the run started with: with it off the buffer registry is not kept.
+pub(in crate::native) fn offlock_launch() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         match baremetal_core::switches::SYNC_NAMED_OFFLOCK
@@ -28,6 +39,60 @@ pub(in crate::native) fn offlock_mode() -> Mode {
             _ => Mode::Off,
         }
     })
+}
+/// A submission's recordings by list, `None` for a list executed again without `Reset`.
+pub(in crate::native) type Taken = Vec<(usize, Option<MetalList>)>;
+
+/// A queued submission's recordings, scanned by whoever gets to them first: the scan thread off
+/// the lock, or else the submit thread as without the switch. The submit thread waits only for a
+/// scan that has begun.
+pub(in crate::native) struct Early(Mutex<(Taken, Option<Prepared>)>);
+// SAFETY: the recordings' `Rc`s are only read here, under the mutex, and leave by value in
+// `take`: none is cloned or dropped off the thread that runs the job.
+unsafe impl Send for Early {}
+// SAFETY: as above; the mutex gives one thread at a time the contents.
+unsafe impl Sync for Early {}
+
+impl Early {
+    /// Hands `lists` to the scan thread.
+    pub(in crate::native) fn start(lists: Taken) -> Arc<Self> {
+        static SCAN: OnceLock<mpsc::Sender<Arc<Early>>> = OnceLock::new();
+        let scan = SCAN.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Arc<Early>>();
+            std::thread::Builder::new()
+                .name("baremetal scan".into())
+                .spawn(move || {
+                    for early in rx {
+                        // As on the submit thread: a panic would leave the title in a fence wait.
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| early.scan()))
+                            .is_err()
+                        {
+                            tracing::error!("the scan thread panicked: aborting");
+                            std::process::abort();
+                        }
+                    }
+                })
+                .expect("the scan thread");
+            tx
+        });
+        let early = Arc::new(Self(Mutex::new((lists, None))));
+        // Bounded by the submit queue, which the title waits for with this submission in hand.
+        let _ = scan.send(early.clone());
+        early
+    }
+    fn scan(&self) {
+        let (lists, names) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // A list executed again is kept by the submit thread: the locked scan reads it.
+        let fresh: Option<Vec<&MetalList>> = lists.iter().map(|(_, l)| l.as_ref()).collect();
+        // None left: the submit thread was here first.
+        if let Some(fresh) = fresh.filter(|l| !l.is_empty()) {
+            *names = Prepared::prepare(&Lists::Owned(&fresh));
+        }
+    }
+    pub(in crate::native) fn take(&self) -> (Taken, Option<Prepared>) {
+        let _wait = ft::Timer::new(Metric::SyncNamedOfflockWait);
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 pub(in crate::native) enum Param<'a> {
     View(u64),
@@ -95,11 +160,11 @@ fn decode_slot(
         (addr, size.min(u64::from(u32::MAX)) as u32, cbv)
     });
     if is_direct_guest(&record) {
+        // As `read_direct_guest_buf` takes it.
         let raw = match crate::descriptor::direct_guest_view(data) {
-            Some(View::Constant(addr, size))
-                if !crate::descriptor::is_direct_guest_uav_record(&record) =>
-            {
-                Some((addr, size, cbv))
+            Some(View::DirectBuffer(v, false)) => {
+                let (addr, size, _) = guest::vsharp_range(v);
+                (addr != 0 && size != 0).then_some((addr, size as u32, cbv))
             }
             _ => None,
         };
@@ -145,6 +210,8 @@ pub(in crate::native) struct Prepared {
     batches: [Vec<Batch>; 2],
     guest_heaps: HashMap<usize, (Arc<HeapMeta>, bool)>,
     resources: Seen,
+    /// The index words read, by address: what [`Self::explain`] reads again.
+    words: HashMap<u64, Option<[u8; 4]>>,
 }
 impl Prepared {
     pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<Self> {
@@ -175,40 +242,43 @@ impl Prepared {
             && guest
             && std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0")
             && std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0");
-        let mut table =
-            |slots: &mut HashMap<_, _>, h: &Arc<HeapMeta>, range: std::ops::Range<usize>| {
-                let id = Arc::as_ptr(h) as usize;
-                if range.clone().all(|i| slots.contains_key(&(id, i))) {
-                    return true;
-                }
-                bytes.resize(range.len() * 32, 0);
-                let addr = h.start + range.start as u64 * h.step;
-                // The legacy names pass can retry individual table spans after a failed merged read.
-                if !crate::native::safe_read(addr as *const u8, &mut bytes) {
-                    return false;
-                }
-                let guest = guest
-                    && out
-                        .guest_heaps
-                        .entry(id)
-                        .or_insert_with(|| {
-                            (h.clone(), crate::native::readable(h.start, h.end - h.start))
-                        })
-                        .1;
-                let mut views = None;
-                for (i, data) in range.zip(bytes.as_chunks::<32>().0) {
-                    slots.entry((id, i)).or_insert_with(|| {
-                        decode_slot(
-                            data,
-                            &memory.named_buffers,
-                            &mut out.resources,
-                            guest,
-                            &mut views,
-                        )
-                    });
-                }
-                true
-            };
+        let mut table = |slots: &mut HashMap<_, _>,
+                         h: &Arc<HeapMeta>,
+                         range: std::ops::Range<usize>| {
+            let id = Arc::as_ptr(h) as usize;
+            if range.clone().all(|i| slots.contains_key(&(id, i))) {
+                return true;
+            }
+            bytes.resize(range.len() * 32, 0);
+            let addr = h.start + range.start as u64 * h.step;
+            let readable = out
+                .guest_heaps
+                .entry(id)
+                .or_insert_with(|| (h.clone(), crate::native::readable(h.start, h.end - h.start)))
+                .1;
+            if readable && range.end <= h.count {
+                // SAFETY: the heap is mapped, and the title keeps one that a submission yet to
+                // run names. The locked scan reads it in place too.
+                unsafe { copy_volatile(addr as *const u8, &mut bytes) };
+            // The legacy names pass can retry individual table spans after a failed merged read.
+            } else if !crate::native::safe_read(addr as *const u8, &mut bytes) {
+                return false;
+            }
+            let guest = guest && readable;
+            let mut views = None;
+            for (i, data) in range.zip(bytes.as_chunks::<32>().0) {
+                slots.entry((id, i)).or_insert_with(|| {
+                    decode_slot(
+                        data,
+                        &memory.named_buffers,
+                        &mut out.resources,
+                        guest,
+                        &mut views,
+                    )
+                });
+            }
+            true
+        };
         let (mut buf, mut ignored, mut seen, mut tables) = (
             Vec::new(),
             (Vec::new(), Vec::new()),
@@ -380,6 +450,7 @@ impl Prepared {
                 }
             }
         });
+        out.words = words;
         complete.then_some(out)
     }
     /// Whether the resources and heaps are still what the scan took them for: a resource made
@@ -414,7 +485,7 @@ impl Prepared {
         names
     }
     pub(in crate::native) fn found(
-        self,
+        &mut self,
         title: &MetalTitle,
     ) -> Option<HeapFound<baremetal_metal::metal::Metal>> {
         if !self.current(title)
@@ -423,7 +494,7 @@ impl Prepared {
         {
             return None;
         }
-        self.batches
+        std::mem::take(&mut self.batches)
             .into_iter()
             .zip([Work::Draws, Work::Dispatches])
             .flat_map(|(batches, work)| {
@@ -441,6 +512,46 @@ impl Prepared {
                     })
             })
             .collect()
+    }
+    /// `verify`, for the first misses: whether the same scan misses them under the lock too (the
+    /// scans differ) or finds them there (title memory changed in between), and an index word that
+    /// changed.
+    pub(in crate::native) fn explain(
+        &self,
+        title: &MetalTitle,
+        lists: &Lists<'_>,
+        early: &Sorted,
+        locked: &Sorted,
+    ) {
+        static LEFT: AtomicU64 = AtomicU64::new(32);
+        if LEFT
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_err()
+        {
+            return;
+        }
+        let Some(mut again) = Self::prepare(lists) else {
+            return;
+        };
+        let missed_by_rescan = again.found(title).map(|found| {
+            let mut scan = HeapDrawScan::new_fast(title.host.memory(), true);
+            scan.absorb(title, &found);
+            missed(&scan.found_sorted_by_work(), locked).count()
+        });
+        let mut changed = self
+            .words
+            .iter()
+            .filter_map(|(at, was)| Some((at, was, again.words.get(at)?)))
+            .filter(|(_, was, now)| was != now);
+        let first = changed.next();
+        let words = usize::from(first.is_some()) + changed.count();
+        tracing::warn!(
+            missed = ?missed(early, locked).take(4).collect::<Vec<_>>(),
+            ?missed_by_rescan,
+            words_changed = words,
+            first_word = ?first,
+            "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: missed (dispatch, heap, index)"
+        );
     }
 }
 
@@ -470,16 +581,20 @@ pub(in crate::native) fn count_missed(kind: &'static str, missed: usize) {
     }
 }
 
-/// How many indices of `locked` are not in `early`; both as `found_sorted_by_work` gives them.
-pub(in crate::native) fn missed(
-    early: &[Vec<(u64, Vec<usize>)>; 2],
-    locked: &[Vec<(u64, Vec<usize>)>; 2],
-) -> usize {
+/// What `found_sorted_by_work` gives: each heap's indices, for draws and for dispatches.
+type Sorted = [Vec<(u64, Vec<usize>)>; 2];
+
+/// The indices of `locked` that are not in `early`: whether a dispatch's, the heap, the index.
+pub(in crate::native) fn missed<'a>(
+    early: &'a Sorted,
+    locked: &'a Sorted,
+) -> impl Iterator<Item = (bool, u64, usize)> + 'a {
     locked
         .iter()
         .zip(early)
-        .flat_map(|(l, e)| {
-            l.iter().map(move |(heap, indices)| {
+        .zip([false, true])
+        .flat_map(|((l, e), dispatch)| {
+            l.iter().flat_map(move |(heap, indices)| {
                 let have = e
                     .iter()
                     .find(|(h, _)| h == heap)
@@ -487,10 +602,9 @@ pub(in crate::native) fn missed(
                 indices
                     .iter()
                     .filter(|i| have.binary_search(i).is_err())
-                    .count()
+                    .map(move |&i| (dispatch, *heap, i))
             })
         })
-        .sum()
 }
 #[cfg(test)]
 mod tests {
@@ -504,11 +618,28 @@ mod tests {
     #[test]
     fn only_what_the_locked_scan_alone_found_is_missed() {
         let early = [vec![(1, vec![2, 5]), (9, vec![1])], vec![]];
-        assert_eq!(missed(&early, &[vec![(1, vec![5])], vec![]]), 0);
+        assert_eq!(missed(&early, &[vec![(1, vec![5])], vec![]]).count(), 0);
         assert_eq!(
-            missed(&early, &[vec![(1, vec![3, 5])], vec![(1, vec![5])]]),
-            2
+            missed(&early, &[vec![(1, vec![3, 5])], vec![(1, vec![5])]]).collect::<Vec<_>>(),
+            [(false, 1, 3), (true, 1, 5)]
         );
+    }
+
+    #[test]
+    fn whoever_gets_to_a_submission_first_scans_it() {
+        let early = |list| Early(Mutex::new((vec![(1, list)], None)));
+        let scanned = early(Some(MetalList::default()));
+        scanned.scan();
+        let (lists, names) = scanned.take();
+        assert!(lists.len() == 1 && names.is_some());
+        let late = early(Some(MetalList::default()));
+        assert!(late.take().1.is_none(), "the submit thread does not wait");
+        late.scan();
+        let (lists, names) = late.take();
+        assert!(lists.is_empty() && names.is_none(), "nothing left to scan");
+        let again = early(None);
+        again.scan();
+        assert!(again.take().1.is_none(), "an executed-again list");
     }
 
     #[test]
@@ -711,7 +842,34 @@ mod tests {
         list.dispatch(1, 1, 1).unwrap();
         list.dispatch_indirect(0x200).unwrap();
 
-        for fast in [false, true] {
+        for (direct, fast) in [(false, false), (false, true), (true, false), (true, true)] {
+            if direct {
+                // The index buffer's view as the descriptor calls now write it: in the slot itself.
+                let v = guest::buffer_words(
+                    index_buffer.as_ptr() as u64,
+                    0,
+                    4,
+                    guest::buffer_dword3(true),
+                );
+                let id = [
+                    crate::descriptor::DIRECT_GUEST_INDEX,
+                    crate::descriptor::direct_guest_gen(v),
+                ];
+                let [check, v0, v1, v2, v3] = guest::checked_words(id, v);
+                // SAFETY: slot 2 of `heap_records`, which outlives the scans.
+                unsafe {
+                    ((heap.start + 64) as *mut [u32; 8]).write_unaligned([
+                        guest::VIEW_TAG,
+                        id[0],
+                        id[1],
+                        check,
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    ])
+                };
+            }
             let mut legacy = HeapDrawScan::new_fast(memory.clone(), fast);
             legacy.visit_native_list(&title, &list);
             let prepared = Prepared::scan(&memory, fast, false, |visit| {
