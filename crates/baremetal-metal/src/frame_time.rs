@@ -199,6 +199,7 @@ metrics! {
     TableEntriesScanned => ("table_entries_scanned", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
+    ToldCopied => ("told_copied", Count),
     ToldSlotsScanned => ("told_slots_scanned", Count),
     ToldDrawsSkipped => ("told_draws_skipped", Count),
     ToldDependencyChanges => ("told_dependency_changes", Count),

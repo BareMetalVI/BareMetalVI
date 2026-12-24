@@ -19,6 +19,10 @@ use super::command_verify::PrepMode;
 const SLOT: u64 = 32;
 const CHUNK: usize = 128;
 
+/// What marked a slot: the lifted code's stores write 1 (`TOLD_C`), the title's copies and our device calls these.
+const COPY: u8 = 2;
+const DEVICE: u8 = 3;
+
 /// `RtTold` of the lifted code (`TOLD_C` in `baremetal-recomp`'s lift.rs).
 #[repr(C)]
 #[derive(Default)]
@@ -32,6 +36,12 @@ pub struct Cells {
 
 /// The lifted title's cells, set only with the switch on: null marks nothing here.
 static CELLS: AtomicPtr<Cells> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether the title's `memcpy` and `memmove` must be ours, to tell the view records they copy: it ships its own
+/// `vcruntime140.dll`, whose lifted copies tell nothing.
+pub fn wants_copies() -> bool {
+    mode() != PrepMode::Off
+}
 
 pub(super) fn mode() -> PrepMode {
     static MODE: std::sync::OnceLock<PrepMode> = std::sync::OnceLock::new();
@@ -79,11 +89,19 @@ pub(crate) fn heap_released(start: u64) {
     }
 }
 
-/// `len` bytes were written at `at`, by a copy or a device call.
+/// The title copied `len` bytes to `at`.
 #[inline]
 pub fn copied(at: u64, len: usize) {
     if let Some(cells) = cells() {
-        cells.copied(at, len);
+        cells.wrote(at, len, COPY);
+    }
+}
+
+/// A device call of ours wrote the `len` bytes at `at`.
+#[inline]
+pub(crate) fn recorded(at: u64, len: usize) {
+    if let Some(cells) = cells() {
+        cells.wrote(at, len, DEVICE);
     }
 }
 
@@ -113,7 +131,7 @@ impl Cells {
         }
     }
 
-    fn copied(&self, at: u64, len: usize) {
+    fn wrote(&self, at: u64, len: usize, by: u8) {
         let Some((start, slots, chunks)) = self.maps() else { return };
         let end = at.saturating_add(len as u64).min(start + slots.len() as u64 * SLOT);
         if at >= end || end <= start {
@@ -122,23 +140,26 @@ impl Cells {
         for i in (at.max(start) - start) / SLOT..(end - start).div_ceil(SLOT) {
             // SAFETY: a slot of the title's live heap, part of which was just written.
             if unsafe { ((start + i * SLOT) as *const u32).read_volatile() } == VIEW_TAG {
-                slots[i as usize].store(1, Release);
+                slots[i as usize].store(by, Release);
                 chunks[i as usize / CHUNK].store(1, Release);
             }
         }
     }
 
-    /// Takes every mark, giving each slot to `f`. The chunk's byte goes first, so a mark made meanwhile either shows
+    /// Takes every mark, giving each slot and what marked it to `f`. The chunk's byte goes first, so a mark made meanwhile either shows
     /// in the slots read next or leaves its chunk marked for the next taking.
-    fn take(&self, mut f: impl FnMut(usize)) {
+    fn take(&self, mut f: impl FnMut(usize, u8)) {
         let Some((_, slots, chunks)) = self.maps() else { return };
         for (c, chunk) in chunks.iter().enumerate() {
             if chunk.load(Relaxed) == 0 || chunk.swap(0, Acquire) == 0 {
                 continue;
             }
             for (i, slot) in slots.iter().enumerate().skip(c * CHUNK).take(CHUNK) {
-                if slot.load(Relaxed) != 0 && slot.swap(0, Acquire) != 0 {
-                    f(i);
+                if slot.load(Relaxed) != 0 {
+                    match slot.swap(0, Acquire) {
+                        0 => {}
+                        by => f(i, by),
+                    }
                 }
             }
         }
@@ -161,8 +182,9 @@ pub(super) struct Checked<D> {
     under: Vec<u64>,
     words: std::ops::Range<usize>,
     dependencies: Option<D>,
-    /// `verify`: each settled slot's bytes when it was settled.
+    /// `verify`: each settled slot's bytes when it was settled or last looked at, and what marked it last (0: nothing).
     pub seen: Vec<[u8; 32]>,
+    pub by: Vec<u8>,
 }
 
 impl<D: PartialEq + Copy> Checked<D> {
@@ -183,15 +205,21 @@ impl<D: PartialEq + Copy> Checked<D> {
             words: 0..0,
             dependencies: None,
             seen: vec![[0; 32]; if verify { count } else { 0 }],
+            by: vec![0; if verify { count } else { 0 }],
         }
     }
 
-    /// Takes the marks made since the last time: their slots are read again. Returns how many.
-    pub fn take(&mut self) -> u64 {
-        let mut n = 0;
+    /// Takes the marks made since the last time: their slots are read again. Returns how many, and how many of them
+    /// the title's copies made.
+    pub fn take(&mut self) -> (u64, u64) {
+        let mut n = (0, 0);
         if let Some(cells) = cells() {
-            cells.take(|i| {
-                n += 1;
+            cells.take(|i, by| {
+                n.0 += 1;
+                n.1 += u64::from(by == COPY);
+                if self.verify {
+                    self.by[i] = by;
+                }
                 self.clear(i, i + 1);
             });
         }
@@ -291,26 +319,26 @@ mod tests {
         let cells = Cells::default();
         let taken = |cells: &Cells| {
             let mut t = Vec::new();
-            cells.take(|i| t.push(i));
+            cells.take(|i, by| t.push((i, by)));
             t
         };
-        cells.copied(start, 64);
+        cells.wrote(start, 64, COPY);
         assert!(taken(&cells).is_empty(), "no heap yet");
         cells.adopt(start, COUNT);
         for i in [2, 3, 127, 128, 299] {
             heap.0[i][0] = VIEW_TAG;
         }
-        cells.copied(start + 32, 3 * 32);
-        assert_eq!(taken(&cells), [2, 3], "slot 1 holds no view");
+        cells.wrote(start + 32, 3 * 32, COPY);
+        assert_eq!(taken(&cells), [(2, COPY), (3, COPY)], "slot 1 holds no view");
         assert!(taken(&cells).is_empty());
         // Part of a slot, across a chunk, and past both ends of the heap.
-        cells.copied(start + 127 * 32 + 16, 32);
-        assert_eq!(taken(&cells), [127, 128]);
-        cells.copied(start - 64, 64);
-        cells.copied(start + COUNT as u64 * 32, 64);
+        cells.wrote(start + 127 * 32 + 16, 32, DEVICE);
+        assert_eq!(taken(&cells), [(127, DEVICE), (128, DEVICE)]);
+        cells.wrote(start - 64, 64, COPY);
+        cells.wrote(start + COUNT as u64 * 32, 64, COPY);
         assert!(taken(&cells).is_empty());
-        cells.copied(start - 64, (COUNT + 4) * 32);
-        assert_eq!(taken(&cells), [2, 3, 127, 128, 299]);
+        cells.wrote(start - 64, (COUNT + 4) * 32, COPY);
+        assert_eq!(taken(&cells), [2, 3, 127, 128, 299].map(|i| (i, COPY)));
     }
 
     #[test]

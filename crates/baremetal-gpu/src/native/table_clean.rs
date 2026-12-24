@@ -216,10 +216,15 @@ impl CleanTables {
         self.told.borrow().as_ref().is_some_and(|t| t.start == addr && !t.verify)
     }
 
-    pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+    /// The told slots alone: `first..end` are read again at the next table that names them.
+    pub fn untell(&self, heap: u64, first: usize, end: usize) {
         if let Some(told) = self.told.borrow_mut().as_mut().filter(|t| t.start == heap) {
             told.clear(first, end);
         }
+    }
+
+    pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+        self.untell(heap, first, end);
         if !self.active.get() {
             return;
         }

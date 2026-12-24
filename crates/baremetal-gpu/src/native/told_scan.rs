@@ -25,7 +25,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut told = self.clean_tables.told.borrow_mut();
         *told = Checked::of_adopted(told.take());
         if let Some(told) = told.as_mut() {
-            frame_time::count(Metric::ToldSlots, told.take());
+            let (slots, copied) = told.take();
+            frame_time::count(Metric::ToldSlots, slots);
+            frame_time::count(Metric::ToldCopied, copied);
         }
     }
 
@@ -39,6 +41,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 told.clear(index, index + 1);
             }
         }
+    }
+
+    /// How many slots of `at..end` the told slots leave to read: `gaps`, or with `verify`, which reads today's `gaps`,
+    /// what they would be without it. `None` for a heap that is not told.
+    pub(super) fn told_unsettled(&self, h: &NativeHeap<B>, at: usize, end: usize, gaps: &[(usize, usize)]) -> Option<u64> {
+        let told = self.clean_tables.told.borrow();
+        let told = told.as_ref().filter(|t| t.start == h.start)?;
+        let read = |gaps: &[(usize, usize)]| gaps.iter().map(|g| (g.1 - g.0) as u64).sum();
+        if !told.verify {
+            return Some(read(gaps));
+        }
+        let mut gaps = Vec::new();
+        told.gaps(at, end, &mut gaps);
+        Some(read(&gaps))
     }
 
     /// The scan of `table` found every entry current, or made it so, under `dependencies`.
@@ -67,7 +83,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.guest_mode == PrepMode::On && guest.claims(i) {
                 return true;
             }
-            if pending.contains_key(&i) {
+            if pending.contains_key(&i) || guest.promoted(i) {
                 return false;
             }
             mirrored.get(&i).is_some_and(|s| same_record(&s.record, &record) && match s.resources {
@@ -96,25 +112,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
-    /// `verify`: counts the settled slots that had changed with no mark, and the entries the scan made different.
+    /// `verify`: counts the settled slots that had changed with no mark, each change once, and the entries the scan
+    /// made different.
     pub(super) fn told_after(&self, h: &NativeHeap<B>, before: Vec<Settled>) {
+        let mut told = self.clean_tables.told.borrow_mut();
+        let Some(told) = told.as_mut().filter(|_| !before.is_empty()) else { return };
         for Settled { index, same, words } in before {
-            if same && self.backend.argument_words(&h.heap, index) == words {
+            let now = self.backend.argument_words(&h.heap, index);
+            // Marked: written for a later submission while this one is prepared, and told at the next taking.
+            if if same { now == words } else { told_slots::marked(index) } {
                 continue;
             }
-            // Written for a later submission while this one is prepared: told at the next taking.
-            if !same && told_slots::marked(index) {
-                continue;
-            }
-            if !same && slot_bytes(h, index)[..4] != VIEW_TAG.to_le_bytes() {
+            let bytes = slot_bytes(h, index);
+            told.seen[index] = bytes;
+            if !same && bytes[..4] != VIEW_TAG.to_le_bytes() {
                 frame_time::count(Metric::ToldUntoldOther, 1);
                 continue;
             }
+            // Settled again by the next scan: what it was settled as was the old record's.
+            told.clear(index, index + 1);
             frame_time::count(if same { Metric::ToldEntryDiffers } else { Metric::ToldUntoldViews }, 1);
-            static LOGGED: AtomicU64 = AtomicU64::new(0);
-            let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+            static LOGGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let n = LOGGED[usize::from(same)].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 64 || n.is_power_of_two() {
-                tracing::warn!(n, index, untold = !same, "BAREMETAL_TOLD_SLOTS=verify: the scan found a change nothing told of");
+                let record: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().expect("4 bytes")));
+                let stamp = h.mirrored.borrow().get(&index).map(|s| (s.quick_buffer, s.memory_independent, s.memory, s.resources));
+                let guest = h.guest.borrow();
+                tracing::warn!(
+                    n, index, untold = !same, by = told.by[index], record = format_args!("{record:x?}"),
+                    words = format_args!("{words:x?} -> {now:x?}"), ?stamp, memory = self.memory.generation(),
+                    guest = guest.claims(index), promoted = guest.promoted(index), titled = h.title_views.borrow().contains_key(&index),
+                    "BAREMETAL_TOLD_SLOTS=verify: the scan found a change nothing told of (by: last mark, 1 store, 2 copy, 3 device)"
+                );
             }
         }
     }
