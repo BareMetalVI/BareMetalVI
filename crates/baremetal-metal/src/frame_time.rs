@@ -387,6 +387,11 @@ metrics! {
     PassesBlit => ("passes_blit", Count),
     PassesClear => ("passes_clear", Count),
     Dispatches => ("dispatches", Count),
+    // `BAREMETAL_HIT_SKIP`: hit-shading dispatches left out; `verify`: records checked on the GPU,
+    // and those that asked for groups.
+    HitSkip => ("hit_skip", Count),
+    HitSkipChecked => ("hit_skip_checked", Count),
+    HitSkipAsked => ("hit_skip_asked", Count),
     BarrierCalls => ("barrier_calls", Count),
     BarrierCallsKept => ("barrier_calls_kept", Count),
     BarrierTransitionCalls => ("barrier_transition_calls", Count),
@@ -525,6 +530,7 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
+                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped

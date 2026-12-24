@@ -32,6 +32,8 @@ mod f16_fma_tests;
 mod half_load_tests;
 #[path = "heap_tests.rs"]
 mod heap_tests;
+#[path = "hit_shading_tests.rs"]
+mod hit_shading_tests;
 #[path = "legacy_fma_tests.rs"]
 mod legacy_fma_tests;
 #[path = "legacy_mul_tests.rs"]

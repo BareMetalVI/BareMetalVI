@@ -27,10 +27,11 @@ pub(super) enum Switch {
     BakeHeldFirst,
     SubmitLookahead,
     SyncNamedThreads,
+    HitSkip,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 16] = [
+    const ALL: [(Self, switches::Switch); 17] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -47,6 +48,7 @@ impl Switch {
         (Self::BakeHeldFirst, switches::BAKE_HELD_FIRST),
         (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
         (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
+        (Self::HitSkip, switches::HIT_SKIP),
     ];
 
     /// The switch whose full name is `name`.
@@ -422,6 +424,7 @@ mod tests {
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
+        assert!(Schedule::parse("HIT_SKIP=1;15s").is_ok());
         let fast = Schedule::parse("FAST_ORDER=0;60s").is_ok();
         assert_eq!(fast, baremetal_metal::gfx::fast_order_at_launch(), "only a run that made plain events");
     }
