@@ -6,6 +6,11 @@
 //! [`Metal::encode_structures`] encodes what it made. A top level is given to a shader as the Metal
 //! Shader Converter's header ([`Metal::structure_header`]).
 //!
+//! Every build is a full one, the title's updates too: a Metal refit keeps the first build's
+//! hierarchy, and once triangles have moved a ray may visit most of them. On an M5 Pro the rays of
+//! `tests::what_builds_cost` took 340 times as long after a refit of moved triangles as after a
+//! build, and WinMac's pull request 274 reports GPU hangs with refits that full builds did not have.
+//!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs and
 //! tools/macos/metal-bridge.sh.
 
@@ -14,13 +19,13 @@ mod kernels;
 
 use super::*;
 use baremetal_backend::structures::{
-    ALLOW_UPDATE, Geometry, Job, Level, PERFORM_UPDATE, PREFER_FAST_BUILD, QUANTISED_HEADER,
-    Refusal, StructureOp,
+    ALLOW_UPDATE, Geometry, Job, Level, PREFER_FAST_BUILD, QUANTISED_HEADER, Refusal, StructureOp,
 };
 use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 type State = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -54,7 +59,7 @@ const HELD_MOST: u64 = 4 << 30;
 const SCRATCH_MOST: usize = 64 << 20;
 /// Buffers kept for reuse, of each kind.
 const SPARE_MOST: usize = 32;
-/// The largest coordinate a transform may hold.
+/// The largest value a transform, or an instance's inverse, may hold.
 const FAR: f32 = 100_000.0;
 
 /// Where a top level's side buffer holds what: the shader converter's header (the top level's
@@ -158,28 +163,23 @@ impl Drop for Object {
     }
 }
 
-/// What a geometry must keep between a build and its refit.
-type Shape = (
-    MTLAttributeFormat,
-    usize,
-    MTLIndexType,
-    bool,
-    usize,
-    bool,
-    bool,
-);
-
 /// The structure at a title address. An address it was copied to shares it.
 struct Built {
+    /// The stand-in for a bottom level without a triangle.
     object: Rc<Object>,
-    usage: MTLAccelerationStructureUsage,
-    /// Bottom level: a geometry each; empty when none has a triangle (`object` is then the
-    /// stand-in).
-    shape: Vec<Shape>,
     /// Top level: the side buffer ([`records_at`]) and the bottom levels it names.
     top: Option<(RawBuffer, Vec<Rc<Object>>)>,
     /// The call that last built or named it.
     used: Cell<u64>,
+    /// Its call's [`Prepared::lost`].
+    lost: Arc<AtomicBool>,
+}
+
+impl Built {
+    /// Whether the GPU may read it: a trace through a structure that was never built can hang it.
+    fn whole(&self) -> bool {
+        !self.lost.load(Relaxed)
+    }
 }
 
 /// What is let go once the GPU has finished with it.
@@ -195,12 +195,11 @@ enum Left {
 struct Counts {
     bottoms: u64,
     tops: u64,
-    refits: u64,
     in_place: u64,
     copies: u64,
     copies_of_none: u64,
     instances: u64,
-    /// Instances of a bottom level that is not built, and with a transform out of bounds.
+    /// Instances of a bottom level that is not built, and with a transform Metal cannot build.
     unbuilt: u64,
     bad_transforms: u64,
     evicted: u64,
@@ -248,7 +247,6 @@ struct Build {
     object: Rc<Object>,
     descriptor: Retained<MTLAccelerationStructureDescriptor>,
     scratch_at: usize,
-    refit: bool,
 }
 
 /// The GPU work of one call.
@@ -259,6 +257,18 @@ struct Prepared {
     scratch: Option<RawBuffer>,
     /// The builds, an encoder each.
     stages: Vec<Vec<Build>>,
+    /// Set once these builds are known not to have run: dropped before they were encoded, or in a
+    /// command buffer the GPU failed.
+    lost: Arc<AtomicBool>,
+    encoded: Cell<bool>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.encoded.get() {
+            self.lost.store(true, Relaxed);
+        }
+    }
 }
 
 /// The stage being filled: its scratch, its level, the addresses it writes.
@@ -306,8 +316,46 @@ fn write<T: Copy>(buffer: &RawBuffer, at: usize, value: T) {
     };
 }
 
-fn in_bounds(transform: &[f32]) -> bool {
+fn in_bounds(transform: &[f32; 12]) -> bool {
     transform.iter().all(|v| v.is_finite() && v.abs() <= FAR)
+}
+
+/// The linear part of a 3x4 transform.
+fn linear(t: &[f32; 12]) -> [f64; 9] {
+    [0, 1, 2, 4, 5, 6, 8, 9, 10].map(|i| f64::from(t[i]))
+}
+
+/// Whether Metal can build an instance with this transform: it inverts it, whatever the mask.
+fn invertible(t: &[f32; 12]) -> bool {
+    let [a, b, c, d, e, f, g, h, i] = linear(t);
+    let cofactors = [
+        e * i - f * h,
+        f * g - d * i,
+        d * h - e * g,
+        c * h - b * i,
+        a * i - c * g,
+        b * g - a * h,
+        b * f - c * e,
+        c * d - a * f,
+        a * e - b * d,
+    ];
+    let det = a * cofactors[0] + b * cofactors[1] + c * cofactors[2];
+    det != 0.0 && cofactors.iter().all(|v| (v / det).abs() <= f64::from(FAR))
+}
+
+/// A record no ray meets, at `at`: the stand-in masked out, and not moved to the origin, which
+/// would stretch the boxes over it.
+fn idle(stand_in: u64, at: [f32; 3]) -> Record {
+    let [x, y, z] = at;
+    let transform = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z];
+    Record {
+        transform: transform.map(f32::to_bits),
+        options: 0,
+        mask: 0,
+        table: 0,
+        user: 0,
+        bottom: stand_in,
+    }
 }
 
 fn bottom_descriptor(
@@ -422,18 +470,7 @@ impl Structures {
         )
         .map_err(device)?;
         set.addAllocation(ProtocolObject::from_ref(&*side));
-        write(
-            &side,
-            records_at(1),
-            Record {
-                transform: [0; 12],
-                options: 0,
-                mask: 0,
-                table: 0,
-                user: 0,
-                bottom: stand_in.id(),
-            },
-        );
+        write(&side, records_at(1), idle(stand_in.id(), [0.0; 3]));
         let top = top_descriptor(&side, 1, none);
         let (empty, top_scratch) = object(&top)?;
         write_header(&side, &empty, 0);
@@ -475,10 +512,9 @@ impl Structures {
         }
         let empty = Rc::new(Built {
             object: empty,
-            usage: none,
-            shape: Vec::new(),
             top: Some((side, Vec::new())),
             used: Cell::new(0),
+            lost: Arc::default(),
         });
         Ok(Structures {
             map: FastMap::default(),
@@ -540,7 +576,7 @@ impl Structures {
         self.leaving.extend(old.map(Left::Built));
     }
 
-    /// Builds or refits the structure at `dest`: into the object that stands there if it is large
+    /// Builds the structure at `dest`: into the object that stands there if it is large
     /// enough and no copy shares it, as the title builds over its own memory.
     #[allow(clippy::too_many_arguments)]
     fn build(
@@ -551,7 +587,6 @@ impl Structures {
         dest: u64,
         top: bool,
         descriptor: Retained<MTLAccelerationStructureDescriptor>,
-        refit: Option<Rc<Object>>,
     ) -> Result<Rc<Object>, Refusal> {
         let sizes = dev.accelerationStructureSizesWithDescriptor(&descriptor);
         let need = sizes.accelerationStructureSize as u64;
@@ -568,10 +603,9 @@ impl Structures {
             })
             .map(|b| b.object.clone())
             .filter(|o| (need..=2 * need).contains(&o.bytes));
-        let refits = refit.is_some();
-        let object = match refit.or(standing) {
+        let object = match standing {
             Some(object) => {
-                self.counts.in_place += u64::from(!refits);
+                self.counts.in_place += 1;
                 object
             }
             None => {
@@ -590,12 +624,7 @@ impl Structures {
                 })
             }
         };
-        let scratch = if refits {
-            sizes.refitScratchBufferSize
-        } else {
-            sizes.buildScratchBufferSize
-        };
-        let scratch = scratch.next_multiple_of(256);
+        let scratch = sizes.buildScratchBufferSize.next_multiple_of(256);
         // One encoder's builds run in any order: a top level waits for the bottom levels, a
         // second build of an address for the first, and scratch is not shared.
         if prepared.stages.is_empty()
@@ -615,7 +644,6 @@ impl Structures {
             object: object.clone(),
             descriptor,
             scratch_at: stage.scratch,
-            refit: refits,
         });
         stage.dests.push(dest);
         stage.scratch += scratch;
@@ -623,7 +651,8 @@ impl Structures {
         Ok(object)
     }
 
-    /// The descriptor of geometry `g`, with the passes that decode its inputs to `out` onwards.
+    /// The descriptor of geometry `g` and whether it has a triangle, with the passes that decode
+    /// its inputs to `out` onwards.
     fn geometry(
         &mut self,
         g: &Geometry,
@@ -632,27 +661,20 @@ impl Structures {
         transforms: Option<&RawBuffer>,
         transform_at: &mut usize,
         resolve: &mut Resolve<'_>,
-    ) -> Result<(Retained<MTLAccelerationStructureGeometryDescriptor>, Shape), Refusal> {
+    ) -> Result<(Retained<MTLAccelerationStructureGeometryDescriptor>, bool), Refusal> {
         let d = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
         d.setOpaque(g.opaque);
         let triangles = g.triangles() as usize;
         let transform = g.transform.as_ref();
-        if triangles == 0 || transform.is_some_and(|t| !in_bounds(t)) {
+        // One that shrinks every triangle to the same point costs the rays near it all of them.
+        let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
+        if triangles == 0 || transform.is_some_and(unfit) {
             // It keeps its place, and so its index.
             self.counts.bad_transforms += u64::from(triangles != 0);
             d.setVertexBuffer(Some(&self.zeros));
             d.setVertexStride(12);
             d.setTriangleCount(0);
-            let shape = (
-                MTLAttributeFormat::Float3,
-                12,
-                MTLIndexType::UInt16,
-                false,
-                0,
-                g.opaque,
-                false,
-            );
-            return Ok((d.into_super(), shape));
+            return Ok((d.into_super(), false));
         }
         let mut find = |at: u64, len: u64| -> Result<(RawBuffer, usize), Refusal> {
             let (b, ptr) = resolve(at, len).ok_or(Refusal::NotMapped)?;
@@ -761,16 +783,7 @@ impl Structures {
             d.setTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
             *transform_at += size_of_val(t);
         }
-        let shape = (
-            format,
-            stride,
-            kind,
-            g.index_format != 0,
-            triangles,
-            g.opaque,
-            transform.is_some(),
-        );
-        Ok((d.into_super(), shape))
+        Ok((d.into_super(), true))
     }
 
     /// The side buffer of a top level of `instances`, all but its header, and the bottom levels
@@ -790,27 +803,27 @@ impl Structures {
         for (i, d) in instances.iter().enumerate() {
             let at = u64::from(d[14]) | u64::from(d[15]) << 32;
             let bottom = named.entry(at).or_insert_with(|| {
-                let built = self.map.get(&at).filter(|b| b.top.is_none())?;
+                let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
                 built.used.set(self.calls);
                 Some((built.object.id(), built.object.clone()))
             });
-            let mut transform = [0; 12];
-            transform.copy_from_slice(&d[..12]);
-            let good = in_bounds(&transform.map(f32::from_bits));
+            let transform: [f32; 12] = std::array::from_fn(|k| f32::from_bits(d[k]));
+            let near = in_bounds(&transform);
+            let good = near && invertible(&transform);
             self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
             self.counts.bad_transforms += u64::from(!good);
-            let (id, mask, transform) = match bottom {
-                Some((id, _)) if good && d[12] >> 24 != 0 => (*id, d[12] >> 24, transform),
-                _ => (stand_in, 0, [0; 12]),
-            };
-            // D3D12's instance flags are Metal's options, bit for bit.
-            let record = Record {
-                transform,
-                options: d[13] >> 24 & 0xF,
-                mask,
-                table: 0,
-                user: d[12] & 0xFF_FFFF,
-                bottom: id,
+            let record = match bottom {
+                Some((id, _)) if good && d[12] >> 24 != 0 => Record {
+                    transform: transform.map(f32::to_bits),
+                    // D3D12's instance flags are Metal's options, bit for bit.
+                    options: d[13] >> 24 & 0xF,
+                    mask: d[12] >> 24,
+                    table: 0,
+                    user: d[12] & 0xFF_FFFF,
+                    bottom: *id,
+                },
+                _ if near => idle(stand_in, [3, 7, 11].map(|k| transform[k])),
+                _ => idle(stand_in, [0.0; 3]),
             };
             write(&side, records + i * size_of::<Record>(), record);
             write(&side, CONTRIBUTIONS_AT + 4 * i, d[13] & 0xFF_FFFF);
@@ -839,26 +852,26 @@ impl Structures {
         if job.flags & PREFER_FAST_BUILD != 0 {
             usage |= MTLAccelerationStructureUsage::PreferFastBuild;
         }
-        let used = Cell::new(self.calls);
+        let (used, lost) = (Cell::new(self.calls), prepared.lost.clone());
         let geometries = match &job.level {
             Level::Top(instances) if instances.is_empty() => return Ok(self.empty.clone()),
             Level::Top(instances) => {
                 let (side, named) = self.instances(dev, instances)?;
                 let descriptor = top_descriptor(&side, instances.len(), usage);
-                let object = self.build(dev, prepared, stage, job.dest, true, descriptor, None)?;
+                let object = self.build(dev, prepared, stage, job.dest, true, descriptor)?;
                 write_header(&side, &object, instances.len());
                 return Ok(Rc::new(Built {
                     object,
-                    usage,
-                    shape: Vec::new(),
                     top: Some((side, named)),
                     used,
+                    lost,
                 }));
             }
             Level::Bottom(geometries) => geometries,
         };
+        // One the title updates is built again each time.
         if job.flags & ALLOW_UPDATE != 0 {
-            usage |= MTLAccelerationStructureUsage::Refit;
+            usage |= MTLAccelerationStructureUsage::PreferFastBuild;
         }
         let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
         let transforms = if moved > 0 {
@@ -867,9 +880,9 @@ impl Structures {
             None
         };
         self.leaving.extend(transforms.clone().map(Left::Side));
-        let (mut descriptors, mut shape, mut transform_at) = (Vec::new(), Vec::new(), 0);
+        let (mut descriptors, mut any, mut transform_at) = (Vec::new(), false, 0);
         for g in geometries {
-            let (d, s) = self.geometry(
+            let (d, some) = self.geometry(
                 g,
                 prepared,
                 out,
@@ -878,50 +891,19 @@ impl Structures {
                 resolve,
             )?;
             descriptors.push(d);
-            shape.push(s);
+            any |= some;
         }
-        if shape.iter().all(|s| s.4 == 0) {
-            let object = self.stand_in.clone();
-            return Ok(Rc::new(Built {
-                object,
-                usage,
-                shape: Vec::new(),
-                top: None,
-                used,
-            }));
-        }
-        let refit = self
-            .map
-            .get(&job.dest)
-            .filter(|b| {
-                job.flags & PERFORM_UPDATE != 0 && Rc::strong_count(b) == 1 && b.top.is_none()
-            })
-            .filter(|b| {
-                usage.contains(MTLAccelerationStructureUsage::Refit)
-                    && b.usage == usage
-                    && b.shape == shape
-            })
-            .map(|b| b.object.clone());
-        let refits = refit.is_some();
-        let object = self.build(
-            dev,
-            prepared,
-            stage,
-            job.dest,
-            false,
-            bottom_descriptor(&descriptors, usage),
-            refit,
-        )?;
-        if refits {
-            self.counts.refits += 1;
-            frame_time::count(Metric::RtRefits, 1);
-        }
+        let object = if any {
+            let descriptor = bottom_descriptor(&descriptors, usage);
+            self.build(dev, prepared, stage, job.dest, false, descriptor)?
+        } else {
+            self.stand_in.clone()
+        };
         Ok(Rc::new(Built {
             object,
-            usage,
-            shape,
             top: None,
             used,
+            lost,
         }))
     }
 
@@ -1166,7 +1148,7 @@ impl Metal {
         let mut s = self.structures()?.borrow_mut();
         let built = title
             .and_then(|at| s.map.get(&at))
-            .filter(|b| b.top.is_some())
+            .filter(|b| b.top.is_some() && b.whole())
             .cloned();
         *if built.is_some() {
             &mut s.counts.bound
@@ -1195,6 +1177,8 @@ impl Metal {
         else {
             return Err("not a prepared structure pass".into());
         };
+        // Only the fences keep a top level's build behind those of the bottom levels it names.
+        let order = order.ok_or("structure builds need a queue whose encoders are fenced")?;
         let _encode = Timer::new(Metric::RtEncode);
         let key = |what: &str, n: usize| crate::pass_timing::key("structures", what, n, &[]);
         if let Some(out) = &p.decoded
@@ -1210,9 +1194,7 @@ impl Metal {
                 }
                 .ok_or("no compute encoder")?,
             );
-            if let Some(o) = order {
-                o.wait_compute(&e);
-            }
+            order.wait_compute(&e);
             let s = structures.borrow();
             for d in &p.decodes {
                 e.setComputePipelineState(&s.kernels[d.kernel as usize]);
@@ -1240,20 +1222,15 @@ impl Metal {
                 };
                 e.dispatchThreads_threadsPerThreadgroup(size(threads), size(64));
             }
-            if let Some(o) = order {
-                o.update_compute(&e);
-                o.barrier();
-            }
+            order.update_compute(&e);
+            order.barrier();
             e.end();
         }
-        let Some(scratch) = &p.scratch else {
-            return if p.stages.is_empty() {
-                Ok(())
-            } else {
-                Err("no scratch buffer for structure builds".into())
-            };
-        };
         for builds in &p.stages {
+            let scratch = p
+                .scratch
+                .as_ref()
+                .ok_or("no scratch buffer for structure builds")?;
             let timed = self
                 .samples
                 .borrow_mut()
@@ -1266,33 +1243,30 @@ impl Metal {
                 }
                 .ok_or("no structure encoder")?,
             );
-            if let Some(o) = order {
-                o.wait_structures(&e);
-            }
+            order.wait_structures(&e);
             for b in builds {
-                if b.refit {
-                    // SAFETY: built before from geometries of the same shape, allowing refits; it
-                    // is refitted in place.
-                    unsafe {
-                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
-                            &b.object.accel, &b.descriptor, None, Some(scratch), b.scratch_at,
-                        );
-                    }
-                } else {
-                    e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
-                        &b.object.accel,
-                        &b.descriptor,
-                        scratch,
-                        b.scratch_at,
-                    );
-                }
+                e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                    &b.object.accel,
+                    &b.descriptor,
+                    scratch,
+                    b.scratch_at,
+                );
             }
-            if let Some(o) = order {
-                o.update_structures(&e);
-                o.barrier();
-            }
+            order.update_structures(&e);
+            order.barrier();
             e.end();
         }
+        let lost = p.lost.clone();
+        let landed =
+            block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the command buffer that ended.
+                if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
+                    lost.store(true, Relaxed);
+                }
+            });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { cb.addCompletedHandler(&*landed as *const _ as *mut _) };
+        p.encoded.set(true);
         Ok(())
     }
 }

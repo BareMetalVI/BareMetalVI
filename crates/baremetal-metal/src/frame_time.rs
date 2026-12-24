@@ -362,7 +362,6 @@ metrics! {
     RtEncode => ("rt_encode", Ms),
     RtBottoms => ("rt_bottoms", Count),
     RtTops => ("rt_tops", Count),
-    RtRefits => ("rt_refits", Count),
     RtRefused => ("rt_refused", Count),
 }
 

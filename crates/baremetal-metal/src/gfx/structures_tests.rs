@@ -61,6 +61,11 @@ struct Bench {
 
 impl Bench {
     fn new() -> Option<Bench> {
+        Bench::with(1 << 20)
+    }
+
+    /// With `bytes` of title memory.
+    fn with(bytes: usize) -> Option<Bench> {
         let metal = Metal::new().ok()?.with_residency_sets(true);
         if !metal.dev.supportsRaytracing() || !metal.pool_sets {
             return None;
@@ -78,7 +83,10 @@ impl Bench {
             .unwrap();
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
-        let memory = Rc::new(metal.host_buffer(1 << 20).unwrap().0);
+        let memory = Rc::new(metal.host_buffer(bytes).unwrap().0);
+        // As the host does ahead of each submission: from here on the queue's encoders are fenced.
+        metal.make_resident(&queue, &[&memory]).unwrap();
+        assert!(queue.1.get());
         Some(Bench {
             metal,
             queue,
@@ -104,14 +112,29 @@ impl Bench {
         self.memory.base as u64 + at as u64
     }
 
-    fn submit(&self, ops: &[StructureOp]) {
+    fn prepare(&self, ops: &[StructureOp]) -> Rc<dyn Any> {
         let (base, len) = (self.memory.base as u64, self.memory.buf.length() as u64);
-        let made = self
-            .metal
+        self.metal
             .prepare_structures(ops, &mut |at, n| {
                 (at >= base && at + n <= base + len).then(|| (self.memory.clone(), at as *const u8))
             })
-            .expect("structures are made here");
+            .expect("structures are made here")
+    }
+
+    /// The GPU milliseconds of `ops` in a command buffer of their own.
+    fn build_ms(&self, ops: &[StructureOp]) -> f64 {
+        let made = self.prepare(ops);
+        self.metal.submitting_structures(&self.queue);
+        let order = Order::new(&self.metal.dev, false);
+        let cb = self.queue.0.commandBuffer().unwrap();
+        self.metal
+            .encode_structures(&cb, &*made, Some(&order))
+            .expect("the builds are encoded");
+        run(&cb)
+    }
+
+    fn submit(&self, ops: &[StructureOp]) {
+        let made = self.prepare(ops);
         self.serial.set(self.serial.get() + 1);
         let passes = [Pass::Structures(made)];
         let work = PassSubmission {
@@ -135,11 +158,16 @@ impl Bench {
 
     /// What rays from `at` (x, y) hit in the top level at `title`.
     fn trace(&self, title: Option<u64>, at: &[[f32; 2]]) -> Vec<Hit> {
+        self.traced(title, at).0
+    }
+
+    /// The hits, and the GPU milliseconds they took.
+    fn traced(&self, title: Option<u64>, at: &[[f32; 2]]) -> (Vec<Hit>, f64) {
         let header = self.metal.structure_header(title).unwrap();
         let s = self.metal.structures().unwrap().borrow();
         let built = title
             .and_then(|t| s.map.get(&t))
-            .filter(|b| b.top.is_some())
+            .filter(|b| b.top.is_some() && b.whole())
             .unwrap_or(&s.empty);
         let side = &built.top.as_ref().unwrap().0;
         assert_eq!(side.gpuAddress(), header);
@@ -147,7 +175,7 @@ impl Bench {
         let rays = self
             .metal
             .dev
-            .newBufferWithLength_options(4096, shared)
+            .newBufferWithLength_options(at.len() * size_of::<Hit>(), shared)
             .unwrap();
         for (i, &[x, y]) in at.iter().enumerate() {
             write(&rays, i * 12, [x, y, -10.0f32]);
@@ -155,7 +183,7 @@ impl Bench {
         let out = self
             .metal
             .dev
-            .newBufferWithLength_options(4096, shared)
+            .newBufferWithLength_options(at.len() * size_of::<Hit>(), shared)
             .unwrap();
         let cb = self.queue.0.commandBuffer().unwrap();
         let e = Encoding(cb.computeCommandEncoder().unwrap());
@@ -171,20 +199,27 @@ impl Bench {
             height: 1,
             depth: 1,
         };
-        e.dispatchThreads_threadsPerThreadgroup(size(at.len()), size(1));
+        e.dispatchThreads_threadsPerThreadgroup(size(at.len()), size(32));
         e.end();
-        cb.commit();
-        cb.waitUntilCompleted();
-        assert!(cb.error().is_none(), "{:?}", cb.error());
+        let ms = run(&cb);
         // SAFETY: the kernel wrote a `Hit` a ray.
-        (0..at.len())
+        let hits = (0..at.len())
             .map(|i| unsafe { out.contents().as_ptr().cast::<Hit>().add(i).read() })
-            .collect()
+            .collect();
+        (hits, ms)
     }
 
     fn counts(&self) -> Counts {
         self.metal.structures().unwrap().borrow().counts
     }
+}
+
+/// Runs `cb` to its end: its GPU milliseconds.
+fn run(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> f64 {
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert!(cb.error().is_none(), "{:?}", cb.error());
+    (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
 }
 
 fn geometry(
@@ -299,10 +334,10 @@ fn a_ray_query_finds_the_title_s_triangles_through_the_header() {
     assert_eq!(b.trace(None, &rays), [MISS; 5]);
     assert_eq!(b.trace(Some(BOTTOM), &rays), [MISS; 5]);
 
-    // An update in place refits the bottom level; the top level is built again over it.
+    // An update is a full build in place; the top level is built again over it.
     b.put(0, &triangle(3.0));
     b.submit(&[
-        bottom(BOTTOM, ALLOW_UPDATE | PERFORM_UPDATE, vec![g]),
+        bottom(BOTTOM, ALLOW_UPDATE | 0x20, vec![g]),
         top(TOP, instances.clone()),
     ]);
     assert_eq!(
@@ -311,8 +346,8 @@ fn a_ray_query_finds_the_title_s_triangles_through_the_header() {
     );
     let c = b.counts();
     assert_eq!(
-        (c.bottoms, c.tops, c.refits, c.unbuilt, c.instances),
-        (2, 2, 1, 2, 8)
+        (c.bottoms, c.tops, c.in_place, c.unbuilt, c.instances),
+        (2, 2, 2, 2, 8)
     );
 
     // A copy keeps what it names when the original is built at again or ends.
@@ -453,4 +488,173 @@ fn rebuilding_reuses_buffers_and_what_the_cap_ends_is_let_go() {
         s.stand_in.bytes + s.empty.object.bytes,
         "only the structures made once are left"
     );
+}
+
+/// `n` small triangles strewn over a cube of 100 by `seed`, as 16-byte vertices.
+fn strewn(n: usize, seed: u64) -> Vec<[[f32; 4]; 3]> {
+    let mut x = seed;
+    let mut next = || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 40) as f32 / (1u64 << 24) as f32
+    };
+    (0..n)
+        .map(|_| {
+            let at = [next() * 100.0, next() * 100.0, next() * 100.0];
+            [[0.0, 0.0], [0.5, 0.0], [0.0, 0.5]].map(|[x, y]| [at[0] + x, at[1] + y, at[2], 0.0])
+        })
+        .collect()
+}
+
+/// Prints what builds and rays cost on this GPU: `-- --ignored --nocapture what_builds_cost`.
+#[test]
+#[ignore = "a measurement"]
+fn what_builds_cost() {
+    const N: usize = 77_000;
+    let b = Bench::with(8 << 20).expect("a GPU that builds structures");
+    let median = |mut f: Box<dyn FnMut() -> f64 + '_>| {
+        let mut ms: Vec<f64> = (0..15).map(|_| f()).collect();
+        ms.sort_by(f64::total_cmp);
+        ms[7]
+    };
+    let rays: Vec<[f32; 2]> = (0..128 * 128)
+        .map(|i| [(i % 128) as f32 * 0.78, (i / 128) as f32 * 0.78])
+        .collect();
+    let mesh = |seed| {
+        let vb = b.put(0, &strewn(N, seed));
+        geometry([0, 6], 0, 3 * N as u32, 0, vb, 16, 0)
+    };
+    let over = || top(TOP, vec![instance([0.0; 3], 5, 0xFF, 0, BOTTOM)]);
+    for (name, first, then) in [
+        ("static", 0, 0),
+        ("fast build", PREFER_FAST_BUILD, PREFER_FAST_BUILD),
+        ("update", ALLOW_UPDATE, ALLOW_UPDATE),
+    ] {
+        b.submit(&[StructureOp::End(BOTTOM)]);
+        b.submit(&[bottom(BOTTOM, first, vec![mesh(1)]), over()]);
+        let (hits, fresh) = b.traced(Some(TOP), &rays);
+        let met = hits.iter().filter(|h| h.distance >= 0.0).count();
+        // The same triangles elsewhere in the same cube.
+        let g = mesh(2);
+        let build = median(Box::new(|| b.build_ms(&[bottom(BOTTOM, then, vec![g])])));
+        b.submit(&[over()]);
+        let (_, moved) = b.traced(Some(TOP), &rays);
+        println!(
+            "{name}: 77,000 triangles rebuilt in {build:.3} ms; 16,384 rays {fresh:.3} ms ({met} hit), {moved:.3} ms after it"
+        );
+    }
+
+    // Half floats go to Metal as they are: one corner in a hundred triangles infinite or NaN.
+    for (name, bad) in [("none", 0x3C00u16), ("infinite", 0x7C00), ("NaN", 0x7E00)] {
+        let half = |v: f32| {
+            let bits = v.to_bits();
+            if v < 1e-4 {
+                0
+            } else {
+                ((bits >> 13) - (112 << 10)) as u16
+            }
+        };
+        let mut v: Vec<[u16; 4]> = strewn(N, 3).iter().flatten().map(|p| p.map(half)).collect();
+        v.iter_mut().step_by(300).for_each(|p| p[0] = bad);
+        let g = geometry([0, 10], 0, 3 * N as u32, 0, b.put(0, &v), 8, 0);
+        b.submit(&[bottom(BOTTOM, ALLOW_UPDATE, vec![g]), over()]);
+        let (hits, ms) = b.traced(Some(TOP), &rays);
+        let met = hits.iter().filter(|h| h.distance >= 0.0).count();
+        println!("half floats, {name} bad: 16,384 rays {ms:.3} ms ({met} hit)");
+    }
+
+    // A frame's worth of moving levels, and a burst as a load may bring.
+    let vb = b.put(0, &strewn(N, 4));
+    let part = |k: usize, n: usize, count: usize| {
+        geometry(
+            [0, 6],
+            0,
+            3 * n as u32,
+            0,
+            vb + (k % count * n * 48) as u64,
+            16,
+            0,
+        )
+    };
+    for (levels, n) in [(50, 1540), (5000, 150)] {
+        let ops: Vec<StructureOp> = (0..levels)
+            .map(|k| bottom(0x10_0000 + k as u64, ALLOW_UPDATE, vec![part(k, n, N / n)]))
+            .collect();
+        let first = b.build_ms(&ops);
+        let again = median(Box::new(|| b.build_ms(&ops)));
+        let encoders = b.prepare(&ops);
+        let encoders = encoders.downcast_ref::<Prepared>().unwrap().stages.len();
+        println!(
+            "{levels} levels of {n} triangles: {first:.3} ms, then {again:.3} ms, {encoders} encoders"
+        );
+    }
+
+    // Five thousand instances, all met, then nine in ten masked out or flattened to a point.
+    b.submit(&[bottom(BOTTOM, 0, vec![part(0, 1540, 50)])]);
+    let spots = strewn(5000, 5);
+    for (name, mask, scale) in [
+        ("met", 0xFF, 1.0f32),
+        ("masked", 0, 1.0),
+        ("flattened", 0xFF, 0.0),
+    ] {
+        let all: Vec<[u32; 16]> = spots
+            .iter()
+            .enumerate()
+            .map(|(i, [[x, y, z, _], ..])| {
+                let mask = if i % 10 == 0 { 0xFF } else { mask };
+                let mut d = instance([x * 20.0, y * 20.0, z * 5.0], 0, mask, 0, BOTTOM);
+                if i % 10 != 0 {
+                    [0, 5, 10].iter().for_each(|&k| d[k] = scale.to_bits());
+                }
+                d
+            })
+            .collect();
+        let build = median(Box::new(|| b.build_ms(&[top(TOP, all.clone())])));
+        let (hits, ms) = b.traced(Some(TOP), &rays);
+        let met = hits.iter().filter(|h| h.distance >= 0.0).count();
+        println!(
+            "5,000 instances, {name}: built in {build:.3} ms; 16,384 rays {ms:.3} ms ({met} hit)"
+        );
+    }
+    println!("{:?}", b.counts());
+}
+
+#[test]
+fn what_was_never_built_is_not_traced() {
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let g = geometry([0, 6], 0, 3, 0, b.put(0, &triangle(0.0)), 16, 0);
+    let bottom = || bottom(BOTTOM, 0, vec![g]);
+    let flat = {
+        let mut d = instance([0.0, 0.0, -5.0], 1, 0xFF, 0, BOTTOM);
+        d[10] = 0;
+        d
+    };
+    let top = || top(TOP, vec![instance([0.0; 3], 5, 0xFF, 0, BOTTOM), flat]);
+    let met = || b.trace(Some(TOP), &[[0.0, 0.0]])[0].user == 5;
+    b.submit(&[bottom(), top()]);
+    assert!(met(), "past the flat instance, which is left out");
+    // The submission is dropped before it encodes these.
+    drop(b.prepare(&[bottom(), top()]));
+    assert!(!met(), "the top level that never ran");
+    b.submit(&[top()]);
+    assert!(!met(), "the bottom level that never ran");
+    b.submit(&[bottom(), top()]);
+    assert!(met(), "built again");
+}
+
+#[test]
+fn an_instance_may_be_mirrored_or_small_and_not_flat() {
+    let scaled = |x, y, z| [x, 0.0, 0.0, 7.0, 0.0, y, 0.0, 7.0, 0.0, 0.0, z, 7.0];
+    assert!(invertible(&scaled(-1.0, 1.0, 1.0)) && invertible(&scaled(1e-4, 1e-4, 1e-4)));
+    for flat in [
+        scaled(1.0, 0.0, 1.0),
+        scaled(0.0, 0.0, 0.0),
+        scaled(1.0, 1e-30, 1.0),
+        [1.0; 12],
+    ] {
+        assert!(!invertible(&flat), "{flat:?}");
+    }
 }

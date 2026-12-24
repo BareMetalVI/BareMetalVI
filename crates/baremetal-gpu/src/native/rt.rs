@@ -12,9 +12,7 @@ use super::host::{DescriptorBackend, NativeHost};
 use super::list::{Cmd, Root};
 use crate::object::This;
 use baremetal_backend::resources::HeapKind;
-use baremetal_backend::structures::{
-    Geometry, Job, Level, PERFORM_UPDATE, QUANTISED_HEADER, Refusal, StructureOp,
-};
+use baremetal_backend::structures::{Geometry, Job, Level, QUANTISED_HEADER, Refusal, StructureOp};
 use baremetal_metal::frame_time::{Metric, Timer};
 use baremetal_metal::gfx::structures as metal;
 use baremetal_shader::RootType;
@@ -172,17 +170,7 @@ pub(super) fn builds(count: u32, descs: u64, step: u64) -> Vec<StructureOp> {
             continue;
         };
         ops.push(match job(dest, at + 8) {
-            Ok(mut job) => {
-                // An update of another structure into this place is a full build here, and so is
-                // a rehydrate, which has no source to update.
-                let from_itself = step == BUILD_DESC
-                    && read::<2>(at + 0x20)
-                        .is_some_and(|s| matches!(quad(&s, 0), s if s == 0 || s == dest));
-                if !from_itself {
-                    job.flags &= !PERFORM_UPDATE;
-                }
-                StructureOp::Build(job)
-            }
+            Ok(job) => StructureOp::Build(job),
             Err(why) => {
                 metal::refused(why);
                 StructureOp::End(dest)
@@ -427,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_keeps_its_order_and_only_updates_a_structure_in_place() {
+    fn a_batch_keeps_its_order_and_an_update_is_a_build_at_its_destination() {
         let mut instances = vec![[0u32; 16]; 2];
         instances[1][14] = 0xBB00;
         let g = desc(0, [57, 6], [6, 4], 0x1000, 0x2000, 12);
@@ -444,11 +432,11 @@ mod tests {
         descs.extend(build(0xD00, inputs(0, 0, 2, 0, at(&instances)), 0));
         let ops = builds(4, at(&descs), BUILD_DESC);
         instances[1][14] = 0;
-        let flags = |op: &StructureOp| match op {
-            StructureOp::Build(j) => j.flags,
+        let dest = |op: &StructureOp| match op {
+            StructureOp::Build(j) => j.dest,
             _ => panic!("{op:?}"),
         };
-        assert_eq!((flags(&ops[0]), flags(&ops[1])), (0x21, 1));
+        assert_eq!((dest(&ops[0]), dest(&ops[1])), (0xA00, 0xB00));
         assert_eq!(ops[2], StructureOp::End(0xC00));
         let StructureOp::Build(Job {
             dest: 0xD00,
