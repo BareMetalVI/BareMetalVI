@@ -565,6 +565,8 @@ super::switches! {
     // Metal
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
+    COMPUTE_BARRIER_AFTER: List = "off", Metal, Experimental, Value,
+        "Own compute barriers only after listed programs, no range analysis: 1 or hashes (#526, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "on", Metal, Stable, UnlessZero,
@@ -621,6 +623,8 @@ super::switches! {
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
+    TRACE_BARRIER_PAIRS: Bool = "off", Metal, Diagnostic, Number,
+        "Every 300 frames, the program pairs our own compute barriers hold apart: how often, over what range (#526)";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,

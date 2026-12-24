@@ -86,6 +86,8 @@ pub struct Metal {
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// Pipeline state pointers of the programs of `BAREMETAL_COMPUTE_BARRIER_AFTER`.
+    pub(crate) barrier_after: std::cell::RefCell<Vec<usize>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
@@ -722,6 +724,7 @@ impl Metal {
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
+            barrier_after: Default::default(),
             pass_timing,
             samples: Default::default(),
             trace_enc: Default::default(),
@@ -1453,8 +1456,17 @@ impl ComputeBackend for Metal {
         b.gpu_address_at(title)
     }
 
+    fn share_pipeline(&self, p: &Pipeline, name: &str) {
+        self.note_barrier_after(p, name);
+    }
+
+    fn reads_dispatch_ranges(&self) -> bool {
+        crate::gfx::reads_dispatch_ranges(self)
+    }
+
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        self.note_barrier_after(p, name);
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() || crate::gfx::own_barriers::tracing_pairs() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }

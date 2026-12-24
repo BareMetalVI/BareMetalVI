@@ -16,16 +16,18 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    BarrierAfter,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 7] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::BarrierAfter, switches::COMPUTE_BARRIER_AFTER),
     ];
 
     fn bit(self) -> u8 {
@@ -192,6 +194,7 @@ impl Controller {
 }
 
 pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
+    baremetal_metal::gfx::log_barrier_pairs();
     static CONTROLLER: OnceLock<Option<Mutex<Controller>>> = OnceLock::new();
     let controller = CONTROLLER.get_or_init(|| {
         let spec = AB_SCHEDULE.var().ok()?;
@@ -234,6 +237,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         next.started = Instant::now();
         OVERRIDES.store(overrides, Relaxed);
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
+        baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
@@ -296,6 +300,11 @@ mod tests {
             Some(true)
         );
         assert_eq!(Switch::EncodeThread.selected(schedule.overrides(b)), None);
+        let last = Schedule::parse("COMPUTE_BARRIER_AFTER=1;60s").unwrap();
+        for (phase, on) in [(a, true), (b, false)] {
+            assert_eq!(Switch::BarrierAfter.selected(last.overrides(phase)), Some(on));
+            assert_eq!(Switch::ArgPlan.selected(last.overrides(phase)), None);
+        }
         for phase in [a, b, a2, b2] {
             for launch in [false, true] {
                 let bits = schedule.overrides(phase);
