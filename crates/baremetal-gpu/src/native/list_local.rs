@@ -1819,7 +1819,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             let (early, locked) = (early.found_sorted_by_work(), scan.found_sorted_by_work());
             let missed = named_offlock::missed(&early, &locked).count();
             named_offlock::count_missed("indices", missed);
-            if let Some(p) = prepared.filter(|_| missed != 0) {
+            if let Some(p) = prepared.as_mut().filter(|_| missed != 0) {
                 p.explain(t, lists, &early, &locked);
             }
         }

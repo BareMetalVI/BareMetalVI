@@ -203,6 +203,19 @@ fn decode_slot(
         guest.or(buffer),
     )
 }
+/// A buffer whose words were searched for indices of the `count` entries of the heap at `heap`.
+struct Read {
+    addr: u64,
+    len: usize,
+    /// A root constant buffer: its first 256 bytes do when the whole is not readable.
+    root: bool,
+    hash: HeldHash,
+    dispatch: bool,
+    heap: u64,
+    count: usize,
+    /// `verify`: what was read.
+    was: Option<Vec<u8>>,
+}
 type Batch = (Arc<HeapMeta>, Box<str>, u64, Vec<usize>, Vec<u64>);
 #[derive(Default)]
 pub(in crate::native) struct Prepared {
@@ -210,8 +223,14 @@ pub(in crate::native) struct Prepared {
     batches: [Vec<Batch>; 2],
     guest_heaps: HashMap<usize, (Arc<HeapMeta>, bool)>,
     resources: Seen,
-    /// The index words read, by address: what [`Self::explain`] reads again.
+    // Title memory the scan read. The title and the GPU go on writing it until the submission
+    // runs, so all of it is checked under `TITLE`: `slots_unchanged`, `recheck`.
+    /// Heap slots: address, bytes, and whether the heap is read in place.
+    slots: Vec<(u64, [u8; 32], bool)>,
+    /// Index words by address.
     words: HashMap<u64, Option<[u8; 4]>>,
+    buffers: Vec<Read>,
+    at: Option<std::time::Instant>,
 }
 impl Prepared {
     pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<Self> {
@@ -229,7 +248,11 @@ impl Prepared {
         guest: bool,
         visit: impl FnOnce(&mut dyn FnMut(Recording<'_>)),
     ) -> Option<Self> {
-        let mut out = Self::default();
+        let mut out = Self {
+            at: Some(std::time::Instant::now()),
+            ..Self::default()
+        };
+        let keep_bytes = offlock_mode() == Mode::Verify;
         let mut words = HashMap::default();
         let mut read_word = |addr| {
             *words.entry(addr).or_insert_with(|| {
@@ -268,6 +291,8 @@ impl Prepared {
             let mut views = None;
             for (i, data) in range.zip(bytes.as_chunks::<32>().0) {
                 slots.entry((id, i)).or_insert_with(|| {
+                    out.slots
+                        .push((h.start + i as u64 * h.step, *data, readable));
                     decode_slot(
                         data,
                         &memory.named_buffers,
@@ -386,6 +411,16 @@ impl Prepared {
                         return;
                     }
                     let n = read_buffer(memory, &mut buf, addr, len, fallback);
+                    out.buffers.push(Read {
+                        addr,
+                        len,
+                        root: fallback,
+                        hash: hash_ptr_fast(buf.as_ptr(), n),
+                        dispatch,
+                        heap: heap.map_or(0, |h| h.start),
+                        count,
+                        was: keep_bytes.then(|| buf[..n].to_vec()),
+                    });
                     scan_slice_words(&buf[..n], count, indices, bits);
                 };
                 match param(slot) {
@@ -491,6 +526,7 @@ impl Prepared {
         if !self.current(title)
             || (offlock_mode() == Mode::On
                 && (scan_fast_mode() == FastMode::Verify || heap_draw_trace_spec().is_some()))
+            || !self.settle(&title.host.memory())
         {
             return None;
         }
@@ -513,46 +549,157 @@ impl Prepared {
             })
             .collect()
     }
-    /// `verify`, for the first misses: whether the same scan misses them under the lock too (the
-    /// scans differ) or finds them there (title memory changed in between), and an index word that
-    /// changed.
+    /// Whether the heap slots read still hold what the scan read. Only after [`Self::current`],
+    /// under `TITLE`: the heaps are the same and as readable.
+    pub(in crate::native) fn slots_unchanged(&self) -> bool {
+        let _timer = ft::Timer::new(Metric::SyncNamedOfflockRecheck);
+        let moved = self.slots.iter().find_map(|(addr, was, readable)| {
+            let mut now = [0; 32];
+            if *readable {
+                // SAFETY: a slot of a heap that is mapped, by the contract above.
+                unsafe { copy_volatile(*addr as *const u8, &mut now) };
+            } else if !crate::native::safe_read(*addr as *const u8, &mut now) {
+                now = [0; 32];
+            }
+            (now != *was).then_some((addr, was, now))
+        });
+        if let Some((addr, was, now)) = moved {
+            ft::count(Metric::SyncNamedOfflockMoved, 1);
+            if log_change(0) {
+                tracing::warn!(
+                    slot = format!("{addr:#x}"), ?was, ?now, age = ?self.age(),
+                    "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: a heap slot changed after the early scan"
+                );
+            }
+        }
+        moved.is_none()
+    }
+    fn age(&self) -> Option<std::time::Duration> {
+        self.at.map(|at| at.elapsed())
+    }
+    /// Reads the buffers that changed since they were last read again: the indices they hold now,
+    /// as [`missed`] gives them. `None`: an index word changed, which can name another buffer.
+    fn recheck(&mut self, memory: &PoolTable) -> Option<Vec<(bool, u64, usize)>> {
+        thread_local! {
+            static READ: std::cell::RefCell<(PoolTlb, Vec<u8>)> = Default::default();
+        }
+        let _timer = ft::Timer::new(Metric::SyncNamedOfflockRecheck);
+        let age = self.age();
+        READ.with_borrow_mut(|(tlb, buf)| {
+            for (&addr, &was) in &self.words {
+                let mut word = [0; 4];
+                let now = match tlb.resolve_linear(memory, addr, 4) {
+                    // SAFETY: mapped until its pool is let go of, under `TITLE`.
+                    Some((_, ptr)) => Some(unsafe { ptr.cast::<[u8; 4]>().read_volatile() }),
+                    None => read_title_bytes(memory, addr, &mut word).then_some(word),
+                };
+                if now != was {
+                    ft::count(Metric::SyncNamedOfflockMoved, 1);
+                    if log_change(1) {
+                        tracing::warn!(
+                            word = format!("{addr:#x}"), ?was, ?now, ?age,
+                            "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: an index word changed after the early scan"
+                        );
+                    }
+                    return None;
+                }
+            }
+            let mut late = Vec::new();
+            for b in &mut self.buffers {
+                if let Some((_, ptr)) = tlb.resolve_linear(memory, b.addr, b.len as u64)
+                    && hash_ptr_fast(ptr, b.len) == b.hash
+                {
+                    continue;
+                }
+                let n = read_buffer(memory, buf, b.addr, b.len, b.root);
+                let now = &buf[..n];
+                let hash = hash_ptr_fast(now.as_ptr(), n);
+                if hash == b.hash {
+                    continue;
+                }
+                b.hash = hash;
+                ft::count(Metric::SyncNamedOfflockChanged, 1);
+                let (mut indices, mut bits) = (Vec::new(), Vec::new());
+                scan_slice_words(now, b.count, &mut indices, &mut bits);
+                if let Some(was) = &mut b.was {
+                    let words = |bytes: &[u8]| bytes.as_chunks::<4>().0.to_vec();
+                    let (old, new) = (words(was), words(now));
+                    // Only a word that is an index the early read did not have can be a miss.
+                    let first = new.iter().enumerate().find(|(_, w)| {
+                        let i = u32::from_le_bytes(**w) as usize;
+                        i != 0 && i < b.count && !old.contains(w)
+                    });
+                    if let Some((at, w)) = first
+                        && log_change(2)
+                    {
+                        tracing::warn!(
+                            buffer = format!("{:#x}", b.addr), len = b.len, root_cbv = b.root,
+                            b.dispatch, b.heap, dword = at,
+                            was = ?old.get(at).map(|w| u32::from_le_bytes(*w)), now = u32::from_le_bytes(*w),
+                            early_bytes = was.len(), late_bytes = n, ?age,
+                            "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: a buffer changed after the early scan"
+                        );
+                    }
+                    *was = now.to_vec();
+                }
+                late.extend(indices.into_iter().map(|i| (b.dispatch, b.heap, i)));
+            }
+            Some(late)
+        })
+    }
+    /// [`Self::recheck`] into the batches; `false`: scan the lists again.
+    fn settle(&mut self, memory: &PoolTable) -> bool {
+        let Some(late) = self.recheck(memory) else {
+            return false;
+        };
+        for (dispatch, heap, i) in late {
+            let batches = &mut self.batches[usize::from(dispatch)];
+            if let Some((h, _, _, indices, bits)) = batches.iter_mut().find(|b| b.0.start == heap) {
+                push_bit_index(i, indices, bits, h.count);
+            }
+        }
+        true
+    }
+    /// `verify`, for a submission with misses left: `raced`, a buffer changed between the recheck
+    /// and the locked scan and holds them all; else, for the first ones, how many the same scan
+    /// misses under the lock (above 0: the scans differ).
     pub(in crate::native) fn explain(
-        &self,
+        &mut self,
         title: &MetalTitle,
         lists: &Lists<'_>,
         early: &Sorted,
         locked: &Sorted,
     ) {
-        static LEFT: AtomicU64 = AtomicU64::new(32);
-        if LEFT
-            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .is_err()
-        {
+        let late = self.recheck(&title.host.memory()).unwrap_or_default();
+        let raced = missed(early, locked).all(|m| late.contains(&m));
+        ft::count(Metric::SyncNamedOfflockRaced, u64::from(raced));
+        if !log_change(3) {
             return;
         }
-        let Some(mut again) = Self::prepare(lists) else {
-            return;
-        };
-        let missed_by_rescan = again.found(title).map(|found| {
-            let mut scan = HeapDrawScan::new_fast(title.host.memory(), true);
-            scan.absorb(title, &found);
-            missed(&scan.found_sorted_by_work(), locked).count()
-        });
-        let mut changed = self
-            .words
-            .iter()
-            .filter_map(|(at, was)| Some((at, was, again.words.get(at)?)))
-            .filter(|(_, was, now)| was != now);
-        let first = changed.next();
-        let words = usize::from(first.is_some()) + changed.count();
+        let missed_by_rescan = Self::prepare(lists)
+            .and_then(|mut again| again.found(title))
+            .map(|found| {
+                let mut scan = HeapDrawScan::new_fast(title.host.memory(), true);
+                scan.absorb(title, &found);
+                missed(&scan.found_sorted_by_work(), locked).count()
+            });
         tracing::warn!(
             missed = ?missed(early, locked).take(4).collect::<Vec<_>>(),
+            raced,
             ?missed_by_rescan,
-            words_changed = words,
-            first_word = ?first,
             "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: missed (dispatch, heap, index)"
         );
     }
+}
+
+/// `verify`: whether to log one more of 32 lines about a changed slot (0), index word (1) or
+/// buffer (2), or a miss (3).
+fn log_change(kind: usize) -> bool {
+    static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(32) }; 4];
+    offlock_mode() == Mode::Verify
+        && LEFT[kind]
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
 }
 
 fn index_word_address(addr: u64, size: u32, offset: u32) -> Option<u64> {
@@ -762,6 +909,96 @@ mod tests {
             &mut None,
         );
         assert_eq!(name, None);
+    }
+
+    /// What is written between the early scan and the lock is found: in a buffer read in its pool
+    /// or through the kernel, and an index word or a heap slot sends the submission back.
+    #[test]
+    fn a_late_write_is_read_again_under_the_lock() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        let put = |at: *mut u32, value: u32| {
+            // SAFETY: a word of one of the leaked buffers below.
+            unsafe { at.write_volatile(value) }
+        };
+        let leak = |words: usize| Box::leak(vec![0u32; words].into_boxed_slice()).as_mut_ptr();
+        let memory = Arc::new(PoolTable::default());
+        let title = Title::new(Backend::default(), memory.clone());
+        let heap = title
+            .host
+            .heap(HeapKind::Resource, leak(32 * 8) as u64, 32)
+            .unwrap();
+        let (root_cbv, pool, index) = (leak(CBV_BYTES / 4), leak(0x4000), leak(1));
+        let info = PoolInfo {
+            id: 1,
+            base: pool as usize,
+            len: 0x1_0000,
+            memory_entry: None,
+        };
+        memory.pool_created(&info);
+        memory.mapped(0x4_0000_0000, 0x1_0000, &info, 0);
+        crate::descriptor::record(heap.start, View::Constant(0x4_0000_0100, 256));
+        crate::descriptor::record(heap.start + 32, View::Shader(12, None));
+        title.host.register_buffer(12, index as u64, 4);
+        memory.named_buffers.update(12, Some((index as u64, 4)));
+        let binding = Binding {
+            heap: true,
+            views: vec![(0, crate::native::list::View::Cbv)],
+            texture_indices: vec![StageTextureIndex {
+                table: 1,
+                entry: 1,
+                constants: 2,
+                dword: 0,
+                mask: u32::MAX,
+                byte_offset: 0,
+                base_view: None,
+                stride: 0,
+                wide: false,
+            }],
+            ..Binding::default()
+        };
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding),
+        }));
+        list.set_compute_root_view(0, root_cbv as u64);
+        list.set_compute_root_table(1, &heap, 0);
+        list.set_compute_root_constants(2, &[0]);
+        list.dispatch(1, 1, 1).unwrap();
+        put(index, 5);
+        let scan = || {
+            Prepared::scan(&memory, true, false, |visit| {
+                for cmd in &list.cmds {
+                    Recording::record(cmd, visit);
+                }
+            })
+            .unwrap()
+        };
+        let indices = |p: &Prepared| {
+            let mut found = p.batches[1][0].3.clone();
+            found.sort_unstable();
+            found
+        };
+
+        let mut early = scan();
+        assert!(early.slots_unchanged() && early.settle(&memory));
+        assert_eq!(indices(&early), [0, 5], "the root constant and the index");
+        put(root_cbv.wrapping_add(7), 9);
+        put(pool.wrapping_add(0x100 / 4 + 3), 11);
+        assert!(early.settle(&memory));
+        let mut locked = HeapDrawScan::new_fast(memory.clone(), true);
+        locked.visit_native_list(&title, &list);
+        assert_eq!(indices(&early), [0, 5, 9, 11]);
+        assert_eq!(locked.found_sorted_by_work()[1][0].1, [0, 5, 9, 11]);
+        assert_eq!(early.recheck(&memory), Some(vec![]), "nothing new since");
+
+        put(index, 6);
+        assert!(!early.settle(&memory), "an index word");
+        let early = scan();
+        crate::descriptor::record(heap.start, View::Constant(root_cbv as u64, 256));
+        assert!(!early.slots_unchanged(), "a heap slot");
     }
 
     #[test]
