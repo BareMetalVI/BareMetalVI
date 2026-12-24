@@ -556,29 +556,16 @@ impl Prepared {
         title: &Title<B>,
         found: HeapFound<B>,
     ) -> Option<HeldScan<B>> {
-        let mut records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)> = Vec::new();
-        let mut next = 0;
+        let mut first: Vec<held_first::Entries<B>> = Vec::new();
         for (addr, slot, readable) in &self.slots {
             if !readable {
                 return None;
             }
-            // As `held_unchanged` reads it.
-            let mut record: [u8; 12] = slot[..12].try_into().expect("12 bytes");
-            if is_direct_guest(&record) {
-                record[4..8].copy_from_slice(&slot[12..16]);
-            }
-            match records.last_mut() {
-                Some((heap, _, end, hash)) if *addr == next && *end < heap.count => {
-                    *end += 1;
-                    hash.used = fold_record_fast(hash.used, &record);
-                }
-                _ => {
-                    let (heap, at) = title.host.heap_at(*addr)?;
-                    let hash = HeldHash::new(fold_record_fast(0, &record));
-                    records.push((heap, at, at + 1, hash));
-                }
-            }
-            next = addr + 32;
+            let known = held_first::entry_at(&first, *addr);
+            let (heap, at) = known.or_else(|| title.host.heap_at(*addr))?;
+            let head = slot[..16].try_into().expect("16 bytes");
+            let hash = held_first::entry_hash(at, head);
+            held_first::add(&mut first, &heap, at >> 6, 1 << (at & 63), hash);
         }
         let read = |b: Read| BufRec {
             addr: b.addr,
@@ -593,12 +580,12 @@ impl Prepared {
             fp: 0,
             bufs: self.buffers.into_iter().map(read).collect(),
             deps: HeldDeps {
-                records,
+                records: Vec::new(),
                 words: self.words.into_iter().collect(),
                 hash_mode: HeldHashMode::Fast,
                 pool_gen: title.host.memory().generation(),
+                first: Some(first),
             },
-            first: true,
         })
     }
     /// Whether the heap slots read still hold what the scan read. Only after [`Self::current`],

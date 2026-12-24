@@ -133,6 +133,8 @@ metrics! {
     BakeHeldSkipped => ("bake_held_skipped", Count),
     // Of those, the ones served by the scan of their own submission.
     BakeHeldKept => ("bake_held_kept", Count),
+    // Their buffers that held something else by then and were searched again.
+    BakeHeldChangedBufs => ("bake_held_changed_bufs", Count),
     BakeHeldRevalidated => ("bake_held_revalidated", Count),
     BakeHeldChanged => ("bake_held_changed", Count),
     BakeSkipMissed => ("bake_skip_missed", Count),
@@ -455,6 +457,7 @@ impl Metric {
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
                     | Self::BakeHeldScanned | Self::BakeHeldSkipped | Self::BakeHeldKept
+                    | Self::BakeHeldChangedBufs
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
@@ -1034,6 +1037,7 @@ mod tests {
         let kept = [
             LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws,
             SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
+            BakeHeldChangedBufs,
         ];
         let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
         for metric in kept {

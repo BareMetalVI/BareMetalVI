@@ -756,6 +756,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
         {
             ft::count(Metric::BakeScanRawViewHits, 1);
             if let Some(d) = deps.as_mut()
+                && d.first.is_none()
                 && seen_dep_records
                     .as_deref_mut()
                     .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
@@ -764,12 +765,16 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             }
             return cached.resolved;
         }
+        if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
+            held_first::note(host, first, table, entry, entry + 1, None);
+        }
         let record = host.entry_record(table, entry);
         let rec_hash = deps.as_ref().map_or(HeldHash::default(), |d| {
             let dep_rec = dep_record(host, table, entry, record, None, None);
             d.hash_mode.records(std::slice::from_ref(&dep_rec))
         });
         if let Some(d) = deps.as_mut()
+            && d.first.is_none()
             && seen_dep_records
                 .as_deref_mut()
                 .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
@@ -1290,6 +1295,9 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
     pool_gen: u64,
+    /// For a scan of all lists of a submission (`BAREMETAL_BAKE_HELD_FIRST`), in place of
+    /// `records`: each table entry once.
+    first: Option<Vec<held_first::Entries<B>>>,
 }
 
 /// What a scan found, and all it read: what tells later whether it would find the same.
@@ -1298,8 +1306,6 @@ pub(crate) struct HeldScan<B: PresentBackend + DescriptorBackend> {
     fp: u64,
     bufs: Vec<BufRec>,
     deps: HeldDeps<B>,
-    /// Of all the lists of their submission, by that submission (`BAREMETAL_BAKE_HELD_FIRST`).
-    first: bool,
 }
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
@@ -1314,7 +1320,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0 };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0, first: None };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -2228,6 +2234,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             ..
         } = self;
         let part = if work == Work::Draws { draws } else { dispatches };
+        // Each table entry and index word is read once, unless the notes are for one list.
+        let once = deps.as_ref().is_none_or(|d| d.first.is_some());
         let probe_only = *probe_only;
         let fast = *fast;
         let prepare = *prepare_tex_idx;
@@ -2305,7 +2313,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         && let Some(first_addr) = table_addr.checked_add(u64::from(first_off))
                         && let Some(span_len) = prev_off.checked_sub(first_off).and_then(|d| d.checked_add(4))
                     {
-                        if deps.is_none()
+                        if once
                             && !seen_texture_spans.insert((heap_start, first_addr, valid_slots, s.stride))
                         {
                             continue;
@@ -2321,7 +2329,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 // SAFETY: `rel + 4 <= span_len` inside linear pool mapping.
                                 let word = unsafe { ptr.add(rel).cast::<[u8; 4]>().read_volatile() };
                                 if let Some(d) = deps.as_mut()
-                                    && seen_dep_words.insert(address)
+                                    && (once || seen_dep_words.insert(address))
                                 {
                                     d.words.push((address, Some(word)));
                                 }
@@ -2520,7 +2528,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         if want_cbv == 0 {
                             continue;
                         }
-                        if deps.is_none() {
+                        if once {
                             let need = seen_table_slots
                                 .entry((heap_start, th.start))
                                 .or_default()
@@ -2565,7 +2573,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 }
                                 _ => {}
                             };
-                            if let Some(d) = deps.as_mut() {
+                            // Noted before they are searched: what changes in between is found changed.
+                            if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
+                                held_first::note(host, first, th, at, end, only);
+                            }
+                            if let Some(d) = deps.as_mut().filter(|_| !once) {
                                 let fold_fp = hash_mode == HeldHashMode::Legacy && (probe_only || has_bufs || !fast);
                                 let mut fp_val = fp.get();
                                 let mut rec_hash = HeldHash::default();
@@ -3593,7 +3605,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             *same
                         }
                         _ => self.held_unchanged(
-                            &e.2.bufs,
+                            // `changed_buffers` looks at those of a scan that was kept.
+                            if e.2.deps.first.is_some() { &[] } else { &e.2.bufs },
                             &e.2.deps,
                             hashed,
                             records_hashed,
@@ -3623,11 +3636,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if let Some(held) = hit.cloned() {
                 let found = &held.found;
                 skipped += 1;
-                kept += u64::from(held.first);
+                let first = held.deps.first.is_some();
+                kept += u64::from(first);
                 if !again {
                     scan.absorb(self, found);
+                    if first {
+                        let hashed = (verify || verify_first).then_some(&mut *hashed);
+                        scan.absorb(self, &self.changed_buffers(&held, reval_tlb, scratch, hashed));
+                    }
                 }
-                if verify || held.first && verify_first {
+                if verify || first && verify_first {
                     let (fresh, _, fresh_bufs, _) =
                         self.fresh_found(&mut sub, list, hash_mode);
                     let mut seg_missed = 0u64;
@@ -3650,10 +3668,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 continue;
             }
             scanned += 1;
+            if let Some(old) = cache.get(&key).filter(|e| e.2.deps.first.is_some()).map(|e| e.2.clone()) {
+                // Lists that share a scan are scanned again together and share that one.
+                let key = |list: &Rc<NativeList<B>>| Rc::as_ptr(list) as usize;
+                let shares = |list: &&Rc<NativeList<B>>| cache.get(&key(list)).is_some_and(|e| Rc::ptr_eq(&e.2, &old));
+                let lists: Vec<_> = held.iter().filter(shares).collect();
+                let mut new = self.scan_together(&mut sub, &lists);
+                // The one the next of these lists is looked up with.
+                new.deps.pool_gen = pool_gen;
+                let new = Rc::new(new);
+                scan.absorb(self, &new.found);
+                for list in lists {
+                    cache.insert(key(list), (Rc::downgrade(list), serial, new.clone(), 0));
+                }
+                checked = Some((new, true));
+                continue;
+            }
             let (found, fp, bufs, deps) =
                 self.fresh_found(&mut sub, list, hash_mode);
             scan.absorb(self, &found);
-            cache.insert(key, (Rc::downgrade(list), serial, Rc::new(HeldScan { found, fp, bufs, deps, first: false }), 0));
+            cache.insert(key, (Rc::downgrade(list), serial, Rc::new(HeldScan { found, fp, bufs, deps }), 0));
         }
         std::mem::swap(&mut scan.static_record_buf_cache, &mut sub.static_record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
@@ -3726,6 +3760,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             words: Vec::new(),
             hash_mode,
             pool_gen: self.host.memory().generation(),
+            first: None,
         });
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
@@ -3819,6 +3854,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     return false;
                 }
             }
+            if !deps.first.iter().flatten().all(|e| e.unchanged(&self.host)) {
+                return false;
+            }
         }
         {
             let _t = ft::Timer::new(Metric::HeldRevalWords);
@@ -3869,7 +3907,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let (mut race, mut settled) = (false, true);
         for f in fresh {
             let Some(old) = cached.iter().find(|c| c.addr == f.addr && c.len == f.len).filter(|c| c.hash.used != f.hash.used) else { continue };
-            race |= hashed.get(&(f.addr, f.len, f.fallback)).is_some_and(|h| h.used == old.hash.used);
+            race |= hashed.get(&(f.addr, f.len, f.fallback)).is_some_and(|h| h.used != f.hash.used);
             let n = read_buffer(&memory, scratch, f.addr, f.len, f.fallback);
             settled &= mode.bytes(&scratch[..n]).used == f.hash.used;
         }
@@ -3932,6 +3970,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             words: Vec::new(),
             hash_mode: HeldHashMode::Legacy,
             pool_gen: self.host.memory().generation(),
+            first: None,
         });
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
@@ -5398,6 +5437,7 @@ mod tests {
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
             pool_gen: 0,
+            first: None,
         });
         held_scan.visit_draw(
             &title,
@@ -5415,6 +5455,7 @@ mod tests {
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
             pool_gen: 0,
+            first: None,
         });
         held_scan.visit_draw(
             &title,

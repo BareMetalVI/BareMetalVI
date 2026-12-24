@@ -4,6 +4,7 @@
 //! ([`Title::scan_held_in`]).
 use super::*;
 use crate::native::ab;
+use crate::native::host::{NativeHost, read_volatile_16};
 use std::sync::OnceLock;
 
 /// The mode for the next submission. It needs the cache of `BAREMETAL_BAKE_HELD_ONCE`, and the
@@ -21,15 +22,135 @@ pub(in crate::native) fn mode() -> FastMode {
     }
 }
 
+/// Entries of a table heap that a scan read: which, as sets of 64, and the sum of their hashes.
+/// An entry read twice counts twice in both.
+pub(in crate::native) struct Entries<B: PresentBackend + DescriptorBackend> {
+    heap: Rc<NativeHeap<B>>,
+    read: Vec<(u32, u64)>,
+    sum: u64,
+}
+
+/// The hash of entry `at` by its first 16 bytes: its record, and the check word that stands for
+/// the rest of a buffer's. The hashes of many are added up, so each has to be mixed well by
+/// itself: the last steps are splitmix64's.
+#[inline]
+pub(super) fn entry_hash(at: usize, head: [u8; 16]) -> u64 {
+    let head = u128::from_le_bytes(head);
+    let h = fold(fold(at as u64, head as u64), (head >> 64) as u64);
+    let h = (h ^ h >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let h = (h ^ h >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ h >> 31
+}
+
+/// The sum of the hashes that the entries `bits` of the 64 of `set` have now.
+fn sum<B: PresentBackend + DescriptorBackend>(
+    host: &NativeHost<B>,
+    heap: &NativeHeap<B>,
+    set: usize,
+    mut bits: u64,
+) -> u64 {
+    let readable = host.records_readable_heap(heap);
+    let step = NativeHost::<B>::step_bytes(heap.kind);
+    let mut sum = 0u64;
+    while bits != 0 {
+        let at = set * 64 + bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let handle = (heap.start + at as u64 * step) as *const u8;
+        let head = if readable {
+            // SAFETY: the heap's whole range is readable, and `note` keeps `at` inside it.
+            unsafe { read_volatile_16(handle) }
+        } else {
+            let mut head = [0; 16];
+            crate::native::safe_read(handle, &mut head);
+            head
+        };
+        sum = sum.wrapping_add(entry_hash(at, head));
+    }
+    sum
+}
+
+/// Files the entries `bits` of `set`, which `heap` has, with the `sum` of their hashes.
+pub(super) fn add<B: PresentBackend + DescriptorBackend>(
+    first: &mut Vec<Entries<B>>,
+    heap: &Rc<NativeHeap<B>>,
+    set: usize,
+    bits: u64,
+    sum: u64,
+) {
+    let known = first.iter().rposition(|e| Rc::ptr_eq(&e.heap, heap));
+    let known = known.unwrap_or_else(|| {
+        first.push(Entries {
+            heap: heap.clone(),
+            read: Vec::new(),
+            sum: 0,
+        });
+        first.len() - 1
+    });
+    let entries = &mut first[known];
+    entries.sum = entries.sum.wrapping_add(sum);
+    match entries.read.last_mut() {
+        Some((last, had)) if *last as usize == set && *had & bits == 0 => *had |= bits,
+        _ => entries.read.push((set as u32, bits)),
+    }
+}
+
+/// Notes what the entries `at..end` of `heap` hold, without those that `only` (a bit each, for
+/// up to 64) leaves out.
+pub(super) fn note<B: PresentBackend + DescriptorBackend>(
+    host: &NativeHost<B>,
+    first: &mut Vec<Entries<B>>,
+    heap: &Rc<NativeHeap<B>>,
+    at: usize,
+    end: usize,
+    only: Option<u64>,
+) {
+    let (mut from, end) = (at, end.min(heap.count));
+    while from < end {
+        let set = from >> 6;
+        let to = end.min((set + 1) << 6);
+        let all = u64::MAX >> (64 - (to - from));
+        let bits = (all & only.map_or(u64::MAX, |m| m >> (from - at))) << (from & 63);
+        add(first, heap, set, bits, sum(host, heap, set, bits));
+        from = to;
+    }
+}
+
+/// The heap of `first` that has its entry at `handle`, and which that is.
+pub(super) fn entry_at<B: PresentBackend + DescriptorBackend>(
+    first: &[Entries<B>],
+    handle: u64,
+) -> Option<(Rc<NativeHeap<B>>, usize)> {
+    first.iter().rev().find_map(|Entries { heap, .. }| {
+        let step = NativeHost::<B>::step_bytes(heap.kind);
+        let at = (handle.checked_sub(heap.start)? / step) as usize;
+        (at < heap.count).then(|| (heap.clone(), at))
+    })
+}
+
+impl<B: PresentBackend + DescriptorBackend> Entries<B> {
+    /// Whether all of them still hold the same.
+    pub(super) fn unchanged(&self, host: &NativeHost<B>) -> bool {
+        let count = self.read.iter().map(|r| u64::from(r.1.count_ones()));
+        ft::count(Metric::HeldRevalRecordCount, count.sum());
+        let now = self.read.iter().fold(0u64, |now, &(set, bits)| {
+            now.wrapping_add(sum(host, &self.heap, set as usize, bits))
+        });
+        now == self.sum
+    }
+}
+
 impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     /// From here on the scan notes what it reads, for [`Self::noted`].
     pub(in crate::native) fn note_reads(&mut self) {
+        // A hit in it is not noted.
+        self.raw_view_cache.clear();
         self.bufs = Some(Vec::new());
         self.deps = Some(HeldDeps {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
             pool_gen: self.memory.generation(),
+            first: Some(Vec::new()),
         });
     }
 
@@ -58,7 +179,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp: 0,
             bufs,
             deps,
-            first: true,
         })
     }
 
@@ -102,6 +222,67 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 }
 
+impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// One scan of `lists`, of one submission, that notes what it reads. `scan` is scratch.
+    pub(super) fn scan_together(
+        &self,
+        scan: &mut HeapDrawScan<B>,
+        lists: &[&Rc<NativeList<B>>],
+    ) -> HeldScan<B> {
+        scan.clear_reuse_keep_caches();
+        scan.note_reads();
+        // The caller's scan opens the mirror scope when it absorbs this.
+        scan.since = Some(std::time::Instant::now());
+        for list in lists {
+            scan.visit_native_list(self, list);
+        }
+        scan.noted().expect("noted from the start")
+    }
+
+    /// What the buffers of `kept` name that no longer hold what its scan read there. Nothing else
+    /// is read because of what is in a buffer, so the rest of `kept` still stands.
+    pub(super) fn changed_buffers(
+        &self,
+        kept: &HeldScan<B>,
+        map_cache: &mut MapCache,
+        buf: &mut Vec<u8>,
+        mut hashed: Option<&mut HashMap<(u64, usize, bool), HeldHash>>,
+    ) -> HeapFound<B> {
+        let _timer = ft::Timer::new(Metric::HeldRevalBufs);
+        let memory = self.host.memory();
+        let mut bytes = 0;
+        let mut changed = kept.bufs.iter().collect::<Vec<_>>();
+        changed.retain(|b| {
+            bytes += b.len as u64;
+            let mapped = resolve_linear(&memory, map_cache, b.addr, b.len as u64);
+            let now = if let Some((_, ptr)) = mapped {
+                hash_ptr_fast(ptr, b.len)
+            } else {
+                let n = read_buffer(&memory, buf, b.addr, b.len, b.fallback);
+                HeldHashMode::Fast.bytes(&buf[..n])
+            };
+            if let Some(hashed) = &mut hashed {
+                hashed.insert((b.addr, b.len, b.fallback), now);
+            }
+            now.used != b.hash.used
+        });
+        ft::count(Metric::HeldRevalBytes, bytes);
+        ft::count(Metric::BakeHeldChangedBufs, changed.len() as u64);
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        let search = |(heap, _, name, _, work): &(Rc<NativeHeap<B>>, _, Rc<str>, _, _)| {
+            let (mut indices, mut seen) = (Vec::new(), Vec::new());
+            for b in &changed {
+                let n = read_buffer(&memory, buf, b.addr, b.len, b.fallback);
+                scan_slice_words(&buf[..n], heap.count, &mut indices, &mut seen);
+            }
+            (heap.clone(), indices, name.clone(), 0, *work)
+        };
+        kept.found.iter().map(search).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::named_offlock::{Prepared, Recording};
@@ -111,7 +292,8 @@ mod tests {
     use crate::native::memory::{PoolInfo, PoolObserver};
 
     /// Two lists of one submission wait. What its scan found, under the lock or by the scan
-    /// thread, stands for both until a buffer, a heap slot or an index word it read changes.
+    /// thread, stands for both until a heap slot or an index word it read changes. Then both are
+    /// scanned again, once. A buffer that changes is searched alone.
     #[test]
     fn waiting_lists_are_scanned_again_only_once_something_read_for_them_changed() {
         let leak = |words: usize| Box::leak(vec![0u32; words].into_boxed_slice()).as_mut_ptr();
@@ -200,7 +382,8 @@ mod tests {
                 });
                 first = read.unwrap().keep(&title, first.found).unwrap();
             }
-            title.held_first = Some(Rc::new(first));
+            let first = Rc::new(first);
+            title.held_first = Some(first.clone());
             title.wait_queue(1, 10, 0, 1);
             title.submit_synced(1, lists.map(|l| (l, vec![])).into());
             assert!(title.held_first.is_none());
@@ -208,30 +391,38 @@ mod tests {
             let mut held = || {
                 let mut scan = HeapDrawScan::new_fast(memory.clone(), true);
                 title.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Fast);
-                let own = title.held_scanned.values().filter(|e| e.2.first).count();
-                (scan.found().0, own)
+                let mut kept = title.held_scanned.values().map(|e| e.2.clone());
+                let one = kept.next().unwrap();
+                assert!(kept.all(|scan| Rc::ptr_eq(&scan, &one)), "both share it");
+                (scan.found().0, one)
             };
-            assert_eq!(held(), (vec![0, 3, 5, 7, 9], 2), "not scanned again");
-            let now = match change {
+            let (found, kept) = held();
+            assert_eq!(found, [0, 3, 5, 7, 9]);
+            assert!(Rc::ptr_eq(&kept, &first), "not scanned again");
+            let (now, stands) = match change {
                 0 => {
                     put(pool.wrapping_add(0x2ffc / 4), 11);
-                    vec![0, 3, 5, 7, 9, 11]
+                    (vec![0, 3, 5, 7, 9, 11], true)
                 }
                 1 => {
                     put(pool.wrapping_add(0x4000 / 4), 13);
-                    vec![0, 3, 5, 9, 13]
+                    (vec![0, 3, 5, 7, 9, 13], true)
                 }
                 2 => {
                     put(index, 6);
-                    vec![0, 3, 6, 7, 9]
+                    (vec![0, 3, 6, 7, 9], false)
                 }
                 _ => {
                     crate::descriptor::record(heap.start, View::Constant(va as u64 + 0x5000, 256));
-                    vec![0, 3, 5, 9]
+                    (vec![0, 3, 5, 9], false)
                 }
             };
-            assert_eq!(held(), (now.clone(), 0), "early {early}, change {change}");
-            assert_eq!(held(), (now, 0));
+            let (found, again) = held();
+            assert_eq!(found, now, "early {early}, change {change}");
+            assert_eq!(Rc::ptr_eq(&again, &first), stands);
+            let (found, kept) = held();
+            assert_eq!(found, now);
+            assert!(Rc::ptr_eq(&kept, &again), "kept in turn");
         }
     }
 }
