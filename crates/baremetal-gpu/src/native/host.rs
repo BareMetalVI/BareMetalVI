@@ -320,6 +320,9 @@ pub(super) mod arg_plan;
 mod note_written;
 #[path = "quick_run.rs"]
 mod quick_run;
+#[cfg(target_os = "macos")]
+#[path = "slot_runs.rs"]
+mod slot_runs;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
@@ -386,6 +389,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
     direct_pool_mru: RefCell<direct_vsharp::DirectPoolMru>,
+    #[cfg(target_os = "macos")]
+    slots: slot_runs::SlotRuns,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -1096,6 +1101,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS)),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -2344,7 +2351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                     None => None,
                 };
-                let direct = mirrored.get(&index).is_some_and(|s| s.direct_pool.is_some());
+                let direct = mirrored.get(&index).is_some_and(|s| s.direct_pool.is_some()) || heap.is_pure(index);
                 (direct || now != was).then_some((index, addr, len, was, now))
             };
             let moved: Vec<_> = match &changed {
@@ -2851,6 +2858,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             )),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
+            pure: Default::default(),
         });
         self.heaps.borrow_mut().push(heap.clone());
         Ok(heap)
@@ -3449,6 +3457,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
+        Self::stamp_pure(&heap, index..index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
         let record = if readable {
@@ -3580,6 +3589,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 let op_idx = run_start + offset;
                 self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                Self::stamp_pure(heap, *index..*index + 1);
                 let (record, guest) = if *readable {
                     if guest_heap && *index < heap.count {
                         // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
@@ -5078,28 +5088,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
-        let promote_typed = binding
-            .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
-        let typed_masks = binding.and_then(|b| match &b.ps {
-            Some(ps) => super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
-            None => b.typed_buf_masks,
-        });
+        let typed_reads = quick_run::TypedReads::of(binding);
         let mut views = self.quick_views.replace(quick_run::Views::new());
         views.clear();
         #[cfg(target_os = "macos")]
         let mut scanned_told = None;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            let slot_promote = if !promote_typed {
-                quick_run::TypedPromote::None
-            } else if let Some(m) = typed_masks {
-                match m.get(slot).copied().unwrap_or(0) {
-                    0 => quick_run::TypedPromote::None,
-                    bits => quick_run::TypedPromote::Mask(*at, bits),
-                }
-            } else {
-                quick_run::TypedPromote::All
-            };
+            let slot_promote = typed_reads.table(slot, *at);
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -5173,6 +5169,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
+            Self::stamp_pure(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
@@ -6151,6 +6148,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
+            pure: Default::default(),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
         Ok(heap)
@@ -7472,7 +7470,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.take_told_slots();
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
-        self.claim_queued_guest_views();
+        self.take_slots(lists);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console

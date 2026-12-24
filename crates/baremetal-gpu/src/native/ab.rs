@@ -16,16 +16,18 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    SlotRuns,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 7] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::SlotRuns, switches::SLOT_RUNS),
     ];
 
     fn bit(self) -> u8 {
@@ -306,6 +308,14 @@ mod tests {
                 assert_eq!(Switch::resolve(0, Switch::PlainReads, launch), launch);
             }
         }
+    }
+
+    #[test]
+    fn slot_runs_can_change_inside_a_run() {
+        let schedule = Schedule::parse("SLOT_RUNS=1;15s").unwrap();
+        let [on, off] = [1, 2].map(|number| schedule.overrides(Phase { number, started: Instant::now() }));
+        assert!(Switch::resolve(on, Switch::SlotRuns, false) && !Switch::resolve(off, Switch::SlotRuns, true));
+        assert!(!Switch::resolve(on, Switch::ArgPlan, false));
     }
 
     #[test]

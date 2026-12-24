@@ -1,0 +1,825 @@
+//! `BAREMETAL_SLOT_RUNS`: every view slot the tables of a submission reach, read once.
+//!
+//! The title's view heap is a ring: nearly every slot is new at each submission, and each of some 23,000 tables a frame
+//! read its own part of it, stamping each slot for a next look that rarely came. Here a submission's tables are gathered
+//! first and their slots read in merged runs. A plain buffer slot becomes its heap entry from its 32 bytes and one word
+//! about the title page it starts in ([`PageWords`]). It is written whenever it is read, so nothing has to say whether it
+//! is current: kept of it are a bit ([`NativeHeap::pure`]) and its title range, for remaps. Every other changed slot goes
+//! through the code a table's scan uses.
+use super::guest_descriptors::is_typed_candidate_v;
+use super::quick_run::{TypedPromote, TypedReads};
+use super::*;
+use baremetal_backend::guest_descriptor::{NULL_VSHARP, VIEW_TAG, slot_check, vsharp_range};
+use std::cell::{Ref, RefMut};
+use std::ops::Range;
+use std::time::Instant;
+
+/// The console's memory page.
+const PAGE: u32 = 16;
+/// The title pages a V# can start in: a pool view's address has 40 bits.
+const PAGES: usize = 1 << (40 - PAGE);
+/// The most pages a view may touch, as in [`NativeHost::try_write_direct_vsharp`].
+const REACH: usize = 2048;
+/// Metal buffers over pools start at 16 KiB pages and GPU addresses have 48 bits: the bits outside hold the reach.
+const BASE: u64 = 0xffff_ffff_c000;
+/// Looked up: no whole page of one pool mapping.
+const NONE: u64 = 1 << 63;
+/// Of this many commands one is timed, and charged as many times.
+const TIMED: u32 = 7;
+
+/// The switch, with what is kept between submissions.
+pub(super) struct SlotRuns {
+    pub(super) mode: PrepMode,
+    pages: RefCell<PageWords>,
+    /// For their memory.
+    spare: RefCell<Vec<Wanted>>,
+    commands: Cell<u32>,
+    pub(super) differs: Cell<u64>,
+}
+
+impl SlotRuns {
+    pub(super) fn new(mode: PrepMode) -> Self {
+        Self { mode, pages: RefCell::default(), spare: RefCell::default(), commands: Cell::new(0), differs: Cell::new(0) }
+    }
+
+    /// Times one command in [`TIMED`] for `slot_time`: a timer on each would itself cost half a millisecond a frame.
+    #[inline]
+    pub(super) fn sample(&self) -> Option<Sample> {
+        let n = self.commands.get().wrapping_add(1);
+        self.commands.set(n);
+        if n % TIMED == 0 { frame_time::start().map(Sample) } else { None }
+    }
+}
+
+pub(super) struct Sample(Instant);
+
+impl Drop for Sample {
+    fn drop(&mut self) { frame_time::count(Metric::SlotTime, u64::from(TIMED) * self.0.elapsed().as_nanos() as u64); }
+}
+
+/// For each title page, the GPU address of its first byte and, in the low bits, how many pages from it on one mapping
+/// holds (at most [`REACH`]); 0 is not looked up yet.
+#[derive(Default)]
+struct PageWords {
+    words: Vec<u64>,
+    generation: u64,
+}
+
+impl PageWords {
+    /// Forgets the pages whose mappings changed, and those before them whose reach they end or extend.
+    fn follow(&mut self, memory: &PoolTable, generation: u64) {
+        if self.generation == generation && !self.words.is_empty() { return; }
+        let changed = if self.words.is_empty() { None } else { memory.changed_since(self.generation) };
+        self.generation = generation;
+        let Some(changed) = changed else {
+            self.words = vec![0; PAGES];
+            return;
+        };
+        for (from, to) in changed {
+            let (from, to) = ((from >> PAGE).min(PAGES), to.div_ceil(1 << PAGE).min(PAGES));
+            for page in from.saturating_sub(REACH)..from {
+                if (self.words[page] & !BASE) as usize >= from - page { self.words[page] = 0; }
+            }
+            self.words[from..to].fill(0);
+        }
+    }
+
+    #[cold]
+    fn look_up<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, heap: &NativeHeap<B>, page: usize) -> u64 {
+        let at = (page as u64) << PAGE;
+        self.words[page] = NONE;
+        if let Some((_, end, delta)) = host.direct_pool_run(heap, at, 1 << PAGE, at + (1 << PAGE))
+            && at.wrapping_add(delta) & !BASE == 0
+        {
+            let (gpu, end) = (at.wrapping_add(delta), (end >> PAGE) as usize);
+            for (n, word) in self.words[page..end.min(page + REACH)].iter_mut().enumerate() {
+                *word = (gpu + ((n as u64) << PAGE)) | (end - page - n).min(REACH) as u64;
+            }
+        }
+        self.words[page]
+    }
+}
+
+/// The slots wanted of one heap, a bit each, and a bit for each word of those in use; then those words in order.
+#[derive(Default)]
+struct Wanted {
+    slots: Vec<u64>,
+    /// The slots a shader reads as typed buffers.
+    typed: Vec<u64>,
+    words: Vec<u64>,
+    list: Vec<(u32, u64)>,
+}
+
+impl Wanted {
+    fn fit(&mut self, count: usize) {
+        let words = count.div_ceil(64).max(self.slots.len());
+        self.slots.resize(words, 0);
+        self.typed.resize(words, 0);
+        self.words.resize(words.div_ceil(64), 0);
+    }
+
+    #[inline]
+    fn add(&mut self, span: Range<usize>, typed: TypedPromote) {
+        let (first, last) = (span.start / 64, (span.end - 1) / 64);
+        for word in first..=last {
+            let mut bits = !0u64;
+            if word == first { bits &= !0 << (span.start % 64); }
+            if word == last { bits &= !0 >> (63 - (span.end - 1) % 64); }
+            self.slots[word] |= bits;
+            self.words[word / 64] |= 1 << (word % 64);
+            self.typed[word] |= match typed {
+                TypedPromote::Mask(at, mask) => {
+                    let (at, low) = (at / 64, at % 64);
+                    bits & if word == at { mask << low } else if word == at + 1 && low != 0 { mask >> (64 - low) } else { 0 }
+                }
+                TypedPromote::All => bits,
+                _ => 0,
+            };
+        }
+    }
+
+    /// Moves the wanted slots into `list`.
+    fn sort(&mut self) {
+        for (n, words) in self.words.iter_mut().enumerate().filter(|w| *w.1 != 0) {
+            let mut bits = std::mem::take(words);
+            while bits != 0 {
+                let word = n * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.list.push((word as u32, std::mem::take(&mut self.slots[word])));
+            }
+        }
+    }
+
+    /// Empties it for another submission.
+    fn clear(&mut self) {
+        for (word, _) in self.list.drain(..) { self.typed[word as usize] = 0; }
+    }
+
+    /// The runs of neighbouring slots in `list`.
+    fn runs(&self, mut f: impl FnMut(Range<usize>)) {
+        let mut open = 0..0;
+        for &(word, bits) in &self.list {
+            let (first, mut at) = (word as usize * 64, 0u32);
+            while at < 64 && bits >> at != 0 {
+                let from = at + (bits >> at).trailing_zeros();
+                at = from + (!(bits >> from)).trailing_zeros().min(64 - from);
+                let run = first + from as usize..first + at as usize;
+                if open.end == run.start {
+                    open.end = run.end;
+                } else {
+                    if !open.is_empty() { f(open); }
+                    open = run;
+                }
+            }
+        }
+        if !open.is_empty() { f(open); }
+    }
+}
+
+/// The tables gathered of a submission by heap: whether [`NativeHost::read_heap`] can read it, and its slots.
+struct Gathered<B: GraphicsBackend> {
+    heaps: Vec<(Rc<NativeHeap<B>>, bool, Wanted)>,
+    /// Nearly every table is in one heap.
+    last: usize,
+    spare: Vec<Wanted>,
+}
+
+impl<B: DescriptorBackend> Gathered<B> {
+    #[inline]
+    fn of(&mut self, host: &NativeHost<B>, heap: &Rc<NativeHeap<B>>) -> &mut (Rc<NativeHeap<B>>, bool, Wanted) {
+        if !self.heaps.get(self.last).is_some_and(|h| Rc::ptr_eq(&h.0, heap)) {
+            self.last = self.heaps.iter().position(|h| Rc::ptr_eq(&h.0, heap)).unwrap_or_else(|| {
+                let mut wanted = self.spare.pop().unwrap_or_default();
+                wanted.fit(heap.count);
+                self.heaps.push((heap.clone(), host.reads_heap(heap), wanted));
+                self.heaps.len() - 1
+            });
+        }
+        &mut self.heaps[self.last]
+    }
+}
+
+/// What a scan leaves to do once the heap's state is no longer borrowed, and its counts.
+#[derive(Default)]
+struct Found {
+    /// Slots that are no plain buffer and may have changed, in order.
+    left: Vec<usize>,
+    /// Slots left to the GPU's translation whose stamp or note must go.
+    stale: Vec<usize>,
+    release: Vec<usize>,
+    cleanup: Vec<usize>,
+    strided: u64,
+    ranges: u64,
+    let_go: u64,
+}
+
+/// One heap while its wanted slots are read.
+struct Scan<'a, B: DescriptorBackend> {
+    host: &'a NativeHost<B>,
+    heap: &'a NativeHeap<B>,
+    entries: *mut [u64; 3],
+    pages: &'a mut PageWords,
+    addresses: Ref<'a, Option<Rc<addr::Pages<B>>>>,
+    strides: Ref<'a, Option<Rc<addr::Pages<B>>>>,
+    stamps: RefMut<'a, super::super::list::MirrorStamps>,
+    notes: RefMut<'a, super::super::entries::Entries<super::super::list::PendingMirror>>,
+    guest: RefMut<'a, GuestHeap>,
+    title: RefMut<'a, super::super::list::TitleViews>,
+    pure: RefMut<'a, Vec<u64>>,
+    found: Found,
+}
+
+impl<B: DescriptorBackend> Scan<'_, B> {
+    /// Reads the slots `wanted` of the 64 from `64 * word` on: writes the plain buffers, hands the other buffers to the
+    /// GPU's translation and lists what else may have changed.
+    fn read(&mut self, word: usize, wanted: u64) {
+        let (first, tag) = (word * 64, VIEW_TAG.to_le_bytes());
+        let base = self.heap.start + first as u64 * 32;
+        // SAFETY: a table's span ends within its heap, all of which `reads_heap` found readable.
+        let load = |i: usize, half: u64| unsafe { read_volatile_16((base + i as u64 * 32 + half) as *const u8) };
+        let mut heads = [[0u8; 16]; 64];
+        let (mut checked, mut bits) = (0u64, wanted);
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            heads[i] = load(i, 0);
+            checked |= u64::from(heads[i][..4] == tag && heads[i][12..] != [0; 4]) << i;
+        }
+        // Pairs with the title side's Release between a slot's payload and its check.
+        if checked != 0 { std::sync::atomic::fence(Ordering::Acquire); }
+        let (stamps, notes, guest) = (self.stamps.word(word), self.notes.word(word), self.guest.word(word));
+        let mut pure = self.pure[word];
+        bits = wanted;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let (index, bit, head) = (first + i, 1u64 << i, heads[i]);
+            let record = head[..12].try_into().expect("12 bytes");
+            if checked & bit == 0 {
+                if (stamps | guest | pure) & bit != 0 || !(record == [0; 12] || is_freelist_slot(&record, self.heap.count)) {
+                    self.found.left.push(index);
+                }
+                continue;
+            }
+            let tail = load(i, 16);
+            if head[12..] != slot_check(&head[4..12], &tail).to_le_bytes() {
+                // The writer of a direct record is not done.
+                if guest_descriptors::direct_record(&record) { continue; }
+                if self.guest.deactivate(index) { self.host.backend.clear_guest_active(&self.heap.heap, index); }
+                self.found.left.push(index);
+                continue;
+            }
+            if self.plain(index, &tail) {
+                pure |= bit;
+                if (stamps | notes | guest) & bit != 0 { self.forget(index); }
+                continue;
+            }
+            match self.guest.claim_verified_slot_parts(index, head, tail, PrepMode::On) {
+                GuestClaim::Guest => {
+                    if pure & bit != 0 {
+                        pure &= !bit;
+                        self.title.remove(&index);
+                    }
+                    if stamps & bit != 0 { self.guest.mark_dirty(index); }
+                    if (stamps | notes) & bit != 0 { self.found.stale.push(index); }
+                }
+                GuestClaim::TypedPromoted => {}
+                // The GPU refused these bytes before.
+                _ => {
+                    self.found.left.push(index);
+                    continue;
+                }
+            }
+            self.found.strided += 1;
+        }
+        self.pure[word] = pure;
+    }
+
+    /// Writes entry `index` if its slot is a plain buffer view that one pool mapping holds.
+    #[inline]
+    fn plain(&mut self, index: usize, tail: &[u8; 16]) -> bool {
+        if is_typed_candidate_v(tail) { return false; }
+        let bits = u128::from_le_bytes(*tail);
+        let v = [bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32];
+        let (entry, address, stride) = if v == NULL_VSHARP {
+            self.title.remove(&index);
+            ([0; 3], [0; 8], 0)
+        } else {
+            let (addr, size, stride) = vsharp_range(v);
+            if addr == 0 || size == 0 || size > u64::from(u32::MAX) || addr + size > 1 << 40 { return false; }
+            let first = (addr >> PAGE) as usize;
+            let mut word = self.pages.words[first];
+            if word == 0 { word = self.pages.look_up(self.host, self.heap, first); }
+            let pages = ((addr + size - 1) >> PAGE) as usize - first + 1;
+            if word == NONE || pages > (word & !BASE) as usize { return false; }
+            // Followed on remaps for shaders that read the entry by a computed index (#1066).
+            self.title.insert(index, (addr, size, None));
+            self.found.ranges += 1;
+            ([(word & BASE) + (addr & 0xffff), 0, size], [v[0], v[1], v[2], v[3], 0, 0, 0, 0], stride)
+        };
+        // SAFETY: `reads_heap` found an entry in this coherent heap storage for each slot of the heap.
+        unsafe { self.entries.add(index).write(entry) };
+        if let Some(pages) = &*self.addresses { pages.write_at(8 * index, &address); }
+        if let Some(pages) = &*self.strides { NativeHost::<B>::write_stride_words(pages, index, stride, 0); }
+        true
+    }
+
+    /// Drops what a stamp, a note or the GPU's translation still says of entry `index`, a plain buffer now.
+    fn forget(&mut self, index: usize) {
+        self.found.let_go += 1;
+        if let Some(stamp) = self.stamps.remove(&index) && stamp.direct_pool.is_none() {
+            self.found.release.push(index);
+            if !stamp.quick_buffer { self.found.cleanup.push(index); }
+        }
+        self.notes.remove(&index);
+        if self.guest.deactivate(index) { self.host.backend.clear_guest_active(&self.heap.heap, index); }
+        self.guest.claim_non_guest(index, VIEW_TAG, PrepMode::On);
+    }
+}
+
+/// What `verify` compares of an entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shown {
+    /// `None` where the GPU's translation writes it.
+    entry: Option<[u64; 3]>,
+    address: Option<[u32; 8]>,
+    stride: Option<[u32; 2]>,
+    range: Option<TitleView>,
+    /// The record, and whether it is a plain buffer's.
+    stamp: Option<([u8; 12], bool)>,
+    note: Option<[u8; 12]>,
+    guest: bool,
+}
+
+impl<B: DescriptorBackend> NativeHost<B> {
+    /// Takes the slots the title told of and, with the switch on, every one the commands of `lists` reach.
+    pub(super) fn take_slots(&self, lists: &[&NativeList<B>]) {
+        // The traces and the other slot switches look at each table as its command has it.
+        let on = super::super::ab::Switch::SlotRuns.enabled(self.slots.mode != PrepMode::Off)
+            && self.guest_mode == PrepMode::On
+            && self.table_clean
+            && !self.pool_chunks.enabled()
+            && super::super::told_slots::mode() == PrepMode::Off
+            && !super::super::descriptor_trace::on()
+            && !super::super::silent::on()
+            && heap_set_trace().is_none();
+        if on { self.read_slots(lists); } else { self.claim_queued_guest_views(); }
+    }
+
+    /// Whether [`Self::read_heap`] can read `heap`; the slots of any other are read run by run as tables.
+    fn reads_heap(&self, heap: &NativeHeap<B>) -> bool {
+        self.direct_pool_slots(heap).is_some_and(|e| e.1 == heap.count) && self.quick_mirrors(heap) && self.records_readable(heap)
+    }
+
+    /// The commands then find their tables clean.
+    fn read_slots(&self, lists: &[&NativeList<B>]) {
+        let _prep = Timer::new(Metric::Prep);
+        let _time = Timer::new(Metric::SlotTime);
+        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare: self.slots.spare.take() };
+        self.claim_queued_guest_views_unless(|heap, slots| {
+            let (_, reads, wanted) = gathered.of(self, heap);
+            if *reads { slots.iter().for_each(|&i| wanted.add(i..i + 1, TypedPromote::None)); }
+            *reads
+        });
+        for (root, binding) in self.table_commands(lists) {
+            let typed = TypedReads::of(binding);
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(heap, first)) = r else { continue };
+                let span = Self::table_span(heap, slot, *first, binding);
+                if !span.is_empty() { gathered.of(self, heap).2.add(span, typed.table(slot, *first)); }
+            }
+        }
+        let Gathered { mut heaps, mut spare, .. } = gathered;
+        heaps.iter_mut().for_each(|h| h.2.sort());
+        // A view made here can make an earlier slot stale: then all are looked at again.
+        for _ in 0..3 {
+            let deps = self.batch_dependencies();
+            let mut clean = true;
+            for (heap, reads, wanted) in &heaps {
+                clean &= if *reads { self.read_heap(heap, wanted) } else { self.read_tables(heap, wanted) };
+            }
+            if self.batch_dependencies() == deps {
+                if clean { self.clean_tables.cover(deps); }
+                break;
+            }
+        }
+        spare.extend(heaps.into_iter().map(|mut h| {
+            h.2.clear();
+            h.2
+        }));
+        self.slots.spare.replace(spare);
+    }
+
+    /// Today's scan over the wanted slots, each run as one table. Whether all are clean now.
+    fn read_tables(&self, heap: &Rc<NativeHeap<B>>, wanted: &Wanted) -> bool {
+        // Read by each command itself, as it is then.
+        if matches!(heap.records.get(), super::super::list::Records::Released) { return false; }
+        let mut binding = Binding { table_entries: vec![(0, 0)], ..Binding::default() };
+        let mut clean = true;
+        wanted.runs(|run| {
+            binding.table_entries[0].1 = run.len();
+            self.remirror_tables(&[Some(Root::Table(heap.clone(), run.start))], Some(&binding));
+            clean &= self.slot_gaps(heap, run).is_empty();
+        });
+        clean
+    }
+
+    /// The parts of `run` not known clean.
+    fn slot_gaps(&self, heap: &Rc<NativeHeap<B>>, run: Range<usize>) -> Vec<(usize, usize)> {
+        self.clean_tables.gaps((heap.start, Rc::as_ptr(heap).cast(), run.start, run.end), self.batch_dependencies())
+    }
+
+    /// Reads the wanted slots of a heap that [`Self::reads_heap`] allows. Whether all are clean now.
+    fn read_heap(&self, heap: &Rc<NativeHeap<B>>, wanted: &Wanted) -> bool {
+        // The pages looked up for one heap give addresses for all, but each needs its own pool pairs.
+        if !self.ensure_pairs_written(heap) { return self.read_tables(heap, wanted); }
+        let Some((entries, _)) = self.direct_pool_slots(heap) else { return false };
+        let before = (self.slots.mode == PrepMode::Verify).then(|| self.slot_bytes(heap, wanted));
+        let deps = self.batch_dependencies();
+        let found = {
+            let mut pages = self.slots.pages.borrow_mut();
+            pages.follow(&self.memory, deps.memory);
+            let mut scan = Scan {
+                host: self, heap, entries, pages: &mut pages,
+                addresses: heap.addresses.borrow(), strides: heap.strides.borrow(),
+                stamps: heap.mirrored.borrow_mut(), notes: heap.pending_mirror.borrow_mut(), guest: heap.guest.borrow_mut(),
+                title: heap.title_views.borrow_mut(), pure: heap.pure.borrow_mut(), found: Found::default(),
+            };
+            scan.pure.resize(heap.count.div_ceil(64), 0);
+            scan.guest.sync_promoted_memory(deps.memory);
+            for &(word, slots) in &wanted.list { scan.read(word as usize, slots); }
+            scan.found
+        };
+        self.finish_direct_overwrites(heap, &found.release, &found.cleanup);
+        self.forget_guest_stamps(heap, &found.stale);
+        let failed = self.finish_slots(heap, &found.left, TypedPromote::Slots(&wanted.typed));
+        let mut runs = 0;
+        if self.batch_dependencies() == deps {
+            wanted.runs(|run| {
+                runs += 1;
+                self.clean_tables.mark((heap.start, Rc::as_ptr(heap).cast(), run.start, run.end), deps);
+            });
+            for &index in &failed { self.clean_tables.invalidate(heap.start, index, index + 1); }
+        }
+        for (metric, n) in [
+            (Metric::SlotRuns, runs),
+            (Metric::SlotReads, wanted.list.iter().map(|w| u64::from(w.1.count_ones())).sum()),
+            (Metric::SlotViews, found.left.len() as u64),
+            (Metric::SlotStrided, found.strided),
+            (Metric::SlotRanges, found.ranges),
+            (Metric::SlotLetGo, found.let_go),
+        ] {
+            frame_time::count(metric, n);
+        }
+        if let Some(before) = before { self.verify_heap(heap, wanted, entries, &before, &failed, deps); }
+        failed.is_empty()
+    }
+
+    /// Mirrors the slots `left` as a table's scan does. Returns those that failed: they keep their old view.
+    fn finish_slots(&self, heap: &NativeHeap<B>, mut left: &[usize], typed: TypedPromote) -> Vec<usize> {
+        left.iter().for_each(|&i| Self::stamp_pure(heap, i..i + 1));
+        let mut failed = Vec::new();
+        let mut views = self.quick_views.replace(quick_run::Views::new());
+        let (mut quick, mut cached) = (self.quick.take(), self.quick_cached.take());
+        while !left.is_empty() {
+            quick.clear();
+            cached.clear();
+            views.clear();
+            let deps = self.batch_dependencies();
+            let (memory, epoch) = (deps.memory, deps.resources);
+            let mode = self.quick_run.mode(false);
+            let fast = if mode == PrepMode::On { self.remirror_fast.mode(false) } else { PrepMode::Off };
+            let saved = (mode != PrepMode::Off && (heap.addresses.borrow().is_some() || heap.strides.borrow().is_some())).then_some(&mut views);
+            self.classify_changes(heap, left.iter().copied(), deps, &mut quick, Some(&mut cached), saved, |index| {
+                self.scan_record(heap, index, true, None, true)
+            });
+            let stopped = self.run_quick(heap, &quick, &cached, &views, (memory, epoch), (mode, fast), typed, |(index, record, kind)| {
+                let result = self.mirror_quick(heap, index, record, kind, memory, epoch).unwrap_or_else(|| {
+                    if self.cache_mirrors {
+                        self.mirror_record_typed(heap, index, record, memory, epoch, typed.wants(index))
+                    } else {
+                        self.mirror(heap.start + index as u64 * 32)
+                    }
+                });
+                match result {
+                    Ok(true) => {}
+                    Ok(false) if record != [0; 12] && is_freelist_slot(&record, heap.count) => {
+                        heap.pending_mirror.borrow_mut().remove(&index);
+                    }
+                    Ok(false) => drop(heap.pending_mirror.borrow_mut().insert(index, (record, memory, epoch))),
+                    Err(e) => {
+                        tracing::debug!(error = %e, index, "a table entry was not mirrored at submission");
+                        failed.push(index);
+                    }
+                }
+            });
+            // A view that made others stale ended the run: the slots after it are looked at again.
+            left = stopped.map_or(&[], |next| &left[left.partition_point(|&i| i < next)..]);
+        }
+        cached.clear();
+        views.clear();
+        self.quick.replace(quick);
+        self.quick_cached.replace(cached);
+        self.quick_views.replace(views);
+        failed
+    }
+
+    fn slot_bytes(&self, heap: &NativeHeap<B>, wanted: &Wanted) -> Vec<Option<GuestSlot>> {
+        let mut bytes = Vec::new();
+        wanted.runs(|run| bytes.extend(run.map(|index| self.read_guest_slot(heap, index, true))));
+        bytes
+    }
+
+    /// `verify`: today's scan of the slots just read must change nothing but to stamp the plain buffers. Those stamps go
+    /// again, so that the next submission starts from what the switch leaves; where the two differ today's result stays.
+    /// The slots `failed` are left to each command's own scan, and a view made since may serve them now.
+    #[cold]
+    fn verify_heap(
+        &self, heap: &Rc<NativeHeap<B>>, wanted: &Wanted, entries: *mut [u64; 3], before: &[Option<GuestSlot>], failed: &[usize],
+        deps: table_clean::Dependencies,
+    ) {
+        let shown = |index: usize| {
+            let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+            let guest = heap.guest.borrow().word(index / 64) >> (index % 64) & 1 != 0;
+            // SAFETY: `index` is a slot of the heap, whose entries and two tables hold a row for each.
+            unsafe {
+                Shown {
+                    entry: (!guest).then(|| entries.add(index).read_volatile()),
+                    address: heap.addresses.borrow().as_ref().map(|p| p.ptr().cast::<[u32; 8]>().add(index).read_volatile()),
+                    stride: heap.strides.borrow().as_ref().filter(|_| index < views).map(|p| {
+                        [index, views + index].map(|at| p.ptr().cast::<u32>().add(at).read_volatile())
+                    }),
+                    range: heap.title_views.borrow().get(&index).copied(),
+                    stamp: heap.mirrored.borrow().get(&index).map(|s| (s.record, s.direct_pool.is_some())),
+                    note: heap.pending_mirror.borrow().get(&index).map(|n| n.0),
+                    guest,
+                }
+            }
+        };
+        let mut ours = Vec::with_capacity(before.len());
+        wanted.runs(|run| ours.extend(run.map(|index| (index, shown(index), heap.is_pure(index)))));
+        self.clean_tables.invalidate(heap.start, 0, heap.count);
+        self.read_tables(heap, wanted);
+        // What a view made meanwhile changed, or the title wrote, was not the same to both.
+        let same = self.batch_dependencies() == deps;
+        for ((index, mut ours, plain), slot) in ours.into_iter().zip(before) {
+            let todays = shown(index);
+            // Any plain stamp will do: a slot whose writer is not done keeps the one it had.
+            if plain { ours.stamp = Some((todays.stamp.unwrap_or_default().0, true)); }
+            if ours == todays {
+                if plain {
+                    heap.mirrored.borrow_mut().remove(&index);
+                    heap.pure.borrow_mut()[index / 64] |= 1 << (index % 64);
+                }
+            } else if same && !failed.contains(&index) && self.read_guest_slot(heap, index, true) == *slot {
+                self.slot_differs(format_args!("slot {index} of the heap at {:#x}: {ours:?}, today {todays:?}", heap.start));
+            }
+        }
+    }
+
+    /// `verify`: whether the tables of a command were all gathered. What was not is read now.
+    #[cold]
+    pub(super) fn verify_covered(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(heap, first)) = r else { continue };
+            let gaps = self.slot_gaps(heap, Self::table_span(heap, slot, *first, binding));
+            if !gaps.is_empty() { self.slot_differs(format_args!("slots {gaps:?} of the heap at {:#x} were not read", heap.start)); }
+        }
+        self.remirror_tables(root, binding);
+    }
+
+    fn slot_differs(&self, what: std::fmt::Arguments<'_>) {
+        frame_time::count(Metric::SlotDiffers, 1);
+        let n = self.slots.differs.get() + 1;
+        self.slots.differs.set(n);
+        if n <= 16 { tracing::warn!(n, "BAREMETAL_SLOT_RUNS: {what}"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::direct_vsharp::tests::{DirectRecording, cbv_vsharp, setup_direct_host, struct_vsharp, write_guest_slot};
+    use super::*;
+    use crate::native::memory::{PoolInfo, PoolObserver};
+
+    /// `0..n`, repeatable by seed.
+    fn random(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        move |n| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) % n
+        }
+    }
+
+    #[test]
+    fn the_runs_hold_each_wanted_slot_once_and_the_typed_ones_as_their_tables_say() {
+        let mut wanted = Wanted::default();
+        for seed in 1..200 {
+            let mut random = random(seed);
+            let count = 1 + random(9000) as usize;
+            wanted.fit(count);
+            let (mut slots, mut typed) = (vec![false; count], vec![false; count]);
+            for _ in 0..random(12) {
+                let start = random(count as u64) as usize;
+                let span = start..(start + 1 + random(300) as usize).min(count);
+                let promote = match random(3) {
+                    0 => TypedPromote::None,
+                    1 => TypedPromote::All,
+                    _ => TypedPromote::Mask(start, random(u64::MAX)),
+                };
+                wanted.add(span.clone(), promote);
+                for i in span {
+                    slots[i] = true;
+                    typed[i] |= promote.wants(i);
+                }
+            }
+            wanted.sort();
+            let (mut read, mut last) = (vec![false; count], None);
+            wanted.runs(|run| {
+                assert!(!run.is_empty() && last.is_none_or(|end| end < run.start), "in order and apart");
+                last = Some(run.end);
+                read[run].fill(true);
+            });
+            assert_eq!(read, slots);
+            for i in (0..count).filter(|&i| slots[i]) {
+                assert_eq!(TypedPromote::Slots(&wanted.typed).wants(i), typed[i], "slot {i}");
+            }
+            wanted.clear();
+            assert!(wanted.slots.iter().chain(&wanted.typed).chain(&wanted.words).all(|w| *w == 0) && wanted.list.is_empty());
+        }
+    }
+
+    struct World {
+        records: Box<[[u32; 8]; 200]>,
+        host: NativeHost<DirectRecording>,
+        heap: Rc<NativeHeap<DirectRecording>>,
+    }
+
+    impl World {
+        fn new(mode: PrepMode) -> Self {
+            let mut records = Box::new([[0u32; 8]; 200]);
+            let (mut host, heap) = setup_direct_host(&mut records[..]);
+            host.slots.mode = mode;
+            host.memory.mapped(0x7002_0000, 0x2_0000, &pool(2), 0);
+            Self { records, host, heap }
+        }
+
+        /// One submission of a dispatch over each of `tables`: its first slot, its slots and those read as typed buffers.
+        fn submit(&self, tables: &[(usize, usize, Option<u64>)]) {
+            let mut list = NativeList::default();
+            for &(at, slots, typed) in tables {
+                let binding = Binding {
+                    table_entries: vec![(0, slots)],
+                    typed_buffers: typed.is_some(),
+                    typed_buf_masks: typed.map(|mask| std::array::from_fn(|slot| if slot == 0 { mask } else { 0 })),
+                    ..Binding::default()
+                };
+                list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
+                list.set_compute_root_table(0, &self.heap, at);
+                list.dispatch(1, 1, 1).unwrap();
+            }
+            self.host.execute(&(), &[&list], &[], &[]).unwrap();
+        }
+
+        /// Whether slot `index` holds a view and its writer is done with it; `None` for no view.
+        fn holds_view(&self, index: usize) -> Option<bool> {
+            let slot = self.records[index];
+            let mut done = slot;
+            write_guest_slot(&mut done, slot[1], slot[2], [slot[4], slot[5], slot[6], slot[7]]);
+            (slot[0] == VIEW_TAG).then_some(slot[1] != u32::MAX || slot == done)
+        }
+
+        fn is_typed(&self, index: usize) -> bool {
+            let mut tail = [0; 16];
+            for (bytes, dword) in tail.chunks_exact_mut(4).zip(&self.records[index][4..]) { bytes.copy_from_slice(&dword.to_le_bytes()); }
+            is_typed_candidate_v(&tail)
+        }
+
+        /// Entry `index` with its rows of the two tables, its title range and whether the GPU translates it. Not the range's
+        /// signature, which a retry left from an older view can add to an entry that stays the same.
+        fn shown(&self, index: usize) -> ([u64; 3], [u32; 8], u32, Option<(u64, u64)>, bool) {
+            let (a, s) = (self.heap.addresses.borrow(), self.heap.strides.borrow());
+            // SAFETY: `setup_direct_host` made both tables with a row for each entry.
+            let (address, stride) = unsafe {
+                (
+                    a.as_ref().unwrap().ptr().cast::<[u32; 8]>().add(index).read(),
+                    s.as_ref().unwrap().ptr().cast::<u32>().add(index).read(),
+                )
+            };
+            let mut entry = self.host.backend.argument_words(&self.heap.heap, index).unwrap();
+            // Above the pools: the null view or a span, buffers of this host's own.
+            entry[0] = entry[0].min(1 << 32);
+            let range = self.heap.title_views.borrow().get(&index).map(|v| (v.0, v.1));
+            (entry, address, stride, range, self.heap.guest.borrow().claims(index))
+        }
+    }
+
+    fn pool(id: usize) -> PoolInfo {
+        PoolInfo { id, base: 0x2000_0000 * id + 0x1000_0000, len: 0x4_0000, memory_entry: None }
+    }
+
+    /// Slots of every kind, tables and mappings changing at random: after each submission a host shows the same with the
+    /// switch off, on, changing between the two, and comparing.
+    #[test]
+    fn every_submission_shows_what_the_scan_of_each_table_shows() {
+        let (mut plain, mut skipped) = (0, 0);
+        for seed in 1..=60 {
+            let mut random = random(seed);
+            let mut unsure = [false; 200];
+            let mut worlds = [PrepMode::Off, PrepMode::On, PrepMode::Verify, PrepMode::On].map(World::new);
+            for step in 0..50u32 {
+                for _ in 0..random(24) {
+                    let (index, kind, generation) = (random(200) as usize, random(13), 1 + random(3) as u32);
+                    let at = 0x7000_0000 + random(4) * 0x1_0000 + random(256) * 256;
+                    // Two title pages at most: which of several spans holds a view of one pool's end is up to a hash map.
+                    let longest = if random(4) == 0 { 4000 } else { 180 };
+                    let (size, from) = (16 * (1 + random(longest) as u32), random(200) as usize);
+                    let stride = [4, 8, 16, 32, 48][random(5) as usize];
+                    for world in &mut worlds {
+                        let copied = world.records[from];
+                        let slot = &mut world.records[index];
+                        match kind {
+                            0..=3 => write_guest_slot(slot, u32::MAX, generation, cbv_vsharp(at, size)),
+                            4 | 5 => write_guest_slot(slot, u32::MAX, generation, struct_vsharp(at, size.div_ceil(stride), stride)),
+                            6 => write_guest_slot(slot, u32::MAX, generation, NULL_VSHARP),
+                            7 => *slot = [0; 8],
+                            8 => *slot = [from as u32, 0, 0, 0, 0, 0, 0, 0],
+                            9 => *slot = [0x1234_5678, generation, size, stride, 0, 0, 0, 0],
+                            // Its writer is not done.
+                            10 => slot[4] ^= 0x100,
+                            11 => crate::descriptor::record(world.heap.start + index as u64 * 32, crate::descriptor::View::Constant(at, size)),
+                            _ => *slot = copied,
+                        }
+                    }
+                }
+                if random(4) == 0 {
+                    let (page, id, offset) = (0x7000_0000 + random(4) as usize * 0x1_0000, 1 + random(3) as usize, random(4) as usize * 0x1_0000);
+                    let (len, change) = (0x1_0000 * (1 + random(2) as usize), random(8));
+                    for world in &worlds {
+                        match change {
+                            0 => world.host.memory.unmapped(page, len),
+                            1 => world.host.memory.pool_released(&pool(id)),
+                            _ => world.host.memory.mapped(page, len.min(0x4_0000 - offset), &pool(id), offset),
+                        }
+                    }
+                }
+                worlds[3].host.slots.mode = if random(2) == 0 { PrepMode::Off } else { PrepMode::On };
+                let tables: Vec<_> = (0..random(8))
+                    .map(|_| {
+                        let (at, slots) = (random(200) as usize, 1 + random(90) as usize);
+                        // Only slots that hold such a view: the note of an older one can outlive it, with the switch off too.
+                        let typed = (at..(at + 64).min(200)).filter(|&i| worlds[0].is_typed(i)).fold(0, |mask, i| mask | 1 << (i - at));
+                        (at, slots, (random(3) == 0).then(|| typed & random(u64::MAX)))
+                    })
+                    .collect();
+                for world in &worlds { world.submit(&tables); }
+                for index in 0..200 {
+                    let shown = [0, 1, 2, 3].map(|n| worlds[n].shown(index));
+                    let same = shown.iter().all(|s| *s == shown[0]);
+                    let mut starts = shown.iter().flat_map(|s| [vsharp_range(s.1[..4].try_into().unwrap()).0, s.3.map_or(0, |range| range.0)]);
+                    // A view that starts in a gap shows the zeros of the null view, or of a longer view's span if one was made
+                    // before it: that hangs on the order, and on that of a hash map, with the switch off too. And no shader may
+                    // read a slot whose writer is not done. Either can last until a table reads a view there again.
+                    let (view, read) = (worlds[0].holds_view(index), tables.iter().any(|t| (t.0..t.0 + t.1).contains(&index)));
+                    unsure[index] = view == Some(false)
+                        || starts.any(|at| at != 0 && worlds[0].host.memory.mapping_at(at).is_none())
+                        || unsure[index] && !same && !(read && view.is_some());
+                    skipped += u32::from(unsure[index]);
+                    assert!(same || unsure[index], "seed {seed}, step {step}, slot {index}: {shown:x?}");
+                }
+                plain += (0..200).filter(|&i| worlds[1].heap.is_pure(i)).count();
+                assert_eq!(worlds[2].host.slots.differs.get(), 0, "seed {seed}, step {step}");
+            }
+        }
+        assert!(plain > 100_000 && skipped < 100_000, "of 600,000 slots {plain} took the new path, {skipped} were not compared");
+    }
+
+    #[test]
+    fn verify_counts_an_entry_that_differs_and_keeps_todays() {
+        let mut world = World::new(PrepMode::Verify);
+        write_guest_slot(&mut world.records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        write_guest_slot(&mut world.records[1], u32::MAX, 2, cbv_vsharp(0x7001_0400, 256));
+        world.submit(&[(0, 2, None)]);
+        assert_eq!(world.host.slots.differs.get(), 0);
+        world.host.slots.pages.borrow_mut().words[0x7000] += 1 << PAGE;
+        world.submit(&[(0, 2, None)]);
+        assert_eq!(world.host.slots.differs.get(), 1);
+        assert_eq!(world.shown(0).0, [0x3000_0400, 0, 256]);
+    }
+
+    /// A slot the title told of that no table of the submission holds, for shaders that compute the index.
+    #[test]
+    fn a_queued_slot_is_read_without_a_table() {
+        let _direct = crate::descriptor::force_gd_direct(true);
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+        let world = World::new(PrepMode::On);
+        let handle = world.heap.start + 150 * 32;
+        crate::descriptor::note_shader_visible_view_heap(world.heap.start, 200 * 32);
+        assert!(crate::descriptor::try_record_direct_guest_in(handle, &crate::descriptor::View::Constant(0x7000_0500, 256), &world.host.memory));
+        world.submit(&[(0, 16, None)]);
+        assert_eq!(world.shown(150).0, [0x3000_0500, 0, 256]);
+        assert!(world.heap.is_pure(150));
+    }
+}

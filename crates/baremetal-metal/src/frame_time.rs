@@ -250,6 +250,20 @@ metrics! {
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
     TableEntriesScanned => ("table_entries_scanned", Count),
+    // `BAREMETAL_SLOT_RUNS`: the submit thread's time reading descriptor slots, with the switch on and off.
+    SlotTime => ("slot_time", Ms),
+    SlotRuns => ("slot_runs", Count),
+    SlotReads => ("slot_reads", Count),
+    // Slots a table's scan still finished: image, typed and other views.
+    SlotViews => ("slot_views", Count),
+    // Buffer slots left to the GPU's translation.
+    SlotStrided => ("slot_strided", Count),
+    SlotRanges => ("slot_ranges", Count),
+    SlotLetGo => ("slot_let_go", Count),
+    // Commands whose tables were looked at in their turn, as with the switch off.
+    SlotLate => ("slot_late", Count),
+    // `verify`: slots that differ from today's.
+    SlotDiffers => ("slot_differs", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -439,8 +453,8 @@ impl Metric {
     }
 
     /// Measured by the light level: what is timed at most once per lock hold, submission, list or
-    /// command buffer, and the plain counts of commands and draws. `cpu_union` needs every metric
-    /// of [`Self::samples_cpu`].
+    /// command buffer, `SlotTime` of a sample of the commands, and plain counts. `cpu_union` needs
+    /// every metric of [`Self::samples_cpu`].
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -456,6 +470,8 @@ impl Metric {
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
+                    | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
+                    | Self::SlotRanges | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
             )
     }
 }

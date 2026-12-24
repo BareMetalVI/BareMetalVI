@@ -58,6 +58,15 @@ impl Check {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) {
+        #[cfg(target_os = "macos")]
+        let _time = host.slots.sample();
+        if host.clean_tables.covered(|| host.batch_dependencies()) {
+            #[cfg(target_os = "macos")]
+            if host.slots.mode == PrepMode::Verify { host.verify_covered(root, binding); }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::SlotLate, 1);
         if self
             .dependencies
             .is_none_or(|deps| deps != host.batch_dependencies())
@@ -180,6 +189,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// The root arguments and shaders of the commands `execute` prepares.
+    pub(super) fn table_commands<'a>(&'a self, lists: &'a [&NativeList<B>]) -> impl Iterator<Item = (&'a [Option<Root<B>>], Option<&'a Binding>)> {
+        lists.iter().flat_map(|list| &list.cmds).filter_map(|cmd| match cmd {
+            Cmd::Dispatch { root, pso, .. } => Some((&root[..], pso.binding.as_ref())),
+            Cmd::Draw {
+                root,
+                binding,
+                targets,
+                pso,
+                ..
+            } if !targets.color.is_empty()
+                || targets.depth.is_some()
+                || self.backend.render_pipeline_targetless(pso) =>
+            {
+                Some((&root[..], binding.as_deref()))
+            }
+            _ => None,
+        })
+    }
+
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
         if self.guest_mode != PrepMode::Off || self.descriptor_batch == Mode::Off
@@ -195,23 +224,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let checking = self.descriptor_batch == Mode::Check;
         check.dependencies = checking.then_some(dependencies);
         let mut heaps: Vec<(*const (), &NativeHeap<B>, Vec<Range<usize>>)> = Vec::new();
-        for cmd in lists.iter().flat_map(|list| &list.cmds) {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw {
-                    root,
-                    binding,
-                    targets,
-                    pso,
-                    ..
-                } if !targets.color.is_empty()
-                    || targets.depth.is_some()
-                    || self.backend.render_pipeline_targetless(pso) =>
-                {
-                    (root, binding.as_deref())
-                }
-                _ => continue,
-            };
+        for (root, binding) in self.table_commands(lists) {
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(heap, first)) = r else {
                     continue;

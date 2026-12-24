@@ -414,6 +414,13 @@ impl GuestHeap {
         self.promoted_bits.contains(index)
     }
 
+    /// Which of the 64 entries from `64 * word` on anything is kept of here.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn word(&self, word: usize) -> u64 {
+        [&self.active, &self.fallback_bits, &self.promoted_bits].iter().fold(0, |bits, b| bits | b.0.get(word).copied().unwrap_or(0))
+    }
+
     pub(super) fn has_active_or_fallback(&self) -> bool {
         self.active_count != 0 || self.fallback_count != 0 || self.promoted_count != 0
     }
@@ -797,8 +804,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn claim_queued_guest_views(&self) {
+        let _time = Timer::new(Metric::SlotTime);
+        self.claim_queued_guest_views_unless(|_, _| false);
+    }
+
+    /// Claims the views the title queued since the last call, but for the slots of a heap that `taken` takes.
+    #[cfg(target_os = "macos")]
+    pub(super) fn claim_queued_guest_views_unless(&self, taken: impl FnMut(&Rc<NativeHeap<B>>, &[usize]) -> bool) {
         if self.guest_mode == PrepMode::On && crate::descriptor::gd_direct() {
-            self.claim_direct_guest_handles(&self.heaps.borrow());
+            self.claim_direct_guest_handles(&self.heaps.borrow(), taken);
         }
     }
 
@@ -816,7 +830,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(target_os = "macos")]
-    fn claim_direct_guest_handles(&self, heaps: &[Rc<NativeHeap<B>>]) {
+    fn claim_direct_guest_handles(&self, heaps: &[Rc<NativeHeap<B>>], mut taken: impl FnMut(&Rc<NativeHeap<B>>, &[usize]) -> bool) {
         // Batched, hoisted-fence drain of lock-free direct-guest handles:
         // 1. Resolve handles to `(heap_idx, index)` with a 1-entry MRU heap check.
         // 2. Pass 1 reads 16-byte headers across the heap's batch, then issues ONE Acquire fence.
@@ -869,8 +883,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let heap = &heaps[hi];
+            if taken(heap, &indices) {
+                continue;
+            }
             for &index in &indices {
                 self.clean_tables.invalidate(heap.start, index, index + 1);
+                Self::stamp_pure(heap, index..index + 1);
             }
             let readable = self.records_readable(heap);
             stale.clear();

@@ -216,6 +216,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Gives the entries of `slots` in [`NativeHeap::pure`] a stamp that matches no slot: called before the code that goes by
+    /// stamps looks at them.
+    #[inline]
+    pub(super) fn stamp_pure(heap: &NativeHeap<B>, slots: std::ops::Range<usize>) {
+        let mut pure = heap.pure.borrow_mut();
+        for word in slots.start / 64..slots.end.div_ceil(64).min(pure.len()) {
+            let mut bits = pure[word];
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if slots.contains(&index) {
+                    pure[word] &= !(1 << (index % 64));
+                    heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn try_write_direct_vsharp(
@@ -280,6 +298,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         end: u64,
         memory: u64,
     ) -> Option<u64> {
+        let (va_start, va_end, gpu_delta) = self.direct_pool_run(heap, addr, size, end)?;
+        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
+        Some(addr.wrapping_add(gpu_delta))
+    }
+
+    /// The title range around `[addr, end)` that one pool buffer holds, and what to add to its addresses for the GPU's.
+    pub(super) fn direct_pool_run(&self, heap: &NativeHeap<B>, addr: u64, size: u64, end: u64) -> Option<(u64, u64, u64)> {
         let m = self.memory.mapping_at(addr)?;
         if end > m.at.saturating_add(m.len) { return None; }
         let pool_at = m.offset.checked_add(addr - m.at)?;
@@ -304,9 +329,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let gpu_lo = self.backend.gpu_address(&buf, (m.base + lo_pool as usize) as *const u8);
         if gpu_lo == 0 { return None; }
-        let gpu_delta = gpu_lo.wrapping_sub(va_start);
-        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
-        Some(addr.wrapping_add(gpu_delta))
+        Some((va_start, va_end, gpu_lo.wrapping_sub(va_start)))
     }
 
     pub(super) fn finish_direct_overwrites(&self, heap: &NativeHeap<B>, release: &[usize], cleanup: &[usize]) {
@@ -399,7 +422,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::mirror_tests::{RecordedBuffer, Recording};
     use crate::native::memory::{PoolInfo, PoolObserver};
@@ -409,7 +432,7 @@ mod tests {
     };
     use baremetal_backend::resources::{Format, ResourceBackend, SamplerDesc, TextureDesc, ViewDesc};
 
-    struct DirectHeap {
+    pub(in super::super) struct DirectHeap {
         slots: Box<[[u64; 3]]>,
         entries: RefCell<HashMap<usize, (usize, u32)>>,
         released: RefCell<Vec<usize>>,
@@ -428,7 +451,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct DirectRecording {
+    pub(in super::super) struct DirectRecording {
         inner: Recording,
         compact_calls: Cell<usize>,
         guest_calls: Cell<usize>,
@@ -620,12 +643,12 @@ mod tests {
         }
     }
 
-    fn write_guest_slot(dst: &mut [u32; 8], id: u32, generation: u32, v: [u32; 4]) {
+    pub(in super::super) fn write_guest_slot(dst: &mut [u32; 8], id: u32, generation: u32, v: [u32; 4]) {
         let [check, ..] = checked_words([id, generation], v);
         *dst = [VIEW_TAG, id, generation, check, v[0], v[1], v[2], v[3]];
     }
 
-    fn cbv_vsharp(addr: u64, size: u32) -> [u32; 4] {
+    pub(in super::super) fn cbv_vsharp(addr: u64, size: u32) -> [u32; 4] {
         [
             addr as u32,
             ((addr >> 32) as u32) & 0xffff,
@@ -634,7 +657,7 @@ mod tests {
         ]
     }
 
-    fn struct_vsharp(addr: u64, count: u32, stride: u32) -> [u32; 4] {
+    pub(in super::super) fn struct_vsharp(addr: u64, count: u32, stride: u32) -> [u32; 4] {
         [
             addr as u32,
             (((addr >> 32) as u32) & 0xffff) | ((stride & 0x3fff) << 16),
@@ -643,8 +666,8 @@ mod tests {
         ]
     }
 
-    fn setup_direct_host(
-        records: &mut [[u32; 8]; 16],
+    pub(in super::super) fn setup_direct_host(
+        records: &mut [[u32; 8]],
     ) -> (NativeHost<DirectRecording>, Rc<NativeHeap<DirectRecording>>) {
         let mut host = NativeHost::new(DirectRecording::default());
         host.guest_mode = PrepMode::On;

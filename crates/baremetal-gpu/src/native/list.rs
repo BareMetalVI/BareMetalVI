@@ -13,7 +13,7 @@ use baremetal_backend::resources::{
 };
 
 /// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
-type PendingMirror = ([u8; 12], u64, u64);
+pub(super) type PendingMirror = ([u8; 12], u64, u64);
 
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
@@ -313,6 +313,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
     /// not be read, with what that attempt left them compared with. Here, they go with the heap.
     pub(crate) unread: super::descriptor_trace::Unread,
+    /// `BAREMETAL_SLOT_RUNS`: a bit for each entry last written as a plain buffer, with no stamp in `mirrored`.
+    pub(super) pure: std::cell::RefCell<Vec<u64>>,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -676,6 +678,11 @@ impl<B: GraphicsBackend> NativeHeap<B> {
                 of.remove(&index);
             }
         }
+    }
+
+    #[inline]
+    pub(super) fn is_pure(&self, index: usize) -> bool {
+        self.pure.borrow().get(index / 64).is_some_and(|word| word >> (index % 64) & 1 != 0)
     }
 
     pub fn mark_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) {
