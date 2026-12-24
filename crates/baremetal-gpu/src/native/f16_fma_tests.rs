@@ -471,3 +471,63 @@ fn packed_multiply_add_respects_round_mode_changes() {
         assert_eq!(out[1], 0x3c01_3c01, "back to nearest even");
     }
 }
+
+// Synthetic gfx1030 assembly, wave64. Same data and destination addresses as FMA16.
+const SUMS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xDC30_8000,
+    0x0200_0001, // global_load_dword v2, v1, s[0:1]
+    0xDC30_8100,
+    0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:256
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x7E08_0303, // v_mov_b32_e32 v4, v3
+    0xD532_0104,
+    0x2202_0702, // v_add_f16_e64 v4, -|v2|, v3
+    0x6608_06F9,
+    0x0505_1502, // v_sub_f16_sdwa v4, v2, v3 (high halves, the low one preserved)
+    0x7E0A_0303, // v_mov_b32_e32 v5, v3
+    0xD534_0005,
+    0x4202_0702, // v_subrev_f16_e64 v5, v2, -v3
+    0x6A0A_06F9,
+    0x0505_1502, // v_mul_f16_sdwa v5, v2, v3 (high halves, the low one preserved)
+    0xCC0F_5206,
+    0x2A02_0702, // v_pk_add_f16 v6, v2, v3 op_sel:[0,1] op_sel_hi:[1,0] neg_lo:[1,0] neg_hi:[0,1]
+    0xCC10_5007,
+    0x4A02_0702, // v_pk_mul_f16 v7, v2, v3 op_sel:[0,1] op_sel_hi:[1,0] neg_lo:[0,1]
+    0xDC70_8000,
+    0x0002_0401, // global_store_dword v1, v4, s[2:3]
+    0xDC70_8100,
+    0x0002_0501, // global_store_dword v1, v5, s[2:3] offset:256
+    0xDC70_8200,
+    0x0002_0601, // global_store_dword v1, v6, s[2:3] offset:512
+    0xDC70_8300,
+    0x0002_0701, // global_store_dword v1, v7, s[2:3] offset:768
+    0xBF81_0000, // s_endpgm
+];
+
+/// Sums, differences and products give the f32 path's bits as native halves, NaN payloads aside;
+/// rounded toward zero, the native option changes nothing.
+#[test]
+fn native_half_sums_and_products_give_the_f32_paths_bits() {
+    let cases: Vec<[u16; 4]> = inputs(4 * 64 * 256).chunks(4).map(|h| [h[0], h[1], h[2], h[3]]).collect();
+    let made = |words: &[u32], native_f16| translate_io(words, 4, 0, 64, Options { native_f16, ..shaders::options() });
+    let (plain, native) = (made(SUMS, false), made(SUMS, true));
+    assert!(native.dxil != plain.dxil);
+    let (want, got) = (run(&plain, &cases), run(&native, &cases));
+    let mut finite = 0;
+    for (case, (want, got)) in cases.iter().zip(want.iter().zip(&got)) {
+        for op in 0..8 {
+            let half = |r: &[u32; 4]| (r[op / 2] >> (16 * (op % 2))) as u16;
+            let (w, g) = (half(want), half(got));
+            finite += u32::from(w & 0x7C00 != 0x7C00);
+            assert!(w == g || is_nan(w) && is_nan(g), "op {op} of {case:x?}: {g:04x}, not {w:04x}");
+        }
+    }
+    assert!(got.is_empty() || finite > 10_000, "{finite} finite results");
+    let mut rtz = SUMS.to_vec();
+    rtz.insert(6, 0xBFA4_000C); // s_round_mode 12
+    assert!(made(&rtz, true).dxil == made(&rtz, false).dxil, "toward zero");
+    let mut rtz = FMA16.to_vec();
+    rtz.insert(6, 0xBFA4_000C);
+    assert!(made(&rtz, true).dxil == made(&rtz, false).dxil, "a multiply-add toward zero");
+}

@@ -105,6 +105,7 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     Bitcast = 11,
+    FpTrunc = 7,
 }
 
 /// Compare predicates: floats 0-15, integers 32-41.
