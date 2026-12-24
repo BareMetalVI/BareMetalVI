@@ -2885,7 +2885,7 @@ pub(super) fn recorded_for_test(t: &MetalTitle, list: &super::list::NativeList<M
                 f.render_pipes.push((TitleOwned::new(t, pso.clone(), retire_render), binding));
                 let (pipe, vertex) = (f.render_pipes.len() as u32 - 1, Span::default());
                 let (topology, index, indirect, count, records) = (*topology, *index, *indirect, *count, *records);
-                let (state, call, targets) = (state.clone(), call.clone(), u32::MAX);
+                let (state, call, targets) = (*state, *call, u32::MAX);
                 FastCmd::Draw { pipe, topology, roots, heaps, targets, vertex, index, state, call, indirect, count, records }
             }
             _ => unreachable!(),

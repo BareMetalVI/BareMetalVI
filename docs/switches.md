@@ -241,7 +241,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SPAN_PRUNE` | bool | on | unless 0 | kill switch | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
 | `BAREMETAL_SYNC_NAMED_OFFLOCK` | enum | off | value | experimental | 1: a thread scans submissions for texture names early. verify also scans locked (#1023, expires 2027-01-07) |
-| `BAREMETAL_SYNC_NAMED_THREADS` | enum | 0 | value | experimental | 1 to 6: threads that scan a submission's lists for texture names, the submit thread among them. verify: 6, and today's scan too (#1023, expires 2027-01-07) |
+| `BAREMETAL_SYNC_NAMED_THREADS` | enum | 0 | value | experimental | 1-6: how many threads scan a submission for texture names. verify also scans the old way (#1023, expires 2027-01-07) |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | bool | on | unless 0 | kill switch | 0: texture probe reads run under the title lock again instead of off the lock |
 | `BAREMETAL_TABLE_TEXTURE_INDICES` | bool | on | number | kill switch | Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset (needs `BAREMETAL_BAKE_SOURCES`) |
 | `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` | bool | off | number | experimental | 1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16) (needs `BAREMETAL_TABLE_TEXTURE_INDICES`) |
