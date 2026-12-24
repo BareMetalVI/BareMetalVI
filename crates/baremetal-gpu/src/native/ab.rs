@@ -1,9 +1,10 @@
 //! Opt-in A/B phases. Publish all overrides together, between presents and submissions.
 
+use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,13 +13,19 @@ pub(super) enum Switch {
     ProbeOnce = 0,
     PlainReads,
     TextureHelpers,
+    EncodeThread,
+    SyncNamedOfflock,
+    ArgPlan,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 3] = [
+    const ALL: [(Self, switches::Switch); 6] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
+        (Self::EncodeThread, switches::ENCODE_THREAD),
+        (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
+        (Self::ArgPlan, switches::ARG_PLAN),
     ];
 
     fn bit(self) -> u8 {
@@ -30,10 +37,16 @@ impl Switch {
         Self::resolve(OVERRIDES.load(Relaxed), self, launch)
     }
 
+    /// Its value in `overrides`, when they select it.
+    fn selected(self, overrides: u16) -> Option<bool> {
+        let [off, on] = [false, true].map(|launch| Self::resolve(overrides, self, launch));
+        (off == on).then_some(on)
+    }
+
     #[inline]
-    fn resolve(overrides: u8, switch: Self, launch: bool) -> bool {
-        let bit = switch.bit();
-        if overrides & (bit << 4) != 0 {
+    fn resolve(overrides: u16, switch: Self, launch: bool) -> bool {
+        let bit = u16::from(switch.bit());
+        if overrides & (bit << 8) != 0 {
             overrides & bit != 0
         } else {
             launch
@@ -41,8 +54,8 @@ impl Switch {
     }
 }
 
-// High nibble selects switches to override. Low nibble holds their values.
-static OVERRIDES: AtomicU8 = AtomicU8::new(0);
+// High byte selects switches to override. Low byte holds their values.
+static OVERRIDES: AtomicU16 = AtomicU16::new(0);
 
 struct Schedule {
     mask: u8,
@@ -76,6 +89,10 @@ impl Schedule {
                     "{name:?} is launch-only or unavailable in this build"
                 ));
             };
+            // Only a run started with it on keeps the buffer registry its scan reads.
+            if matches!(switch, Switch::SyncNamedOfflock) && offlock_launch() == Mode::Off {
+                return Err(format!("{name} must also be on at launch"));
+            }
             let bit = switch.bit();
             if schedule.mask & bit != 0 {
                 return Err(format!("{name} appears twice"));
@@ -102,16 +119,16 @@ impl Schedule {
         })
     }
 
-    fn overrides(&self, phase: Phase) -> u8 {
+    fn overrides(&self, phase: Phase) -> u16 {
         let values = if phase.number.is_multiple_of(2) {
             self.a ^ self.mask
         } else {
             self.a
         };
-        self.mask << 4 | values
+        u16::from(self.mask) << 8 | u16::from(values)
     }
 
-    fn label(&self, overrides: u8) -> String {
+    fn label(&self, overrides: u16) -> String {
         Switch::ALL
             .iter()
             .filter(|(switch, _)| self.mask & switch.bit() != 0)
@@ -216,6 +233,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         tracing::warn!("ab phase {}: {}", next.number, schedule.label(overrides));
         next.started = Instant::now();
         OVERRIDES.store(overrides, Relaxed);
+        baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
@@ -273,6 +291,11 @@ mod tests {
             Switch::ProbeOnce,
             false
         ));
+        assert_eq!(
+            Switch::ProbeOnce.selected(schedule.overrides(b)),
+            Some(true)
+        );
+        assert_eq!(Switch::EncodeThread.selected(schedule.overrides(b)), None);
         for phase in [a, b, a2, b2] {
             for launch in [false, true] {
                 let bits = schedule.overrides(phase);
@@ -293,6 +316,7 @@ mod tests {
             "AMBIENT_LIST_LOCAL=1;60s",
             "TIMER_COALESCE_PUMP=1;60s",
             "NOT_A_SWITCH=1;60s",
+            "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
             "TEXTURE_HELPERS=1;5s",

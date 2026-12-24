@@ -3369,6 +3369,100 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
     crate::descriptor::forget(key);
 }
 
+/// Two hosts over one heap, one reading every slot each submission and one only the told slots: after any mix of
+/// writes, texture lifetimes, remapped memory and foreign bytes, every slot that holds a view shows the same thing on both.
+#[test]
+#[cfg(target_os = "macos")]
+fn told_slots_show_what_a_full_scan_shows() {
+    use crate::descriptor::{View, record};
+    use super::super::told_slots::{Checked, Taken};
+    const SLOTS: usize = 64;
+    let mut records = vec![[0u32; 8]; SLOTS];
+    let start = records.as_mut_ptr() as u64;
+    let host = || {
+        let h = NativeHost::new(Recording::default());
+        let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        (h, heap)
+    };
+    let (told, told_heap) = host();
+    let (full, full_heap) = host();
+    const MEMORY: usize = 0x7000_0000;
+    let pools = [1, 2].map(|id| PoolInfo { id, base: 0x3000_0000 * id, len: 65536, memory_entry: None });
+    *told.clean_tables.told.borrow_mut() = Some(Checked::new(start, SLOTS, false));
+    let keys: Vec<usize> = (0..6).map(|k| start as usize ^ (0x7011_0000 + k)).collect();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as usize % n
+    };
+    let (mut skipped, mut shown, mut taken) = (0, 0, Taken::default());
+    for step in 0..3000 {
+        for _ in 0..random(4) {
+            let (i, key) = (random(SLOTS), keys[random(keys.len())]);
+            match random(16) {
+                0..=2 => record(start + i as u64 * 32, View::Shader(key, None)),
+                // The title fills a table again: with the record already there, or another slot's.
+                12.. => {
+                    let from = if random(2) == 0 { i } else { random(SLOTS) };
+                    // SAFETY: slots `from` and `i` of `records`, which outlives the hosts.
+                    unsafe { (start as *mut [u32; 8]).add(i).write_volatile((start as *const [u32; 8]).add(from).read_volatile()) };
+                }
+                3 | 4 => record(start + i as u64 * 32, View::Constant((MEMORY + 256 * random(8)) as u64, 256)),
+                10 => {
+                    let pool = random(pools.len());
+                    for h in [&told, &full] { h.memory.mapped(MEMORY, 65536, &pools[pool], 0); }
+                    continue;
+                }
+                11 => { for h in [&told, &full] { h.memory.unmapped(MEMORY, 65536); } continue; }
+                // The title's memory reused for something else: nothing tells of it.
+                5 | 6 => {
+                    // SAFETY: slot `i` of `records`, which outlives the hosts.
+                    unsafe { (start as *mut [u32; 8]).add(i).write_volatile([0xaaaa_0000 + step; 8]) };
+                    continue;
+                }
+                7 => {
+                    let texture = Rc::new(step as usize + 1);
+                    let shown_again = random(2) == 0;
+                    for h in [&told, &full] {
+                        h.register_texture(key, &texture);
+                        if shown_again { h.remirror_shown(key); }
+                    }
+                    continue;
+                }
+                8 => { for h in [&told, &full] { h.release_resource(key); } continue; }
+                _ => { for h in [&told, &full] { h.evict_texture(key); } continue; }
+            }
+            // The mark, as the next submission takes it.
+            let same = NativeHost::shows_record(&told_heap, i);
+            told.clean_tables.told.borrow_mut().as_mut().unwrap().tell(i, same, &mut taken);
+        }
+        let (at, len) = (random(SLOTS - 16), 1 + random(24));
+        let binding = Binding { table_entries: vec![(0, len)], ..Binding::default() };
+        skipped += (at..at + len).filter(|&i| told.clean_tables.told.borrow().as_ref().unwrap().settled(i)).count();
+        for (h, heap) in [(&told, &told_heap), (&full, &full_heap)] {
+            h.refresh_spans();
+            h.follow_title_pages();
+            let _scope = h.clean_tables.begin(true);
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+        }
+        for i in at..(at + len).min(SLOTS) {
+            // SAFETY: as above.
+            if unsafe { (start as *const [u32; 8]).add(i).read_volatile() }[0] == baremetal_backend::guest_descriptor::VIEW_TAG {
+                shown += 1;
+                // A null view names the host's own null buffer.
+                let entry = |heap: &NativeHeap<Recording>| heap.heap.borrow().get(&i).copied().filter(|e| e.1 != 0);
+                assert_eq!(entry(&told_heap), entry(&full_heap), "step {step} slot {i}");
+            }
+        }
+    }
+    assert!(skipped > 1000 && shown > 1000 && taken.kept > 50, "{skipped} settled, {shown} compared, {taken:?}");
+    assert!(told.quick_mirrored.get() < full.quick_mirrored.get(), "foreign bytes are not mirrored again");
+    for key in keys { crate::descriptor::forget(key); }
+}
+
 #[test]
 fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     use crate::descriptor::{View, record};
@@ -6628,4 +6722,245 @@ fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
 
     crate::descriptor::forget(key_depth);
     crate::descriptor::forget(key_plain);
+}
+
+fn empty_prep() -> Prep<Recording> {
+    Prep {
+        root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0), index: None, blit: (0, 0),
+        indirect: None, count: None, heap: None, heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+        heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
+    }
+}
+
+/// `BAREMETAL_ARG_PLAN`: the planned arguments of a stage are the reference's, byte for byte and
+/// with the same buffers, and a stage the plan does not take is left to the reference untouched.
+#[test]
+fn planned_arguments_are_the_reference_ones() {
+    use super::super::list::View as RootKind;
+    use mirror_cache::PrepMode;
+    use baremetal_shader::RootType::{self, Constants, Descriptor, Table};
+    use baremetal_shader::emit::{
+        DISPATCH_THREADS, FRAME_SECONDS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData, VIEW_STRIDES,
+    };
+
+    let mut h = NativeHost::new(Recording::default());
+    let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+    let pool = PoolInfo { id: 1, base: mem.as_ptr() as usize, len: mem.len(), memory_entry: None };
+    h.memory.mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+    let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+    let ud = |index, slot, root: RootType, dword| UserData { index, slot, root, dword };
+    let b = Binding {
+        dwords: 17,
+        user_data: vec![
+            // Two runs of one parameter, the first past the three words the title set.
+            ud(2, 1, Constants, 1), ud(3, 1, Constants, 2), ud(4, 1, Constants, 3), ud(5, 1, Constants, 0),
+            ud(0, 0, Table, 0),
+            ud(6, 2, Descriptor, 0), ud(7, 2, Descriptor, 1),
+            ud(8, 2, Descriptor, ROOT_SRV_VIEW), ud(9, 3, Descriptor, ROOT_UAV_VIEW), ud(10, 2, Descriptor, ROOT_VIEW_OFFSET),
+            ud(12, DISPATCH_THREADS, Constants, 1), ud(13, DISPATCH_THREADS, Constants, 7),
+            ud(14, QUAD_SAMPLE_MASK, Constants, 0), ud(15, FRAME_SECONDS, Constants, 0),
+        ],
+        views: vec![(2, RootKind::Cbv), (3, RootKind::Uav), (VIEW_STRIDES, RootKind::Srv)],
+        ..Binding::default()
+    };
+    let root = |c| vec![
+        Some(Root::Table(heap.clone(), 3)), Some(c), Some(Root::View(0x7000_0180)), Some(Root::View(0x7000_4040)),
+    ];
+    let good = root(Root::Constants(vec![7, 8, 9]));
+    let run = |h: &NativeHost<Recording>, root: &[Option<Root<Recording>>], bound: Option<&Rc<NativeHeap<Recording>>>| {
+        let mut p = empty_prep();
+        let (mut bufs, mut reads) = (Vec::new(), Vec::new());
+        let ok = h.stage_args(root, &b, bound, [4, 5, 6], Some(0b1010), &mut p, &mut bufs, &mut reads).is_ok();
+        let bufs: Vec<_> = bufs.iter().map(Rc::as_ptr).collect();
+        (ok, p.root.0, bufs, reads, p.heap.as_ref().map(Rc::as_ptr), p.untracked_resources)
+    };
+    for bound in [Some(&heap), None] {
+        h.arg_plan = PrepMode::Off;
+        let reference = run(&h, &good, bound);
+        assert!(reference.0 && reference.2.len() == 3);
+        for mode in [PrepMode::On, PrepMode::Verify] {
+            h.arg_plan = mode;
+            assert_eq!(run(&h, &good, bound), reference);
+        }
+        // A root view where the shader reads constants: the reference refuses it, and so must the plan.
+        let bad = root(Root::View(0x7000_0180));
+        h.arg_plan = PrepMode::Off;
+        let refused = run(&h, &bad, bound);
+        h.arg_plan = PrepMode::On;
+        assert!(!refused.0);
+        assert_eq!(run(&h, &bad, bound), refused);
+    }
+}
+
+/// What a prepared draw whose tables are clean costs, whole and by step. Run it without
+/// `BAREMETAL_TRACE_FRAME_TIME`, with `=1` and with `=3` to see what the trace itself costs.
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn prepared_draw_benchmark() {
+    use super::super::list::View as RootKind;
+    use mirror_cache::PrepMode;
+    use super::super::memory::{PoolInfo, PoolObserver};
+    use baremetal_shader::RootType;
+    use baremetal_shader::emit::{ROOT_SRV_VIEW, ROOT_VIEW_OFFSET, UserData};
+    use std::{hint::black_box, time::Instant};
+
+    const DRAWS: usize = 4096;
+    let mut h = NativeHost::new(Recording::default());
+    h.record_loads = true;
+    h.dense_entries = true;
+    let mem = vec![0u8; 1 << 20].into_boxed_slice();
+    let pool = PoolInfo { id: 1, base: mem.as_ptr() as usize, len: mem.len(), memory_entry: None };
+    h.memory.mapped(0x7000_0000, mem.len(), &pool, 0);
+    let slots = vec![[0u32; 8]; DRAWS + 16];
+    let heap = h.heap(HeapKind::Resource, slots.as_ptr() as u64, slots.len()).unwrap();
+    let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
+    let stage = Binding {
+        dwords: 16,
+        user_data: (0..8)
+            .map(|i| ud(i, 1, RootType::Constants, i))
+            .chain([
+                ud(8, 0, RootType::Table, 0),
+                ud(9, 2, RootType::Descriptor, ROOT_SRV_VIEW),
+                ud(10, 2, RootType::Descriptor, ROOT_VIEW_OFFSET),
+            ])
+            .collect(),
+        views: vec![(2, RootKind::Cbv), (3, RootKind::Cbv)],
+        table_entries: vec![(0, 8)],
+        heap_access: StageHeapAccess {
+            bounded: (0..4).map(|offset| StageHeapElem::Table { slot: 0, offset, writes: false }).collect(),
+            ..Default::default()
+        },
+        ..Binding::default()
+    };
+    let binding = Rc::new(Binding { ps: Some(Rc::new(stage.clone())), ..stage });
+    let targets = Targets { color: Rc::from([Rc::new(1usize)]), depth: None };
+    let cmds: Vec<Cmd<Recording>> = (0..DRAWS)
+        .map(|i| Cmd::Draw {
+            pso: Rc::new(()),
+            binding: Some(binding.clone()),
+            topology: Topology::Triangles,
+            root: vec![
+                Some(Root::Table(heap.clone(), i)),
+                Some(Root::Constants(vec![i as u32; 8])),
+                Some(Root::View(0x7000_0000 + (i as u64 % 512) * 256)),
+                Some(Root::View(0x7002_0000 + (i as u64 % 64) * 256)),
+            ],
+            heaps: (Some(heap.clone()), None),
+            targets: targets.clone(),
+            vertex: vec![(0, 0x7004_0000, 1024), (1, 0x7005_0000, 1024)],
+            index: Some((0x7006_0000, 512, false)),
+            state: DrawState::default(),
+            call: DrawCall::Indexed {
+                index_count: 36, instance_count: 1, first_index: 0, base_vertex: 0, first_instance: 0, wide: false,
+            },
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        })
+        .collect();
+    let mut arena = arena::SubmitArena::default();
+    let keep = |arena: &mut arena::SubmitArena<Recording>, p: Result<Prep<Recording>, PrepError>| {
+        let mut p = p.unwrap_or_else(|e| panic!("{e}"));
+        arena.prep.prep_roots.push(std::mem::take(&mut p.root));
+        arena.prep.prep_ps_roots.push(p.ps_root.take());
+        arena.prep.preps.push(p);
+    };
+    let trace = std::env::var("BAREMETAL_TRACE_FRAME_TIME").unwrap_or_default();
+    for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
+        h.arg_plan = mode;
+        let mut ns: Vec<f64> = (0..31)
+            .map(|_| {
+                let _tables = h.clean_tables.begin(true);
+                let mut check = descriptor_batch::Check::default();
+                let mut pass = |arena: &mut arena::SubmitArena<Recording>| {
+                    for c in black_box(&cmds) {
+                        let p = h.prep(c, &mut arena.prep, &mut arena.pass, &mut check);
+                        keep(arena, p);
+                    }
+                };
+                pass(&mut arena);
+                arena.clear();
+                let started = Instant::now();
+                pass(&mut arena);
+                let ns = started.elapsed().as_nanos() as f64 / DRAWS as f64;
+                arena.clear();
+                ns
+            })
+            .collect();
+        ns.sort_by(f64::total_cmp);
+        println!("prepared draw, clean tables: plan {mode:?}, trace {trace:?}: median {:.0} ns", ns[15]);
+    }
+    // The argument step alone.
+    for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
+        h.arg_plan = mode;
+        let mut ns: Vec<f64> = (0..31)
+            .map(|_| {
+                let started = Instant::now();
+                for c in black_box(&cmds) {
+                    let Cmd::Draw { root, binding: Some(b), .. } = c else { unreachable!() };
+                    let mut p = Prep { root: arena.pass.take_root(), ..empty_prep() };
+                    let _ = h.stage_args(root, b, Some(&heap), [1; 3], None, &mut p, &mut arena.prep.prep_bufs, &mut arena.prep.root_cbv_reads);
+                    arena.prep.prep_roots.push(p.root);
+                }
+                let ns = started.elapsed().as_nanos() as f64 / DRAWS as f64;
+                arena.clear();
+                ns
+            })
+            .collect();
+        ns.sort_by(f64::total_cmp);
+        println!("one stage's arguments: plan {mode:?}: median {:.0} ns", ns[15]);
+    }
+    // The other steps, each alone over the same draws, and the whole submission.
+    h.arg_plan = PrepMode::Off;
+    let median = |what: &str, step: &mut dyn FnMut(&Cmd<Recording>)| {
+        let mut ns: Vec<f64> = (0..31)
+            .map(|_| {
+                let started = Instant::now();
+                black_box(&cmds).iter().for_each(&mut *step);
+                started.elapsed().as_nanos() as f64 / DRAWS as f64
+            })
+            .collect();
+        ns.sort_by(f64::total_cmp);
+        println!("step {what}: median {:.0} ns", ns[15]);
+    };
+    median("forget released", &mut |_| h.forget_released());
+    {
+        let _tables = h.clean_tables.begin(true);
+        let mut check = descriptor_batch::Check::default();
+        median("clean table check", &mut |c| {
+            let Cmd::Draw { root, binding, .. } = c else { unreachable!() };
+            check.sync_tables(&h, root, binding.as_deref());
+        });
+    }
+    let typed = Binding { typed_buffers: true, ..(*binding).clone() };
+    median("typed buffers, nothing pending", &mut |c| {
+        let Cmd::Draw { root, heaps, .. } = c else { unreachable!() };
+        h.materialize_typed_buffers(root, Some(&typed), heaps.0.as_ref());
+    });
+    median("two vertex buffers and an index buffer", &mut |c| {
+        let Cmd::Draw { vertex, index: Some((at, len, _)), .. } = c else { unreachable!() };
+        for &(_, at, len) in vertex {
+            black_box(h.resolve_span_fast(at, u64::from(len)).unwrap());
+        }
+        black_box(h.resolve_span_fast(*at, u64::from(*len)).unwrap());
+    });
+    let (mut prep, mut ranges) = (empty_prep(), Vec::new());
+    median("heap ranges of two stages", &mut |c| {
+        let Cmd::Draw { root, binding: Some(b), .. } = c else { unreachable!() };
+        ranges.clear();
+        push_stage_heap_ranges(&b.heap_access, false, root, Some(&heap), &mut prep, 0, &mut ranges);
+        push_stage_heap_ranges(&b.heap_access, true, root, Some(&heap), &mut prep, 0, &mut ranges);
+        black_box(&ranges);
+    });
+    let mut list = NativeList::default();
+    list.cmds = cmds;
+    let mut ns: Vec<f64> = (0..31)
+        .map(|_| {
+            let started = Instant::now();
+            h.execute(&(), &[&list], &[], &[]).unwrap();
+            started.elapsed().as_nanos() as f64 / DRAWS as f64
+        })
+        .collect();
+    ns.sort_by(f64::total_cmp);
+    println!("whole submission, fake backend: median {:.0} ns a draw", ns[15]);
 }

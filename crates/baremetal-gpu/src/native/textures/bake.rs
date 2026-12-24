@@ -39,6 +39,10 @@ use baremetal_metal::frame_time::{self as ft, Metric};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(target_os = "macos")]
+#[path = "named_offlock.rs"]
+pub(in crate::native) mod named_offlock;
+
 /// Maximum bytes of a constant buffer scanned for candidate indices.
 const CBV_BYTES: usize = 4096;
 /// Maximum bytes of a fragment-stage parameter SRV buffer (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B)

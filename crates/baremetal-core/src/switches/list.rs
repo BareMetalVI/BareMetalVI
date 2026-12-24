@@ -165,6 +165,8 @@ super::switches! {
         "gain,minimum,power of the light sampled from the sky reflection image; off uses the fixed level (#54)", requires AMBIENT;
     AMBIENT_SKY_PASS: String = "per pipeline profile", Gpu, Stable, Value,
         "16-digit pixel shader hash of the draw that writes the sky reflection image; unset in estimate mode (#54)", requires AMBIENT;
+    ARG_PLAN: Enum = "0", Gpu, Experimental, Value,
+        "1 writes shader arguments from a plan made once per pipeline; verify compares with today's walk (exp. 2027-01-07)";
     ARGS_MEMO: Bool = "on", Gpu, Experimental, UnlessZero,
         "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command";
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
@@ -395,12 +397,16 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SUBMIT_LOOKAHEAD: Enum = "off", Gpu, Experimental, Value,
+        "frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
     SPAN_PRUNE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
+    SYNC_NAMED_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
+        "1: a thread scans submissions for texture names early. verify also scans locked (#1023, expires 2027-01-07)";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
@@ -437,6 +443,8 @@ super::switches! {
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
+    TOLD_SLOTS: Enum = "off", Gpu, Experimental, Value,
+        "1 scans only descriptor slots the title's stores tell of (lift must tell them); verify compares (expires 2027-01-15)";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
@@ -579,6 +587,8 @@ super::switches! {
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
+    ENCODE_THREAD: Enum = "off", Metal, Experimental, Value,
+        "1: a thread makes and commits the Metal calls a submission records; inline: at commit (#1023, expires 2027-01-07)";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
@@ -601,8 +611,8 @@ super::switches! {
         "Draws in one pass before parallel render encoding; under 16 uses 16, 0 or bad uses 256 (W3-02, expires 2026-12-25)";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
-    PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
-        "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
+    PASS_TIMING: Enum = "off", Metal, Diagnostic, Value,
+        "1 logs the slowest passes by GPU time every 10 s; summary files all of it by pass class (summary/8: one frame in 8)";
     PRESENT_INTERPOLATION: Enum = "off", Metal, Experimental, Value,
         "check: encode a MetalFX in-between frame per present, log counts; on: also show it (#153, expires 14 days after merge)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
@@ -614,7 +624,7 @@ super::switches! {
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
-        "Logs a per-frame host time breakdown, plus load, DirectStorage and peak footprint totals once; 2 also splits GPU idle";
+        "Logs a per-frame host time breakdown, and run totals once; 2 also splits GPU idle; 3 times nothing per draw";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,

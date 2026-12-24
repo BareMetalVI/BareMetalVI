@@ -938,11 +938,15 @@ const _: () = {
 
 #[doc(hidden)]
 #[derive(Debug, Default)]
-pub struct BakeMetaCell(std::sync::OnceLock<BakeMeta>, std::sync::OnceLock<std::sync::Arc<BindingMeta>>);
+pub struct BakeMetaCell(
+    std::sync::OnceLock<BakeMeta>,
+    std::sync::OnceLock<std::sync::Arc<BindingMeta>>,
+    std::sync::OnceLock<Option<super::host::arg_plan::ArgPlan>>,
+);
 
 impl Clone for BakeMetaCell {
     fn clone(&self) -> Self {
-        Self(std::sync::OnceLock::new(), std::sync::OnceLock::new())
+        Self::default()
     }
 }
 
@@ -973,6 +977,11 @@ impl Binding {
                 })
             })
             .clone()
+    }
+
+    /// The stage's argument plan (`BAREMETAL_ARG_PLAN`), made at first use.
+    pub(super) fn arg_plan(&self) -> Option<&super::host::arg_plan::ArgPlan> {
+        self.bake_meta_cache.2.get_or_init(|| super::host::arg_plan::ArgPlan::new(self)).as_ref()
     }
 
     pub(crate) fn bake_meta(&self) -> &BakeMeta {

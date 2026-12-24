@@ -25,18 +25,50 @@ fn intervals() -> std::sync::MutexGuard<'static, Tracker<Option<(u64, bool)>>> {
     INTERVALS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How much of the frame line is measured.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Off,
+    /// `BAREMETAL_TRACE_FRAME_TIME=3`: only [`Metric::light`], nothing timed per draw (#23).
+    Light,
+    Full,
+}
+
+#[inline]
+fn level() -> Level {
+    static LEVEL: OnceLock<Level> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let trace = &baremetal_core::switches::TRACE_FRAME_TIME;
+        let on = trace.on()
+            || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
+        if !on {
+            return Level::Off;
+        }
+        let _ = ORIGIN.set(Instant::now());
+        intervals().start(host_clock());
+        if trace.var().is_ok_and(|v| v.trim() == "3") { Level::Light } else { Level::Full }
+    })
+}
+
+/// Whether the frame line is written at all.
 #[inline]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = baremetal_core::switches::TRACE_FRAME_TIME.on()
-            || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
-        if on {
-            let _ = ORIGIN.set(Instant::now());
-            intervals().start(host_clock());
-        }
-        on
-    })
+    level() != Level::Off
+}
+
+/// Whether work per draw, dispatch or descriptor is measured too.
+#[inline]
+pub fn detailed() -> bool {
+    level() == Level::Full
+}
+
+#[inline]
+fn wants(level: Level, metric: Metric) -> bool {
+    match level {
+        Level::Off => false,
+        Level::Light => metric.light(),
+        Level::Full => true,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +81,7 @@ macro_rules! metrics {
     ($($metric:ident => ($name:literal, $unit:ident)),+ $(,)?) => {
         #[derive(Clone, Copy)]
         pub enum Metric { $($metric),+ }
+        const METRICS: &[Metric] = &[$(Metric::$metric),+];
         const FIELDS: &[(&str, Unit)] = &[$(($name, Unit::$unit)),+];
     };
 }
@@ -68,6 +101,20 @@ metrics! {
     SyncPoolAliases => ("sync_pool_aliases", Ms),
     SyncBudget => ("sync_budget", Ms),
     SyncNamed => ("sync_named", Ms),
+    SyncNamedOfflockScan => ("sync_named_offlock_scan", Ms),
+    // The submit thread waiting for a scan that had begun.
+    SyncNamedOfflockWait => ("sync_named_offlock_wait", Ms),
+    // Under the lock: whether what the scan read is still so.
+    SyncNamedOfflockRecheck => ("sync_named_offlock_recheck", Ms),
+    // Buffers that changed since and were read again.
+    SyncNamedOfflockChanged => ("sync_named_offlock_changed", Count),
+    // Submissions scanned again under the lock: a heap slot or an index word changed.
+    SyncNamedOfflockMoved => ("sync_named_offlock_moved", Count),
+    // `verify`: mismatches that a buffer written between the recheck and the locked scan explains.
+    SyncNamedOfflockRaced => ("sync_named_offlock_raced", Count),
+    SyncNamedOfflockHits => ("sync_named_offlock_hits", Count),
+    SyncNamedOfflockStale => ("sync_named_offlock_stale", Count),
+    SyncNamedOfflockMismatch => ("sync_named_offlock_mismatch", Count),
     SyncNamedListScan => ("sync_named_list_scan", Ms),
     SyncNamedScanTexIdx => ("sync_named_scan_tex_idx", Ms),
     SyncNamedScanTables => ("sync_named_scan_tables", Ms),
@@ -109,6 +156,8 @@ metrics! {
     ResourceRegistryMismatch => ("resource_registry_mismatch", Count),
     DrainDeferredFastOps => ("drain_deferred_fast_ops", Count),
     DrainDeferredFastSkipped => ("drain_deferred_fast_skipped", Count),
+    ArgPlanStages => ("arg_plan_stages", Count),
+    ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
     TwinFastMismatch => ("twin_fast_mismatch", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
@@ -130,7 +179,11 @@ metrics! {
     PaceFrameWaits => ("pace_frame_waits", Count),
     PaceSubmit => ("pace_submit", Ms),
     PaceSubmitWaits => ("pace_submit_waits", Count),
+    // The submit thread with no job to run.
+    SubmitIdle => ("submit_idle", Ms),
     SubmitEnqueue => ("submit_enqueue", Ms),
+    // Of it, on the title thread that presents: the others' waits overlap.
+    SubmitEnqueuePresenter => ("submit_enqueue_presenter", Ms),
     DrainDeferred => ("drain_deferred", Ms),
     DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
@@ -197,6 +250,17 @@ metrics! {
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
     TableEntriesScanned => ("table_entries_scanned", Count),
+    ToldTake => ("told_take", Ms),
+    ToldSlots => ("told_slots", Count),
+    ToldCopied => ("told_copied", Count),
+    ToldKept => ("told_kept", Count),
+    ToldUnread => ("told_unread", Count),
+    ToldSlotsScanned => ("told_slots_scanned", Count),
+    ToldDrawsSkipped => ("told_draws_skipped", Count),
+    ToldDependencyChanges => ("told_dependency_changes", Count),
+    ToldUntoldViews => ("told_untold_views", Count),
+    ToldUntoldOther => ("told_untold_other", Count),
+    ToldEntryDiffers => ("told_entry_differs", Count),
     RemirrorFastMismatch => ("remirror_fast_mismatch", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
@@ -233,6 +297,7 @@ metrics! {
     CacheEntriesMax => ("cache_entries_max", Count),
     CacheEvictions => ("cache_evictions", Count),
     MirrorCached => ("mirror_cached", Count),
+    MirrorDirect => ("mirror_direct", Count),
     MirrorSame => ("mirror_same", Count),
     StampRevalidated => ("stamp_revalidated", Count),
     MirrorBuffer => ("mirror_buffer", Count),
@@ -328,6 +393,11 @@ metrics! {
     EncGate => ("enc_gate", Ms),
     Gates => ("gates", Count),
     Commit => ("commit", Ms),
+    EncodeReplay => ("encode_replay", Ms),
+    EncodeReplays => ("encode_replays", Count),
+    EncodeRefused => ("encode_refused", Count),
+    EncodeDrain => ("encode_drain", Ms),
+    EncRenderParallel => ("enc_render_parallel", Count),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),
     Kernel => ("kernel", Ms),
@@ -369,6 +439,27 @@ impl Metric {
                 | Self::SyncProbe | Self::SyncPrepare | Self::Execute | Self::Backend
         )
     }
+
+    /// Measured by the light level: what is timed at most once per lock hold, submission, list or
+    /// command buffer, and the plain counts of commands and draws. `cpu_union` needs every metric
+    /// of [`Self::samples_cpu`].
+    #[inline]
+    fn light(self) -> bool {
+        self.samples_cpu()
+            || matches!(
+                self,
+                Self::LockHeld | Self::LockWait | Self::LockTakes | Self::LockMaxHold
+                    | Self::HoldOther | Self::DrainDeferred | Self::DrainRetired
+                    | Self::SubmitBusy | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
+                    | Self::Submits | Self::SubmitReexec | Self::OrderWait
+                    | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
+                    | Self::SyncNamed | Self::SyncNamedListScan
+                    | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
+                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
+                    | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
+                    | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
+            )
+    }
 }
 
 const N: usize = FIELDS.len();
@@ -406,6 +497,7 @@ impl Counters {
         let first = self.gpu_first.swap(u64::MAX, Relaxed);
         let last = self.gpu_last.swap(0, Relaxed);
         Snapshot {
+            level: level(),
             values,
             gpu_span: last.saturating_sub(first),
         }
@@ -415,13 +507,18 @@ impl Counters {
 static TOTAL: Counters = Counters::new();
 
 struct Snapshot {
+    level: Level,
     values: [u64; N],
     gpu_span: u64,
 }
 
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for ((name, unit), value) in FIELDS.iter().zip(self.values) {
+        for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
+            // Left out, not zero: the light level did not measure it.
+            if self.level == Level::Light && !metric.light() {
+                continue;
+            }
             match unit {
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,
@@ -438,7 +535,7 @@ impl fmt::Display for Snapshot {
 
 #[inline]
 pub fn count(metric: Metric, n: u64) {
-    if enabled() {
+    if wants(level(), metric) {
         TOTAL.add(metric, n);
     }
 }
@@ -446,7 +543,7 @@ pub fn count(metric: Metric, n: u64) {
 /// Largest observed value in the current frame interval (diagnostics only).
 #[inline]
 pub fn maximum(metric: Metric, n: u64) {
-    if enabled() { TOTAL.max(metric, n); }
+    if wants(level(), metric) { TOTAL.max(metric, n); }
 }
 
 #[inline]
@@ -502,7 +599,7 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = start();
+        let started = wants(level(), metric).then(Instant::now);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
         Self { started, metric, count, _cpu: cpu }
     }
@@ -748,6 +845,7 @@ pub fn report(phase: Option<Phase>) {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     let snapshot = TOTAL.snapshot();
+    crate::pass_timing::frame_ended(snapshot.values[Metric::Draws as usize]);
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
@@ -927,6 +1025,27 @@ mod tests {
         let counted = [MemoryTable, MemoryTables, CopyBackBytes];
         for metric in timed.into_iter().chain(counted) {
             assert_eq!(TOTAL.values[metric as usize].load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw() {
+        use Metric::*;
+        let kept = [LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws];
+        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
+        for metric in kept {
+            assert!(wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);
+        }
+        for metric in dropped {
+            assert!(!wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);
+        }
+        let counters = Counters::new();
+        counters.add(Draws, 12_856);
+        let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
+        assert!(line.contains(" draws=12856 ") && line.contains(" lock_held=") && !line.contains("remirror="));
+        for &metric in METRICS {
+            assert!(wants(Level::Full, metric) && !wants(Level::Off, metric));
+            assert!(!metric.samples_cpu() || metric.light());
         }
     }
 

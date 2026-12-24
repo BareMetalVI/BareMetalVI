@@ -26,6 +26,16 @@ pub(crate) fn memory_table_verified(legacy: &[u32], fast: &[u32]) {
     }
 }
 
+/// `BAREMETAL_ARG_PLAN=verify`: a stage's planned arguments were not the reference's.
+pub(crate) fn arg_plan_mismatch(name: &str, planned: usize, reference: usize) {
+    #[cfg(target_os = "macos")]
+    frame_time::count(Metric::ArgPlanMismatch, 1);
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(name, planned, reference, "BAREMETAL_ARG_PLAN=verify: planned arguments disagreed with the reference");
+    }
+}
+
 /// `BAREMETAL_TWIN_FAST`: a fast twin pass over `cmds` commands.
 pub(crate) fn twin_fast_pass(cmds: usize) {
     #[cfg(target_os = "macos")]

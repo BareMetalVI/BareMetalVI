@@ -1,6 +1,7 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
+use super::super::told_slots::Checked;
 use baremetal_core::fast_hash::HashMap;
 use std::{cell::{Cell, RefCell, RefMut}, collections::BTreeMap, ops::Range};
 
@@ -39,6 +40,9 @@ pub(super) struct CleanTables {
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
     touching: RefCell<Vec<usize>>,
+    /// `BAREMETAL_TOLD_SLOTS`: the told heap's settled slots, kept across submissions. Its tables use them in place
+    /// of `ranges` (except to `verify`).
+    pub told: RefCell<Option<Checked<Dependencies>>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -69,6 +73,20 @@ impl CleanTables {
     pub fn gaps(&self, (addr, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
         if first >= end {
             return Vec::new();
+        }
+        if self.active.get()
+            && let Some(told) = self.told.borrow_mut().as_mut().filter(|t| t.start == addr)
+        {
+            #[cfg(target_os = "macos")]
+            if told.depend(dependencies) {
+                baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ToldDependencyChanges, 1);
+            }
+            if !told.verify {
+                let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
+                gaps.clear();
+                told.gaps(first, end, &mut gaps);
+                return gaps;
+            }
         }
         let entries = self.entries.borrow();
         let clean = entries.get(&(addr, id)).filter(|c| self.active.get() && c.dependencies == Some(dependencies));
@@ -108,7 +126,7 @@ impl CleanTables {
     }
 
     pub fn mark(&self, (addr, id, first, end): Table, dependencies: Dependencies) {
-        if !self.active.get() || first >= end {
+        if !self.active.get() || first >= end || self.told_only(addr) {
             return;
         }
         self.partial.borrow_mut().remove(&(addr, id, first, end));
@@ -147,7 +165,23 @@ impl CleanTables {
         if !self.active.get() {
             return None;
         }
+        let told = self.told_only(addr);
+        if told {
+            let gaps = self.gaps((addr, id, first, end), dependencies);
+            let settled = gaps.is_empty();
+            self.recycle(gaps);
+            if !settled {
+                return None;
+            }
+        }
         RefMut::filter_map(self.entries.borrow_mut(), |entries| {
+            if told {
+                let clean = entries.entry((addr, id)).or_default();
+                if clean.dependencies != Some(dependencies) {
+                    *clean = Clean { dependencies: Some(dependencies), ..Default::default() };
+                }
+                return Some(clean.written.get_or_insert_with(HashMap::default).entry((first, end)).or_default());
+            }
             let clean = entries.get_mut(&(addr, id))?;
             if clean.dependencies != Some(dependencies)
                 || !clean.ranges.range(..=first).next_back().is_some_and(|(_, &e)| e >= end)
@@ -177,7 +211,20 @@ impl CleanTables {
         }
     }
 
+    /// Whether the tables of the heap at `addr` go by the told slots alone.
+    fn told_only(&self, addr: u64) -> bool {
+        self.told.borrow().as_ref().is_some_and(|t| t.start == addr && !t.verify)
+    }
+
+    /// The told slots alone: `first..end` are read again at the next table that names them.
+    pub fn untell(&self, heap: u64, first: usize, end: usize) {
+        if let Some(told) = self.told.borrow_mut().as_mut().filter(|t| t.start == heap) {
+            told.clear(first, end);
+        }
+    }
+
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+        self.untell(heap, first, end);
         if !self.active.get() {
             return;
         }

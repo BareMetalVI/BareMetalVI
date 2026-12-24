@@ -314,6 +314,8 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "arena.rs"]
 mod arena;
+#[path = "arg_plan.rs"]
+pub(super) mod arg_plan;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "quick_run.rs"]
@@ -322,6 +324,9 @@ mod quick_run;
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[cfg(target_os = "macos")]
+#[path = "told_scan.rs"]
+mod told_scan;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
@@ -402,6 +407,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and the pair slots are as they were.
     args_memo: RefCell<ArgsMemo<B>>,
     args_memo_on: bool,
+    arg_plan: super::command_verify::PrepMode,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
@@ -1108,8 +1114,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
+            arg_plan: super::command_verify::PrepMode::read(&baremetal_core::switches::ARG_PLAN),
             #[cfg(target_os = "macos")]
-            trace_mirrors: frame_time::enabled(),
+            trace_mirrors: frame_time::detailed(),
             memory,
             buffers: RefCell::default(),
             pool_chunks,
@@ -2955,12 +2962,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn resources_changed(&self, key: usize) {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::named_offlock::offlock_launch() != super::textures::bake::named_offlock::Mode::Off {
+            self.memory.named_buffers.update(key, super::descriptors::registered_buffer(&self.resources.borrow(), key));
+        }
         let mut versions = self.resource_versions.borrow_mut();
         if self.resources.borrow().contains_key(&key) {
             versions.insert(key, epoch);
         } else {
             versions.remove(&key);
         }
+        drop(versions);
+        #[cfg(target_os = "macos")]
+        self.untell_resource(key);
     }
 
     pub(crate) fn resource_version(&self, key: usize) -> u64 {
@@ -5071,6 +5085,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let mut views = self.quick_views.replace(quick_run::Views::new());
         views.clear();
+        #[cfg(target_os = "macos")]
+        let mut scanned_told = None;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let slot_promote = if !promote_typed {
@@ -5124,6 +5140,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 gaps.clear();
                 gaps.push((*at, end));
             }
+            #[cfg(target_os = "macos")]
+            if let Some(n) = self.told_unsettled(h, *at, end, &gaps) {
+                scanned_told = Some(scanned_told == Some(true) || n != 0);
+                frame_time::count(Metric::ToldSlotsScanned, n);
+            }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
@@ -5136,6 +5157,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            #[cfg(target_os = "macos")]
+            let told_before = self.told_before(h, *at, end);
             let mut complete = true;
             let mut whole_all = true;
             let mut reads_failed = 0;
@@ -5307,13 +5330,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             if live && complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            }) {
+                self.clean_tables.mark(table, dependencies);
+                #[cfg(target_os = "macos")]
+                self.settle_told(h, table, dependencies);
+            }
+            #[cfg(target_os = "macos")]
+            self.told_after(h, told_before);
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
         }
+        #[cfg(target_os = "macos")]
+        if scanned_told == Some(false) { frame_time::count(Metric::ToldDrawsSkipped, 1); }
         views.clear();
         self.quick_views.replace(views);
     }
@@ -7191,7 +7222,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(b) => {
                     {
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                        self.translated_args(root, b, heaps.0.as_ref(), *threads, None, p, bufs, root_cbv_reads)?;
+                        self.stage_args(root, b, heaps.0.as_ref(), *threads, None, p, bufs, root_cbv_reads)?;
                     }
                     if b.memory {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7268,7 +7299,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(b) => {
                         {
                             #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                            self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads)?;
+                            self.stage_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads)?;
                         }
                         if b.memory {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7286,7 +7317,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
                             {
                                 #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                                self.translated_args(
+                                self.stage_args(
                                     root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, p, bufs, root_cbv_reads,
                                 )?;
                             }
@@ -7437,6 +7468,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
+        #[cfg(target_os = "macos")]
+        self.take_told_slots();
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
         self.claim_queued_guest_views();
@@ -8617,7 +8650,7 @@ fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize>
         .max()
 }
 
-fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
+pub(super) fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
     let mut count = floor;
     let Ok(slot) = u8::try_from(slot) else {
         return count;
