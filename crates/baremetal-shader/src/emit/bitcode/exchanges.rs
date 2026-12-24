@@ -847,6 +847,32 @@ mod tests {
     }
 
     #[test]
+    fn a_barrier_behind_a_branch_the_group_can_part_at_is_not_met() {
+        for shared in [false, true] {
+            let mut s = Shader::new(false);
+            s.xchg_dwords = 32;
+            let f = s.op(0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            let (zero, mode) = (s.m.i32(0), s.m.i32(9));
+            let x = s.xchg();
+            let to = s.m.element(0, x, f);
+            s.m.store(0, to, f);
+            s.op(0, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+            let from = s.m.element(0, x, zero);
+            let first = s.m.load(0, from);
+            s.op(0, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+            let on = s.m.cmp(0, pred::EQ, if shared { first } else { f }, zero);
+            let (inside, end) = (s.m.new_block(), s.m.new_block());
+            s.m.terminate(0, Term::CondBr(on, inside, end));
+            s.op(inside, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+            s.m.terminate(inside, Term::Br(end));
+            s.m.terminate(end, Term::Ret);
+            assert_eq!(s.m.group_meets_barriers(&[]), shared);
+            // (a title's own stands where the title put it)
+            assert!(s.m.group_meets_barriers(&[inside]));
+        }
+    }
+
+    #[test]
     fn an_order_fence_goes_only_where_another_barrier_separates_the_accesses() {
         // (a barrier between the two atomics, the loop repeats them)
         for (between, cyclic) in [(false, false), (true, false), (true, true), (false, true)] {

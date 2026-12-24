@@ -112,9 +112,13 @@ fn shared_memory_is_written_and_read_in_the_same_order() {
     assert_eq!(everywhere("one thread", ONE_THREAD, SIZES), (24, 0));
 }
 
+/// What a wave with no lane in the `if` would do wrong there: change a scalar it reads later, loop
+/// without end, read memory at a place it made up.
 #[test]
-fn a_scalar_read_after_the_if_keeps_todays_form() {
-    assert_eq!(everywhere("read after", READ_AFTER, SIZES), (0, 0));
+fn an_if_a_lane_outside_it_cannot_walk_keeps_todays_form() {
+    for (name, body) in [("read after", READ_AFTER), ("its own count", ITS_OWN_COUNT), ("its own place", ITS_OWN_PLACE)] {
+        assert_eq!(everywhere(name, body, SIZES), (0, 0), "{name}");
+    }
 }
 
 /// An `if` round a read of another lane.
@@ -275,4 +279,36 @@ const READ_AFTER: &[u32] = &[
     0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
     0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
     0x7E04_0209, // v_mov_b32 v2, s9
+];
+/// In the `if`, a loop of as many passes as the first lane in it says: a wave with none has no count.
+const ITS_OWN_COUNT: &[u32] = &[
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x3606_0083, // v_and_b32 v3, 3, v0
+    0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0008, // s_cbranch_execz join
+    0x7E20_0503, // v_readfirstlane_b32 s16, v3
+    0x4A04_0483, // v_add_nc_u32 v2, 3, v2
+    0x8090_8110, // s_sub_u32 s16, s16, 1
+    0xBF07_8010, // s_cmp_lg_u32 s16, 0
+    0xBF85_FFFC, // s_cbranch_scc1 loop
+    0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+/// In the `if`, a scalar load where the first lane in it says.
+const ITS_OWN_PLACE: &[u32] = &[
+    0xF408_0401, 0xFA00_0010, // s_load_dwordx4 s[16:19], s[2:3], 0x10
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0007, // s_cbranch_execz join
+    0x7E1E_0503, // v_readfirstlane_b32 s15, v3
+    0xF420_03C8, 0x1E00_0000, // s_buffer_load_dword s15, s[16:19], s15
+    0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_000F, // v_add_nc_u32 v2, s15, v0
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
 ];
