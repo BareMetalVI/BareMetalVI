@@ -38,6 +38,8 @@ mod hit_shading_tests;
 mod legacy_fma_tests;
 #[path = "legacy_mul_tests.rs"]
 mod legacy_mul_tests;
+#[path = "loose_math_tests.rs"]
+mod loose_math_tests;
 #[path = "double_tests.rs"]
 mod double_tests;
 #[path = "mesh_tests.rs"]
