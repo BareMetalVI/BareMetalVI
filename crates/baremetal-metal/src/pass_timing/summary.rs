@@ -6,6 +6,8 @@
 //! figure too: `idle`, a command buffer on the GPU with none of its passes running. The waits that
 //! make the GPU run dry are counted by who asked for them, and the time between command buffers by
 //! whether the next one was committed yet ([`gaps`]).
+//!
+//! With `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` every program is named too ([`Scene::list`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -237,6 +239,16 @@ fn shares(spans: &[(Span, usize)]) -> [u64; 32] {
     out
 }
 
+/// What a program ran: dispatches or draws, the passes they were in, and its time, of which
+/// `shared` is its part by count of passes with other programs, an estimate.
+#[derive(Default)]
+struct Program {
+    runs: u64,
+    passes: u64,
+    time: u64,
+    shared: u64,
+}
+
 #[derive(Default)]
 struct Row {
     passes: usize,
@@ -258,15 +270,17 @@ pub(crate) struct Scene {
     gaps: [u64; 4],
     /// Passes and their time by length: under each of [`SIZES`], and the rest.
     sizes: [(usize, u64); SIZES.len() + 1],
-    /// Time by program, a pass of several shared by their counts (an estimate); that of one is exact.
-    programs: HashMap<usize, u64>,
-    one_program: u64,
+    /// By the address of its pipeline.
+    programs: HashMap<usize, Program>,
     /// Encoders that took no sample, or whose samples were lost.
     pub(crate) missed: usize,
 }
 
 /// Pass lengths in microseconds.
 const SIZES: [u64; 7] = [10, 20, 50, 100, 200, 500, 1000];
+
+/// Programs to a line of [`Scene::list`].
+const LISTED: usize = 100;
 
 /// The scene a frame of so many draws shows: `other`, the house or the streets around it.
 pub(crate) const SCENES: [&str; 3] = ["other", "in", "out"];
@@ -291,9 +305,13 @@ impl Scene {
             *size = (size.0 + 1, size.1 + time);
             let jobs: usize = programs.iter().map(|p| p.1).sum();
             for &(program, n) in programs {
-                *self.programs.entry(program).or_default() += time * n as u64 / jobs as u64;
+                let part = time * n as u64 / jobs as u64;
+                let p = self.programs.entry(program).or_default();
+                p.runs += n as u64;
+                p.passes += 1;
+                p.time += part;
+                p.shared += if programs.len() == 1 { 0 } else { part };
             }
-            self.one_program += if programs.len() == 1 { time } else { 0 };
             let row = self.rows.entry(class).or_default();
             row.passes += 1;
             row.time += time;
@@ -388,14 +406,37 @@ impl Scene {
             let under = SIZES.get(i).map_or("longer".into(), |us| format!("<{us}us"));
             sizes.push_str(&format!(" [{under}: passes={:.1} ms={:.3}]", per(passes), ms(time)));
         }
-        let mut longest: Vec<u64> = self.programs.values().copied().collect();
+        let mut longest: Vec<u64> = self.programs.values().map(|p| p.time).collect();
         longest.sort_unstable_by_key(|&time| std::cmp::Reverse(time));
         let all: u64 = longest.iter().sum();
-        let mut programs = format!("scene={name} programs={} ms={:.2} one_program_ms={:.2}", longest.len(), ms(all), ms(self.one_program));
+        let shared: u64 = self.programs.values().map(|p| p.shared).sum();
+        let mut programs = format!("scene={name} programs={} ms={:.2} one_program_ms={:.2}", longest.len(), ms(all), ms(all - shared));
         for n in [10, 20, 40, 80, 160, 320] {
             programs.push_str(&format!(" top{n}={:.2}", ms(longest.iter().take(n).sum())));
         }
         Some([totals, classes, sizes, programs])
+    }
+
+    /// Every program with its figures per frame, the longest first, over as many lines as it takes.
+    pub(crate) fn list(&self, scene: &str, names: &BTreeMap<usize, String>) -> Vec<String> {
+        let per = |n: u64| n as f64 / self.frames.len().max(1) as f64;
+        let mut all: Vec<_> = self.programs.iter().collect();
+        all.sort_unstable_by_key(|&(&at, p)| (std::cmp::Reverse(p.time), at));
+        let parts = all.len().div_ceil(LISTED);
+        let mut lines = Vec::with_capacity(parts);
+        for (i, part) in all.chunks(LISTED).enumerate() {
+            let mut line = format!("scene={scene} part={}/{parts}", i + 1);
+            for &(at, p) in part {
+                let name = names.get(at).cloned().unwrap_or_else(|| format!("{at:#x}"));
+                line.push_str(&format!(" [{name}: ms={:.4} runs={:.3} passes={:.3}", per(p.time) / 1e6, per(p.runs), per(p.passes)));
+                if p.shared > 0 {
+                    line.push_str(&format!(" shared_ms={:.4}", per(p.shared) / 1e6));
+                }
+                line.push(']');
+            }
+            lines.push(line);
+        }
+        lines
     }
 }
 
@@ -491,10 +532,21 @@ mod tests {
         assert!(sizes.ends_with(" [<500us: passes=0.0 ms=0.000] [<1000us: passes=0.0 ms=0.000] [longer: passes=1.5 ms=10.000]"), "{sizes}");
         // 12 ms shared 9 to 3, and 4 ms: 9, 4 and 3 ms over two frames.
         assert_eq!(programs, "scene=in programs=3 ms=8.00 one_program_ms=2.00 top10=8.00 top20=8.00 top40=8.00 top80=8.00 top160=8.00 top320=8.00");
+        let names = BTreeMap::from([(70, "vertex a pixel b".to_string()), (72, "compute c".to_string())]);
+        assert_eq!(
+            s.list("in", &names),
+            ["scene=in part=1/1 [vertex a pixel b: ms=4.5000 runs=4.500 passes=0.500 shared_ms=4.5000] \
+              [compute c: ms=2.0000 runs=1.000 passes=0.500] [0x47: ms=1.5000 runs=1.500 passes=0.500 shared_ms=1.5000]"]
+        );
         let mut many = Scene { frames: vec![1], ..Scene::default() };
         let even: Programs = (0..20).map(|p| (p, 1)).collect();
         many.add((0, 40 * MS), vec![timed(Class::compute(20), Facts::jobs(20), &even, [(0, 40), (0, 40)])]);
         many.add((40 * MS, 41 * MS), vec![timed(Class::Blit, Facts::jobs(1), &vec![], [(40, 41), (40, 41)])]);
         assert!(many.lines("in").unwrap()[3].contains(" programs=20 ms=40.00 one_program_ms=0.00 top10=20.00 top20=40.00 "));
+        let more: Programs = (0..=LISTED).map(|p| (p, 1)).collect();
+        many.add((41 * MS, 42 * MS), vec![timed(Class::compute(LISTED + 1), Facts::jobs(LISTED + 1), &more, [(41, 42), (41, 42)])]);
+        let list = many.list("in", &names);
+        assert_eq!(list.iter().map(|line| line.matches(": ms=").count()).collect::<Vec<_>>(), [LISTED, 1], "every program once");
+        assert!(list[1].starts_with("scene=in part=2/2 [0x64: ms=0.0099 "), "{}", list[1]);
     }
 }

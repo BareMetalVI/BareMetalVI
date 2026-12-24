@@ -430,7 +430,7 @@ held 25 to 30% of the GPU time (r3, 01:11:37: 695 of 2,313 ms): a key is a pass'
 over many keys. Each line is now followed by `pass timing by program: <P> programs; the top <n> hold <x>% of <t>
 ms; <y>% is from passes of several programs, shared by count: [<ms> ms x<count>: <program>] ...`: every timed
 pass's time goes to its programs (a pass of no pipeline, a blit or a render pass that only clears, goes to
-`<kind> (no pipeline)`), the forty longest are named. A pass of several programs is shared among them by their
+`<kind> (no pipeline)`), the 400 longest are named. A pass of several programs is shared among them by their
 dispatch or draw counts, an estimate (dispatches of one pass do not take equal time); `y` says how much of the
 total that is. With `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` each compute pass is one program and the split is exact,
 at the cost described above. The `pass timing` line also counts the command buffers `not sampled`: a submission

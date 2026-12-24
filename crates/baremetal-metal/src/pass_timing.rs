@@ -22,11 +22,12 @@
 //!
 //! `=summary` files every pass under its class instead and accounts for all of the time ([`summary`]);
 //! `=summary/8` samples one frame in eight. Both keep the encode thread (`BAREMETAL_ENCODE_THREAD`).
+//! With `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` they list every program.
 
 mod summary;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ const SAMPLES: usize = 4096;
 /// How many passes a line names.
 const TOP: usize = 12;
 /// How many programs the `by program` line names.
-const TOP_PROGRAMS: usize = 40;
+const TOP_PROGRAMS: usize = 400;
 
 /// Whether the switch is on.
 pub(crate) fn asked() -> bool {
@@ -123,6 +124,17 @@ pub(crate) fn committing(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
     if SUMMARY.load(Ordering::Relaxed) {
         let now = (objc2_quartz_core::CACurrentMediaTime() * 1e9) as u64;
         COMMITTED.lock().unwrap_or_else(PoisonError::into_inner).push((address(cb), now));
+    }
+}
+
+/// The pipelines' names by address, for the summary's list: its lines are made where the device's
+/// own (`pipe_names`) cannot be read.
+static NAMES: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
+
+/// The pipeline at `address` is called `name`.
+pub(crate) fn name(address: usize, name: &str) {
+    if SUMMARY.load(Ordering::Relaxed) {
+        NAMES.lock().unwrap_or_else(PoisonError::into_inner).insert(address, name.to_string());
     }
 }
 
@@ -284,16 +296,16 @@ impl PassTiming {
         (t.passes.iter().map(|(k, &(n, ticks))| (k.clone(), n, ticks)).collect(), t.buffers.1)
     }
 
-    /// The summary's lines as if two frames had ended, with the line of their gaps, once `buffers`
-    /// command buffers have completed.
+    /// The summary's lines as if two frames had ended, with the line of their gaps and the list of
+    /// programs, once `buffers` command buffers have completed.
     #[cfg(test)]
-    pub(crate) fn summary(&self, buffers: usize) -> Option<([String; 4], String)> {
+    pub(crate) fn summary(&self, buffers: usize) -> Option<([String; 4], String, Vec<String>)> {
         let mut t = self.totals.lock().unwrap();
         (t.counts[0][0] >= buffers).then(|| {
             t.scenes[0].frames = vec![1; 2];
             let counts = t.counts[0];
             let idle = gaps(&mut t.ran)[0].line(SCENES[0], 2, counts).unwrap();
-            (t.scenes[0].lines(SCENES[0]).unwrap(), idle)
+            (t.scenes[0].lines(SCENES[0]).unwrap(), idle, t.scenes[0].list(SCENES[0], &NAMES.lock().unwrap()))
         })
     }
 
@@ -556,6 +568,13 @@ impl Sink {
                     tracing::info!("pass timing classes: {classes}");
                     tracing::info!("pass timing sizes: {sizes}");
                     tracing::info!("pass timing programs: {programs}");
+                    if std::env::var_os("BAREMETAL_PASS_TIMING_BY_PROGRAM").is_some() {
+                        // Made before the loop: a new pipeline's name does not wait for the log.
+                        let list = done.scenes[i].list(name, &NAMES.lock().unwrap_or_else(PoisonError::into_inner));
+                        for line in list {
+                            tracing::info!("pass timing list: {line}");
+                        }
+                    }
                 }
                 if let Some(line) = idle[i].line(name, all[i], done.counts[i]) {
                     tracing::info!("pass timing gaps: {line}");

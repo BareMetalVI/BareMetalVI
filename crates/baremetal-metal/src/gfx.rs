@@ -3293,6 +3293,7 @@ impl GraphicsBackend for Metal {
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
+            crate::pass_timing::name(key, name);
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
     }
@@ -7528,6 +7529,7 @@ mod render_target_tests {
             let library = m.dev.newLibraryWithSource_options_error(&source, None).unwrap();
             let function = library.newFunctionWithName(&NSString::from_str("no_work")).unwrap();
             let kernel = crate::metal::Pipeline(m.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), None, true);
+            m.name_pipeline(&kernel, "compute no_work");
             let dispatch = |barrier_before| Dispatch {
                 pipeline: &kernel,
                 root: RootArgs::default(),
@@ -7580,7 +7582,7 @@ mod render_target_tests {
             assert!(m.wait(&fence, 3, 5000));
             // The completed handler runs after the fence: wait for it.
             let start = std::time::Instant::now();
-            let ([totals, classes, sizes, programs], gaps) = loop {
+            let ([totals, classes, sizes, programs], gaps, list) = loop {
                 match timing.summary(3) {
                     Some(lines) => break lines,
                     None => assert!(start.elapsed().as_secs() < 5, "the command buffers were not counted"),
@@ -7589,6 +7591,9 @@ mod render_target_tests {
             };
             eprintln!("encode thread {encode_thread}: {totals}\n{classes}\n{sizes}\n{programs}\n{gaps}");
             assert!(programs.contains(" programs=2 "), "the kernel and the triangle: {programs}");
+            let item = |name| list[0].split(" [").find(|item| item.starts_with(name)).unwrap_or_else(|| panic!("{name} in {list:?}"));
+            assert!(item("compute no_work: ms=").ends_with(" runs=3.000 passes=1.000]"), "{list:?}");
+            assert!(item("0x").ends_with(" runs=1.000 passes=1.000]"), "the triangle has no name: {list:?}");
             assert!(gaps.contains(" buffers=1.5 empty=0.5 "), "{gaps}");
             for want in [" passes=7.0 ", " missed=0.0 ", " no_draws=2.0 ", " barriers_title=1.0 ", " barriers_ours=0.0 ", " waits_encoder=6.0 ", " waits_buffer=1.0 ", " loads=1.0 ", " stores=3.0 "] {
                 assert!(totals.contains(want), "{want:?} in {totals}");
