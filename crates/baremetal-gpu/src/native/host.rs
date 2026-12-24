@@ -408,6 +408,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     args_memo: RefCell<ArgsMemo<B>>,
     args_memo_on: bool,
     arg_plan: super::command_verify::PrepMode,
+    small_cuts: super::command_verify::PrepMode,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
@@ -1115,6 +1116,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
             arg_plan: super::command_verify::PrepMode::read(&baremetal_core::switches::ARG_PLAN),
+            small_cuts: super::command_verify::PrepMode::read(&baremetal_core::switches::SMALL_CUTS),
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::detailed(),
             memory,
@@ -2334,8 +2336,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: CacheMap<(u64, u64), Option<u64>> = CacheMap::default();
         let mut visited = 0u64;
+        let cuts = super::ab::Switch::SmallCuts.enabled(self.small_cuts != PrepMode::Off);
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
+            views.skip_quiet(cuts);
             let mirrored = heap.mirrored.borrow();
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
@@ -2348,7 +2352,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 (direct || now != was).then_some((index, addr, len, was, now))
             };
             let moved: Vec<_> = match &changed {
-                Some(c) => views.near_overlapping(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+                Some(c) => {
+                    let near = views.near_overlapping(c);
+                    if self.small_cuts == PrepMode::Verify {
+                        views.missed(c, &near).for_each(|i| super::fast_trace::small_cuts_mismatch("a view over changed pages", i));
+                    }
+                    near.into_iter().filter_map(|i| check(i, views.get(&i)?)).collect()
+                }
                 None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
             };
             drop((views, mirrored));

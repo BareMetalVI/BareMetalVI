@@ -13,6 +13,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`. Started helpers wait idle while off.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
 scan reads is kept from the start, also while a phase has it off.
+`BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

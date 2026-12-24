@@ -17,6 +17,8 @@ type PendingMirror = ([u8; 12], u64, u64);
 
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
+#[cfg(target_os = "macos")]
+use baremetal_metal::frame_time::{self, Metric};
 
 /// Inline decoded typed-buffer view metadata stored alongside a pending bit so
 /// `materialize_typed_buffers` can promote the slot without re-locking `VIEWS`.
@@ -357,6 +359,10 @@ pub struct TitleViews {
     held: usize,
     /// `moved` outgrew the entries (writes without a look): the next look rebuilds the index.
     rebuild: bool,
+    /// By GiB of address, 0 where no mapping changed lately, else 1 and the views filed there one
+    /// by one since a change. A view over such quiet memory alone is not filed: a change there makes
+    /// its look rebuild the index first. Empty without `BAREMETAL_SMALL_CUTS`: every view is filed.
+    hot: Vec<u32>,
 }
 
 impl TitleViews {
@@ -365,6 +371,8 @@ impl TitleViews {
     const PAGE: u64 = 1 << 14;
     /// Slack over the entry count before `moved` or `held` count as too long.
     const SLACK: usize = 32_768;
+    /// The blocks of `hot`; the last one stands for all the memory above it too.
+    const BLOCKS: usize = 1024;
 
     pub fn new(count: usize, dense: bool) -> Self {
         Self {
@@ -375,7 +383,44 @@ impl TitleViews {
             zero_large: Vec::new(),
             held: 0,
             rebuild: false,
+            hot: Vec::new(),
         }
+    }
+
+    /// Files from the next look on only the views over memory whose mappings change, or all.
+    pub(super) fn skip_quiet(&mut self, skip: bool) {
+        if skip == self.hot.is_empty() {
+            self.hot = if skip { vec![0; Self::BLOCKS] } else { Vec::new() };
+            self.moved.clear();
+            self.rebuild = true;
+        }
+    }
+
+    /// The blocks `[addr, addr + len)` reaches. Rounded out to pages it reaches no other.
+    #[inline]
+    fn blocks(addr: u64, len: u64) -> std::ops::RangeInclusive<usize> {
+        let block = |at: u64| (at >> 30).min(Self::BLOCKS as u64 - 1) as usize;
+        block(addr)..=block(addr.saturating_add(len.saturating_sub(1)))
+    }
+
+    #[inline]
+    fn quiet(&self, addr: u64, len: u64) -> bool {
+        !self.hot.is_empty() && Self::blocks(addr, len).all(|b| self.hot[b] == 0)
+    }
+
+    /// Whether `[lo, hi)` touches one of `changes` (sorted title ranges `(start, end)`).
+    fn touches(changes: &[(usize, usize)], lo: u64, hi: u64) -> bool {
+        // The first change ending after `lo`; it touches when it starts before `hi`.
+        let i = changes.partition_point(|&(_, end)| end as u64 <= lo);
+        lo < hi && changes.get(i).is_some_and(|&(start, _)| (start as u64) < hi)
+    }
+
+    /// The entries over `changes` that a walk over all of them finds and `found` lacks.
+    pub(super) fn missed(&self, changes: &[(usize, usize)], found: &[usize]) -> impl Iterator<Item = usize> {
+        self.entries.iter().map(|(i, &(addr, len, _))| (i, Self::wrap_range(addr, len))).filter_map(move |(i, range)| {
+            let (lo, hi) = range?;
+            (Self::touches(changes, lo, hi) && found.binary_search(&i).is_err()).then_some(i)
+        })
     }
 
     /// Whether `(addr, len)` is kept in `small`: short, and with a wrap range that cannot overflow.
@@ -386,7 +431,7 @@ impl TitleViews {
     pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
         let old = self.entries.insert(index, view);
         // A new signature over the same range (most writes) leaves the index as it is.
-        if !self.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) {
+        if !self.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) && !self.quiet(view.0, view.1) {
             self.moved.push(index);
             if self.moved.len() > self.entries.len() + Self::SLACK {
                 self.moved.clear();
@@ -411,6 +456,13 @@ impl TitleViews {
 
     /// Indexes `index` under its view's address (`small`) or with the long ones (`large`).
     fn place(&mut self, index: usize, (addr, len, _): TitleView) {
+        if !self.hot.is_empty() {
+            // Many views filed since the last change cost more than the rebuild another change would.
+            let enough = (self.entries.len() / 8) as u32;
+            for hot in &mut self.hot[Self::blocks(addr, len)] {
+                *hot = if *hot > enough { 0 } else { *hot + u32::from(*hot != 0) };
+            }
+        }
         if Self::is_small(addr, len) {
             self.small.entry(addr >> 20).or_default().push(index);
         } else if let Some((lo, hi)) = Self::wrap_range(addr, len) {
@@ -436,6 +488,8 @@ impl TitleViews {
 
     fn near_inner(&mut self, changes: &[(usize, usize)], filter_large: bool) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::FollowFiled, moved.len() as u64);
         if !self.rebuild {
             moved.sort_unstable();
             moved.dedup();
@@ -445,7 +499,17 @@ impl TitleViews {
         }
         moved.clear();
         self.moved = moved;
+        if !self.hot.is_empty() {
+            for &(start, end) in changes {
+                for hot in &mut self.hot[Self::blocks(start as u64, (end - start) as u64)] {
+                    self.rebuild |= *hot == 0;
+                    *hot = 1;
+                }
+            }
+        }
         if self.rebuild || self.held > 4 * self.entries.len() + Self::SLACK {
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FollowRebuilds, 1);
             for bucket in self.small.values_mut() {
                 bucket.clear();
             }
@@ -461,6 +525,9 @@ impl TitleViews {
             self.zero_large.clear();
             (self.held, self.rebuild) = (0, false);
             for (index, &(addr, len, _)) in self.entries.iter() {
+                if self.quiet(addr, len) {
+                    continue;
+                }
                 if Self::is_small(addr, len) {
                     self.small.entry(addr >> 20).or_default().push(index);
                 } else if let Some((lo, hi)) = Self::wrap_range(addr, len) {
@@ -473,19 +540,10 @@ impl TitleViews {
             self.large.retain(|_, bucket| !bucket.is_empty());
         }
         let entries = &self.entries;
-        let overlaps_changes = |lo: u64, hi: u64| -> bool {
-            if lo >= hi {
-                return false;
-            }
-            let a = lo as usize;
-            let b = hi as usize;
-            let idx = changes.partition_point(|&(_, end)| end <= a);
-            changes.get(idx).is_some_and(|&(start, _)| start < b)
-        };
         let mut found = Vec::new();
         let mut dropped = 0usize;
         self.large.retain(|&(lo, hi), bucket| {
-            if filter_large && !overlaps_changes(lo, hi) {
+            if filter_large && !Self::touches(changes, lo, hi) {
                 return !bucket.is_empty();
             }
             let before = bucket.len();
@@ -3992,6 +4050,82 @@ mod title_view_tests {
             assert!(v.held <= 2 * v.len() + TitleViews::SLACK, "dense {dense}: {} indices held", v.held);
             assert_eq!(v.near(&page(0x100_0000 + (63 << 20))), [1]);
         }
+    }
+
+    /// `BAREMETAL_SMALL_CUTS` files fewer views and still finds each one over a changed page:
+    /// in memory that never changed before or not for long, over two blocks, and after a switch.
+    #[test]
+    fn views_over_quiet_memory_are_not_filed_and_none_is_missed() {
+        const GIB: u64 = 1 << 30;
+        const SLOTS: u64 = 2000;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        let mut all = TitleViews::new(SLOTS as usize, true);
+        let mut cut = TitleViews::new(SLOTS as usize, true);
+        let (mut filed, mut woken, mut cooled, mut hits) = ([0, 0], 0, 0, 0);
+        for step in 0..6000u64 {
+            cut.skip_quiet(step % 1500 < 1400);
+            for _ in 0..random(60) {
+                let index = random(SLOTS) as usize;
+                if random(8) == 0 {
+                    assert_eq!(all.remove(&index), cut.remove(&index));
+                    continue;
+                }
+                let len = match random(20) {
+                    0 => 0,
+                    1 => u64::MAX / 2 + random(GIB),
+                    2 => GIB + random(GIB),
+                    3..6 => TitleViews::SMALL + random(64 << 20),
+                    _ => 1 + random(1 << 16),
+                };
+                let addr = match random(30) {
+                    0 => 0,
+                    1 => u64::MAX - random(GIB),
+                    2 => (17 + random(8)) * GIB - random(1 << 16),
+                    3 => 2000 * GIB + random(GIB),
+                    _ => (16 + random(8)) * GIB + random(GIB),
+                };
+                all.insert(index, (addr, len, Some(step)));
+                cut.insert(index, (addr, len, Some(step)));
+            }
+            // Two blocks change all the time, the others and the memory above the last block seldom.
+            let mut changes: Vec<(usize, usize)> = (0..1 + random(3))
+                .map(|_| {
+                    let block = match random(200) { 0 => 2000, n @ 1..=5 => 17 + n, n => 16 + n % 2 };
+                    let start = block * GIB + random(1 << 14) * TitleViews::PAGE;
+                    (start as usize, (start + (1 + random(256)) * TitleViews::PAGE) as usize)
+                })
+                .collect();
+            changes.sort_unstable();
+            changes.dedup_by(|b, a| b.0 <= a.1 && { a.1 = a.1.max(b.1); true });
+            let expected: Vec<usize> = all
+                .iter()
+                .filter(|&(_, &(addr, len, _))| {
+                    TitleViews::wrap_range(addr, len)
+                        .is_some_and(|(lo, hi)| changes.iter().any(|&(a, b)| (a as u64) < hi && lo < b as u64))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            hits += expected.len();
+            let was = cut.hot.clone();
+            for (k, v) in [&mut all, &mut cut].into_iter().enumerate() {
+                if !was.is_empty() {
+                    filed[k] += v.moved.len();
+                }
+                let found = v.near_overlapping(&changes);
+                assert_eq!(v.missed(&changes, &found).next(), None, "step {step}");
+                assert_eq!(v.missed(&changes, &[]).collect::<Vec<_>>(), expected, "step {step}");
+            }
+            woken += was.iter().zip(&cut.hot).filter(|&(&was, &now)| was == 0 && now != 0).count();
+            cooled += was.iter().zip(&cut.hot).filter(|&(&was, &now)| was != 0 && now == 0).count();
+        }
+        assert!(hits > 10_000 && woken > 50 && cooled > 50, "{hits} views found, {woken} blocks woken, {cooled} cooled");
+        assert!(3 * filed[1] < 2 * filed[0], "{filed:?} views filed");
     }
 }
 

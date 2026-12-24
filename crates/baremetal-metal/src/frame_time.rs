@@ -334,6 +334,10 @@ metrics! {
     Backend => ("backend", Ms),
     Follow => ("follow", Ms),
     FollowVisited => ("follow_visited", Count),
+    // Views written over another range since the last look that it files, and its walks over every view.
+    FollowFiled => ("follow_filed", Count),
+    FollowRebuilds => ("follow_rebuilds", Count),
+    SmallCutsMismatch => ("small_cuts_mismatch", Count),
     Released => ("released", Ms),
     Resident => ("resident", Ms),
     Build => ("build", Ms),
@@ -453,6 +457,7 @@ impl Metric {
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
+                    | Self::FollowFiled | Self::FollowRebuilds | Self::SmallCutsMismatch
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
