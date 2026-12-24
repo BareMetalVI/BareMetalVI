@@ -104,6 +104,14 @@ metrics! {
     SyncNamedOfflockScan => ("sync_named_offlock_scan", Ms),
     // The submit thread waiting for a scan that had begun.
     SyncNamedOfflockWait => ("sync_named_offlock_wait", Ms),
+    // Under the lock: whether what the scan read is still so.
+    SyncNamedOfflockRecheck => ("sync_named_offlock_recheck", Ms),
+    // Buffers that changed since and were read again.
+    SyncNamedOfflockChanged => ("sync_named_offlock_changed", Count),
+    // Submissions scanned again under the lock: a heap slot or an index word changed.
+    SyncNamedOfflockMoved => ("sync_named_offlock_moved", Count),
+    // `verify`: mismatches that a buffer written between the recheck and the locked scan explains.
+    SyncNamedOfflockRaced => ("sync_named_offlock_raced", Count),
     SyncNamedOfflockHits => ("sync_named_offlock_hits", Count),
     SyncNamedOfflockStale => ("sync_named_offlock_stale", Count),
     SyncNamedOfflockMismatch => ("sync_named_offlock_mismatch", Count),

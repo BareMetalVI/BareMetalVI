@@ -116,7 +116,7 @@ impl Title<Metal> {
         lists: &super::super::glue::Lists,
         prepared: Option<Prepared>,
     ) -> HashSet<usize> {
-        let prepared = prepared.filter(|p| p.current(self));
+        let prepared = prepared.filter(|p| p.current(self) && p.slots_unchanged());
         let scan_names = |t: &Self| prepared.as_ref().map_or_else(
             || super::super::list_local::scan_names_for_lists(t, lists), |p| p.names(t, lists));
         let mode = mode();
