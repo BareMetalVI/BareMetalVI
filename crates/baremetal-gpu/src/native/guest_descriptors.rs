@@ -1070,6 +1070,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Some(compact.iter().map(|entry| entry.index).collect())
             };
+            #[cfg(target_os = "macos")]
+            if self.slots.on.get() && compact_fallback.as_ref().is_some_and(|refused| refused.len() < compact.len()) {
+                heap.handed.borrow_mut().add(heap.count, &compact);
+            }
             if let Some(fallback) = compact_fallback {
                 if !fallback.is_empty() && table.is_none() {
                     #[cfg(target_os = "macos")]
@@ -1554,6 +1558,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             heap.mark_mirrored(index, self.quick_stamp(slot_rec, memory, epoch, None));
             heap.guest.borrow_mut().mark_typed_promoted(index, slot, memory);
+            frame_time::count(Metric::SlotOvertaken, u64::from(heap.handed.borrow().unfinished(index)));
             // The GPU no longer reads the title's record there, so the entry is good for this memory only.
             self.clean_tables.untell(heap.start, index, index + 1);
         }

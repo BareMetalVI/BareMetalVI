@@ -265,9 +265,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]),
             u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]),
         ];
-        // Keep structured views that can be promoted on the GuestHeap path.
+        // Keep structured views that can be promoted on the GuestHeap path, and any view of an entry that an unfinished job
+        // would write over: the next job writes it after that one.
         #[cfg(target_os = "macos")]
-        if guest_descriptors::is_typed_candidate_v(&tail) {
+        if guest_descriptors::is_typed_candidate_v(&tail) || self.slots.on.get() && heap.handed.borrow().unfinished(index) {
             return None;
         }
         if v == NULL_VSHARP {
@@ -438,7 +439,7 @@ pub(super) mod tests {
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
     use baremetal_backend::guest_descriptor::{
-        CONSTANT_DWORD3, GuestCompactJob, VIEW_TAG, buffer_dword3, checked_words,
+        CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, VIEW_TAG, buffer_dword3, checked_words,
     };
     use baremetal_backend::resources::{Format, ResourceBackend, SamplerDesc, TextureDesc, ViewDesc};
 
@@ -465,6 +466,10 @@ pub(super) mod tests {
         inner: Recording,
         compact_calls: Cell<usize>,
         guest_calls: Cell<usize>,
+        /// `Some`: a GPU that takes its translation jobs. These have not run yet.
+        pub(in super::super) jobs: RefCell<Option<std::collections::VecDeque<Vec<GuestCompactEntry>>>>,
+        /// How many have.
+        pub(in super::super) ran: Cell<u64>,
     }
 
     impl ComputeBackend for DirectRecording {
@@ -509,6 +514,8 @@ pub(super) mod tests {
         fn wait(&self, f: &Self::Fence, v: u64, timeout: u64) -> bool {
             self.inner.wait(f, v, timeout)
         }
+        fn work_mark(&self) -> Option<u64> { self.jobs.borrow().as_ref().map(|jobs| self.ran.get() + jobs.len() as u64) }
+        fn work_done(&self, mark: u64) -> bool { self.ran.get() >= mark }
     }
 
     impl ResourceBackend for DirectRecording {
@@ -624,6 +631,10 @@ pub(super) mod tests {
         ) -> Option<Vec<u32>> {
             if !job.entries.is_empty() {
                 self.compact_calls.set(self.compact_calls.get() + 1);
+            }
+            if let Some(jobs) = &mut *self.jobs.borrow_mut() {
+                jobs.push_back(job.entries.to_vec());
+                return Some(Vec::new());
             }
             Some(job.entries.iter().map(|e| e.index).collect())
         }

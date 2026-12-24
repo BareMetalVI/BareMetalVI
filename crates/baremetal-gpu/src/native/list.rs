@@ -317,6 +317,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub(crate) unread: super::descriptor_trace::Unread,
     /// `BAREMETAL_SLOT_RUNS`: a bit for each entry last written as a plain buffer, with no stamp in `mirrored`.
     pub(super) pure: std::cell::RefCell<Vec<u64>>,
+    #[cfg(target_os = "macos")]
+    pub(super) handed: std::cell::RefCell<super::host::Handed>,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).

@@ -285,9 +285,15 @@ metrics! {
     SlotLetGo => ("slot_let_go", Count),
     // Commands whose tables were looked at in their turn, as with the switch off.
     SlotLate => ("slot_late", Count),
-    // `verify`: slots that differ from today's, and those the title wrote between their read and the end of the submission.
+    // `verify`: slots that differ from today's, and those written again before the first command that reaches them; of
+    // these, the ones a shader says it reads.
     SlotDiffers => ("slot_differs", Count),
     SlotRaced => ("slot_raced", Count),
+    SlotRacedUsed => ("slot_raced_used", Count),
+    // Slots given another view before the GPU's job with the old one finished: buffers, left to the next job, and others,
+    // over which that job may still write the old view.
+    SlotBehind => ("slot_behind", Count),
+    SlotOvertaken => ("slot_overtaken", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -539,6 +545,7 @@ impl Metric {
                     | Self::GpuWaitRescues
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
+                    | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken
             )
     }
 }
