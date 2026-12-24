@@ -38,6 +38,16 @@ use crate::ir::VCC;
 /// How often a program is opened further: an exchange made in opened code can uncover the next.
 const ROUNDS: usize = 4;
 
+/// What this form may cost one program: the steps of its own searches (a block, a value or a split of a
+/// condition each), and the blocks and values its lowering may make for each instruction of the program.
+/// Past that the program keeps the form it had. The most any of the 644 programs of a corpus took that
+/// try this form: 668,029 steps, 0.5 blocks and 22 values an instruction.
+const STEPS: usize = 1 << 22;
+const GROWTH: (usize, usize) = (2, 100);
+
+/// The refusal of a program that went past those.
+pub(super) const TOO_LARGE: Why = "too large with real branches";
+
 /// What the lowering of a program in this form knows beyond the program.
 #[derive(Default)]
 struct Walk {
@@ -52,6 +62,44 @@ struct Walk {
 
 thread_local! {
     static WALK: std::cell::RefCell<Option<Walk>> = const { std::cell::RefCell::new(None) };
+    /// The steps the program has left, and those it gets (fewer in a test).
+    static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(STEPS) };
+}
+
+/// Takes `n` steps: whether the program has some left. A search stops where it has none, whatever it
+/// found, as [`exact`] refuses the program then.
+fn step(n: usize) -> bool {
+    LEFT.set(LEFT.get().saturating_sub(n));
+    LEFT.get() > 0
+}
+
+/// The next of a search's `work`.
+fn next<T>(work: &mut Vec<T>) -> Option<T> {
+    if step(1) { work.pop() } else { None }
+}
+
+/// [`crate::structure::Bools::meet`] out of those steps.
+fn meet(st: &Structured, all: &[(Bool, bool)]) -> bool {
+    let mut left = LEFT.get();
+    let met = st.bools.meet_within(all, &mut left);
+    LEFT.set(left);
+    step(1);
+    met
+}
+
+/// Whether `atom` holds in every lane meeting `facts`, out of those steps.
+fn holds(st: &Structured, facts: &[(Bool, bool)], atom: Atom) -> bool {
+    st.bools.atom_bool(atom).is_some_and(|x| {
+        let can = |value| meet(st, &[facts, &[(x, value)]].concat());
+        !can(false) && can(true)
+    })
+}
+
+/// In this form, the most blocks and values the lowering of `p` may make ([`GROWTH`]).
+pub(super) fn most(p: &Program) -> Option<(usize, usize)> {
+    let insts: usize = p.blocks.iter().map(|b| b.insts.len() + 1).sum();
+    on().then_some((GROWTH.0 * insts, GROWTH.1 * insts))
 }
 
 /// Runs `lower` as a lowering in this form: its result, and the places it asked for.
@@ -72,7 +120,10 @@ fn within<T>(walk: Walk, lower: impl FnOnce() -> T) -> (T, Vec<usize>) {
 /// `blocks`, and is thrown away.
 pub(super) fn asked(blocks: impl IntoIterator<Item = usize>) -> bool {
     WALK.with_borrow_mut(|w| {
-        w.as_mut().and_then(|w| w.asked.as_mut()).map(|a| a.extend(blocks)).is_some()
+        w.as_mut()
+            .and_then(|w| w.asked.as_mut())
+            .map(|a| a.extend(blocks))
+            .is_some()
     })
 }
 
@@ -89,8 +140,10 @@ pub(super) fn on() -> bool {
 /// Whether `inst` of block `b` reads memory in code opened to lanes that went round it: they may hold
 /// no address or descriptor for it, so it goes behind a branch on the lane's EXEC bit.
 pub(super) fn reads_apart(b: usize, inst: &Inst) -> bool {
-    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
-        && !inst.writes.is_empty()
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+    ) && !inst.writes.is_empty()
         && WALK.with_borrow(|w| w.as_ref().is_some_and(|w| w.opened[b]))
 }
 
@@ -110,19 +163,26 @@ pub(super) fn lds_barriers(x: &Parts, uniform: &[bool]) -> Option<Option<Set<(us
     on().then(|| add_together(&mut uniform))?;
     let mut threads = Map::default();
     for (b, block) in x.p.blocks.iter().enumerate() {
-        for i in (0..block.insts.len()).filter(|&i| matches!(block.insts[i].fields, Fields::Ds { .. })) {
+        for i in
+            (0..block.insts.len()).filter(|&i| matches!(block.insts[i].fields, Fields::Ds { .. }))
+        {
             threads.extend(only_thread(x, b, i).map(|t| ((b, i), t)));
         }
     }
     let made = split_wave_barriers_by(x.p, &uniform, &|b, i| threads.get(&(b, i)).copied());
-    Some(made.or_else(|apart| asked(apart).then(Set::default).ok_or(())).ok())
+    Some(
+        made.or_else(|apart| asked(apart).then(Set::default).ok_or(()))
+            .ok(),
+    )
 }
 
 /// The one thread of the group that runs instruction `i` of block `b`, by its number: every other
 /// was turned away by a compare of a thread's own number with that constant.
 fn only_thread(x: &Parts, b: usize, i: usize) -> Option<u32> {
     let (p, st) = (x.p, x.st);
-    let StageIo::Cs(cs) = &x.native.io else { return None };
+    let StageIo::Cs(cs) = &x.native.io else {
+        return None;
+    };
     // (a number along X names one thread only in a group of one row)
     if cs.threads[1] != 1 || cs.threads[2] != 1 {
         return None;
@@ -130,13 +190,24 @@ fn only_thread(x: &Parts, b: usize, i: usize) -> Option<u32> {
     let mut facts = vec![(st.reach[b], true)];
     facts.extend(st.guards[b][i].map(|g| (g, true)));
     p.blocks.iter().flat_map(|q| &q.insts).find_map(|c| {
-        let Fields::Valu(f) = &c.fields else { return None };
-        let (Operand::Const(k), Operand::Vector { reg, .. }) = (f.src.first()?, f.src.get(1)?) else { return None };
-        let own = x.io.inputs.iter().any(|n| Some(n.0) == c.read(Reg::V(*reg)) && matches!(n.1, Input::ThreadIdInGroup(0)));
-        let equal = matches!(c.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32");
-        (own && equal && plain(c)).then(|| crate::resource::inline(*k))?.filter(|_| {
-            c.writes.iter().any(|w| st.bools.decides(&facts, Atom::Lane(w.1)) == Some(true))
-        })
+        let Fields::Valu(f) = &c.fields else {
+            return None;
+        };
+        let (Operand::Const(k), Operand::Vector { reg, .. }) = (f.src.first()?, f.src.get(1)?)
+        else {
+            return None;
+        };
+        let own =
+            x.io.inputs.iter().any(|n| {
+                Some(n.0) == c.read(Reg::V(*reg)) && matches!(n.1, Input::ThreadIdInGroup(0))
+            });
+        let equal = matches!(
+            c.name(),
+            "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
+        );
+        (own && equal && plain(c))
+            .then(|| crate::resource::inline(*k))?
+            .filter(|_| c.writes.iter().any(|w| holds(st, &facts, Atom::Lane(w.1))))
     })
 }
 
@@ -158,16 +229,35 @@ struct Skip {
 }
 
 /// Compute program `x` in the per-lane form, as it stands or else with the skips round its exchanges
-/// voted on by the group, if it is exact there.
+/// voted on by the group, if it is exact there and not [`TOO_LARGE`].
 pub(super) fn exact(
-    x: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::super::Options,
+    x: &Parts,
+    guessed: bool,
+    keep: Option<&KeptOutputs>,
+    options: super::super::Options,
+) -> Result<Lowered, Why> {
+    LEFT.set(MOST.get());
+    let made = opened(x, guessed, keep, options);
+    if step(0) { made } else { Err(TOO_LARGE) }
+}
+
+fn opened(
+    x: &Parts,
+    guessed: bool,
+    keep: Option<&KeptOutputs>,
+    options: super::super::Options,
 ) -> Result<Lowered, Why> {
     if !x.wave32_host || !x.native.wave64 {
         return Err("not a wave the host splits");
     }
     // `emit::unrolled` makes such a loop straight, with its constants worked out, in this form too.
     let cycle = cycle_blocks(x.p);
-    if x.p.blocks.iter().zip(&cycle).any(|(b, c)| *c && b.insts.iter().any(|i| i.name() == "s_barrier")) {
+    if x.p
+        .blocks
+        .iter()
+        .zip(&cycle)
+        .any(|(b, c)| *c && b.insts.iter().any(|i| i.name() == "s_barrier"))
+    {
         return Err("a title barrier in a loop");
     }
     let why = |e: ShaderError| match e {
@@ -184,9 +274,15 @@ pub(super) fn exact(
         }
         let met = together(&now);
         idle(&now, &met, skips.values())?;
-        let opened: Vec<bool> = (0..n).map(|b| skips.values().any(|s| s.inside[b])).collect();
+        let opened: Vec<bool> = (0..n)
+            .map(|b| skips.values().any(|s| s.inside[b]))
+            .collect();
         let lower = || lower_program_with(&now, guessed, Flow::Host, keep, options).map_err(why);
-        let walk = |asked| Walk { together: met.clone(), opened: opened.clone(), asked };
+        let walk = |asked| Walk {
+            together: met.clone(),
+            opened: opened.clone(),
+            asked,
+        };
         let refused = if lanes_exact(&now, &met) {
             match within(walk(None), lower).0 {
                 Ok(made) => return Ok(made),
@@ -198,16 +294,29 @@ pub(super) fn exact(
         let (made, asked) = within(walk(Some(Vec::new())), lower);
         made?;
         let found = skips.len();
-        for b in (0..n).filter(|b| !skips.contains_key(b)).collect::<Vec<_>>() {
-            skips.extend(skip(x.p, b).filter(|s| asked.iter().any(|&a| s.inside[a])).map(|s| (b, s)));
+        for b in (0..n)
+            .filter(|b| !skips.contains_key(b))
+            .collect::<Vec<_>>()
+        {
+            skips.extend(
+                skip(x.p, b)
+                    .filter(|s| asked.iter().any(|&a| s.inside[a]))
+                    .map(|s| (b, s)),
+            );
         }
         if skips.len() == found {
             return Err(refused);
         }
         let votes = skips.keys().map(|&b| (b, false)).collect();
         let st = crate::structure::structure_wide_host(x.p, votes).map_err(why)?;
-        let res = crate::resource::track_graphics(x.p, &x.native.layout, HwStage::Cs, Some(&st), x.zero_copy_memory)
-            .map_err(why)?;
+        let res = crate::resource::track_graphics(
+            x.p,
+            &x.native.layout,
+            HwStage::Cs,
+            Some(&st),
+            x.zero_copy_memory,
+        )
+        .map_err(why)?;
         form = Some((st, res));
     }
     Err("exchanges behind too many skips")
@@ -227,8 +336,14 @@ fn names_descriptors(p: &Program, res: &Resources, at: Site) -> bool {
         _ => i.reads.iter().any(|r| mine(r.1)),
     };
     load.name().starts_with("s_load_dword")
-        && res.scalar.iter().any(|s| s.0 == at && ![CODE, MEMORY, USER_DATA].contains(&s.1.param))
-        && p.blocks.iter().all(|b| !b.phis.iter().any(|f| f.args.iter().any(|&a| mine(a))) && !b.insts.iter().any(as_number))
+        && res
+            .scalar
+            .iter()
+            .any(|s| s.0 == at && ![CODE, MEMORY, USER_DATA].contains(&s.1.param))
+        && p.blocks.iter().all(|b| {
+            !b.phis.iter().any(|f| f.args.iter().any(|&a| mine(a)))
+                && !b.insts.iter().any(as_number)
+        })
 }
 
 /// Whether the scalar load at `at` reads a place the program has whichever way it goes: a descriptor
@@ -236,16 +351,29 @@ fn names_descriptors(p: &Program, res: &Resources, at: Site) -> bool {
 fn fixed_place(p: &Program, res: &Resources, at: Site) -> bool {
     use crate::resource::{Address, MEMORY};
     let address = |a: &Address| a.param != MEMORY && a.dynamic.is_none();
-    let scalar = |site: Site| res.scalar.iter().find(|s| s.0 == site).is_none_or(|s| address(&s.1));
-    let source = |s: &Source| s.leaves().into_iter().all(|s| match s {
-        Source::Loaded { load, .. } => scalar(*load),
-        Source::Built { address: a, .. } => address(a),
-        Source::Constant(_) => true,
-        _ => false,
-    });
+    let scalar = |site: Site| {
+        res.scalar
+            .iter()
+            .find(|s| s.0 == site)
+            .is_none_or(|s| address(&s.1))
+    };
+    let source = |s: &Source| {
+        s.leaves().into_iter().all(|s| match s {
+            Source::Loaded { load, .. } => scalar(*load),
+            Source::Built { address: a, .. } => address(a),
+            Source::Constant(_) => true,
+            _ => false,
+        })
+    };
     let inst = &p.blocks[at.0].insts[at.1];
     let plain = !matches!(&inst.fields, Fields::Smem { soffset, .. } if !matches!(soffset, Operand::Scalar { code: NULL, .. }));
-    plain && scalar(at) && res.descriptors.iter().filter(|d| d.site == at).all(|d| source(&d.source))
+    plain
+        && scalar(at)
+        && res
+            .descriptors
+            .iter()
+            .filter(|d| d.site == at)
+            .all(|d| source(&d.source))
 }
 
 /// Whether the per-lane form gives each lane access the console's value or refuses it. A lane read
@@ -254,19 +382,32 @@ fn fixed_place(p: &Program, res: &Resources, at: Site) -> bool {
 /// spilled SGPR, which its reads take from the SGPR itself (`Structured::restored`).
 fn lanes_exact(x: &Parts, together: &[bool]) -> bool {
     let p = x.p;
-    let StageIo::Cs(cs) = &x.native.io else { return false };
+    let StageIo::Cs(cs) = &x.native.io else {
+        return false;
+    };
     let threads = cs.threads.iter().product::<u32>();
-    let every = if threads <= 64 { wave_blocks(p, x.st) } else { once_blocks(p) };
-    p.blocks.iter().enumerate().filter(|&(b, _)| !every[b] && !together[b]).all(|(b, block)| {
-        let sections: Vec<_> = super::super::wave::section_ranges(p, b).collect();
-        block.insts.iter().enumerate().filter(|(i, _)| !sections.iter().any(|s| s.contains(i))).all(|(_, inst)| {
-            match inst.name() {
-                "v_readlane_b32" => threads > 32 || restored(x.st, inst),
-                "v_writelane_b32" => only_spilled(p, x.st, inst.writes[0].1),
-                _ => true,
-            }
+    let every = if threads <= 64 {
+        wave_blocks(p, x.st)
+    } else {
+        once_blocks(p)
+    };
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter(|&(b, _)| !every[b] && !together[b])
+        .all(|(b, block)| {
+            let sections: Vec<_> = super::super::wave::section_ranges(p, b).collect();
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !sections.iter().any(|s| s.contains(i)))
+                .all(|(_, inst)| match inst.name() {
+                    "v_readlane_b32" => threads > 32 || restored(x.st, inst),
+                    "v_writelane_b32" => only_spilled(p, x.st, inst.writes[0].1),
+                    _ => true,
+                })
         })
-    })
 }
 
 fn restored(st: &Structured, inst: &Inst) -> bool {
@@ -278,13 +419,23 @@ fn restored(st: &Structured, inst: &Inst) -> bool {
 fn only_spilled(p: &Program, st: &Structured, v: Value) -> bool {
     let mut work = vec![v];
     let mut seen = Set::default();
-    while let Some(v) = work.pop() {
+    while let Some(v) = next(&mut work) {
         if !seen.insert(v) {
             continue;
         }
         for block in &p.blocks {
-            work.extend(block.phis.iter().filter(|f| f.args.contains(&v)).map(|f| f.value));
-            for inst in block.insts.iter().filter(|i| i.reads.iter().any(|r| r.1 == v)) {
+            work.extend(
+                block
+                    .phis
+                    .iter()
+                    .filter(|f| f.args.contains(&v))
+                    .map(|f| f.value),
+            );
+            for inst in block
+                .insts
+                .iter()
+                .filter(|i| i.reads.iter().any(|r| r.1 == v))
+            {
                 match inst.name() {
                     "v_writelane_b32" => work.push(inst.writes[0].1),
                     _ if restored(st, inst) => {}
@@ -315,10 +466,12 @@ fn together(x: &Parts) -> Vec<bool> {
     }
     let rounds: Vec<(Bool, Vec<usize>)> = (0..n)
         .filter_map(|d| {
-            let LaneExit::Branch { when, .. } = st.exits[d] else { return None };
+            let LaneExit::Branch { when, .. } = st.exits[d] else {
+                return None;
+            };
             let mut seen = vec![false; n];
             let mut work = p.blocks[d].exit.successors();
-            while let Some(b) = work.pop() {
+            while let Some(b) = next(&mut work) {
                 if b != after[d] && !std::mem::replace(&mut seen[b], true) {
                     work.extend(p.blocks[b].exit.successors());
                 }
@@ -327,7 +480,7 @@ fn together(x: &Parts) -> Vec<bool> {
         })
         .collect();
     let mut met = vec![true; n];
-    loop {
+    while step(n) {
         let same = group_values(x, &met);
         let alike = |when: Bool| {
             // (every voted branch of this form is the whole group's, `Lower::group_skip`)
@@ -346,6 +499,7 @@ fn together(x: &Parts) -> Vec<bool> {
         }
         met = now;
     }
+    vec![false; n]
 }
 
 /// The scalar values that are the same in every thread of a group, `met` the blocks it runs
@@ -359,9 +513,17 @@ fn together(x: &Parts) -> Vec<bool> {
 fn group_values(x: &Parts, met: &[bool]) -> Set<Value> {
     let p = x.p;
     let stores = |i: &Inst| i.name().contains("store") || i.name().contains("atomic");
-    let by_address = p.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
+    let by_address = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
     let source = |site: Site| {
-        x.res.descriptors.iter().find(|d| d.site == site && d.role == Role::Resource).map(|d| &d.source)
+        x.res
+            .descriptors
+            .iter()
+            .find(|d| d.site == site && d.role == Role::Resource)
+            .map(|d| &d.source)
     };
     let written: Vec<&Source> = x
         .res
@@ -371,27 +533,49 @@ fn group_values(x: &Parts, met: &[bool]) -> Set<Value> {
         .map(|d| &d.source)
         .collect();
     let set = x.io.initialized_sgprs.unwrap_or(0).min(VCC);
-    let own = |v: Value| x.io.inputs.iter().any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
-    let inputs = p.inputs.iter().filter(|&&(r, v)| matches!(r, Reg::S(c) if c < set) && !own(v));
+    let own = |v: Value| {
+        x.io.inputs
+            .iter()
+            .any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)))
+    };
+    let inputs = p
+        .inputs
+        .iter()
+        .filter(|&&(r, v)| matches!(r, Reg::S(c) if c < set) && !own(v));
     let read = |at: Site| {
         let name = p.blocks[at.0].insts[at.1].name();
         !by_address
             && (name.starts_with("s_load_dword")
-                || name.starts_with("s_buffer_load_dword") && source(at).is_some_and(|s| !written.contains(&s)))
+                || name.starts_with("s_buffer_load_dword")
+                    && source(at).is_some_and(|s| !written.contains(&s)))
     };
-    made_of(p, inputs.map(|i| i.1).collect(), &read, &|b| met[b] && p.blocks[b].preds.iter().all(|&q| met[q]))
+    made_of(p, inputs.map(|i| i.1).collect(), &read, &|b| {
+        met[b] && p.blocks[b].preds.iter().all(|&q| met[q])
+    })
 }
 
 /// The scalar values made of constants alone, the counters of loops too (`rank`: the blocks' order):
 /// a join at a loop's head with one way in from outside. In every lane they are the same at the same
 /// pass, whatever brought the lane there.
 fn counted(p: &Program, rank: &[usize]) -> Set<Value> {
-    made_of(p, Set::default(), &|_| false, &|b| p.blocks[b].preds.iter().filter(|&&q| rank[q] < rank[b]).count() == 1)
+    made_of(p, Set::default(), &|_| false, &|b| {
+        p.blocks[b]
+            .preds
+            .iter()
+            .filter(|&&q| rank[q] < rank[b])
+            .count()
+            == 1
+    })
 }
 
 /// The scalar values made of `from` and constants by scalar instructions (never of EXEC or another
 /// lane mask), by the loads `read` allows, and by joins in the blocks `join` names.
-fn made_of(p: &Program, from: Set<Value>, read: &dyn Fn(Site) -> bool, join: &dyn Fn(usize) -> bool) -> Set<Value> {
+fn made_of(
+    p: &Program,
+    from: Set<Value>,
+    read: &dyn Fn(Site) -> bool,
+    join: &dyn Fn(usize) -> bool,
+) -> Set<Value> {
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < VCC);
     // (all taken to hold first, as in `together`)
     let mut joins: Vec<&Phi> = (0..p.blocks.len())
@@ -399,18 +583,26 @@ fn made_of(p: &Program, from: Set<Value>, read: &dyn Fn(Site) -> bool, join: &dy
         .flat_map(|b| p.blocks[b].phis.iter().filter(|f| scalar(f.reg)))
         .collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
-    loop {
+    while step(order.len()) {
         let mut made = from.clone();
         made.extend(joins.iter().map(|f| f.value));
         // A value's instruction comes before its uses there, but for joins.
         for &b in &order {
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 let pure = match inst.fields {
-                    Fields::Sop { .. } => {
-                        !["s_getreg", "s_setreg", "s_movrel", "s_setpc", "s_swappc", "s_call", "s_rfe", "s_subvector", "s_wqm"]
-                            .iter()
-                            .any(|n| inst.name().starts_with(n))
-                    }
+                    Fields::Sop { .. } => ![
+                        "s_getreg",
+                        "s_setreg",
+                        "s_movrel",
+                        "s_setpc",
+                        "s_swappc",
+                        "s_call",
+                        "s_rfe",
+                        "s_subvector",
+                        "s_wqm",
+                    ]
+                    .iter()
+                    .any(|n| inst.name().starts_with(n)),
                     Fields::Smem { .. } => read((b, i)),
                     _ => false,
                 };
@@ -426,6 +618,7 @@ fn made_of(p: &Program, from: Set<Value>, read: &dyn Fn(Site) -> bool, join: &dy
             return made;
         }
     }
+    Set::default()
 }
 
 impl Lower<'_> {
@@ -456,10 +649,15 @@ impl Lower<'_> {
         loops
             .into_iter()
             .filter_map(|(head, body)| {
-                let back = |b: usize| matches!(self.x.st.exits[b], LaneExit::Jump(t) if t == head) && self.rpo[head] <= self.rpo[b];
+                let back = |b: usize| {
+                    matches!(self.x.st.exits[b], LaneExit::Jump(t) if t == head)
+                        && self.rpo[head] <= self.rpo[b]
+                };
                 let latches: Vec<usize> = body.iter().copied().filter(|&b| back(b)).collect();
                 let out = body.iter().filter_map(|&b| match self.x.st.exits[b] {
-                    LaneExit::Branch { taken, not_taken, .. } => match (body.contains(&taken), body.contains(&not_taken)) {
+                    LaneExit::Branch {
+                        taken, not_taken, ..
+                    } => match (body.contains(&taken), body.contains(&not_taken)) {
                         (false, true) => Some((b, taken)),
                         (true, false) => Some((b, not_taken)),
                         _ => None,
@@ -475,11 +673,23 @@ impl Lower<'_> {
     /// The condition `cond` of the branch at the end of block `b`, with the limit of the loops it
     /// stops ([`Self::pass_exits`]).
     pub(super) fn limited_exit(&mut self, b: usize, mut cond: V, taken: usize) -> V {
-        let mut loops: Vec<_> = self.pass_exits.iter().filter(|e| e.1.0 == b).map(|(&head, e)| (head, e.1)).collect();
+        let mut loops: Vec<_> = self
+            .pass_exits
+            .iter()
+            .filter(|e| e.1.0 == b)
+            .map(|(&head, e)| (head, e.1))
+            .collect();
         loops.sort_unstable();
         for (head, out) in loops {
-            let (passes, limit) = (self.counters[&head].0, self.s.m.i32(super::super::loop_limit()));
-            let (p, op) = if out == taken { (pred::IUGE, Bin::Or) } else { (pred::IULT, Bin::And) };
+            let (passes, limit) = (
+                self.counters[&head].0,
+                self.s.m.i32(super::super::loop_limit()),
+            );
+            let (p, op) = if out == taken {
+                (pred::IUGE, Bin::Or)
+            } else {
+                (pred::IULT, Bin::And)
+            };
             let limited = self.s.m.cmp(self.cur, p, passes, limit);
             cond = self.s.m.bin(self.cur, op, cond, limited);
         }
@@ -502,11 +712,14 @@ impl Lower<'_> {
         let made = |v: Value, name: &str| {
             let (b, i) = self.def_site(v)?;
             let inst = &p.blocks[b].insts[i];
-            let Fields::Valu(f) = &inst.fields else { return None };
-            let ran = st.guards[b][i].is_none_or(|g| !st.bools.meet(&[reach[0], (g, false)]));
+            let Fields::Valu(f) = &inst.fields else {
+                return None;
+            };
+            let ran = st.guards[b][i].is_none_or(|g| !meet(st, &[reach[0], (g, false)]));
             (inst.name() == name && plain(inst) && ran).then_some((inst, &f.src))
         };
-        let constant = |o: &Operand| matches!(*o, Operand::Const(c) if crate::resource::inline(c).is_some());
+        let constant =
+            |o: &Operand| matches!(*o, Operand::Const(c) if crate::resource::inline(c).is_some());
         let is = |o: &Operand, x: u32| matches!(*o, Operand::Const(c) if crate::resource::inline(c) == Some(x));
         let number = |v: Value| {
             made(v, "v_mbcnt_hi_u32_b32").is_some_and(|(hi, src)| match &src[..] {
@@ -522,48 +735,67 @@ impl Lower<'_> {
         };
         p.wave64
             && p.blocks.iter().flat_map(|q| &q.insts).any(|c| {
-                let Fields::Valu(f) = &c.fields else { return false };
+                let Fields::Valu(f) = &c.fields else {
+                    return false;
+                };
                 let of_number = match &f.src[..] {
                     [one, Operand::Vector { reg, .. }] | [Operand::Vector { reg, .. }, one] => {
-                        (matches!(one, Operand::Scalar { .. }) || constant(one)) && c.read(Reg::V(*reg)).is_some_and(number)
+                        (matches!(one, Operand::Scalar { .. }) || constant(one))
+                            && c.read(Reg::V(*reg)).is_some_and(number)
                     }
                     _ => false,
                 };
-                matches!(c.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
-                    && plain(c)
+                matches!(
+                    c.name(),
+                    "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
+                ) && plain(c)
                     && of_number
-                    && c.writes.iter().any(|w| st.bools.decides(&reach, Atom::Lane(w.1)) == Some(true))
+                    && c.writes.iter().any(|w| holds(st, &reach, Atom::Lane(w.1)))
             })
     }
 }
 
 /// The `s_cbranch_execz` at the end of block `b`, if the lanes it turns away can walk its region.
 fn skip(p: &Program, b: usize) -> Option<Skip> {
-    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else { return None };
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return None;
+    };
     let test = p.blocks[b].insts.last()?;
     if test.name() != "s_cbranch_execz" || taken == not_taken {
         return None;
     }
     let ends = |x: usize| {
-        p.blocks[x].exit == Exit::End && p.blocks[x].insts.iter().all(|i| matches!(i.fields, Fields::Sopp { .. }))
+        p.blocks[x].exit == Exit::End
+            && p.blocks[x]
+                .insts
+                .iter()
+                .all(|i| matches!(i.fields, Fields::Sopp { .. }))
     };
     let join = (!ends(taken)).then_some(taken);
     let mut inside = vec![false; p.blocks.len()];
     let mut work = vec![not_taken];
-    while let Some(x) = work.pop() {
+    while let Some(x) = next(&mut work) {
         if Some(x) == join || inside[x] || join.is_none() && ends(x) {
             continue;
         }
         let block = &p.blocks[x];
         let writes = |i: &Inst| {
-            matches!(i.fields, Fields::Smem { .. }) && (i.name().contains("store") || i.name().contains("atomic"))
+            matches!(i.fields, Fields::Smem { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
         };
-        let mode = |i: &Inst| ["s_setreg", "s_round_mode", "s_denorm_mode"].iter().any(|n| i.name().starts_with(n));
+        let mode = |i: &Inst| {
+            ["s_setreg", "s_round_mode", "s_denorm_mode"]
+                .iter()
+                .any(|n| i.name().starts_with(n))
+        };
         // (the masks are known by the low dword)
-        let half = |i: &Inst| i.write(Reg::S(EXEC)).is_some() != i.write(Reg::S(EXEC + 1)).is_some();
+        let half =
+            |i: &Inst| i.write(Reg::S(EXEC)).is_some() != i.write(Reg::S(EXEC + 1)).is_some();
         // A way back to the skip, a way out past the join, or a write or mode a wave with no lane
         // left does not make.
-        if x == b || block.exit == Exit::Indirect || block.exit == Exit::End && join.is_some()
+        if x == b
+            || block.exit == Exit::Indirect
+            || block.exit == Exit::End && join.is_some()
             || block.insts.iter().any(|i| writes(i) || mode(i) || half(i))
         {
             return None;
@@ -573,11 +805,19 @@ fn skip(p: &Program, b: usize) -> Option<Skip> {
     }
     let mut leaves = Vec::new();
     if let Some(j) = join {
-        if (0..inside.len()).any(|x| inside[x] && p.blocks[x].preds.iter().any(|&q| q != b && !inside[q])) {
+        if (0..inside.len())
+            .any(|x| inside[x] && p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]))
+        {
             return None;
         }
         for f in &p.blocks[j].phis {
-            let from = || p.blocks[j].preds.iter().copied().zip(f.args.iter().copied());
+            let from = || {
+                p.blocks[j]
+                    .preds
+                    .iter()
+                    .copied()
+                    .zip(f.args.iter().copied())
+            };
             match f.reg {
                 Reg::V(_) => {}
                 // (without a join of EXEC there, it is unread or what the skip tested)
@@ -593,7 +833,12 @@ fn skip(p: &Program, b: usize) -> Option<Skip> {
             }
         }
     }
-    Some(Skip { inside, exec: test.read(Reg::S(EXEC))?, leaves, join })
+    Some(Skip {
+        inside,
+        exec: test.read(Reg::S(EXEC))?,
+        leaves,
+        join,
+    })
 }
 
 /// Refuses a region a lane outside the EXEC its skip tested would do something in that anything
@@ -612,7 +857,10 @@ fn idle<'s>(x: &Parts, met: &[bool], skips: impl Iterator<Item = &'s Skip>) -> R
     let mask = |v: Value| st.masks.get(&v).or_else(|| st.other.get(&v)).copied();
     let same = group_values(x, met);
     let mut rank = vec![usize::MAX; p.blocks.len()];
-    for (n, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+    for (n, b) in crate::ir::reverse_postorder(&p.blocks)
+        .into_iter()
+        .enumerate()
+    {
         rank[b] = n;
     }
     let counts = counted(p, &rank);
@@ -623,12 +871,16 @@ fn idle<'s>(x: &Parts, met: &[bool], skips: impl Iterator<Item = &'s Skip>) -> R
         let outside = |at: usize, fact: (Bool, bool)| {
             let mut all = vec![(st.reach[at], true), fact, (tested, false)];
             all.extend(joins.iter().map(|&j| (j, false)));
-            st.bools.meet(&all)
+            meet(st, &all)
         };
         let mut left = Set::default();
         for b in (0..p.blocks.len()).filter(|&b| s.inside[b]) {
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                let vgprs = || inst.writes.iter().filter_map(|w| if let Reg::V(v) = w.0 { Some(v) } else { None });
+                let vgprs = || {
+                    inst.writes
+                        .iter()
+                        .filter_map(|w| if let Reg::V(v) = w.0 { Some(v) } else { None })
+                };
                 match inst.fields {
                     Fields::Sop { .. } | Fields::Sopp { .. } => {}
                     Fields::Smem { .. } => {
@@ -655,13 +907,23 @@ fn idle<'s>(x: &Parts, met: &[bool], skips: impl Iterator<Item = &'s Skip>) -> R
             }
             let ways = match st.exits[b] {
                 LaneExit::Jump(t) => vec![(t, (Bool::TRUE, true))],
-                LaneExit::Branch { when, taken, not_taken } => vec![(taken, (when, true)), (not_taken, (when, false))],
+                LaneExit::Branch {
+                    when,
+                    taken,
+                    not_taken,
+                } => vec![(taken, (when, true)), (not_taken, (when, false))],
                 _ => vec![],
             };
-            let mut back = ways.iter().filter(|w| s.inside[w.0] && rank[w.0] <= rank[b]);
+            let mut back = ways
+                .iter()
+                .filter(|w| s.inside[w.0] && rank[w.0] <= rank[b]);
             let known = |when: Bool| {
                 when != Bool::TRUE
-                    && st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(v) if counts.contains(v)))
+                    && st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .all(|a| matches!(a, Atom::Uniform(v) if counts.contains(v)))
             };
             if back.any(|w| !(met[b] && met[w.0]) && !known(w.1.0) && outside(b, w.1)) {
                 return Err("a loop in the skipped code a lane outside EXEC might not leave");
@@ -670,7 +932,11 @@ fn idle<'s>(x: &Parts, met: &[bool], skips: impl Iterator<Item = &'s Skip>) -> R
         if !left.is_empty() && s.join.is_some_and(|j| !unread_after(p, st, j, &left)) {
             return Err("whole-wave results of the skipped code read after it");
         }
-        if !s.leaves.iter().all(|&(b, e)| mask(e).is_some_and(|m| !outside(b, (m, true)))) {
+        if !s
+            .leaves
+            .iter()
+            .all(|&(b, e)| mask(e).is_some_and(|m| !outside(b, (m, true))))
+        {
             return Err("a lane outside EXEC would come out of the skipped code inside it");
         }
     }
@@ -687,17 +953,28 @@ fn spilled_inside(p: &Program, st: &Structured, s: &Skip, inst: &Inst) -> bool {
     let Some(mine) = lane(inst) else { return false };
     let mut work = vec![inst.writes[0].1];
     let mut seen = Set::default();
-    while let Some(v) = work.pop() {
+    while let Some(v) = next(&mut work) {
         if !seen.insert(v) {
             continue;
         }
         for (b, block) in p.blocks.iter().enumerate() {
-            work.extend(block.phis.iter().filter(|f| f.args.contains(&v)).map(|f| f.value));
-            for i in block.insts.iter().filter(|i| i.reads.iter().any(|r| r.1 == v)) {
+            work.extend(
+                block
+                    .phis
+                    .iter()
+                    .filter(|f| f.args.contains(&v))
+                    .map(|f| f.value),
+            );
+            for i in block
+                .insts
+                .iter()
+                .filter(|i| i.reads.iter().any(|r| r.1 == v))
+            {
                 match (i.name(), lane(i)) {
                     ("v_writelane_b32", Some(k)) if k == mine => {}
                     ("v_writelane_b32", Some(_)) => work.push(i.writes[0].1),
-                    ("v_readlane_b32", Some(k)) if restored(st, i) && (k != mine || s.inside[b]) => {}
+                    ("v_readlane_b32", Some(k))
+                        if restored(st, i) && (k != mine || s.inside[b]) => {}
                     _ => return false,
                 }
             }
@@ -713,8 +990,11 @@ fn spilled_inside(p: &Program, st: &Structured, s: &Skip, inst: &Inst) -> bool {
 fn unread_after(p: &Program, st: &Structured, join: usize, left: &Set<u8>) -> bool {
     let mut seen = Set::default();
     let mut work: Vec<(usize, Vec<u8>)> = vec![(join, left.iter().copied().collect())];
-    while let Some((b, mut held)) = work.pop() {
+    while let Some((b, mut held)) = next(&mut work) {
         held.retain(|&v| seen.insert((b, v)));
+        if held.is_empty() {
+            continue;
+        }
         let mut under: Map<u8, Bool> = Map::default();
         // Written in every lane that is here, not in those elsewhere.
         let mut here = Set::default();
@@ -722,20 +1002,34 @@ fn unread_after(p: &Program, st: &Structured, join: usize, left: &Set<u8>) -> bo
             if held.is_empty() {
                 break;
             }
-            if matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
+            if matches!(
+                inst.fields,
+                Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
+            ) {
                 continue;
             }
-            let Some(reads) = crate::ir::operand_vgprs(inst, p.wave64) else { return false };
+            let Some(reads) = crate::ir::operand_vgprs(inst, p.wave64) else {
+                return false;
+            };
             let guard = st.guards[b][i].filter(|&g| g != Bool::TRUE);
             let across = !matches!(&inst.fields, Fields::Valu(f) if f.dpp.is_none() && !inst.name().contains("lane"))
-                && !matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. });
+                && !matches!(
+                    inst.fields,
+                    Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. }
+                );
             if reads.iter().any(|v| {
-                held.contains(v) && (across || !here.contains(v)) && (guard.is_none() || under.get(v) != guard.as_ref())
+                held.contains(v)
+                    && (across || !here.contains(v))
+                    && (guard.is_none() || under.get(v) != guard.as_ref())
             }) {
                 return false;
             }
             let whole = inst.read(Reg::S(EXEC)).and_then(|e| st.masks.get(&e)) == Some(&Bool::TRUE);
-            for v in inst.writes.iter().filter_map(|w| if let Reg::V(v) = w.0 { Some(v) } else { None }) {
+            for v in inst
+                .writes
+                .iter()
+                .filter_map(|w| if let Reg::V(v) = w.0 { Some(v) } else { None })
+            {
                 match guard {
                     None if whole => held.retain(|&h| h != v),
                     None => drop(here.insert(v)),
@@ -746,7 +1040,9 @@ fn unread_after(p: &Program, st: &Structured, join: usize, left: &Set<u8>) -> bo
         let mut next = p.blocks[b].exit.successors();
         match st.exits[b] {
             LaneExit::Jump(t) => next.push(t),
-            LaneExit::Branch { taken, not_taken, .. } => next.extend([taken, not_taken]),
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => next.extend([taken, not_taken]),
             _ => {}
         }
         // (those written only here may still be read in lanes that were elsewhere)
@@ -761,7 +1057,11 @@ fn unread_after(p: &Program, st: &Structured, join: usize, left: &Set<u8>) -> bo
 /// granted, can hold such a lane. What is left holds at every step of a lane, as a join's value is
 /// one of its incoming masks, made of masks that held it before.
 fn joins_inside(
-    p: &Program, st: &Structured, s: &Skip, tested: Bool, mask: &dyn Fn(Value) -> Option<Bool>,
+    p: &Program,
+    st: &Structured,
+    s: &Skip,
+    tested: Bool,
+    mask: &dyn Fn(Value) -> Option<Bool>,
 ) -> Vec<Bool> {
     let own = |f: &Phi| {
         mask(f.value).filter(|&m| {
@@ -773,7 +1073,7 @@ fn joins_inside(
         .flat_map(|b| p.blocks[b].phis.iter().map(move |f| (b, f)))
         .filter_map(|(b, f)| own(f).map(|m| (b, f, m)))
         .collect();
-    loop {
+    while step(1) {
         let granted: Vec<(Bool, bool)> = joins.iter().map(|j| (j.2, false)).collect();
         let before = joins.len();
         joins.retain(|&(b, f, _)| {
@@ -781,7 +1081,7 @@ fn joins_inside(
                 mask(a).is_some_and(|m| {
                     let mut all = vec![(st.reach[q], true), (m, true), (tested, false)];
                     all.extend(&granted);
-                    !st.bools.meet(&all)
+                    !meet(st, &all)
                 })
             })
         });
@@ -789,4 +1089,40 @@ fn joins_inside(
             return joins.iter().map(|j| j.2).collect();
         }
     }
+    Vec::new()
+}
+
+#[cfg(test)]
+#[test]
+fn a_program_past_the_limit_keeps_todays_form() {
+    use crate::emit::{Options, console_tests::lower_body_options};
+    // An `if` round a read of lane 40, as `IN_AN_IF` of tests/fixtures/walk_cases.rs.
+    let body = [
+        0x7E04_0285,
+        0x7D88_0094,
+        0xBE8A_246A,
+        0xBF88_0003,
+        0xD760_0009,
+        0x0001_5100,
+        0x4A04_0009,
+        0x88FE_0A7E,
+    ];
+    let lower = |shader_opt| {
+        lower_body_options(
+            &body,
+            128,
+            1024,
+            Options {
+                shader_opt,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(lower(33554432).walked);
+    MOST.set(20);
+    let refused = lower(33554432);
+    MOST.set(STEPS);
+    assert!(!refused.walked);
+    assert_eq!(refused.dxil, lower(0).dxil);
 }

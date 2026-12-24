@@ -127,27 +127,33 @@ impl Module {
         if plan.layout.iter().any(|&b| meet[b] == usize::MAX) {
             return false;
         }
-        let mut rounds = Vec::new();
-        for &b in &plan.layout {
-            let Some(Term::CondBr(on, ..)) = self.term(b) else { continue };
-            let mut round = std::collections::HashSet::new();
+        // The blocks between the branch at the end of `b` and where its ways meet.
+        let round = |b: usize| {
+            let mut round = vec![false; self.blocks.len()];
             let mut work = next[b].clone();
             while let Some(q) = work.pop() {
-                if q != meet[b] && round.insert(q) {
+                if q != meet[b] && !std::mem::replace(&mut round[q], true) {
                     work.extend(&next[q]);
                 }
             }
-            if !title.iter().any(|t| round.contains(&plan.to(*t))) {
-                rounds.push((on, round));
-            }
-        }
+            round
+        };
+        let branches: Vec<(V, usize)> = plan
+            .layout
+            .iter()
+            .filter_map(|&b| if let Some(Term::CondBr(on, ..)) = self.term(b) { Some((on, b)) } else { None })
+            .filter(|&(_, b)| {
+                let round = round(b);
+                !title.iter().any(|t| round[plan.to(*t)])
+            })
+            .collect();
         // As `walk::together`: every block to begin with, then without those a parting goes round.
         let mut met = vec![true; self.blocks.len()];
         loop {
             let shared = self.group_shared(&plan, &next, &met);
             let mut now = vec![true; self.blocks.len()];
-            for (_, round) in rounds.iter().filter(|r| !shared(r.0)) {
-                round.iter().for_each(|&b| now[b] = false);
+            for &(_, b) in branches.iter().filter(|b| !shared(b.0)) {
+                now.iter_mut().zip(round(b)).for_each(|(now, apart)| *now &= !apart);
             }
             if now == met {
                 break;

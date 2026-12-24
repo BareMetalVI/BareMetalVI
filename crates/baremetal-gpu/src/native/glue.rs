@@ -5268,6 +5268,11 @@ pub(crate) fn log_draw_counts(frame: u64) {
         let (libraries_cached, libraries_converted) = baremetal_metal::disk::counts();
         tracing::info!(frame, shaders_cached, shaders_translated, libraries_cached, libraries_converted, "native shader cache so far");
     }
+    // (none where all came from the shader cache)
+    let [translated, too_large] = baremetal_shader::emit::REAL_BRANCHES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if translated + too_large > 0 {
+        tracing::info!(frame, translated, too_large, "compute programs translated with real branches so far");
+    }
     let (typed_views, typed_views_live) =
         with_title(|t| (t.host.typed_views(), t.host.live_typed_views())).unwrap_or_default();
     if typed_views > 0 {

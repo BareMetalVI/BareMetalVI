@@ -87,7 +87,7 @@ pub(crate) struct Lowered {
     pub synchronized: bool,
     #[cfg(test)]
     pub lone_skips: usize,
-    #[cfg(test)]
+    /// Lanes follow their own branches where they ran in step ([`walk`]).
     pub walked: bool,
     #[cfg(test)]
     pub values: Option<super::bitcode::TestProgram>,
@@ -333,6 +333,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
             return None;
         }
         let made = walk::exact(parts, guessed, keep, options);
+        if matches!(made, Err(walk::TOO_LARGE)) {
+            super::REAL_BRANCHES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if trace {
             eprintln!("real branches: {}", made.as_ref().map_or_else(|why| format!("refused: {why}"), |_| "translated".into()));
         }
@@ -3044,7 +3047,6 @@ impl<'a> Lower<'a> {
             synchronized: self.synchronized,
             #[cfg(test)]
             lone_skips: self.lone.len(),
-            #[cfg(test)]
             walked: walk::taken(),
             #[cfg(test)]
             uniform_barriers: self.s.m.calls_on_all_paths("dx.op.barrier"),
@@ -3171,6 +3173,7 @@ impl<'a> Lower<'a> {
             }
         }
         self.pass_exits = self.pass_exits();
+        let most = walk::most(p);
         self.cur = entry_block;
         self.each_lane(|l| {
             l.inputs()?;
@@ -3184,6 +3187,9 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in order {
+            if most.is_some_and(|most| self.s.m.size().0 > most.0 || self.s.m.size().1 > most.1) {
+                return Err(unsupported(0, walk::TOO_LARGE));
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let (mut region_head, mut region_on) = (self.cur, self.schedule_on[b]);
