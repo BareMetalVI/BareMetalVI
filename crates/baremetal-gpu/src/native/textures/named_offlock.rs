@@ -514,7 +514,23 @@ impl Prepared {
         names.extend(self.names.iter().copied());
         if offlock_mode() == Mode::Verify {
             let locked = list_local::scan_names_for_lists(title, lists);
-            count_missed("names", locked.difference(&names).count());
+            let missed: Vec<_> = locked.difference(&names).copied().collect();
+            count_missed("names", missed.len());
+            if !missed.is_empty() {
+                // As `explain`: raced, if the early scan finds them now.
+                let slots_unchanged = self.slots_unchanged();
+                let raced = Self::prepare(lists)
+                    .is_some_and(|again| missed.iter().all(|k| again.names.contains(k)));
+                ft::count(Metric::SyncNamedOfflockRaced, u64::from(raced));
+                if log_change(if raced { 3 } else { 4 }) {
+                    tracing::warn!(
+                        names = missed.len(),
+                        raced,
+                        slots_unchanged,
+                        "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: missed names"
+                    );
+                }
+            }
             names.extend(locked);
         }
         names
@@ -647,8 +663,12 @@ impl Prepared {
             Some(late)
         })
     }
-    /// [`Self::recheck`] into the batches; `false`: scan the lists again.
+    /// [`Self::recheck`] into the batches; `false`: scan the lists again. The slots once more: the
+    /// names pass since the first check can take long, and the locked scan would read them now.
     fn settle(&mut self, memory: &PoolTable) -> bool {
+        if !self.slots_unchanged() {
+            return false;
+        }
         let Some(late) = self.recheck(memory) else {
             return false;
         };
@@ -660,9 +680,10 @@ impl Prepared {
         }
         true
     }
-    /// `verify`, for a submission with misses left: `raced`, a buffer changed between the recheck
-    /// and the locked scan and holds them all; else, for the first ones, how many the same scan
-    /// misses under the lock (above 0: the scans differ).
+    /// `verify`: what was written while the locked scan ran. `locked_raced`: a buffer holds an index
+    /// now that the locked scan did not find, so without the switch it is missed too. `raced`: the
+    /// early scan, run again now, finds all of `locked` it had missed, so its input was written
+    /// between the recheck and the locked scan. Logs the first misses, raced or not.
     pub(in crate::native) fn explain(
         &mut self,
         title: &MetalTitle,
@@ -670,32 +691,45 @@ impl Prepared {
         early: &Sorted,
         locked: &Sorted,
     ) {
-        let late = self.recheck(&title.host.memory()).unwrap_or_default();
-        let raced = missed(early, locked).all(|m| late.contains(&m));
-        ft::count(Metric::SyncNamedOfflockRaced, u64::from(raced));
-        if !log_change(3) {
+        let late = self.recheck(&title.host.memory());
+        let words_unchanged = late.is_some();
+        let late = late.unwrap_or_default();
+        ft::count(
+            Metric::SyncNamedOfflockLockedRaced,
+            u64::from(late.iter().any(|m| !has(early, m) && !has(locked, m))),
+        );
+        if missed(early, locked).next().is_none() {
             return;
         }
-        let missed_by_rescan = Self::prepare(lists)
+        let slots_unchanged = self.slots_unchanged();
+        let again = Self::prepare(lists)
             .and_then(|mut again| again.found(title))
             .map(|found| {
                 let mut scan = HeapDrawScan::new_fast(title.host.memory(), true);
                 scan.absorb(title, &found);
-                missed(&scan.found_sorted_by_work(), locked).count()
+                scan.found_sorted_by_work()
             });
-        tracing::warn!(
-            missed = ?missed(early, locked).take(4).collect::<Vec<_>>(),
-            raced,
-            ?missed_by_rescan,
-            "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: missed (dispatch, heap, index)"
-        );
+        let raced = missed(early, locked)
+            .all(|m| late.contains(&m) || again.as_ref().is_some_and(|a| has(a, &m)));
+        ft::count(Metric::SyncNamedOfflockRaced, u64::from(raced));
+        if log_change(if raced { 3 } else { 4 }) {
+            tracing::warn!(
+                missed = ?missed(early, locked).take(4).collect::<Vec<_>>(),
+                raced,
+                slots_unchanged,
+                words_unchanged,
+                changed_indices = late.len(),
+                missed_by_rescan = ?again.map(|a| missed(&a, locked).count()),
+                "BAREMETAL_SYNC_NAMED_OFFLOCK=verify: missed (dispatch, heap, index)"
+            );
+        }
     }
 }
 
 /// `verify`: whether to log one more of 32 lines about a changed slot (0), index word (1) or
-/// buffer (2), or a miss (3).
+/// buffer (2), or a miss, raced (3) or not (4).
 fn log_change(kind: usize) -> bool {
-    static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(32) }; 4];
+    static LEFT: [AtomicU64; 5] = [const { AtomicU64::new(32) }; 5];
     offlock_mode() == Mode::Verify
         && LEFT[kind]
             .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
@@ -730,6 +764,12 @@ pub(in crate::native) fn count_missed(kind: &'static str, missed: usize) {
 
 /// What `found_sorted_by_work` gives: each heap's indices, for draws and for dispatches.
 type Sorted = [Vec<(u64, Vec<usize>)>; 2];
+
+fn has(scan: &Sorted, (dispatch, heap, i): &(bool, u64, usize)) -> bool {
+    scan[usize::from(*dispatch)]
+        .iter()
+        .any(|(h, v)| h == heap && v.binary_search(i).is_ok())
+}
 
 /// The indices of `locked` that are not in `early`: whether a dispatch's, the heap, the index.
 pub(in crate::native) fn missed<'a>(
@@ -770,6 +810,8 @@ mod tests {
             missed(&early, &[vec![(1, vec![3, 5])], vec![(1, vec![5])]]).collect::<Vec<_>>(),
             [(false, 1, 3), (true, 1, 5)]
         );
+        assert!(has(&early, &(false, 1, 5)) && !has(&early, &(false, 1, 1)));
+        assert!(!has(&early, &(true, 1, 5)) && !has(&early, &(false, 9, 5)));
     }
 
     #[test]
@@ -996,9 +1038,10 @@ mod tests {
 
         put(index, 6);
         assert!(!early.settle(&memory), "an index word");
-        let early = scan();
+        let mut early = scan();
+        assert!(early.slots_unchanged());
         crate::descriptor::record(heap.start, View::Constant(root_cbv as u64, 256));
-        assert!(!early.slots_unchanged(), "a heap slot");
+        assert!(!early.settle(&memory), "a heap slot, after the first check");
     }
 
     #[test]
