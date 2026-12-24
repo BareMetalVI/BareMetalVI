@@ -30,7 +30,7 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### What we are working on now
 
-None of this is in `main` or `beta` yet. All of it is off by default, and it still needs a picture check. The numbers are medians from a few headless runs on an M5 Max (native arm64, Series X). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
+None of this is in `main` or `beta` yet. All of it is off by default, and it still needs a picture check. The numbers are medians from a few headless runs on an M5 Pro (native arm64, Series X). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
 
 | Work | So far |
 | --- | --- |
