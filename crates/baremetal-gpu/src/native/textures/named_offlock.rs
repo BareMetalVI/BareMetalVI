@@ -242,7 +242,7 @@ impl Prepared {
             |visit| lists.each(|l| list_local::named_inputs(l, visit)),
         )
     }
-    fn scan(
+    pub(super) fn scan(
         memory: &PoolTable,
         fast: bool,
         guest: bool,
@@ -548,6 +548,58 @@ impl Prepared {
                     })
             })
             .collect()
+    }
+    /// `found`, which [`Self::found`] gave, with all it depends on (`BAREMETAL_BAKE_HELD_FIRST`).
+    /// Right after it, under the same hold of `TITLE`.
+    pub(in crate::native) fn keep<B: PresentBackend + DescriptorBackend>(
+        self,
+        title: &Title<B>,
+        found: HeapFound<B>,
+    ) -> Option<HeldScan<B>> {
+        let mut records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)> = Vec::new();
+        let mut next = 0;
+        for (addr, slot, readable) in &self.slots {
+            if !readable {
+                return None;
+            }
+            // As `held_unchanged` reads it.
+            let mut record: [u8; 12] = slot[..12].try_into().expect("12 bytes");
+            if is_direct_guest(&record) {
+                record[4..8].copy_from_slice(&slot[12..16]);
+            }
+            match records.last_mut() {
+                Some((heap, _, end, hash)) if *addr == next && *end < heap.count => {
+                    *end += 1;
+                    hash.used = fold_record_fast(hash.used, &record);
+                }
+                _ => {
+                    let (heap, at) = title.host.heap_at(*addr)?;
+                    let hash = HeldHash::new(fold_record_fast(0, &record));
+                    records.push((heap, at, at + 1, hash));
+                }
+            }
+            next = addr + 32;
+        }
+        let read = |b: Read| BufRec {
+            addr: b.addr,
+            len: b.len,
+            fallback: b.root,
+            hash: b.hash,
+            src: "early",
+            pool: None,
+        };
+        Some(HeldScan {
+            found,
+            fp: 0,
+            bufs: self.buffers.into_iter().map(read).collect(),
+            deps: HeldDeps {
+                records,
+                words: self.words.into_iter().collect(),
+                hash_mode: HeldHashMode::Fast,
+                pool_gen: title.host.memory().generation(),
+            },
+            first: true,
+        })
     }
     /// Whether the heap slots read still hold what the scan read. Only after [`Self::current`],
     /// under `TITLE`: the heaps are the same and as readable.

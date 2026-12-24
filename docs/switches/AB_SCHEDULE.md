@@ -3,13 +3,18 @@ Phase A uses the listed values. Phase B inverts them. Phases alternate at
 successful presents until exit. Use whole seconds greater than 5. Separate
 assignments with commas. The `BAREMETAL_` prefix is optional in each assignment.
 
+For more than two phases, separate their sets with `/`. They take turns as listed,
+and nothing is inverted: `SUBMIT_LOOKAHEAD=1/SUBMIT_LOOKAHEAD=0,PLAIN_READS=0/PLAIN_READS=1;15s`
+has three. A switch that a set does not name keeps its launch value in it.
+
 To start in a scene, set `BAREMETAL_AB_SCHEDULE='@/absolute/path/to/schedule'`.
 Start with the file absent. When the scene is ready, atomically rename a file
 containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
-`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, and
+`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, `BAREMETAL_ARG_PLAN`,
+`BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`), and
 `BAREMETAL_SYNC_NAMED_OFFLOCK`. Started helpers wait idle while off.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
 scan reads is kept from the start, also while a phase has it off.

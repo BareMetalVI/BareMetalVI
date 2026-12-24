@@ -1636,14 +1636,18 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
         count(if found.is_some() { Metric::SyncNamedOfflockHits } else { Metric::SyncNamedOfflockStale }, 1);
     }
     let verify = named_offlock::offlock_mode() == named_offlock::Mode::Verify;
-    use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
+    use super::textures::bake::{FastMode, HeapDrawScan, RootRef, held_first, is_heap_draw, scan_fast_mode};
     let fast_mode = scan_fast_mode();
+    let keep = held_first::mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
     if found.is_none() || verify {
+        if keep != FastMode::Off {
+            scan.note_reads();
+        }
         let _list_scan = baremetal_metal::frame_time::Timer::new(
             baremetal_metal::frame_time::Metric::SyncNamedListScan,
         );
-        let mut fast_verify = (fast_mode == FastMode::Verify)
+        let mut fast_verify = (fast_mode == FastMode::Verify || keep == FastMode::Verify)
             .then(|| HeapDrawScan::new_fast(t.host.memory(), true));
         let mut seen_cmds: baremetal_core::fast_hash::HashSet<(usize, usize, usize, u32, bool)> =
             baremetal_core::fast_hash::HashSet::default();
@@ -1739,6 +1743,11 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 }
             }
         });
+        if keep == FastMode::Verify
+            && let Some(plain) = fast_verify.take()
+        {
+            scan.check_noted(t, &plain);
+        }
         if let Some(fs) = fast_verify {
             let legacy_res = scan.found_sorted_by_work();
             let fast_res = fs.found_sorted_by_work();
@@ -1812,6 +1821,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             }
         }
     }
+    let mut first = scan.noted();
     match found {
         Some(found) if verify => {
             let mut early = HeapDrawScan::new_fast(t.host.memory(), fast_mode == FastMode::On);
@@ -1823,9 +1833,15 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 p.explain(t, lists, &early, &locked);
             }
         }
-        Some(found) => scan.absorb(t, &found),
+        Some(found) => {
+            scan.absorb(t, &found);
+            if keep != FastMode::Off {
+                first = prepared.and_then(|p| p.keep(t, found));
+            }
+        }
         None => {}
     }
+    t.held_first = first.map(Rc::new);
     t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
 }

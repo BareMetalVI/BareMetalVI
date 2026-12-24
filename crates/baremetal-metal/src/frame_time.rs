@@ -131,6 +131,8 @@ metrics! {
     SyncNamedEnsure => ("sync_named_ensure", Ms),
     BakeHeldScanned => ("bake_held_scanned", Count),
     BakeHeldSkipped => ("bake_held_skipped", Count),
+    // Of those, the ones served by the scan of their own submission.
+    BakeHeldKept => ("bake_held_kept", Count),
     BakeHeldRevalidated => ("bake_held_revalidated", Count),
     BakeHeldChanged => ("bake_held_changed", Count),
     BakeSkipMissed => ("bake_skip_missed", Count),
@@ -451,7 +453,8 @@ impl Metric {
                     | Self::SubmitBusy | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
-                    | Self::SyncNamed | Self::SyncNamedListScan
+                    | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
+                    | Self::BakeHeldScanned | Self::BakeHeldSkipped | Self::BakeHeldKept
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
@@ -1028,7 +1031,10 @@ mod tests {
     #[test]
     fn the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw() {
         use Metric::*;
-        let kept = [LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws];
+        let kept = [
+            LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws,
+            SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
+        ];
         let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
         for metric in kept {
             assert!(wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);

@@ -40,6 +40,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(target_os = "macos")]
+#[path = "held_first.rs"]
+pub(in crate::native) mod held_first;
+#[cfg(target_os = "macos")]
 #[path = "named_offlock.rs"]
 pub(in crate::native) mod named_offlock;
 
@@ -1287,6 +1290,16 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
     pool_gen: u64,
+}
+
+/// What a scan found, and all it read: what tells later whether it would find the same.
+pub(crate) struct HeldScan<B: PresentBackend + DescriptorBackend> {
+    found: HeapFound<B>,
+    fp: u64,
+    bufs: Vec<BufRec>,
+    deps: HeldDeps<B>,
+    /// Of all the lists of their submission, by that submission (`BAREMETAL_BAKE_HELD_FIRST`).
+    first: bool,
 }
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
@@ -3533,7 +3546,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let (mut revalidated, mut changed) = (0u64, 0u64);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut missed_segs = 0u64;
-        let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
+        let (mut scanned, mut skipped, mut missed, mut kept) = (0u64, 0u64, 0u64, 0u64);
+        let verify_first = held_first::mode() == FastMode::Verify;
+        // The scan checked last and whether it still holds: the lists of a submission share one.
+        let mut checked: Option<(Rc<HeldScan<B>>, bool)> = None;
         let (mut races, mut twice_segs, mut twice_missed) = (0u64, 0u64, 0u64);
         let mut sub = self
             .held_scan_scratch
@@ -3562,22 +3578,31 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             let key = Rc::as_ptr(list) as usize;
             // Kept only while `pool_gen`, table records, and buffer bytes still match.
+            let mut again = false;
             let hit = match cache.get(&key).filter(|e| {
-                e.6.hash_mode == hash_mode
-                    && e.6.pool_gen == pool_gen
+                e.2.deps.hash_mode == hash_mode
+                    && e.2.deps.pool_gen == pool_gen
                     && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if self.held_unchanged(
-                        &e.4,
-                        &e.6,
-                        hashed,
-                        records_hashed,
-                        scratch,
-                        sub_fast,
-                        reval_tlb,
-                        readable_heaps,
-                    ) {
+                    let same = match &checked {
+                        Some((scan, same)) if Rc::ptr_eq(scan, &e.2) => {
+                            again = true;
+                            *same
+                        }
+                        _ => self.held_unchanged(
+                            &e.2.bufs,
+                            &e.2.deps,
+                            hashed,
+                            records_hashed,
+                            scratch,
+                            sub_fast,
+                            reval_tlb,
+                            readable_heaps,
+                        ),
+                    };
+                    checked = Some((e.2.clone(), same));
+                    if same {
                         revalidated += 1;
                         Some(&e.2)
                     } else {
@@ -3585,7 +3610,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         None
                     }
                 }
-                Some(e) => (self.probe_fp(list) == e.3).then_some(&e.2),
+                Some(e) => (self.probe_fp(list) == e.2.fp).then_some(&e.2),
                 None => {
                     if cache.contains_key(&key) {
                         changed += 1;
@@ -3593,10 +3618,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     None
                 }
             };
-            if let Some(found) = hit {
+            if let Some(held) = hit.cloned() {
+                let found = &held.found;
                 skipped += 1;
-                scan.absorb(self, found);
-                if verify {
+                kept += u64::from(held.first);
+                if !again {
+                    scan.absorb(self, found);
+                }
+                if verify || held.first && verify_first {
                     let (fresh, _, fresh_bufs, _) =
                         self.fresh_found(&mut sub, list, hash_mode);
                     let mut seg_missed = 0u64;
@@ -3610,10 +3639,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         missed += seg_missed;
                         missed_segs += 1;
                         let entry = cache.get_mut(&key).expect("hit came from the cache");
-                        entry.5 += 1;
-                        let (race, settled) = self.held_race(&entry.4, &fresh_bufs, hashed, scratch, hash_mode);
+                        entry.3 += 1;
+                        let (race, settled) = self.held_race(&held.bufs, &fresh_bufs, hashed, scratch, hash_mode);
                         races += u64::from(race);
-                        self.warn_held_miss(list, seg_missed, serial - entry.1, entry.5, &entry.4, &fresh_bufs, race, settled);
+                        self.warn_held_miss(list, seg_missed, serial - entry.1, entry.3, &held.bufs, &fresh_bufs, race, settled);
                     }
                 }
                 continue;
@@ -3622,7 +3651,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let (found, fp, bufs, deps) =
                 self.fresh_found(&mut sub, list, hash_mode);
             scan.absorb(self, &found);
-            cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+            cache.insert(key, (Rc::downgrade(list), serial, Rc::new(HeldScan { found, fp, bufs, deps, first: false }), 0));
         }
         std::mem::swap(&mut scan.static_record_buf_cache, &mut sub.static_record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
@@ -3637,6 +3666,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             ft::count(Metric::BakeHeldScanned, scanned);
             ft::count(Metric::BakeHeldSkipped, skipped);
+            ft::count(Metric::BakeHeldKept, kept);
             ft::count(Metric::BakeHeldRevalidated, revalidated);
             ft::count(Metric::BakeHeldChanged, changed);
             ft::count(Metric::BakeSkipMissed, missed);
@@ -3646,7 +3676,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             ft::count(Metric::BakeHeldTwiceMissed, twice_missed);
         }
         if missed != 0 {
-            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE or BAREMETAL_BAKE_HELD_ONCE: a skipped held segment would have missed textures");
+            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE, BAREMETAL_BAKE_HELD_ONCE or BAREMETAL_BAKE_HELD_FIRST: a skipped held segment would have missed textures");
         }
     }
 

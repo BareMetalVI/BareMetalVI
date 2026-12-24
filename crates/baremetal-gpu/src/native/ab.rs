@@ -4,7 +4,7 @@ use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,19 +16,23 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    BakeHeldFirst,
+    SubmitLookahead,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 8] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::BakeHeldFirst, switches::BAKE_HELD_FIRST),
+        (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
     ];
 
-    fn bit(self) -> u8 {
+    fn bit(self) -> u16 {
         1 << self as u8
     }
 
@@ -38,15 +42,15 @@ impl Switch {
     }
 
     /// Its value in `overrides`, when they select it.
-    fn selected(self, overrides: u16) -> Option<bool> {
+    fn selected(self, overrides: u32) -> Option<bool> {
         let [off, on] = [false, true].map(|launch| Self::resolve(overrides, self, launch));
         (off == on).then_some(on)
     }
 
     #[inline]
-    fn resolve(overrides: u16, switch: Self, launch: bool) -> bool {
-        let bit = u16::from(switch.bit());
-        if overrides & (bit << 8) != 0 {
+    fn resolve(overrides: u32, switch: Self, launch: bool) -> bool {
+        let bit = u32::from(switch.bit());
+        if overrides & (bit << 16) != 0 {
             overrides & bit != 0
         } else {
             launch
@@ -54,30 +58,44 @@ impl Switch {
     }
 }
 
-// High byte selects switches to override. Low byte holds their values.
-static OVERRIDES: AtomicU16 = AtomicU16::new(0);
+// High half selects switches to override. Low half holds their values.
+static OVERRIDES: AtomicU32 = AtomicU32::new(0);
+
+/// Whether this run may switch.
+pub(super) fn scheduled() -> bool {
+    static SCHEDULED: OnceLock<bool> = OnceLock::new();
+    *SCHEDULED.get_or_init(|| AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty()))
+}
 
 struct Schedule {
-    mask: u8,
-    a: u8,
+    /// The overrides of each phase in turn.
+    sets: Vec<u32>,
     interval: Duration,
 }
 
 impl Schedule {
     fn parse(spec: &str) -> Result<Self, String> {
-        let (assignments, interval) = spec.trim().split_once(';').ok_or("expected SET;Ns")?;
+        let (sets, interval) = spec.trim().split_once(';').ok_or("expected SET;Ns or SET/SET;Ns")?;
         let seconds = interval
             .trim()
             .strip_suffix('s')
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&s| s > 5)
             .ok_or("phase length must be a whole number of seconds greater than 5")?;
-        let mut schedule = Self {
-            mask: 0,
-            a: 0,
+        let mut sets = sets.split('/').map(Self::parse_set).collect::<Result<Vec<_>, _>>()?;
+        if let [a] = sets[..] {
+            // One set: against all its values the other way round.
+            sets.push(a ^ a >> 16);
+        }
+        Ok(Self {
+            sets,
             interval: Duration::from_secs(seconds),
-        };
-        for assignment in assignments.split(',') {
+        })
+    }
+
+    fn parse_set(set: &str) -> Result<u32, String> {
+        let (mut mask, mut values) = (0, 0);
+        for assignment in set.split(',') {
             let (name, value) = assignment
                 .split_once('=')
                 .ok_or("expected SWITCH=0 or SWITCH=1")?;
@@ -94,17 +112,17 @@ impl Schedule {
                 return Err(format!("{name} must also be on at launch"));
             }
             let bit = switch.bit();
-            if schedule.mask & bit != 0 {
+            if mask & bit != 0 {
                 return Err(format!("{name} appears twice"));
             }
-            schedule.mask |= bit;
+            mask |= bit;
             match value.trim() {
                 "0" => {}
-                "1" => schedule.a |= bit,
+                "1" => values |= bit,
                 _ => return Err(format!("expected 0 or 1 for {name}")),
             }
         }
-        Ok(schedule)
+        Ok(u32::from(mask) << 16 | u32::from(values))
     }
 
     fn next(&self, phase: Option<Phase>, now: Instant) -> Option<Phase> {
@@ -119,25 +137,15 @@ impl Schedule {
         })
     }
 
-    fn overrides(&self, phase: Phase) -> u16 {
-        let values = if phase.number.is_multiple_of(2) {
-            self.a ^ self.mask
-        } else {
-            self.a
-        };
-        u16::from(self.mask) << 8 | u16::from(values)
+    fn overrides(&self, phase: Phase) -> u32 {
+        self.sets[(phase.number as usize - 1) % self.sets.len()]
     }
 
-    fn label(&self, overrides: u16) -> String {
+    fn label(&self, overrides: u32) -> String {
         Switch::ALL
             .iter()
-            .filter(|(switch, _)| self.mask & switch.bit() != 0)
-            .map(|&(switch, entry)| {
-                format!(
-                    "{}={}",
-                    entry.name,
-                    u8::from(Switch::resolve(overrides, switch, false))
-                )
+            .filter_map(|&(switch, entry)| {
+                Some(format!("{}={}", entry.name, u8::from(switch.selected(overrides)?)))
             })
             .collect::<Vec<_>>()
             .join(",")
@@ -309,6 +317,23 @@ mod tests {
     }
 
     #[test]
+    fn several_sets_take_turns() {
+        use Switch::{BakeHeldFirst, SubmitLookahead};
+        let spec = "SUBMIT_LOOKAHEAD=1,BAKE_HELD_FIRST=1/SUBMIT_LOOKAHEAD=1,BAKE_HELD_FIRST=0/SUBMIT_LOOKAHEAD=0;15s";
+        let schedule = Schedule::parse(spec).unwrap();
+        let mut now = Instant::now();
+        let (mut phase, mut seen) = (None, Vec::new());
+        for _ in 0..4 {
+            phase = schedule.next(phase, now);
+            now += Duration::from_secs(15);
+            let set = schedule.overrides(phase.unwrap());
+            seen.push([SubmitLookahead, BakeHeldFirst].map(|s| s.selected(set)));
+        }
+        let first = [Some(true); 2];
+        assert_eq!(seen, [first, [Some(true), Some(false)], [Some(false), None], first]);
+    }
+
+    #[test]
     fn rejects_launch_only_malformed_and_duplicate_switches() {
         for spec in [
             "TEXTURE_WRITE_WATCH=1;60s",
@@ -321,6 +346,8 @@ mod tests {
             "TEXTURE_HELPERS=1",
             "TEXTURE_HELPERS=1;5s",
             "TEXTURE_HELPERS=1,BAREMETAL_TEXTURE_HELPERS=0;60s",
+            "TEXTURE_HELPERS=1/;60s",
+            "TEXTURE_HELPERS=1/NOT_A_SWITCH=1;60s",
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
@@ -347,6 +374,6 @@ mod tests {
         let Source::Schedule(schedule) = controller.source else {
             panic!("schedule not armed")
         };
-        assert_eq!(schedule.a, Switch::TextureHelpers.bit());
+        assert_eq!(Switch::TextureHelpers.selected(schedule.sets[0]), Some(true));
     }
 }
