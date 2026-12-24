@@ -21,7 +21,8 @@ mod kernels;
 
 use super::*;
 use baremetal_backend::structures::{
-    ALLOW_UPDATE, Geometry, Job, Level, PREFER_FAST_BUILD, QUANTISED_HEADER, Refusal, StructureOp,
+    ALLOW_UPDATE, Geometry, Job, Level, PERFORM_UPDATE, PREFER_FAST_BUILD, QUANTISED_HEADER,
+    Refusal, StructureOp,
 };
 use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
@@ -877,7 +878,7 @@ impl Structures {
             Level::Bottom(geometries) => geometries,
         };
         if let Some(census) = &mut self.census {
-            census.note(job.dest, job.flags, geometries, resolve);
+            census.note(job, geometries, resolve);
         }
         // One the title updates, or builds where one stands, is built again and again.
         if job.flags & ALLOW_UPDATE != 0 || self.map.contains_key(&job.dest) {

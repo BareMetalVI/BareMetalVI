@@ -252,6 +252,7 @@ fn bottom(dest: u64, flags: u32, geometries: Vec<Geometry>) -> StructureOp {
     StructureOp::Build(Job {
         dest,
         flags,
+        source: (flags & PERFORM_UPDATE != 0).then_some(dest),
         level: Level::Bottom(geometries),
     })
 }
@@ -273,6 +274,7 @@ fn top(dest: u64, instances: Vec<[u32; 16]>) -> StructureOp {
     StructureOp::Build(Job {
         dest,
         flags: 0,
+        source: None,
         level: Level::Top(instances),
     })
 }
