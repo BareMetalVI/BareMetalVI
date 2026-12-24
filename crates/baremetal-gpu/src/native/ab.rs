@@ -16,16 +16,18 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    FastOrder,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 7] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::FastOrder, switches::FAST_ORDER),
     ];
 
     fn bit(self) -> u8 {
@@ -91,6 +93,10 @@ impl Schedule {
             };
             // Only a run started with it on keeps the buffer registry its scan reads.
             if matches!(switch, Switch::SyncNamedOfflock) && offlock_launch() == Mode::Off {
+                return Err(format!("{name} must also be on at launch"));
+            }
+            // A plain event is made with the shared event it stands in for.
+            if matches!(switch, Switch::FastOrder) && !baremetal_metal::gfx::fast_order_at_launch() {
                 return Err(format!("{name} must also be on at launch"));
             }
             let bit = switch.bit();
@@ -234,6 +240,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         next.started = Instant::now();
         OVERRIDES.store(overrides, Relaxed);
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
+        baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
@@ -324,6 +331,8 @@ mod tests {
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
+        let fast = Schedule::parse("FAST_ORDER=0;60s").is_ok();
+        assert_eq!(fast, baremetal_metal::gfx::fast_order_at_launch(), "only a run that made plain events");
     }
 
     #[test]

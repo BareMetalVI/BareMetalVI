@@ -589,6 +589,8 @@ super::switches! {
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     ENCODE_THREAD: Enum = "off", Metal, Experimental, Value,
         "1: a thread makes and commits the Metal calls a submission records; inline: at commit (#1023, expires 2027-01-07)";
+    FAST_ORDER: Enum = "0", Metal, Experimental, Value,
+        "1: a command buffer waits for the one before it on a plain event, not a shared one (#23, expires 14 days after merge)";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,

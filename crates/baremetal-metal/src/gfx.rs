@@ -14,6 +14,8 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+pub(crate) mod fast_order;
+pub use fast_order::{fast_order_at_launch, set_fast_order};
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
@@ -1998,13 +2000,11 @@ impl Metal {
         }
         let cb = self.new_command_buffer(queue)?;
         attached_heaps.clear();
-        for (f, v) in waits {
-            if let Some((ev, raw)) = f.encode_wait(*v) {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
-            }
+        for (ev, raw) in fast_order::fence_waits(queue, waits) {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
         }
         if let Some((event, v)) = after {
-            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(event), v);
+            fast_order::wait(&cb, event, v);
         }
         Ok(cb)
     }
@@ -3333,7 +3333,8 @@ impl GraphicsBackend for Metal {
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
             #[cfg(not(test))]
             let event = self.dev.newSharedEvent();
-            Some(track_event(event.ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
+            let event = event.ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?;
+            Some(fast_order::pair(&self.dev, track_event(event)))
         } else {
             None
         };
@@ -3353,10 +3354,8 @@ impl GraphicsBackend for Metal {
             );
             cb.setLabel(Some(&objc2_foundation::NSString::from_str(&label)));
         }
-        for (f, v) in work.waits {
-            if let Some((ev, raw)) = f.encode_wait(*v) {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
-            }
+        for (ev, raw) in fast_order::fence_waits(queue, work.waits) {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
         }
         // With residency sets the encoders do not name what they reach through a heap (nor, with
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
@@ -3369,7 +3368,7 @@ impl GraphicsBackend for Metal {
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {
-            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            fast_order::wait(&cb, &queue.2, queue.3.get());
         }
         let order = order.as_ref();
         let fuse_guest = !guest.is_empty()
@@ -3503,7 +3502,7 @@ impl GraphicsBackend for Metal {
                     owed
                 } else {
                     refused_fills.clear();
-                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                    fast_order::signal(&cb, event, piece);
                     Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0)
                 };
                 // The trace names what this piece holds, not the whole submission.
@@ -3573,7 +3572,7 @@ impl GraphicsBackend for Metal {
         let held =
             !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
         if ordered && !held {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            fast_order::signal(&cb, &queue.2, queue.3.get());
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if ordered {
@@ -3586,6 +3585,7 @@ impl GraphicsBackend for Metal {
             events.push((queue.2.clone(), n));
         }
         for (f, v) in work.signals {
+            f.3.store(queue_id, std::sync::atomic::Ordering::Relaxed);
             match f.encode_signal(&self.dev, *v) {
                 Ok(pairs) => {
                     for (ev, raw) in pairs {
@@ -4933,6 +4933,7 @@ fn wake_and_drain(
             e.setSignaledValue(STOP_VALUE);
         }
     }
+    fast_order::raise_twins(events.iter().map(|e| (&**e, STOP_VALUE)));
     let start = std::time::Instant::now();
     let drain_until = |deadline: std::time::Instant| {
         while !flights().is_empty() && std::time::Instant::now() < deadline {

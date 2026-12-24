@@ -302,7 +302,8 @@ pub struct Queue(
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
-    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU (what
+    /// command buffers wait on may be its plain twin: `gfx/fast_order.rs`).
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -333,6 +334,8 @@ pub struct FenceEvents(
     /// True while epoch 0 on `self.0` (`offset == 0`) is the only active epoch: lets
     /// `completed()` and satisfied `encode_wait()` read `self.0.signaledValue()` lock-free.
     AtomicBool,
+    /// The queue whose command buffer was the last made to signal it, 0 before any: for a counter.
+    pub(crate) std::sync::atomic::AtomicUsize,
 );
 
 struct FenceEpoch {
@@ -416,6 +419,7 @@ impl FenceEvents {
                 carry_waiters: Vec::new(),
             }),
             AtomicBool::new(true),
+            Default::default(),
         )
     }
 
@@ -1173,6 +1177,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             .ok_or("newCommandQueue failed")?;
         queue_made();
         let order = crate::gfx::track_event(self.dev.borrow().newSharedEvent().ok_or("newSharedEvent failed")?);
+        let order = crate::gfx::fast_order::pair(self.dev.borrow(), order);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.ordered;

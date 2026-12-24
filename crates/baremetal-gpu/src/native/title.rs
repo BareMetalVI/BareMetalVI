@@ -2032,6 +2032,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     normalize_gpu_waits(&host.backend, &mut gpu_waits);
                     let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
                         gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
+                    #[cfg(target_os = "macos")]
+                    let _lone = Timer::counted(Metric::ExecuteLone, Metric::LoneSignals);
                     if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
                         if !gpu_waits.is_empty() {
                             lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
@@ -2080,6 +2082,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if !gpu_waits.is_empty() {
                         let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
                             gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
+                        #[cfg(target_os = "macos")]
+                        let _lone = Timer::counted(Metric::ExecuteLone, Metric::LoneWaits);
                         if let Err(e) = host.execute(queue, &[], &wait_refs, &[]) {
                             lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
                             tracing::warn!(error = %e, "a held present wait was not queued; retaining it for retry");

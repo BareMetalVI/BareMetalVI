@@ -573,6 +573,7 @@ pub(crate) fn signal_events_cpu(events: &[(Retained<ProtocolObject<dyn MTLShared
             event.setSignaledValue(*value);
         }
     }
+    crate::gfx::fast_order::raise_twins(events.iter().map(|(event, value)| (&**event, *value)));
 }
 
 /// Attaches a completion handler to `cb` that unconditionally signals every `(event, value)` pair
@@ -1765,7 +1766,7 @@ mod tests {
             };
             let before_parallel = metal.committed.get();
             let result = metal.try_submit_guest_parallel_for_test(&queue, &work);
-            let release_queue = || queue.2.setSignaledValue(queue.2.signaledValue().max(base));
+            let release_queue = || signal_events_cpu(&[(queue.2.clone(), base)]);
             let release_submission = || metal.signal(&gate, 1);
             let blocked = if release_queue_first {
                 release_queue();
