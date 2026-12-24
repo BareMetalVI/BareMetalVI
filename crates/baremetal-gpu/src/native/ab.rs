@@ -1,5 +1,6 @@
 //! Opt-in A/B phases. Publish all overrides together, between presents and submissions.
 
+use super::textures::bake::list_split;
 use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
@@ -25,10 +26,11 @@ pub(super) enum Switch {
     SlotRuns,
     BakeHeldFirst,
     SubmitLookahead,
+    SyncNamedThreads,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 15] = [
+    const ALL: [(Self, switches::Switch); 16] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -44,6 +46,7 @@ impl Switch {
         (Self::SlotRuns, switches::SLOT_RUNS),
         (Self::BakeHeldFirst, switches::BAKE_HELD_FIRST),
         (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
+        (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
     ];
 
     /// The switch whose full name is `name`.
@@ -129,6 +132,8 @@ impl Schedule {
             let ready = match switch {
                 // Only a run started with it on keeps the buffer registry its scan reads.
                 Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
+                // `1` stands for the number of threads it was started with.
+                Switch::SyncNamedThreads => list_split::Mode::launch().threads != 0,
                 // A plain event is made with the shared event it stands in for.
                 Switch::FastOrder => baremetal_metal::gfx::fast_order_at_launch(),
                 // 1 is the scale of the launch, 0 the title's own.

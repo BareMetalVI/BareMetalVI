@@ -110,12 +110,27 @@ metrics! {
     SyncNamedOfflockChanged => ("sync_named_offlock_changed", Count),
     // Submissions scanned again under the lock: a heap slot or an index word changed.
     SyncNamedOfflockMoved => ("sync_named_offlock_moved", Count),
-    // `verify`: mismatches that a buffer written between the recheck and the locked scan explains.
+    // `verify`: mismatches the early scan finds when run again: written between the recheck and
+    // the locked scan.
     SyncNamedOfflockRaced => ("sync_named_offlock_raced", Count),
+    // `verify`: submissions where the locked scan itself missed an index written while it ran.
+    SyncNamedOfflockLockedRaced => ("sync_named_offlock_locked_raced", Count),
     SyncNamedOfflockHits => ("sync_named_offlock_hits", Count),
     SyncNamedOfflockStale => ("sync_named_offlock_stale", Count),
     SyncNamedOfflockMismatch => ("sync_named_offlock_mismatch", Count),
     SyncNamedListScan => ("sync_named_list_scan", Ms),
+    // Submissions whose lists several threads scanned, the time of all threads in it, and of the
+    // submit thread waiting for the last helper.
+    SyncNamedSplit => ("sync_named_split", Count),
+    SyncNamedSplitScan => ("sync_named_split_scan", Ms),
+    SyncNamedSplitWait => ("sync_named_split_wait", Ms),
+    // Pieces of lists, and those of them the submit thread took.
+    SyncNamedSplitChunks => ("sync_named_split_chunks", Count),
+    SyncNamedSplitOwn => ("sync_named_split_own", Count),
+    // `verify`: submissions where the scan on several threads and today's disagree, and where they
+    // did only until they ran again: written in between.
+    SyncNamedSplitMismatch => ("sync_named_split_mismatch", Count),
+    SyncNamedSplitRaced => ("sync_named_split_raced", Count),
     SyncNamedScanTexIdx => ("sync_named_scan_tex_idx", Ms),
     SyncNamedScanTables => ("sync_named_scan_tables", Ms),
     SyncNamedScanBufs => ("sync_named_scan_bufs", Ms),
@@ -501,6 +516,11 @@ impl Metric {
                     | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
                     | Self::BakeHeldScanned | Self::BakeHeldSkipped | Self::BakeHeldKept
                     | Self::BakeHeldChangedBufs
+                    | Self::SyncNamedSplit | Self::SyncNamedSplitScan | Self::SyncNamedSplitWait
+                    | Self::SyncNamedSplitChunks | Self::SyncNamedSplitOwn
+                    | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
+                    | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
+                    | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
