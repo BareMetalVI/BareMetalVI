@@ -407,6 +407,8 @@ super::switches! {
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_NAMED_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
         "1: a thread scans submissions for texture names early. verify also scans locked (#1023, expires 2027-01-07)";
+    SYNC_NAMED_THREADS: Enum = "0", Gpu, Experimental, Value,
+        "1 to 6: threads that scan a submission's lists for texture names, the submit thread among them. verify: 6, and today's scan too (#1023, expires 2027-01-07)";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,

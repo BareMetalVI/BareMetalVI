@@ -119,6 +119,18 @@ metrics! {
     SyncNamedOfflockStale => ("sync_named_offlock_stale", Count),
     SyncNamedOfflockMismatch => ("sync_named_offlock_mismatch", Count),
     SyncNamedListScan => ("sync_named_list_scan", Ms),
+    // Submissions whose lists several threads scanned, the time of all threads in it, and of the
+    // submit thread waiting for the last helper.
+    SyncNamedSplit => ("sync_named_split", Count),
+    SyncNamedSplitScan => ("sync_named_split_scan", Ms),
+    SyncNamedSplitWait => ("sync_named_split_wait", Ms),
+    // Pieces of lists, and those of them the submit thread took.
+    SyncNamedSplitChunks => ("sync_named_split_chunks", Count),
+    SyncNamedSplitOwn => ("sync_named_split_own", Count),
+    // `verify`: submissions where the scan on several threads and today's disagree, and where they
+    // did only until they ran again: written in between.
+    SyncNamedSplitMismatch => ("sync_named_split_mismatch", Count),
+    SyncNamedSplitRaced => ("sync_named_split_raced", Count),
     SyncNamedScanTexIdx => ("sync_named_scan_tex_idx", Ms),
     SyncNamedScanTables => ("sync_named_scan_tables", Ms),
     SyncNamedScanBufs => ("sync_named_scan_bufs", Ms),
@@ -455,6 +467,11 @@ impl Metric {
                     | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan
+                    | Self::SyncNamedSplit | Self::SyncNamedSplitScan | Self::SyncNamedSplitWait
+                    | Self::SyncNamedSplitChunks | Self::SyncNamedSplitOwn
+                    | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
+                    | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
+                    | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax

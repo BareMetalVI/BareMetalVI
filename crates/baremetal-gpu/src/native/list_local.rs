@@ -25,7 +25,7 @@ use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
 };
-use super::textures::bake::named_offlock::{self, Param, Recording};
+use super::textures::bake::{list_split, named_offlock::{self, Param, Recording}};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
 use crate::object::This;
 
@@ -1566,6 +1566,87 @@ pub(super) fn named_inputs(l: &MetalList, visit: &mut dyn FnMut(Recording<'_>)) 
     }
 }
 
+/// A root argument of a [`HeapDraw`].
+pub(super) enum HeapRoot<'a> {
+    View(u64),
+    /// The list's interned heap, the heap itself and the table's first entry in it.
+    Table(u32, &'a NativeHeap<Metal>, usize),
+    Constants(&'a [u32]),
+}
+
+/// A recorded draw or dispatch whose shaders index the resource heap `heap`.
+pub(super) struct HeapDraw<'a> {
+    pub binding: &'a Binding,
+    pub heap: &'a NativeHeap<Metal>,
+    pub heap_slot: u32,
+    pub dispatch: bool,
+    entries: &'a [FastRootEntry],
+    fast: &'a FastState<Metal>,
+}
+
+impl<'a> HeapDraw<'a> {
+    pub fn root(&self, slot: usize) -> Option<HeapRoot<'a>> {
+        Some(match *self.entries.get(slot)? {
+            FastRootEntry::None => return None,
+            FastRootEntry::View(a) => HeapRoot::View(a),
+            FastRootEntry::Table(h, at) => HeapRoot::Table(h, self.fast.heaps[h as usize].inner.as_deref()?, at),
+            FastRootEntry::Constants(w) => HeapRoot::Constants(&self.fast.root_words[w.range()]),
+        })
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = (usize, HeapRoot<'a>)> {
+        (0..self.entries.len()).filter_map(|slot| Some((slot, self.root(slot)?)))
+    }
+}
+
+/// The heap-indexing draws and dispatches among the recorded commands `range` of `l`, as
+/// [`keep_heap_draw_sources_for_lists`] visits them: equal ones once. Clones no `Rc`: any thread
+/// may call it while the list's owner waits.
+pub(super) fn heap_draws<'a>(l: &'a MetalList, range: std::ops::Range<usize>, mut visit: impl FnMut(&HeapDraw<'a>)) {
+    let (fast, mut last, mut seen) = (&l.fast, None, baremetal_core::fast_hash::HashSet::default());
+    for (_, _, cmd) in &fast.cmds[range] {
+        let (binding, roots, heap_slot, indirect, dispatch) = match cmd {
+            FastCmd::Draw { pipe, roots, heaps: (Some(heap), _), indirect, .. } =>
+                (fast.render_pipes[*pipe as usize].1.as_ref().and_then(|b| b.inner.as_deref()), roots, *heap, indirect, false),
+            FastCmd::Dispatch { pso, roots, heaps: (Some(heap), _), indirect, .. } =>
+                (fast.compute_pipes[*pso as usize].inner.as_deref().and_then(|p| p.binding.as_ref()), roots, *heap, indirect, true),
+            _ => continue,
+        };
+        let Some(binding) = binding.filter(|b| super::textures::bake::is_heap_draw(b)) else { continue };
+        if indirect.is_none() {
+            let sig = Some((std::ptr::from_ref(binding), roots.start, roots.len, heap_slot, dispatch));
+            if last == sig || !seen.insert(sig) {
+                continue;
+            }
+            last = sig;
+        } else {
+            last = None;
+        }
+        let Some(heap) = fast.heaps[heap_slot as usize].inner.as_deref() else { continue };
+        visit(&HeapDraw { binding, heap, heap_slot, dispatch, entries: &fast.root_entries[roots.range()], fast });
+    }
+}
+
+/// How many recorded commands [`heap_draws`] walks.
+pub(super) fn fast_len(l: &MetalList) -> usize {
+    l.fast.cmds.len()
+}
+
+pub(super) fn fast_heap(t: &MetalTitle, l: &MetalList, slot: u32) -> Rc<NativeHeap<Metal>> {
+    l.fast.heaps[slot as usize].get(t).clone()
+}
+
+/// By interned heap of `l`: whether it is a resource heap whose records are read in place.
+pub(super) fn heaps_readable(t: &MetalTitle, l: &MetalList) -> Vec<bool> {
+    let resource = baremetal_backend::resources::HeapKind::Resource;
+    l.fast.heaps.iter().map(|h| h.get(t)).map(|h| h.kind == resource && t.host.records_readable_heap(h)).collect()
+}
+
+/// The segments of `l` recorded under `TITLE`.
+pub(super) fn native_segments(l: &MetalList, visit: impl FnMut(&super::list::NativeList<Metal>)) {
+    l.done.iter().map(|(segment, _)| segment).chain([&l.list]).for_each(visit);
+}
+
 /// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
 pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
     let mut tables = Vec::new();
@@ -1647,6 +1728,8 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             .then(|| HeapDrawScan::new_fast(t.host.memory(), true));
         let mut seen_cmds: baremetal_core::fast_hash::HashSet<(usize, usize, usize, u32, bool)> =
             baremetal_core::fast_hash::HashSet::default();
+        let split = list_split::wanted(lists, fast_mode);
+        let first = split.filter(|(_, m)| m.verify).map(|(lists, m)| list_split::found(t, lists, m.threads));
         lists.each(|l| {
             for (seg_list, _) in &l.done {
                 scan.visit_native_list(t, seg_list);
@@ -1657,6 +1740,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             scan.visit_native_list(t, &l.list);
             if let Some(fs) = fast_verify.as_mut() {
                 fs.visit_native_list(t, &l.list);
+            }
+            if split.is_some() && first.is_none() {
+                return;
             }
             seen_cmds.clear();
             let mut last_seen: Option<(usize, usize, usize, u32, bool)> = None;
@@ -1739,6 +1825,11 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 }
             }
         });
+        match (split, first) {
+            (Some((lists, m)), Some(first)) => list_split::compare(t, lists, m.threads, &first, &scan),
+            (Some((lists, m)), None) => list_split::scan(t, lists, &mut scan, m.threads),
+            _ => {}
+        }
         if let Some(fs) = fast_verify {
             let legacy_res = scan.found_sorted_by_work();
             let fast_res = fs.found_sorted_by_work();
@@ -2736,6 +2827,72 @@ pub(super) fn try_indirect_draw(
         }
     })
     .unwrap_or(true)
+}
+
+/// The draws and dispatches of `list` as they are recorded without `TITLE`; equal roots share their
+/// entries.
+#[cfg(test)]
+pub(super) fn recorded_for_test(t: &MetalTitle, list: &super::list::NativeList<Metal>) -> MetalList {
+    let mut l = MetalList::default();
+    let f = &mut l.fast;
+    let mut spans: Vec<(String, Span)> = Vec::new();
+    for cmd in &list.cmds {
+        let (Cmd::Draw { root, heaps, .. } | Cmd::Dispatch { root, heaps, .. }) = cmd else { continue };
+        let mut intern = |h: &Rc<NativeHeap<Metal>>| {
+            let known = f.heaps.iter().position(|k| Rc::ptr_eq(k.get(t), h));
+            known.unwrap_or_else(|| {
+                f.heaps.push(TitleOwned::new(t, h.clone(), retire_heap));
+                f.heaps.len() - 1
+            }) as u32
+        };
+        let heaps = (heaps.0.as_ref().map(&mut intern), heaps.1.as_ref().map(&mut intern));
+        let mut name = String::new();
+        let mut entries = Vec::new();
+        for root in root.iter() {
+            let words = f.root_words.len() as u32;
+            entries.push(match root {
+                None => FastRootEntry::None,
+                Some(Root::View(at)) => FastRootEntry::View(*at),
+                Some(Root::Table(h, at)) => FastRootEntry::Table(intern(h), *at),
+                Some(Root::Constants(w)) => {
+                    f.root_words.extend_from_slice(w);
+                    FastRootEntry::Constants(Span { start: words, len: w.len() as u16 })
+                }
+            });
+            name += &match (root, entries.last()) {
+                (Some(Root::Constants(w)), _) => format!("{w:x?}"),
+                (_, Some(FastRootEntry::View(at))) => format!("v{at:x}"),
+                (_, Some(FastRootEntry::Table(h, at))) => format!("t{h}.{at}"),
+                _ => "-".into(),
+            };
+        }
+        let known = spans.iter().find(|(n, _)| *n == name).map(|&(_, span)| span);
+        let roots = known.unwrap_or_else(|| {
+            let span = Span { start: f.root_entries.len() as u32, len: entries.len() as u16 };
+            f.root_entries.extend(entries);
+            spans.push((name, span));
+            span
+        });
+        let cmd = match cmd {
+            Cmd::Dispatch { pso, groups, threads, indirect, count, records, .. } => {
+                f.compute_pipes.push(TitleOwned::new(t, pso.clone(), retire_compute));
+                let pso = f.compute_pipes.len() as u32 - 1;
+                let (groups, threads, indirect, count, records) = (*groups, *threads, *indirect, *count, *records);
+                FastCmd::Dispatch { pso, roots, heaps, groups, threads, indirect, count, records }
+            }
+            Cmd::Draw { pso, binding, topology, state, call, indirect, count, records, index, .. } => {
+                let binding = binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding));
+                f.render_pipes.push((TitleOwned::new(t, pso.clone(), retire_render), binding));
+                let (pipe, vertex) = (f.render_pipes.len() as u32 - 1, Span::default());
+                let (topology, index, indirect, count, records) = (*topology, *index, *indirect, *count, *records);
+                let (state, call, targets) = (state.clone(), call.clone(), u32::MAX);
+                FastCmd::Draw { pipe, topology, roots, heaps, targets, vertex, index, state, call, indirect, count, records }
+            }
+            _ => unreachable!(),
+        };
+        f.cmds.push((0, 0, cmd));
+    }
+    l
 }
 
 #[cfg(test)]

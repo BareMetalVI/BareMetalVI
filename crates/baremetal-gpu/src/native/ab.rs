@@ -1,5 +1,6 @@
 //! Opt-in A/B phases. Publish all overrides together, between presents and submissions.
 
+use super::textures::bake::list_split;
 use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
@@ -16,16 +17,18 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    SyncNamedThreads,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 7] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
     ];
 
     fn bit(self) -> u8 {
@@ -89,8 +92,14 @@ impl Schedule {
                     "{name:?} is launch-only or unavailable in this build"
                 ));
             };
-            // Only a run started with it on keeps the buffer registry its scan reads.
-            if matches!(switch, Switch::SyncNamedOfflock) && offlock_launch() == Mode::Off {
+            let launched = match switch {
+                // Only a run started with it on keeps the buffer registry its scan reads.
+                Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
+                // `1` stands for the number of threads it was started with.
+                Switch::SyncNamedThreads => list_split::Mode::launch().threads != 0,
+                _ => true,
+            };
+            if !launched {
                 return Err(format!("{name} must also be on at launch"));
             }
             let bit = switch.bit();

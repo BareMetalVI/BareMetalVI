@@ -5537,6 +5537,211 @@ fn bake_scan_fast_and_ensure_fast_match_legacy() {
     drop(views);
 }
 
+/// A submission's list scan on several threads (`BAREMETAL_SYNC_NAMED_THREADS`) finds what the scan
+/// on one thread does: random bindings, roots, table slots and buffers, again and again as the title
+/// writes other views and moves a buffer.
+#[test]
+fn a_list_scan_on_several_threads_finds_what_one_does() {
+    use super::super::list_local::recorded_for_test;
+    use super::super::textures::bake::{HeapDrawScan, list_split};
+    use crate::descriptor::{View, record, record_with_guest, try_record_direct_guest_in};
+    use crate::native::list::{
+        Binding, ComputePso, Records, StageHeapAccess, StageHeapElem, StageTextureIndex, View as RootView,
+    };
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::rc::Rc;
+
+    /// Table slots that hold views, and the entries of the heaps: so many that nearly every index
+    /// is named by one buffer word.
+    const VIEWS: usize = 300;
+    const ENTRIES: usize = 60_000;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 20) as usize % n
+        }
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+    }
+    fn masks(rng: &mut Rng) -> [u64; 16] {
+        std::array::from_fn(|_| (rng.below(1 << 32) as u64) << 32 | rng.below(1 << 32) as u64)
+    }
+    /// Roots 0 to 3 and 17 are tables, 4 and 5 constants, 6 and 7 views.
+    fn binding(rng: &mut Rng, name: String, first: bool) -> Binding {
+        let index = |rng: &mut Rng| StageTextureIndex {
+            table: rng.below(4) as u8,
+            entry: rng.below(30) as u32,
+            constants: 4 + rng.below(2) as u8,
+            dword: rng.below(5) as u32,
+            mask: [!3, 0x3c][rng.below(2)],
+            byte_offset: 4 * rng.below(8) as u32,
+            base_view: rng.one_in(2).then(|| (rng.below(4) as u8, rng.below(30) as u32)),
+            stride: [0, 16, 64][rng.below(3)],
+            wide: rng.one_in(3),
+        };
+        let element = |rng: &mut Rng| {
+            let offsets = if rng.one_in(3) { 100 } else { 16 };
+            StageHeapElem::Table {
+                slot: [0, 1, 2, 3, 17][rng.below(5)],
+                offset: rng.below(offsets) as u32,
+                writes: rng.one_in(6),
+            }
+        };
+        Binding {
+            heap: !rng.one_in(3),
+            views: (6..8).filter(|_| rng.one_in(2)).map(|slot| (slot, RootView::Cbv)).collect(),
+            table_entries: [0, 1, 2, 3, 17].into_iter().map(|slot| (slot, [4, 30, 64, 90][rng.below(4)])).collect(),
+            bake_buf_masks: rng.one_in(2).then(|| masks(rng)),
+            view_addresses: rng.one_in(8),
+            texture_indices: (0..rng.below(4)).map(|_| index(rng)).collect(),
+            ps_heap_access: (!rng.one_in(3)).then(|| StageHeapAccess {
+                unbounded: rng.one_in(2),
+                unbounded_writes: false,
+                bounded: (0..12).map(|_| element(rng)).collect(),
+            }),
+            ps: (first && rng.one_in(2)).then(|| Rc::new(binding(rng, format!("{name} pixel"), false))),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let rng = &mut Rng(0x9e37_79b9_7f4a_7c15);
+    let len = pool.mem.len;
+    let words: Vec<u32> = (0..len / 4).map(|_| rng.below(ENTRIES + ENTRIES / 4) as u32).collect();
+    pool.write(0, &words);
+    let pools = t.host.memory();
+
+    // The second heap ends inside the tables; the third is read through the kernel.
+    let memory: Vec<Vec<u32>> = [ENTRIES, VIEWS - 7, ENTRIES].map(|n| vec![0u32; n * 8]).into();
+    let mut heaps = Vec::new();
+    for memory in &memory {
+        heaps.push(t.host.heap(HeapKind::Resource, memory.as_ptr() as u64, memory.len() / 8).unwrap());
+    }
+    let buffers: Vec<usize> = (0..12).map(|i| memory[0].as_ptr() as usize ^ (0x4400 + i)).collect();
+    let raw = |at: u64, len: u32| {
+        // D3D12_RESOURCE_DIMENSION_BUFFER; R32_TYPELESS, D3D12_SRV_DIMENSION_BUFFER, raw.
+        let (mut res, mut srv) = ([0u32; 14], [0u32; 16]);
+        (res[0], res[4]) = (1, len);
+        (srv[0], srv[1], srv[6], srv[8], srv[10], srv[11]) = (39, 1, len / 4, 1, at as u32, (at >> 32) as u32);
+        View::Placed(false, res, srv)
+    };
+
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut kinds = [0usize; 7];
+    for round in 0..36 {
+        if round == 24 {
+            t.host.set_guest_mode_on_for_tests();
+        }
+        // Many draws fill chunks for every thread; few leave slots that one binding alone reads.
+        let draws = if round % 3 == 0 { 300 } else { 5 };
+        // A buffer comes back elsewhere, as when the title releases it and makes another.
+        for &key in &buffers {
+            if round == 0 || rng.one_in(3) {
+                t.host.register_buffer(key, pool.va(16 * rng.below(len / 16 - 64)), 16 * (1 + rng.below(63)) as u64);
+            }
+        }
+        crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        for heap in &heaps {
+            for i in 0..VIEWS.min(heap.count) {
+                let handle = heap.start + i as u64 * 32;
+                let (at, len) = (pool.va(16 * rng.below(len / 16 - 64)), 16 * (1 + rng.below(63)) as u32);
+                let buffer = View::Shader(buffers[rng.below(buffers.len())], None);
+                let kind = rng.below(if round == 0 { 7 } else { 30 });
+                let direct = |view| usize::from(try_record_direct_guest_in(handle, &view, &pools));
+                *kinds.get_mut(kind).unwrap_or(&mut 0) += match kind {
+                    0 => direct(View::Constant(at, len)),
+                    1 => direct(raw(at, len)),
+                    2 => (record(handle, View::Constant(at, len)), 1).1,
+                    3 => (record(handle, raw(at, len)), 1).1,
+                    4 => (record(handle, buffer), 1).1,
+                    5 => (record_with_guest(handle, buffer, true), 1).1,
+                    _ => 1,
+                };
+            }
+        }
+        heaps[2].records.set(Records::Released);
+
+        let bindings: Vec<_> = (0..6).map(|i| Rc::new(binding(rng, format!("draw {round}.{i}"), true))).collect();
+        let computes: Vec<_> = (0..2)
+            .map(|i| {
+                let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+                let binding = Some(binding(rng, format!("dispatch {round}.{i}"), true));
+                Rc::new(ComputePso { binding, ..Rc::into_inner(made).unwrap() })
+            })
+            .collect();
+        let lists: Vec<NativeList<_>> = (0..3)
+            .map(|_| {
+                let mut list = NativeList::default();
+                list.set_graphics_pipeline(&pso, Topology::Triangles);
+                for i in 0..draws {
+                    if i == 0 || rng.one_in(40) {
+                        list.set_heaps(Some(&heaps[rng.below(3)]), None);
+                    }
+                    if i == 0 || rng.one_in(5) {
+                        list.set_graphics_binding(Some(bindings[rng.below(6)].clone()));
+                        list.set_compute_pipeline(&computes[rng.below(2)]);
+                    }
+                    let table = (&heaps[rng.below(3)], rng.below(VIEWS - 10));
+                    let constants = [0; 4].map(|_| rng.below(ENTRIES + 9) as u32);
+                    let view = pool.va(16 * rng.below(len / 16));
+                    let slot = rng.below(9);
+                    match (rng.one_in(3), slot) {
+                        (_, 8) => {}
+                        (false, 0..4) => list.set_graphics_root_table([0, 1, 2, 3, 17][rng.below(5)], table.0, table.1),
+                        (false, 4 | 5) => list.set_graphics_root_constants(slot, &constants),
+                        (false, _) => list.set_graphics_root_view(slot, view),
+                        (true, 0..4) => list.set_compute_root_table([0, 1, 2, 3, 17][rng.below(5)], table.0, table.1),
+                        (true, 4 | 5) => list.set_compute_root_constants(slot, &constants),
+                        (true, _) => list.set_compute_root_view(slot, view),
+                    }
+                    match rng.below(8) {
+                        0 => list.draw_indirect(view, false).unwrap(),
+                        1 => list.dispatch_indirect(view).unwrap(),
+                        2 | 3 => list.dispatch(1, 1, 1).unwrap(),
+                        _ => list.draw_instanced(3, 1, 0, 0).unwrap(),
+                    }
+                }
+                list
+            })
+            .collect();
+
+        let mut one = HeapDrawScan::new_fast(t.host.memory(), true);
+        lists.iter().for_each(|list| one.visit_native_list(&t, list));
+        let one = one.found_sorted_by_work();
+        let named = |work: usize| one[work].iter().map(|(_, indices)| indices.len()).sum::<usize>();
+        assert!(named(0) + named(1) > 6 * draws, "round {round}: {} and {} indices", named(0), named(1));
+        let recorded: Vec<_> = lists.iter().map(|list| recorded_for_test(&t, list)).collect();
+        let recorded: Vec<_> = recorded.iter().collect();
+        for threads in [1, 2, 4, 6] {
+            let several = list_split::found(&t, &recorded, threads);
+            assert!(several == one, "round {round}, {threads} threads: other indices than today's scan");
+        }
+    }
+    assert!(kinds.iter().all(|&n| n > 40), "every kind of view was scanned: {kinds:?}");
+}
+
 #[test]
 fn guest_vsharp_decoded_in_bake_scan_and_skipped_in_ensure() {
     use super::super::textures::bake::{FastMode, HeapDrawScan, Work};

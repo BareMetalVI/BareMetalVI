@@ -42,6 +42,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(target_os = "macos")]
 #[path = "named_offlock.rs"]
 pub(in crate::native) mod named_offlock;
+#[cfg(target_os = "macos")]
+#[path = "list_split.rs"]
+pub(in crate::native) mod list_split;
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
 const CBV_BYTES: usize = 4096;
