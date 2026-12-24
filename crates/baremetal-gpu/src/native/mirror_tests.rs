@@ -3375,7 +3375,7 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
 #[cfg(target_os = "macos")]
 fn told_slots_show_what_a_full_scan_shows() {
     use crate::descriptor::{View, record};
-    use super::super::told_slots::Checked;
+    use super::super::told_slots::{Checked, Taken};
     const SLOTS: usize = 64;
     let mut records = vec![[0u32; 8]; SLOTS];
     let start = records.as_mut_ptr() as u64;
@@ -3398,12 +3398,18 @@ fn told_slots_show_what_a_full_scan_shows() {
         seed ^= seed << 17;
         (seed >> 32) as usize % n
     };
-    let (mut skipped, mut shown) = (0, 0);
+    let (mut skipped, mut shown, mut taken) = (0, 0, Taken::default());
     for step in 0..3000 {
         for _ in 0..random(4) {
             let (i, key) = (random(SLOTS), keys[random(keys.len())]);
-            match random(12) {
+            match random(16) {
                 0..=2 => record(start + i as u64 * 32, View::Shader(key, None)),
+                // The title fills a table again: with the record already there, or another slot's.
+                12.. => {
+                    let from = if random(2) == 0 { i } else { random(SLOTS) };
+                    // SAFETY: slots `from` and `i` of `records`, which outlives the hosts.
+                    unsafe { (start as *mut [u32; 8]).add(i).write_volatile((start as *const [u32; 8]).add(from).read_volatile()) };
+                }
                 3 | 4 => record(start + i as u64 * 32, View::Constant((MEMORY + 256 * random(8)) as u64, 256)),
                 10 => {
                     let pool = random(pools.len());
@@ -3430,7 +3436,8 @@ fn told_slots_show_what_a_full_scan_shows() {
                 _ => { for h in [&told, &full] { h.evict_texture(key); } continue; }
             }
             // The mark, as the next submission takes it.
-            told.clean_tables.told.borrow_mut().as_mut().unwrap().clear(i, i + 1);
+            let same = NativeHost::shows_record(&told_heap, i);
+            told.clean_tables.told.borrow_mut().as_mut().unwrap().tell(i, same, &mut taken);
         }
         let (at, len) = (random(SLOTS - 16), 1 + random(24));
         let binding = Binding { table_entries: vec![(0, len)], ..Binding::default() };
@@ -3451,7 +3458,7 @@ fn told_slots_show_what_a_full_scan_shows() {
             }
         }
     }
-    assert!(skipped > 1000 && shown > 1000, "{skipped} settled, {shown} compared");
+    assert!(skipped > 1000 && shown > 1000 && taken.kept > 50, "{skipped} settled, {shown} compared, {taken:?}");
     assert!(told.quick_mirrored.get() < full.quick_mirrored.get(), "foreign bytes are not mirrored again");
     for key in keys { crate::descriptor::forget(key); }
 }

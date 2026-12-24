@@ -7458,9 +7458,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        self.prep_scope.set(self.prep_scope.get() + 1);
         #[cfg(target_os = "macos")]
         self.take_told_slots();
-        self.prep_scope.set(self.prep_scope.get() + 1);
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
         self.claim_queued_guest_views();

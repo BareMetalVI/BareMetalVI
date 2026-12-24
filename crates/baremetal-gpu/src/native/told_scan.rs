@@ -1,5 +1,5 @@
 //! `BAREMETAL_TOLD_SLOTS` in the table scan: what a finished scan settles, and `verify` (see `told_slots.rs`).
-use baremetal_backend::guest_descriptor::VIEW_TAG;
+use baremetal_backend::guest_descriptor::{VIEW_TAG, valid_slot};
 use baremetal_metal::frame_time::{self, Metric, Timer};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,10 +25,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut told = self.clean_tables.told.borrow_mut();
         *told = Checked::of_adopted(told.take());
         if let Some(told) = told.as_mut() {
-            let (slots, copied) = told.take();
-            frame_time::count(Metric::ToldSlots, slots);
-            frame_time::count(Metric::ToldCopied, copied);
+            let heap = self.heaps.borrow().iter().find(|h| h.start == told.start && self.records_readable(h)).cloned();
+            let taken = told.take(|i| heap.as_ref().is_some_and(|h| Self::shows_record(h, i)));
+            frame_time::count(Metric::ToldSlots, taken.slots);
+            frame_time::count(Metric::ToldCopied, taken.copied);
+            frame_time::count(Metric::ToldKept, taken.kept);
+            frame_time::count(Metric::ToldUnread, taken.unread);
         }
+    }
+
+    /// Whether slot `i` of `h`, whose records are readable, holds what its entry was last made from, by the bytes the
+    /// scan compares. A settled entry depends on nothing else that has not taken it back already.
+    pub(super) fn shows_record(h: &NativeHeap<B>, i: usize) -> bool {
+        if i >= h.count {
+            return false;
+        }
+        let slot = slot_bytes(h, i);
+        let stamped = h.mirrored.borrow().get(&i).is_some_and(|s| {
+            slot[..12] == s.record
+                && match s.direct_pool {
+                    // Such a slot carries a check word, never 0.
+                    Some(shown) => slot[12..16] != [0; 4] && slot[16..] == shown,
+                    // The record names one view; a direct one has only a fingerprint of its view, the rest of the slot.
+                    None => !guest_descriptors::direct_record(&s.record),
+                }
+        });
+        stamped || h.guest.borrow().holds(i, &slot)
     }
 
     /// Texture or buffer `key` was registered, released or given a twin: the entries showing it are looked at again.
@@ -123,9 +145,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if if same { now == words } else { told_slots::marked(index) } {
                 continue;
             }
+            // Encoded by the GPU from the title's record, at a time of its own: the scan writes nothing there.
+            if same && h.guest.borrow().claims(index) {
+                continue;
+            }
             let bytes = slot_bytes(h, index);
-            told.seen[index] = bytes;
-            if !same && bytes[..4] != VIEW_TAG.to_le_bytes() {
+            let was = std::mem::replace(&mut told.seen[index], bytes);
+            if !same && !another_view(&was, &bytes) && (now == words || bytes[..4] != VIEW_TAG.to_le_bytes()) {
                 frame_time::count(Metric::ToldUntoldOther, 1);
                 continue;
             }
@@ -147,6 +173,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
     }
+}
+
+/// Whether a slot that held `was` now holds a different whole view. The title's constants share the heap's memory: laid
+/// over an old table they can leave the head of a view with their own bytes behind it.
+fn another_view(was: &[u8; 32], now: &[u8; 32]) -> bool {
+    now[..4] == VIEW_TAG.to_le_bytes() && if now[12..16] == [0; 4] { was[..16] != now[..16] } else { valid_slot(now) }
+}
+
+#[test]
+fn constants_over_the_rest_of_a_view_are_not_another_view() {
+    let slot = |head: [u32; 4], rest: [u32; 4]| {
+        let mut slot = [0; 32];
+        for (out, word) in slot.chunks_exact_mut(4).zip(head.into_iter().chain(rest)) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+        slot
+    };
+    let ticket = slot([VIEW_TAG, 5, 1, 0], [0; 4]);
+    assert!(!another_view(&ticket, &slot([VIEW_TAG, 5, 1, 0], [0x3f80_0000, 0, 0, 0])));
+    assert!(another_view(&ticket, &slot([VIEW_TAG, 6, 1, 0], [0; 4])));
+    let checked = |v| {
+        let words = baremetal_backend::guest_descriptor::checked_words([7, 1], v);
+        slot([VIEW_TAG, 7, 1, words[0]], v)
+    };
+    let mut torn = checked([1, 2, 3, 4]);
+    assert!(another_view(&ticket, &torn));
+    torn[16] = 9;
+    assert!(!another_view(&checked([1, 2, 3, 4]), &torn));
 }
 
 fn slot_bytes<B: DescriptorBackend>(h: &NativeHeap<B>, index: usize) -> [u8; 32] {

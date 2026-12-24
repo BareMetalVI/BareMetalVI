@@ -171,6 +171,18 @@ pub(super) fn marked(index: usize) -> bool {
     cells().and_then(Cells::maps).is_some_and(|(_, slots, _)| slots.get(index).is_some_and(|s| s.load(Acquire) != 0))
 }
 
+/// What one taking of the marks found.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Taken {
+    pub slots: u64,
+    /// Of them, told by the title's copies.
+    pub copied: u64,
+    /// Told with the record their entry already shows: left settled.
+    pub kept: u64,
+    /// Told over a changed record no table was scanned for: a mirror made when it was told would have been wasted.
+    pub unread: u64,
+}
+
 /// The slots of the told heap a scan has settled: scanned again now, today's path would find nothing to do.
 pub(super) struct Checked<D> {
     pub start: u64,
@@ -182,6 +194,8 @@ pub(super) struct Checked<D> {
     under: Vec<u64>,
     words: std::ops::Range<usize>,
     dependencies: Option<D>,
+    /// Told with a record its entry does not show, and in no table scanned since.
+    unread: Vec<u64>,
     /// `verify`: each settled slot's bytes when it was settled or last looked at, and what marked it last (0: nothing).
     pub seen: Vec<[u8; 32]>,
     pub by: Vec<u8>,
@@ -204,26 +218,38 @@ impl<D: PartialEq + Copy> Checked<D> {
             under: vec![0; words],
             words: 0..0,
             dependencies: None,
+            unread: vec![0; words],
             seen: vec![[0; 32]; if verify { count } else { 0 }],
             by: vec![0; if verify { count } else { 0 }],
         }
     }
 
-    /// Takes the marks made since the last time: their slots are read again. Returns how many, and how many of them
-    /// the title's copies made.
-    pub fn take(&mut self) -> (u64, u64) {
-        let mut n = (0, 0);
+    /// Takes the marks made since the last time. Their slots are read again, but for a settled one that still holds
+    /// what its entry shows (`same`).
+    pub fn take(&mut self, mut same: impl FnMut(usize) -> bool) -> Taken {
+        let mut n = Taken::default();
         if let Some(cells) = cells() {
             cells.take(|i, by| {
-                n.0 += 1;
-                n.1 += u64::from(by == COPY);
+                n.slots += 1;
+                n.copied += u64::from(by == COPY);
                 if self.verify {
                     self.by[i] = by;
                 }
-                self.clear(i, i + 1);
+                self.tell(i, same(i), &mut n);
             });
         }
         n
+    }
+
+    pub(super) fn tell(&mut self, i: usize, same: bool, n: &mut Taken) {
+        if same && self.settled(i) {
+            n.kept += 1;
+            return;
+        }
+        self.clear(i, i + 1);
+        let (word, bit) = (&mut self.unread[i >> 6], 1 << (i & 63));
+        n.unread += u64::from(*word & bit != 0);
+        *word = if same { *word & !bit } else { *word | bit };
     }
 
     pub fn clear(&mut self, first: usize, end: usize) {
@@ -295,6 +321,7 @@ impl<D: PartialEq + Copy> Checked<D> {
                 continue;
             }
             let (word, bit) = (i >> 6, 1 << (i & 63));
+            self.unread[word] &= !bit;
             if keeps(i) {
                 self.keep[word] |= bit;
             } else {
@@ -364,6 +391,18 @@ mod tests {
         assert_eq!(gaps(&c, 10, 15), [(11, 12), (13, 14)]);
         c.settle(10, 200, 2, |_| false);
         assert!(gaps(&c, 10, 200).is_empty());
+        let mut n = Taken::default();
+        c.tell(20, true, &mut n);
+        assert!(gaps(&c, 10, 200).is_empty(), "told what it shows");
+        c.tell(20, false, &mut n);
+        c.tell(20, false, &mut n);
+        assert_eq!(gaps(&c, 10, 200), [(20, 21)]);
+        assert_eq!((n.kept, n.unread), (1, 1));
+        c.settle(20, 21, 2, |_| false);
+        c.tell(20, false, &mut n);
+        c.tell(20, true, &mut n);
+        assert_eq!(gaps(&c, 10, 200), [(20, 21)], "not settled: read whatever it holds");
+        assert_eq!((n.kept, n.unread), (1, 2), "the scan read the one before");
         c.clear(0, usize::MAX);
         assert_eq!(gaps(&c, 0, 300), [(0, 300)], "past the heap nothing is settled");
     }

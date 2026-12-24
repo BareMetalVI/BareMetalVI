@@ -404,6 +404,11 @@ impl GuestHeap {
         self.active.contains(index) && !self.promoted_bits.contains(index)
     }
 
+    /// Whether entry `index` was claimed or promoted with these bytes in its slot.
+    pub(super) fn holds(&self, index: usize, slot: &Slot) -> bool {
+        if self.promoted(index) { self.promoted_slots.get(&index) == Some(slot) } else { self.active.contains(index) && self.last.get(index) == Some(slot) }
+    }
+
     /// Whether entry `index` is a typed buffer made for the memory mapped now ([`Self::sync_promoted_memory`]).
     pub(super) fn promoted(&self, index: usize) -> bool {
         self.promoted_bits.contains(index)
@@ -2016,6 +2021,45 @@ mod tests {
         host.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 2, base: 0x4000_0000, len: 65536, memory_entry: None }, 0);
         submit(true);
         assert_eq!(heap.heap.borrow()[&0], (0x4000_0400, 128));
+        descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    /// The 12 bytes a stamp keeps hold only a fingerprint of a direct view: the rest of the slot is compared too.
+    #[test]
+    fn a_direct_slot_told_again_is_compared_whole() {
+        use crate::descriptor::{self, View};
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+        let write = |address| {
+            let (mut res, mut desc) = ([0; 14], [0; 16]);
+            res[0] = 1;
+            (desc[1], desc[6], desc[7], desc[10]) = (1, 8, 16, address);
+            assert!(descriptor::try_record_direct_guest_in(heap.start, &View::Placed(false, res, desc), &host.memory));
+        };
+        let shows = || NativeHost::shows_record(&heap, 0);
+        write(0x7000_0400);
+        assert!(!shows(), "not scanned yet");
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        assert!(shows());
+        write(0x7000_0800);
+        assert!(!shows(), "another buffer");
+        write(0x7000_0400);
+        assert!(shows());
+        // As the scan stamps it when it writes the entry itself.
+        heap.guest.borrow_mut().deactivate(0);
+        // SAFETY: slot 0 of `records`.
+        let slot = unsafe { (heap.start as *const Slot).read_volatile() };
+        let stamp = |shown| {
+            let mut stamp = host.stamp_of(slot[..12].try_into().unwrap(), 0, 0, &View::Shader(0, None));
+            stamp.direct_pool = shown;
+            heap.mirrored.borrow_mut().insert(0, stamp);
+        };
+        stamp(None);
+        assert!(!shows(), "the fingerprint alone does not say which view was shown");
+        stamp(Some([0; 16]));
+        assert!(!shows(), "another view with the same fingerprint");
+        stamp(Some(slot[16..].try_into().unwrap()));
+        assert!(shows());
         descriptor::drain_direct_guest_handles(|_| {});
     }
 
