@@ -16,16 +16,18 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    HitSkip,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 7] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::HitSkip, switches::HIT_SKIP),
     ];
 
     fn bit(self) -> u8 {
@@ -324,6 +326,7 @@ mod tests {
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
+        assert!(Schedule::parse("HIT_SKIP=1;15s").is_ok());
     }
 
     #[test]

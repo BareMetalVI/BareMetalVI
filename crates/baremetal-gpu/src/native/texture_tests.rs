@@ -3031,7 +3031,7 @@ fn depth_clear_and_draw_binding_share_the_dsv_mip_and_slice() {
 }
 
 /// Closes title list `list`, submits it and waits for the GPU to run it.
-fn run_title_list(list: This) {
+pub(super) fn run_title_list(list: This) {
     let (q, f) = (crate::queue::test_queue(false), {
         let mut f = std::ptr::null();
         crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f);

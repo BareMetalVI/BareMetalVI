@@ -5632,10 +5632,14 @@ static BVH_BUILDER_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
 /// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
 pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
-    if crate::pipeline::is_builder(pipeline as This) && (!super::shaders::builder_runs() || builder_held()) {
+    if !crate::pipeline::is_builder(pipeline as This) {
+        return false;
+    }
+    if !super::shaders::builder_runs() || builder_held() {
         BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
         return true;
     }
+    super::hit_shading::structure_built();
     false
 }
 
@@ -8040,7 +8044,11 @@ pub(crate) fn execute_indirect(
             true
         },
         Command::Dispatch => {
-            if super::list_local::try_indirect_dispatch(this, stride, max, records, count) {
+            if super::hit_shading::left_out(this, records, max) {
+                return true;
+            }
+            // `BAREMETAL_HIT_SKIP=verify` copies the record under TITLE.
+            if !super::hit_shading::watched(this) && super::list_local::try_indirect_dispatch(this, stride, max, records, count) {
                 return true;
             }
             with_compute_dispatch(this, max, How::Indirect, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, lookup_started| {

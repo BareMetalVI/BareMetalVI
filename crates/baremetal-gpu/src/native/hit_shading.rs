@@ -1,0 +1,127 @@
+//! `BAREMETAL_HIT_SKIP`: the dispatches that shade what the title's rays hit are left out while no
+//! ray can hit anything. The idea and the programs' name are ported from WinMac (sahib453/WinMac,
+//! GPL-3.0-or-later), `crates/winmac-gpu/src/ray_skip.rs`; when it may run, the look at the record
+//! and `verify` are this host's.
+//!
+//! The title sorts the hits of its rays into one indirect record a program and dispatches every
+//! program, 786 of them in a frame outdoors. With the ray structure builder off
+//! (`BAREMETAL_BVH_BUILDER`) every ray misses (`Options::bvh_no_hit`), so each record asks for no
+//! groups, and each was still prepared, checked and encoded. They are left out as the title records
+//! them, before anything of theirs is in the list: barriers, state and value writes around them stay.
+//!
+//! `1` leaves them out. `verify` runs them, has the GPU copy each record right before its dispatch
+//! ([`super::rec_trace`]) and counts the records that asked for groups. A program that asked once is
+//! never left out again.
+
+use super::command_verify::PrepMode;
+use super::{ab, glue, rec_trace};
+use crate::object::This;
+use crate::pipeline::Shader;
+use baremetal_metal::frame_time::{Metric, count};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The entry point these programs share, as their containers name it.
+const ENTRY: &[u8] = b"CS_RaytracingResolve";
+
+/// Set once a ray structure was built: a ray may hit something from then on.
+static BUILT: AtomicBool = AtomicBool::new(false);
+
+/// The programs that asked for groups once, by hash.
+static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether compute container `bytes` holds one of these programs. One without a name is not taken
+/// for one, and runs.
+pub(crate) fn shades_hits(bytes: &[u8]) -> bool {
+    use baremetal_shader::{Container, FourCC};
+    let Ok(container) = Container::parse(bytes) else { return false };
+    container.part(FourCC::PSV0).is_some_and(|part| part.data.windows(ENTRY.len()).any(|w| w == ENTRY))
+}
+
+fn mode() -> PrepMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MODE.get() {
+        return mode;
+    }
+    static MODE: OnceLock<PrepMode> = OnceLock::new();
+    *MODE.get_or_init(|| PrepMode::read(&baremetal_core::switches::HIT_SKIP))
+}
+
+/// `verify`, set at launch.
+pub(super) fn verifying() -> bool {
+    mode() == PrepMode::Verify
+}
+
+/// The title builds a ray structure: nothing is left out from now on. Any other way to build one
+/// (Metal's own structures) has to say so here too.
+pub(super) fn structure_built() {
+    BUILT.store(true, Relaxed);
+}
+
+/// The hit-shading program bound on list `this`, if one is.
+fn bound(this: This) -> Option<Arc<Shader>> {
+    crate::pipeline::hit_shading(glue::with_plain_list_inner(this, |l| l.pipeline)? as This)
+}
+
+/// Whether the locked path records the indirect dispatch of list `this`, for `verify`'s copy.
+pub(super) fn watched(this: This) -> bool {
+    verifying() && bound(this).is_some()
+}
+
+/// Whether the indirect dispatch list `this` is about to record is left out: `max` records from
+/// title address `record` on.
+// shortcut: a list recorded before the first structure and run after it lacks these dispatches that
+// once; decide at submission if turning rays on in play shows it.
+pub(super) fn left_out(this: This, record: u64, max: u32) -> bool {
+    if !ab::Switch::HitSkip.enabled(mode() == PrepMode::On)
+        || super::shaders::builder_runs()
+        || BUILT.load(Relaxed)
+        || max != 1
+    {
+        return false;
+    }
+    let Some(program) = bound(this) else { return false };
+    if ASKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&program.hash) {
+        return false;
+    }
+    // What the last frame's rays left there: a program that finds hits after all is seen here.
+    let mut bytes = [0u8; 12];
+    if !glue::pools().read_plain(record as usize, &mut bytes) {
+        return false;
+    }
+    let words = std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|b| bytes[i * 4 + b])));
+    if rec_trace::groups(words, None) != 0 {
+        asked(&program.hash, "when it was recorded");
+        return false;
+    }
+    count(Metric::HitSkip, 1);
+    true
+}
+
+/// `verify`: the GPU reached a dispatch of `hash` whose record held `groups` groups.
+pub(super) fn checked(hash: &str, groups: u64) {
+    count(Metric::HitSkipChecked, 1);
+    if groups != 0 {
+        count(Metric::HitSkipAsked, 1);
+        asked(hash, "when the GPU reached it");
+    }
+}
+
+fn asked(hash: &str, when: &str) {
+    if ASKED.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned()) {
+        tracing::warn!("hit-shading program {hash} asked for groups {when}: BAREMETAL_HIT_SKIP never leaves it out from now on");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The mode on this thread.
+    pub(super) static TEST_MODE: std::cell::Cell<Option<PrepMode>> = const { std::cell::Cell::new(None) };
+}
+
+/// As at launch again: no structure built yet (tests).
+#[cfg(test)]
+pub(super) fn test_no_structure() {
+    BUILT.store(false, Relaxed);
+}
