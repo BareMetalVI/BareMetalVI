@@ -20,10 +20,12 @@
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //! - **1024, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
+//!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bit 262144 keeps every lane's values. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -36,6 +38,8 @@ pub(super) const WIDE_LOADS: u32 = 64;
 pub(super) const QUAD_SWAP: u32 = 128;
 /// The bit of one wave in lockstep first.
 pub(super) const LOCKSTEP_FIRST: u32 = 512;
+/// The bit of the 32-lane waves of proven wave64 compute (`native32.rs`).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute
