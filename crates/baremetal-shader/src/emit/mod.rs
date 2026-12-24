@@ -264,6 +264,7 @@ mod gfx_refusal_tests;
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
+pub mod queries;
 mod sampler;
 #[cfg(test)]
 mod sample_tests;
@@ -582,6 +583,10 @@ pub struct Options {
     /// 2 that, and equal page-table lookups are made once (`bitcode::reuse`). Programs without a
     /// node test are the same whatever it is.
     pub bvh_branch: u8,
+    /// Compute: a program whose every walk of a ray-tracing structure is one the translator
+    /// explains traces the host's structures instead ([`queries`]); another is translated as
+    /// without it.
+    pub ray_queries: bool,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
     /// memory fences (`lower::builder`; the fence half of bulbulogludemir's VIctory-Metal port,
     /// #422). Each `buffer_atomic*` and `global_atomic*` stands between two fences and each
@@ -694,6 +699,7 @@ impl Default for Options {
             bvh_no_hit: false,
             shadow_occlusion: false,
             bvh_branch: 0,
+            ray_queries: false,
             builder_fenced: false,
             view_marks: false,
             atomic_locks: false,
@@ -1249,6 +1255,12 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    if options.ray_queries
+        && keep.is_none()
+        && let Some(traced) = queries::form(c, native, p, options)
+    {
+        return Ok(traced);
+    }
     // Fail fast on provably irrecoverable sampler-dword data reads BEFORE running expensive
     // `SHADER_OPT` (bit 512), paired-wave, or multi-round lockstep retry passes.
     if !options.sampler_words

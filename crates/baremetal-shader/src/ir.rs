@@ -270,7 +270,23 @@ pub fn build_bounded(
         });
     }
     split_irreducible(&mut blocks)?;
+    Ok(numbered(blocks, wave64, vgprs))
+}
 
+/// `blocks`, whose exits are set and whose instructions name the registers they read and write, as
+/// a program: the joins made and every value numbered. For a program rebuilt from another's
+/// instructions ([`sites`]): the values those held are not kept.
+pub(crate) fn rebuilt(mut blocks: Vec<Block>, of: &Program) -> Program {
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    let mut p = numbered(blocks, of.wave64, of.vgprs);
+    p.thread_counts = of.thread_counts;
+    p
+}
+
+fn numbered(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -329,14 +345,16 @@ pub fn build_bounded(
         }
     }
     remove_trivial_phis(&mut blocks, values);
-    Ok(Program {
+    Program {
         wave64,
         vgprs,
         blocks,
         inputs,
         thread_counts: false,
-    })
+    }
 }
+
+pub mod sites;
 
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
@@ -812,6 +830,32 @@ fn effects(
     vgprs: u16,
     m0_max: Option<u8>,
 ) -> Result<Option<Effects>, ShaderError> {
+    effects_with(inst, fields, name, lanes, vgprs, m0_max, true)
+}
+
+/// The VGPRs `inst` reads as operands: its reads without the old values of the VGPRs it writes
+/// (what lanes outside EXEC keep). `None` where the instruction is not one the IR keeps.
+fn operand_vgprs(inst: &Inst, wave64: bool) -> Option<Vec<u8>> {
+    let lanes = 1 + u8::from(wave64);
+    let (reads, _) = effects_with(&inst.machine, &inst.fields, inst.name(), lanes, 256, None, false).ok()??;
+    let vector = |reg| match reg {
+        Reg::V(v) => Some(v),
+        _ => None,
+    };
+    Some(reads.into_iter().filter_map(vector).collect())
+}
+
+/// [`effects`], with the old values of the VGPRs a vector instruction writes among its reads only
+/// where `old` asks for them.
+fn effects_with(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    m0_max: Option<u8>,
+    old: bool,
+) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
     }
@@ -1074,7 +1118,7 @@ fn effects(
     if vector {
         r.extend(mask(EXEC));
         // Lanes disabled in EXEC keep the old value.
-        r.extend(w.iter().filter(|w| matches!(w, Reg::V(_))));
+        r.extend(w.iter().filter(|w| old && matches!(w, Reg::V(_))));
     }
     let mut seen: RegSet = [0; REGS.div_ceil(64)];
     r.retain(|&reg| {

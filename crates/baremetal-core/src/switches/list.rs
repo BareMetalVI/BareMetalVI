@@ -366,6 +366,9 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
+    RAY_QUERIES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Compute programs whose every ray walk is recognised trace the Metal structures; others keep the software walk",
+        requires METAL_RT;
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -590,6 +593,8 @@ super::switches! {
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
+    METAL_RT: Bool = "off", Metal, Experimental, OnlyOne,
+        "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

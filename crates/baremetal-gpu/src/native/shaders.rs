@@ -75,6 +75,7 @@ pub fn options() -> Options {
         bvh_no_hit: !builder_runs(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
         bvh_branch: bvh_branch(),
+        ray_queries: baremetal_core::switches::RAY_QUERIES.on() && baremetal_core::switches::METAL_RT.on(),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
@@ -261,6 +262,12 @@ fn translate_cached_on_miss(
     if o.bvh_branch > 0 && shader.as_ref().is_ok_and(|s| s.stage == baremetal_shader::HwStage::Cs) {
         note_node_tests(container, o.bvh_branch);
     }
+    if o.ray_queries {
+        let why = baremetal_shader::emit::queries::last();
+        if let Ok(s) = &shader {
+            note_ray_queries(container, s, why);
+        }
+    }
     shader
 }
 
@@ -286,6 +293,33 @@ fn note_node_tests(container: &[u8], mode: u8) {
         let program = &blake3::hash(container).to_hex()[..8];
         tracing::info!(program, node_tests, mode, programs, "bvh branch: a ray program");
     }
+}
+
+/// Counts the ray programs `BAREMETAL_RAY_QUERIES` gave host ray queries and those that keep the
+/// software walk, and says which and why, translated now or taken from the cache.
+fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<usize, String>>) {
+    use baremetal_shader::emit::queries;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    if shader.stage != baremetal_shader::HwStage::Cs {
+        return;
+    }
+    let taken = shader.root_srvs.iter().any(|&s| (queries::SLOT_STRUCTURE..queries::SLOT_STRUCTURE + queries::STRUCTURES).contains(&s));
+    let node_tests = node_tests(container);
+    if node_tests == 0 {
+        return;
+    }
+    let count = if taken { &TAKEN } else { &KEPT };
+    count.fetch_add(1, Relaxed);
+    let why = match why {
+        Some(Err(why)) => why,
+        Some(Ok(walks)) => format!("{walks} walks"),
+        None => "from the cache".into(),
+    };
+    let (hardware, software) = (TAKEN.load(Relaxed), KEPT.load(Relaxed));
+    let program = &blake3::hash(container).to_hex()[..8];
+    tracing::info!(program, node_tests, taken, hardware, software, why, "ray queries: a ray program");
 }
 
 /// A compute shader's container translated for dispatches of thread counts

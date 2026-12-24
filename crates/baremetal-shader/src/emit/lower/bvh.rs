@@ -94,6 +94,20 @@ impl Lower<'_> {
         else {
             unreachable!()
         };
+        // `Options::ray_queries`: the instruction stands for a whole
+        // walk, taken out of the program: a host ray query.
+        if let Some(plan) = crate::emit::queries::current() {
+            let at = inst.machine.offset;
+            for q in &plan.queries {
+                match &q.query.candidates {
+                    None if q.query.at == at => return self.query(inst, q, b, i),
+                    Some(c) if c.trace == at => return self.query_trace(inst, q, c, b, i),
+                    Some(c) if q.query.at == at => return self.query_step(inst, q, c, b, i),
+                    Some(c) if c.commit == at => return self.query_commit(inst, q, c, b, i),
+                    _ => {}
+                }
+            }
+        }
         if *a16 {
             return Err("a BVH intersection with 16-bit directions");
         }
