@@ -2845,8 +2845,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_index: Default::default(),
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
             used: Default::default(),
+            // Only `batch_tables` reads the set, and it leaves guest descriptors alone.
             typed_pending: RefCell::new(super::list::PendingTyped::new(
-                self.descriptor_batch != descriptor_batch::Mode::Off,
+                self.guest_mode == PrepMode::Off && self.descriptor_batch != descriptor_batch::Mode::Off,
             )),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
