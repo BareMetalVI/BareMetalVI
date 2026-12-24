@@ -116,20 +116,25 @@ fn a_join_of_a_flattened_skip_runs_where_the_skip_ran() {
             body.extend([
                 below(20),
                 0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
-                0xBF88_0001, // s_cbranch_execz +1
+                0xBF88_0006, // s_cbranch_execz +6
                 0x4A04_0483, // v_add_nc_u32 v2, 3, v2
+                below(9),
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+                0xBF88_0001, // s_cbranch_execz +1
+                0x4A04_0500, // v_add_nc_u32 v2, v0, v2
+                0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
                 0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
             ]);
         }
         body.push(0x4A04_0409); // v_add_nc_u32 v2, s9, v2
         body
     };
-    assert_eq!(compare("a row of skips", &body(4)), 4);
+    assert_eq!(compare("a row of skips", &body(4)), 8);
     let ors = |skips| {
         let options = Options { lone_skips: true, ..Options::default() };
         lower_body_options(&body(skips), 128, 0, options).unwrap().values.unwrap().bit_ors()
     };
-    assert_eq!(ors(8) - ors(4), 4, "one for each s_or_b64");
+    assert_eq!(ors(8) - ors(4), 8, "one for each s_or_b64");
 }
 
 #[test]
