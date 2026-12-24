@@ -39,6 +39,7 @@ fn main() {
     options.bvh_no_hit = !baremetal_core::switches::BVH_BUILDER.on();
     options.bvh_branch = baremetal_core::switches::BVH_BRANCH.var().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     options.ray_queries = baremetal_core::switches::RAY_QUERIES.var().is_ok_and(|v| v != "0").then(Default::default);
+    options.ray_count = baremetal_core::switches::RAY_COUNT.is_set().then_some(0);
     options.particle_local_waves = baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on();
     options.shadow_occlusion = baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on();
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();

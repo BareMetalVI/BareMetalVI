@@ -9,8 +9,8 @@ use crate::native::{rt, shaders};
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind};
 use baremetal_metal::metal::Metal;
-use baremetal_shader::emit::HostShader;
-use baremetal_shader::emit::queries::Bounds;
+use baremetal_shader::emit::queries::{Bounds, COUNT_WALKS, COUNT_WORDS};
+use baremetal_shader::emit::{ATOMIC_LOCKS_AT, HostShader, Options};
 use baremetal_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 use std::rc::Rc;
 
@@ -172,8 +172,13 @@ fn instance(by: [f32; 3], id: u32, mask: u32) -> [u32; 16] {
     d
 }
 
-/// A device that builds structures, and the walk as a ray query.
-fn query(words: &[u32], vgprs: u16, bounds: Bounds) -> Option<(Title<Metal>, HostShader)> {
+/// The walk as a ray query within `bounds`.
+fn queries(bounds: Bounds) -> Options {
+    Options { ray_queries: Some(bounds), ..shaders::options() }
+}
+
+/// A device that builds structures, and the walk translated with `options`.
+fn query(words: &[u32], vgprs: u16, options: Options) -> Option<(Title<Metal>, HostShader)> {
     let t = title_with(|metal| metal.with_residency_sets(true))?;
     if t.host.backend.structure_header(None).is_none() {
         baremetal_metal::msc::skip_or_fail("no GPU builds structures here");
@@ -189,15 +194,14 @@ fn query(words: &[u32], vgprs: u16, bounds: Bounds) -> Option<(Title<Metal>, Hos
         io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [32, 1, 1] }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let options = baremetal_shader::emit::Options { ray_queries: Some(bounds), ..shaders::options() };
     let cs = try_translate_native(&native, options).expect("emit");
-    assert!(cs.root_srvs.contains(&248), "{:?}", cs.root_srvs);
+    assert_eq!(cs.root_srvs.contains(&248), options.ray_queries.is_some(), "{:?}", cs.root_srvs);
     Some((t, cs))
 }
 
 #[test]
 fn a_walk_as_a_ray_query_finds_the_closest_triangle_of_the_titles_structure() {
-    let Some((mut t, cs)) = query(WALK, 32, Bounds::default()) else { return };
+    let Some((mut t, cs)) = query(WALK, 32, queries(Bounds::default())) else { return };
     let fx = Fixture::new(&t);
     // Crosses y = 0 for x from about 1.9 to 5.1, at z = 5.
     fx.put(VERTICES, &[1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0]);
@@ -244,10 +248,63 @@ fn a_walk_as_a_ray_query_finds_the_closest_triangle_of_the_titles_structure() {
     }
 }
 
+/// `BAREMETAL_RAY_COUNT`'s counters say the same of the title's own walk of a tree in its memory and
+/// of the ray query that takes its place, for one triangle in both.
+#[test]
+fn a_walk_and_its_ray_query_count_the_same_rays_and_hits() {
+    const TREE: usize = OUT + 0x1_0000;
+    let software = Options { bvh_no_hit: false, ray_queries: None, ray_count: Some(1), ..shaders::options() };
+    let hardware = Options { ray_count: Some(1), ..queries(Bounds::default()) };
+    let mut results = Vec::new();
+    for options in [software, hardware] {
+        let Some((mut t, cs)) = query(WALK, 32, options) else { return };
+        let fx = Fixture::new(&t);
+        let triangle = [1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0];
+        fx.put(VERTICES, &triangle);
+        // A box32 root whose one child is the triangle's node, 128 bytes on.
+        let mut tree = [0u32; 48];
+        tree[..4].copy_from_slice(&[128 / 8, u32::MAX, u32::MAX, u32::MAX]);
+        for (word, x) in tree[4..10].iter_mut().zip([1.4f32, -10.0, 4.9, 5.6, 30.0, 5.1]) {
+            *word = x.to_bits();
+        }
+        for (word, x) in tree[32..41].iter_mut().zip(triangle) {
+            *word = x.to_bits();
+        }
+        fx.put(TREE, &tree);
+        let mut geometry = [0u32; 14];
+        (geometry[1], geometry[5], geometry[7], geometry[12]) = (1, 6, 3, 12);
+        [geometry[10], geometry[11]] = halves(VA_A);
+        let instances = [instance([0.0; 3], 1, 0xFF)];
+        let descs = [build(BOTTOM, 1, &geometry, 1), build(TOP, 0, instances.as_flattened(), 1)];
+        let mut list = NativeList::default();
+        list.cmds.push(Cmd::Structures(Rc::new(rt::builds(2, descs.as_ptr() as u64, 80))));
+        super::run(&t.host, &[&list]);
+
+        let records = [0u32; 8 * 4];
+        let start = records.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+        let mut srv = [0u32; 10];
+        srv[1] = 11;
+        [srv[4], srv[5]] = halves(if options.ray_queries.is_some() { TOP } else { VA_A + (TREE - VERTICES) as u64 });
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32 * 2);
+        let [lo, hi] = halves(VA_A + (OUT - VERTICES) as u64);
+        dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, 1);
+        let words = t.host.lock_words().unwrap();
+        let first = ATOMIC_LOCKS_AT as usize / 4 + (COUNT_WALKS * COUNT_WORDS) as usize;
+        // SAFETY: inside the host's lock words, and the GPU is idle.
+        let count = unsafe { std::slice::from_raw_parts(words.ptr().cast::<u32>().add(first), COUNT_WORDS as usize) };
+        assert_eq!(count.iter().sum::<u32>(), 2 * 32, "each ray is counted, and is a hit or a miss");
+        results.push((fx.get(OUT, 64), shaders::RayCount::of(count)));
+    }
+    let want: Vec<u32> = (0..32).flat_map(|x| if (2..=5).contains(&x) { [5.0f32.to_bits(), 1] } else { [0x7149_F2CA, 0] }).collect();
+    let count = || shaders::RayCount { rays: 32, hits: 4, share: 0.125, mean: 5.5, at: [5.5; 3] };
+    assert_eq!(results, [(want.clone(), count()), (want, count())]);
+}
+
 /// What [`RULED`]'s rays meet of two triangles, all opaque and none: a back face at 5 and a front
 /// face at 8; `None`, nothing.
 fn ruled(bounds: Bounds, hits: [Option<(f32, u32)>; 2]) {
-    let Some((mut t, cs)) = query(RULED, 40, bounds) else { return };
+    let Some((mut t, cs)) = query(RULED, 40, queries(bounds)) else { return };
     let fx = Fixture::new(&t);
     // Counterclockwise from the rays' origin (a back face) at z = 5, clockwise (a front face) at 8.
     fx.put(VERTICES, &[1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0]);

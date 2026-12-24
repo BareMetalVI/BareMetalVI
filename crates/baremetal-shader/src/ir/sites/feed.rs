@@ -128,7 +128,7 @@ fn scalar(o: Option<&Operand>) -> Option<u8> {
 }
 
 /// `s_mov exec, s<y>`: y.
-fn puts_exec_back(inst: &Inst) -> Option<u8> {
+pub(super) fn puts_exec_back(inst: &Inst) -> Option<u8> {
     let Fields::Sop { dst, src, .. } = &inst.fields else { return None };
     (matches!(inst.name(), "s_mov_b32" | "s_mov_b64") && scalar(dst.as_ref()) == Some(EXEC))
         .then(|| scalar(src.first()))

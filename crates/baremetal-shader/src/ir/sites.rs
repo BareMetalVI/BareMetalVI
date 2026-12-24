@@ -40,7 +40,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::{Program, Reg, Value};
 
+mod count;
 mod feed;
+pub use count::{BEFORE, BEGAN, Count, counted};
 pub use feed::{Candidates, Fed, Mask, SCRATCH, fed, feed};
 use crate::gfx10::{Fields, Operand};
 

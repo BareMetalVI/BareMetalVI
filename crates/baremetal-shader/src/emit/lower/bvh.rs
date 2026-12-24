@@ -98,6 +98,14 @@ impl Lower<'_> {
         // walk, taken out of the program: a host ray query.
         if let Some(plan) = crate::emit::queries::current() {
             let at = inst.machine.offset;
+            for &(count, word) in &plan.counts {
+                if count.before == at {
+                    return self.count_before(inst, count, b, i);
+                }
+                if count.after == at {
+                    return self.count_after(inst, count, word);
+                }
+            }
             for q in &plan.queries {
                 match &q.query.candidates {
                     None if q.query.at == at => return self.query(inst, q, b, i),

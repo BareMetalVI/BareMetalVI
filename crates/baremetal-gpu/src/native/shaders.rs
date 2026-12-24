@@ -47,7 +47,7 @@ fn builder_fenced() -> bool {
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
     #[cfg(target_os = "macos")]
-    return fenced_builder(builder_fenced(), container, ray_options(container, o));
+    return fenced_builder(builder_fenced(), container, ray_counted(container, ray_options(container, o)));
     #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
@@ -126,6 +126,90 @@ fn ray_options(container: &[u8], o: Options) -> Options {
     }
     let hash = blake3::hash(container).to_hex();
     Options { ray_queries: o.ray_queries.filter(|_| named.iter().any(|h| hash.starts_with(h.as_str()))), ..o }
+}
+
+/// The programs whose walks `BAREMETAL_RAY_COUNT` counts, by the start of their hashes; each one's
+/// place in the list is its number (`Options::ray_count`).
+fn counted_programs() -> &'static [String] {
+    static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| {
+        let mut named = baremetal_core::switches::RAY_COUNT.var().ok().and_then(|v| named_programs(&v)).unwrap_or_default();
+        named.truncate(baremetal_shader::emit::queries::COUNT_PROGRAMS as usize);
+        named
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ray_counted(container: &[u8], o: Options) -> Options {
+    let named = counted_programs();
+    if named.is_empty() {
+        return o;
+    }
+    let hash = blake3::hash(container).to_hex();
+    Options { ray_count: named.iter().position(|h| hash.starts_with(h.as_str())).map(|n| n as u8), ..o }
+}
+
+/// Every 5 s, what the walks `BAREMETAL_RAY_COUNT` counts met since the last time, from the counters
+/// at `words` (`baremetal_shader`'s `queries::COUNT_WORDS`), which the GPU goes on adding to.
+pub(super) fn note_ray_counts(words: *const u32) {
+    use baremetal_shader::emit::queries::{COUNT_WALKS, COUNT_WORDS};
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<(Instant, Vec<u32>)>> = std::sync::Mutex::new(None);
+    let named = counted_programs();
+    if named.is_empty() {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    let n = named.len() * (COUNT_WALKS * COUNT_WORDS) as usize;
+    let (at, before) = last.get_or_insert_with(|| (Instant::now(), vec![0; n]));
+    if at.elapsed() < Duration::from_secs(5) {
+        return;
+    }
+    *at = Instant::now();
+    // SAFETY: the lock words hold `COUNT_PROGRAMS` programs' counters, and `named` is no longer.
+    let now: Vec<u32> = (0..n).map(|k| unsafe { words.add(k).read_volatile() }).collect();
+    let since: Vec<u32> = now.iter().zip(before.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+    *before = now;
+    for (k, walk) in since.chunks(COUNT_WORDS as usize).enumerate().filter(|(_, w)| w[0] > 0) {
+        let (program, walk_no) = (&named[k / COUNT_WALKS as usize], k % COUNT_WALKS as usize);
+        let c = RayCount::of(walk);
+        tracing::info!(program, walk = walk_no, rays = c.rays, hits = c.hits, share = c.share, mean = c.mean, p10 = c.at[0], p50 = c.at[1], p90 = c.at[2], "ray count");
+    }
+}
+
+/// What one walk's counters say: the hits, their share of the rays, and their distance (each
+/// counter's is the middle of what it covers): the mean and the 10th, 50th and 90th percentiles.
+#[derive(Debug, PartialEq)]
+pub(super) struct RayCount {
+    pub rays: u32,
+    pub hits: u64,
+    pub share: f64,
+    pub mean: f64,
+    pub at: [f64; 3],
+}
+
+impl RayCount {
+    pub(super) fn of(words: &[u32]) -> RayCount {
+        use baremetal_shader::emit::queries::{COUNT_DISTANCES, COUNT_SMALLEST};
+        let distance = |k: usize| {
+            let edge = |k: usize| f64::from(f32::from_bits((COUNT_SMALLEST + k as u32) << 21));
+            (edge(k) + edge(k + 1)) / 2.0
+        };
+        // (Past the largest finite t there is nothing.)
+        let bins: Vec<(f64, u64)> = words[COUNT_DISTANCES as usize..]
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(k, &n)| (distance(k), u64::from(n)))
+            .collect();
+        let hits: u64 = bins.iter().map(|b| b.1).sum();
+        let mean = bins.iter().map(|b| b.0 * b.1 as f64).sum::<f64>() / hits.max(1) as f64;
+        let at = [10, 50, 90].map(|p| {
+            let mut left = (hits * p).div_ceil(100);
+            bins.iter().find(|b| { let here = left <= b.1; left = left.saturating_sub(b.1); here }).map_or(0.0, |b| b.0)
+        });
+        RayCount { rays: words[0], hits, share: hits as f64 / f64::from(words[0].max(1)), mean, at }
+    }
 }
 
 /// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units.
@@ -444,8 +528,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
-    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
-    if shader.view_marks && !options().atomic_locks {
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on,
+    // or in compute its ray counters (`Options::ray_count`), which are there too.
+    if shader.view_marks && !options().atomic_locks && shader.stage != baremetal_shader::HwStage::Cs {
         return Some("needs write marks");
     }
     None

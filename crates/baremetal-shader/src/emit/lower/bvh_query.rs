@@ -9,7 +9,7 @@ use crate::emit::UserData;
 use crate::emit::bitcode::{Attr, Bin, Term, V, pred};
 use crate::emit::queries::{Planned, SLOT_STRUCTURE, Structure, USER_STRUCTURE, pointer};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::sites::{Candidates, Cull, Fed, Field, Mask, Opaque, Role, SCRATCH, TMin, TRIANGLE_ORDER, BOTTOM_FRAME};
+use crate::ir::sites::{BEFORE, BEGAN, Candidates, Count, Cull, Fed, Field, Mask, Opaque, Role, SCRATCH, TMin, TRIANGLE_ORDER, BOTTOM_FRAME};
 use crate::ir::{Inst, Reg};
 
 impl Lower<'_> {
@@ -21,6 +21,61 @@ impl Lower<'_> {
         self.user_reads.insert(index, UserData { index, slot, root, dword });
         self.s.user_data = self.s.user_data.max(index + 1);
         self.s.structure_handle(SLOT_STRUCTURE + k)
+    }
+
+    /// Before a counted walk (`ir::sites::counted`): the lanes that begin it, and what the register a
+    /// hit changes holds.
+    pub(super) fn count_before(&mut self, inst: &Inst, count: Count, b: usize, i: usize) -> Result<(), Why> {
+        let hit = inst.read(count.hit).ok_or("a counted walk's register that is not read")?;
+        let hit = self.i32_of(hit)?;
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let began = match self.guard(b, i)? {
+            Some(g) => self.s.m.select(self.cur, g, one, zero),
+            None => one,
+        };
+        self.write(inst, BEGAN, began, None);
+        self.write(inst, BEFORE, hit, None);
+        Ok(())
+    }
+
+    /// After it: one more ray, and one more miss or hit at its distance, in the counters from `word`.
+    pub(super) fn count_after(&mut self, inst: &Inst, count: Count, word: u32) -> Result<(), Why> {
+        let mut read = |reg: Reg| -> Result<V, Why> {
+            let v = inst.read(reg).ok_or("a counted walk's register that is not read")?;
+            self.i32_of(v)
+        };
+        let (began, before, now) = (read(BEGAN)?, read(BEFORE)?, read(count.hit)?);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (zero, one) = (k(self, 0), k(self, 1));
+        let ran = self.s.m.cmp(self.cur, pred::NE, began, zero);
+        let locks = self.s.view_writes_handle();
+        let at = self.begin_guarded(Some(ran));
+        let c = self.cur;
+        let first = k(self, crate::emit::queries::COUNT_DISTANCES);
+        let mut bin = first;
+        if count.is_t {
+            // The exponent and two bits of the fraction; a t that is not above 0 is the smallest.
+            let (shift, smallest) = (k(self, 21), k(self, crate::emit::queries::COUNT_SMALLEST));
+            let last = k(self, crate::emit::queries::COUNT_WORDS - 1);
+            let bits = self.s.m.bin(c, Bin::LShr, now, shift);
+            let above = self.s.m.cmp(c, pred::IUGT, bits, smallest);
+            let bits = self.s.m.select(c, above, bits, smallest);
+            let bits = self.s.m.bin(c, Bin::Sub, bits, smallest);
+            let bits = self.s.m.bin(c, Bin::Add, bits, first);
+            let fits = self.s.m.cmp(c, pred::IULT, bits, last);
+            bin = self.s.m.select(c, fits, bits, last);
+        }
+        let hit = self.s.m.cmp(c, pred::NE, now, before);
+        let bin = self.s.m.select(c, hit, bin, one);
+        let (two, base) = (k(self, 2), k(self, crate::emit::ATOMIC_LOCKS_AT + 4 * word));
+        let bin = self.s.m.bin(c, Bin::Shl, bin, two);
+        let bin = self.s.m.bin(c, Bin::Add, bin, base);
+        let (i32t, undef) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        for word in [base, bin] {
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[locks, zero, word, undef, undef, one]);
+        }
+        self.end_guarded(at, &[]);
+        Ok(())
     }
 
     /// A walk as a host ray query (`emit::queries`; `ir::sites::substitute`

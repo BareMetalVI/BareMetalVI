@@ -366,6 +366,8 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
+    RAY_COUNT: List = "unset", Gpu, Diagnostic, Value,
+        "Logs rays, misses and hit distances of the named programs' ray walks, the title's own or ray queries";
     RAY_QUERIES: List = "0", Gpu, Experimental, Value,
         "Ray programs whose walks are recognised trace the Metal structures: 1 all, or a list of program hash prefixes",
         requires METAL_RT;

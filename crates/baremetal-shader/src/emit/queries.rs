@@ -18,11 +18,12 @@
 //!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), `crates/winmac-shader/src/emit/queries.rs`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{HostShader, MeshFit, Options, SamplerRetryHints, emit_fast, retry_dead_lanes_with};
-use crate::ir::sites::{Query, fed, feed, sites, substitute};
+use crate::ir::sites::{Count, Query, counted, fed, feed, sites, substitute};
 use crate::native::{HwStage, NativeProgram};
 use crate::{Container, RootType, io, resource, structure};
 
@@ -76,7 +77,20 @@ pub(crate) fn pointer(id: u32) -> u32 {
     1 + 8 * id
 }
 
+/// Counters a program has for each of its walks in the lock words ([`super::ATOMIC_LOCKS_AT`], which
+/// no program on this host takes): the rays, the rays that met nothing, then the hits by distance.
+pub const COUNT_WORDS: u32 = 256;
+/// The walks counted of a program, and the programs.
+pub const COUNT_WALKS: u32 = 8;
+pub const COUNT_PROGRAMS: u32 = super::ATOMIC_LOCKS / (COUNT_WALKS * COUNT_WORDS);
+/// The first word of the distances; four to an octave, from 2^-10.
+pub const COUNT_DISTANCES: u32 = 2;
+pub const COUNT_SMALLEST: u32 = (127 - 10) << 2;
+
+#[derive(Default)]
 pub(crate) struct Plan {
+    /// The marks of counted walks (`Options::ray_count`), each with the first of its counters.
+    pub counts: Vec<(Count, u32)>,
     pub queries: Vec<Planned>,
     /// Code offsets of the loads of a structure's root pointer.
     pub roots: Vec<usize>,
@@ -243,7 +257,22 @@ pub(super) fn form(c: &Container, native: &NativeProgram, p: &crate::ir::Program
     if native.stage != HwStage::Cs || sites(p).is_empty() {
         return None;
     }
-    let made = traced(c, native, p, options);
+    let (p, counts) = match options.ray_count.map(|program| (program, counted(p))) {
+        Some((program, Ok((p, counts)))) => {
+            let at = |k: usize| COUNT_WORDS * (COUNT_WALKS * u32::from(program) + (k as u32).min(COUNT_WALKS - 1));
+            (Cow::Owned(p), counts.into_iter().enumerate().map(|(k, c)| (c, at(k))).collect())
+        }
+        // Not counted: its counters stay 0.
+        _ => (Cow::Borrowed(p), Vec::new()),
+    };
+    if options.ray_queries.is_none() {
+        return software(c, native, &p, counts, options);
+    }
+    let made = traced(c, native, &p, counts.clone(), options);
+    if made.is_err() && !counts.is_empty() {
+        LAST.with(|l| *l.borrow_mut() = made.as_ref().err().map(|e| Err(e.clone())));
+        return software(c, native, &p, counts, options);
+    }
     LAST.with(|l| *l.borrow_mut() = Some(made.as_ref().map(|m| m.1).map_err(Clone::clone)));
     made.ok().map(|m| m.0)
 }
@@ -257,7 +286,21 @@ impl Drop for Cleared {
     }
 }
 
-fn traced(c: &Container, native: &NativeProgram, p: &crate::ir::Program, options: Options) -> Result<(HostShader, usize), String> {
+/// The program with its own walks, counted.
+fn software(c: &Container, native: &NativeProgram, p: &crate::ir::Program, counts: Vec<(Count, u32)>, options: Options) -> Option<HostShader> {
+    if counts.is_empty() {
+        return None;
+    }
+    let st = structure::structure(p).ok()?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+    let io = io::raise(p, native).ok()?;
+    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { counts, ..Plan::default() })));
+    let _cleared = Cleared;
+    let options = Options { ray_queries: None, ray_count: None, ..options };
+    super::emit_kept(c, native, p, &st, &io, &res, options, None, MeshFit::default()).ok()
+}
+
+fn traced(c: &Container, native: &NativeProgram, p: &crate::ir::Program, counts: Vec<(Count, u32)>, options: Options) -> Result<(HostShader, usize), String> {
     let (p, queries) = take_all(p)?;
     let walks = queries.len();
     let st = structure::structure(&p).map_err(|e| format!("not structured: {e}"))?;
@@ -314,7 +357,7 @@ fn traced(c: &Container, native: &NativeProgram, p: &crate::ir::Program, options
     }
     // Lockstep's forms are left out: they run a console wave's halves in one host lane, and a
     // query's handle is one lane's.
-    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, roots, pointers })));
+    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { counts, queries: planned, roots, pointers })));
     let _cleared = Cleared;
     let made = retry_dead_lanes_with(SamplerRetryHints::of(&p), options.sampler_words, &mut || {
         emit_fast(c, native, &p, &st, &io, &res, options, None, MeshFit::default())

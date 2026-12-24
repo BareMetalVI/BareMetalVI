@@ -350,6 +350,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         shadow_occlusion: false,
         bvh_branch: 0,
         ray_queries: None,
+        ray_count: None,
         particle_local_waves: false,
         // Multi-wave lowerings are for a 32-lane host only.
         no_if_convert: false,
