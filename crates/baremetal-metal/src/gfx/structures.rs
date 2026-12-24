@@ -18,6 +18,8 @@
 mod census;
 #[path = "structures_kernels.rs"]
 mod kernels;
+#[path = "structures_refit.rs"]
+mod refit;
 
 use super::*;
 use baremetal_backend::structures::{
@@ -176,6 +178,8 @@ struct Built {
     used: Cell<u64>,
     /// Its call's [`Prepared::lost`].
     lost: Arc<AtomicBool>,
+    /// A bottom level's, while the census runs.
+    tree: RefCell<Option<refit::Tree>>,
 }
 
 impl Built {
@@ -236,6 +240,8 @@ pub(crate) struct Structures {
     counts: Counts,
     said: std::time::Instant,
     census: Option<census::Census>,
+    /// With the census, which counts what refits would do.
+    reports: Option<(Arc<refit::Spare>, refit::Counts)>,
 }
 
 struct Decode {
@@ -265,12 +271,16 @@ struct Prepared {
     /// command buffer the GPU failed.
     lost: Arc<AtomicBool>,
     encoded: Cell<bool>,
+    /// The buffer its decodes report to, and where it goes once they have run.
+    told: Option<(RawBuffer, Arc<refit::Spare>)>,
+    report: refit::Report,
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
         if !self.encoded.get() {
             self.lost.store(true, Relaxed);
+            let _ = self.report.set(Box::default());
         }
     }
 }
@@ -403,12 +413,17 @@ fn write_header(side: &RawBuffer, top: &Object, instances: usize) {
     write(side, COUNT_AT, instances as u32);
 }
 
-fn kernels(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Vec<State>, String> {
+fn kernels(dev: &ProtocolObject<dyn MTLDevice>, report: bool) -> Result<Vec<State>, String> {
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
     options.setFastMathEnabled(false);
+    let source = if report {
+        format!("#define REPORT 1\n{}", kernels::SOURCE)
+    } else {
+        kernels::SOURCE.into()
+    };
     let library = dev
-        .newLibraryWithSource_options_error(&NSString::from_str(kernels::SOURCE), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
         .map_err(|e| e.localizedDescription().to_string())?;
     KERNELS
         .iter()
@@ -519,13 +534,16 @@ impl Structures {
             top: Some((side, Vec::new())),
             used: Cell::new(0),
             lost: Arc::default(),
+            tree: RefCell::default(),
         });
+        let census = census::Census::new();
+        let reports = census.is_some().then(Default::default);
         Ok(Structures {
             map: FastMap::default(),
             stand_in,
             zeros,
             empty,
-            kernels: kernels(dev)?,
+            kernels: kernels(dev, reports.is_some())?,
             set,
             changed: false,
             queues: Vec::new(),
@@ -539,7 +557,8 @@ impl Structures {
             calls: 0,
             counts: Counts::default(),
             said: std::time::Instant::now(),
-            census: census::Census::new(),
+            census,
+            reports,
         })
     }
 
@@ -873,6 +892,7 @@ impl Structures {
                     top: Some((side, named)),
                     used,
                     lost,
+                    tree: RefCell::default(),
                 }));
             }
             Level::Bottom(geometries) => geometries,
@@ -884,6 +904,19 @@ impl Structures {
         if job.flags & ALLOW_UPDATE != 0 || self.map.contains_key(&job.dest) {
             usage |= MTLAccelerationStructureUsage::PreferFastBuild;
         }
+        let standing = self
+            .map
+            .get(&job.dest)
+            .filter(|b| Rc::strong_count(b) == 1 && b.whole());
+        let mut tree = self.reports.as_mut().map(|(_, counts)| {
+            refit::next(
+                job,
+                geometries,
+                standing.and_then(|b| b.tree.take()),
+                counts,
+            )
+        });
+        let passes = prepared.decodes.len();
         let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
         let transforms = if moved > 0 {
             Some(self.side(dev, moved * 48)?)
@@ -910,11 +943,15 @@ impl Structures {
         } else {
             self.stand_in.clone()
         };
+        if let Some((tree, refit)) = &mut tree {
+            tree.wait_for(&prepared.report, passes..prepared.decodes.len(), *refit);
+        }
         Ok(Rc::new(Built {
             object,
             top: None,
             used,
             lost,
+            tree: RefCell::new(tree.map(|(tree, _)| tree)),
         }))
     }
 
@@ -977,6 +1014,12 @@ impl Structures {
                     self.put(job.dest, built.ok());
                 }
             }
+        }
+        if let Some((spare, _)) = &self.reports
+            && !prepared.decodes.is_empty()
+        {
+            let told = spare.take(dev, prepared.decodes.len());
+            prepared.told = told.ok().map(|b| (b, spare.clone()));
         }
         if !prepared.stages.is_empty() {
             prepared.scratch = self.work(dev, stage.most.max(1)).ok();
@@ -1088,6 +1131,9 @@ impl Structures {
             "metal rt: {:?}",
             self.counts
         );
+        if let Some((_, counts)) = &self.reports {
+            tracing::info!("metal rt refit: {counts}");
+        }
         if let Some(census) = &mut self.census {
             census.say();
         }
@@ -1210,7 +1256,10 @@ impl Metal {
             );
             order.wait_compute(&e);
             let s = structures.borrow();
-            for d in &p.decodes {
+            if s.reports.is_some() != p.told.is_some() {
+                return Err("no buffer for the decodes' report".into());
+            }
+            for (i, d) in p.decodes.iter().enumerate() {
                 e.setComputePipelineState(&s.kernels[d.kernel as usize]);
                 let count = d.args[0] as usize;
                 let threads = if matches!(d.kernel, Kernel::PackedIndices | Kernel::Indices16) {
@@ -1228,6 +1277,9 @@ impl Metal {
                         size_of_val(&d.args),
                         2,
                     );
+                    if let Some((told, _)) = &p.told {
+                        e.setBuffer_offset_atIndex(Some(told), 8 * i, 3);
+                    }
                 }
                 let size = |width| MTLSize {
                     width,
@@ -1271,11 +1323,15 @@ impl Metal {
             e.end();
         }
         let lost = p.lost.clone();
+        let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
         let landed =
             block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // SAFETY: Metal passes the command buffer that ended.
                 if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
                     lost.store(true, Relaxed);
+                    let _ = report.set(Box::default());
+                } else if let Some((told, spare)) = &told {
+                    spare.land(told, passes, &report);
                 }
             });
         // SAFETY: the block is retained by Metal until it has run.

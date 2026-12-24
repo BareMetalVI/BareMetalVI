@@ -35,12 +35,29 @@ static void pair(device uint *out, uint p, uint3 x, uint3 y) {
     out[3u * p + 2u] = y.y | (y.z << 16);
 }
 
-static void position(device uint *out, uint v, float3 p) {
+// `REPORT` (`structures_refit.rs`): every pass adds up its indices and counts the positions it drops.
+#if REPORT
+#define REPORT_ARG , device atomic_uint *report [[buffer(3)]]
+#define TELL(at, n) do { uint all = simd_sum(n); if (simd_is_first() && all != 0u) atomic_fetch_add_explicit(&report[at], all, memory_order_relaxed); } while (0)
+static uint mixed(uint t, uint3 i) {
+    uint h = (t * 0x9E3779B9u ^ i.x) * 0x85EBCA6Bu;
+    h = ((h ^ h >> 15) ^ i.y) * 0xC2B2AE35u;
+    h = ((h ^ h >> 13) ^ i.z) * 0x27D4EB2Fu;
+    return h ^ h >> 16;
+}
+#else
+#define REPORT_ARG
+#define TELL(at, n) (void)(n)
+static uint mixed(uint, uint3) { return 0u; }
+#endif
+
+static uint position(device uint *out, uint v, float3 p) {
     bool good = all(isfinite(p)) && all(abs(p) <= FAR);
     uint3 bits = good ? as_type<uint3>(p) : uint3(0x7FC00000u);
     out[3u * v] = bits.x;
     out[3u * v + 1u] = bits.y;
     out[3u * v + 2u] = bits.z;
+    return good ? 0u : 1u;
 }
 
 // Packed indices: a 12-byte header (dword 0 bits 16:0 the block records, dword 1 the triangle
@@ -61,8 +78,10 @@ static uint3 packed_triangle(const device uint *src, constant Args &a, uint t) {
 }
 
 kernel void rt_packed_indices(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],
-                              constant Args &a [[buffer(2)]], uint p [[thread_position_in_grid]]) {
-    pair(out, p, packed_triangle(src, a, 2u * p), packed_triangle(src, a, 2u * p + 1u));
+                              constant Args &a [[buffer(2)]] REPORT_ARG, uint p [[thread_position_in_grid]]) {
+    uint3 x = packed_triangle(src, a, 2u * p), y = packed_triangle(src, a, 2u * p + 1u);
+    pair(out, p, x, y);
+    TELL(0, mixed(2u * p, x) + mixed(2u * p + 1u, y));
 }
 
 static uint3 short_triangle(const device uint *src, constant Args &a, uint t) {
@@ -71,33 +90,37 @@ static uint3 short_triangle(const device uint *src, constant Args &a, uint t) {
 }
 
 kernel void rt_indices16(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],
-                         constant Args &a [[buffer(2)]], uint p [[thread_position_in_grid]]) {
-    pair(out, p, short_triangle(src, a, 2u * p), short_triangle(src, a, 2u * p + 1u));
+                         constant Args &a [[buffer(2)]] REPORT_ARG, uint p [[thread_position_in_grid]]) {
+    uint3 x = short_triangle(src, a, 2u * p), y = short_triangle(src, a, 2u * p + 1u);
+    pair(out, p, x, y);
+    TELL(0, mixed(2u * p, x) + mixed(2u * p + 1u, y));
 }
 
 kernel void rt_indices32(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],
-                         constant Args &a [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+                         constant Args &a [[buffer(2)]] REPORT_ARG, uint t [[thread_position_in_grid]]) {
     uint3 i = inside(a, uint3(word(src, a, 12u * t), word(src, a, 12u * t + 4u), word(src, a, 12u * t + 8u)));
     out[3u * t] = i.x;
     out[3u * t + 1u] = i.y;
     out[3u * t + 2u] = i.z;
+    TELL(0, mixed(t, i));
 }
 
 // Quantised positions: a 32-byte header (offset, mode, scale), then two dwords a vertex holding
 // 24, 24 and 16 bits; the mode orders the axes.
 kernel void rt_quantised(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],
-                         constant Args &a [[buffer(2)]], uint v [[thread_position_in_grid]]) {
+                         constant Args &a [[buffer(2)]] REPORT_ARG, uint v [[thread_position_in_grid]]) {
     float3 offset = as_type<float3>(uint3(word(src, a, 0u), word(src, a, 4u), word(src, a, 8u)));
     uint mode = word(src, a, 12u);
     float3 scale = as_type<float3>(uint3(word(src, a, 16u), word(src, a, 20u), word(src, a, 24u)));
     uint d0 = word(src, a, 32u + a.arg * v), d1 = word(src, a, 36u + a.arg * v);
     float3 q = float3(uint3(d0 >> 8, ((d1 & 0xFFFFu) << 8) | (d0 & 0xFFu), d1 >> 16));
     float3 p = q * scale + offset;
-    position(out, v, mode == 0u ? p.zyx : (mode == 1u ? p.yzx : p));
+    TELL(1, position(out, v, mode == 0u ? p.zyx : (mode == 1u ? p.yzx : p)));
 }
 
 kernel void rt_float3(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],
-                      constant Args &a [[buffer(2)]], uint v [[thread_position_in_grid]]) {
-    position(out, v, as_type<float3>(uint3(word(src, a, a.arg * v), word(src, a, a.arg * v + 4u), word(src, a, a.arg * v + 8u))));
+                      constant Args &a [[buffer(2)]] REPORT_ARG, uint v [[thread_position_in_grid]]) {
+    float3 p = as_type<float3>(uint3(word(src, a, a.arg * v), word(src, a, a.arg * v + 4u), word(src, a, a.arg * v + 8u)));
+    TELL(1, position(out, v, p));
 }
 "#;
