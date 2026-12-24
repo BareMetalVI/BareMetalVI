@@ -816,6 +816,9 @@ impl Structures {
             let good = near && invertible(&transform);
             self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
             self.counts.bad_transforms += u64::from(!good);
+            if let (false, Some(census)) = (good, &mut self.census) {
+                census.left_out(&transform, bottom.is_some() && d[12] >> 24 != 0);
+            }
             let record = match bottom {
                 Some((id, _)) if good && d[12] >> 24 != 0 => Record {
                     transform: transform.map(f32::to_bits),

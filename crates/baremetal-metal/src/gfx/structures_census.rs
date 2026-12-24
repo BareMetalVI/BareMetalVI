@@ -36,6 +36,28 @@ struct Period {
     sizes: BTreeMap<u32, u64>,
     /// Geometries and triangles by index and vertex format (DXGI).
     formats: BTreeMap<(u32, u32), (u64, u64)>,
+    /// Instances left out for their transform, by why, and whether a ray could otherwise meet them
+    /// (a mask, and a bottom level that stands).
+    left_out: BTreeMap<(&'static str, bool), u64>,
+    /// The last one of those that the title's own builder leaves within a ray's reach.
+    lost: Option<[f32; 12]>,
+}
+
+/// Why an instance with this transform is left out. The title's builder keeps a leaf for each, but
+/// inverts a determinant of 0 to all zeros and a non-finite one to NaN, which no ray meets: only
+/// "far" and "small" are cut by our bounds alone.
+fn why(t: &[f32; 12]) -> &'static str {
+    let [a, b, c, d, e, f, g, h, i] = linear(t);
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !t.iter().all(|v| v.is_finite()) {
+        "not finite"
+    } else if det == 0.0 {
+        "flat"
+    } else if !in_bounds(t) {
+        "far"
+    } else {
+        "small"
+    }
 }
 
 fn mix(hash: u64, word: u64) -> u64 {
@@ -116,6 +138,14 @@ impl Census {
         }
     }
 
+    pub(super) fn left_out(&mut self, transform: &[f32; 12], met: bool) {
+        let why = why(transform);
+        *self.now.left_out.entry((why, met)).or_default() += 1;
+        if met && matches!(why, "far" | "small") {
+            self.now.lost = Some(*transform);
+        }
+    }
+
     pub(super) fn say(&mut self) {
         tracing::info!(
             places = self.last.len(),
@@ -128,6 +158,24 @@ impl Census {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_instance_left_out_is_told_by_why() {
+        let scaled = |s: f32, x: f32| [s, 0.0, 0.0, x, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0];
+        let mut census = Census::default();
+        for (transform, says) in [
+            (scaled(0.0, 5.0), "flat"),
+            (scaled(1.0, f32::NAN), "not finite"),
+            (scaled(1.0, 2.0 * FAR), "far"),
+            (scaled(1e-6, 5.0), "small"),
+        ] {
+            assert!(!(in_bounds(&transform) && invertible(&transform)));
+            assert_eq!(why(&transform), says);
+            census.left_out(&transform, says != "small");
+        }
+        assert_eq!(census.now.left_out[&("small", false)], 1);
+        assert_eq!(census.now.lost, Some(scaled(1.0, 2.0 * FAR)));
+    }
 
     #[test]
     fn a_build_from_the_same_bytes_is_told_from_one_of_new_ones() {
