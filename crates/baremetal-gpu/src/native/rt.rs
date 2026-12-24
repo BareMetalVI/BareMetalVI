@@ -13,10 +13,11 @@ use super::list::{Cmd, Root};
 use crate::object::This;
 use baremetal_backend::resources::HeapKind;
 use baremetal_backend::structures::{Geometry, Job, Level, QUANTISED_HEADER, Refusal, StructureOp};
-use baremetal_metal::frame_time::{Metric, Timer};
+use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::gfx::structures as metal;
 use baremetal_shader::RootType;
 use baremetal_shader::emit::UserData;
+use std::rc::Rc;
 
 /// Whether `BAREMETAL_METAL_RT` is on.
 pub fn on() -> bool {
@@ -180,32 +181,54 @@ pub(super) fn builds(count: u32, descs: u64, step: u64) -> Vec<StructureOp> {
     ops
 }
 
-fn record(list: u64, ops: Vec<StructureOp>) {
-    if !ops.is_empty() {
-        super::glue::with_list(list as This, |_, l| {
-            l.list.cmds.push(Cmd::Structures(ops.into()))
-        });
+/// Where in `cmds` the last call's structures stand, if nothing but barriers follows them.
+fn last_structures<B: DescriptorBackend>(cmds: &[Cmd<B>]) -> Option<usize> {
+    let at = cmds
+        .iter()
+        .rposition(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))?;
+    matches!(cmds[at], Cmd::Structures(_)).then_some(at)
+}
+
+/// Ahead of one of the builder's own calls on `list`: the call its structures can join. What is
+/// recorded between the two is then barriers and this call's own dispatches, and none of it writes
+/// what the call reads, so both are built in the first one's place, in fewer encoders.
+pub fn last_call(list: u64) -> Option<usize> {
+    super::glue::with_list(list as This, |_, l| last_structures(&l.list.cmds)).flatten()
+}
+
+fn join<B: DescriptorBackend>(cmds: &mut Vec<Cmd<B>>, after: Option<usize>, ops: Vec<StructureOp>) {
+    if let Some(Cmd::Structures(last)) = after.and_then(|at| cmds.get_mut(at)) {
+        Rc::make_mut(last).extend(ops);
+        frame_time::count(Metric::RtJoined, 1);
+    } else {
+        cmds.push(Cmd::Structures(ops.into()));
     }
 }
 
-/// After the title's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`.
-pub fn built(list: u64, count: u32, descs: u64) {
+fn record(list: u64, after: Option<usize>, ops: Vec<StructureOp>) {
+    if !ops.is_empty() {
+        super::glue::with_list(list as This, |_, l| join(&mut l.list.cmds, after, ops));
+    }
+}
+
+/// `after` is [`last_call`]'s answer here and below. After the title's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`.
+pub fn built(list: u64, after: Option<usize>, count: u32, descs: u64) {
     let _read = Timer::counted(Metric::RtRead, Metric::RtCalls);
-    record(list, builds(count, descs, BUILD_DESC));
+    record(list, after, builds(count, descs, BUILD_DESC));
 }
 
 /// After `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs, cpu)`: full
 /// builds from the descriptions' inputs.
-pub fn rehydrated(list: u64, count: u32, descs: u64) {
+pub fn rehydrated(list: u64, after: Option<usize>, count: u32, descs: u64) {
     let _read = Timer::counted(Metric::RtRead, Metric::RtCalls);
-    record(list, builds(count, descs, REHYDRATE_DESC));
+    record(list, after, builds(count, descs, REHYDRATE_DESC));
 }
 
 /// After `CopyRaytracingAccelerationStructure(list, dest, source, mode)`, whatever the mode: a
 /// clone and a compaction both name the source's structure.
-pub fn copied(list: u64, dest: u64, source: u64) {
+pub fn copied(list: u64, after: Option<usize>, dest: u64, source: u64) {
     let _read = Timer::counted(Metric::RtRead, Metric::RtCalls);
-    record(list, vec![StructureOp::Copy { dest, source }]);
+    record(list, after, vec![StructureOp::Copy { dest, source }]);
 }
 
 /// The root SRVs `t248` to `t251 space1` of a program that traces host structures, and the kind of
@@ -411,6 +434,35 @@ mod tests {
         assert_eq!(
             crate::native::descriptors::structure_location(&View::Shader(0, Some(d))),
             None
+        );
+    }
+
+    #[test]
+    fn a_call_joins_the_one_before_it_past_barriers_only() {
+        type Cmds = Vec<Cmd<baremetal_metal::metal::Metal>>;
+        let mut cmds: Cmds = Vec::new();
+        assert_eq!(last_structures(&cmds), None);
+        join(&mut cmds, None, vec![StructureOp::End(1)]);
+        cmds.extend([Cmd::Barrier, Cmd::BufferBarrier]);
+        let after = last_structures(&cmds);
+        assert_eq!(after, Some(0));
+        // What the builder's own call records meanwhile.
+        cmds.push(Cmd::Barrier);
+        join(&mut cmds, after, vec![StructureOp::End(2)]);
+        assert_eq!(cmds.len(), 4);
+        let Cmd::Structures(ops) = &cmds[0] else {
+            panic!("the first call")
+        };
+        assert_eq!(**ops, [StructureOp::End(1), StructureOp::End(2)]);
+        cmds.push(Cmd::Fill {
+            dst: 0,
+            len: 4,
+            value: 0,
+        });
+        assert_eq!(
+            last_structures(&cmds),
+            None,
+            "a write the next call may read"
         );
     }
 

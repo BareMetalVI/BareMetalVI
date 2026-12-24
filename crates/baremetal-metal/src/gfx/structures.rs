@@ -14,6 +14,8 @@
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs and
 //! tools/macos/metal-bridge.sh.
 
+#[path = "structures_census.rs"]
+mod census;
 #[path = "structures_kernels.rs"]
 mod kernels;
 
@@ -232,6 +234,7 @@ pub(crate) struct Structures {
     calls: u64,
     counts: Counts,
     said: std::time::Instant,
+    census: Option<census::Census>,
 }
 
 struct Decode {
@@ -535,6 +538,7 @@ impl Structures {
             calls: 0,
             counts: Counts::default(),
             said: std::time::Instant::now(),
+            census: census::Census::new(),
         })
     }
 
@@ -869,8 +873,11 @@ impl Structures {
             }
             Level::Bottom(geometries) => geometries,
         };
-        // One the title updates is built again each time.
-        if job.flags & ALLOW_UPDATE != 0 {
+        if let Some(census) = &mut self.census {
+            census.note(job.dest, job.flags, geometries, resolve);
+        }
+        // One the title updates, or builds where one stands, is built again and again.
+        if job.flags & ALLOW_UPDATE != 0 || self.map.contains_key(&job.dest) {
             usage |= MTLAccelerationStructureUsage::PreferFastBuild;
         }
         let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
@@ -1055,7 +1062,7 @@ impl Structures {
         }
     }
 
-    fn report(&self) {
+    fn report(&mut self) {
         let refused: Vec<String> = Refusal::ALL
             .iter()
             .zip(&REFUSED)
@@ -1077,6 +1084,9 @@ impl Structures {
             "metal rt: {:?}",
             self.counts
         );
+        if let Some(census) = &mut self.census {
+            census.say();
+        }
     }
 }
 

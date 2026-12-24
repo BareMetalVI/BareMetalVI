@@ -357,6 +357,7 @@ metrics! {
     InterpShown => ("interp_shown", Count),
     InterpGpu => ("interp_gpu", Ms),
     RtCalls => ("rt_calls", Count),
+    RtJoined => ("rt_joined", Count),
     RtRead => ("rt_read", Ms),
     RtPrep => ("rt_prep", Ms),
     RtEncode => ("rt_encode", Ms),

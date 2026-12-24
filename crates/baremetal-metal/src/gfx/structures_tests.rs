@@ -658,3 +658,60 @@ fn an_instance_may_be_mirrored_or_small_and_not_flat() {
         assert!(!invertible(&flat), "{flat:?}");
     }
 }
+
+/// Prints what a frame's sixty-four moving levels cost as four calls and as one.
+#[test]
+#[ignore = "a measurement"]
+fn what_merging_calls_saves() {
+    let b = Bench::with(64 << 20).expect("a GPU that builds structures");
+    let median = |f: &mut dyn FnMut() -> f64| {
+        let mut ms: Vec<f64> = (0..15).map(|_| f()).collect();
+        ms.sort_by(f64::total_cmp);
+        ms[7]
+    };
+    for side in [16usize, 32, 48, 64, 96] {
+        // A sheet of side * side * 2 triangles a level, indexed, its vertices shared.
+        let mut ops = Vec::new();
+        let (vertices, triangles) = ((side + 1) * (side + 1), side * side * 2);
+        let mut ib = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                let v = (y * (side + 1) + x) as u32;
+                let w = v + side as u32 + 1;
+                ib.extend([v, v + 1, w, v + 1, w + 1, w]);
+            }
+        }
+        let ib = b.put(0, &ib);
+        for flags in [ALLOW_UPDATE, 0] {
+            ops.clear();
+            for k in 0..64usize {
+                let sheet: Vec<[f32; 3]> = (0..vertices)
+                    .map(|i| {
+                        let (x, y) = ((i % (side + 1)) as f32, (i / (side + 1)) as f32);
+                        [x, y, ((x + k as f32) * 0.3).sin() * (y * 0.2).cos() * 3.0]
+                    })
+                    .collect();
+                let vb = b.put((1 << 20) + k * vertices * 12, &sheet);
+                let g = geometry(
+                    [42, 6],
+                    triangles as u32 * 3,
+                    vertices as u32,
+                    ib,
+                    vb,
+                    12,
+                    triangles as u64 * 12,
+                );
+                ops.push(bottom(0x20_0000 + k as u64, flags, vec![g]));
+            }
+            let one = median(&mut || b.build_ms(&ops[..1]));
+            let call = median(&mut || b.build_ms(&ops[..16]));
+            let calls: f64 = (0..4)
+                .map(|c| median(&mut || b.build_ms(&ops[c * 16..][..16])))
+                .sum();
+            let merged = median(&mut || b.build_ms(&ops));
+            println!(
+                "{triangles} triangles, flags {flags}: one {one:.3}, sixteen {call:.3}, four calls {calls:.3}, merged {merged:.3} ms"
+            );
+        }
+    }
+}

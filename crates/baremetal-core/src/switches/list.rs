@@ -589,6 +589,8 @@ super::switches! {
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
     METAL_RT: Bool = "off", Metal, Experimental, OnlyOne,
         "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
+    METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Logs the sizes and formats of the bottom levels built and how many had the inputs of their last build (CPU cost)", requires METAL_RT;
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

@@ -49,21 +49,24 @@ fn own(at: usize, args: &[u64]) -> u64 {
 }
 
 extern "system" fn build(this: u64, list: u64, count: u32, descs: u64) {
+    let after = rt::last_call(list);
     own(0, &[this, list, u64::from(count), descs]);
-    rt::built(list, count, descs);
+    rt::built(list, after, count, descs);
 }
 
 extern "system" fn rehydrate(this: u64, list: u64, count: u32, descs: u64, cpu: u64) -> i32 {
+    let after = rt::last_call(list);
     let result = own(1, &[this, list, u64::from(count), descs, cpu]) as i32;
     if result >= 0 {
-        rt::rehydrated(list, count, descs);
+        rt::rehydrated(list, after, count, descs);
     }
     result
 }
 
 extern "system" fn copy(this: u64, list: u64, dest: u64, source: u64, mode: u32) {
+    let after = rt::last_call(list);
     own(2, &[this, list, dest, source, u64::from(mode)]);
-    rt::copied(list, dest, source);
+    rt::copied(list, after, dest, source);
 }
 
 #[cfg(test)]
