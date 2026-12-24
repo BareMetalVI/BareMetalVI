@@ -10,11 +10,12 @@ second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`,
-`BAREMETAL_SYNC_NAMED_OFFLOCK`, and `BAREMETAL_DRAW_DISTANCE`. Started helpers wait
-idle while off. `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer
-registry its scan reads is kept from the start, also while a phase has it off.
-`BAREMETAL_DRAW_DISTANCE` must also be set at launch, to its scale: in a schedule `1`
-is that scale and `0` the title's own.
+`BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_DRAW_DISTANCE`, `BAREMETAL_CROWD_DENSITY`,
+and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
+`BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
+scan reads is kept from the start, also while a phase has it off. The last three must
+also be set at launch, to their scale: in a schedule `1` is that scale and `0` the
+title's own. People and vehicles come and go slowly, so give those two long phases.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

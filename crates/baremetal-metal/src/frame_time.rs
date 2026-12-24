@@ -387,7 +387,8 @@ metrics! {
     ComputeBarrierPassBoundaries => ("compute_barrier_pass_boundaries", Count),
     RenderBarrierPassBoundaries => ("render_barrier_pass_boundaries", Count),
     Draws => ("draws", Count),
-    // Numbers of the title's that hold a scaled value (`BAREMETAL_DRAW_DISTANCE`).
+    // Numbers of the title's that hold a scaled value (`BAREMETAL_DRAW_DISTANCE`, `_CROWD_DENSITY`,
+    // `_TRAFFIC_DENSITY`).
     TitleScalesHeld => ("title_scales_held", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),

@@ -65,6 +65,8 @@ super::switches! {
         "Lifted runtime: on a trap (rt_trap), also logs the thread's TLS array, its first two slots and first epoch";
 
     // Loader
+    CROWD_DENSITY: Float = "1", Loader, Stable, Value,
+        "People in the title's world, 0 to 1.5 of its own number (0.5 or 50%); out of range warns, ignored";
     DRAW_DISTANCE: Float = "1", Loader, Stable, Value,
         "How far the title draws its world, 0.2 to 1.5 of its own distance (0.7 or 70%); out of range warns, ignored";
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
@@ -79,6 +81,8 @@ super::switches! {
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs every call of every import bound to a host function, with its DLL and name";
+    TRAFFIC_DENSITY: Float = "1", Loader, Stable, Value,
+        "Vehicles driving and parked, 0 to 1.5 of the title's own number (0.5 or 50%); out of range warns, ignored";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
         "Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745)";
 

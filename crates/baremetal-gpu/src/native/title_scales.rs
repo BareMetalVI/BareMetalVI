@@ -1,7 +1,7 @@
 //! Numbers of the title's held at a scale of what the title itself puts there
-//! (`BAREMETAL_DRAW_DISTANCE`). The loader finds them (`baremetal_loader::world_detail`), the app hands
-//! them over before the title starts, and each present looks at them once. With none handed over,
-//! nothing of the title's is read or written.
+//! (`BAREMETAL_DRAW_DISTANCE`, `BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`). The loader finds
+//! them (`baremetal_loader::world_detail`), the app hands them over before the title starts, and each
+//! present looks at them once. With none handed over, nothing of the title's is read or written.
 //!
 //! What a look finds is the title's own value unless the last look left it there. A 0 is the title
 //! turning something off, and stays.

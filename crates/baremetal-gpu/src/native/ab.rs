@@ -4,7 +4,7 @@ use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,12 @@ pub(super) enum Switch {
     SyncNamedOfflock,
     ArgPlan,
     DrawDistance,
+    CrowdDensity,
+    TrafficDensity,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 7] = [
+    const ALL: [(Self, switches::Switch); 9] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -28,6 +30,8 @@ impl Switch {
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
         (Self::DrawDistance, switches::DRAW_DISTANCE),
+        (Self::CrowdDensity, switches::CROWD_DENSITY),
+        (Self::TrafficDensity, switches::TRAFFIC_DENSITY),
     ];
 
     /// The switch whose full name is `name`.
@@ -35,7 +39,7 @@ impl Switch {
         Self::ALL.iter().find(|(_, registered)| registered.name == name).map(|&(switch, _)| switch)
     }
 
-    fn bit(self) -> u8 {
+    fn bit(self) -> u16 {
         1 << self as u8
     }
 
@@ -45,15 +49,15 @@ impl Switch {
     }
 
     /// Its value in `overrides`, when they select it.
-    fn selected(self, overrides: u16) -> Option<bool> {
+    fn selected(self, overrides: u32) -> Option<bool> {
         let [off, on] = [false, true].map(|launch| Self::resolve(overrides, self, launch));
         (off == on).then_some(on)
     }
 
     #[inline]
-    fn resolve(overrides: u16, switch: Self, launch: bool) -> bool {
-        let bit = u16::from(switch.bit());
-        if overrides & (bit << 8) != 0 {
+    fn resolve(overrides: u32, switch: Self, launch: bool) -> bool {
+        let bit = u32::from(switch.bit());
+        if overrides & (bit << 16) != 0 {
             overrides & bit != 0
         } else {
             launch
@@ -61,12 +65,12 @@ impl Switch {
     }
 }
 
-// High byte selects switches to override. Low byte holds their values.
-static OVERRIDES: AtomicU16 = AtomicU16::new(0);
+// High half selects switches to override. Low half holds their values.
+static OVERRIDES: AtomicU32 = AtomicU32::new(0);
 
 struct Schedule {
-    mask: u8,
-    a: u8,
+    mask: u16,
+    a: u16,
     interval: Duration,
 }
 
@@ -100,7 +104,9 @@ impl Schedule {
                 // Only a run started with it on keeps the buffer registry its scan reads.
                 Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
                 // 1 is the scale of the launch, 0 the title's own.
-                Switch::DrawDistance => super::title_scales::holds_for(registered.name),
+                Switch::DrawDistance | Switch::CrowdDensity | Switch::TrafficDensity => {
+                    super::title_scales::holds_for(registered.name)
+                }
                 _ => true,
             };
             if !ready {
@@ -132,16 +138,16 @@ impl Schedule {
         })
     }
 
-    fn overrides(&self, phase: Phase) -> u16 {
+    fn overrides(&self, phase: Phase) -> u32 {
         let values = if phase.number.is_multiple_of(2) {
             self.a ^ self.mask
         } else {
             self.a
         };
-        u16::from(self.mask) << 8 | u16::from(values)
+        u32::from(self.mask) << 16 | u32::from(values)
     }
 
-    fn label(&self, overrides: u16) -> String {
+    fn label(&self, overrides: u32) -> String {
         Switch::ALL
             .iter()
             .filter(|(switch, _)| self.mask & switch.bit() != 0)
@@ -322,6 +328,25 @@ mod tests {
     }
 
     #[test]
+    fn each_switch_is_overridden_alone() {
+        for (i, (switch, _)) in Switch::ALL.iter().enumerate() {
+            let schedule = Schedule {
+                mask: switch.bit(),
+                a: switch.bit(),
+                interval: Duration::from_secs(60),
+            };
+            for (j, (other, _)) in Switch::ALL.iter().enumerate() {
+                let selected = [1, 2].map(|number| {
+                    let started = Instant::now();
+                    other.selected(schedule.overrides(Phase { number, started }))
+                });
+                let expected = [true, false].map(|on| (i == j).then_some(on));
+                assert_eq!(selected, expected, "{i} {j}");
+            }
+        }
+    }
+
+    #[test]
     fn rejects_launch_only_malformed_and_duplicate_switches() {
         for spec in [
             "TEXTURE_WRITE_WATCH=1;60s",
@@ -330,6 +355,7 @@ mod tests {
             "TIMER_COALESCE_PUMP=1;60s",
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
+            "TRAFFIC_DENSITY=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
