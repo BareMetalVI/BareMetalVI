@@ -365,6 +365,10 @@ metrics! {
     ComputeBarriersTitle => ("compute_barriers_title", Count),
     ComputeBarriersList => ("compute_barriers_list", Count),
     ComputeBarriersSynthetic => ("compute_barriers_synthetic", Count),
+    // Dispatches whose ranges the analysis of our own barriers decoded and compared, and those
+    // that `BAREMETAL_COMPUTE_BARRIER_AFTER` spared it (#526).
+    ComputeHazardAnalyzed => ("compute_hazard_analyzed", Count),
+    ComputeHazardSkipped => ("compute_hazard_skipped", Count),
     ComputeHazardRaw => ("compute_hazard_barriers_raw", Count),
     ComputeHazardWaw => ("compute_hazard_barriers_waw", Count),
     ComputeHazardWar => ("compute_hazard_barriers_war", Count),
@@ -456,6 +460,7 @@ impl Metric {
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
+                    | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
             )
     }
 }

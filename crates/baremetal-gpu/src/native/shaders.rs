@@ -506,6 +506,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = compute_key(shader);
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
+            if let Pipe::Compute(c) = p {
+                self.host.backend.share_pipeline(&c.pso, name);
+            }
             return p.clone();
         }
         let put_off = self.shaders.put_off;

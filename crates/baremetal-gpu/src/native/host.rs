@@ -7237,17 +7237,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                     }
-                    let bh = p.heap.clone().or_else(|| heaps.0.clone());
-                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
-                    push_stage_heap_ranges(
-                        &b.heap_access,
-                        false,
-                        root,
-                        bh.as_ref(),
-                        p,
-                        range_start,
-                        ranges,
-                    );
+                    if self.backend.reads_dispatch_ranges() {
+                        let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
+                        push_stage_heap_ranges(
+                            &b.heap_access,
+                            false,
+                            root,
+                            bh.as_ref(),
+                            p,
+                            range_start,
+                            ranges,
+                        );
+                    } else {
+                        // Not known, should anything look all the same.
+                        p.heap_all_stages = STAGE_FIRST;
+                        p.heap_all_writes = true;
+                    }
                     p.heap_ranges = (range_start, ranges.len());
                 }
                 None => {

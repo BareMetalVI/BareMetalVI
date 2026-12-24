@@ -1,6 +1,7 @@
 //! Synthetic compute boundaries from the buffer-hazard tracker (#681).
 
 use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode};
+use super::own_barriers;
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapRange};
 use crate::frame_time::{self, Metric};
 use crate::gfx::Heap;
@@ -390,6 +391,35 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
 }
 
 impl RangeMemo {
+    /// What `d` shares with the accesses `next` so that one must wait for the other: the kinds
+    /// of access and the longest range, as (start, bytes). For the trace of the pairs.
+    fn shared(
+        &mut self,
+        d: &Dispatch<'_, Metal>,
+        use_title_va: bool,
+        next: &[Access],
+    ) -> Option<(&'static str, u64, u64)> {
+        let mut prior = Vec::new();
+        self.decode_dispatch(d, use_title_va, true, &mut IntervalSet::default(), &mut prior);
+        let (mut kinds, mut longest) = (0, (0, 0));
+        for (a, b) in prior.iter().flat_map(|a| next.iter().map(move |b| (*a, *b))) {
+            let flags = a.classify(b);
+            if flags != 0 {
+                kinds |= flags & (RAW | WAW | WAR);
+                let start = a.start.max(b.start);
+                longest = longest.max((a.end.min(b.end) - start, start));
+            }
+        }
+        let kinds = match kinds {
+            0 => return None,
+            WAW => "write after write",
+            RAW => "read after write",
+            WAR => "write after read",
+            _ => "reads and writes",
+        };
+        Some((kinds, longest.1, longest.0))
+    }
+
     fn decode_dispatch(
         &mut self,
         d: &Dispatch<'_, Metal>,
@@ -717,18 +747,28 @@ pub(super) fn plan_pass<'d, 'r>(
     enabled: bool,
 ) -> PlannedPass<'d, 'r> {
     let mut scratch = metal.hazard_scratch.borrow_mut();
-    plan_with_mode_scratch(
+    // With the listed programs known, no dispatch's ranges are read: as without barriers of ours.
+    let after = metal.barrier_after.borrow();
+    let listed = buffer_barriers && own_barriers::listed_only();
+    let planned = plan_with_mode_scratch(
         metal,
         dispatches,
-        buffer_barriers,
+        buffer_barriers && !listed,
+        if listed { &after } else { &[] },
         enabled,
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
         |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
         &mut scratch,
-    )
+    );
+    if buffer_barriers {
+        let metric = if listed { Metric::ComputeHazardSkipped } else { Metric::ComputeHazardAnalyzed };
+        frame_time::count(metric, planned.active.len() as u64);
+    }
+    planned
 }
 
+/// The analysis, also in a run with `BAREMETAL_COMPUTE_BARRIER_AFTER`.
 #[cfg(test)]
 fn plan<'d, 'r>(
     metal: &Metal,
@@ -736,7 +776,7 @@ fn plan<'d, 'r>(
     buffer_barriers: bool,
     enabled: bool,
 ) -> Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)> {
-    plan_pass(metal, dispatches, buffer_barriers, enabled).active
+    plan_with_memo(metal, dispatches, buffer_barriers, enabled).0
 }
 
 #[cfg(test)]
@@ -751,6 +791,7 @@ fn plan_with_memo<'d, 'r>(
         metal,
         dispatches,
         buffer_barriers,
+        &[],
         enabled,
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
@@ -775,6 +816,7 @@ fn plan_with_mode<'d, 'r>(
         metal,
         dispatches,
         buffer_barriers,
+        &[],
         enabled,
         mode,
         unbounded_buffers,
@@ -789,6 +831,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     metal: &Metal,
     dispatches: &'d [Dispatch<'r, Metal>],
     buffer_barriers: bool,
+    barrier_after: &[usize],
     enabled: bool,
     mode: DependencyMode,
     mut unbounded_buffers: impl FnMut(&Dispatch<'r, Metal>) -> bool,
@@ -807,14 +850,16 @@ fn plan_with_mode_scratch<'d, 'r>(
         memo,
         synthetic,
     } = scratch;
-    // Classified only for the level that prints it; the barriers are the same without.
-    let trace = enabled && buffer_barriers && frame_time::detailed();
+    // Classified only for the level that prints it, or for the trace of the pairs.
+    let trace = enabled && buffer_barriers && (frame_time::detailed() || own_barriers::tracing_pairs());
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
         Vec::with_capacity(dispatches.len());
     is_synthetic.reserve(dispatches.len());
     dispatch_needs_tex.reserve(dispatches.len());
     let mut carry = BarrierBefore::None;
     let mut previous_unknown = false;
+    let mut after_listed = false;
+    let mut wave_start = 0;
     // Use the zero-lookup raw-V# title-VA fast path only pass-wide when every active dispatch
     // accesses non-aliased raw guest slots, so title-VA and GPU-VA intervals are never mixed.
     let use_title_va = buffer_barriers
@@ -846,7 +891,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         }
         let recorded = std::mem::take(&mut carry);
         let mut unknown = false;
-        let mut barrier = recorded.is_set() || previous_unknown;
+        let mut barrier = recorded.is_set() || previous_unknown || after_listed;
         let mut range_needs_tex = false;
         let mut synthetic_conflict = false;
         if buffer_barriers {
@@ -892,6 +937,12 @@ fn plan_with_mode_scratch<'d, 'r>(
                 }
             }
             if barrier {
+                if !recorded.is_set() && own_barriers::tracing_pairs() {
+                    own_barriers::note_pair(metal, &active[wave_start..], d, |p| {
+                        memo.shared(p, use_title_va, next_raw)
+                    });
+                }
+                wave_start = active.len();
                 wave.clear();
                 if trace {
                     wave_raw.clear();
@@ -903,6 +954,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
         }
         previous_unknown = unknown;
+        after_listed = barrier_after.contains(&own_barriers::key(d.pipeline));
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
         is_synthetic.push(synthetic_conflict && before.is_set() && !recorded.is_set());
         dispatch_needs_tex.push(
@@ -1659,6 +1711,55 @@ mod tests {
             }
             Option::None
         }
+    }
+
+    #[test]
+    fn a_listed_program_is_waited_for_and_no_other() {
+        use crate::backend::{HeapAccess, Heaps, RootArgs};
+        use BarrierBefore::TitleBuffers;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (listed, other) = make_test_pipelines(&metal);
+        let dispatch = |pipeline, groups, barrier_before| Dispatch {
+            pipeline,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Option::None, sampler: Option::None },
+            heap_access: HeapAccess::default(),
+            root_heap_views: Option::None,
+            groups: [groups, 1, 1],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+        let dispatches = [
+            (dispatch(&listed, 1, None), Some(None)),
+            // It runs nothing, so the next one still waits.
+            (dispatch(&other, 0, None), Option::None),
+            (dispatch(&other, 1, None), Some(Required)),
+            (dispatch(&other, 1, None), Some(None)),
+            // What the title or a list boundary asked for stays as it is.
+            (dispatch(&listed, 1, Title), Some(Title)),
+            (dispatch(&other, 1, TitleBuffers), Some(TitleBuffers)),
+            (dispatch(&other, 1, Required), Some(Required)),
+            (dispatch(&other, 1, None), Some(None)),
+        ];
+        let (dispatches, expected): (Vec<_>, Vec<_>) = dispatches.into_iter().unzip();
+        let planned = plan_with_mode_scratch(
+            &metal,
+            &dispatches,
+            false,
+            &[own_barriers::key(&listed)],
+            true,
+            DependencyMode::Elide,
+            |_| unreachable!("the analysis runs"),
+            |_, _| unreachable!("the analysis runs"),
+            &mut PlanScratch::default(),
+        );
+        let barriers: Vec<_> = planned.active.iter().map(|&(_, before)| before).collect();
+        assert_eq!(barriers, expected.into_iter().flatten().collect::<Vec<_>>());
     }
 
     #[test]

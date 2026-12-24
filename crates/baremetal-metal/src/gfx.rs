@@ -15,9 +15,12 @@ pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
 mod compute_barriers;
+pub(crate) use compute_barriers::reads_dispatch_ranges;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 pub(crate) mod compute_hazards;
+pub(crate) mod own_barriers;
+pub use own_barriers::{log_barrier_pairs, set_barrier_after};
 pub(crate) mod frame_pace;
 pub(crate) use frame_pace::current_in_flight;
 pub use frame_pace::{
