@@ -152,10 +152,7 @@ impl Module {
                     Op::Bin(_, x, y) | Op::Cmp(_, x, y) => known(x) && known(y),
                     Op::Cast(_, x) | Op::Extract(x, _) => known(x),
                     Op::Select(c, x, y) => known(c) && known(x) && known(y),
-                    // A call's undefined operands are the ones it does not use.
-                    Op::Call(f, args) => {
-                        self.one_result(*f, args) && args.iter().all(|x| known(x) || matches!(x, V::Const(_)))
-                    }
+                    Op::Call(f, args) => self.one_result(*f, args, known),
                     // Group-shared memory.
                     _ => false,
                 };
@@ -165,14 +162,17 @@ impl Module {
         same
     }
 
-    /// Whether a call of `f` gives threads with the same operands the same result: a function of
-    /// them alone, or a read of memory no shader writes.
-    fn one_result(&self, f: u32, args: &[V]) -> bool {
+    /// Whether a call of `f` gives every thread the same result: a function of its operands alone,
+    /// or a read of memory no shader writes, with `known` operands.
+    fn one_result(&self, f: u32, args: &[V], known: impl Fn(&V) -> bool) -> bool {
         let name = self.funcs[f as usize].name.trim_start_matches("dx.op.");
         match name.split('.').next().unwrap_or(name) {
             "groupId" | "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle"
-            | "cbufferLoadLegacy" | "waveReadLaneFirst" => true,
-            "rawBufferLoad" | "bufferLoad" => args.get(1).is_some_and(|&h| self.read_only(h)),
+            | "cbufferLoadLegacy" | "waveReadLaneFirst" => args.iter().all(known),
+            // A load's undefined operands are the ones it does not use.
+            "rawBufferLoad" | "bufferLoad" => {
+                self.read_only(args[1]) && args.iter().all(|x| known(x) || matches!(x, V::Const(_)))
+            }
             _ => false,
         }
     }
