@@ -14,6 +14,12 @@
 //!   without the flush, so the full form can give -0 there): as before.
 //!
 //! A pass over the finished module, so a value is known whatever made it.
+//!
+//! **Bit 4194304, loose** (after WinMac, sahib453/WinMac, `WINMAC_FAST_LEGACY_MUL` and its #653,
+//! GPL-3.0-or-later): the plain product, whose zero may be -0, wherever the program itself makes no
+//! infinity or NaN for it: [`Module::loose_range`] takes memory, inputs and what is worked out of
+//! finite values for finite. Beside a quotient, an inverse root or a logarithm of what may be zero
+//! the other factor keeps its test, so `0 * rsq(0)` stays 0 (WinMac's plain product gave NaN).
 use super::*;
 
 /// What a float can be: `lo..=hi` (zeros of either sign alike, a denormal as its zero), or a NaN.
@@ -25,6 +31,9 @@ struct Range {
 }
 
 const ANY: Range = Range { lo: f64::NEG_INFINITY, hi: f64::INFINITY, nan: true };
+const MAX: f64 = f32::MAX as f64;
+const FINITE: Range = Range { lo: -MAX, hi: MAX, nan: false };
+const ZERO: Range = Range { lo: 0.0, hi: 0.0, nan: false };
 const MIN_NORMAL: f64 = f32::MIN_POSITIVE as f64;
 
 /// `lo..=hi`, widened by more than any f32 rounding: a bound near the largest f32 is infinite, one
@@ -50,6 +59,9 @@ impl Range {
     /// Never a zero, nor a denormal that reads as one.
     fn nonzero(self) -> bool {
         self.lo >= MIN_NORMAL || self.hi <= -MIN_NORMAL
+    }
+    fn holds(self, o: Range) -> bool {
+        self.lo <= o.lo && self.hi >= o.hi && (self.nan || !o.nan)
     }
     fn or(self, o: Range) -> Range {
         Range { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi), nan: self.nan || o.nan }
@@ -106,7 +118,7 @@ impl Module {
     }
 
     /// The bits of a 32-bit constant.
-    fn const_bits(&self, v: V) -> Option<u32> {
+    pub(in crate::emit) fn const_bits(&self, v: V) -> Option<u32> {
         let V::Const(i) = self.uncast(v) else { return None };
         match self.consts[i as usize].1 {
             Const::Float(x) => Some(x),
@@ -282,26 +294,114 @@ impl Module {
         }
     }
 
+    /// [`Self::float_range`] for the loose form: only a quotient, an inverse root or a logarithm of
+    /// what may be zero is no finite value, and what is worked out of one.
+    fn loose_range(&self, i: u32, known: &[Range]) -> Range {
+        let v = V::Inst(i);
+        let of = |x: V| match x {
+            V::Inst(j) => known.get(j as usize).copied().unwrap_or(ANY),
+            _ if self.const_bits(x).is_some() => self.range_of(x, known),
+            _ => FINITE,
+        };
+        let made = |r: Range, of_these: &[V]| {
+            if of_these.iter().all(|&x| of(x).finite()) {
+                Range { lo: r.lo.max(-MAX), hi: r.hi.min(MAX), nan: false }
+            } else {
+                r
+            }
+        };
+        let times = |a: V, b: V, zero_inf_nan: bool| {
+            let square = self.uncast(a) == self.uncast(b);
+            let of = |x| if square { of(x).abs() } else { of(x) };
+            of(a).mul(of(b), zero_inf_nan)
+        };
+        let exact = self.float_range(i, known);
+        match &self.insts[i as usize].op {
+            // A loop's later values are not known in the first pass.
+            Op::Phi(incoming) => incoming
+                .iter()
+                .filter(|x| !matches!(x.0, V::Inst(j) if j as usize >= known.len()))
+                .map(|x| of(x.0))
+                .reduce(Range::or)
+                .unwrap_or(FINITE),
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            &Op::Bin(op, a, b) if self.is_float(v) => match op {
+                Bin::Mul => made(times(a, b, true), &[a, b]),
+                Bin::SDiv if !(of(b).finite() && of(b).nonzero()) => ANY,
+                _ => made(exact, &[a, b]),
+            },
+            // The sign operations; any other integer is as good as one from memory.
+            Op::Bin(..) if exact.finite() || self.unsigned(v) != v => exact,
+            &Op::Select(_, t, f) => match self.legacy_product(v) {
+                Some((a, b, _)) => made(times(a, b, false).or(ZERO), &[a, b]),
+                None => made(exact, &[t, f]),
+            },
+            Op::Call(..) => match self.dx_op(v) {
+                Some(("unary.f32", code, &[x])) => match (code, of(x)) {
+                    // A power: the exponential of a logarithm that may be -infinity.
+                    (21, r) if !r.nan && r.hi.is_finite() => Range { lo: 0.0, hi: r.hi.exp2().min(MAX), nan: false },
+                    (23, r) if r.finite() && r.lo >= 0.0 => {
+                        Range { lo: if r.nonzero() { -127.0 } else { f64::NEG_INFINITY }, hi: 129.0, nan: false }
+                    }
+                    (21 | 23..=25, _) => exact,
+                    _ => made(exact, &[x]),
+                },
+                Some(("binary.f32", 35 | 36, &[a, b])) => made(exact, &[a, b]),
+                Some(("tertiary.f32", 46, &[a, b, c])) => made(times(a, b, true).add(of(c)), &[a, b, c]),
+                _ => FINITE,
+            },
+            _ => FINITE,
+        }
+    }
+
+    /// [`Self::loose_range`] of each instruction, over again until no loop brings a phi more.
+    fn loose_ranges(&self) -> Vec<Range> {
+        let mut known = Vec::with_capacity(self.insts.len());
+        for i in 0..self.insts.len() as u32 {
+            known.push(self.loose_range(i, &known));
+        }
+        loop {
+            let mut more = false;
+            for i in 0..known.len() {
+                let r = self.loose_range(i as u32, &known);
+                if !matches!(self.insts[i].op, Op::Phi(_)) {
+                    known[i] = r;
+                } else if !known[i].holds(r) {
+                    known[i] = if r.finite() { FINITE } else { ANY };
+                    more = true;
+                }
+            }
+            if !more {
+                return known;
+            }
+        }
+    }
+
     /// Rewrites every legacy product the notes above cover. How many became a multiply-add, a
     /// multiply-add and a select, and stayed.
-    pub(crate) fn shorten_legacy_mul(&mut self) -> [u32; 3] {
-        let known = self.float_ranges();
+    pub(crate) fn shorten_legacy_mul(&mut self, loose: bool) -> [u32; 3] {
+        let known = if loose { self.loose_ranges() } else { self.float_ranges() };
         let (i32t, f32t) = (self.int(32), self.float());
         let ty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
         let mut done = [0; 3];
         for b in 0..self.blocks.len() {
             let body = std::mem::take(&mut self.blocks[b].body);
             for i in body {
-                if let Some((x, y, _)) = self.legacy_product(V::Inst(i)) {
+                if let Some((x, y, product)) = self.legacy_product(V::Inst(i)) {
                     let (rx, ry) = (self.range_of(x, &known), self.range_of(y, &known));
                     let safe = |p: Range, q: Range| p.finite() && (p.nonzero() || q.finite());
                     let alone = safe(rx, ry) || safe(ry, rx) || self.unsigned(x) == self.unsigned(y);
                     let denormal = |v| self.const_bits(v).is_some_and(|k| f32::from_bits(k).is_subnormal());
-                    if !denormal(x) && !denormal(y) && (alone || rx.finite() || ry.finite()) {
-                        self.ptr(ty);
-                        let f = self.function("dx.op.tertiary.f32", ty, Some(Attr::ReadNone), false);
-                        let (code, zero) = (self.i32(46), self.f32(0));
-                        let m = self.call(b, f, vec![code, x, y, zero]);
+                    if (loose || !denormal(x) && !denormal(y)) && (alone || rx.finite() || ry.finite()) {
+                        let zero = self.f32(0);
+                        let m = if loose {
+                            product
+                        } else {
+                            self.ptr(ty);
+                            let f = self.function("dx.op.tertiary.f32", ty, Some(Attr::ReadNone), false);
+                            let code = self.i32(46);
+                            self.call(b, f, vec![code, x, y, zero])
+                        };
                         self.insts[i as usize].op = if alone {
                             Op::Cast(Cast::Bitcast, m)
                         } else {

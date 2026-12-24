@@ -39,6 +39,7 @@ mod synchronized;
 mod paired;
 mod rect;
 mod early_depth;
+mod fast_math;
 #[cfg(test)]
 mod early_depth_tests;
 mod shader_opt;
@@ -409,7 +410,12 @@ fn lower_program_with(
         let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host | Flow::Native32), options.particle_local_waves);
         lower.wave_joins.clone_from(&wave_joins);
         lower.data_joins.clone_from(&data_joins);
-        lower.lone_skips = options.lone_skips || shader_opt::on(shader_opt::LONE_SKIPS);
+        let bit = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
+        lower.lone_skips = options.lone_skips || bit(shader_opt::LONE_SKIPS);
+        let loose = |b| !fast_math::exact(parts.native.stage, parts.io) && bit(b);
+        lower.loose_math = loose(shader_opt::LOOSE_MATH);
+        lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
+        lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
@@ -915,6 +921,9 @@ struct Lower<'a> {
     short_norms: bool,
     /// [`Options::lone_skips`](super::Options).
     lone_skips: bool,
+    /// Bits 8388608 and 16777216 of `BAREMETAL_SHADER_OPT` (`fast_math.rs`).
+    loose_math: bool,
+    loose_minmax: bool,
     /// Branches each lane decides by its own bit of a mask, and those that must not
     /// (`lone_skip.rs`).
     lone: Map<usize, (Bool, bool)>,
@@ -1936,6 +1945,8 @@ impl<'a> Lower<'a> {
             native_f16: false,
             short_norms: false,
             lone_skips: false,
+            loose_math: false,
+            loose_minmax: false,
             lone: Map::default(),
             shared_skips: Set::default(),
             half_outputs: half_outputs(&x.native.io),
@@ -5542,6 +5553,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if self.loose_math {
+            return f;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -5604,6 +5618,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if self.loose_minmax {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
         self.max_min_flushed(max, a, b)
     }
@@ -6021,6 +6038,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.loose_minmax {
+            return self.loose_med3(a, b, third);
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
@@ -6059,6 +6079,9 @@ impl<'a> Lower<'a> {
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
+        if self.loose_math {
+            return self.loose_trig(x, cosine);
+        }
         let c = self.cur;
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
@@ -6128,7 +6151,7 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let m = self.arith(Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -7339,13 +7362,15 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 let k = self.s.m.f32(factor.to_bits());
                 let r = self.ftz(f);
-                let r = self.s.m.bin(c, Bin::Mul, r, k);
-                let x = self.as_int(r);
-                let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-                let e = self.s.m.bin(c, Bin::And, x, exp);
-                let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
-                let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
+                f = self.arith(Bin::Mul, r, k);
+                if !self.loose_math {
+                    let x = self.as_int(f);
+                    let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+                    let e = self.s.m.bin(c, Bin::And, x, exp);
+                    let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
+                    let x = self.s.m.select(c, tiny, zero, x);
+                    f = self.as_float(x);
+                }
             }
         }
         if v.clamp {
@@ -12795,10 +12820,10 @@ impl<'a> Lower<'a> {
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
+                    "v_add_f32" => self.arith(Bin::Add, a, bb),
+                    "v_sub_f32" => self.arith(Bin::Sub, a, bb),
+                    "v_subrev_f32" => self.arith(Bin::Sub, bb, a),
+                    "v_mul_f32" => self.arith(Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
@@ -12835,8 +12860,8 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let m = self.arith(Bin::Mul, a, bb);
+                        self.arith(Bin::Add, m, acc)
                     }
                     _ => self.legacy_fma(a, bb, acc),
                 };
@@ -12849,8 +12874,8 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
+                let m = self.arith(Bin::Mul, a, bb);
+                let r = self.arith(Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12872,7 +12897,7 @@ impl<'a> Lower<'a> {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.arith(Bin::SDiv, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -12901,6 +12926,9 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
+                if let Some(r) = self.loose_integer(name, a) {
+                    return int(self, r);
+                }
                 let floor = name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32";
                 let x = a;
                 if floor {
@@ -13927,7 +13955,7 @@ impl<'a> Lower<'a> {
 
     /// One operation on two native halves, the result's bits in the low half of an i32.
     fn bin16_bits(&mut self, op: Bin, a: V, b: V) -> V {
-        let r = self.s.m.bin(self.cur, op, a, b);
+        let r = self.arith(op, a, b);
         let i16t = self.s.m.int(16);
         let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i16t);
         self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)

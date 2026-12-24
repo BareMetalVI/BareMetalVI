@@ -632,6 +632,9 @@ pub struct Options {
     /// without asking the rest of its console wave (`lower/lone_skip.rs`, #745). Also on with
     /// `BAREMETAL_SHADER_OPT` bit 2097152.
     pub lone_skips: bool,
+    /// Bits of `BAREMETAL_SHADER_OPT` this translation has whatever the variable says
+    /// (`lower/shader_opt.rs`): the inexact maths, 4194304, 8388608 and 16777216.
+    pub shader_opt: u32,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -718,6 +721,7 @@ impl Default for Options {
             short_legacy_mul: false,
             short_norms: false,
             lone_skips: false,
+            shader_opt: 0,
             zero_copy_memory: false,
             native_f16: false,
             rect_list: false,

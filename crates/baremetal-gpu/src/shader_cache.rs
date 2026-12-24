@@ -345,6 +345,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         short_legacy_mul: false,
         short_norms: false,
         lone_skips: false,
+        shader_opt: 0,
         // The D3D12 host copies title memory: it needs the pages marked.
         zero_copy_memory: false,
         rect_list: false,

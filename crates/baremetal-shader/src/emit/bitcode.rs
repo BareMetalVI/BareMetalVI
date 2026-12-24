@@ -233,6 +233,8 @@ pub(crate) struct Module {
     funcs: Vec<Func>,
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
+    /// The float operations of [`Module::loosen`].
+    loose: crate::structure::Set<u32>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
@@ -425,6 +427,11 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// Lets Metal's compiler make the product `v` and the sum it goes into one fused operation, and
+    /// a quotient a product with an approximate reciprocal (`lower/fast_math.rs`).
+    pub fn loosen(&mut self, v: V) {
+        if let V::Inst(i) = v { self.loose.insert(i); }
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -1198,6 +1205,7 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(op, a, b) if self.loose.contains(&i) => w.record(2, &[rel(*a), rel(*b), *op as u64, LOOSE]),
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -1255,6 +1263,11 @@ impl Module {
         w.finish()
     }
 }
+
+/// The flags of a [`Module::loosen`]ed operation: `arcp` (16) and `contract` (32). WinMac's 0x19
+/// becomes `fast` here, which also promises no NaN or infinity, so Metal's compiler drops the tests
+/// for them; its reordering and dropped zero signs made no hot program smaller (#745).
+const LOOSE: u64 = 0x30;
 
 const MODULE_BLOCK: u64 = 8;
 const PARAMATTR_BLOCK: u64 = 9;
