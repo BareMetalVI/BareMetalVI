@@ -34,6 +34,8 @@ pub mod posix {
     }
 }
 mod registry;
+#[cfg(target_os = "macos")]
+mod rt_builder;
 pub mod runtime;
 // shortcut: macOS x86_64 only while `host_posix` is its one user; dstorage's own table (#130)
 // can call it once both land, with the gate widened to `not(windows)`.

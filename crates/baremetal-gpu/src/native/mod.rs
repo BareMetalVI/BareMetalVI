@@ -83,6 +83,8 @@ pub mod offline;
 mod pipeline_trace;
 pub(super) mod pool_chunks;
 mod prep_slot;
+#[cfg(target_os = "macos")]
+pub mod rt;
 pub mod shaders;
 pub mod silent;
 pub mod state;
