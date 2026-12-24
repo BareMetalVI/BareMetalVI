@@ -296,8 +296,7 @@ pub(crate) fn queue_made() {
 
 pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Whether the host orders its work: residency sets are in use (the heaps' own, and the
-    /// pool's once it was added to the queue).
+    /// Whether the host orders work. Heap sets can hide accesses from the first encoder (#1138).
     pub(crate) std::cell::Cell<bool>,
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
@@ -309,6 +308,8 @@ pub struct Queue(
     pub(crate) std::cell::Cell<u64>,
     /// Persistent pool of `MTLFence`s reused across command buffers on this ordered queue.
     pub(crate) std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLFence>>>>,
+    /// Whether make_resident has attached the pool set to this particular queue (#1138).
+    pub(crate) std::cell::Cell<bool>,
 );
 
 impl Queue {
@@ -1152,7 +1153,7 @@ pub struct SyncDevice<D = Dev> {
 
 impl Metal {
     fn sync_device(&self) -> SyncDevice<&Dev> {
-        SyncDevice { dev: &self.dev, ordered: self.residency_sets && !self.pool_sets }
+        SyncDevice { dev: &self.dev, ordered: self.residency_sets }
     }
 
     pub fn shared_sync_device(&self) -> SyncDevice {
@@ -1173,10 +1174,14 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             .ok_or("newCommandQueue failed")?;
         queue_made();
         let order = crate::gfx::track_event(self.dev.borrow().newSharedEvent().ok_or("newSharedEvent failed")?);
-        // With the heaps' sets alone the host orders the queue's work from the start; with the
-        // pool's set too, from when that set joins the queue (`make_resident`).
-        let ordered = self.ordered;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
+        Ok(Queue(
+            q,
+            std::cell::Cell::new(self.ordered),
+            order,
+            std::cell::Cell::new(0),
+            Default::default(),
+            std::cell::Cell::new(false),
+        ))
     }
 
     pub fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1442,8 +1447,9 @@ impl ComputeBackend for Metal {
             }
             set.commit();
         }
-        if !queue.1.replace(true) {
+        if !queue.5.replace(true) {
             queue.0.addResidencySet(&set);
+            queue.1.set(true);
             self.count(|c| c.queues += 1);
         }
         Ok(())

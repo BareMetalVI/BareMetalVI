@@ -211,8 +211,40 @@ fn triangle_offscreen() {
 }
 
 #[test]
+fn heap_ordering_precedes_pool_attachment() {
+    let Some(m) = backend() else { return };
+    let m = m.with_residency_sets(true);
+    if !m.residency_sets() {
+        return;
+    }
+    let first = m.create_queue().unwrap();
+    let second = m.shared_sync_device().create_queue().unwrap();
+    for (i, q) in [&first, &second].into_iter().enumerate() {
+        assert_eq!(m.queue_commit_progress(q), Some((0, 0)));
+        assert_eq!(m.residency_counts().queues, i as u64);
+        m.make_resident(q, &[]).unwrap();
+        m.make_resident(q, &[]).unwrap();
+        assert_eq!(m.residency_counts().queues, i as u64 + 1);
+    }
+
+    let heaps = m.with_heap_sets();
+    let q = heaps.create_queue().unwrap();
+    assert_eq!(heaps.queue_commit_progress(&q), Some((0, 0)));
+    heaps.make_resident(&q, &[]).unwrap();
+    assert_eq!(heaps.residency_counts().queues, 2);
+
+    let named = heaps.with_residency_sets(false);
+    let q = named.create_queue().unwrap();
+    assert_eq!(named.queue_commit_progress(&q), None);
+    named.make_resident(&q, &[]).unwrap();
+    assert_eq!(named.queue_commit_progress(&q), None);
+    assert_eq!(named.residency_counts().queues, 2);
+}
+
+#[test]
 fn indexed_draw_with_depth_test_and_depth_sampling() {
     let Some(m) = backend() else { return };
+    let m = m.with_residency_sets(true);
     let s = Scene::new(&m, Some((true, Compare::Less)));
     // Left half: an indexed quad (4 vertices, 6 u16 indices) at z 0.25, green. Drawn second, a
     // full-screen red triangle at z 0.75 is behind it where they overlap and in front of nothing else.
@@ -284,22 +316,40 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         count: None,
         barrier_before: BarrierBefore::None,
     }];
-    s.submit(&[
+    let mut passes = [
         s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0]),
         Pass::Compute(&sample),
-    ]);
+    ];
+    // Heap sets hide the depth read from Metal even before make_resident attaches the pool
+    // set. Reuse one queue and vary both depths so an earlier value is distinguishable (#1138).
+    let q = m.create_queue().unwrap();
+    let done = m.create_fence(0).unwrap();
+    for tick in 1..=32 {
+        let near = if tick % 2 == 1 { 0.25 } else { 0.125 };
+        let Pass::Render(pass) = &mut passes[0] else { unreachable!() };
+        pass.draws[0].root = s.root(near);
+        pass.draws[1].root = s.root(near + 0.5);
+        out.write(0, &[-4.0f32; W * W * 4]);
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&done, tick)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&done, tick, 10_000), "GPU did not finish");
 
-    let p = s.pixels();
-    assert_eq!(px(&p, 4, 8), [0, 255, 0, 255], "quad (z 0.25) in front");
-    assert_eq!(
-        px(&p, 12, 8),
-        [255, 0, 0, 255],
-        "triangle where only it covers"
-    );
-    let depth: Vec<f32> = out.read(0, cells * 4);
-    let d = |x: usize, y: usize| depth[(y * W + x) * 4];
-    assert!((d(4, 8) - 0.25).abs() < 1e-6, "depth left {}", d(4, 8));
-    assert!((d(12, 8) - 0.75).abs() < 1e-6, "depth right {}", d(12, 8));
+        let depth: Vec<f32> = out.read(0, cells * 4);
+        for (i, pixel) in s.pixels().into_iter().enumerate() {
+            let left = i % W < W / 2;
+            let color = if left { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            let expected = if left { near } else { near + 0.5 };
+            assert_eq!(pixel, color, "color at pixel {i} on submission {tick}");
+            assert_eq!(depth[4 * i], expected, "depth at pixel {i} on submission {tick}");
+        }
+    }
 }
 
 #[test]
