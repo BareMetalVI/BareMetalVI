@@ -196,7 +196,8 @@ mod tests {
     fn a_failed_command_buffer_does_not_hold_the_next_one() {
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap();
-        let region = Region::new(page_size(), None).unwrap();
+        // Kept: a failed assertion must not unmap what a command buffer in flight still writes.
+        let region = std::mem::ManuallyDrop::new(Region::new(page_size(), None).unwrap());
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         // SAFETY: inside the region; the GPU is idle.
         unsafe { std::ptr::write_bytes(region.ptr, 0x5A, 64) };
@@ -229,6 +230,9 @@ mod tests {
             .unwrap();
         };
         submit(&[(&never, 1)], &fill, 1);
+        // Each wait may last 5 s: committed together, both would run out before the first could
+        // let the second go, on a shared event too.
+        std::thread::sleep(Duration::from_secs(1));
         submit(&[], &copy, 2);
         assert!(
             m.wait(&fence, 2, 30_000),
