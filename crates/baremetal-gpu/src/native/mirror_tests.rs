@@ -6698,8 +6698,8 @@ fn planned_arguments_are_the_reference_ones() {
     }
 }
 
-/// What `BAREMETAL_TRACE_FRAME_TIME` itself costs a prepared draw whose tables are clean: run once
-/// without it, once with `=1` and once with `=3`.
+/// What a prepared draw whose tables are clean costs, whole and by step. Run it without
+/// `BAREMETAL_TRACE_FRAME_TIME`, with `=1` and with `=3` to see what the trace itself costs.
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
 fn prepared_draw_benchmark() {
@@ -6771,6 +6771,7 @@ fn prepared_draw_benchmark() {
         arena.prep.prep_ps_roots.push(p.ps_root.take());
         arena.prep.preps.push(p);
     };
+    let trace = std::env::var("BAREMETAL_TRACE_FRAME_TIME").unwrap_or_default();
     for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
         h.arg_plan = mode;
         let mut ns: Vec<f64> = (0..31)
@@ -6793,7 +6794,7 @@ fn prepared_draw_benchmark() {
             })
             .collect();
         ns.sort_by(f64::total_cmp);
-        println!("prepared draw, clean tables: plan {mode:?}, trace {}: median {:.0} ns", frame_time::enabled(), ns[15]);
+        println!("prepared draw, clean tables: plan {mode:?}, trace {trace:?}: median {:.0} ns", ns[15]);
     }
     // The argument step alone.
     for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
@@ -6815,4 +6816,57 @@ fn prepared_draw_benchmark() {
         ns.sort_by(f64::total_cmp);
         println!("one stage's arguments: plan {mode:?}: median {:.0} ns", ns[15]);
     }
+    // The other steps, each alone over the same draws, and the whole submission.
+    h.arg_plan = PrepMode::Off;
+    let median = |what: &str, step: &mut dyn FnMut(&Cmd<Recording>)| {
+        let mut ns: Vec<f64> = (0..31)
+            .map(|_| {
+                let started = Instant::now();
+                black_box(&cmds).iter().for_each(&mut *step);
+                started.elapsed().as_nanos() as f64 / DRAWS as f64
+            })
+            .collect();
+        ns.sort_by(f64::total_cmp);
+        println!("step {what}: median {:.0} ns", ns[15]);
+    };
+    median("forget released", &mut |_| h.forget_released());
+    {
+        let _tables = h.clean_tables.begin(true);
+        let mut check = descriptor_batch::Check::default();
+        median("clean table check", &mut |c| {
+            let Cmd::Draw { root, binding, .. } = c else { unreachable!() };
+            check.sync_tables(&h, root, binding.as_deref());
+        });
+    }
+    let typed = Binding { typed_buffers: true, ..(*binding).clone() };
+    median("typed buffers, nothing pending", &mut |c| {
+        let Cmd::Draw { root, heaps, .. } = c else { unreachable!() };
+        h.materialize_typed_buffers(root, Some(&typed), heaps.0.as_ref());
+    });
+    median("two vertex buffers and an index buffer", &mut |c| {
+        let Cmd::Draw { vertex, index: Some((at, len, _)), .. } = c else { unreachable!() };
+        for &(_, at, len) in vertex {
+            black_box(h.resolve_span_fast(at, u64::from(len)).unwrap());
+        }
+        black_box(h.resolve_span_fast(*at, u64::from(*len)).unwrap());
+    });
+    let (mut prep, mut ranges) = (empty_prep(), Vec::new());
+    median("heap ranges of two stages", &mut |c| {
+        let Cmd::Draw { root, binding: Some(b), .. } = c else { unreachable!() };
+        ranges.clear();
+        push_stage_heap_ranges(&b.heap_access, false, root, Some(&heap), &mut prep, 0, &mut ranges);
+        push_stage_heap_ranges(&b.heap_access, true, root, Some(&heap), &mut prep, 0, &mut ranges);
+        black_box(&ranges);
+    });
+    let mut list = NativeList::default();
+    list.cmds = cmds;
+    let mut ns: Vec<f64> = (0..31)
+        .map(|_| {
+            let started = Instant::now();
+            h.execute(&(), &[&list], &[], &[]).unwrap();
+            started.elapsed().as_nanos() as f64 / DRAWS as f64
+        })
+        .collect();
+    ns.sort_by(f64::total_cmp);
+    println!("whole submission, fake backend: median {:.0} ns a draw", ns[15]);
 }

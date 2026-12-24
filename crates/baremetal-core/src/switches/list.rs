@@ -616,7 +616,7 @@ super::switches! {
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
-        "Logs a per-frame host time breakdown, plus load, DirectStorage and peak footprint totals once; 2 also splits GPU idle";
+        "Logs a per-frame host time breakdown, and run totals once; 2 also splits GPU idle; 3 times nothing per draw";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,

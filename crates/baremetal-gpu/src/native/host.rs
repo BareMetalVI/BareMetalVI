@@ -1113,7 +1113,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
             arg_plan: super::command_verify::PrepMode::read(&baremetal_core::switches::ARG_PLAN),
             #[cfg(target_os = "macos")]
-            trace_mirrors: frame_time::enabled(),
+            trace_mirrors: frame_time::detailed(),
             memory,
             buffers: RefCell::default(),
             pool_chunks,

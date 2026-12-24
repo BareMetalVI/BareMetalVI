@@ -349,7 +349,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_TEXBUF_WINDOW`](#baremetal_texbuf_window) | bool | on | number | kill switch | Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23) |
 | `BAREMETAL_TRACE_ARCHIVE` | bool | off | number | diagnostic | Logs one line per pipeline archive writer round with what was added and what is left |
 | `BAREMETAL_TRACE_COMMITS` | bool | off | number | diagnostic | Logs each command buffer when committed (encoders, pipelines, counts) and when it completes |
-| [`BAREMETAL_TRACE_FRAME_TIME`](#baremetal_trace_frame_time) | bool | off | number | diagnostic | Logs a per-frame host time breakdown, plus load, DirectStorage and peak footprint totals once; 2 also splits GPU idle |
+| [`BAREMETAL_TRACE_FRAME_TIME`](#baremetal_trace_frame_time) | bool | off | number | diagnostic | Logs a per-frame host time breakdown, and run totals once; 2 also splits GPU idle; 3 times nothing per draw |
 | `BAREMETAL_TRACE_GATE` | bool | off | number | diagnostic | Records the largest dispatch record each gate let run or stopped and logs it once a second |
 | `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures; names keeps labels without encoder execution status |
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |
@@ -911,8 +911,14 @@ Off.
 - `1`: the frame line. Its fields are described in `docs/native-host-diagnostics.md` (search
   `BAREMETAL_TRACE_FRAME_TIME=1`).
 - `2`: the frame line plus the GPU idle split below.
+- `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
+  comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds` and `draws`
+  (`Metric::light`). A field it does not measure is left out of the line, not written as 0. Barrier
+  hazard tracking for compute dispatches still runs. Test:
+  `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 
-With either value, every 64 presents a `dropped or zeroed work so far` line also gives run totals
+With any of them, every 64 presents a `dropped or zeroed work so far` line also gives run totals
 of work the host drops or replaces with zeros (#17): `depth_rect_clears` (rectangle depth clears,
 dropped), `zero_texture_reads` (texture reads that skipped an upload on the zeroed-texture guess),
 `shaders_refused` (all shader refusals) and `unimplemented_zero` (unimplemented import calls that
