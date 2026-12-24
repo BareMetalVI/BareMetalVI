@@ -17,6 +17,8 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 > [!NOTE]
 > **Development is open to everyone again (2026-12-10).** The code freeze is over: `main` now carries the core team's stable build, and pull requests are welcome. Every pull request goes to `beta` first. Read [How we work](#how-we-work) before you start. The one open issue is the roadmap, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023), and its top priority is the CPU bottleneck.
+>
+> **Work has restarted (2026-12-24)** after a pause that began on 2026-12-12. We are working on two things: CPU time on the submit thread, and GPU time for ray tracing. See [What we are working on now](#what-we-are-working-on-now).
 
 ## Where we are
 
@@ -25,6 +27,19 @@ The title boots, plays its opening movie, shows its start screen and every setup
 Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
+
+### What we are working on now
+
+None of this is in `main` or `beta` yet. All of it is off by default, and it still needs a picture check. The numbers are medians from a few headless runs on an M5 Max (native arm64, Series X). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
+
+| Work | So far |
+| --- | --- |
+| Encoding on a second thread, plus a new frame pacing mode | About 71 to 58 ms per frame indoors, and about 95 to 85 ms in busy outdoor scenes. With lighter timing code in the run: 55 ms indoors (18 fps) and 75 ms outdoors (13 fps) |
+| Cheaper software ray traversal | About 10 ms less GPU time per frame with ray tracing on |
+| Hardware ray tracing through Metal | Runs without GPU errors in first tests. We are still checking that rays hit the right things, so there is no speed figure |
+| Translating resource table slots, now the biggest CPU cost | About 24 ms per frame outdoors on one thread. Slots almost never change after a draw is recorded (about 1 in 130,000), so we have started moving this work to the recording threads. No result yet |
+
+Known problem: a rare crash at start-up (2 of 45 launches in one night). We have not found the cause yet.
 
 ### Progress
 
