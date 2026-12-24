@@ -591,6 +591,8 @@ super::switches! {
         "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
     METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Logs the sizes and formats of the bottom levels built and how many had the inputs of their last build (CPU cost)", requires METAL_RT;
+    METAL_RT_REFIT: Bool = "off", Metal, Experimental, OnlyOne,
+        "Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge)", requires METAL_RT;
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

@@ -1,4 +1,4 @@
-//! When a title's update of a bottom level could be a Metal refit. Only counted, with the census.
+//! `BAREMETAL_METAL_RT_REFIT`: when a title's update of a bottom level is a Metal refit.
 //!
 //! A refit keeps the tree of the last full build. Its hits are a full build's only over the same
 //! triangles, and a corner that build saw as NaN stays out of the tree. So the decode kernels, which
@@ -17,6 +17,19 @@ use std::sync::{Mutex, OnceLock};
 const FIRST: u32 = 4;
 /// Refits in a row at most; levels take their full build in different frames.
 const MOST: u32 = 160;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn on() -> bool {
+    #[cfg(test)]
+    if TEST_ON.get() {
+        return true;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT)
+}
 
 /// Why an update, or a build, is a full one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +288,11 @@ pub(super) fn next(
 }
 
 impl Tree {
+    #[cfg(test)]
+    pub(super) fn told(&self) -> bool {
+        self.waiting.iter().all(|w| w.report.get().is_some())
+    }
+
     /// The build or refit [`next`] chose has these passes of `report`.
     pub(super) fn wait_for(&mut self, report: &Report, passes: Range<usize>, refit: bool) {
         if !passes.is_empty() {

@@ -6,10 +6,10 @@
 //! [`Metal::encode_structures`] encodes what it made. A top level is given to a shader as the Metal
 //! Shader Converter's header ([`Metal::structure_header`]).
 //!
-//! Every build is a full one, the title's updates too: a Metal refit keeps the first build's
-//! hierarchy, and once triangles have moved a ray may visit most of them. On an M5 Pro the rays of
-//! `tests::what_builds_cost` took 340 times as long after a refit of moved triangles as after a
-//! build, and WinMac's pull request 274 reports GPU hangs with refits that full builds did not have.
+//! Every build is a full one, the title's updates too, unless `BAREMETAL_METAL_RT_REFIT` is on
+//! (`structures_refit.rs`): a Metal refit keeps the first build's hierarchy, which rays pay for once
+//! triangles have moved apart, and WinMac's pull request 274 reports GPU hangs with refits that full
+//! builds did not have.
 //!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs and
 //! tools/macos/metal-bridge.sh.
@@ -176,16 +176,17 @@ struct Built {
     top: Option<(RawBuffer, Vec<Rc<Object>>)>,
     /// The call that last built or named it.
     used: Cell<u64>,
-    /// Its call's [`Prepared::lost`].
+    /// Its call's [`Prepared::lost`], and that of the full build a refit stands on.
     lost: Arc<AtomicBool>,
-    /// A bottom level's, while the census runs.
+    base: Arc<AtomicBool>,
+    /// A bottom level's, while refits are asked about.
     tree: RefCell<Option<refit::Tree>>,
 }
 
 impl Built {
     /// Whether the GPU may read it: a trace through a structure that was never built can hang it.
     fn whole(&self) -> bool {
-        !self.lost.load(Relaxed)
+        !self.lost.load(Relaxed) && !self.base.load(Relaxed)
     }
 }
 
@@ -240,7 +241,8 @@ pub(crate) struct Structures {
     counts: Counts,
     said: std::time::Instant,
     census: Option<census::Census>,
-    /// With the census, which counts what refits would do.
+    refit: bool,
+    /// With refits on, or the census, which counts what they would do.
     reports: Option<(Arc<refit::Spare>, refit::Counts)>,
 }
 
@@ -257,6 +259,7 @@ struct Build {
     object: Rc<Object>,
     descriptor: Retained<MTLAccelerationStructureDescriptor>,
     scratch_at: usize,
+    refit: bool,
 }
 
 /// The GPU work of one call.
@@ -534,10 +537,11 @@ impl Structures {
             top: Some((side, Vec::new())),
             used: Cell::new(0),
             lost: Arc::default(),
+            base: Arc::default(),
             tree: RefCell::default(),
         });
-        let census = census::Census::new();
-        let reports = census.is_some().then(Default::default);
+        let (census, refit) = (census::Census::new(), refit::on());
+        let reports = (refit || census.is_some()).then(Default::default);
         Ok(Structures {
             map: FastMap::default(),
             stand_in,
@@ -558,6 +562,7 @@ impl Structures {
             counts: Counts::default(),
             said: std::time::Instant::now(),
             census,
+            refit,
             reports,
         })
     }
@@ -611,6 +616,7 @@ impl Structures {
         dest: u64,
         top: bool,
         descriptor: Retained<MTLAccelerationStructureDescriptor>,
+        refit: bool,
     ) -> Result<Rc<Object>, Refusal> {
         let sizes = dev.accelerationStructureSizesWithDescriptor(&descriptor);
         let need = sizes.accelerationStructureSize as u64;
@@ -627,6 +633,9 @@ impl Structures {
             })
             .map(|b| b.object.clone())
             .filter(|o| (need..=2 * need).contains(&o.bytes));
+        // Nothing large enough stands: what would be a refit builds a new one.
+        let refit = refit && standing.is_some();
+        frame_time::count(Metric::RtRefits, u64::from(refit));
         let object = match standing {
             Some(object) => {
                 self.counts.in_place += 1;
@@ -648,7 +657,12 @@ impl Structures {
                 })
             }
         };
-        let scratch = sizes.buildScratchBufferSize.next_multiple_of(256);
+        let scratch = if refit {
+            sizes.refitScratchBufferSize
+        } else {
+            sizes.buildScratchBufferSize
+        }
+        .next_multiple_of(256);
         // One encoder's builds run in any order: a top level waits for the bottom levels, a
         // second build of an address for the first, and scratch is not shared.
         if prepared.stages.is_empty()
@@ -668,6 +682,7 @@ impl Structures {
             object: object.clone(),
             descriptor,
             scratch_at: stage.scratch,
+            refit,
         });
         stage.dests.push(dest);
         stage.scratch += scratch;
@@ -885,12 +900,13 @@ impl Structures {
             Level::Top(instances) => {
                 let (side, named) = self.instances(dev, instances)?;
                 let descriptor = top_descriptor(&side, instances.len(), usage);
-                let object = self.build(dev, prepared, stage, job.dest, true, descriptor)?;
+                let object = self.build(dev, prepared, stage, job.dest, true, descriptor, false)?;
                 write_header(&side, &object, instances.len());
                 return Ok(Rc::new(Built {
                     object,
                     top: Some((side, named)),
                     used,
+                    base: lost.clone(),
                     lost,
                     tree: RefCell::default(),
                 }));
@@ -904,10 +920,14 @@ impl Structures {
         if job.flags & ALLOW_UPDATE != 0 || self.map.contains_key(&job.dest) {
             usage |= MTLAccelerationStructureUsage::PreferFastBuild;
         }
+        if self.refit && job.flags & ALLOW_UPDATE != 0 {
+            usage |= MTLAccelerationStructureUsage::Refit;
+        }
         let standing = self
             .map
             .get(&job.dest)
             .filter(|b| Rc::strong_count(b) == 1 && b.whole());
+        let mut base = standing.map(|b| b.base.clone());
         let mut tree = self.reports.as_mut().map(|(_, counts)| {
             refit::next(
                 job,
@@ -916,6 +936,7 @@ impl Structures {
                 counts,
             )
         });
+        let refit = self.refit && tree.as_ref().is_some_and(|(_, refit)| *refit);
         let passes = prepared.decodes.len();
         let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
         let transforms = if moved > 0 {
@@ -939,7 +960,7 @@ impl Structures {
         }
         let object = if any {
             let descriptor = bottom_descriptor(&descriptors, usage);
-            self.build(dev, prepared, stage, job.dest, false, descriptor)?
+            self.build(dev, prepared, stage, job.dest, false, descriptor, refit)?
         } else {
             self.stand_in.clone()
         };
@@ -950,6 +971,7 @@ impl Structures {
             object,
             top: None,
             used,
+            base: base.take_if(|_| refit).unwrap_or_else(|| lost.clone()),
             lost,
             tree: RefCell::new(tree.map(|(tree, _)| tree)),
         }))
@@ -1132,7 +1154,7 @@ impl Structures {
             self.counts
         );
         if let Some((_, counts)) = &self.reports {
-            tracing::info!("metal rt refit: {counts}");
+            tracing::info!(on = self.refit, "metal rt refit: {counts}");
         }
         if let Some(census) = &mut self.census {
             census.say();
@@ -1297,11 +1319,10 @@ impl Metal {
                 .scratch
                 .as_ref()
                 .ok_or("no scratch buffer for structure builds")?;
-            let timed = self
-                .samples
-                .borrow_mut()
-                .as_mut()
-                .and_then(|s| s.structures(key("builds", builds.len())));
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                let refits = builds.iter().any(|b| b.refit);
+                s.structures(key(if refits { "refits" } else { "builds" }, builds.len()))
+            });
             let e = Encoding(
                 match &timed {
                     Some(d) => Some(cb.accelerationStructureCommandEncoderWithDescriptor(d)),
@@ -1311,6 +1332,16 @@ impl Metal {
             );
             order.wait_structures(&e);
             for b in builds {
+                if b.refit {
+                    // SAFETY: an earlier build of the same shape, allowing refits, stands there; it
+                    // is refitted in place, and the scratch is sized for it.
+                    unsafe {
+                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &b.object.accel, &b.descriptor, None, Some(scratch), b.scratch_at,
+                        );
+                    }
+                    continue;
+                }
                 e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
                     &b.object.accel,
                     &b.descriptor,
