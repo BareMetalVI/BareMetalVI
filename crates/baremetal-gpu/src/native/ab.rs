@@ -22,10 +22,11 @@ pub(super) enum Switch {
     CrowdDensity,
     TrafficDensity,
     SmallCuts,
+    SlotRuns,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 12] = [
+    const ALL: [(Self, switches::Switch); 13] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -38,6 +39,7 @@ impl Switch {
         (Self::CrowdDensity, switches::CROWD_DENSITY),
         (Self::TrafficDensity, switches::TRAFFIC_DENSITY),
         (Self::SmallCuts, switches::SMALL_CUTS),
+        (Self::SlotRuns, switches::SLOT_RUNS),
     ];
 
     /// The switch whose full name is `name`.
@@ -360,6 +362,14 @@ mod tests {
                 assert_eq!(selected, expected, "{i} {j}");
             }
         }
+    }
+
+    #[test]
+    fn slot_runs_can_change_inside_a_run() {
+        let schedule = Schedule::parse("SLOT_RUNS=1;15s").unwrap();
+        let [on, off] = [1, 2].map(|number| schedule.overrides(Phase { number, started: Instant::now() }));
+        assert!(Switch::resolve(on, Switch::SlotRuns, false) && !Switch::resolve(off, Switch::SlotRuns, true));
+        assert!(!Switch::resolve(on, Switch::ArgPlan, false));
     }
 
     #[test]

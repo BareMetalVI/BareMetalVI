@@ -35,6 +35,8 @@ pub(super) struct Written {
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
+    /// Every table of the submission's commands is clean under these.
+    covered: Cell<Option<Dependencies>>,
     entries: RefCell<HashMap<Heap, Clean>>,
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
@@ -50,6 +52,7 @@ pub(super) struct Preparation<'a>(&'a CleanTables);
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
+        self.0.covered.set(None);
         self.0.entries.borrow_mut().clear();
         self.0.partial.borrow_mut().clear();
     }
@@ -61,6 +64,15 @@ impl CleanTables {
         self.partial.borrow_mut().clear();
         self.active.set(enabled);
         Preparation(self)
+    }
+
+    /// Notes that every table of the submission's commands was found clean, until a slot is written.
+    #[cfg(target_os = "macos")]
+    pub fn cover(&self, dependencies: Dependencies) { self.covered.set(self.active.get().then_some(dependencies)); }
+
+    #[inline]
+    pub fn covered(&self, dependencies: impl FnOnce() -> Dependencies) -> bool {
+        self.covered.get().is_some_and(|c| c == dependencies())
     }
 
     #[cfg(test)]
@@ -197,6 +209,7 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
+        self.covered.set(None);
         let (addr, id, first, end) = table;
         if let Some(clean) = self.entries.borrow_mut().get_mut(&(addr, id)) {
             Self::cut(clean, first, end);
@@ -228,6 +241,7 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
+        self.covered.set(None);
         for (&(addr, _), clean) in self.entries.borrow_mut().iter_mut() {
             if addr == heap {
                 Self::cut(clean, first, end);
@@ -262,6 +276,30 @@ impl CleanTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cover_ends_with_the_first_write_change_or_submission() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let table = (100, std::ptr::dangling::<()>(), 4, 16);
+        clean.cover(deps);
+        assert!(!clean.covered(|| deps), "outside a submission nothing is kept");
+        {
+            let _scope = clean.begin(true);
+            clean.cover(deps);
+            clean.mark(table, deps);
+            assert!(clean.covered(|| deps) && !clean.covered(|| Dependencies { spans: 4, ..deps }));
+            clean.invalidate(100, 40, 41);
+            assert!(!clean.covered(|| deps));
+            clean.cover(deps);
+            clean.mark_partial(table, deps, 2..3);
+            assert!(!clean.covered(|| deps));
+            clean.cover(deps);
+        }
+        let _scope = clean.begin(true);
+        assert!(!clean.covered(|| deps));
+    }
+
     #[test]
     fn boundaries_dependencies_and_overlapping_writes() {
         let clean = CleanTables::default();
