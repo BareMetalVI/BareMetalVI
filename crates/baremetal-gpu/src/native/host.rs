@@ -7489,7 +7489,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.take_told_slots();
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
-        self.take_slots(lists);
+        let _slots = self.take_slots(lists);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console

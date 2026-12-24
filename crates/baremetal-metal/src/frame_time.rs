@@ -270,8 +270,9 @@ metrics! {
     SlotLetGo => ("slot_let_go", Count),
     // Commands whose tables were looked at in their turn, as with the switch off.
     SlotLate => ("slot_late", Count),
-    // `verify`: slots that differ from today's.
+    // `verify`: slots that differ from today's, and those the title wrote between their read and the end of the submission.
     SlotDiffers => ("slot_differs", Count),
+    SlotRaced => ("slot_raced", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
