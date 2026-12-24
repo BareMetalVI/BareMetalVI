@@ -272,6 +272,11 @@ impl Fixture {
         f
     }
 
+    /// Shows `len` bytes of the pool from `at` at title address `va` too.
+    pub(super) fn show(&self, t: &Title<Metal>, va: u64, len: usize, at: usize) {
+        t.host.memory().mapped(va as usize, len, &self.info, at);
+    }
+
     pub(super) fn put<T: Copy>(&self, at: usize, v: &[T]) {
         // SAFETY: inside the pool's own mapping; the GPU is idle.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.mem.primary.add(at).cast(), v.len()) };

@@ -12,6 +12,7 @@ use crate::structure::Map;
 mod rect;
 mod synchronized;
 mod exchanges;
+mod reuse;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]

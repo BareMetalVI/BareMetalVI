@@ -401,6 +401,7 @@ fn lower_program_with(
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
         lower.shadow_occlusion = options.shadow_occlusion;
+        lower.bvh_branch = options.bvh_branch;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -885,6 +886,8 @@ struct Lower<'a> {
     barrier_fence: BarrierFence,
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
+    /// [`Options::bvh_branch`](super::Options).
+    bvh_branch: u8,
     lds_bounds: bool,
     lds_first_init: bool,
     frame_seconds_at: Option<u32>,
@@ -1856,6 +1859,7 @@ impl<'a> Lower<'a> {
             lds_bounds: false,
             lds_first_init: false,
             shadow_occlusion: false,
+            bvh_branch: 0,
             frame_seconds_at: None,
             native_f16: false,
             half_outputs: half_outputs(&x.native.io),
@@ -2906,6 +2910,12 @@ impl<'a> Lower<'a> {
             }
         }
         self.set_early_depth();
+        if self.bvh_branch > 1 && self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("image_bvh")) {
+            // The page table, the view addresses and the view-stride table: the host's own.
+            let strides = self.s.root_srvs.iter().find(|r| r.0 == VIEW_STRIDES).map(|r| r.1);
+            let tables: Vec<V> = [self.s.memory, self.s.view_addresses, strides].into_iter().flatten().collect();
+            self.s.m.reuse(&tables);
+        }
         let table_entries = self.table_entries.into_iter().collect();
         Ok(Lowered {
             #[cfg(test)]

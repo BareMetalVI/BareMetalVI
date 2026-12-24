@@ -74,6 +74,7 @@ pub fn options() -> Options {
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
+        bvh_branch: bvh_branch(),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
@@ -96,6 +97,17 @@ pub fn options() -> Options {
         sampler_words: true,
         ..Options::default()
     }
+}
+
+/// `BAREMETAL_BVH_BRANCH`: how the ray node tests are written (`Options::bvh_branch`); 0 while the
+/// builder is off, as no node is read then. Part of the options, so of the shader cache key.
+fn bvh_branch() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::BVH_BRANCH.var().as_deref().map(str::trim) {
+        Ok("1") if builder_runs() => 1,
+        Ok("2") if builder_runs() => 2,
+        _ => 0,
+    })
 }
 
 /// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
@@ -243,9 +255,37 @@ fn translate_cached_on_miss(
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
+    let shader = crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
     #[cfg(not(target_os = "macos"))]
-    return translate(container);
+    let shader = translate(container);
+    if o.bvh_branch > 0 && shader.as_ref().is_ok_and(|s| s.stage == baremetal_shader::HwStage::Cs) {
+        note_node_tests(container, o.bvh_branch);
+    }
+    shader
+}
+
+/// The ray node tests (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`) in a compute
+/// container's code, which it holds packed.
+fn node_tests(container: &[u8]) -> usize {
+    let programs = baremetal_shader::Container::parse(container)
+        .ok()
+        .and_then(|c| baremetal_shader::native_programs(c.part(baremetal_shader::FourCC::DXIL)?.data).ok())
+        .unwrap_or_default();
+    let list = programs.iter().filter_map(|p| baremetal_shader::gfx10::decode(&p.code).ok()).flatten();
+    list.filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))).count()
+}
+
+/// Says that a ray program was given `BAREMETAL_BVH_BRANCH`'s node tests, translated now or taken
+/// from the cache.
+fn note_node_tests(container: &[u8], mode: u8) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static PROGRAMS: AtomicUsize = AtomicUsize::new(0);
+    let node_tests = node_tests(container);
+    if node_tests > 0 {
+        let programs = PROGRAMS.fetch_add(1, Relaxed) + 1;
+        let program = &blake3::hash(container).to_hex()[..8];
+        tracing::info!(program, node_tests, mode, programs, "bvh branch: a ray program");
+    }
 }
 
 /// A compute shader's container translated for dispatches of thread counts

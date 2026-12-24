@@ -577,6 +577,11 @@ pub struct Options {
     pub bvh_no_hit: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
+    /// How ray node tests that read their nodes are written (`lower::bvh`), with the same results:
+    /// 0 both the box and the triangle test in every lane; 1 each lane runs its node's test alone;
+    /// 2 that, and equal page-table lookups are made once (`bitcode::reuse`). Programs without a
+    /// node test are the same whatever it is.
+    pub bvh_branch: u8,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
     /// memory fences (`lower::builder`; the fence half of bulbulogludemir's VIctory-Metal port,
     /// #422). Each `buffer_atomic*` and `global_atomic*` stands between two fences and each
@@ -688,6 +693,7 @@ impl Default for Options {
             no_comm_waves: false,
             bvh_no_hit: false,
             shadow_occlusion: false,
+            bvh_branch: 0,
             builder_fenced: false,
             view_marks: false,
             atomic_locks: false,

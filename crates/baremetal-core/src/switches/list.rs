@@ -199,6 +199,9 @@ super::switches! {
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
+    BVH_BRANCH: Enum = "0", Gpu, Experimental, Value,
+        "Ray node tests, builder on: 1 runs only the test a lane needs, 2 also shares equal page-table lookups; same results",
+        requires BVH_BUILDER;
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
