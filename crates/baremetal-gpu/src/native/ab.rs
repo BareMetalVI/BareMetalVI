@@ -16,17 +16,24 @@ pub(super) enum Switch {
     EncodeThread,
     SyncNamedOfflock,
     ArgPlan,
+    DrawDistance,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 6] = [
+    const ALL: [(Self, switches::Switch); 7] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::DrawDistance, switches::DRAW_DISTANCE),
     ];
+
+    /// The switch whose full name is `name`.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, registered)| registered.name == name).map(|&(switch, _)| switch)
+    }
 
     fn bit(self) -> u8 {
         1 << self as u8
@@ -82,15 +89,21 @@ impl Schedule {
                 .split_once('=')
                 .ok_or("expected SWITCH=0 or SWITCH=1")?;
             let name = name.trim();
-            let Some(&(switch, _)) = Switch::ALL.iter().find(|(_, registered)| {
+            let Some(&(switch, registered)) = Switch::ALL.iter().find(|(_, registered)| {
                 registered.name.strip_prefix("BAREMETAL_") == Some(name) || registered.name == name
             }) else {
                 return Err(format!(
                     "{name:?} is launch-only or unavailable in this build"
                 ));
             };
-            // Only a run started with it on keeps the buffer registry its scan reads.
-            if matches!(switch, Switch::SyncNamedOfflock) && offlock_launch() == Mode::Off {
+            let ready = match switch {
+                // Only a run started with it on keeps the buffer registry its scan reads.
+                Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
+                // 1 is the scale of the launch, 0 the title's own.
+                Switch::DrawDistance => super::title_scales::holds_for(registered.name),
+                _ => true,
+            };
+            if !ready {
                 return Err(format!("{name} must also be on at launch"));
             }
             let bit = switch.bit();
@@ -316,6 +329,7 @@ mod tests {
             "AMBIENT_LIST_LOCAL=1;60s",
             "TIMER_COALESCE_PUMP=1;60s",
             "NOT_A_SWITCH=1;60s",
+            "DRAW_DISTANCE=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",

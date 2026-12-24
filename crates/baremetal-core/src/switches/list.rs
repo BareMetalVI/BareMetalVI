@@ -65,6 +65,8 @@ super::switches! {
         "Lifted runtime: on a trap (rt_trap), also logs the thread's TLS array, its first two slots and first epoch";
 
     // Loader
+    DRAW_DISTANCE: Float = "1", Loader, Stable, Value,
+        "How far the title draws its world, 0.2 to 1.5 of its own distance (0.7 or 70%); out of range warns, ignored";
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
     MAX_FRAME_DELTA: Float = "unset", Loader, Experimental, Value,

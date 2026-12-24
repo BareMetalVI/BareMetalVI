@@ -387,6 +387,8 @@ metrics! {
     ComputeBarrierPassBoundaries => ("compute_barrier_pass_boundaries", Count),
     RenderBarrierPassBoundaries => ("render_barrier_pass_boundaries", Count),
     Draws => ("draws", Count),
+    // Numbers of the title's that hold a scaled value (`BAREMETAL_DRAW_DISTANCE`).
+    TitleScalesHeld => ("title_scales_held", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
     EncBlit => ("enc_blit", Ms),
@@ -453,7 +455,7 @@ impl Metric {
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
-                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
+                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
             )

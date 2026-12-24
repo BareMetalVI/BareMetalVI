@@ -9,10 +9,12 @@ containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
-`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, and
-`BAREMETAL_SYNC_NAMED_OFFLOCK`. Started helpers wait idle while off.
-`BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
-scan reads is kept from the start, also while a phase has it off.
+`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`,
+`BAREMETAL_SYNC_NAMED_OFFLOCK`, and `BAREMETAL_DRAW_DISTANCE`. Started helpers wait
+idle while off. `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer
+registry its scan reads is kept from the start, also while a phase has it off.
+`BAREMETAL_DRAW_DISTANCE` must also be set at launch, to its scale: in a schedule `1`
+is that scale and `0` the title's own.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are
