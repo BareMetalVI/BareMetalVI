@@ -44,6 +44,7 @@ mod early_depth_tests;
 mod shader_opt;
 mod builder;
 pub(in crate::emit) use shader_opt::lockstep_first;
+pub use shader_opt::check_same_lanes;
 mod native32;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -85,6 +86,9 @@ pub(crate) struct Lowered {
     pub synchronized: bool,
     #[cfg(test)]
     pub lone_skips: usize,
+    /// First-lane reads of a mesh program all lanes agree on, and the others (`bitcode/same_lanes.rs`).
+    #[cfg(test)]
+    pub same_lanes: [usize; 2],
     #[cfg(test)]
     pub values: Option<super::bitcode::TestProgram>,
     #[cfg(test)]
@@ -2951,6 +2955,8 @@ impl<'a> Lower<'a> {
                 return Err(unsupported(0, "a value outside the dispatch guard"));
             }
         }
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let same_lanes = self.s.m.drop_same_lane_reads();
         // Metal's converter refuses a pipeline over 32 KiB of thread-group memory. The title's
         // LDS can fill all of it, and the exchange slots come on top (#183).
         if self.x.native.stage == HwStage::Cs && self.s.group_shared_bytes() > METAL_GROUP_SHARED_BYTES {
@@ -3001,6 +3007,8 @@ impl<'a> Lower<'a> {
             synchronized: self.synchronized,
             #[cfg(test)]
             lone_skips: self.lone.len(),
+            #[cfg(test)]
+            same_lanes,
             #[cfg(test)]
             uniform_barriers: self.s.m.calls_on_all_paths("dx.op.barrier"),
             #[cfg(test)]

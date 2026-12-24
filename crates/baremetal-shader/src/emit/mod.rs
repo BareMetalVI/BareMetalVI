@@ -289,6 +289,8 @@ mod console_tests;
 #[cfg(test)]
 mod lone_skip_tests;
 #[cfg(test)]
+mod same_lane_tests;
+#[cfg(test)]
 mod synchronized_tests;
 #[cfg(test)]
 mod communicating_tests;
@@ -300,6 +302,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use heap_access::{StageHeapAccess, classify_heap_access};
+pub use lower::check_same_lanes;
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,

@@ -56,6 +56,14 @@ pub(super) const LEGACY_MUL: u32 = 524288;
 pub(super) const SHORT_NORMS: u32 = 1048576;
 /// The bit of the branches each lane decides alone (`lone_skip.rs`).
 pub(super) const LONE_SKIPS: u32 = 2097152;
+/// The bit of the first-lane reads all lanes agree on (`bitcode/same_lanes.rs`).
+pub(super) const SAME_LANES: u32 = 67108864;
+
+/// Whether a mesh program counts the lanes that hold another value than the first one where bit
+/// 67108864 has proven them alike (bit 268435456, only together with it).
+pub fn check_same_lanes() -> bool {
+    on(SAME_LANES) && on(268435456)
+}
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute
