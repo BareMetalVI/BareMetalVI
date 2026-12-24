@@ -6629,3 +6629,205 @@ fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     crate::descriptor::forget(key_depth);
     crate::descriptor::forget(key_plain);
 }
+
+// Hold every prepared argument, as happens when streaming remaps arrive while one long
+// submission is being prepared. A table is immutable until the last user is finished.
+#[test]
+fn memory_table_versions_during_streaming_keep_their_original_lookups() {
+    let mut h = NativeHost::new(Recording::default());
+    h.memory_table_fast = super::super::command_verify::PrepMode::On;
+    let heap = h.host_heap().unwrap();
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x3000_0000,
+        len: 4 << 20,
+        memory_entry: None,
+    };
+    const PAGE: usize = 1 << 16;
+    const BASE: usize = 7 << 28;
+    const COUNT: usize = 48;
+    for i in 0..COUNT {
+        h.memory.mapped(BASE + (i << 28), PAGE, &pool, i * PAGE);
+    }
+    let mut saved = Vec::new();
+    let mut allocated = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    let mut probes: Vec<u64> = (0..COUNT).map(|i| (BASE + (i << 28) + 8) as u64).collect();
+    probes.extend([
+        0,
+        (BASE + PAGE) as u64,
+        1 << 40,
+        u64::MAX,
+        (BASE + (80 << 28)) as u64,
+    ]);
+    let started = std::time::Instant::now();
+    let before = h.backend.host_buffers.get();
+    for step in 0usize..96 {
+        let va = BASE + ((step * 7 % COUNT) << 28);
+        if step % 5 == 0 {
+            h.memory.unmapped(va, PAGE);
+        } else {
+            h.memory.mapped(va, PAGE, &pool, (step + 17) % 64 * PAGE);
+        }
+        if step == 28 || step == 56 {
+            h.memory.mapped(BASE + (80 << 28), PAGE, &pool, step * PAGE);
+        } else if step == 38 {
+            h.memory.unmapped(BASE + (80 << 28), PAGE);
+        }
+        let table = h.memory_table(&heap).unwrap();
+        if seen.insert(Rc::as_ptr(&table.buf)) {
+            allocated += table.buf._memory.as_ref().unwrap().len() * 4;
+        }
+        let maps = h.memory.mappings_addr().1;
+        let expected = addr::build(&maps, &mut h.contract.borrow_mut().pairs, heap.count as u32);
+        let values = probes
+            .iter()
+            .map(|&v| addr::lookup(&expected, v))
+            .collect::<Vec<_>>();
+        saved.push((table, values));
+        if step % 19 == 8 {
+            h.memory.pool_created(&pool);
+            assert!(Rc::ptr_eq(
+                &saved.last().unwrap().0,
+                &h.memory_table(&heap).unwrap()
+            ));
+        }
+    }
+    let buffers = h.backend.host_buffers.get() - before;
+    eprintln!(
+        "streaming versions={} buffers={buffers} bytes={allocated} elapsed={:?}",
+        saved.len(),
+        started.elapsed()
+    );
+    for (i, (table, expected)) in saved.iter().enumerate() {
+        // SAFETY: each table holds its backend allocation. All accesses stay in the
+        // initialized part of the allocation, and no writers are active in this loop.
+        let words =
+            unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), table.byte_len() / 4) };
+        for (&va, want) in probes.iter().zip(expected) {
+            assert_eq!(&addr::lookup(words, va), want, "table {i}, VA {va:#x}");
+        }
+    }
+    assert!(
+        buffers <= 18 && allocated < (64 << 20),
+        "retained {buffers} unique buffers, {allocated} bytes"
+    );
+}
+
+#[test]
+fn memory_table_guest_jobs_read_the_current_map_from_byte_zero() {
+    let mut h = NativeHost::new(Recording::default());
+    h.memory_table_fast = super::super::command_verify::PrepMode::On;
+    let heap = h.host_heap().unwrap();
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x3000_0000,
+        len: 4 << 20,
+        memory_entry: None,
+    };
+    const PAGE: usize = 1 << 16;
+    const BASE: usize = 7 << 28;
+    for i in 0..48 {
+        h.memory.mapped(BASE + (i << 28), PAGE, &pool, i * PAGE);
+    }
+    let mut held = Vec::new();
+    let mut guests = Vec::new();
+    for step in 0..26 {
+        if step == 16 {
+            h.memory.unmapped(BASE, PAGE);
+        } else {
+            h.memory.mapped(BASE, PAGE, &pool, (step + 4) * PAGE);
+        }
+        let table = h.memory_table(&heap).unwrap();
+        if step % 4 == 0 {
+            let guest = h.guest_memory_table(&heap).unwrap();
+            let maps = h.memory.mappings_addr().1;
+            let reference =
+                addr::build(&maps, &mut h.contract.borrow_mut().pairs, heap.count as u32);
+            // Both guest jobs bind the full buffer without a separate offset.
+            let raw = guest.buf._memory.as_deref().unwrap();
+            for va in [BASE, BASE + (36 << 28), BASE + PAGE] {
+                assert_eq!(
+                    addr::lookup(raw, va as u64),
+                    addr::lookup(&reference, va as u64),
+                    "guest reads from the buffer base at generation {step}, VA {va:#x}"
+                );
+            }
+            assert!(Rc::ptr_eq(&guest, &h.guest_memory_table(&heap).unwrap()));
+            guests.push((guest, addr::lookup(&reference, BASE as u64)));
+        }
+        held.push(table);
+    }
+    assert!(Rc::ptr_eq(&held[11].buf, &held[12].buf));
+    drop(held);
+    h.memory.unmapped(BASE, PAGE);
+    let _latest = h.memory_table(&heap).unwrap();
+    for (guest, expected) in guests {
+        let raw = guest.buf._memory.as_deref().unwrap();
+        assert_eq!(addr::lookup(raw, BASE as u64), expected);
+    }
+}
+
+#[test]
+fn memory_table_ring_recovers_when_streaming_outgrows_all_slots() {
+    let mut h = NativeHost::new(Recording::default());
+    h.memory_table_fast = super::super::command_verify::PrepMode::On;
+    let heap = h.host_heap().unwrap();
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x3000_0000,
+        len: 4 << 20,
+        memory_entry: None,
+    };
+    const PAGE: usize = 1 << 16;
+    const BASE: usize = 7 << 28;
+    for i in 0..40 {
+        h.memory.mapped(BASE + (i << 28), PAGE, &pool, i * PAGE);
+    }
+    // Simulate committed GPU readers after the prepared arguments are dropped.
+    h.backend.work.set(Some((9, 0)));
+    for page in 1..=10 {
+        h.memory.mapped(BASE, PAGE, &pool, page * PAGE);
+        let table = h.memory_table(&heap).unwrap();
+        assert_eq!(
+            addr::lookup(table.buf._memory.as_deref().unwrap(), BASE as u64),
+            Some((2, (page * PAGE) as u32))
+        );
+    }
+    assert_eq!(heap.page_table.borrow().ring.len(), 10);
+    for i in 40..64 {
+        h.memory.mapped(BASE + (i << 28), PAGE, &pool, i * PAGE);
+    }
+    let old = h.memory_table(&heap).unwrap();
+    assert!(
+        heap.page_table
+            .borrow()
+            .ring
+            .iter()
+            .all(|slot| slot.pages.byte_len() < old.byte_len())
+    );
+    // The completion signal frees every old slot. Two current-size slots
+    // suffice from here, even when every generation has a guest consumer.
+    h.backend.work.set(Some((10, 10)));
+    let before = h.backend.host_buffers.get();
+    for page in 11..43 {
+        h.memory.mapped(BASE, PAGE, &pool, page * PAGE);
+        let table = h.guest_memory_table(&heap).unwrap();
+        let words = table.buf._memory.as_deref().unwrap();
+        assert_eq!(
+            addr::lookup(words, BASE as u64),
+            Some((2, (page * PAGE) as u32))
+        );
+    }
+    let extra = h.backend.host_buffers.get() - before;
+    // SAFETY: the earlier version still owns its immutable storage.
+    let words = unsafe { std::slice::from_raw_parts(old.ptr().cast::<u32>(), old.byte_len() / 4) };
+    assert_eq!(
+        addr::lookup(words, BASE as u64),
+        Some((2, (10 * PAGE) as u32))
+    );
+    assert!(
+        extra <= 2,
+        "allocated {extra} buffers after all readers completed"
+    );
+}
