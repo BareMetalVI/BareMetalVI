@@ -3767,6 +3767,7 @@ fn present_now(queue: usize, keys: &[usize]) {
         _ => {}
     }
     super::ab::present(presented, &SUBMIT_ORDER);
+    super::title_scales::present();
     super::present_dump::presented(queue, keys);
     baremetal_metal::gfx::pace_frame_flights(
         frame_pace_target(),
