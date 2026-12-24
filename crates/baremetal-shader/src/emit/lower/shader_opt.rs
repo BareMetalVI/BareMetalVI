@@ -39,13 +39,18 @@
 //!   reciprocals may be approximate (`fast_math.rs`).
 //! - **16777216, loose minimum and maximum** (#745, WinMac): the host's own, which of two zeros may
 //!   give either and may keep a denormal (`fast_math.rs`).
+//! - **67108864, lanes alike** (#745): a mesh program's `v_readfirstlane_b32` reads the lane's own
+//!   value, without the group-shared exchange and its two group barriers, where every lane is
+//!   proven to hold the same one (`bitcode/same_lanes.rs`).
+//! - **268435456, lanes alike checked**: with 67108864, keeps the exchanges and counts the lanes
+//!   that hold another value all the same (`Lower::check_first_lane`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576 and
-//! 2097152 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change shading a
-//! little, and leave alone the programs that place a vertex or write depth. Other bits mean nothing
-//! yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576,
+//! 2097152 and 67108864 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change
+//! shading a little, and leave alone the programs that place a vertex or write depth. Other bits
+//! mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -71,6 +76,14 @@ pub(super) const LONE_SKIPS: u32 = 2097152;
 pub(super) const LOOSE_LEGACY_MUL: u32 = 4194304;
 pub(super) const LOOSE_MATH: u32 = 8388608;
 pub(super) const LOOSE_MINMAX: u32 = 16777216;
+/// The bit of the first-lane reads all lanes agree on (`bitcode/same_lanes.rs`).
+pub(super) const SAME_LANES: u32 = 67108864;
+
+/// Whether a mesh program counts the lanes that hold another value than the first one where bit
+/// 67108864 has proven them alike (bit 268435456, only together with it).
+pub fn check_same_lanes() -> bool {
+    on(SAME_LANES) && on(268435456)
+}
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute

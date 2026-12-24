@@ -467,7 +467,12 @@ fn dominator_intervals(idom: &[usize], order: &[usize], entry: usize) -> (Vec<us
 /// blocks' `usize::MAX`); `order` is reverse postorder, `index` each
 /// block's position in it.
 pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<usize> {
-    let mut idom = vec![usize::MAX; blocks.len()];
+    idoms_of(|b| &blocks[b].preds, order, index)
+}
+
+/// [`idoms`] of any graph whose block `b` has the predecessors `preds(b)`.
+pub(crate) fn idoms_of<'a>(preds: impl Fn(usize) -> &'a [usize], order: &[usize], index: &[usize]) -> Vec<usize> {
+    let mut idom = vec![usize::MAX; index.len()];
     let Some(&entry) = order.first() else {
         return idom;
     };
@@ -488,7 +493,7 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
         changed = false;
         for &b in &order[1..] {
             let mut new = usize::MAX;
-            for &q in blocks[b].preds.iter().filter(|&&q| idom[q] != usize::MAX) {
+            for &q in preds(b).iter().filter(|&&q| idom[q] != usize::MAX) {
                 new = if new == usize::MAX {
                     q
                 } else {

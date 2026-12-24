@@ -77,3 +77,19 @@ pub(crate) fn drain_deferred(ops: usize, skipped: u64) {
         frame_time::count(Metric::DrainDeferredFastSkipped, skipped);
     }
 }
+
+/// `BAREMETAL_SHADER_OPT` bit 268435456: the totals the mesh programs keep in `words`, the lock
+/// words' buffer (`check_first_lane` in the translator): lanes that held another value than the
+/// first one where bit 67108864 takes them to hold the same, and checks made.
+pub(crate) fn same_lanes_checked<B: baremetal_backend::backend::ComputeBackend>(words: &super::addr::Pages<B>) {
+    #[cfg(target_os = "macos")]
+    if baremetal_shader::emit::check_same_lanes() {
+        let at = words.ptr().cast::<u32>();
+        // SAFETY: the buffer's first two dwords, which only the GPU changes.
+        let [differ, checks] = unsafe { [at.read_volatile(), at.add(1).read_volatile()] };
+        frame_time::maximum(Metric::SameLaneDiffers, differ.into());
+        frame_time::maximum(Metric::SameLaneChecks, checks.into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = words;
+}
