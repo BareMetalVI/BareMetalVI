@@ -116,6 +116,7 @@ impl Lower<'_> {
                 self.s.m.bin(self.cur, Bin::And, x, valid_bits)
             }
         };
+        self.shorten(&mut ray, q);
         let valid = self.ray_valid(&ray, t_min);
         let traced = match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
@@ -134,7 +135,14 @@ impl Lower<'_> {
         );
         let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::Br(step));
+        let count = self.s.m.phi(step, i32t);
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let next = self.s.m.bin(step, Bin::Add, count, one);
+        self.s.m.set_phi(count, vec![(zero, c), (next, step)]);
+        let cap = self.s.m.i32(u32::from(q.bounds.candidates));
+        let within = self.s.m.cmp(step, pred::IULT, count, cap);
+        let more = self.s.m.bin(step, Bin::And, more, within);
         self.s.m.terminate(step, Term::CondBr(more, step, done));
         self.cur = done;
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
@@ -183,6 +191,23 @@ impl Lower<'_> {
             self.write(inst, out.reg, x, guard);
         }
         Ok(())
+    }
+
+    /// The ray no longer than the query's bound (`Bounds::reach`).
+    fn shorten(&mut self, ray: &mut [V], q: &Planned) {
+        if let Some(reach) = q.bounds.reach {
+            let reach = self.s.m.f32(reach);
+            let longer = self.s.m.cmp(self.cur, pred::OGT, ray[0], reach);
+            ray[0] = self.s.m.select(self.cur, longer, reach, ray[0]);
+        }
+    }
+
+    /// What kind of pass the walk's loop is in ([`SCRATCH`], below the count of its candidates).
+    fn pass_kind(&mut self, inst: &Inst) -> Result<V, Why> {
+        let pass = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
+        let pass = self.i32_of(pass)?;
+        let three = self.s.m.i32(3);
+        Ok(self.s.m.bin(self.cur, Bin::And, pass, three))
     }
 
     /// Whether a ray is one to trace on the host: t min not above t max, every component finite and
@@ -274,6 +299,7 @@ impl Lower<'_> {
         // Only a ray the host can be given is traced, and only a traced
         // query is stepped: the stepping instruction reads which in the
         // pass's register.
+        self.shorten(&mut ray, q);
         let valid = self.ray_valid(&ray, t_min);
         let traced = match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
@@ -330,8 +356,9 @@ impl Lower<'_> {
         // was a candidate's, or this is the first).
         let before = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
         let before = self.i32_of(before)?;
+        let kind = self.pass_kind(inst)?;
         let one_ = self.s.m.i32(1);
-        let live = self.s.m.cmp(self.cur, pred::EQ, before, one_);
+        let live = self.s.m.cmp(self.cur, pred::EQ, kind, one_);
         let stepped = match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, live),
             None => live,
@@ -339,6 +366,11 @@ impl Lower<'_> {
         let at = self.begin_guarded(Some(stepped));
         let c0 = self.cur;
         let more = self.s.op(c0, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        // The pass counts its candidates above its low two bits.
+        let (four, cap) = (self.s.m.i32(4), self.s.m.i32(u32::from(q.bounds.candidates) << 2));
+        let counted = self.s.m.bin(c0, Bin::Add, before, four);
+        let within = self.s.m.cmp(c0, pred::IULT, before, cap);
+        let more = self.s.m.bin(c0, Bin::And, more, within);
         let (cand, last, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c0, Term::CondBr(more, cand, last));
         let (x0, x1) = (self.s.m.i8(0), self.s.m.i8(1));
@@ -382,7 +414,7 @@ impl Lower<'_> {
         let n = joined(self, i32t, n_c, n_l);
         let geometry = joined(self, i32t, g_c, g_l);
         let primitive = joined(self, i32t, p_c, p_l);
-        let pass = joined(self, i32t, one, pass_l);
+        let pass = joined(self, i32t, counted, pass_l);
         // The node test's dwords: the sign 1.0 for a front face and -1.0
         // for a back face, and the others times it, so the walk's own
         // division by it gives them back exactly.
@@ -451,8 +483,7 @@ impl Lower<'_> {
         let guard = self.guard(b, i)?;
         let extent = inst.read(c.ray[0]).ok_or("a query's extent that is not read")?;
         let extent = self.i32_of(extent)?;
-        let pass = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
-        let pass = self.i32_of(pass)?;
+        let pass = self.pass_kind(inst)?;
         let (f32t, void) = (self.s.t.f32, self.s.t.void);
         let one = self.s.m.i32(1);
         let candidate = self.s.m.cmp(self.cur, pred::EQ, pass, one);
@@ -569,8 +600,7 @@ impl Lower<'_> {
             // Inside the loop of a walk whose candidate code stays: the
             // candidate's, but in the last pass, which feeds the committed
             // hit (the query has no candidate then), the committed hit's.
-            let pass = inst.read(SCRATCH).ok_or("a candidate's field read with no pass")?;
-            let pass = self.i32_of(pass)?;
+            let pass = self.pass_kind(inst)?;
             // (0 before 2, as the constants were first numbered.)
             let (_, two) = (self.s.m.i32(0), self.s.m.i32(2));
             let last = self.s.m.cmp(self.cur, pred::EQ, pass, two);

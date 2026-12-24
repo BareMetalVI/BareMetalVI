@@ -225,6 +225,10 @@ pub(super) fn try_translate_native(
 }
 
 pub(super) fn title() -> Option<Title<Metal>> {
+    title_with(|metal| metal)
+}
+
+pub(super) fn title_with(set: impl FnOnce(Metal) -> Metal) -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
@@ -232,7 +236,7 @@ pub(super) fn title() -> Option<Title<Metal>> {
         return None;
     }
     Some(Title::new(
-        Metal::for_shader_test()?,
+        set(Metal::for_shader_test()?),
         Arc::new(crate::native::memory::PoolTable::default()),
     ))
 }
@@ -302,6 +306,27 @@ pub(super) fn dispatch(t: &mut Title<Metal>, shader: &HostShader, root: &[u32], 
         let h = t.host.heap(HeapKind::Resource, slots.as_ptr() as u64, 8).unwrap();
         l.set_heaps(Some(&h), None);
     }
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+}
+
+/// [`dispatch`] with the root constants in slot 0 and the descriptor table at `heap`'s entry
+/// `index` in slot 1.
+pub(super) fn dispatch_table(
+    t: &mut Title<Metal>,
+    shader: &HostShader,
+    root: &[u32],
+    heap: &std::rc::Rc<crate::native::list::NativeHeap<Metal>>,
+    index: usize,
+) {
+    let Pipe::Compute(pso) = t.compute_pipe(shader, "table") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_heaps(Some(heap), None);
+    l.set_compute_root_constants(0, root);
+    l.set_compute_root_table(1, heap, index);
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
 }

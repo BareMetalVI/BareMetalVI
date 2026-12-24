@@ -56,6 +56,12 @@ const BUFFER: u32 = 1;
 /// SRV `ViewDimension` of a ray-tracing acceleration structure: no resource, its address in the
 /// description's `Location` (dwords 4-5).
 const ACCELERATION_STRUCTURE: u32 = 11;
+/// The title address of the ray-tracing structure that `view` is a view of.
+pub(super) fn structure_location(view: &View) -> Option<u64> {
+    let View::Shader(_, Some(d)) = view else { return None };
+    let location = u64::from(d[4]) | u64::from(d[5]) << 32;
+    (d[1] == ACCELERATION_STRUCTURE && location != 0).then_some(location)
+}
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_1D_ARRAY: u32 = 3;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
@@ -130,8 +136,7 @@ pub(crate) fn buffer_words(
         // resource is ignored (D3D12 passes null). shortcut: a placed view of dimension 11 is not
         // handled, `texture_words` takes it first; upgrade if a title places one.
         View::Shader(_, Some(d)) if d[1] == ACCELERATION_STRUCTURE => {
-            let location = u64::from(d[4]) | u64::from(d[5]) << 32;
-            (location != 0).then(|| raw(location, u64::from(u32::MAX)))
+            structure_location(view).map(|location| raw(location, u64::from(u32::MAX)))
         }
         View::Shader(r, Some(d)) if d[1] == BUFFER => {
             let first = u64::from(d[4]) | u64::from(d[5]) << 32;

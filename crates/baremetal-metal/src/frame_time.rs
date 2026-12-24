@@ -356,6 +356,13 @@ metrics! {
     InterpEncodes => ("interp_encodes", Count),
     InterpShown => ("interp_shown", Count),
     InterpGpu => ("interp_gpu", Ms),
+    RtCalls => ("rt_calls", Count),
+    RtRead => ("rt_read", Ms),
+    RtPrep => ("rt_prep", Ms),
+    RtEncode => ("rt_encode", Ms),
+    RtBottoms => ("rt_bottoms", Count),
+    RtTops => ("rt_tops", Count),
+    RtRefused => ("rt_refused", Count),
 }
 
 impl Metric {

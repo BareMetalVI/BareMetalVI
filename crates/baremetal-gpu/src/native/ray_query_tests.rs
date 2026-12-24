@@ -1,0 +1,293 @@
+//! A walk replaced by a host ray query (`Options::ray_queries`, `baremetal_shader` `emit/queries.rs`)
+//! tracing what `BAREMETAL_METAL_RT` built from the title's descriptions: translated, converted,
+//! bound and run on Metal. Skipped without the Metal Shader Converter or a GPU that builds
+//! structures.
+
+use super::addr_tests::{Fixture, VA_A, dispatch_table, halves, title_with, try_translate_native};
+use crate::native::list::{Cmd, NativeList};
+use crate::native::{rt, shaders};
+use crate::native::title::Title;
+use baremetal_backend::resources::{GraphicsBackend, HeapKind};
+use baremetal_metal::metal::Metal;
+use baremetal_shader::emit::HostShader;
+use baremetal_shader::emit::queries::Bounds;
+use baremetal_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+use std::rc::Rc;
+
+/// The walk of `baremetal_shader`'s `emit::queries` tests: lane n's ray from (n, 0, 0) along z to
+/// the closest triangle of the structure at dword 8 of the table at root parameter 1; its t and
+/// whether it hit go to `s[2:3] + 8n`.
+const WALK: &[u32] = &[
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xF408_0500, 0xFA00_0020, // s_load_dwordx4 s[20:23], s[0:1], 0x20
+    0x8715_FF15, 0x0000_FFFF, // s_and_b32 s21, s21, 0xffff
+    0x9088_8814, // s_lshr_b64 s[8:9], s[20:21], 8
+    0x8809_FF09, 0x8000_0000, // s_or_b32 s9, s9, 0x80000000
+    0xBE8A_03C1, // s_mov_b32 s10, -1
+    0xBE8B_03FF, 0x8900_03FF, // s_mov_b32 s11, 0x890003ff
+    0x3438_0083, // v_lshlrev_b32_e32 v28, 3, v0
+    0x7E02_02FF, 0x7149_F2CA, // v_mov_b32_e32 v1, 0x7149f2ca
+    0x7E04_0D00, // v_cvt_f32_u32_e32 v2, v0
+    0x7E06_0280, // v_mov_b32_e32 v3, 0
+    0x7E08_0280, // v_mov_b32_e32 v4, 0
+    0x7E0A_0280, // v_mov_b32_e32 v5, 0
+    0x7E0C_0280, // v_mov_b32_e32 v6, 0
+    0x7E0E_02F2, // v_mov_b32_e32 v7, 1.0
+    0x7E10_5505, // v_rcp_f32_e32 v8, v5
+    0x7E12_5506, // v_rcp_f32_e32 v9, v6
+    0x7E14_5507, // v_rcp_f32_e32 v10, v7
+    0x7E16_0285, // v_mov_b32_e32 v11, 5
+    0x7E28_0280, // v_mov_b32_e32 v20, 0
+    0xBE8E_037E, // s_mov_b32 s14, exec_lo
+    // image_bvh_intersect_ray v[16:19], [v11, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10], s[8:11]
+    0xF198_9F07, 0x0002_100B, 0x0403_0201, 0x0807_0605, 0x0000_0A09,
+    0xDC38_8000, 0x1804_001C, // global_load_dwordx4 v[24:27], v28, s[4:5]
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x361A_1684, // v_and_b32_e32 v13, 4, v11
+    0xBE8F_037E, // s_mov_b32 s15, exec_lo
+    0x7D84_1A80, // v_cmp_eq_u32_e32 vcc_lo, 0, v13
+    0xBE90_3C6A, // s_and_saveexec_b32 s16, vcc_lo
+    0x7E2A_5511, // v_rcp_f32_e32 v21, v17
+    0x102C_2B10, // v_mul_f32_e32 v22, v16, v21
+    0x7C02_2C80, // v_cmp_lt_f32_e32 vcc_lo, 0, v22
+    0xD404_0011, 0x0002_2D01, // v_cmp_gt_f32_e64 s17, v1, v22
+    0x876A_116A, // s_and_b32 vcc_lo, vcc_lo, s17
+    0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+    0x7E02_0316, // v_mov_b32_e32 v1, v22
+    0x7E28_030B, // v_mov_b32_e32 v20, v11
+    0xBEFE_030F, // s_mov_b32 exec_lo, s15
+    0x2C30_3098, // v_lshrrev_b32_e32 v24, 24, v24
+    0x7D8A_3080, // v_cmp_ne_u32_e32 vcc_lo, 0, v24
+    0x021C_20C1, // v_cndmask_b32_e32 v14, -1, v16, vcc_lo
+    0x7D8A_1A80, // v_cmp_ne_u32_e32 vcc_lo, 0, v13
+    0x0216_1CC1, // v_cndmask_b32_e32 v11, -1, v14, vcc_lo
+    0x7D8A_16C1, // v_cmp_ne_u32_e32 vcc_lo, -1, v11
+    0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+    0xBF89_FFE2, // s_cbranch_execnz loop
+    0xBEFE_030E, // s_mov_b32 exec_lo, s14
+    0x7D8A_2880, // v_cmp_ne_u32_e32 vcc_lo, 0, v20
+    0xD501_0002, 0x01A9_0280, // v_cndmask_b32_e64 v2, 0, 1, vcc_lo
+    0xDC74_8000, 0x0002_011C, // global_store_dwordx2 v28, v[1:2], s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+/// The same with a rule of the program's own: a triangle that is not opaque counts only from its
+/// front, and what is stored of a hit is its kind, 0xFE or 0xFF.
+const RULED: &[u32] = &[
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xF408_0600, 0xFA00_0020, // s_load_dwordx4 s[24:27], s[0:1], 0x20
+    0x8719_FF19, 0x0000_FFFF, // s_and_b32 s25, s25, 0xffff
+    0x9088_8818, // s_lshr_b64 s[8:9], s[24:25], 8
+    0x8809_FF09, 0x8000_0000, // s_or_b32 s9, s9, 0x80000000
+    0xBE8A_03C1, // s_mov_b32 s10, -1
+    0xBE8B_03FF, 0x8900_03FF, // s_mov_b32 s11, 0x890003ff
+    0x3438_0083, // v_lshlrev_b32_e32 v28, 3, v0
+    0x7E02_02FF, 0x7149_F2CA, // v_mov_b32_e32 v1, 0x7149f2ca
+    0x7E04_0D00, // v_cvt_f32_u32_e32 v2, v0
+    0x7E06_0280, // v_mov_b32_e32 v3, 0
+    0x7E08_0280, // v_mov_b32_e32 v4, 0
+    0x7E0A_0280, // v_mov_b32_e32 v5, 0
+    0x7E0C_0280, // v_mov_b32_e32 v6, 0
+    0x7E0E_02F2, // v_mov_b32_e32 v7, 1.0
+    0x7E10_5505, // v_rcp_f32_e32 v8, v5
+    0x7E12_5506, // v_rcp_f32_e32 v9, v6
+    0x7E14_5507, // v_rcp_f32_e32 v10, v7
+    0x7E16_0285, // v_mov_b32_e32 v11, 5
+    0x7E28_0280, // v_mov_b32_e32 v20, 0
+    0x7E3A_0280, // v_mov_b32_e32 v29, 0
+    0xBE93_037E, // s_mov_b32 s19, exec_lo
+    0xBE92_037E, // s_mov_b32 s18, exec_lo
+    0xBF82_0001, // s_branch loop
+    0xBEFE_0312, // s_mov_b32 exec_lo, s18
+    0xBE8E_037E, // s_mov_b32 s14, exec_lo
+    // image_bvh_intersect_ray v[16:19], [v11, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10], s[8:11]
+    0xF198_9F07, 0x0002_100B, 0x0403_0201, 0x0807_0605, 0x0000_0A09,
+    0xDC38_8000, 0x1804_001C, // global_load_dwordx4 v[24:27], v28, s[4:5]
+    0xDC38_8030, 0x1E04_001C, // global_load_dwordx4 v[30:33], v28, s[4:5] offset:48
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x361A_1687, // v_and_b32_e32 v13, 7, v11
+    0x2C30_3098, // v_lshrrev_b32_e32 v24, 24, v24
+    0x7D8A_3080, // v_cmp_ne_u32_e32 vcc_lo, 0, v24
+    0x021C_20C1, // v_cndmask_b32_e32 v14, -1, v16, vcc_lo
+    0x7D82_1A83, // v_cmp_lt_u32_e32 vcc_lo, 3, v13
+    0x0244_1CC1, // v_cndmask_b32_e32 v34, -1, v14, vcc_lo
+    0xBE8F_037E, // s_mov_b32 s15, exec_lo
+    0x7DA8_1A84, // v_cmpx_gt_u32_e32 4, v13
+    0xBF88_0019, // s_cbranch_execz join
+    0x7E2A_5511, // v_rcp_f32_e32 v21, v17
+    0x102C_2B10, // v_mul_f32_e32 v22, v16, v21
+    0x7C02_2C80, // v_cmp_lt_f32_e32 vcc_lo, 0, v22
+    0xD404_0011, 0x0002_2D01, // v_cmp_gt_f32_e64 s17, v1, v22
+    0x876A_116A, // s_and_b32 vcc_lo, vcc_lo, s17
+    0xD401_0011, 0x0002_2280, // v_cmp_lt_f32_e64 s17, 0, v17
+    0x7E46_02FF, 0x0000_00FF, // v_mov_b32_e32 v35, 0xff
+    // v_cndmask_b32_e64 v23, v35, 0xfe, s17
+    0xD501_0017, 0x0045_FF23, 0x0000_00FE,
+    // v_cmp_eq_u32_e64 s17, 0xfe, v23
+    0xD4C2_0011, 0x0002_2EFF, 0x0000_00FE,
+    0x3648_3C81, // v_and_b32_e32 v36, 1, v30
+    0xD4C2_0014, 0x0002_4881, // v_cmp_eq_u32_e64 s20, 1, v36
+    0x8811_1411, // s_or_b32 s17, s17, s20
+    0x876A_116A, // s_and_b32 vcc_lo, vcc_lo, s17
+    0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+    0x7E02_0316, // v_mov_b32_e32 v1, v22
+    0x7E28_030B, // v_mov_b32_e32 v20, v11
+    0x7E3A_0317, // v_mov_b32_e32 v29, v23
+    0xBEFE_030F, // s_mov_b32 exec_lo, s15
+    0x7E16_0322, // v_mov_b32_e32 v11, v34
+    0x7D8A_44C1, // v_cmp_ne_u32_e32 vcc_lo, -1, v34
+    0xD501_0025, 0x01A9_0280, // v_cndmask_b32_e64 v37, 0, 1, vcc_lo
+    0xBF88_0000, // s_cbranch_execz latch
+    0xBEFE_030E, // s_mov_b32 exec_lo, s14
+    0x7DAA_4A81, // v_cmpx_ne_u32_e32 1, v37
+    0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+    0xBF85_FFC8, // s_cbranch_scc1 back
+    0xBEFE_0313, // s_mov_b32 exec_lo, s19
+    0x7D8A_2880, // v_cmp_ne_u32_e32 vcc_lo, 0, v20
+    0x0204_3A80, // v_cndmask_b32_e32 v2, 0, v29, vcc_lo
+    0xDC74_8000, 0x0002_011C, // global_store_dwordx2 v28, v[1:2], s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+const VERTICES: usize = 0x2_0000;
+const OUT: usize = 0x3_0000;
+const BOTTOM: u64 = 0xB000;
+const TOP: u64 = 0xA000;
+
+fn build(dest: u64, bottom: u32, descs: &[u32], count: u32) -> [u32; 20] {
+    let mut d = [0u32; 20];
+    (d[0], d[2], d[4]) = (dest as u32, bottom, count);
+    [d[6], d[7]] = halves(descs.as_ptr() as u64);
+    d
+}
+
+/// A row-major 3x4 transform that moves by `by`, the ID and mask, and the bottom level.
+fn instance(by: [f32; 3], id: u32, mask: u32) -> [u32; 16] {
+    let mut d = [0u32; 16];
+    for k in 0..3 {
+        d[5 * k] = 1.0f32.to_bits();
+        d[4 * k + 3] = by[k].to_bits();
+    }
+    (d[12], d[14]) = (id | mask << 24, BOTTOM as u32);
+    d
+}
+
+/// A device that builds structures, and the walk as a ray query.
+fn query(words: &[u32], vgprs: u16, bounds: Bounds) -> Option<(Title<Metal>, HostShader)> {
+    let t = title_with(|metal| metal.with_residency_sets(true))?;
+    if t.host.backend.structure_header(None).is_none() {
+        baremetal_metal::msc::skip_or_fail("no GPU builds structures here");
+        return None;
+    }
+    let param = |root, sgprs, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs,
+        layout: vec![param(RootType::Table, 1, 0, 1), param(RootType::Constants, 4, 2, 0)],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let options = baremetal_shader::emit::Options { ray_queries: Some(bounds), ..shaders::options() };
+    let cs = try_translate_native(&native, options).expect("emit");
+    assert!(cs.root_srvs.contains(&248), "{:?}", cs.root_srvs);
+    Some((t, cs))
+}
+
+#[test]
+fn a_walk_as_a_ray_query_finds_the_closest_triangle_of_the_titles_structure() {
+    let Some((mut t, cs)) = query(WALK, 32, Bounds::default()) else { return };
+    let fx = Fixture::new(&t);
+    // Crosses y = 0 for x from about 1.9 to 5.1, at z = 5.
+    fx.put(VERTICES, &[1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0]);
+    let mut geometry = [0u32; 14];
+    // Opaque; no indices, three FLOAT3 vertices of 12 bytes.
+    (geometry[1], geometry[5], geometry[7], geometry[12]) = (1, 6, 3, 12);
+    [geometry[10], geometry[11]] = halves(VA_A);
+    // As it is, behind itself (never the closest), to the right and further, and masked out.
+    let instances = [
+        instance([0.0, 0.0, 3.0], 1, 0xFF),
+        instance([0.0; 3], 2, 0xFF),
+        instance([10.0, 0.0, 7.0], 3, 0xFF),
+        instance([20.0, 0.0, 0.0], 4, 0),
+    ];
+    let descs = [build(BOTTOM, 1, &geometry, 1), build(TOP, 0, instances.as_flattened(), 4)];
+    let mut list = NativeList::default();
+    list.cmds.push(Cmd::Structures(Rc::new(rt::builds(2, descs.as_ptr() as u64, 80))));
+    super::run(&t.host, &[&list]);
+
+    let records = [0u32; 8 * 8];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+    for (entry, location) in [(2, TOP), (4, 0xDEAD_0000)] {
+        let mut srv = [0u32; 10];
+        (srv[1], srv[4]) = (11, location as u32);
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32 * entry);
+    }
+    let [lo, hi] = halves(VA_A + (OUT - VERTICES) as u64);
+    let far = 0x7149_F2CAu32;
+    // (The table's entry 1 is the structure: a table at heap entry 1, then one at entry 3 whose
+    // structure nobody built, which every ray misses.)
+    for (table, built) in [(1, true), (3, false)] {
+        fx.put(OUT, &[0xEEEE_EEEEu32; 64]);
+        dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, table);
+        let got = fx.get(OUT, 64);
+        for x in 0..32 {
+            let want = match x {
+                2..=5 if built => [5.0f32.to_bits(), 1],
+                12..=15 if built => [12.0f32.to_bits(), 1],
+                _ => [far, 0],
+            };
+            assert_eq!(got[2 * x..2 * x + 2], want, "ray {x}, built {built}");
+        }
+    }
+}
+
+/// What [`RULED`]'s rays meet of two triangles, all opaque and none: a back face at 5 and a front
+/// face at 8; `None`, nothing.
+fn ruled(bounds: Bounds, hits: [Option<(f32, u32)>; 2]) {
+    let Some((mut t, cs)) = query(RULED, 40, bounds) else { return };
+    let fx = Fixture::new(&t);
+    // Counterclockwise from the rays' origin (a back face) at z = 5, clockwise (a front face) at 8.
+    fx.put(VERTICES, &[1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0]);
+    fx.put(VERTICES + 36, &[5.6f32, -10.0, 8.0, 1.4, -10.0, 8.0, 3.5, 30.0, 8.0]);
+    let records = [0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[1], srv[4]) = (11, TOP as u32);
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32 * 2);
+    let [lo, hi] = halves(VA_A + (OUT - VERTICES) as u64);
+    for (opaque, hit) in [1, 0].into_iter().zip(hits) {
+        let miss = [0x7149_F2CA, 0];
+        let hit = hit.map_or(miss, |(t, kind)| [t.to_bits(), kind]);
+        let mut geometries = [[0u32; 14]; 2];
+        for (k, g) in geometries.iter_mut().enumerate() {
+            (g[1], g[5], g[7], g[12]) = (opaque, 6, 3, 12);
+            [g[10], g[11]] = halves(VA_A + 36 * k as u64);
+        }
+        let instances = [instance([0.0; 3], 1, 0xFF)];
+        let descs = [build(BOTTOM, 1, geometries.as_flattened(), 2), build(TOP, 0, instances.as_flattened(), 1)];
+        let mut list = NativeList::default();
+        list.cmds.push(Cmd::Structures(Rc::new(rt::builds(2, descs.as_ptr() as u64, 80))));
+        super::run(&t.host, &[&list]);
+        fx.put(OUT, &[0xEEEE_EEEEu32; 64]);
+        dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, 1);
+        let got = fx.get(OUT, 64);
+        let want: Vec<u32> = (0..32).flat_map(|x| if (2..=5).contains(&x) { hit } else { miss }).collect();
+        assert_eq!(got, want, "opaque {opaque}, {bounds:?}");
+    }
+}
+
+#[test]
+fn a_ruled_walk_asks_its_own_code_of_every_candidate() {
+    ruled(Bounds::default(), [Some((5.0, 0xFF)), Some((8.0, 0xFE))]);
+}
+
+#[test]
+fn a_ray_query_keeps_its_bounds() {
+    // With no candidate allowed only what the host commits itself is met; within 6, only the first.
+    ruled(Bounds { reach: None, candidates: 0 }, [Some((5.0, 0xFF)), None]);
+    ruled(Bounds { reach: Some(6.0f32.to_bits()), ..Bounds::default() }, [Some((5.0, 0xFF)), None]);
+}

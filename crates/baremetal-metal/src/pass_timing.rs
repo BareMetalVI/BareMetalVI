@@ -227,6 +227,20 @@ impl Samples {
         Some(d)
     }
 
+    /// A structure build pass descriptor that samples the next pass.
+    pub(crate) fn structures(&mut self, key: Key) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
+        let (a, b) = self.next(key)?;
+        let d = MTLAccelerationStructurePassDescriptor::accelerationStructurePassDescriptor();
+        // SAFETY: as for `compute`.
+        unsafe {
+            let s = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            s.setSampleBuffer(Some(&self.buf));
+            s.setStartOfEncoderSampleIndex(a);
+            s.setEndOfEncoderSampleIndex(b);
+        }
+        Some(d)
+    }
+
     /// Samples the next pass, a render pass described by `d`: from the start of its vertex stage
     /// to the end of its fragment stage.
     pub(crate) fn render(&mut self, d: &MTLRenderPassDescriptor, key: Key) {

@@ -47,7 +47,7 @@ fn builder_fenced() -> bool {
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
     #[cfg(target_os = "macos")]
-    return fenced_builder(builder_fenced(), container, o);
+    return fenced_builder(builder_fenced(), container, ray_options(container, o));
     #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
@@ -75,7 +75,7 @@ pub fn options() -> Options {
         bvh_no_hit: !builder_runs(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
         bvh_branch: bvh_branch(),
-        ray_queries: baremetal_core::switches::RAY_QUERIES.on() && baremetal_core::switches::METAL_RT.on(),
+        ray_queries: ray_programs().map(|_| ray_bounds()),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
@@ -98,6 +98,40 @@ pub fn options() -> Options {
         sampler_words: true,
         ..Options::default()
     }
+}
+
+/// The programs `BAREMETAL_RAY_QUERIES` names: `1` every one (an empty list), else those whose hash
+/// begins as one of a comma-separated list. `None` with it unset or 0, or without the structures.
+fn ray_programs() -> Option<&'static [String]> {
+    use baremetal_core::switches::{METAL_RT, RAY_QUERIES};
+    static NAMED: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| RAY_QUERIES.var().ok().filter(|_| METAL_RT.on()).and_then(|v| named_programs(&v))).as_deref()
+}
+
+fn named_programs(value: &str) -> Option<Vec<String>> {
+    match value.trim() {
+        "0" => None,
+        "1" => Some(Vec::new()),
+        list => Some(list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect::<Vec<_>>())
+            .filter(|named| !named.is_empty()),
+    }
+}
+
+/// `o` for `container`: no ray queries where `BAREMETAL_RAY_QUERIES` names other programs.
+#[cfg(target_os = "macos")]
+fn ray_options(container: &[u8], o: Options) -> Options {
+    let named = ray_programs().unwrap_or_default();
+    if o.ray_queries.is_none() || named.is_empty() {
+        return o;
+    }
+    let hash = blake3::hash(container).to_hex();
+    Options { ray_queries: o.ray_queries.filter(|_| named.iter().any(|h| hash.starts_with(h.as_str()))), ..o }
+}
+
+/// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units.
+fn ray_bounds() -> baremetal_shader::emit::queries::Bounds {
+    let reach = baremetal_core::switches::RAY_QUERY_REACH.var().ok().and_then(|v| v.trim().parse::<f32>().ok());
+    baremetal_shader::emit::queries::Bounds { reach: reach.filter(|r| *r > 0.0).map(f32::to_bits), ..Default::default() }
 }
 
 /// `BAREMETAL_BVH_BRANCH`: how the ray node tests are written (`Options::bvh_branch`); 0 while the
@@ -262,8 +296,9 @@ fn translate_cached_on_miss(
     if o.bvh_branch > 0 && shader.as_ref().is_ok_and(|s| s.stage == baremetal_shader::HwStage::Cs) {
         note_node_tests(container, o.bvh_branch);
     }
-    if o.ray_queries {
+    if ray_programs().is_some() {
         let why = baremetal_shader::emit::queries::last();
+        let why = if o.ray_queries.is_some() { why } else { Some(Err("not a program the switch names".into())) };
         if let Ok(s) = &shader {
             note_ray_queries(container, s, why);
         }
@@ -967,6 +1002,14 @@ mod builder_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ray_queries_are_for_the_programs_named() {
+        use super::named_programs;
+        assert_eq!((named_programs("0"), named_programs(""), named_programs(" , ")), (None, None, None));
+        assert_eq!(named_programs("1"), Some(vec![]));
+        assert_eq!(named_programs("17829AC7, f22a76fc"), Some(vec!["17829ac7".to_string(), "f22a76fc".into()]));
+    }
+
     /// Past 256 reasons the detail stops growing but the total stays exact (#17).
     #[test]
     fn refusals_past_the_detail_cap_are_counted() {

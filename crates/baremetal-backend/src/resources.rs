@@ -1041,6 +1041,8 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
+    /// What [`GraphicsBackend::prepare_structures`] made.
+    Structures(std::rc::Rc<dyn std::any::Any>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
@@ -1097,6 +1099,24 @@ impl std::error::Error for SubmitFailure {}
 
 pub trait GraphicsBackend: ResourceBackend {
     type RenderPipeline;
+
+    /// Makes the ray-tracing structures the title's builder is asked for in `ops`, for a
+    /// [`Pass::Structures`] of the submission being put together: called in submission order.
+    /// `resolve` finds the buffer that holds a range of title memory. `None`: nothing to encode.
+    #[allow(clippy::type_complexity)]
+    fn prepare_structures(
+        &self,
+        _ops: &[crate::structures::StructureOp],
+        _resolve: &mut dyn FnMut(u64, u64) -> Option<(std::rc::Rc<Self::Buffer>, *const u8)>,
+    ) -> Option<std::rc::Rc<dyn std::any::Any>> {
+        None
+    }
+
+    /// What a shader is given for the top level the title built at `title`, as of the last
+    /// [`GraphicsBackend::prepare_structures`]: an empty one where there is none.
+    fn structure_header(&self, _title: Option<u64>) -> Option<u64> {
+        None
+    }
 
     /// Converted VS (+ PS) DXIL to a render pipeline: input layout, target formats, depth state, culling.
     fn create_render_pipeline(

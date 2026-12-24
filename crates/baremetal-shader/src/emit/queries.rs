@@ -42,8 +42,25 @@ pub(crate) struct Structure {
     pub dword: u32,
 }
 
+/// What a query may cost at most, whatever is in the structure it traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// The longest ray traced, an `f32`'s bits: what is further is missed. `None`: the program's own.
+    pub reach: Option<u32>,
+    /// How many triangles that are not opaque a ray stops at; past them it has the closest hit
+    /// until then.
+    pub candidates: u16,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self { reach: None, candidates: 1024 }
+    }
+}
+
 /// A query and the structure it traces.
 pub(crate) struct Planned {
+    pub bounds: Bounds,
     pub query: Query,
     pub structure: Structure,
     /// The query's number, from 1: a node pointer the query leaves is
@@ -280,7 +297,7 @@ fn traced(c: &Container, native: &NativeProgram, p: &crate::ir::Program, options
         }
         roots.extend(query.root);
         let id = planned.len() as u32 + 1;
-        planned.push(Planned { query, structure: Structure { k: k as u8, slot: view.0, dword: view.1 }, id });
+        planned.push(Planned { bounds: options.ray_queries.unwrap_or_default(), query, structure: Structure { k: k as u8, slot: view.0, dword: view.1 }, id });
     }
     // The loads of a committed hit's field that more than one query names.
     let mut pointers = Vec::new();
@@ -486,7 +503,7 @@ mod tests {
         empty.extend([0; 16]);
         empty.extend([1, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0]);
         let c = Container::parse(&empty).unwrap();
-        let options = Options { wave32_host: true, zero_copy_memory: true, ray_queries, ..Default::default() };
+        let options = Options { wave32_host: true, zero_copy_memory: true, ray_queries: ray_queries.then(Bounds::default), ..Default::default() };
         emit::emit_with(&c, &native, &p, &st, &io, &res, options).unwrap()
     }
 

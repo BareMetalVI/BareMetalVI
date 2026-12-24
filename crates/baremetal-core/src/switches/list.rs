@@ -366,9 +366,12 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
-    RAY_QUERIES: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Compute programs whose every ray walk is recognised trace the Metal structures; others keep the software walk",
+    RAY_QUERIES: List = "0", Gpu, Experimental, Value,
+        "Ray programs whose walks are recognised trace the Metal structures: 1 all, or a list of program hash prefixes",
         requires METAL_RT;
+    RAY_QUERY_REACH: Float = "unset", Gpu, Experimental, Value,
+        "Longest ray a ray query traces, in the title's units: what is further is missed; unset, the program's own",
+        requires RAY_QUERIES;
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,

@@ -116,7 +116,8 @@ pub struct Candidates {
 
 /// The register the stepping instruction leaves the pass's kind in for the
 /// committing one: 0 no candidate, 1 a candidate, 2 the committed hit fed
-/// as the last pass. No program has this many VGPRs.
+/// as the last pass; above the low two bits, how many candidates there were. No program has this
+/// many VGPRs.
 pub const SCRATCH: Reg = Reg::V(255);
 
 fn scalar(o: Option<&Operand>) -> Option<u8> {

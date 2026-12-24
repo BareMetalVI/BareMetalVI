@@ -1,0 +1,1276 @@
+//! `BAREMETAL_METAL_RT`: Metal acceleration structures built from the title's own calls into its
+//! structure builder, named by the title addresses it builds at.
+//!
+//! [`Metal::prepare_structures`] takes a call's builds in submission order, ahead of encoding, so
+//! that whatever the submission binds next finds the table as of its place in the queue;
+//! [`Metal::encode_structures`] encodes what it made. A top level is given to a shader as the Metal
+//! Shader Converter's header ([`Metal::structure_header`]).
+//!
+//! Every build is a full one, the title's updates too: a Metal refit keeps the first build's
+//! hierarchy, and once triangles have moved a ray may visit most of them. On an M5 Pro the rays of
+//! `tests::what_builds_cost` took 340 times as long after a refit of moved triangles as after a
+//! build, and WinMac's pull request 274 reports GPU hangs with refits that full builds did not have.
+//!
+//! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs and
+//! tools/macos/metal-bridge.sh.
+
+#[path = "structures_kernels.rs"]
+mod kernels;
+
+use super::*;
+use baremetal_backend::structures::{
+    ALLOW_UPDATE, Geometry, Job, Level, PREFER_FAST_BUILD, QUANTISED_HEADER, Refusal, StructureOp,
+};
+use objc2_foundation::{NSArray, NSString};
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+type State = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
+type Allocation = Retained<ProtocolObject<dyn MTLAllocation>>;
+/// The host buffer that holds `len` bytes at a title address, and where in it they start.
+pub type Resolve<'a> = dyn FnMut(u64, u64) -> Option<(Rc<Buffer>, *const u8)> + 'a;
+
+/// Whether `BAREMETAL_METAL_RT` is on.
+pub fn on() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT)
+}
+
+static REFUSED: [AtomicU64; Refusal::ALL.len()] = [const { AtomicU64::new(0) }; Refusal::ALL.len()];
+
+/// Counts a structure not built.
+pub fn refused(why: Refusal) {
+    frame_time::count(Metric::RtRefused, 1);
+    if let Some(at) = Refusal::ALL.iter().position(|&r| r == why) {
+        REFUSED[at].fetch_add(1, Relaxed);
+    }
+}
+
+/// Bytes of structures kept at most.
+///
+/// shortcut: the title's frees are not seen, so a structure lives until its address is built at
+/// again or this fills, when those longest unused go; watch the title's structure allocator if
+/// `evicted` and `unbuilt` rise together.
+const HELD_MOST: u64 = 4 << 30;
+/// Scratch bytes of one encoder's builds at most (one larger build has an encoder to itself).
+const SCRATCH_MOST: usize = 64 << 20;
+/// Buffers kept for reuse, of each kind.
+const SPARE_MOST: usize = 32;
+/// The largest value a transform, or an instance's inverse, may hold.
+const FAR: f32 = 100_000.0;
+
+/// Where a top level's side buffer holds what: the shader converter's header (the top level's
+/// resource ID, the address of the contributions), the instance count, a contribution an
+/// instance, then the instance records.
+const COUNT_AT: usize = 64;
+const CONTRIBUTIONS_AT: usize = 128;
+
+fn records_at(instances: usize) -> usize {
+    (CONTRIBUTIONS_AT + 4 * instances).next_multiple_of(64)
+}
+
+/// `MTLIndirectAccelerationStructureInstanceDescriptor`, its transform row major.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Record {
+    transform: [u32; 12],
+    options: u32,
+    mask: u32,
+    table: u32,
+    user: u32,
+    bottom: u64,
+}
+const _: () =
+    assert!(size_of::<Record>() == size_of::<MTLIndirectAccelerationStructureInstanceDescriptor>());
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    PackedIndices,
+    Indices16,
+    Indices32,
+    Quantised,
+    Float3,
+}
+const KERNELS: [&str; 5] = [
+    "rt_packed_indices",
+    "rt_indices16",
+    "rt_indices32",
+    "rt_quantised",
+    "rt_float3",
+];
+
+/// The attribute format of a DXGI vertex format a build reads as it is.
+fn attribute(dxgi: u32) -> Option<MTLAttributeFormat> {
+    Some(match dxgi {
+        24 => MTLAttributeFormat::UInt1010102Normalized,
+        10 => MTLAttributeFormat::Half4,
+        34 => MTLAttributeFormat::Half2,
+        13 => MTLAttributeFormat::Short4Normalized,
+        37 => MTLAttributeFormat::Short2Normalized,
+        11 => MTLAttributeFormat::UShort4Normalized,
+        35 => MTLAttributeFormat::UShort2Normalized,
+        28 => MTLAttributeFormat::UChar4Normalized,
+        31 => MTLAttributeFormat::Char4Normalized,
+        49 => MTLAttributeFormat::UChar2Normalized,
+        51 => MTLAttributeFormat::Char2Normalized,
+        _ => return None,
+    })
+}
+
+/// The bytes the decode passes write for `g`: its indices, its positions.
+fn decoded(g: &Geometry) -> [usize; 2] {
+    let triangles = g.triangles() as usize;
+    if triangles == 0 {
+        return [0; 2];
+    }
+    let indices = match g.index_format {
+        0 => 0,
+        42 => triangles * 12,
+        _ => triangles.div_ceil(2) * 12,
+    };
+    let positions = if matches!(g.vertex_format, 6 | 16) {
+        g.vertices as usize * 12
+    } else {
+        0
+    };
+    [indices, positions].map(|n| n.next_multiple_of(256))
+}
+
+/// A structure object; its memory is let go through [`Structures::dropped`], since the residency
+/// set does not keep it alive.
+struct Object {
+    accel: Accel,
+    bytes: u64,
+    held: Rc<Cell<u64>>,
+    dropped: Rc<RefCell<Vec<Allocation>>>,
+}
+
+impl Object {
+    fn id(&self) -> u64 {
+        resource_id(self.accel.gpuResourceID())
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        self.held.set(self.held.get() - self.bytes);
+        self.dropped
+            .borrow_mut()
+            .push(ProtocolObject::from_retained(self.accel.clone()));
+    }
+}
+
+/// The structure at a title address. An address it was copied to shares it.
+struct Built {
+    /// The stand-in for a bottom level without a triangle.
+    object: Rc<Object>,
+    /// Top level: the side buffer ([`records_at`]) and the bottom levels it names.
+    top: Option<(RawBuffer, Vec<Rc<Object>>)>,
+    /// The call that last built or named it.
+    used: Cell<u64>,
+    /// Its call's [`Prepared::lost`].
+    lost: Arc<AtomicBool>,
+}
+
+impl Built {
+    /// Whether the GPU may read it: a trace through a structure that was never built can hang it.
+    fn whole(&self) -> bool {
+        !self.lost.load(Relaxed)
+    }
+}
+
+/// What is let go once the GPU has finished with it.
+enum Left {
+    Built(Rc<Built>),
+    /// A shared buffer in the residency set, and a private one that encoders name.
+    Side(RawBuffer),
+    Work(RawBuffer),
+    Title(RawBuffer),
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Counts {
+    bottoms: u64,
+    tops: u64,
+    in_place: u64,
+    copies: u64,
+    copies_of_none: u64,
+    instances: u64,
+    /// Instances of a bottom level that is not built, and with a transform Metal cannot build.
+    unbuilt: u64,
+    bad_transforms: u64,
+    evicted: u64,
+    /// Structure views bound: to a top level, to the empty one.
+    bound: u64,
+    bound_empty: u64,
+}
+
+pub(crate) struct Structures {
+    map: FastMap<u64, Rc<Built>>,
+    /// A bottom level nobody's ray meets, for instances that name none, and a top level with no
+    /// instance, for views that name none.
+    stand_in: Rc<Object>,
+    zeros: RawBuffer,
+    empty: Rc<Built>,
+    kernels: Vec<State>,
+    /// Holds every structure and side buffer, and is on every queue.
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    changed: bool,
+    queues: Vec<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
+    /// Let go while the coming submission was prepared, during the one before it, and earlier with
+    /// the mark each waits for.
+    leaving: Vec<Left>,
+    left: Vec<Left>,
+    kept: VecDeque<(u64, Vec<Left>)>,
+    dropped: Rc<RefCell<Vec<Allocation>>>,
+    sides: Vec<RawBuffer>,
+    works: Vec<RawBuffer>,
+    held: Rc<Cell<u64>>,
+    calls: u64,
+    counts: Counts,
+    said: std::time::Instant,
+}
+
+struct Decode {
+    kernel: Kernel,
+    source: RawBuffer,
+    at: usize,
+    out: usize,
+    /// `Args` of `structures_kernels.rs`.
+    args: [u32; 5],
+}
+
+struct Build {
+    object: Rc<Object>,
+    descriptor: Retained<MTLAccelerationStructureDescriptor>,
+    scratch_at: usize,
+}
+
+/// The GPU work of one call.
+#[derive(Default)]
+struct Prepared {
+    decodes: Vec<Decode>,
+    decoded: Option<RawBuffer>,
+    scratch: Option<RawBuffer>,
+    /// The builds, an encoder each.
+    stages: Vec<Vec<Build>>,
+    /// Set once these builds are known not to have run: dropped before they were encoded, or in a
+    /// command buffer the GPU failed.
+    lost: Arc<AtomicBool>,
+    encoded: Cell<bool>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.encoded.get() {
+            self.lost.store(true, Relaxed);
+        }
+    }
+}
+
+/// The stage being filled: its scratch, its level, the addresses it writes.
+#[derive(Default)]
+struct Stage {
+    scratch: usize,
+    top: bool,
+    dests: Vec<u64>,
+    most: usize,
+}
+
+/// `buffers`' smallest that holds `len` without being four times too large.
+fn reuse(buffers: &mut Vec<RawBuffer>, len: usize) -> Option<RawBuffer> {
+    let fits = |b: &RawBuffer| (len..=4 * len.max(64 << 10)).contains(&b.length());
+    let at = (0..buffers.len())
+        .filter(|&i| fits(&buffers[i]))
+        .min_by_key(|&i| buffers[i].length())?;
+    Some(buffers.swap_remove(at))
+}
+
+fn raw_buffer(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    len: usize,
+    options: MTLResourceOptions,
+) -> Result<RawBuffer, Refusal> {
+    dev.newBufferWithLength_options(len.next_multiple_of(64 << 10), options)
+        .ok_or(Refusal::Device)
+}
+
+/// Writes `value` at `at` of a shared buffer the GPU is not reading.
+fn write<T: Copy>(buffer: &RawBuffer, at: usize, value: T) {
+    assert!(
+        at + size_of::<T>() <= buffer.length(),
+        "a write past the buffer"
+    );
+    // SAFETY: inside the shared buffer, checked above; nothing reads it until it is committed.
+    unsafe {
+        buffer
+            .contents()
+            .as_ptr()
+            .cast::<u8>()
+            .add(at)
+            .cast::<T>()
+            .write_unaligned(value)
+    };
+}
+
+fn in_bounds(transform: &[f32; 12]) -> bool {
+    transform.iter().all(|v| v.is_finite() && v.abs() <= FAR)
+}
+
+/// The linear part of a 3x4 transform.
+fn linear(t: &[f32; 12]) -> [f64; 9] {
+    [0, 1, 2, 4, 5, 6, 8, 9, 10].map(|i| f64::from(t[i]))
+}
+
+/// Whether Metal can build an instance with this transform: it inverts it, whatever the mask.
+fn invertible(t: &[f32; 12]) -> bool {
+    let [a, b, c, d, e, f, g, h, i] = linear(t);
+    let cofactors = [
+        e * i - f * h,
+        f * g - d * i,
+        d * h - e * g,
+        c * h - b * i,
+        a * i - c * g,
+        b * g - a * h,
+        b * f - c * e,
+        c * d - a * f,
+        a * e - b * d,
+    ];
+    let det = a * cofactors[0] + b * cofactors[1] + c * cofactors[2];
+    det != 0.0 && cofactors.iter().all(|v| (v / det).abs() <= f64::from(FAR))
+}
+
+/// A record no ray meets, at `at`: the stand-in masked out, and not moved to the origin, which
+/// would stretch the boxes over it.
+fn idle(stand_in: u64, at: [f32; 3]) -> Record {
+    let [x, y, z] = at;
+    let transform = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z];
+    Record {
+        transform: transform.map(f32::to_bits),
+        options: 0,
+        mask: 0,
+        table: 0,
+        user: 0,
+        bottom: stand_in,
+    }
+}
+
+fn bottom_descriptor(
+    geometries: &[Retained<MTLAccelerationStructureGeometryDescriptor>],
+    usage: MTLAccelerationStructureUsage,
+) -> Retained<MTLAccelerationStructureDescriptor> {
+    let d = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
+    d.setGeometryDescriptors(Some(&NSArray::from_retained_slice(geometries)));
+    d.setUsage(usage);
+    d.into_super()
+}
+
+/// A top level of the records in `side` ([`records_at`]), at most `most` of them.
+fn top_descriptor(
+    side: &RawBuffer,
+    most: usize,
+    usage: MTLAccelerationStructureUsage,
+) -> Retained<MTLAccelerationStructureDescriptor> {
+    let d = MTLIndirectInstanceAccelerationStructureDescriptor::descriptor();
+    // SAFETY: `side` holds `most` records and the count at these places.
+    unsafe {
+        d.setInstanceDescriptorBuffer(Some(side));
+        d.setInstanceDescriptorBufferOffset(records_at(most));
+        d.setInstanceDescriptorStride(size_of::<Record>());
+        d.setMaxInstanceCount(most);
+        d.setInstanceCountBuffer(Some(side));
+        d.setInstanceCountBufferOffset(COUNT_AT);
+    }
+    d.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::Indirect);
+    d.setInstanceTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
+    d.setUsage(usage);
+    d.into_super()
+}
+
+fn write_header(side: &RawBuffer, top: &Object, instances: usize) {
+    write(
+        side,
+        0,
+        [top.id(), side.gpuAddress() + CONTRIBUTIONS_AT as u64],
+    );
+    write(side, COUNT_AT, instances as u32);
+}
+
+fn kernels(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Vec<State>, String> {
+    let options = MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    let library = dev
+        .newLibraryWithSource_options_error(&NSString::from_str(kernels::SOURCE), Some(&options))
+        .map_err(|e| e.localizedDescription().to_string())?;
+    KERNELS
+        .iter()
+        .map(|name| {
+            let function = library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or("no decode kernel")?;
+            dev.newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| e.localizedDescription().to_string())
+        })
+        .collect()
+}
+
+impl Structures {
+    /// Builds the stand-in and the empty top level on a queue of their own and waits for them:
+    /// once, at the title's first call.
+    fn new(metal: &Metal) -> Result<Structures, String> {
+        let dev = &metal.dev;
+        if !dev.supportsRaytracing() || !metal.pool_sets {
+            return Err("it needs a GPU with ray tracing and the pool's residency set (BAREMETAL_METAL_RESIDENCY_SETS)".into());
+        }
+        let device = |_: Refusal| "Metal made no object for it".to_string();
+        let set = track_residency_set(
+            dev.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+                .map_err(|e| e.localizedDescription().to_string())?,
+        );
+        let (held, dropped) = (
+            Rc::<Cell<u64>>::default(),
+            Rc::<RefCell<Vec<Allocation>>>::default(),
+        );
+        let object =
+            |d: &MTLAccelerationStructureDescriptor| -> Result<(Rc<Object>, usize), String> {
+                let sizes = dev.accelerationStructureSizesWithDescriptor(d);
+                let accel = dev
+                    .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
+                    .ok_or("no structure")?;
+                set.addAllocation(ProtocolObject::from_ref(&*accel));
+                let bytes = accel.size() as u64;
+                held.set(held.get() + bytes);
+                Ok((
+                    Rc::new(Object {
+                        accel,
+                        bytes,
+                        held: held.clone(),
+                        dropped: dropped.clone(),
+                    }),
+                    sizes.buildScratchBufferSize,
+                ))
+            };
+        let zeros = raw_buffer(dev, 64, MTLResourceOptions::StorageModeShared).map_err(device)?;
+        let triangle = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
+        triangle.setVertexBuffer(Some(&zeros));
+        triangle.setVertexStride(12);
+        triangle.setTriangleCount(1);
+        let none = MTLAccelerationStructureUsage::None;
+        let bottom = bottom_descriptor(&[triangle.into_super()], none);
+        let (stand_in, bottom_scratch) = object(&bottom)?;
+        // The one record is the stand-in's, masked out; the count is 0.
+        let side = raw_buffer(
+            dev,
+            records_at(1) + size_of::<Record>(),
+            MTLResourceOptions::StorageModeShared,
+        )
+        .map_err(device)?;
+        set.addAllocation(ProtocolObject::from_ref(&*side));
+        write(&side, records_at(1), idle(stand_in.id(), [0.0; 3]));
+        let top = top_descriptor(&side, 1, none);
+        let (empty, top_scratch) = object(&top)?;
+        write_header(&side, &empty, 0);
+
+        let scratch = raw_buffer(
+            dev,
+            bottom_scratch.max(top_scratch).max(1),
+            MTLResourceOptions::StorageModePrivate,
+        )
+        .map_err(device)?;
+        let queue = dev.newCommandQueue().ok_or("no queue")?;
+        let cb = queue.commandBuffer().ok_or("no command buffer")?;
+        cb.useResidencySet(&set);
+        let fence = dev.newFence().ok_or("no fence")?;
+        for (object, descriptor) in [(&stand_in, &bottom), (&empty, &top)] {
+            let e = Encoding(
+                cb.accelerationStructureCommandEncoder()
+                    .ok_or("no structure encoder")?,
+            );
+            if !Rc::ptr_eq(object, &stand_in) {
+                e.waitForFence(&fence);
+            }
+            e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                &object.accel,
+                descriptor,
+                &scratch,
+                0,
+            );
+            e.updateFence(&fence);
+            e.end();
+        }
+        let changes = RESIDENCY.changes().ok_or("the host is stopping")?;
+        set.commit();
+        cb.commit();
+        drop(changes);
+        cb.waitUntilCompleted();
+        if let Some(e) = cb.error() {
+            return Err(e.localizedDescription().to_string());
+        }
+        let empty = Rc::new(Built {
+            object: empty,
+            top: Some((side, Vec::new())),
+            used: Cell::new(0),
+            lost: Arc::default(),
+        });
+        Ok(Structures {
+            map: FastMap::default(),
+            stand_in,
+            zeros,
+            empty,
+            kernels: kernels(dev)?,
+            set,
+            changed: false,
+            queues: Vec::new(),
+            leaving: Vec::new(),
+            left: Vec::new(),
+            kept: VecDeque::new(),
+            dropped,
+            sides: Vec::new(),
+            works: Vec::new(),
+            held,
+            calls: 0,
+            counts: Counts::default(),
+            said: std::time::Instant::now(),
+        })
+    }
+
+    /// A private buffer for this call, given back once the GPU has finished with it.
+    fn work(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        len: usize,
+    ) -> Result<RawBuffer, Refusal> {
+        let b = match reuse(&mut self.works, len) {
+            Some(b) => b,
+            None => raw_buffer(dev, len, MTLResourceOptions::StorageModePrivate)?,
+        };
+        self.leaving.push(Left::Work(b.clone()));
+        Ok(b)
+    }
+
+    /// A shared buffer in the residency set.
+    fn side(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        len: usize,
+    ) -> Result<RawBuffer, Refusal> {
+        if let Some(b) = reuse(&mut self.sides, len) {
+            return Ok(b);
+        }
+        let b = raw_buffer(dev, len, MTLResourceOptions::StorageModeShared)?;
+        self.set.addAllocation(ProtocolObject::from_ref(&*b));
+        self.changed = true;
+        Ok(b)
+    }
+
+    /// `at` names `built` from here on (nothing for `None`).
+    fn put(&mut self, at: u64, built: Option<Rc<Built>>) {
+        let old = match built {
+            Some(b) => self.map.insert(at, b),
+            None => self.map.remove(&at),
+        };
+        self.leaving.extend(old.map(Left::Built));
+    }
+
+    /// Builds the structure at `dest`: into the object that stands there if it is large
+    /// enough and no copy shares it, as the title builds over its own memory.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        prepared: &mut Prepared,
+        stage: &mut Stage,
+        dest: u64,
+        top: bool,
+        descriptor: Retained<MTLAccelerationStructureDescriptor>,
+    ) -> Result<Rc<Object>, Refusal> {
+        let sizes = dev.accelerationStructureSizesWithDescriptor(&descriptor);
+        let need = sizes.accelerationStructureSize as u64;
+        if need == 0 {
+            return Err(Refusal::Device);
+        }
+        let standing = self
+            .map
+            .get(&dest)
+            .filter(|b| {
+                Rc::strong_count(b) == 1
+                    && b.top.is_some() == top
+                    && !Rc::ptr_eq(&b.object, &self.stand_in)
+            })
+            .map(|b| b.object.clone())
+            .filter(|o| (need..=2 * need).contains(&o.bytes));
+        let object = match standing {
+            Some(object) => {
+                self.counts.in_place += 1;
+                object
+            }
+            None => {
+                let accel = dev
+                    .newAccelerationStructureWithSize(need as usize)
+                    .ok_or(Refusal::Device)?;
+                self.set.addAllocation(ProtocolObject::from_ref(&*accel));
+                self.changed = true;
+                let bytes = accel.size() as u64;
+                self.held.set(self.held.get() + bytes);
+                Rc::new(Object {
+                    accel,
+                    bytes,
+                    held: self.held.clone(),
+                    dropped: self.dropped.clone(),
+                })
+            }
+        };
+        let scratch = sizes.buildScratchBufferSize.next_multiple_of(256);
+        // One encoder's builds run in any order: a top level waits for the bottom levels, a
+        // second build of an address for the first, and scratch is not shared.
+        if prepared.stages.is_empty()
+            || stage.top != top
+            || stage.dests.contains(&dest)
+            || (stage.scratch > 0 && stage.scratch + scratch > SCRATCH_MOST)
+        {
+            prepared.stages.push(Vec::new());
+            *stage = Stage {
+                top,
+                most: stage.most,
+                ..Stage::default()
+            };
+        }
+        let builds = prepared.stages.last_mut().expect("a stage was pushed");
+        builds.push(Build {
+            object: object.clone(),
+            descriptor,
+            scratch_at: stage.scratch,
+        });
+        stage.dests.push(dest);
+        stage.scratch += scratch;
+        stage.most = stage.most.max(stage.scratch);
+        Ok(object)
+    }
+
+    /// The descriptor of geometry `g` and whether it has a triangle, with the passes that decode
+    /// its inputs to `out` onwards.
+    fn geometry(
+        &mut self,
+        g: &Geometry,
+        prepared: &mut Prepared,
+        out: &mut usize,
+        transforms: Option<&RawBuffer>,
+        transform_at: &mut usize,
+        resolve: &mut Resolve<'_>,
+    ) -> Result<(Retained<MTLAccelerationStructureGeometryDescriptor>, bool), Refusal> {
+        let d = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
+        d.setOpaque(g.opaque);
+        let triangles = g.triangles() as usize;
+        let transform = g.transform.as_ref();
+        // One that shrinks every triangle to the same point costs the rays near it all of them.
+        let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
+        if triangles == 0 || transform.is_some_and(unfit) {
+            // It keeps its place, and so its index.
+            self.counts.bad_transforms += u64::from(triangles != 0);
+            d.setVertexBuffer(Some(&self.zeros));
+            d.setVertexStride(12);
+            d.setTriangleCount(0);
+            return Ok((d.into_super(), false));
+        }
+        let mut find = |at: u64, len: u64| -> Result<(RawBuffer, usize), Refusal> {
+            let (b, ptr) = resolve(at, len).ok_or(Refusal::NotMapped)?;
+            let from = ptr as usize - b.base as usize;
+            if from + len as usize > b.buf.length() {
+                return Err(Refusal::NotMapped);
+            }
+            self.leaving.push(Left::Title(b.buf.clone()));
+            Ok((b.buf.clone(), from))
+        };
+        let [index_bytes, position_bytes] = decoded(g);
+        let mut decode = |kernel,
+                          (source, from): (RawBuffer, usize),
+                          len: u64,
+                          align: usize,
+                          count: u32,
+                          arg: u32,
+                          bytes: usize| {
+            if !from.is_multiple_of(align) {
+                return Err(Refusal::Alignment);
+            }
+            let (at, bias) = (from & !15, from & 15);
+            let limit = (bias + len as usize)
+                .div_ceil(4)
+                .min((source.length() - at) / 4) as u32;
+            let to = *out;
+            prepared.decodes.push(Decode {
+                kernel,
+                source,
+                at,
+                out: to,
+                args: [count, arg, bias as u32, limit, g.vertices],
+            });
+            *out += bytes;
+            Ok(to)
+        };
+        let float3 = MTLAttributeFormat::Float3;
+        let (vertices, vertices_at, format, stride) = if position_bytes > 0 {
+            let (kernel, header) = if g.vertex_format == 16 {
+                (Kernel::Quantised, QUANTISED_HEADER)
+            } else {
+                (Kernel::Float3, 0)
+            };
+            let len = header + g.vertex_len;
+            let source = find(g.vb.checked_sub(header).ok_or(Refusal::NotMapped)?, len)?;
+            (
+                None,
+                decode(
+                    kernel,
+                    source,
+                    len,
+                    4,
+                    g.vertices,
+                    g.stride as u32,
+                    position_bytes,
+                )?,
+                float3,
+                12,
+            )
+        } else {
+            let format = attribute(g.vertex_format).ok_or(Refusal::VertexFormat)?;
+            let (buffer, at) = find(g.vb, g.vertex_len)?;
+            if !at.is_multiple_of(4) || !g.stride.is_multiple_of(4) {
+                return Err(Refusal::Alignment);
+            }
+            (Some(buffer), at, format, g.stride as usize)
+        };
+        let mut kind = MTLIndexType::UInt16;
+        if g.index_format != 0 {
+            let (kernel, align) = match g.index_format {
+                53 => (Kernel::PackedIndices, 4),
+                57 => (Kernel::Indices16, 2),
+                _ => {
+                    kind = MTLIndexType::UInt32;
+                    (Kernel::Indices32, 4)
+                }
+            };
+            let source = find(g.ib, g.index_len)?;
+            let at = decode(
+                kernel,
+                source,
+                g.index_len,
+                align,
+                triangles as u32,
+                u32::from(g.swap),
+                index_bytes,
+            )?;
+            d.setIndexBuffer(prepared.decoded.as_deref());
+            // SAFETY: the pass writes `index_bytes` there, inside the buffer sized from them.
+            unsafe { d.setIndexBufferOffset(at) };
+            d.setIndexType(kind);
+        }
+        d.setVertexBuffer(vertices.as_deref().or(prepared.decoded.as_deref()));
+        // SAFETY: the last vertex ends inside the buffer: checked above, or sized for the pass.
+        unsafe { d.setVertexBufferOffset(vertices_at) };
+        d.setVertexFormat(format);
+        d.setVertexStride(stride);
+        d.setTriangleCount(triangles);
+        if let (Some(t), Some(buffer)) = (transform, transforms) {
+            write(buffer, *transform_at, *t);
+            // SAFETY: the 48 bytes just written.
+            unsafe {
+                d.setTransformationMatrixBuffer(Some(buffer));
+                d.setTransformationMatrixBufferOffset(*transform_at);
+            }
+            d.setTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
+            *transform_at += size_of_val(t);
+        }
+        Ok((d.into_super(), true))
+    }
+
+    /// The side buffer of a top level of `instances`, all but its header, and the bottom levels
+    /// it names.
+    fn instances(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        instances: &[[u32; 16]],
+    ) -> Result<(RawBuffer, Vec<Rc<Object>>), Refusal> {
+        let records = records_at(instances.len());
+        let side = self.side(
+            dev,
+            records + size_of_val(instances) / 64 * size_of::<Record>(),
+        )?;
+        let stand_in = self.stand_in.id();
+        let mut named: FastMap<u64, Option<(u64, Rc<Object>)>> = FastMap::default();
+        for (i, d) in instances.iter().enumerate() {
+            let at = u64::from(d[14]) | u64::from(d[15]) << 32;
+            let bottom = named.entry(at).or_insert_with(|| {
+                let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
+                built.used.set(self.calls);
+                Some((built.object.id(), built.object.clone()))
+            });
+            let transform: [f32; 12] = std::array::from_fn(|k| f32::from_bits(d[k]));
+            let near = in_bounds(&transform);
+            let good = near && invertible(&transform);
+            self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
+            self.counts.bad_transforms += u64::from(!good);
+            let record = match bottom {
+                Some((id, _)) if good && d[12] >> 24 != 0 => Record {
+                    transform: transform.map(f32::to_bits),
+                    // D3D12's instance flags are Metal's options, bit for bit.
+                    options: d[13] >> 24 & 0xF,
+                    mask: d[12] >> 24,
+                    table: 0,
+                    user: d[12] & 0xFF_FFFF,
+                    bottom: *id,
+                },
+                _ if near => idle(stand_in, [3, 7, 11].map(|k| transform[k])),
+                _ => idle(stand_in, [0.0; 3]),
+            };
+            write(&side, records + i * size_of::<Record>(), record);
+            write(&side, CONTRIBUTIONS_AT + 4 * i, d[13] & 0xFF_FFFF);
+        }
+        self.counts.instances += instances.len() as u64;
+        Ok((
+            side,
+            named
+                .into_values()
+                .flatten()
+                .map(|(_, object)| object)
+                .collect(),
+        ))
+    }
+
+    fn job(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        job: &Job,
+        prepared: &mut Prepared,
+        stage: &mut Stage,
+        out: &mut usize,
+        resolve: &mut Resolve<'_>,
+    ) -> Result<Rc<Built>, Refusal> {
+        let mut usage = MTLAccelerationStructureUsage::None;
+        if job.flags & PREFER_FAST_BUILD != 0 {
+            usage |= MTLAccelerationStructureUsage::PreferFastBuild;
+        }
+        let (used, lost) = (Cell::new(self.calls), prepared.lost.clone());
+        let geometries = match &job.level {
+            Level::Top(instances) if instances.is_empty() => return Ok(self.empty.clone()),
+            Level::Top(instances) => {
+                let (side, named) = self.instances(dev, instances)?;
+                let descriptor = top_descriptor(&side, instances.len(), usage);
+                let object = self.build(dev, prepared, stage, job.dest, true, descriptor)?;
+                write_header(&side, &object, instances.len());
+                return Ok(Rc::new(Built {
+                    object,
+                    top: Some((side, named)),
+                    used,
+                    lost,
+                }));
+            }
+            Level::Bottom(geometries) => geometries,
+        };
+        // One the title updates is built again each time.
+        if job.flags & ALLOW_UPDATE != 0 {
+            usage |= MTLAccelerationStructureUsage::PreferFastBuild;
+        }
+        let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
+        let transforms = if moved > 0 {
+            Some(self.side(dev, moved * 48)?)
+        } else {
+            None
+        };
+        self.leaving.extend(transforms.clone().map(Left::Side));
+        let (mut descriptors, mut any, mut transform_at) = (Vec::new(), false, 0);
+        for g in geometries {
+            let (d, some) = self.geometry(
+                g,
+                prepared,
+                out,
+                transforms.as_ref(),
+                &mut transform_at,
+                resolve,
+            )?;
+            descriptors.push(d);
+            any |= some;
+        }
+        let object = if any {
+            let descriptor = bottom_descriptor(&descriptors, usage);
+            self.build(dev, prepared, stage, job.dest, false, descriptor)?
+        } else {
+            self.stand_in.clone()
+        };
+        Ok(Rc::new(Built {
+            object,
+            top: None,
+            used,
+            lost,
+        }))
+    }
+
+    fn prepare(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        ops: &[StructureOp],
+        resolve: &mut Resolve<'_>,
+    ) -> Prepared {
+        self.calls += 1;
+        let mut prepared = Prepared::default();
+        let bytes: usize = ops
+            .iter()
+            .filter_map(|op| match op {
+                StructureOp::Build(Job {
+                    level: Level::Bottom(g),
+                    ..
+                }) => Some(g),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(decoded)
+            .sum();
+        if bytes > 0 {
+            prepared.decoded = self.work(dev, bytes).ok();
+        }
+        let (mut stage, mut out) = (Stage::default(), 0);
+        for op in ops {
+            match op {
+                StructureOp::End(at) => self.put(*at, None),
+                StructureOp::Copy { dest, source } if dest == source => {}
+                StructureOp::Copy { dest, source } => {
+                    let built = self.map.get(source).cloned();
+                    *if built.is_some() {
+                        &mut self.counts.copies
+                    } else {
+                        &mut self.counts.copies_of_none
+                    } += 1;
+                    self.put(*dest, built);
+                }
+                StructureOp::Build(job) => {
+                    let decodes = prepared.decodes.len();
+                    let built = if bytes > 0 && prepared.decoded.is_none() {
+                        Err(Refusal::Device)
+                    } else {
+                        self.job(dev, job, &mut prepared, &mut stage, &mut out, resolve)
+                    };
+                    let built = built.map_err(|why| {
+                        prepared.decodes.truncate(decodes);
+                        refused(why);
+                    });
+                    if let Ok(built) = &built {
+                        let (n, metric) = match built.top {
+                            Some(_) => (&mut self.counts.tops, Metric::RtTops),
+                            None => (&mut self.counts.bottoms, Metric::RtBottoms),
+                        };
+                        *n += 1;
+                        frame_time::count(metric, 1);
+                    }
+                    self.put(job.dest, built.ok());
+                }
+            }
+        }
+        if !prepared.stages.is_empty() {
+            prepared.scratch = self.work(dev, stage.most.max(1)).ok();
+        }
+        self.evict();
+        prepared
+    }
+
+    /// Lets go of the structures longest unused while more than [`HELD_MOST`] is held.
+    fn evict(&mut self) {
+        if self.held.get() <= HELD_MOST {
+            return;
+        }
+        let mut old: Vec<(u64, u64, u64)> = self
+            .map
+            .iter()
+            .filter(|(_, b)| b.used.get() != self.calls)
+            .map(|(&at, b)| (b.used.get(), at, b.object.bytes))
+            .collect();
+        old.sort_unstable();
+        // What goes now is freed only once the GPU has finished: count it out here.
+        let mut over = self.held.get().saturating_sub(HELD_MOST / 8 * 7);
+        for (_, at, bytes) in old {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(bytes);
+            self.counts.evicted += 1;
+            self.put(at, None);
+        }
+    }
+
+    /// Ahead of a submission's command buffers: what the submissions before it let go of is kept
+    /// until they have finished, what the GPU has finished with is reused or freed, and the
+    /// queue sees the residency set as it is now.
+    fn submitting(&mut self, queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>) {
+        let left = std::mem::replace(&mut self.left, std::mem::take(&mut self.leaving));
+        if !left.is_empty() {
+            self.kept.push_back((work_mark(), left));
+        }
+        while self.kept.front().is_some_and(|(mark, _)| work_done(*mark)) {
+            for left in self.kept.pop_front().into_iter().flat_map(|(_, left)| left) {
+                let side = match left {
+                    // `None` while a copy still names it.
+                    Left::Built(b) => Rc::into_inner(b).and_then(|b| b.top).map(|(side, _)| side),
+                    Left::Side(side) => Some(side),
+                    Left::Work(b) => {
+                        if self.works.len() < SPARE_MOST {
+                            self.works.push(b);
+                        }
+                        None
+                    }
+                    Left::Title(b) => {
+                        drop(b);
+                        None
+                    }
+                };
+                match side {
+                    Some(side) if self.sides.len() < SPARE_MOST => self.sides.push(side),
+                    Some(side) => self
+                        .dropped
+                        .borrow_mut()
+                        .push(ProtocolObject::from_retained(side)),
+                    None => {}
+                }
+            }
+        }
+        let mut dropped = self.dropped.borrow_mut();
+        if (self.changed || !dropped.is_empty())
+            && let Some(_changes) = RESIDENCY.changes()
+        {
+            for a in dropped.iter() {
+                self.set.removeAllocation(a);
+            }
+            crate::metal::residency_timed("structures", Some(&self.set), || self.set.commit());
+            dropped.clear();
+            self.changed = false;
+        }
+        drop(dropped);
+        if !self.queues.contains(queue) {
+            queue.addResidencySet(&self.set);
+            self.queues.push(queue.clone());
+        }
+        if self.said.elapsed().as_secs() >= 5 {
+            self.said = std::time::Instant::now();
+            self.report();
+        }
+    }
+
+    fn report(&self) {
+        let refused: Vec<String> = Refusal::ALL
+            .iter()
+            .zip(&REFUSED)
+            .map(|(why, n)| (why, n.load(Relaxed)))
+            .filter(|(_, n)| *n > 0)
+            .map(|(why, n)| format!("{why:?}={n}"))
+            .collect();
+        let spare: usize = self
+            .sides
+            .iter()
+            .chain(&self.works)
+            .map(|b| b.length())
+            .sum();
+        tracing::info!(
+            structures = self.map.len(),
+            held_mb = self.held.get() >> 20,
+            spare_mb = spare >> 20,
+            refused = refused.join(" "),
+            "metal rt: {:?}",
+            self.counts
+        );
+    }
+}
+
+impl Drop for Structures {
+    fn drop(&mut self) {
+        // The set does not keep what is in it alive.
+        if let Some(_changes) = RESIDENCY.changes() {
+            self.set.removeAllAllocations();
+            self.set.commit();
+        }
+    }
+}
+
+impl Order<'_> {
+    fn wait_structures(&self, e: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            if started.get() {
+                e.waitForFence(f);
+            }
+            return;
+        }
+        for f in self.prev_wave.borrow().iter() {
+            e.waitForFence(f);
+        }
+    }
+
+    fn update_structures(&self, e: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>) {
+        if let Some((f, started)) = &self.single {
+            e.updateFence(f);
+            started.set(true);
+        } else if let Some(f) = self.next_fence() {
+            e.updateFence(&f);
+            self.curr_wave.borrow_mut().push(f);
+        }
+    }
+}
+
+impl Metal {
+    /// Makes what the title's calls `ops` need and names it by their addresses, ahead of the
+    /// submission that encodes the result as `Pass::Structures`. `None` where the device builds
+    /// no structure.
+    pub(crate) fn prepare_structure_ops(
+        &self,
+        ops: &[StructureOp],
+        resolve: &mut Resolve<'_>,
+    ) -> Option<Rc<dyn Any>> {
+        let _prepare = Timer::new(Metric::RtPrep);
+        let prepared = self
+            .structures()?
+            .borrow_mut()
+            .prepare(&self.dev, ops, resolve);
+        Some(Rc::new(prepared))
+    }
+
+    fn structures(&self) -> Option<&RefCell<Structures>> {
+        let made = self.structures.get_or_init(|| match Structures::new(self) {
+            Ok(s) => Some(RefCell::new(s)),
+            Err(error) => {
+                tracing::warn!(error, "metal rt: no structure is built");
+                None
+            }
+        });
+        made.as_ref()
+    }
+
+    /// The GPU address of the header of the top level built at `title`, and of an empty one, which
+    /// every ray misses, where none is. `None` where the device builds no structure.
+    pub(crate) fn top_level_header(&self, title: Option<u64>) -> Option<u64> {
+        let mut s = self.structures()?.borrow_mut();
+        let built = title
+            .and_then(|at| s.map.get(&at))
+            .filter(|b| b.top.is_some() && b.whole())
+            .cloned();
+        *if built.is_some() {
+            &mut s.counts.bound
+        } else {
+            &mut s.counts.bound_empty
+        } += 1;
+        let built = built.unwrap_or_else(|| s.empty.clone());
+        built.used.set(s.calls);
+        built.top.as_ref().map(|(side, _)| side.gpuAddress())
+    }
+
+    /// Before `queue`'s next command buffers are made ([`Structures::submitting`]).
+    pub(super) fn submitting_structures(&self, queue: &Queue) {
+        if let Some(Some(s)) = self.structures.get() {
+            s.borrow_mut().submitting(&queue.0);
+        }
+    }
+
+    pub(super) fn encode_structures(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        prepared: &dyn Any,
+        order: Option<&Order<'_>>,
+    ) -> Result<(), String> {
+        let (Some(p), Some(structures)) = (prepared.downcast_ref::<Prepared>(), self.structures())
+        else {
+            return Err("not a prepared structure pass".into());
+        };
+        // Only the fences keep a top level's build behind those of the bottom levels it names.
+        let order = order.ok_or("structure builds need a queue whose encoders are fenced")?;
+        let _encode = Timer::new(Metric::RtEncode);
+        let key = |what: &str, n: usize| crate::pass_timing::key("structures", what, n, &[]);
+        if let Some(out) = &p.decoded
+            && !p.decodes.is_empty()
+        {
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                s.compute(key("decodes", p.decodes.len()), MTLDispatchType::Concurrent)
+            });
+            let e = Encoding(
+                match &timed {
+                    Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                    None => cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent),
+                }
+                .ok_or("no compute encoder")?,
+            );
+            order.wait_compute(&e);
+            let s = structures.borrow();
+            for d in &p.decodes {
+                e.setComputePipelineState(&s.kernels[d.kernel as usize]);
+                let count = d.args[0] as usize;
+                let threads = if matches!(d.kernel, Kernel::PackedIndices | Kernel::Indices16) {
+                    count.div_ceil(2)
+                } else {
+                    count
+                };
+                // SAFETY: the offsets are inside the buffers (`Structures::geometry`), and the
+                // kernels bound their reads by the arguments and write 12 bytes a thread.
+                unsafe {
+                    e.setBuffer_offset_atIndex(Some(&d.source), d.at, 0);
+                    e.setBuffer_offset_atIndex(Some(out), d.out, 1);
+                    e.setBytes_length_atIndex(
+                        NonNull::from(&d.args).cast(),
+                        size_of_val(&d.args),
+                        2,
+                    );
+                }
+                let size = |width| MTLSize {
+                    width,
+                    height: 1,
+                    depth: 1,
+                };
+                e.dispatchThreads_threadsPerThreadgroup(size(threads), size(64));
+            }
+            order.update_compute(&e);
+            order.barrier();
+            e.end();
+        }
+        for builds in &p.stages {
+            let scratch = p
+                .scratch
+                .as_ref()
+                .ok_or("no scratch buffer for structure builds")?;
+            let timed = self
+                .samples
+                .borrow_mut()
+                .as_mut()
+                .and_then(|s| s.structures(key("builds", builds.len())));
+            let e = Encoding(
+                match &timed {
+                    Some(d) => Some(cb.accelerationStructureCommandEncoderWithDescriptor(d)),
+                    None => cb.accelerationStructureCommandEncoder(),
+                }
+                .ok_or("no structure encoder")?,
+            );
+            order.wait_structures(&e);
+            for b in builds {
+                e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                    &b.object.accel,
+                    &b.descriptor,
+                    scratch,
+                    b.scratch_at,
+                );
+            }
+            order.update_structures(&e);
+            order.barrier();
+            e.end();
+        }
+        let lost = p.lost.clone();
+        let landed =
+            block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the command buffer that ended.
+                if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
+                    lost.store(true, Relaxed);
+                }
+            });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { cb.addCompletedHandler(&*landed as *const _ as *mut _) };
+        p.encoded.set(true);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "structures_tests.rs"]
+mod tests;
