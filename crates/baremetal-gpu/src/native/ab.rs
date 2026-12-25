@@ -32,10 +32,11 @@ pub(super) enum Switch {
     SubmitLead,
     TitleQos,
     ValueEvents,
+    SlotViews,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 20] = [
+    const ALL: [(Self, switches::Switch); 21] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -56,6 +57,7 @@ impl Switch {
         (Self::SubmitLead, switches::SUBMIT_LEAD),
         (Self::TitleQos, switches::TITLE_QOS),
         (Self::ValueEvents, switches::VALUE_EVENTS),
+        (Self::SlotViews, switches::SLOT_VIEWS),
     ];
 
     /// The switch whose full name is `name`.

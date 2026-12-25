@@ -495,6 +495,13 @@ pub struct Descriptor {
     can_write: bool,
 }
 
+impl Descriptor {
+    /// Whether it shows a texture with memory of its own, not a buffer's.
+    pub fn is_whole_texture(&self) -> bool {
+        self.keep.as_ref().is_some_and(|keep| objc2_foundation::NSObjectProtocol::respondsToSelector(&*keep.0, objc2::sel!(textureType)))
+    }
+}
+
 impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {

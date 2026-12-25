@@ -872,7 +872,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
             heap.spanned.borrow().get(&i).copied(),
             heap.unmapped.borrow().contains_key(&i),
             (pending.contains(i), pending.is_explicit(i)),
-            heap.shown(i),
+            heap.shows_at(i),
         )).collect();
         // The stride and address tables once made (the second half of the run).
         let words = |pages: &Option<Rc<Pages<Recording>>>, n: usize| pages.as_ref().map(|pages| {
@@ -2993,7 +2993,7 @@ fn compare_replayed_view(h: &mut NativeHost<Recording>, kind: HeapKind, view: cr
         let raw = h.backend.capture_descriptor(&heap.heap, index);
         let tracking = (
             heap.spanned.borrow().get(&index).copied(), heap.title_views.borrow().get(&index).copied(),
-            heap.shown(index), heap.twin_uavs.borrow().get(&index).copied(),
+            heap.shows_at(index), heap.twin_uavs.borrow().get(&index).copied(),
             heap.twin_srvs.borrow().get(&index).copied(), heap.depth_srvs.borrow().get(&index).copied(),
             heap.typed_pending.borrow().contains(index), heap.typed_pending.borrow().is_explicit(index),
         );
@@ -3730,22 +3730,22 @@ fn prep_mirror_quick_buffer_cleanup_handles_changed_records_and_general_views() 
         h.register_texture(resource, &Rc::new(99));
         record(start, View::Shader(resource, None));
         h.remirror_tables(&root, None);
-        assert_eq!(heap.shown(0), Some(resource));
+        assert_eq!(heap.shows_at(0), Some(resource));
         assert!(!h.skip_quick_buffer_cleanup(&heap, 0));
 
         record(start, View::Constant(VA, 64));
         h.remirror_tables(&root, None);
-        assert!(NativeHost::quick_buffer_metadata_empty(&heap, 0));
+        assert!(h.quick_buffer_metadata_empty(&heap, 0));
         assert_eq!(h.skip_quick_buffer_cleanup(&heap, 0), mode == PrepMode::On);
         if mode == PrepMode::Verify {
             // Fault injection: verify sees a disagreement and still performs the old cleanup.
             heap.typed_pending.borrow_mut().set(0, true, true);
-            assert!(!NativeHost::quick_buffer_metadata_empty(&heap, 0));
+            assert!(!h.quick_buffer_metadata_empty(&heap, 0));
         }
         record(start, View::Constant(VA + 256, 32));
         h.remirror_tables(&root, None);
         assert_eq!(heap.heap.borrow()[&0], (pool.base + 256, 32));
-        assert!(NativeHost::quick_buffer_metadata_empty(&heap, 0));
+        assert!(h.quick_buffer_metadata_empty(&heap, 0));
         crate::descriptor::forget(resource);
         h.drop_heap(start);
     }
@@ -4286,8 +4286,8 @@ fn importing_heap_views_realizes_only_small_uav_only_textures() {
         descriptor::forget(key);
 
         assert_eq!(title.host.knows(key), expected, "{width}x{height}, {mips} mips, flags {flags:#x}, limit {limit}");
-        assert_eq!(heap.shown(0), expected.then_some(key));
-        assert_eq!(heap.shown(1), expected.then_some(key));
+        assert_eq!(heap.shows_at(0), expected.then_some(key));
+        assert_eq!(heap.shows_at(1), expected.then_some(key));
     }
 }
 
@@ -6720,7 +6720,7 @@ fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     unsafe { std::ptr::copy_nonoverlapping((start + 32) as *const u8, (start + 2 * 32) as *mut u8, 12); }
     h.remirror_tables(&root, None);
     assert_eq!(heap.depth_srvs.borrow().get(&2), None);
-    assert_eq!(heap.shown(2), Some(key_plain));
+    assert_eq!(heap.shows_at(2), Some(key_plain));
 
     // Re-running with zero changed slots skips `run_quick` cleanly.
     let writes_before = h.backend.writes.get();

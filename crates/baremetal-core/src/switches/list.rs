@@ -411,6 +411,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
         "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
+    SLOT_VIEWS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SLOT_RUNS, cached views, empty slots and small strides are written without a stamp each too (expires 2027-01-15)", requires SLOT_RUNS;
     SMALL_CUTS: Enum = "0", Gpu, Experimental, Value,
         "1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15)";
     SUBMIT_LEAD: Int = "0", Gpu, Experimental, Value,

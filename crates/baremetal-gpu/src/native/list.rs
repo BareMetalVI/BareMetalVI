@@ -17,6 +17,7 @@ pub(super) type PendingMirror = ([u8; 12], u64, u64);
 
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
+use super::host::NotLight;
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{self, Metric};
 
@@ -273,7 +274,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
-    pub images: std::cell::RefCell<Shown>,
+    pub images: Images,
     /// The entries that show a host-memory buffer (`NativeHost::own_buffer`), by buffer key.
     pub own_buffers: std::cell::RefCell<OwnShown>,
     /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
@@ -317,6 +318,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub(crate) unread: super::descriptor_trace::Unread,
     /// `BAREMETAL_SLOT_RUNS`: a bit for each entry last written as a plain buffer, with no stamp in `mirrored`.
     pub(super) pure: std::cell::RefCell<Vec<u64>>,
+    /// Those last written as a cached view, with no stamp and not in `images` either.
+    pub(super) light: std::cell::RefCell<super::host::LightViews>,
     #[cfg(target_os = "macos")]
     pub(super) handed: std::cell::RefCell<super::host::Handed>,
 }
@@ -611,10 +614,18 @@ pub struct Shown {
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
 
-impl Shown {
+/// [`NativeHeap::images`]: read only once the entries asked about are settled, as a light one is not in it.
+pub struct Images(std::cell::RefCell<Shown>);
+
+impl Images {
     pub fn new(count: usize, dense: bool) -> Self {
-        Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
+        Self(std::cell::RefCell::new(Shown { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }))
     }
+
+    pub(super) fn borrow(&self, _: NotLight) -> std::cell::Ref<'_, Shown> { self.0.borrow() }
+
+    /// For code that writes entries.
+    pub(super) fn borrow_mut(&self) -> std::cell::RefMut<'_, Shown> { self.0.borrow_mut() }
 }
 
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
@@ -751,23 +762,19 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         self.mirrored.borrow_mut().insert(index, stamp);
     }
 
-    pub fn shown(&self, index: usize) -> Option<usize> {
-        self.images.borrow().of.get(&index).copied()
-    }
-
     /// Every entry that shows a title texture, with the texture's key (`BAREMETAL_TRACE_STALE`).
-    pub fn shown_entries(&self) -> Vec<(usize, usize)> {
-        self.images.borrow().of.iter().map(|(i, &k)| (i, k)).collect()
+    pub(super) fn shown_entries(&self, settled: NotLight) -> Vec<(usize, usize)> {
+        self.images.borrow(settled).of.iter().map(|(i, &k)| (i, k)).collect()
     }
 
     /// Whether an entry shows title texture `resource`.
     pub fn shows_texture(&self, resource: usize) -> bool {
-        let Shown { of, entries, .. } = &*self.images.borrow();
-        entries.get(&resource).is_some_and(|e| e.iter().any(|i| of.get(i) == Some(&resource)))
+        let Shown { of, entries, .. } = &*self.images.0.borrow();
+        entries.get(&resource).is_some_and(|e| e.iter().any(|i| of.get(i) == Some(&resource))) || self.light.borrow().shows(resource)
     }
 
     /// The entries that show title texture `resource`, which they stop showing.
-    pub fn take_entries(&self, resource: usize) -> Vec<usize> {
+    pub(super) fn take_entries(&self, resource: usize, _: NotLight) -> Vec<usize> {
         let Shown { of, entries, gone } = &mut *self.images.borrow_mut();
         let mut listed = entries.remove(&resource).unwrap_or_default();
         listed.retain(|i| of.get(i) == Some(&resource));
@@ -784,14 +791,13 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         listed
     }
 
-    /// The title texture entry `index` shows now, if any.
-    pub fn shows_at(&self, index: usize) -> Option<usize> {
-        self.images.borrow().of.get(&index).copied()
-    }
+    /// The title texture entry `index` shows now, if any and if it is not light.
+    #[cfg(test)]
+    pub fn shows_at(&self, index: usize) -> Option<usize> { self.images.0.borrow().of.get(&index).copied() }
 
     /// The entries that show title texture `resource` now.
-    pub fn entries_of(&self, resource: usize) -> Vec<usize> {
-        let Shown { of, entries, .. } = &*self.images.borrow();
+    pub(super) fn entries_of(&self, resource: usize, settled: NotLight) -> Vec<usize> {
+        let Shown { of, entries, .. } = &*self.images.borrow(settled);
         entries.get(&resource).map(|e| e.iter().copied().filter(|i| of.get(i) == Some(&resource)).collect()).unwrap_or_default()
     }
 
@@ -799,7 +805,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     /// without removing them yet (`register_texture` drops their stamps first; `remirror_shown`
     /// takes and re-mirrors them once the texture's depth and mip metadata are set).
     pub fn gone_of(&self, resource: usize) -> Vec<usize> {
-        self.images.borrow().gone.get(&resource).cloned().unwrap_or_default()
+        self.images.0.borrow().gone.get(&resource).cloned().unwrap_or_default()
     }
 
     /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,

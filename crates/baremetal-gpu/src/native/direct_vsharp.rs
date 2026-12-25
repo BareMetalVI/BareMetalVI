@@ -232,14 +232,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn stamp_pure(heap: &NativeHeap<B>, slots: std::ops::Range<usize>) {
         let mut pure = heap.pure.borrow_mut();
         for word in slots.start / 64..slots.end.div_ceil(64).min(pure.len()) {
-            let mut bits = pure[word];
+            let mut bits = pure[word] & light_views::bits_in(&slots, word);
+            pure[word] &= !bits;
             while bits != 0 {
                 let index = word * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if slots.contains(&index) {
-                    pure[word] &= !(1 << (index % 64));
-                    heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
-                }
+                heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
             }
         }
     }
@@ -470,6 +468,15 @@ pub(super) mod tests {
         pub(in super::super) jobs: RefCell<Option<std::collections::VecDeque<Vec<GuestCompactEntry>>>>,
         /// How many have.
         pub(in super::super) ran: Cell<u64>,
+        /// Whether a job leaves alone what the CPU wrote since it was made, as with Metal.
+        pub(in super::super) recalls: Cell<bool>,
+    }
+
+    impl DirectRecording {
+        fn recall(&self, index: usize) {
+            let mut jobs = self.jobs.borrow_mut();
+            for job in jobs.iter_mut().flatten().filter(|_| self.recalls.get()) { job.retain(|e| e.index as usize != index); }
+        }
     }
 
     impl ComputeBackend for DirectRecording {
@@ -528,6 +535,7 @@ pub(super) mod tests {
             h.slots.as_ptr() as u64 + i as u64 * 24
         }
         fn write_buffer(&self, h: &Self::Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
+            self.recall(i);
             let gpu = self.gpu_address(b, p);
             h.entries.borrow_mut().insert(i, (gpu as usize, n));
             if i < h.slots.len() {
@@ -539,6 +547,7 @@ pub(super) mod tests {
             Some([self.gpu_address(b, p), 0, u64::from(n)])
         }
         fn write_buffer_words(&self, h: &Self::Heap, i: usize, _: &RecordedBuffer, w: [u64; 3], n: u32) {
+            self.recall(i);
             h.entries.borrow_mut().insert(i, (w[0] as usize, n));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -556,9 +565,13 @@ pub(super) mod tests {
             _: bool,
         ) -> bool {
             self.write_buffer(h, i, b, p, n);
+            // Its texture.
+            // SAFETY: as in `write_buffer`.
+            if i < h.slots.len() { unsafe { (h.slots.as_ptr() as *mut [u64; 3]).add(i).cast::<u64>().add(1).write(1) }; }
             true
         }
         fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, _: f32) {
+            self.recall(i);
             h.entries.borrow_mut().insert(i, (*t, 1));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -569,6 +582,7 @@ pub(super) mod tests {
             h.entries.borrow_mut().insert(i, (0, 0));
         }
         fn clear_entry(&self, h: &Self::Heap, i: usize) {
+            self.recall(i);
             h.entries.borrow_mut().remove(&i);
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -650,6 +664,7 @@ pub(super) mod tests {
             Some((heap.slots.as_ptr() as *mut [u64; 3], heap.slots.len()))
         }
         fn clear_guest_active(&self, heap: &Self::Heap, index: usize) {
+            self.recall(index);
             heap.cleared_guest_active.borrow_mut().push(index);
         }
         fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
@@ -659,6 +674,7 @@ pub(super) mod tests {
             heap.slots[index]
         }
         fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &[u64; 3]) {
+            self.recall(index);
             // SAFETY: test owns heap exclusively during single-threaded unit tests.
             unsafe { (heap.slots.as_ptr() as *mut [u64; 3]).add(index).write(*entry) };
         }
@@ -947,7 +963,7 @@ pub(super) mod tests {
         host.materialize_typed_buffers(&roots, Some(&binding), None);
         assert_eq!(host.typed_views.get(), 1);
         host.translate_guests();
-        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 128]);
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 1, 128]);
     }
 
     #[test]
@@ -1098,6 +1114,33 @@ pub(super) mod tests {
         assert!(heap.mirrored.borrow().get(&4).is_some_and(|s| s.direct_pool.is_some()));
         assert!(heap.mirrored.borrow().get(&5).is_some_and(|s| s.direct_pool.is_some()));
         crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    /// `remirror_shown` takes the stamp of an image but not its note, so that a buffer the title has there by now is written
+    /// as over nothing: the release of the texture must leave it alone.
+    #[test]
+    fn a_released_texture_does_not_clear_a_buffer_in_its_old_slot() {
+        const KEY: usize = 0x51_0740_0000;
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        host.register_texture(KEY, &Rc::new(KEY));
+        for index in 0..3 {
+            let handle = heap.start + index * 32;
+            crate::descriptor::record(handle, crate::descriptor::View::Shader(KEY, None));
+            assert_eq!(host.mirror(handle), Ok(true));
+        }
+        // One that the CPU writes and one that the GPU translates.
+        write_guest_slot(&mut records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        write_guest_slot(&mut records[1], u32::MAX, 1, struct_vsharp(0x7000_1000, 8, 8));
+        host.register_texture(KEY, &Rc::new(KEY + 1));
+        host.remirror_shown(KEY);
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&Binding { table_entries: vec![(0, 3)], ..Binding::default() }));
+        host.release_resource(KEY);
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 256]);
+        assert!(heap.guest.borrow().claims(1) && heap.heap.slots[1] != [0; 3]);
+        assert_eq!(heap.heap.slots[2], [0; 3]);
+        assert_eq!(*heap.heap.released.borrow(), [0, 1], "neither keeps the texture");
+        crate::descriptor::forget(KEY);
     }
 
     #[test]
