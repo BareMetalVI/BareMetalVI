@@ -106,7 +106,7 @@ super::switches! {
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
-        "File path: each <key>[:<held>] line appended while the title runs is held that long, or 0.2 s (live input)";
+        "File path: each <key>[:<held>[:<share>]] line appended while the title runs is held that long, or 0.2 s, share of the way (live input)";
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
     MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
