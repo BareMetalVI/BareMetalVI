@@ -599,6 +599,26 @@ fn physical_memory() -> u64 {
     if read == 0 { bytes } else { 0 }
 }
 
+/// Percent of the Mac's memory macOS counts as free, as `memory_pressure -Q` prints it.
+pub fn free_memory() -> Option<u32> {
+    let (mut percent, mut len) = (0u32, size_of::<u32>());
+    // SAFETY: the value is a 32-bit integer, written into `percent`.
+    let read = unsafe {
+        libc::sysctlbyname(c"kern.memorystatus_level".as_ptr(), (&raw mut percent).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    (read == 0).then_some(percent)
+}
+
+/// Bytes free on the disk that holds `path`, as `df` counts them.
+pub fn free_disk(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: a path that ends in a zero byte, and room for the answer, read only if it came.
+    let info = unsafe { (libc::statvfs(path.as_ptr(), info.as_mut_ptr()) == 0).then(|| info.assume_init()) }?;
+    Some(u64::from(info.f_bavail) * info.f_frsize)
+}
+
 /// `(the heaps' residency sets, the pool's set on the queues)` for `BAREMETAL_METAL_RESIDENCY_SETS`
 /// (`asked`) on a Mac with `memory` bytes.
 ///
@@ -796,6 +816,10 @@ impl Metal {
         Ok(Compiler { dev: self.dev.clone(), msc: self.msc.clone()?, archive: self.archive().cloned() })
     }
 
+    pub fn ahead(&self) -> Result<Ahead, String> {
+        self.compiler().map(Ahead)
+    }
+
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
@@ -871,12 +895,25 @@ type Job = Box<dyn FnOnce() + Send>;
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
+/// One more reference for each job given to [`compile_later`] and not done yet.
+static OPEN: std::sync::LazyLock<std::sync::Arc<()>> = std::sync::LazyLock::new(Default::default);
+
+/// Compiles that frames asked for and that wait or run, once the title runs.
+pub fn compiles_open() -> usize {
+    std::sync::Arc::strong_count(&OPEN) - 1
+}
+
 /// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
 /// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
 /// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
 /// per core at the default priority took every core from the title's threads while a cold world
 /// came into view, and the frame stopped until the backlog was gone (#605).
 fn compile_later(job: Job) {
+    let open = OPEN.clone();
+    let job: Job = Box::new(move || {
+        let _open = open;
+        job();
+    });
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -1148,6 +1185,18 @@ impl Compiler {
         }?;
         crate::memory_trace::record(crate::memory_trace::Activity::Compute);
         Ok(pso)
+    }
+}
+
+/// Makes compute pipelines on the calling thread, for the archive alone (`BAREMETAL_COMPUTE_AHEAD`).
+pub struct Ahead(Compiler);
+
+impl Ahead {
+    /// Whether the pipeline had to be compiled (`false`: the archive had it).
+    pub fn make(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<bool, String> {
+        let before = crate::archive::COMPILES.get();
+        objc2::rc::autoreleasepool(|_| self.0.compute(dxil, layout).map(drop))?;
+        Ok(crate::archive::COMPILES.get() != before)
     }
 }
 

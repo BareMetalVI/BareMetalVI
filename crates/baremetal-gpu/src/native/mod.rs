@@ -100,6 +100,8 @@ pub mod title;
 pub mod title_scales;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
+pub mod compute_ahead;
+#[cfg(target_os = "macos")]
 pub(crate) mod uav_clear;
 #[cfg(target_os = "macos")]
 mod uav_clear_regions;
