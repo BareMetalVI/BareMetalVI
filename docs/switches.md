@@ -59,7 +59,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STATS_HUD` | bool | off | number | stable | Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window |
 | `BAREMETAL_TRAP_TLS` | bool | off | set | diagnostic | Lifted runtime: on a trap (rt_trap), also logs the thread's TLS array, its first two slots and first epoch |
 
-## Loader (`baremetal-loader`) (10)
+## Loader (`baremetal-loader`) (11)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -70,6 +70,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_OUTPUT` | enum | unset | value | stable | Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn |
 | `BAREMETAL_PEEK` | list | unset | value | diagnostic | Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain |
 | `BAREMETAL_RENDER_SCALE` | float | unset | value | stable | Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored |
+| `BAREMETAL_TITLE_ASYNC` | bool | on | unless 0 | experimental | 0: the title's async compute goes to its graphics queue once it runs, by the byte it asks (expires 2027-01-25) |
 | `BAREMETAL_TRACE_IMPORTS` | bool | off | set, not 0 | diagnostic | Logs every call of every import bound to a host function, with its DLL and name |
 | `BAREMETAL_TRAFFIC_DENSITY` | float | 1 | value | stable | Vehicles driving and parked, 0 to 1.5 of the title's own number (0.5 or 50%); out of range warns, ignored |
 | `BAREMETAL_UPSCALER` | enum | unset | value | stable | Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745) |
@@ -489,7 +490,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
 `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
-`BAREMETAL_CROWD_DENSITY`, and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
+`BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, and `BAREMETAL_TITLE_ASYNC`. Started helpers wait idle while off.
 `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
 default one.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
@@ -522,6 +523,10 @@ maps when it is made. A phase with `TWIN_BITS=0` searches the index over those m
 0.1 ms a frame in the benchmark) than in a run without the switch.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
+
+`BAREMETAL_TITLE_ASYNC` must be `0` at launch: in a schedule `1` is the title's own async compute and `0`
+none. The three or four frames on their way when a phase begins are still of the old kind; `title async compute`
+in the log marks the change, which costs one frame the overlap of the title's two threads.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

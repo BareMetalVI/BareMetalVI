@@ -113,6 +113,10 @@ pub(super) fn submitted<B: GraphicsBackend>(
 /// A head of `queue` went on after `held`.
 #[cfg(target_os = "macos")]
 pub(super) fn released(queue: usize, held: Duration) {
+    use baremetal_metal::frame_time::{Metric, count};
+    if held >= Duration::from_millis(100) {
+        count(Metric::HeldLong, 1);
+    }
     if on() {
         let _ = write!(trace().line, " H{queue:x},{}", held.as_micros());
     }

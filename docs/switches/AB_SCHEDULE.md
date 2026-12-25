@@ -22,7 +22,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
 `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
-`BAREMETAL_CROWD_DENSITY`, and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
+`BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, and `BAREMETAL_TITLE_ASYNC`. Started helpers wait idle while off.
 `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
 default one.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
@@ -55,6 +55,10 @@ maps when it is made. A phase with `TWIN_BITS=0` searches the index over those m
 0.1 ms a frame in the benchmark) than in a run without the switch.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
+
+`BAREMETAL_TITLE_ASYNC` must be `0` at launch: in a schedule `1` is the title's own async compute and `0`
+none. The three or four frames on their way when a phase begins are still of the old kind; `title async compute`
+in the log marks the change, which costs one frame the overlap of the title's two threads.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

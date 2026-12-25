@@ -81,6 +81,8 @@ super::switches! {
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
+    TITLE_ASYNC: Bool = "on", Loader, Experimental, UnlessZero,
+        "0: the title's async compute goes to its graphics queue once it runs, by the byte it asks (expires 2027-01-25)";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs every call of every import bound to a host function, with its DLL and name";
     TRAFFIC_DENSITY: Float = "1", Loader, Stable, Value,
