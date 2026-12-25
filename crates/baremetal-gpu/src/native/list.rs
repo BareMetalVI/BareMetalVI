@@ -2624,6 +2624,9 @@ pub enum Cmd<B: GraphicsBackend> {
         inputs: Vec<Option<Root<B>>>,
         root: Vec<Option<Root<B>>>,
     },
+    /// `BAREMETAL_METAL_RT`: what the title asked its structure builder for here.
+    #[cfg(target_os = "macos")]
+    Structures(Rc<Vec<baremetal_backend::structures::StructureOp>>),
 }
 
 impl<B: GraphicsBackend> Cmd<B> {
@@ -2783,6 +2786,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 inputs: inputs.clone(),
                 root: root.clone(),
             },
+            #[cfg(target_os = "macos")]
+            Cmd::Structures(ops) => Cmd::Structures(ops.clone()),
         }
     }
 }

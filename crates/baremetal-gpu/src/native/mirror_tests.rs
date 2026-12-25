@@ -536,7 +536,7 @@ impl GraphicsBackend for Recording {
                         });
                     }
                     #[cfg(target_os = "macos")]
-                    Pass::Ambient(_) | Pass::Upscale(_) => {}
+                    Pass::Ambient(_) | Pass::Upscale(_) | Pass::Structures(_) => {}
                 }
             }
         }
