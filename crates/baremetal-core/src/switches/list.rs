@@ -413,7 +413,7 @@ super::switches! {
     REMIRROR_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 reuses foreign descriptor clears and defers empty mirror setup; verify checks it against legacy (expires 2026-12-25)";
     COMPUTE_AHEAD: Int = "unset", Gpu, Experimental, Value,
-        "Makes compute and solid-shading pipelines ahead (translate --cache --pipelines); leaves so many GiB (exp. 2027-01-25)";
+        "Makes compute, solid and light pipelines ahead (translate --cache --pipelines); leaves so many GiB (exp. 2027-01-25)";
     COMPUTE_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs under the title and list locks again (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

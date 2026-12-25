@@ -392,6 +392,15 @@ fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> 
     translate_cached_on_miss(container, o, || {})
 }
 
+/// [`translate_cached`] in another form than the plain one, for how a draw or dispatch uses the
+/// program; `forms_late=` counts those the cache did not hold.
+fn translate_form(container: &[u8], o: Options) -> Result<HostShader, String> {
+    translate_cached_on_miss(container, o, || {
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::FormsLate, 1);
+    })
+}
+
 fn translate_cached_on_miss(
     container: &[u8],
     o: Options,
@@ -497,7 +506,7 @@ fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<us
 /// A compute shader's container translated for dispatches of thread counts
 /// (`Options::thread_counts`).
 pub fn translate_threads(container: &[u8]) -> Result<HostShader, String> {
-    translate_cached(container, Options { thread_counts: true, ..options() })
+    translate_form(container, Options { thread_counts: true, ..options() })
 }
 
 /// `BAREMETAL_SHADER_OPT_B`: the bits of the second form of compute programs; 0 without one.
@@ -602,20 +611,20 @@ pub(super) fn binds_alike(first: &HostShader, second: &HostShader) -> bool {
 
 /// A vertex shader's rectangle variant: guessed attribute strips or described output expansion.
 pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
-    translate_cached(container, Options { rect_list: true, ..options() })
+    translate_form(container, Options { rect_list: true, ..options() })
 }
 
 /// A vertex shader's container translated to write layers too (`Options::instance_layers`).
 #[cfg(target_os = "macos")]
 pub fn translate_layers(container: &[u8], step: u32, first: u32) -> Result<HostShader, String> {
-    translate_cached(container, Options { instance_layers: Some((step, first)), ..options() })
+    translate_form(container, Options { instance_layers: Some((step, first)), ..options() })
 }
 
 /// A guessed vertex shader's container translated for rectangle lists or not, writing the
 /// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write;
 /// with `pixel_reads`, exporting what its pixel shader reads (`Options::pixel_reads`).
 pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> Result<HostShader, String> {
-    translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() })
+    translate_form(container, Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() })
 }
 
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
@@ -635,7 +644,7 @@ pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 
 
 /// A pixel shader's container translated for colour targets of integer formats (bit n: target n).
 pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, String> {
-    translate_cached(container, Options { integer_targets: integer, ..options() })
+    translate_form(container, Options { integer_targets: integer, ..options() })
 }
 
 /// Whether [`translate_targets`]'s translation is in the disk cache already.
@@ -1065,11 +1074,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         made
     }
 
-    /// Counts a pipeline that shades solid objects at the title's first draw with it: `ready`
-    /// (`solid_ahead`, or another of the title's objects had it), or made for that draw.
+    /// Counts a pipeline of the kinds `solid_ahead` makes at the title's first draw with it: `ready`
+    /// (made ahead, or another of the title's objects had it), or made for that draw.
     fn count_solid(&self, graphics: &Graphics, ready: bool) {
         #[cfg(target_os = "macos")]
-        if !self.shaders.quiet && graphics.solid_shading() {
+        if !self.shaders.quiet && super::solid_ahead::first_stage(graphics).is_some() {
             use baremetal_metal::frame_time::{Metric, count};
             count(if ready { Metric::SolidAhead } else { Metric::SolidLate }, 1);
         }
