@@ -8,7 +8,7 @@ use crate::native::{
     ab,
     descriptors::Res,
     glue::{Lists, MetalList, MetalTitle},
-    host::{NativeHost, record_at, record_loaded},
+    host::{NativeHost, read_volatile_16},
     list_local::{self, HeapDraw, HeapRoot},
 };
 use baremetal_backend::resources::ResourceBackend;
@@ -99,8 +99,7 @@ struct Found<'a> {
     bits: Vec<u64>,
 }
 
-/// What a thread read, for [`HeapDrawScan::noted`]. Noted before it is searched: what changes in
-/// between is found changed.
+/// What a thread read, for [`HeapDrawScan::noted`].
 #[derive(Default)]
 struct Notes {
     /// By list and interned heap, which say where the heap is, and by its first slot's address.
@@ -240,6 +239,10 @@ fn direct(s: &Shared<'_>, heap: &Heap, i: usize, readable: bool) -> Option<Cache
         .map(|(addr, size, cbv)| guest_buffer(addr, size, cbv))
 }
 
+fn direct_in(slot: &[u8; 32]) -> Option<CachedViewBuf> {
+    direct_slot_buf(slot).map(|(addr, size, cbv)| guest_buffer(addr, size, cbv))
+}
+
 fn guest_buffer(addr: u64, size: u32, cbv: bool) -> CachedViewBuf {
     if cbv {
         CachedViewBuf::Constant(addr, size)
@@ -360,18 +363,14 @@ impl Scratch {
             return known;
         }
         let (readable, at) = (s.readable[list][h as usize], heap.start + i as u64 * 32);
+        // SAFETY: `i` is inside the heap, whose whole range is readable where `readable` says so.
+        let slot = unsafe { load_slot(at, readable) };
         if let Some(notes) = &mut self.notes {
-            let read = notes.of(list, h, heap.start);
-            read.note(heap, readable, i, i + 1, None);
+            notes.of(list, h, heap.start).slot(i, &slot);
         }
-        let record = if readable {
-            // SAFETY: the heap's whole range is readable, and `i` is inside it.
-            unsafe { record_loaded(at) }
-        } else {
-            record_at(at)
-        };
+        let record = slot[..12].try_into().expect("12 bytes");
         let view = if is_direct_guest(&record) {
-            direct(s, heap, i, readable)
+            direct_in(&slot).or_else(|| direct(s, heap, i, readable))
         } else {
             self.views.get(&record).or_else(|| {
                 self.misses.clear();
@@ -497,11 +496,7 @@ impl Scratch {
         if need == 0 {
             return;
         }
-        if let Some(notes) = &mut self.notes {
-            let only = (span <= 64).then_some(need);
-            let read = notes.of(list, h, heap.start);
-            read.note(heap, readable, first, end, only);
-        }
+        let mut read = self.notes.as_mut().map(|n| n.of(list, h, heap.start));
         self.heads.clear();
         self.misses.clear();
         self.decoded.clear();
@@ -510,14 +505,18 @@ impl Scratch {
         if readable {
             for k in offsets {
                 // SAFETY: the heap's whole range is readable, and `first + k < end <= heap.count`.
-                if let Some((record, check)) = unsafe { load_vvie_head(handle(k)) } {
+                let head = unsafe { read_volatile_16(handle(k) as *const u8) };
+                if let Some(read) = &mut read {
+                    read.entry(first + k, head);
+                }
+                if let Some((record, check)) = vvie_head(head) {
                     self.heads.push((k, record, check));
                 }
             }
             // Pairs with the writer's Release between a slot's payload and its head.
             std::sync::atomic::fence(Ordering::Acquire);
             for &(k, record, check) in &self.heads {
-                if s.guest
+                if (s.guest || is_direct_guest(&record))
                     && check != 0
                     // SAFETY: as above, for the slot's second half; the fence has run.
                     && let Some((addr, size, cbv)) =
@@ -526,8 +525,12 @@ impl Scratch {
                     let size = size.min(u64::from(u32::MAX)) as u32;
                     self.decoded.push((k, guest_buffer(addr, size, cbv)));
                 } else if is_direct_guest(&record) {
-                    let view = direct(s, heap, first + k, true);
-                    self.decoded.extend(view.map(|view| (k, view)));
+                    // SAFETY: as above.
+                    let slot = unsafe { load_slot(handle(k), true) };
+                    if let Some(read) = &mut read {
+                        read.slot(first + k, &slot);
+                    }
+                    self.decoded.extend(direct_in(&slot).map(|view| (k, view)));
                 } else if let Some(view) = self.views.get(&record) {
                     self.decoded.push((k, view));
                 } else {
@@ -536,9 +539,14 @@ impl Scratch {
             }
         } else {
             for k in offsets {
-                let record = record_at(handle(k));
+                // SAFETY: read through the kernel.
+                let slot = unsafe { load_slot(handle(k), false) };
+                if let Some(read) = &mut read {
+                    read.slot(first + k, &slot);
+                }
+                let record = slot[..12].try_into().expect("12 bytes");
                 if is_direct_guest(&record) {
-                    let view = direct(s, heap, first + k, false);
+                    let view = direct_in(&slot).or_else(|| direct(s, heap, first + k, false));
                     self.decoded.extend(view.map(|view| (k, view)));
                 } else if let Some(view) = self.views.get(&record) {
                     self.decoded.push((k, view));

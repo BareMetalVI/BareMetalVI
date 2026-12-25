@@ -581,7 +581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[inline]
-    pub(super) fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
+    pub(in crate::native) fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
         let ptr = (heap.start + index as u64 * 32) as *const u8;
         if readable {
             // Pair Acquire fence between header+check (bytes 0..16) and V# payload (bytes 16..32)
@@ -1384,7 +1384,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let record: [u8; 12] = slot[..12].try_into().expect("record");
         let (memory, epoch) = (self.memory.generation(), self.resources_epoch.get());
         #[cfg(target_os = "macos")]
-        if crate::descriptor::is_direct_guest_record(&record) {
+        if crate::descriptor::is_direct_guest_record(&record)
+            // Else a texel buffer, which `mirror_record` keeps for an earlier command.
+            && !self.backend.argument_words(&heap.heap, index).is_some_and(|[gpu, texture, _]| gpu != 0 && texture != 0)
+        {
             self.mirror_direct_guest_fallback(heap, index, record, slot, memory, epoch);
             return;
         }

@@ -12,6 +12,10 @@
 //! `1` leaves them out. `verify` runs them, has the GPU copy each record right before its dispatch
 //! ([`super::rec_trace`]) and counts the records that asked for groups. A program that asked once is
 //! never left out again.
+//!
+//! `all` is only for measuring, with `BAREMETAL_AB_SCHEDULE=HIT_SKIP=1;10s`: it leaves them out with
+//! rays on as well, so the picture lacks the light of every hit. The GPU time between its phases is
+//! what the shading costs; pass timing by program makes each dispatch wait for the one before.
 
 use super::command_verify::PrepMode;
 use super::{ab, glue, rec_trace};
@@ -48,6 +52,16 @@ fn mode() -> PrepMode {
     *MODE.get_or_init(|| PrepMode::read(&baremetal_core::switches::HIT_SKIP))
 }
 
+/// `all`, set at launch: whatever the records hold.
+fn all() -> bool {
+    #[cfg(test)]
+    if TEST_ALL.get() {
+        return true;
+    }
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| baremetal_core::switches::HIT_SKIP.value() == "all")
+}
+
 /// `verify`, set at launch.
 pub(super) fn verifying() -> bool {
     mode() == PrepMode::Verify
@@ -74,14 +88,18 @@ pub(super) fn watched(this: This) -> bool {
 // shortcut: a list recorded before the first structure and run after it lacks these dispatches that
 // once; decide at submission if turning rays on in play shows it.
 pub(super) fn left_out(this: This, record: u64, max: u32) -> bool {
-    if !ab::Switch::HitSkip.enabled(mode() == PrepMode::On)
-        || super::shaders::builder_runs()
-        || BUILT.load(Relaxed)
+    let all = all();
+    if !ab::Switch::HitSkip.enabled(all || mode() == PrepMode::On)
+        || !all && (super::shaders::builder_runs() || BUILT.load(Relaxed))
         || max != 1
     {
         return false;
     }
     let Some(program) = bound(this) else { return false };
+    if all {
+        count(Metric::HitSkip, 1);
+        return true;
+    }
     if ASKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&program.hash) {
         return false;
     }
@@ -118,6 +136,8 @@ fn asked(hash: &str, when: &str) {
 thread_local! {
     /// The mode on this thread.
     pub(super) static TEST_MODE: std::cell::Cell<Option<PrepMode>> = const { std::cell::Cell::new(None) };
+    /// `all` on this thread.
+    pub(super) static TEST_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// As at launch again: no structure built yet (tests).

@@ -43,6 +43,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "held_first.rs"]
 pub(in crate::native) mod held_first;
 #[cfg(target_os = "macos")]
+#[path = "held_late.rs"]
+pub(in crate::native) mod held_late;
+#[cfg(target_os = "macos")]
 #[path = "named_offlock.rs"]
 pub(in crate::native) mod named_offlock;
 #[cfg(target_os = "macos")]
@@ -561,34 +564,52 @@ fn read_direct_guest_buf<B: DescriptorBackend>(
         if handle == 0 {
             return None;
         }
-        let mut slot = [0u8; 32];
         let is_readable = readable.unwrap_or_else(|| host.records_readable_heap(heap));
-        if is_readable {
-            let ptr = handle as *const u8;
-            // Pair Acquire fence between header and payload reads with Release fence in
-            // `descriptor::try_record_direct_guest_in` so ARM64 never observes a torn pair.
-            // SAFETY: `is_readable` guarantees the full 32-byte resource heap slot is mapped.
-            let head = unsafe { crate::native::host::read_volatile_16(ptr) };
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            // SAFETY: bytes 16..32 lie in the same 32-byte resource descriptor slot.
-            let tail = unsafe { crate::native::host::read_volatile_16(ptr.add(16)) };
-            slot[..16].copy_from_slice(&head);
-            slot[16..].copy_from_slice(&tail);
-        } else if !crate::native::safe_read(handle as *const u8, &mut slot) {
-            return None;
-        }
-        let View::DirectBuffer(v, false) = crate::descriptor::direct_guest_view(&slot)? else {
-            return None;
-        };
-        let (addr, size, _) = baremetal_backend::guest_descriptor::vsharp_range(v);
-        let is_cbv = v[3] == baremetal_backend::guest_descriptor::CONSTANT_DWORD3;
-        (addr != 0 && size != 0).then_some((addr, size as u32, is_cbv))
+        // SAFETY: `is_readable` guarantees the full 32-byte resource heap slot is mapped.
+        direct_slot_buf(&unsafe { load_slot(handle, is_readable) })
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (host, heap, entry, readable);
         None
     }
+}
+
+/// The resource descriptor slot at `handle`, read in place or through the kernel (0 where that
+/// fails).
+///
+/// # Safety
+/// `readable` only when the 32 bytes are mapped readable.
+#[cfg(target_os = "macos")]
+#[inline]
+unsafe fn load_slot(handle: u64, readable: bool) -> [u8; 32] {
+    let (mut slot, ptr) = ([0u8; 32], handle as *const u8);
+    if readable {
+        // Pair Acquire fence between header and payload reads with Release fence in
+        // `descriptor::try_record_direct_guest_in` so ARM64 never observes a torn pair.
+        // SAFETY: the caller's.
+        let head = unsafe { crate::native::host::read_volatile_16(ptr) };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: bytes 16..32 lie in the same 32-byte resource descriptor slot.
+        let tail = unsafe { crate::native::host::read_volatile_16(ptr.add(16)) };
+        slot[..16].copy_from_slice(&head);
+        slot[16..].copy_from_slice(&tail);
+    } else if !crate::native::safe_read(ptr, &mut slot) {
+        slot = [0; 32];
+    }
+    slot
+}
+
+/// The buffer a direct slot names for reading: address, size and whether it is a constant buffer.
+#[cfg(target_os = "macos")]
+#[inline]
+fn direct_slot_buf(slot: &[u8; 32]) -> Option<(u64, u32, bool)> {
+    let View::DirectBuffer(v, false) = crate::descriptor::direct_guest_view(slot)? else {
+        return None;
+    };
+    let (addr, size, _) = baremetal_backend::guest_descriptor::vsharp_range(v);
+    let is_cbv = v[3] == baremetal_backend::guest_descriptor::CONSTANT_DWORD3;
+    (addr != 0 && size != 0).then_some((addr, size as u32, is_cbv))
 }
 
 /// Returns the 12-byte fingerprint record hashed by `HeldDeps::records`. For lock-free
@@ -650,7 +671,12 @@ fn vvie_ticket(rec: &[u8; 12]) -> Option<u64> {
 #[inline]
 unsafe fn load_vvie_head(handle: u64) -> Option<([u8; 12], u32)> {
     // SAFETY: caller guarantees `handle..handle + 16` is mapped readable in the 32-byte slot.
-    let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+    vvie_head(unsafe { crate::native::host::read_volatile_16(handle as *const u8) })
+}
+
+/// The record and the check word in the first half of a slot, if it holds a view.
+#[inline]
+fn vvie_head(head: [u8; 16]) -> Option<([u8; 12], u32)> {
     if &head[..4] != b"vVIE" {
         return None;
     }
@@ -768,10 +794,15 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             }
             return cached.resolved;
         }
-        if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
-            held_first::of(first, table).note(table, host.records_readable_heap(table), entry, entry + 1, None);
+        let mut slot = [0; 32];
+        if entry < table.count {
+            // SAFETY: `entry` is inside the heap, whose whole range is readable where that says so.
+            slot = unsafe { load_slot(table.start + entry as u64 * 32, host.records_readable_heap(table)) };
+            if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
+                held_first::of(first, table).slot(entry, &slot);
+            }
         }
-        let record = host.entry_record(table, entry);
+        let record = slot[..12].try_into().expect("12 bytes");
         let rec_hash = deps.as_ref().map_or(HeldHash::default(), |d| {
             let dep_rec = dep_record(host, table, entry, record, None, None);
             d.hash_mode.records(std::slice::from_ref(&dep_rec))
@@ -785,7 +816,8 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             d.records.push((table.clone(), entry, entry + 1, rec_hash));
         }
         if is_direct_guest(&record) {
-            let resolved = read_direct_guest_buf(host, table, entry, None)
+            let resolved = direct_slot_buf(&slot)
+                .or_else(|| read_direct_guest_buf(host, table, entry, None))
                 .and_then(|(address, size, is_cbv)| (!is_cbv || constant).then_some((address, size)));
             if let Some(cache) = raw_view_cache.as_deref_mut() {
                 cache.insert((table.start, entry, constant), CachedRawView { resolved, rec_hash });
@@ -2576,10 +2608,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 }
                                 _ => {}
                             };
-                            // Noted before they are searched: what changes in between is found changed.
-                            if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
-                                held_first::of(first, th).note(th, readable, at, end, only);
-                            }
                             if let Some(d) = deps.as_mut().filter(|_| !once) {
                                 let fold_fp = hash_mode == HeldHashMode::Legacy && (probe_only || has_bufs || !fast);
                                 let mut fp_val = fp.get();
@@ -2685,7 +2713,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 if seen_dep_records.insert((th.start, at, end)) {
                                     d.records.push((th.clone(), at, end, rec_hash));
                                 }
-                            } else if readable && !guest_on {
+                            } else if readable && !guest_on && deps.is_none() {
                                 // Tight single-pass scan when guest descriptors are off: avoids
                                 // the 2-pass MaybeUninit staging array and Acquire fence.
                                 let has_dyn_cache = !record_buf_cache.is_empty();
@@ -2724,6 +2752,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 // directly in Pass 1 (zero fence, single hash probe) and issuing
                                 // at most ONE ARM64 `fence(Acquire)` per 64-slot tile on misses.
                                 const SCAN_TILE: usize = 64;
+                                let first = deps.as_mut().and_then(|d| d.first.as_mut());
+                                let mut read = first.map(|first| held_first::of(first, th));
                                 let mut heads = [const { std::mem::MaybeUninit::<(usize, [u8; 12], u32)>::uninit() }; SCAN_TILE];
                                 let mut cursor = at;
                                 while cursor < end {
@@ -2736,7 +2766,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         }
                                         let handle = th.start + e as u64 * step;
                                         // SAFETY: `readable` came from `records_readable` over the whole heap.
-                                        let Some((rec, check)) = (unsafe { load_vvie_head(handle) }) else {
+                                        let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+                                        if let Some(read) = &mut read {
+                                            read.entry(e, head);
+                                        }
+                                        let Some((rec, check)) = vvie_head(head) else {
                                             continue;
                                         };
                                         if guest_on && check != 0 && guest_buffer_readable(&rec[4..12]) {
@@ -2774,7 +2808,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                             // SAFETY: Pass 1 initialized `heads[0..n_vvie]`.
                                             let (e, rec, check) = unsafe { heads.get_unchecked(slot_i).assume_init() };
                                             let handle = th.start + e as u64 * step;
-                                            if guest_on
+                                            if (guest_on || is_direct_guest(&rec))
                                                 && check != 0
                                                 && let Some((addr, size, is_cbv)) =
                                                     // SAFETY: `readable` covers the 32-byte slot and tile fence ran on miss.
@@ -2797,7 +2831,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 continue;
                                             }
                                             if is_direct_guest(&rec) {
-                                                if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(true)) {
+                                                // SAFETY: `readable` covers the 32-byte slot.
+                                                let slot = unsafe { load_slot(handle, true) };
+                                                if let Some(read) = &mut read {
+                                                    read.slot(e, &slot);
+                                                }
+                                                if let Some((addr, size, is_cbv)) = direct_slot_buf(&slot) {
                                                     if is_cbv {
                                                         cached_push(e - at, CachedViewBuf::Constant(addr, size));
                                                     } else if (size as usize) <= SBUF_BYTES {
@@ -2820,13 +2859,21 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     cursor = tile_end;
                                 }
                             } else {
+                                let first = deps.as_mut().and_then(|d| d.first.as_mut());
+                                let mut read = first.map(|first| held_first::of(first, th));
                                 for e in at..end {
                                     if skip(e) {
                                         continue;
                                     }
-                                    let rec = crate::native::host::record_at(th.start + e as u64 * step);
+                                    // SAFETY: read through the kernel.
+                                    let slot = unsafe { load_slot(th.start + e as u64 * step, false) };
+                                    if let Some(read) = &mut read {
+                                        read.slot(e, &slot);
+                                    }
+                                    let rec = slot[..12].try_into().expect("12 bytes");
                                     if is_direct_guest(&rec) {
-                                        if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(false)) {
+                                        let buffer = direct_slot_buf(&slot);
+                                        if let Some((addr, size, is_cbv)) = buffer.or_else(|| read_direct_guest_buf(host, th, e, Some(false))) {
                                             if is_cbv {
                                                 cached_push(e - at, CachedViewBuf::Constant(addr, size));
                                             } else if (size as usize) <= SBUF_BYTES {
@@ -4383,7 +4430,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let dense = self.ensure_dense.entry(heap.start).or_default();
             dense.ensure_count(heap.count);
             let resource_versions = self.host.resource_versions_borrow();
-            let (mut non_vvie, mut neg_hits) = (0u64, 0u64);
+            let (mut non_vvie, mut neg_hits, mut refreshed) = (0u64, 0u64, 0u64);
             for &index in indices {
                 if index >= heap.count {
                     continue;
@@ -4435,6 +4482,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         {
                             true
                         } else {
+                            refreshed += u64::from(*rv_epoch == rv_epoch_now);
                             let ok = images_cur.get(index) == Some(key)
                                 && (*rv_epoch == rv_epoch_now
                                     || resource_versions.get(key).copied().unwrap_or(0) == *version)
@@ -4473,6 +4521,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             ft::count(Metric::EnsureFastNonVvie, non_vvie);
             ft::count(Metric::EnsureFastNegHits, neg_hits);
+            // No texture has changed since, only some entry of the heap: what a version for every few entries could save.
+            ft::count(Metric::EnsureFastRefreshed, refreshed);
             ft::count(Metric::EnsureFastHits, non_vvie + neg_hits + found.memo_hits as u64);
         }
 

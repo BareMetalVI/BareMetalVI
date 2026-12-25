@@ -29,6 +29,8 @@ type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 type ComputeEncoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 type BlitEncoder = ProtocolObject<dyn MTLBlitCommandEncoder>;
+type StructureEncoder = ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>;
+type Structure = ProtocolObject<dyn MTLAccelerationStructure>;
 type Buf = ProtocolObject<dyn MTLBuffer>;
 type Tex = ProtocolObject<dyn MTLTexture>;
 type Fence = ProtocolObject<dyn MTLFence>;
@@ -74,6 +76,7 @@ enum Encoder {
     Render(Retained<RenderEncoder>),
     Compute(Retained<ComputeEncoder>),
     Blit(Retained<BlitEncoder>),
+    Structures(Retained<StructureEncoder>),
 }
 
 /// A replay: calls to an encoder Metal would not make are dropped.
@@ -96,6 +99,7 @@ impl Player<'_> {
             Encoder::Render(e) => e.endEncoding(),
             Encoder::Compute(e) => e.endEncoding(),
             Encoder::Blit(e) => e.endEncoding(),
+            Encoder::Structures(e) => e.endEncoding(),
         }
     }
 }
@@ -231,6 +235,29 @@ define_class!(
             self.push(|p| p.begin(p.cb.blitCommandEncoder().map(Encoder::Blit)));
             Some(self.retain())
         }
+        #[unsafe(method_id(accelerationStructureCommandEncoderWithDescriptor:))]
+        fn begin_structures_with(
+            &self,
+            desc: &MTLAccelerationStructurePassDescriptor,
+        ) -> Retained<Self> {
+            let desc = desc.retain();
+            self.push(move |p| {
+                let made =
+                    p.cb.accelerationStructureCommandEncoderWithDescriptor(&desc);
+                p.begin(Some(Encoder::Structures(made)))
+            });
+            self.retain()
+        }
+        #[unsafe(method_id(accelerationStructureCommandEncoder))]
+        fn begin_structures(&self) -> Option<Retained<Self>> {
+            self.push(|p| {
+                p.begin(
+                    p.cb.accelerationStructureCommandEncoder()
+                        .map(Encoder::Structures),
+                )
+            });
+            Some(self.retain())
+        }
         #[unsafe(method(encodeWaitForEvent:value:))]
         fn wait_event(&self, event: &Event, value: u64) {
             let event = event.retain();
@@ -280,6 +307,7 @@ define_class!(
             self.push(move |p| match &p.on {
                 Encoder::Compute(e) => e.waitForFence(&fence),
                 Encoder::Blit(e) => e.waitForFence(&fence),
+                Encoder::Structures(e) => e.waitForFence(&fence),
                 _ => {}
             });
         }
@@ -289,6 +317,7 @@ define_class!(
             self.push(move |p| match &p.on {
                 Encoder::Compute(e) => e.updateFence(&fence),
                 Encoder::Blit(e) => e.updateFence(&fence),
+                Encoder::Structures(e) => e.updateFence(&fence),
                 _ => {}
             });
         }
@@ -354,6 +383,50 @@ define_class!(
                 e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                     &buf, offset, group,
                 )
+            });
+        }
+    }
+
+    /// The acceleration structure encoder.
+    impl Recorder {
+        #[unsafe(method(buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:))]
+        fn build_structure(
+            &self,
+            structure: &Structure,
+            desc: &MTLAccelerationStructureDescriptor,
+            scratch: &Buf,
+            offset: usize,
+        ) {
+            let (structure, desc) = (structure.retain(), desc.retain());
+            let scratch = scratch.retain();
+            self.push(move |p| {
+                if let Encoder::Structures(e) = &p.on {
+                    e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                        &structure, &desc, &scratch, offset,
+                    )
+                }
+            });
+        }
+        #[unsafe(method(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:))]
+        fn refit_structure(
+            &self,
+            source: &Structure,
+            desc: &MTLAccelerationStructureDescriptor,
+            destination: Option<&Structure>,
+            scratch: Option<&Buf>,
+            offset: usize,
+        ) {
+            let (source, desc) = (source.retain(), desc.retain());
+            let destination = destination.map(Message::retain);
+            let scratch = scratch.map(Message::retain);
+            self.push(move |p| {
+                if let Encoder::Structures(e) = &p.on {
+                    unsafe {
+                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &source, &desc, destination.as_deref(), scratch.as_deref(), offset,
+                        )
+                    }
+                }
             });
         }
     }
@@ -710,6 +783,20 @@ pub(super) fn recorded(cb: &CommandBuffer) -> bool {
     object.class() == Recorder::class()
 }
 
+/// Runs `lost` when `cb` is replayed, if Metal would not make one of its encoders so far.
+/// Nothing is done for a `cb` that is not recorded: its encoders were refused to the caller.
+pub(super) fn on_refusal(cb: &CommandBuffer, lost: impl FnOnce() + 'static) {
+    if recorded(cb) {
+        // SAFETY: `recorded` says that `cb` is a `Recorder`.
+        let this = unsafe { &*std::ptr::from_ref(cb).cast::<Recorder>() };
+        this.push(move |p| {
+            if p.refused > 0 {
+                lost()
+            }
+        });
+    }
+}
+
 struct Job {
     cb: Retained<CommandBuffer>,
     calls: Calls,
@@ -836,6 +923,45 @@ mod tests {
     #[test]
     fn a_recording_replayed_on_the_encode_thread_keeps_the_order() {
         fills_land_in_order(Mode::Thread);
+    }
+
+    /// What leaves a heap's residency set stays in it until the encode thread has caught up, however long that takes, and
+    /// a stop can go ahead meanwhile (#357).
+    #[test]
+    fn a_residency_set_waits_for_the_encode_thread_and_lets_a_stop_through() {
+        use super::super::*;
+        const BEHIND: Duration = Duration::from_millis(1500);
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+        let Some(set) = &heap.set else { return };
+        let texture = m
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+            .unwrap();
+        m.write_texture(&heap, 0, &texture, 0.0);
+        heap.commit_set(&m);
+        m.clear_entry(&heap, 0);
+        assert_eq!(set.allocationCount(), 2);
+        *PENDING.0.lock().unwrap() += 1;
+        let started = std::time::Instant::now();
+        let stop = std::thread::spawn(|| {
+            std::thread::sleep(BEHIND);
+            // Other tests hold the gate too, but not for long.
+            let through = (0..1000).any(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                RESIDENCY.0.try_write().is_ok()
+            });
+            *PENDING.0.lock().unwrap() -= 1;
+            PENDING.1.notify_all();
+            through
+        });
+        heap.commit_set_eager(&m);
+        assert!(
+            started.elapsed() >= BEHIND,
+            "it gave up after {:?}",
+            started.elapsed()
+        );
+        assert!(stop.join().unwrap(), "the wait keeps the gate from a stop");
+        assert_eq!(set.allocationCount(), 1);
     }
 
     #[test]

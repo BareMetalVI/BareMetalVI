@@ -908,6 +908,13 @@ pub(crate) fn compute_shader(this: This) -> Option<Arc<Shader>> {
     Some(shader.clone())
 }
 
+/// Whether the program of title compute pipeline `this` walks the title's ray structures in software
+/// in one of its translations (`BAREMETAL_RAY_QUERIES`): not known, and `false`, before there is one.
+#[cfg(target_os = "macos")]
+pub(crate) fn walks_in_software(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| crate::native::shaders::walks_in_software(&s.hash))
+}
+
 /// The program of title compute pipeline `this`, if it shades what rays hit.
 #[cfg(target_os = "macos")]
 pub(crate) fn hit_shading(this: This) -> Option<Arc<Shader>> {

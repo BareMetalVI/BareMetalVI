@@ -662,21 +662,23 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
+    // No probe deadline: with other tests' hot textures it cuts the rounds short in a slow build, and
+    // then only the scanner, if it is quick enough, finds the write below.
     with_title(|t| {
         assert!(t.realize(key));
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 1);
     });
     pool.write(0, &vec![0xABu8; info.size]);
     with_title(|t| {
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 2);
     });
     // Write in page 3, which the 8 sampled pages skip.
     pool.write(3 * 4096 + 100, &[7u8; 16]);
     with_title(|t| {
         let found = (1..=2 * crate::native::textures::WHOLE_EVERY).any(|_| {
-            t.sync_dirty();
+            t.sync_dirty_without_probe_deadline();
             t.uploads_of(key) == 3
         });
         assert!(found, "missed-sample write uploaded");
@@ -686,7 +688,7 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     with_title(|t| {
         let reads = (0..64)
             .filter(|_| {
-                let jobs = t.sync_jobs();
+                let jobs = t.sync_jobs_within(None);
                 let read = jobs.iter().any(|j| j.key == key);
                 t.sync(jobs);
                 read
@@ -5710,7 +5712,8 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
                     }
                     let table = (&heaps[rng.below(3)], rng.below(VIEWS - 10));
                     let constants = [0; 4].map(|_| rng.below(ENTRIES + 9) as u32);
-                    let view = pool.va(16 * rng.below(len / 16));
+                    // A constant buffer is read 4096 bytes long: behind the pool lies what others write.
+                    let view = pool.va(16 * rng.below((len - 4096) / 16));
                     let slot = rng.below(9);
                     match (rng.one_in(3), slot) {
                         (_, 8) => {}
@@ -5760,6 +5763,88 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
         }
     }
     assert!(kinds.iter().all(|&n| n > 40), "every kind of view was scanned: {kinds:?}");
+}
+
+/// The title may empty a table and write the same views again just while a waiting list's scan
+/// reads it, or a view's second half may come late. What that scan did not see is not kept
+/// (`BAREMETAL_BAKE_HELD_FIRST`).
+#[test]
+fn a_scan_beside_the_title_writing_the_same_views_is_not_kept() {
+    use super::super::list_local::recorded_for_test;
+    use super::super::textures::bake::{HeapDrawScan, list_split};
+    use crate::descriptor::{View, try_record_direct_guest_in};
+    use crate::native::list::{Binding, ComputePso};
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    const SLOTS: usize = 64;
+    const SCANS: u32 = 400;
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.host.set_guest_mode_on_for_tests();
+    let memory = vec![0u32; SLOTS * 8];
+    let heap = t.host.heap(HeapKind::Resource, memory.as_ptr() as u64, SLOTS).unwrap();
+    let pools = t.host.memory();
+    // Whole 64 KiB pages of the pool, which such a view needs.
+    let (base, at) = (pool.va(0).next_multiple_of(1 << 16), heap.start);
+    let write = |size: u32| {
+        for i in 0..SLOTS as u64 {
+            let view = View::Constant(base + 256 * i, size);
+            assert!(try_record_direct_guest_in(at + i * 32, &view, &pools));
+        }
+        // The queue of written slots, which the title's submissions empty.
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+    };
+    write(256);
+    let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let binding = Binding { heap: true, table_entries: vec![(0, SLOTS)], ..Default::default() };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&Rc::new(ComputePso { binding: Some(binding), ..Rc::into_inner(made).unwrap() }));
+    list.set_compute_root_table(0, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+    let recorded = recorded_for_test(&t, &list);
+    for split in [false, true] {
+        let notes = || {
+            let mut scan = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan.note_reads();
+            if split {
+                list_split::scan(&t, &[&recorded], &mut scan, 4);
+            } else {
+                scan.visit_native_list(&t, &list);
+            }
+            scan.noted().unwrap()
+        };
+        let (whole, holds) = notes().notes(&t);
+        assert!(holds && whole.len() == 2 * SLOTS);
+        let tail = (at + 5 * 32 + 16) as *mut [u32; 4];
+        // SAFETY: the second half of a slot in `memory`, which nothing else uses now.
+        let view = unsafe { tail.replace([1; 4]) };
+        let kept = notes();
+        let (reads, holds) = kept.notes(&t);
+        assert!(holds && reads.len() + 1 == whole.len(), "split {split}: other data stays there");
+        // SAFETY: as above.
+        unsafe { tail.write(view) };
+        assert!(!kept.notes(&t).1, "split {split}: the view is back");
+        let alone = Instant::now();
+        notes();
+        let alone = alone.elapsed();
+        for n in 0..SCANS {
+            let start = std::sync::Barrier::new(2);
+            let kept = std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    let begin = Instant::now();
+                    while begin.elapsed() < alone * n / SCANS {}
+                    write(0);
+                    write(256);
+                });
+                start.wait();
+                notes()
+            });
+            let (reads, holds) = kept.notes(&t);
+            assert!(!holds || reads == whole, "split {split}: {} of {} reads kept", reads.len(), whole.len());
+        }
+    }
 }
 
 #[test]

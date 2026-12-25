@@ -5,6 +5,7 @@
 use super::*;
 use crate::native::ab;
 use crate::native::host::{NativeHost, read_volatile_16};
+use baremetal_backend::guest_descriptor::valid_slot;
 use std::sync::OnceLock;
 
 /// The mode for the next submission. It needs the cache of `BAREMETAL_BAKE_HELD_ONCE`, and the
@@ -28,7 +29,12 @@ pub(in crate::native) fn mode() -> FastMode {
 pub(super) struct Read {
     sets: Vec<(u32, u64)>,
     sum: u64,
+    /// How many of them count with their second half too ([`Self::slot`]).
+    tails: u64,
 }
+
+/// Entry numbers from here on stand for the second 16 bytes of an entry, others for the first.
+const TAILS: usize = 1 << 37;
 
 pub(in crate::native) struct Entries<B: PresentBackend + DescriptorBackend> {
     heap: Rc<NativeHeap<B>>,
@@ -60,9 +66,10 @@ fn sum<B: PresentBackend + DescriptorBackend>(
     while bits != 0 {
         let at = set * 64 + bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let handle = (heap.start + at as u64 * step) as *const u8;
+        let half = (at / TAILS) as u64 * 16;
+        let handle = (heap.start + (at % TAILS) as u64 * step + half) as *const u8;
         let head = if readable {
-            // SAFETY: the heap's whole range is readable, and `note` keeps `at` inside it.
+            // SAFETY: the heap's whole range is readable, and `at`, which a scan read, inside it.
             unsafe { read_volatile_16(handle) }
         } else {
             let mut head = [0; 16];
@@ -75,33 +82,28 @@ fn sum<B: PresentBackend + DescriptorBackend>(
 }
 
 impl Read {
-    /// Files the entries `bits` of `set` with the `sum` of their hashes.
-    pub(super) fn add(&mut self, set: usize, bits: u64, sum: u64) {
-        self.sum = self.sum.wrapping_add(sum);
+    /// Files entry `at` by the `head` that the scan goes by, never by another load of it. The title
+    /// may empty a table just then and write the same views again: a note from before that would
+    /// still hold afterwards, without the buffers that the scan did not see.
+    #[inline]
+    pub(super) fn entry(&mut self, at: usize, head: [u8; 16]) {
+        self.sum = self.sum.wrapping_add(entry_hash(at, head));
+        let (set, bit) = ((at >> 6) as u32, 1 << (at & 63));
         match self.sets.last_mut() {
-            Some((last, had)) if *last as usize == set && *had & bits == 0 => *had |= bits,
-            _ => self.sets.push((set as u32, bits)),
+            Some((last, had)) if *last == set && *had & bit == 0 => *had |= bit,
+            _ => self.sets.push((set, bit)),
         }
     }
 
-    /// Notes what the entries `at..end` of `heap` hold, without those that `only` (a bit each, for
-    /// up to 64) leaves out. `readable` as for [`sum`].
-    pub(super) fn note<B: PresentBackend + DescriptorBackend>(
-        &mut self,
-        heap: &NativeHeap<B>,
-        readable: bool,
-        at: usize,
-        end: usize,
-        only: Option<u64>,
-    ) {
-        let (mut from, end) = (at, end.min(heap.count));
-        while from < end {
-            let set = from >> 6;
-            let to = end.min((set + 1) << 6);
-            let all = u64::MAX >> (64 - (to - from));
-            let bits = (all & only.map_or(u64::MAX, |m| m >> (from - at))) << (from & 63);
-            self.add(set, bits, sum(heap, readable, set, bits));
-            from = to;
+    /// [`Self::entry`] of a whole slot. A buffer's record that its check word does not fit is mostly
+    /// an old one, left in the 16 bytes between a new table and the title's data behind it, which
+    /// covers its second half. The scan goes by that half too, so it counts. The same goes for a
+    /// slot that the title is just writing: the finished one differs from it.
+    pub(super) fn slot(&mut self, at: usize, slot: &[u8; 32]) {
+        self.entry(at, slot[..16].try_into().expect("16 bytes"));
+        if is_direct_guest(slot[..12].try_into().expect("12 bytes")) && !valid_slot(slot) {
+            self.entry(at + TAILS, slot[16..].try_into().expect("16 bytes"));
+            self.tails += 1;
         }
     }
 
@@ -109,6 +111,7 @@ impl Read {
     pub(super) fn append(&mut self, mut other: Self) {
         self.sum = self.sum.wrapping_add(other.sum);
         self.sets.append(&mut other.sets);
+        self.tails += other.tails;
     }
 }
 
@@ -143,14 +146,20 @@ pub(super) fn entry_at<B: PresentBackend + DescriptorBackend>(
 impl<B: PresentBackend + DescriptorBackend> Entries<B> {
     /// Whether all of them still hold the same.
     pub(super) fn unchanged(&self, host: &NativeHost<B>) -> bool {
-        let Read { sets, sum: was } = &self.read;
+        let Read {
+            sets,
+            sum: was,
+            tails,
+        } = &self.read;
         let count = sets.iter().map(|r| u64::from(r.1.count_ones()));
         ft::count(Metric::HeldRevalRecordCount, count.sum());
         let readable = host.records_readable_heap(&self.heap);
         let now = sets.iter().fold(0u64, |now, &(set, bits)| {
             now.wrapping_add(sum(&self.heap, readable, set as usize, bits))
         });
-        now == *was
+        let same = now == *was;
+        ft::count(Metric::BakeHeldTails, if same { *tails } else { 0 });
+        same
     }
 }
 
@@ -245,7 +254,8 @@ impl<B: PresentBackend + DescriptorBackend> HeldScan<B> {
         (self.reads(), same)
     }
 
-    /// All that its notes cover, by address and length: table entries, index words, buffers.
+    /// All that its notes cover, by address and length: table entries, index words, buffers. Not
+    /// the second halves: one that the title puts data into later only takes a buffer away.
     fn reads(&self) -> HashSet<(u64, usize)> {
         let entries = self.deps.first.iter().flatten().flat_map(|e| {
             let step = NativeHost::<B>::step_bytes(e.heap.kind);
@@ -253,7 +263,8 @@ impl<B: PresentBackend + DescriptorBackend> HeldScan<B> {
                 let some = (0..64).filter(move |k| bits >> k & 1 != 0);
                 some.map(move |k| u64::from(set) * 64 + k)
             });
-            sets.map(move |at| (e.heap.start + at * step, step as usize))
+            let heads = sets.filter(|&at| at < TAILS as u64);
+            heads.map(move |at| (e.heap.start + at * step, step as usize))
         });
         let words = self.deps.words.iter().map(|w| (w.0, 4));
         let bufs = self.bufs.iter().map(|b| (b.addr, b.len));

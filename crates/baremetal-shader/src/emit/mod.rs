@@ -264,6 +264,7 @@ mod gfx_refusal_tests;
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
+pub mod queries;
 mod sampler;
 #[cfg(test)]
 mod sample_tests;
@@ -584,6 +585,18 @@ pub struct Options {
     pub bvh_no_hit: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
+    /// How ray node tests that read their nodes are written (`lower::bvh`), with the same results:
+    /// 0 both the box and the triangle test in every lane; 1 each lane runs its node's test alone;
+    /// 2 that, and equal page-table lookups are made once (`bitcode::reuse`). Programs without a
+    /// node test are the same whatever it is.
+    pub bvh_branch: u8,
+    /// Compute: a program whose every walk of a ray-tracing structure is one the translator
+    /// explains traces the host's structures instead ([`queries`]); another is translated as
+    /// without it.
+    pub ray_queries: Option<queries::Bounds>,
+    /// Compute, for diagnosis: every walk of a ray-tracing structure counts its rays and hits, as
+    /// the program with this number of those counted ([`queries::COUNT_WORDS`]).
+    pub ray_count: Option<u8>,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
     /// memory fences (`lower::builder`; the fence half of bulbulogludemir's VIctory-Metal port,
     /// #422). Each `buffer_atomic*` and `global_atomic*` stands between two fences and each
@@ -715,6 +728,9 @@ impl Default for Options {
             no_comm_waves: false,
             bvh_no_hit: false,
             shadow_occlusion: false,
+            bvh_branch: 0,
+            ray_queries: None,
+            ray_count: None,
             builder_fenced: false,
             view_marks: false,
             atomic_locks: false,
@@ -1275,6 +1291,12 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    if (options.ray_queries.is_some() || options.ray_count.is_some())
+        && keep.is_none()
+        && let Some(traced) = queries::form(c, native, p, options)
+    {
+        return Ok(traced);
+    }
     // Fail fast on provably irrecoverable sampler-dword data reads BEFORE running expensive
     // `SHADER_OPT` (bit 512), paired-wave, or multi-round lockstep retry passes.
     if !options.sampler_words
