@@ -104,9 +104,9 @@ super::switches! {
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
     KEYS: List = "unset", Hle, Stable, Value,
-        "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
+        "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
-        "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+        "File path: each <key>[:<held>] line appended while the title runs is held that long, or 0.2 s (live input)";
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
     MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
