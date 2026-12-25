@@ -20,6 +20,8 @@ mod census;
 mod kernels;
 #[path = "structures_refit.rs"]
 mod refit;
+#[path = "structures_seats.rs"]
+mod seats;
 
 use super::*;
 use baremetal_backend::structures::{
