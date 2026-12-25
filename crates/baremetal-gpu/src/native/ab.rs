@@ -40,10 +40,11 @@ pub(super) enum Switch {
     MetalRtRefitBunch,
     BvhSkip,
     MetalRtHold,
+    RayQueries,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 27] = [
+    const ALL: [(Self, switches::Switch); 28] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -71,6 +72,7 @@ impl Switch {
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
         (Self::BvhSkip, switches::BVH_SKIP),
         (Self::MetalRtHold, switches::METAL_RT_HOLD),
+        (Self::RayQueries, switches::RAY_QUERIES),
     ];
 
     /// The switch whose full name is `name`.
@@ -248,6 +250,8 @@ impl Schedule {
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
                 // Its programs are looked at from the start.
                 Switch::BvhSkip => super::bvh_skip::at_launch(),
+                // The title's own walks are made before it starts.
+                Switch::RayQueries => super::shaders::walks_in_turn(),
                 _ => true,
             };
             if !ready {
@@ -571,6 +575,7 @@ mod tests {
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
             ("SHADER_OPT_B=1;60s", crate::native::shaders::second_bits() != 0),
+            ("RAY_QUERIES=0;60s", crate::native::shaders::walks_in_turn()),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
         }

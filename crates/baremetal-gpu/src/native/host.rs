@@ -355,6 +355,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The second form of a compute program (`BAREMETAL_SHADER_OPT_B`), by the address of its first;
     /// the library keeps both.
     pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
+    /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
+    pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -1076,6 +1078,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             second_forms: RefCell::default(),
+            own_walks: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),

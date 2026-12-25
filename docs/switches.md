@@ -473,7 +473,7 @@ second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`,
-`BAREMETAL_HIT_SKIP`, `BAREMETAL_BVH_SKIP`, `BAREMETAL_SHADER_OPT_B`,
+`BAREMETAL_HIT_SKIP`, `BAREMETAL_BVH_SKIP`, `BAREMETAL_RAY_QUERIES`, `BAREMETAL_SHADER_OPT_B`,
 `BAREMETAL_SYNC_NAMED_THREADS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
 `BAREMETAL_SUBMIT_LEAD`,
@@ -494,6 +494,11 @@ vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SHADER_OPT_B` must be set at launch, to the bits of the second form: `1` is that form.
 `BAREMETAL_SHADER_OPT_B_PICK` gives each phase in turn the programs that run it.
 `BAREMETAL_BVH_SKIP` must be `1` at launch.
+`BAREMETAL_RAY_QUERIES` must be `1` at launch and named in the switch itself, not in a file it
+points to: the ray programs bound in earlier runs are then made with the title's own walk too, and a
+phase with `0` dispatches that (`second_form` counts them). Leave `BAREMETAL_BVH_SKIP` off with it.
+With `BAREMETAL_RAY_COUNT` a program that writes to images only is dispatched with both walks each
+time, the phase's walk last: both count the same rays (`own_walk` in the log); times mean nothing then.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
 `BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the

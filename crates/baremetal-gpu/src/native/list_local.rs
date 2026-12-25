@@ -332,6 +332,8 @@ static PUBLISHED_PIPES_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
     Some(match p {
+        // Its two walks take turns: chosen under the title's lock.
+        Pipe::Compute(pso) if t.own_walk(pso).is_some() => return None,
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
             pso: TitleOwned::new(t, pso.clone(), retire_compute),
