@@ -756,6 +756,7 @@ fn hand_off(job: Job, mode: Mode) {
             .name("baremetal encode".into())
             .spawn(move || {
                 for job in rx {
+                    baremetal_platform::thread::keep_fixed_priority();
                     // An enqueued command buffer that is never committed stops its queue for good.
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         autoreleasepool(|_| job.run())

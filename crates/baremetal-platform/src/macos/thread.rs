@@ -3,6 +3,7 @@
 
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -10,6 +11,10 @@ unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
     fn pthread_get_qos_class_np(thread: usize, qos: *mut u32, relative_priority: *mut i32) -> i32;
+    // `struct sched_param` in `<pthread/sched.h>`: the priority and 4 bytes of its own.
+    fn pthread_setschedparam(thread: usize, policy: i32, param: *const [i32; 2]) -> i32;
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut [i32; 28], size: i32) -> i32;
+    fn getpriority(which: i32, who: u32) -> i32;
 }
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
@@ -120,6 +125,63 @@ pub fn lower_priority() {
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
 }
 
+/// The priority the kernel schedules the calling thread by, whatever was asked for.
+pub fn current_priority() -> i32 {
+    const PROC_PIDTHREADID64INFO: i32 = 15;
+    // `struct proc_threadinfo` in `<sys/proc_info.h>`: 112 bytes, `pth_priority` at 40.
+    let (mut info, mut id) = ([0; 28], 0);
+    // SAFETY: libproc's documented call for this process, with a buffer of the size it is told.
+    unsafe {
+        pthread_threadid_np(0, &mut id);
+        proc_pidinfo(std::process::id() as i32, PROC_PIDTHREADID64INFO, id, &mut info, 112);
+    }
+    info[10]
+}
+
+/// Of `BAREMETAL_TITLE_QOS=fixed`: above the title's threads, below what the system's own
+/// interface needs (macOS gives the interactive class 47 in the app in front).
+const FIXED_PRIORITY: i32 = 45;
+/// Where macOS starts a thread, and keeps one of any class in an app without a window.
+const DEFAULT_PRIORITY: i32 = 31;
+static FIXED: AtomicBool = AtomicBool::new(true);
+
+/// Turns the priority of `BAREMETAL_TITLE_QOS=fixed` off and on inside a run.
+pub fn set_fixed_priority(on: bool) {
+    FIXED.store(on, Ordering::Relaxed);
+}
+
+/// Keeps the calling host thread at the priority of `BAREMETAL_TITLE_QOS=fixed` (#50) and says in
+/// the log what the kernel made of it. For the start of each of its jobs: a run can switch it.
+pub fn keep_fixed_priority() {
+    let on = FIXED.load(Ordering::Relaxed);
+    if let Some(got) = keep_priority_for(super::TitleQos::configured(), on) {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or_default();
+        eprintln!("baremetal: thread {name:?} has priority {got} (BAREMETAL_TITLE_QOS=fixed, #50)");
+    }
+}
+
+/// Moves the calling thread between the fixed priority and the default one as `on` says; the
+/// kernel's priority after a move. The first move takes the thread out of its QoS class for good.
+pub fn keep_priority_for(mode: super::TitleQos, on: bool) -> Option<i32> {
+    thread_local! {
+        static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if mode != super::TitleQos::Fixed || ON.replace(on) == on {
+        return None;
+    }
+    // `SCHED_RR` keeps its priority under load, `SCHED_OTHER` sinks as every other thread does.
+    let (policy, priority) = if on { (2, FIXED_PRIORITY) } else { (1, DEFAULT_PRIORITY) };
+    // SAFETY: libSystem's documented calls, for this process and the calling thread only.
+    unsafe {
+        // The kernel takes the niceness off, which the title's threads do not feel: they are in a
+        // QoS class. Asked for 63 or more it gives 63, so niceness 18 to 20 ends up to 3 lower.
+        let asked = (priority + getpriority(0, 0)).min(62);
+        pthread_setschedparam(pthread_self(), policy, &[asked, 0]);
+    }
+    Some(current_priority())
+}
+
 /// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).
 pub fn apply_frame_thread_qos_for(mode: super::TitleQos) {
     if matches!(mode, super::TitleQos::Frame | super::TitleQos::All) {
@@ -162,8 +224,9 @@ pub fn apply_submit_thread_qos_for(mode: super::TitleQos) -> bool {
 }
 
 /// Promotes the calling submit thread once when `BAREMETAL_TITLE_QOS=submit` (#50), and says so
-/// in the log with the class the thread reads back.
+/// in the log with the class the thread reads back; keeps its priority with `fixed`.
 pub fn promote_submit_thread() {
+    keep_fixed_priority();
     thread_local! {
         static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }

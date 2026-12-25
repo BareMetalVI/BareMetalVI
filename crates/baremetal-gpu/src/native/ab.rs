@@ -4,6 +4,7 @@ use super::textures::bake::list_split;
 use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
+use baremetal_platform::thread::{self, TitleQos};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -28,10 +29,11 @@ pub(super) enum Switch {
     SubmitLookahead,
     SyncNamedThreads,
     HitSkip,
+    TitleQos,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 17] = [
+    const ALL: [(Self, switches::Switch); 18] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -49,6 +51,7 @@ impl Switch {
         (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
         (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
         (Self::HitSkip, switches::HIT_SKIP),
+        (Self::TitleQos, switches::TITLE_QOS),
     ];
 
     /// The switch whose full name is `name`.
@@ -136,6 +139,8 @@ impl Schedule {
                 Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
                 // `1` stands for the number of threads it was started with.
                 Switch::SyncNamedThreads => list_split::Mode::launch().threads != 0,
+                // `1` is `fixed`, `0` the default priority: a thread cannot return to a QoS class.
+                Switch::TitleQos => TitleQos::configured() == TitleQos::Fixed,
                 // A plain event is made with the shared event it stands in for.
                 Switch::FastOrder => baremetal_metal::gfx::fast_order_at_launch(),
                 // 1 is the scale of the launch, 0 the title's own.
@@ -281,6 +286,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
+        thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
@@ -414,6 +420,7 @@ mod tests {
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
+            "TITLE_QOS=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
