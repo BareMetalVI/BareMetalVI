@@ -38,7 +38,7 @@ This is in `main` since 25 December, and all of it is off by default. `tools/mac
 | Driving | The longest pause in a three-minute drive was 0.16 s, with all shaders made before; that morning there were pauses of up to 1.8 s |
 | Hardware ray tracing through Metal | On in all of these runs. It gives rooms and shade their bounced light |
 | Frame generation with the title's own depth and motion | Not in `main` yet. 22 to 24 real fps become 45 to 48 shown fps, with about 30 ms more delay. The title itself does not run faster. Not judged at driving speed yet |
-| What limits the frame | The GPU. The submit thread, the limit until now, needs 25 ms indoors and 32 ms outdoors |
+| What limits the frame | The GPU. The submit thread, the limit until now, needs 25 to 30 ms indoors and 32 to 36 ms outdoors |
 
 Known problems with the option on:
 
