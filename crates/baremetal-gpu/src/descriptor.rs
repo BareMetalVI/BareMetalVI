@@ -772,8 +772,9 @@ pub(crate) enum CreatedRealize {
 pub(crate) fn view_realize(view: &View) -> CreatedRealize {
     match view {
         View::Placed(unordered, res, d) if res[0] > 1 => {
-            // `MostDetailedMip` of a 2D shader view; other views count as showing every level.
-            let first = if !unordered && d[1] == 4 { d[4].min(255) as u8 } else { 0 };
+            // `MostDetailedMip` of a 2D shader view, of an array too (the title shows some textures of one
+            // layer that way); other views count as showing every level.
+            let first = if !unordered && matches!(d[1], 4 | 5) { d[4].min(255) as u8 } else { 0 };
             CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res, first)
         }
         View::Shader(r, _) | View::Unordered(r, ..) => CreatedRealize::Object(*r),

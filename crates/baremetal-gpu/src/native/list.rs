@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use baremetal_backend::backend::{RootArgs, RootLayout, RootParam};
+use baremetal_backend::backend::{BarrierBefore, RootArgs, RootLayout, RootParam};
 use baremetal_backend::resources::{
     ClearRect, DrawCall, DrawState, GraphicsBackend, HeapKind, Topology, Viewport,
 };
@@ -109,6 +109,11 @@ impl PendingTyped {
 
     pub fn is_empty(&self) -> bool {
         self.typed_count == 0
+    }
+
+    /// Whether one of the entries `mask` names from `at` on waits, or without a mask any at all.
+    pub(super) fn waits(&self, at: usize, mask: Option<u64>) -> bool {
+        !self.is_empty() && mask.is_none_or(|mask| any_bit(&self.typed, at, mask))
     }
 
     pub fn contains(&self, index: usize) -> bool {
@@ -220,6 +225,13 @@ impl PendingTyped {
             }
         }
     }
+}
+
+/// Whether `words` has one of the bits of `mask`, whose lowest stands for bit `at`.
+pub(super) fn any_bit(words: &[u64], at: usize, mask: u64) -> bool {
+    let bits = u128::from(mask) << (at % 64);
+    let word = |i: usize| words.get(at / 64 + i).copied().unwrap_or(0);
+    word(0) & bits as u64 != 0 || word(1) & (bits >> 64) as u64 != 0
 }
 
 /// Immutable, thread-safe metadata for a [`NativeHeap`] shared via `Arc` across worker threads.
@@ -1248,25 +1260,22 @@ impl Default for StageHeapAccess {
 }
 
 impl StageHeapAccess {
-    pub(super) fn bound_root_pairs_into(
-        &self,
-        root: &RootArgs,
-        out: &mut Vec<(usize, bool)>,
-    ) -> bool {
-        out.clear();
+    /// Adds the slots to `out`; false, and nothing added, when one is not known.
+    pub(super) fn bound_root_pairs_into(&self, root: &[u8], out: &mut Vec<(usize, bool)>) -> bool {
+        let before = out.len();
         for &elem in &self.bounded {
             match elem {
                 StageHeapElem::RootPair { dword, writes } => {
                     let at = dword as usize * 4;
-                    let Some(bytes) = root.0.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
-                        out.clear();
+                    let Some(bytes) = root.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
+                        out.truncate(before);
                         return false;
                     };
                     let index = u32::from_le_bytes(bytes);
                     out.push((index as usize, writes));
                 }
                 StageHeapElem::Pairs { .. } => {
-                    out.clear();
+                    out.truncate(before);
                     return false;
                 }
                 _ => {}
@@ -1277,7 +1286,7 @@ impl StageHeapAccess {
 
     pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
         let mut views = Vec::new();
-        self.bound_root_pairs_into(root, &mut views).then_some(views)
+        self.bound_root_pairs_into(&root.0, &mut views).then_some(views)
     }
 }
 
@@ -2759,9 +2768,7 @@ pub enum Cmd<B: GraphicsBackend> {
         records: (u32, u32),
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
-    Barrier,
-    /// Title-recorded buffer-only barrier (`BUFFER_GROUP`): orders buffers without texture cache flush.
-    BufferBarrier,
+    Barrier(BarrierBefore),
     #[cfg(target_os = "macos")]
     Ambient {
         request: super::ambient::Request,
@@ -2783,12 +2790,8 @@ pub enum Cmd<B: GraphicsBackend> {
 
 impl<B: GraphicsBackend> Cmd<B> {
     /// Counts marker visits in queue order and returns the barrier kind (`None` for non-barriers).
-    pub(super) fn submit_barrier_kind(&self) -> Option<baremetal_backend::backend::BarrierBefore> {
-        let kind = match self {
-            Self::Barrier => baremetal_backend::backend::BarrierBefore::Title,
-            Self::BufferBarrier => baremetal_backend::backend::BarrierBefore::TitleBuffers,
-            _ => return None,
-        };
+    pub(super) fn submit_barrier_kind(&self) -> Option<BarrierBefore> {
+        let &Self::Barrier(kind) = self else { return None };
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
         Some(kind)
@@ -2924,8 +2927,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
-            Cmd::Barrier => Cmd::Barrier,
-            Cmd::BufferBarrier => Cmd::BufferBarrier,
+            Cmd::Barrier(kind) => Cmd::Barrier(*kind),
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
@@ -3357,29 +3359,26 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))
+        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier(_)))
     }
 
     pub fn barrier(&mut self) {
-        self.cmds.push(Cmd::Barrier);
+        self.barrier_of(BarrierBefore::Title);
+    }
+
+    pub(super) fn barrier_of(&mut self, kind: BarrierBefore) {
+        self.cmds.push(Cmd::Barrier(kind));
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
+    /// The barrier that the list ends with.
     #[cfg(target_os = "macos")]
-    pub fn barrier_buffers(&mut self) {
-        self.cmds.push(Cmd::BufferBarrier);
-        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn ends_with_barrier(&self) -> bool {
-        matches!(self.cmds.last(), Some(Cmd::Barrier | Cmd::BufferBarrier))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn ends_with_full_barrier(&self) -> bool {
-        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    pub(crate) fn ends_with_barrier(&self) -> BarrierBefore {
+        match self.cmds.last() {
+            Some(&Cmd::Barrier(kind)) => kind,
+            _ => BarrierBefore::None,
+        }
     }
 
     #[cfg(all(test, target_os = "macos"))]

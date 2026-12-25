@@ -242,7 +242,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 is(t)
             }
             // Title memory: a texture with an id has its own.
-            Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => false,
+            Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => false,
             // They look their textures up when they run.
             #[cfg(target_os = "macos")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => true,
@@ -287,7 +287,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 StageHeapElem::Pairs { .. } | StageHeapElem::RootPair { .. } => continue,
             };
             match entry {
-                Some((h, index)) if self.backend.entry_texture_id(&h.heap, h.owner(index)) == Some(id) => {
+                Some((h, index))
+                    if self.backend.entry_texture_id(&h.heap, h.owner(index)) == Some(id) =>
+                {
                     return Reach::Named;
                 }
                 Some(_) => {}

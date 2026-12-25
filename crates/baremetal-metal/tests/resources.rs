@@ -31,8 +31,8 @@ fn srv_and_uav_through_a_descriptor_table() {
             pipeline: &p,
             root: RootArgs::default()
                 .constants(&[5, 7])
-                .address(m.heap_address(&heap, 5)),
-            resources: vec![],
+                .address(m.heap_address(&heap, 5)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -117,8 +117,8 @@ impl Grid<'_> {
             root: RootArgs::default()
                 .constants(&self.g)
                 .address(m.heap_address(&res, 0))
-                .address(m.heap_address(&smp, 0)),
-            resources: vec![],
+                .address(m.heap_address(&smp, 0)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps {
                 resource: Some(&res),
                 sampler: Some(&smp),
@@ -477,6 +477,34 @@ fn a_sampler_entrys_lod_bias_moves_samples_to_coarser_mips() {
     assert!(at(2.0).iter().all(|c| near(c[0], 50.0 / 255.0)), "bias 2: mip 2");
 }
 
+/// Metal makes a view for every cast the host allows, and is asked for no other (it ends the
+/// process instead of returning an error). Which formats meet over one title object is up to the
+/// title's allocator: views left in its heaps name the object address, whatever is made there next.
+#[test]
+fn metal_makes_every_view_the_cast_rule_allows() {
+    use Format::*;
+    let Some(m) = backend() else { return };
+    let written = [
+        R8Unorm, R8Uint, R16Float, R16Unorm, R16Uint, Rg8Unorm, R32Float, R32Uint, Rgba8Unorm, Rgba8Uint, Rg16Float,
+        Rg16Unorm, Rg16Uint, Rgb10a2Unorm, Rg11b10Float, Rgba16Float, Rgba16Unorm, Rgba16Uint, Rg32Float, Rg32Uint,
+        Rgba32Float, Rgba32Uint,
+    ];
+    let read = [
+        A8Unorm, R8Snorm, R8Sint, R16Snorm, R16Sint, Rg8Uint, Rg8Snorm, Rg8Sint, Bgr5a1Unorm, Abgr4Unorm, R32Sint,
+        Rgba8UnormSrgb, Bgra8Unorm, Bgra8UnormSrgb, Rgba8Snorm, Rgba8Sint, Rg16Snorm, Rg16Sint, Rgb10a2Uint,
+        Rgb9e5Float, Rgba16Snorm, Rgba16Sint, Rg32Sint, Rgba32Sint,
+    ];
+    let views = || written.into_iter().chain(read).chain([D16Unorm, D32Float, D32FloatS8, X32Stencil8]);
+    let textures = written.into_iter().map(|f| (f, true)).chain(written.into_iter().chain(read).map(|f| (f, false)));
+    for (from, target) in textures {
+        let t = m.create_texture(&TextureDesc { render_target: target, unordered_access: target, ..d2(from, 4, 4) }).unwrap();
+        for to in views() {
+            let view = ViewDesc { format: to, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            assert_eq!(m.create_texture_view(&t, &view).is_ok(), from.color_castable(to), "{from:?} as {to:?}, target {target}");
+        }
+    }
+}
+
 #[test]
 fn texture_views_and_sampler_filters() {
     let Some(m) = backend() else { return };
@@ -538,6 +566,10 @@ fn texture_views_and_sampler_filters() {
     for format in [Format::R32Uint, Format::Rgb10a2Unorm, Format::Bgra8Unorm] {
         assert!(view(format).is_ok(), "{format:?}");
     }
+    // A stencil view has the texel size of a 64-bit colour texture, and is still no cast of it.
+    let wide = m.create_texture(&d2(Format::Rgba16Float, 2, 2)).unwrap();
+    let stencil = ViewDesc { format: Format::X32Stencil8, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+    assert!(m.create_texture_view(&wide, &stencil).is_err());
     let bc = m.create_texture(&d2(Format::Bc7, 4, 4)).unwrap();
     let view = |format| m.create_texture_view(&bc, &ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY });
     assert!(view(Format::Bc7Srgb).is_ok() && view(Format::Bc3).is_err() && view(Format::Rgba32Float).is_err());
@@ -676,8 +708,8 @@ fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
             pipeline: &p,
             root: RootArgs::default()
                 .constants(&[5, 7])
-                .address(m.heap_address(&heap, 5)),
-            resources: vec![],
+                .address(m.heap_address(&heap, 5)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -709,8 +741,8 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
     m.write_buffer(&heap, 6, &a.buf, a.at(dst), (N * 4) as u32);
     let w = [Dispatch {
         pipeline: &p,
-        root: RootArgs::default().constants(&[5, 7]).address(m.heap_address(&heap, 5)),
-        resources: vec![],
+        root: RootArgs::default().constants(&[5, 7]).address(m.heap_address(&heap, 5)).0.leak(),
+        resources: &[],
         heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
         heap_access: Default::default(),
         root_heap_views: None,
@@ -760,8 +792,8 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
                     pipeline: &p,
                     root: RootArgs::default()
                         .constants(&[5, 7])
-                        .address(m.heap_address(&heap, 5)),
-                    resources: vec![],
+                        .address(m.heap_address(&heap, 5)).0.leak(),
+                    resources: &[],
                     heaps: baremetal_metal::backend::Heaps {
                         resource: Some(&heap),
                         sampler: None,
@@ -799,8 +831,8 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
             pipeline: &p,
             root: RootArgs::default()
                 .constants(&[5, 7])
-                .address(m.heap_address(&heap, 5)),
-            resources: vec![],
+                .address(m.heap_address(&heap, 5)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -924,8 +956,8 @@ fn fill(m: &Metal, dxil: &[u8], tex: &<Metal as ResourceBackend>::Texture, k: &[
         m,
         &[Dispatch {
             pipeline: &p,
-            root: root.address(m.heap_address(&res, 0)),
-            resources: vec![],
+            root: root.address(m.heap_address(&res, 0)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&res), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1026,8 +1058,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             pipeline: &p,
             root: RootArgs::default()
                 .constants(&[5, 7])
-                .address(m.heap_address(&heap, 2 * i as usize)),
-            resources: vec![],
+                .address(m.heap_address(&heap, 2 * i as usize)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1059,8 +1091,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
     let chained = [
         Dispatch {
             pipeline: &p,
-            root: RootArgs::default().constants(&[1, 0]).address(m.heap_address(&heap, 16)),
-            resources: vec![],
+            root: RootArgs::default().constants(&[1, 0]).address(m.heap_address(&heap, 16)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1072,8 +1104,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
         },
         Dispatch {
             pipeline: &p,
-            root: RootArgs::default().constants(&[3, 9]).address(m.heap_address(&heap, 18)),
-            resources: vec![],
+            root: RootArgs::default().constants(&[3, 9]).address(m.heap_address(&heap, 18)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1096,8 +1128,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
     let mixed = [
         Dispatch {
             pipeline: &p,
-            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 0)),
-            resources: vec![],
+            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 0)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1109,8 +1141,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
         },
         Dispatch {
             pipeline: &p,
-            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 2)),
-            resources: vec![],
+            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 2)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1122,8 +1154,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
         },
         Dispatch {
             pipeline: &p,
-            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 4)),
-            resources: vec![],
+            root: RootArgs::default().constants(&[2, 1]).address(m.heap_address(&heap, 4)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1258,8 +1290,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             pipeline: &slow_pso,
             root: RootArgs::default()
                 .constants(&udata)
-                .address(m.gpu_address(&a.buf, a.at(dummy_views).cast())),
-            resources: vec![],
+                .address(m.gpu_address(&a.buf, a.at(dummy_views).cast())).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1271,8 +1303,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
         },
         Dispatch {
             pipeline: &p,
-            root: RootArgs::default().constants(&[2, 5]).address(m.heap_address(&heap, 22)),
-            resources: vec![],
+            root: RootArgs::default().constants(&[2, 5]).address(m.heap_address(&heap, 22)).0.leak(),
+            resources: &[],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
             root_heap_views: None,

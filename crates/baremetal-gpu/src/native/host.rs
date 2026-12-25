@@ -361,6 +361,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
     /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
     pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
+    #[cfg(target_os = "macos")]
+    pub(super) light_layers: RefCell<super::light_layers::Layers<B::RenderPipeline>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -535,6 +537,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<CacheSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Placed textures that entries name since the last [`Self::take_finer`] and that have no host
+    /// texture or lack a level: with the finest level named (`textures/shown.rs`).
+    finer: RefCell<Vec<(usize, u32)>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<CacheSet<usize>>,
@@ -1101,6 +1106,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             backend,
             second_forms: RefCell::default(),
             own_walks: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            light_layers: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
@@ -1217,6 +1224,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            finer: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
@@ -2197,14 +2205,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.mark = self.backend.work_mark();
                     front.flushed = true;
                 }
-                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                if pool_may_go(front.mark, |m| self.backend.work_done(m)) && self.backend.reclaimed() {
                     held.pop_front()
                 } else {
                     None
                 }
             };
             let Some(batch) = gone else { break };
-            self.backend.reclaim_completed();
             drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
@@ -3415,6 +3422,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The evicted textures entries named since the last call (`Title` makes them again).
     pub(crate) fn take_wanted(&self) -> Vec<usize> {
         std::mem::take(&mut self.wanted.borrow_mut())
+    }
+
+    /// An entry names placed texture `key` from level `first` on, which its host texture lacks.
+    fn ask_finer(&self, key: usize, first: u32) {
+        if super::textures::shown::asks(key) {
+            self.finer.borrow_mut().push((key, first));
+        }
+    }
+
+    /// What [`Self::ask_finer`] noted since the last [`Self::take_finer`].
+    pub(crate) fn asked_finer(&self) -> std::cell::Ref<'_, Vec<(usize, u32)>> {
+        self.finer.borrow()
+    }
+
+    pub(crate) fn take_finer(&self) -> Vec<(usize, u32)> {
+        std::mem::take(&mut self.finer.borrow_mut())
     }
 
     /// Whether an entry ever showed texture `key` for unordered access.
@@ -4634,13 +4657,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             else { return Ok(true); };
             Some(view)
         } else { None };
+        // Whether the entry has this very view already.
+        let again = heap.mirrored.borrow().get(&index).is_some_and(|stamp| stamp.record == record);
         Self::forget_entry(heap, index);
         #[cfg(not(target_os = "macos"))]
         let direct_guest = false;
         let miss = if direct_guest {
             mirror_cache::Miss::Uncacheable
         } else {
-            match self.cached_mirror(heap, index, record, memory, epoch, promote_typed) {
+            match self.cached_mirror(heap, index, record, memory, epoch, promote_typed, again) {
                 Ok(()) => return Ok(true),
                 Err(reason) => reason,
             }
@@ -4791,12 +4816,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 let typed_info = typed_buffer(&view, &resources);
                 // Every scan writes a direct view again, and an earlier command may still read its entry as a texel buffer.
-                let texels = direct_guest && self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
-                    .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain);
+                let texels = if direct_guest {
+                    self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
+                        .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain)
+                } else {
+                    again && !promote_typed && typed_info.is_some() && self.stays_typed(heap, index)
+                };
                 let kept = typed_info.is_some_and(|(fmt, writable, _)| {
                     texels && self.backend.write_typed_buffer(&heap.heap, index, &buf, ptr, size, fmt, writable)
                 });
                 if !kept { self.backend.write_buffer(&heap.heap, index, &buf, ptr, size); }
+                // The cache takes the plain entry.
+                cacheable &= !kept;
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
@@ -4854,6 +4885,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         return Ok(true);
                     }
+                    self.ask_finer(resource, mips.map_or(0, |(first, _)| first));
                     return Ok(false);
                 };
                 stamp.memory_independent = true;
@@ -4883,6 +4915,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+                        if (first as usize) < dropped {
+                            self.ask_finer(resource, first);
+                        }
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
                         let v = self.backend.create_texture_view(
                             tex,
@@ -4945,6 +4980,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn take_gpu_written(&self) -> Vec<usize> {
         self.note_written_epoch.set(self.note_written_epoch.get().wrapping_add(1).max(1));
         self.gpu_written.borrow_mut().drain().collect()
+    }
+
+    /// Those that [`Self::take_gpu_written`] would take.
+    #[cfg(target_os = "macos")]
+    pub(super) fn gpu_written_now(&self) -> Vec<usize> {
+        self.gpu_written.borrow().iter().copied().collect()
     }
 
     /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
@@ -5256,8 +5297,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
-            #[cfg(target_os = "macos")]
-            self.keep_texels(h, gap_at..gap_end);
             self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
@@ -5478,21 +5517,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_typed {
             return;
         }
-        let masks = binding.and_then(|b| match &b.ps {
-            Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
-            None => b.typed_buf_masks,
-        });
+        // What the shaders read as typed of the table at root `slot`, both stages together. `None`: any of it.
+        let typed_reads = |slot: usize| {
+            let of = |b: &Binding| Some(b.typed_buf_masks.as_ref()?.get(slot).copied().unwrap_or(0));
+            let b = binding?;
+            Some(of(b)? | b.ps.as_deref().map_or(Some(0), of)?)
+        };
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates() || self.typed_once.verifies();
+        let direct_typed_candidates = |h: &NativeHeap<B>, at: usize, mask| h.guest.borrow().has_typed_candidates(at, mask) || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
-        let direct_typed_candidates = |_: &NativeHeap<B>| false;
+        let direct_typed_candidates = |_: &NativeHeap<B>, _: usize, _: Option<u64>| false;
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
         });
         if !super::descriptors::tracing_formats()
-            && !root.iter().any(|r| {
-                matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource
-                    && (!h.typed_pending.borrow().is_empty() || direct_typed_candidates(h)))
+            && !root.iter().enumerate().any(|(slot, r)| {
+                let Some(Root::Table(h, at)) = r else { return false };
+                let mask = typed_reads(slot);
+                h.kind == HeapKind::Resource
+                    && mask != Some(0)
+                    && (h.typed_pending.borrow().waits(*at, mask) || direct_typed_candidates(h, *at, mask))
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
@@ -5579,13 +5623,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let slot_mask = match masks {
-                Some(m) => match m.get(slot).copied() {
-                    Some(sm) if sm != 0 => Some(sm),
-                    _ => continue,
-                },
-                None => None,
-            };
+            let slot_mask = typed_reads(slot);
+            if slot_mask == Some(0) {
+                continue;
+            }
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
             if super::descriptors::tracing_formats() {
@@ -6972,7 +7013,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -7101,7 +7142,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -7562,14 +7603,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let made = self.backend.prepare_structures(ops, &mut |at, len| self.resolve_or_alias(at, len).ok());
                 self.structures.borrow_mut().push_back(made);
             }
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::BufferBarrier => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier(_) => {}
         }
         Ok(())
     }
 
     #[cfg(test)]
-    pub(super) fn submit_arena_slab_allocs(&self) -> u64 {
-        self.submit_arena.borrow().slab_allocs()
+    pub(super) fn submit_arena_caps(&self) -> arena::ArenaCaps {
+        self.submit_arena.borrow().snapshot_caps()
     }
 
     #[cfg(target_os = "macos")]
@@ -7683,8 +7724,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             arena: Some(self.submit_arena.take()),
         };
         let arena = restore.arena.as_mut().expect("taken above");
-        self.held.borrow_mut().let_go(arena);
-        let caps_before = arena.snapshot_caps();
+        self.held.borrow_mut().let_go();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
@@ -7711,8 +7751,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             super::value_writes::partition_value_writes(lists);
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
-                pending_barrier = BarrierBefore::Required;
+            if li > 0 {
+                let free = *BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on());
+                pending_barrier = if free { pending_barrier.and(BarrierBefore::Arguments) } else { BarrierBefore::Required };
             }
             for (ci, c) in l
                 .cmds
@@ -7721,7 +7762,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .enumerate()
             {
             if let Some(kind) = c.submit_barrier_kind() {
-                pending_barrier = pending_barrier.max(kind);
+                pending_barrier = pending_barrier.and(kind);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -7775,7 +7816,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 eprintln!("PASSFAIL exec={exec} li={li} ci={ci} err={e}");
             }
             match prepared {
-                Ok(mut p) => {
+                Ok(p) => {
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         #[cfg(target_os = "macos")]
@@ -7786,16 +7827,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.count_structure_readers(c);
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    let prep_idx = arena.prep.preps.len();
                     let has_count = p.count.is_some();
                     cmds.push(c);
+                    let prep_idx = arena.prep.keep(p, &mut arena.pass);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
-                    let p_root = std::mem::take(&mut p.root);
-                    let p_ps_root = p.ps_root.take();
-                    arena.prep.prep_roots.push(p_root);
-                    arena.prep.prep_ps_roots.push(p_ps_root);
-                    arena.prep.preps.push(p);
-                    arena.prep.prep_uses.push(1);
                     // The other records of an `ExecuteIndirect`: share the preparation by index,
                     // resolving only each record's own indirect address and count index (#11).
                     #[cfg(target_os = "macos")]
@@ -7806,7 +7841,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             arena.prep.cmd_barriers.push(BarrierBefore::None);
                             cmds.push(c);
                             arena.prep.slots.push(PrepSlot::record(prep_idx, record));
-                            arena.prep.prep_uses[prep_idx] += 1;
                         }
                         Err(e) => {
                             self.unmapped.set(self.unmapped.get() + 1);
@@ -7859,7 +7893,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Upscale { .. } => "upscale",
                             #[cfg(target_os = "macos")]
                             Cmd::Structures(_) => "structures",
-                            Cmd::Barrier | Cmd::BufferBarrier => "barrier",
+                            Cmd::Barrier(_) => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -7892,16 +7926,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::Cmds, 1);
             match self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check) {
-                Ok(mut p) => {
+                Ok(p) => {
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    let prep_idx = arena.prep.preps.len();
                     cmds.push(c);
+                    let prep_idx = arena.prep.keep(p, &mut arena.pass);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
-                    arena.prep.prep_roots.push(std::mem::take(&mut p.root));
-                    arena.prep.prep_ps_roots.push(p.ps_root.take());
-                    arena.prep.preps.push(p);
-                    arena.prep.prep_uses.push(1);
                 }
                 Err(e) => {
                     lost_fill(c, &e);
@@ -7912,8 +7942,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         drop(prep);
-        batch_check.report(self.submissions.get());
         self.translate_guests();
+        #[cfg(target_os = "macos")]
+        self.keep_typed_views();
+        #[cfg(target_os = "macos")]
+        if frame_time::enabled() { frame_time::count(Metric::TypedPlain, self.typed_plain()); }
+        #[cfg(target_os = "macos")]
+        self.name_typed_readers(lists);
+        batch_check.report(self, lists, self.submissions.get());
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
@@ -7947,7 +7983,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Upscale { .. } => Group::Upscale(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Structures(_) => Group::Structures(i),
-                    Cmd::Barrier | Cmd::BufferBarrier => unreachable!(),
+                    Cmd::Barrier(_) => unreachable!(),
                 });
                 i = j;
             }
@@ -7959,9 +7995,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_vertex,
             prep_blit,
             preps,
-            prep_roots,
-            prep_ps_roots,
-            prep_uses,
+            root_bytes,
+            root_spans,
             slots,
             heap_ranges,
             root_cbv_reads,
@@ -7969,11 +8004,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             groups,
             copy_passes,
             compute_spans,
+            root_views,
+            root_view_spans,
+            dispatches: dispatch_slab,
+            draws: draw_slab,
+            buffers: buffer_slab,
+            streams: stream_slab,
             ..
         } = prep_arena;
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = pass_slabs.buffers.take_as();
+        let mut buffers: Vec<&B::Buffer> = buffer_slab.take_as();
         buffers.extend(prep_bufs.iter().map(|b| &**b));
         buffers.extend(prep_vertex.iter().map(|(_, buffer, _)| &**buffer));
         buffers.extend(prep_blit.iter().map(|b| &*b.0));
@@ -7990,7 +8031,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         drop(resident);
-        pass_slabs.buffers.put_from(buffers);
 
         #[cfg(target_os = "macos")]
         let track_hazards = baremetal_metal::gfx::track_compute_hazards();
@@ -8001,14 +8041,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_SHADER_OPT_B`: one form for the whole submission.
         let second_forms = self.second_forms.borrow();
         #[cfg(target_os = "macos")]
+        let light_layers = self.light_layers.borrow();
+        #[cfg(target_os = "macos")]
         let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
         #[cfg(not(target_os = "macos"))]
         let second_on = false;
         #[cfg(target_os = "macos")]
         let pick = super::ab::pick();
         let mut in_second = 0;
+        // The argument blocks of a preparation: its own, and the pixel stage's.
+        let blocks = |prep: usize| {
+            let (start, end, pixel_end) = root_spans[prep];
+            (&root_bytes[start..end], pixel_end.map(|pixel_end| &root_bytes[end..pixel_end]))
+        };
+        if track_hazards {
+            for (cmd, slot) in cmds.iter().zip(slots.iter()) {
+                let binding = match cmd {
+                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
+                    _ => None,
+                };
+                let start = root_views.len();
+                let known = binding.is_some_and(|b| {
+                    b.heap_access.bound_root_pairs_into(blocks(slot.prep).0, root_views)
+                });
+                root_view_spans.push(known.then_some((start, root_views.len())));
+            }
+        }
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
-        let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
+        let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
         compute_spans.reserve(groups.len());
         for g in groups.iter() {
             let start = dispatches.len();
@@ -8028,34 +8088,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         frame_time::count(Metric::EveryWayDispatches, 1);
                     }
                     let entry = &slots[k];
-                    let prep_idx = entry.prep;
-                    let prep = &preps[prep_idx];
-                    let uses = &mut prep_uses[prep_idx];
-                    let root = if *uses <= 1 {
-                        *uses = 0;
-                        std::mem::take(&mut prep_roots[prep_idx])
-                    } else {
-                        *uses -= 1;
-                        let mut r = pass_slabs.take_root();
-                        r.0.extend_from_slice(&prep_roots[prep_idx].0);
-                        r
-                    };
-                    let root_heap_views = pso.binding.as_ref().filter(|_| track_hazards).and_then(|b| {
-                        let mut v = pass_slabs.take_root_views();
-                        if b.heap_access.bound_root_pairs_into(&root, &mut v) {
-                            Some(v)
-                        } else {
-                            pass_slabs.recycle_root_views(v);
-                            None
-                        }
-                    });
-                    let resources = if prep.bufs.0 == prep.bufs.1 {
-                        Vec::new()
-                    } else {
-                        let mut r = pass_slabs.take_buf_refs::<B>();
-                        r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                        r
-                    };
+                    let prep = &preps[entry.prep];
+                    let views = root_view_spans.get(k).copied().flatten();
                     // Both forms bind what the first does.
                     let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
                     #[cfg(target_os = "macos")]
@@ -8064,8 +8098,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
                         pipeline: &second.unwrap_or(pso).pso,
-                        root,
-                        resources,
+                        root: blocks(entry.prep).0,
+                        resources: &buffers[prep.bufs.0..prep.bufs.1],
                         heaps: match &prep.heap {
                             Some(m) => Heaps {
                                 resource: Some(&m.heap),
@@ -8088,7 +8122,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             untracked_resources: prep.untracked_resources,
                             root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
                         },
-                        root_heap_views,
+                        root_heap_views: views.map(|(start, end)| &root_views[start..end]),
                         groups: *g_cnt,
                         threads_per_group: pso.threads,
                         indirect: entry.indirect(prep.indirect.as_ref()),
@@ -8150,6 +8184,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Vec::new()
             };
         let folds = self.fold_clears(&cmds, groups, &pre);
+        // Every draw of the submission; the passes take theirs from it in order.
+        let mut streams: Vec<(usize, &B::Buffer, *const u8)> = stream_slab.take_as();
+        streams.extend(prep_vertex.iter().map(|(slot, buffer, at)| (*slot, &**buffer, *at)));
+        let mut draws: Vec<Draw<'_, B>> = draw_slab.take_as();
+        for (k, &cmd) in cmds.iter().enumerate() {
+            let Cmd::Draw { pso, binding, topology, heaps: h, state, call, .. } = cmd else { continue };
+            let entry = &slots[k];
+            let prep = &preps[entry.prep];
+            let (root, fragment_root) = blocks(entry.prep);
+            draws.push(Draw {
+                pipeline: &**pso,
+                topology: *topology,
+                state: *state,
+                root,
+                fragment_root,
+                object_root: None,
+                heaps: match &prep.heap {
+                    Some(m) => Heaps {
+                        resource: Some(&m.heap),
+                        sampler: h.1.as_ref().map(|s| &s.heap),
+                    },
+                    None => heaps(h),
+                },
+                heap_access: HeapAccess {
+                    all_stages: prep.heap_all_stages,
+                    all_writes: prep.heap_all_writes,
+                    ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
+                    ranges_complete: prep.heap_ranges_complete,
+                    guest_descriptors,
+                    buffer_only: false,
+                    unbounded_buffers: binding.as_ref().map_or(
+                        prep.heap_all_stages != 0,
+                        |b| {
+                            let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
+                                && b.effective_unbounded_buffers();
+                            let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
+                                && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
+                            vs_unbounded || ps_unbounded
+                        },
+                    ),
+                    va_aliases,
+                    untracked_resources: prep.untracked_resources,
+                    root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
+                },
+                resources: &buffers[prep.bufs.0..prep.bufs.1],
+                vertex_buffers: &streams[prep.vertex.0..prep.vertex.1],
+                index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
+                call: *call,
+                indirect: entry.indirect(prep.indirect.as_ref()),
+                count: entry.count(prep.count.as_ref()),
+            });
+        }
+        let mut left = &mut draws[..];
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
             let first = g.span().0;
@@ -8306,7 +8393,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 clear: *d,
                                 clear_stencil: *s,
                             }),
-                            draws: Vec::new(),
+                            draws: &[],
                             barrier_before: cmd_barriers[*k].is_set(),
                         })
                     }
@@ -8330,101 +8417,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }));
                         v
                     };
-                    let mut draws = pass_slabs.take_draws::<B>();
-                    for k in *a..*b {
-                        let Cmd::Draw {
-                            pso,
-                            binding,
-                            topology,
-                            heaps: h,
-                            state,
-                            call,
-                            ..
-                        } = cmds[k]
-                        else {
-                            unreachable!()
-                        };
-                        let entry = &slots[k];
-                        let prep_idx = entry.prep;
-                        let prep = &preps[prep_idx];
-                        let uses = &mut prep_uses[prep_idx];
-                        let (root, fragment_root) = if *uses <= 1 {
-                            *uses = 0;
-                            (
-                                std::mem::take(&mut prep_roots[prep_idx]),
-                                prep_ps_roots[prep_idx].take(),
-                            )
-                        } else {
-                            *uses -= 1;
-                            let mut r = pass_slabs.take_root();
-                            r.0.extend_from_slice(&prep_roots[prep_idx].0);
-                            let fr = prep_ps_roots[prep_idx].as_ref().map(|ps| {
-                                let mut pr = pass_slabs.take_root();
-                                pr.0.extend_from_slice(&ps.0);
-                                pr
-                            });
-                            (r, fr)
-                        };
-                        let resources = if prep.bufs.0 == prep.bufs.1 {
-                            Vec::new()
-                        } else {
-                            let mut r = pass_slabs.take_buf_refs::<B>();
-                            r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                            r
-                        };
-                        let vertex_buffers = if prep.vertex.0 == prep.vertex.1 {
-                            Vec::new()
-                        } else {
-                            let mut v = pass_slabs.take_vertex_refs::<B>();
-                            v.extend(
-                                prep_vertex[prep.vertex.0..prep.vertex.1]
-                                    .iter()
-                                    .map(|(slot, buf, ptr)| (*slot, &**buf, *ptr)),
-                            );
-                            v
-                        };
-                        draws.push(Draw {
-                            pipeline: &**pso,
-                            topology: *topology,
-                            state: *state,
-                            root,
-                            fragment_root,
-                            object_root: None,
-                            heaps: match &prep.heap {
-                                Some(m) => Heaps {
-                                    resource: Some(&m.heap),
-                                    sampler: h.1.as_ref().map(|s| &s.heap),
-                                },
-                                None => heaps(h),
-                            },
-                            heap_access: HeapAccess {
-                                all_stages: prep.heap_all_stages,
-                                all_writes: prep.heap_all_writes,
-                                ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
-                                ranges_complete: prep.heap_ranges_complete,
-                                guest_descriptors,
-                                buffer_only: false,
-                                unbounded_buffers: binding.as_ref().map_or(
-                                    prep.heap_all_stages != 0,
-                                    |b| {
-                                        let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
-                                            && b.effective_unbounded_buffers();
-                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
-                                            && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
-                                        vs_unbounded || ps_unbounded
-                                    },
-                                ),
-                                va_aliases,
-                                untracked_resources: prep.untracked_resources,
-                                root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
-                            },
-                            resources,
-                            vertex_buffers,
-                            index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
-                            call: *call,
-                            indirect: entry.indirect(prep.indirect.as_ref()),
-                            count: entry.count(prep.count.as_ref()),
-                        });
+                    let (draws, rest) = std::mem::take(&mut left).split_at_mut(b - a);
+                    left = rest;
+                    #[cfg(target_os = "macos")]
+                    if color.is_empty() && depth.is_none() {
+                        light_layers.spread(draws);
                     }
                     Pass::Render(RenderPass {
                         color: color_targets,
@@ -8459,13 +8456,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let held = owned.map(|_| held::Held::default());
         let reader = held.as_ref().map(|held| &held.reader);
-        // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
+        // SAFETY: `held` keeps the draws, the dispatches and all they borrow until nobody else has the
+        // reader. But for the second forms: the libraries keep a program's pipelines for good.
         let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
-        let held = held.zip(owned).and_then(|(held, lists)| held.take(&mut passes, lists));
-        // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
+        let held = held.zip(owned).and_then(|(held, lists)| held.with(lists));
+        // Recycle `Pass` and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
-        pass_slabs.recycle_dispatches(dispatches);
+        // Only their lengths are forgotten: what `held` keeps stays readable.
+        dispatch_slab.put_from(dispatches);
+        draw_slab.put_from(draws);
+        buffer_slab.put_from(buffers);
+        stream_slab.put_from(streams);
         pass_slabs.gpu_waits.put_from(gpu_waits);
         #[cfg(target_os = "macos")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
@@ -8548,7 +8550,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.held.borrow_mut().keep(held, &mut arena.prep);
         }
         arena.clear();
-        arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())
     }
 

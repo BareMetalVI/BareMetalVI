@@ -647,6 +647,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         memory: u64,
         epoch: u64,
         promote_typed: bool,
+        again: bool,
     ) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
@@ -661,6 +662,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cached_record(c, record);
+        let promote_typed = promote_typed || again && c.pending.0 && self.stays_typed(heap, index);
         let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
@@ -825,6 +827,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             reason: Cell::new(if reason == Miss::Cold && decoded.is_none() { Miss::Uncacheable } else { reason }),
             #[cfg(target_os = "macos")]
             kind,
+        }
+    }
+
+    /// Whether entry `index`, about to be written for the typed view that it has already, stays a texel buffer: if it is one,
+    /// for a command prepared before or still on the GPU. The command that now looks at it need not read it as typed.
+    pub(super) fn stays_typed(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.backend.argument_words(&heap.heap, index).is_some_and(|words| words[1] != 0) && self.typed_once.keeps_view(heap.start, index)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (heap, index);
+            false
         }
     }
 

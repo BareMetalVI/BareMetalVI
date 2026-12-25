@@ -388,8 +388,8 @@ fn fused_compute_pass_observes_translated_guest_descriptor() {
     let out_gpu = metal.gpu_address(&out_buf, out_ptr);
     let dispatch = crate::backend::Dispatch {
         pipeline: &pipeline,
-        root: crate::backend::RootArgs::default().address(out_gpu),
-        resources: vec![&out_buf],
+        root: crate::backend::RootArgs::default().address(out_gpu).0.leak(),
+        resources: vec![&out_buf].leak(),
         heaps: crate::backend::Heaps {
             resource: Some(&heap),
             sampler: None,

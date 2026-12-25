@@ -576,16 +576,50 @@ title placed 10,510 of them again.
 
 * LEVELS: a view covers, and is covered in, the memory of the levels it shows (from `MostDetailedMip`
   on) and not of the texture's whole mip chain (`Layout::bytes_from`). Mips lie smallest first, so the
-  finer levels the title has not loaded lie over whatever it placed behind the texture. Counter
-  `covered_levels`: views that show less than the chain; `covered_gone`: copies given up.
+  finer levels the title has not loaded lie over whatever it placed behind the texture. And only the
+  levels that the texture's view before it showed too: the title makes the view of a texture it loads
+  first in an entry it uses for many textures and always of all levels, then, 0 to 9 frames later (2 at
+  the median), in the texture's own entry and of the levels it has. The first of the two took the icons.
+  A texture's first view covers its smallest level. In a record of one start (133,441 views of 53,707
+  textures) no texture that a table named later was given up, against 5 of 314 when each view counts
+  with the levels it shows, and 2,326 copies went in place of 38,562; what stayed did not overlap.
+  The copies that stay are whole chains, so there are more of them in memory: over 9 GiB a view counts
+  with all it shows at once (`covered_no_room`). Counters `covered_levels`: views that covered less than
+  the chain; `covered_unsure`: of them those that showed a finer level than the view before;
+  `covered_gone`: copies given up.
 * NAMED: a covered copy that a submission's draw or dispatch takes from a table entry its shader
   declares is made again before that submission's sync, and the placement over it does not cover it
-  again. Counters `covered_draw`, `covered_dispatch`, `covered_kib`, and `covered_no_room` (over 9 GiB of
-  copies nothing comes back); the log names the first of each format: the texture, the program, and
+  again. Counters `covered_draw`, `covered_dispatch`, `covered_kib` (over 9 GiB of copies nothing comes
+  back); the log names the first of each format: the texture, the program, and
   what covered it.
 
 Both rules follow WinMac (sahib453/WinMac), which makes what a slot names on sight and keeps a texture
 from the first level its views name.
+
+### The levels a placed texture is made of
+
+`BAREMETAL_SHOWN_LEVELS=1` (off by default, read at launch; `textures/shown.rs`) makes a placed texture of
+the levels that its last view shows. Without it every copy is a whole mip chain, whose finest levels are
+the bytes of other textures: in the record above 9.7 GiB of copies for 2.6 GiB that views show, each read
+again when the texture behind it changes.
+
+* `TextureInfo::cut_to` ends the texture's memory where the finest level left out starts, so nothing
+  reads, watches or compares what lies behind; the levels keep the title's numbers, and views find theirs
+  as in a texture made without its top level (`NativeHost::set_dropped_levels`).
+* An entry that names a finer level gets the levels there are and asks for the others. The next sync,
+  which is that of the same submission for a view made before it, makes a texture with them and loads it;
+  only then do the entries change (`Title::show_grown`). So a change of levels shows nobody an empty
+  texture, neither that submission nor work the GPU still runs.
+* A view whose entry was given to another view before the host looked at it makes no texture: of the
+  109,000 views of placed textures in the record 28,800.
+* A texture that a resource object shares, and one that the GPU copies from or to, gets every level.
+* A texture never loses levels again (shortcut in `shown.rs`).
+
+Counters: `shown_levels` textures made shorter, `shown_kib` what they left out, `shown_grown` textures
+made again with a finer level, `shown_unseen` views that made no texture, and `shown_late` levels that a
+submission's entries name and that were not loaded for it, which must stay 0. After WinMac
+(sahib453/WinMac, `crates/winmac-gpu/src/metal/texture.rs`), which leaves out three levels at most and
+waits until a finer view has stood for two frames.
 
 ## Bindless G-buffer and material textures at submission sync (#230)
 

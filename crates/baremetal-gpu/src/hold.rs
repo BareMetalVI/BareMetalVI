@@ -133,6 +133,8 @@ fn note(done: &mut Pumped, queue: usize, held_since: &mut Option<Instant>, ok: b
 /// Every queue's held work.
 pub(crate) struct Held<S> {
     queues: Vec<(usize, Fifo<S>)>,
+    /// The place in `queues` a pump stopped at ([`Held::pump_seen`]).
+    at: usize,
 }
 
 /// A queue's items, each with when it was pushed and when it was first found
@@ -148,7 +150,7 @@ impl<S> Default for Held<S> {
 
 impl<S> Held<S> {
     pub(crate) const fn new() -> Self {
-        Held { queues: Vec::new() }
+        Held { queues: Vec::new(), at: 0 }
     }
 }
 
@@ -176,17 +178,33 @@ impl<S> Held<S> {
         }
     }
 
-    /// Runs every queue's heads that may run, until none can.
-    pub(crate) fn pump(&mut self, w: &mut World<S>) -> Pumped {
+    /// [`Self::pump_seen`] where every segment may go unseen.
+    #[cfg(test)]
+    pub(crate) fn pump(&mut self, w: &mut World<S>) -> Pumped
+    where
+        S: Clone,
+    {
+        self.pump_seen(w, None).0
+    }
+
+    /// Runs every queue's heads that may run, until none can. With `seen`, only segments it holds
+    /// for may go: the pump stops before a piece with others in it and hands those out, and the
+    /// next pump goes on with that piece. Order and pieces are the same with and without.
+    pub(crate) fn pump_seen(&mut self, w: &mut World<S>, seen: Option<&dyn Fn(&S) -> bool>) -> (Pumped, Vec<S>)
+    where
+        S: Clone,
+    {
         let mut done = Pumped::default();
+        let Held { queues, at } = self;
         loop {
-            let mut moved = false;
-            for (queue, items) in &mut self.queues {
+            // The queues before `at` are asked again in the next round.
+            let mut moved = *at > 0;
+            for (i, (queue, items)) in queues.iter_mut().enumerate().skip(std::mem::take(at)) {
                 let mut piece = Vec::new();
                 loop {
                     let ready = match items.front_mut() {
                         None => false,
-                        Some((Item::Segment(_, waits), since, held_since)) => {
+                        Some((Item::Segment(_, waits), _, held_since)) => {
                             let mut unmet = Vec::new();
                             for wait in waits.iter() {
                                 match wait.holds(w.read) {
@@ -196,14 +214,9 @@ impl<S> Held<S> {
                                 }
                             }
                             let ok = unmet.is_empty();
-                            if !ok {
-                                if held_since.is_none() {
-                                    *held_since = Some(Instant::now());
-                                    done.held.push((*queue, HoldKind::Value(unmet)));
-                                }
-                            } else if let Some(at) = held_since {
-                                done.waited.push((*queue, since.elapsed()));
-                                done.released.push((*queue, HoldKind::Value(waits.clone()), at.elapsed()));
+                            if !ok && held_since.is_none() {
+                                *held_since = Some(Instant::now());
+                                done.held.push((*queue, HoldKind::Value(unmet)));
                             }
                             ok
                         }
@@ -227,14 +240,40 @@ impl<S> Held<S> {
                     if !ready {
                         break;
                     }
+                    if let (Some(seen), Some((Item::Segment(head, _), ..))) = (seen, items.front()) {
+                        if piece.is_empty() {
+                            let unseen: Vec<S> = items
+                                .iter()
+                                .map_while(|(item, ..)| match item {
+                                    Item::Segment(s, waits) => {
+                                        waits.iter().all(|wait| wait.holds(w.read) != Some(false)).then_some(s)
+                                    }
+                                    _ => None,
+                                })
+                                .filter(|s| !seen(s))
+                                .cloned()
+                                .collect();
+                            if !unseen.is_empty() {
+                                *at = i;
+                                return (done, unseen);
+                            }
+                        } else if !seen(head) {
+                            // Its value came just now: the piece goes without it.
+                            break;
+                        }
+                    }
                     moved = true;
-                    match items.pop_front().map(|(item, ..)| item) {
-                        Some(Item::Segment(s, _)) => {
+                    match items.pop_front() {
+                        Some((Item::Segment(s, waits), since, held_since)) => {
+                            if let Some(at) = held_since {
+                                done.waited.push((*queue, since.elapsed()));
+                                done.released.push((*queue, HoldKind::Value(waits), at.elapsed()));
+                            }
                             piece.push(s);
                             done.segments += 1;
                         }
-                        Some(Item::FenceWait(token, _)) => done.retired_waits.push(token),
-                        Some(Item::Signal(..)) | None => {}
+                        Some((Item::FenceWait(token, _), ..)) => done.retired_waits.push(token),
+                        Some((Item::Signal(..), ..)) | None => {}
                     }
                 }
                 if !piece.is_empty() {
@@ -246,8 +285,8 @@ impl<S> Held<S> {
                 break;
             }
         }
-        self.queues.retain(|(_, items)| !items.is_empty());
-        done
+        queues.retain(|(_, items)| !items.is_empty());
+        (done, Vec::new())
     }
 
     /// Every queue head that has been found held, with how long and what holds it (a segment's
@@ -388,6 +427,12 @@ mod tests {
     }
 
     fn pump(held: &mut Held<&'static str>, fake: &RefCell<Fake>) -> Pumped {
+        pump_seen(held, fake, None).0
+    }
+
+    type Seen<'a> = Option<&'a dyn Fn(&&'static str) -> bool>;
+
+    fn pump_seen(held: &mut Held<&'static str>, fake: &RefCell<Fake>, seen: Seen) -> (Pumped, Vec<&'static str>) {
         let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
         let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
         let mut run = |q: usize, segments: Vec<&'static str>| {
@@ -405,7 +450,62 @@ mod tests {
             f.log.push(format!("signal {fence} {value}"));
             true
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+        held.pump_seen(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal }, seen)
+    }
+
+    /// Stopping for segments that are not seen changes neither the pieces nor their order, and
+    /// hands each of them out once, right before its piece.
+    #[test]
+    fn a_stop_for_unseen_segments_changes_no_piece() {
+        let run = |stop: bool| {
+            let fake = RefCell::new(Fake::default());
+            fake.borrow_mut().writes.extend([("a", vec![(0x10, 1)]), ("c", vec![(0x20, 1)])]);
+            let mut held = Held::default();
+            held.push(1, Item::Segment("a", vec![]));
+            held.push(1, Item::Segment("b", vec![ge(0x20, 1)]));
+            held.push(2, Item::Segment("c", vec![ge(0x10, 1)]));
+            held.push(2, Item::Segment("d", vec![]));
+            held.push(2, Item::Signal(5, 1));
+            held.push(2, Item::Segment("e", vec![]));
+            held.push(3, Item::Segment("f", vec![]));
+            let mut looked = vec!["a", "f"];
+            let mut stops = Vec::new();
+            loop {
+                let seen = |s: &&'static str| looked.contains(s);
+                let (_, unseen) = pump_seen(&mut held, &fake, stop.then_some(&seen));
+                if unseen.is_empty() {
+                    break;
+                }
+                looked.extend(&unseen);
+                stops.push(unseen);
+            }
+            assert!(held.is_empty());
+            (fake.into_inner().log, stops)
+        };
+        let (order, stops) = run(false);
+        assert_eq!(order, ["q1: a", "q2: c d", "signal 5 1", "q2: e", "q3: f", "q1: b"]);
+        assert!(stops.is_empty());
+        let (stopped, stops) = run(true);
+        assert_eq!(stopped, order);
+        assert_eq!(stops, [vec!["c", "d"], vec!["e"], vec!["b"]]);
+    }
+
+    /// A value that comes while its queue's piece is put together takes no unseen segment along.
+    #[test]
+    fn a_value_that_comes_late_takes_nothing_unseen_along() {
+        let mut held = Held::default();
+        held.push(1, Item::Segment("seen", vec![]));
+        held.push(1, Item::Segment("late", vec![ge(0x10, 1)]));
+        let (asked, ran) = (std::cell::Cell::new(0), RefCell::new(Vec::new()));
+        let read = |_, _| {
+            asked.set(asked.get() + 1);
+            Some(u64::from(asked.get() > 1))
+        };
+        let mut run = |_, segments: Vec<&'static str>| ran.borrow_mut().push(segments);
+        let mut world = World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut |_, _| true };
+        let (_, unseen) = held.pump_seen(&mut world, Some(&|s| *s == "seen"));
+        assert_eq!(unseen, ["late"]);
+        assert_eq!(*ran.borrow(), [vec!["seen"]]);
     }
 
     #[cfg(target_os = "macos")]

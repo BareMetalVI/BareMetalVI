@@ -176,7 +176,7 @@ mod tests {
     /// if the count waits. In a process of its own, where the switch is on from the start.
     #[test]
     fn a_count_waits_for_the_listed_clear() {
-        use crate::backend::{ComputeBackend, HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{ComputeBackend, HeapAccess, HeapRange, Heaps};
         use crate::resources::{BlitOp, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
         use objc2_foundation::NSString;
         use objc2_metal::{MTLDevice, MTLLibrary};
@@ -224,10 +224,11 @@ mod tests {
         let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
         metal.write_buffer(&heap, 0, &bins, at, (BINS * 4) as u32);
         let ranges = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let rounds = 2_000_000u32.to_le_bytes();
         let dispatch = |pipeline, groups: usize| Dispatch {
             pipeline,
-            root: RootArgs(2_000_000u32.to_le_bytes().to_vec()),
-            resources: vec![&bins],
+            root: &rounds,
+            resources: vec![&bins].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: None },
             heap_access: HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges, ranges_complete: true, buffer_only: true, unbounded_buffers: false, va_aliases: false, ..HeapAccess::default() },
             root_heap_views: None,

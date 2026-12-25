@@ -666,7 +666,10 @@ fn a_light_entry_of_the_target_is_seen() {
         s.draw(l, &paint, &[A], None, None, LAST);
     });
     assert_eq!((got[A], got[OUT]), ([BLUE, RED], [BLUE, STALE]));
-    assert!(s.heap.light.borrow().shows(KEY + A), "the entry was to be a light one");
+    assert!(
+        s.heap.light.borrow().shows(KEY + A),
+        "the entry was to be a light one"
+    );
 }
 
 #[test]

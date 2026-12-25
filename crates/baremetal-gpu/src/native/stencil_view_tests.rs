@@ -143,3 +143,34 @@ fn a_stencil_view_reads_the_stencil_in_green() {
         assert!(got.iter().all(|&v| v == 0x5A), "DXGI {format}: {:x?}", &got[..8]);
     }
 }
+
+/// The title gives the object address of a depth-stencil texture it freed to a colour texture of
+/// the same texel size, and leaves the stencil view in its heap: the new texture is made, the
+/// view is refused and its entry shows nothing. Taken for a cast, Metal ended the process.
+#[test]
+fn a_stencil_view_left_over_a_colour_texture_shows_nothing() {
+    let Some(mut t) = title() else { return };
+    let _f = Fixture::new(&t);
+    let object = |format, flags| {
+        let linear = baremetal_formats::texture::Swizzle::LINEAR.0;
+        crate::resource::test_texture_at(VA_A + 0x8_0000, (W as u64, W as u32), 1, format, linear, flags)
+    };
+    // DXGI 19 (D32_FLOAT_S8X24_UINT) as a depth target, 10 (R16G16B16A16_FLOAT) as a render target.
+    let (depth, color) = (object(19, 2), object(10, 1));
+    let key = depth as usize;
+    let slots = [0u32; 8];
+    let handle = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, handle, 1).unwrap();
+    crate::descriptor::create_srv(std::ptr::null(), depth, &[120, 4, 5768, 0, 0, 1, 1, 0, 0, 0], handle);
+    for (made, shown) in [(depth, Some(key)), (color, None), (depth, Some(key))] {
+        t.texture_created(key, crate::resource::texture_info(made).unwrap());
+        assert!(t.realize(key), "the texture is made");
+        assert_eq!(t.host.mirror(handle).is_ok_and(|done| done), shown.is_some());
+        assert_eq!(heap.shows_at(0), shown);
+        t.host.release_resource(key);
+        t.texture_released(key);
+        assert_eq!(heap.shows_at(0), None);
+    }
+    t.host.drop_heap(handle);
+    crate::descriptor::forget(key);
+}

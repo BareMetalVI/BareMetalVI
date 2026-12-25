@@ -304,6 +304,7 @@ pub(super) struct TextureState {
 impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     pub(super) fn collect_texture_writes(&mut self, dirty: &mut FastSet<usize>) {
         self.log_lives();
+        self.log_exposure();
         let mode = mode();
         if mode == Mode::Off {
             return;

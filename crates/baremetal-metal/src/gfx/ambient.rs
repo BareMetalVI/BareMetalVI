@@ -582,7 +582,7 @@ mod tests {
                 clear: Some(0.5),
                 clear_stencil: None,
             }),
-            draws: vec![],
+            draws: &[],
             barrier_before: false,
         });
         let raise = AmbientPass {

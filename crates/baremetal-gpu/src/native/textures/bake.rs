@@ -40,6 +40,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(target_os = "macos")]
+#[path = "held_arrive.rs"]
+pub(in crate::native) mod held_arrive;
+#[cfg(target_os = "macos")]
 #[path = "held_first.rs"]
 pub(in crate::native) mod held_first;
 #[cfg(target_os = "macos")]
@@ -3577,6 +3580,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// they name do change between submissions. `=verify` also rescans and counts
     /// (`bake_skip_missed`) the indices the cached ones lack.
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        #[cfg(target_os = "macos")]
+        if self.leave_held() {
+            return;
+        }
         self.scan_held_in(scan, held_once(), rescan_age(), HeldHashMode::from_switch());
     }
 
