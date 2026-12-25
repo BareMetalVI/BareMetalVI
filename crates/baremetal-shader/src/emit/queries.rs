@@ -195,6 +195,37 @@ fn pointer_of(p: &crate::ir::Program, at: usize) -> Option<crate::ir::Value> {
     }
 }
 
+/// The loads per lane of a traced structure's root pointer, by code offset: the dword at 48 of its
+/// header, as the walks by 64-bit node addresses load it ([`Query::root`] is the scalar load of the
+/// others). `views` are the first dwords of the traced views' descriptors.
+fn lane_roots(p: &crate::ir::Program, views: &BTreeSet<crate::ir::Value>) -> Vec<usize> {
+    use crate::gfx10::{Fields, Operand};
+    use crate::ir::Reg;
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let made: std::collections::HashMap<_, _> = insts().flat_map(|i| i.writes.iter().map(move |w| (w.1, i))).collect();
+    // The scalar that instruction `name` makes `x` of, with the constant beside it.
+    let step = |x: crate::ir::Value, name: &str, constant: Option<Operand>| {
+        let inst = made.get(&x).filter(|i| i.name() == name)?;
+        let src = match &inst.fields {
+            Fields::Valu(v) => &v.src[..],
+            Fields::Sop { src, .. } => &src[..],
+            _ => return None,
+        };
+        let scalar = src.iter().find_map(|o| match *o {
+            Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+            _ => None,
+        });
+        scalar.filter(|_| constant.is_none_or(|c| src.contains(&c)))
+    };
+    let root = |inst: &crate::ir::Inst| {
+        let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), offset: 0, .. } = inst.fields else { return None };
+        let at_48 = step(inst.read(Reg::V(reg))?, "v_mov_b32", None)?;
+        let header = step(at_48, "s_or_b32", Some(Operand::Const(128 + 48)))?;
+        step(header, "s_and_b32", Some(Operand::Literal(!0xFF)))
+    };
+    let loads = insts().filter(|i| i.name() == "global_load_dword" && root(i).is_some_and(|v| views.contains(&v)));
+    loads.map(|i| i.machine.offset).collect()
+}
 
 thread_local! {
     static PLAN: RefCell<Option<Rc<Plan>>> = const { RefCell::new(None) };
@@ -379,6 +410,13 @@ fn traced(c: &Container, native: &NativeProgram, p: &crate::ir::Program, counts:
         let id = planned.len() as u32 + 1;
         planned.push(Planned { bounds: options.ray_queries.unwrap_or_default(), query, structure: Structure { k: k as u8, slot: view.0, dword: view.1 }, id });
     }
+    let bases = res.scalar.iter().flat_map(|&((b, i), a)| {
+        let table = native.layout.get(a.param).filter(|rp| rp.root == RootType::Table && a.dynamic.is_none());
+        let writes = &p.blocks[b].insts[i].writes;
+        let dwords = views.iter().filter(move |v| table.is_some_and(|rp| rp.slot == v.0) && v.1 * 4 >= a.offset);
+        dwords.filter_map(move |v| writes.get((v.1 - a.offset / 4) as usize).map(|w| w.1))
+    });
+    roots.extend(lane_roots(&p, &bases.collect()));
     // The loads of a committed hit's field that more than one query names.
     let mut pointers = Vec::new();
     let mut loads: Vec<usize> = planned.iter().flat_map(|q| q.query.fields.iter().map(|f| f.0)).collect();
@@ -583,16 +621,34 @@ mod tests {
         0xDC7C_8020, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3] offset:32
         0xBF81_0000, // s_endpgm
     ];
+    /// Likewise: a lane that hit stores dword 48 of the triangle's node, after the lanes that missed
+    /// put values of their own into the registers of its address.
+    const MISSED: &[u32] = &[
+        0x2C2C_2883, // v_lshrrev_b32_e32 v22, 3, v20
+        0x7E2E_0280, // v_mov_b32_e32 v23, 0
+        0xD6FF_0016, 0x0002_2C86, // v_lshlrev_b64 v[22:23], 6, v[22:23]
+        0xBE8F_037E, // s_mov_b32 s15, exec_lo
+        0x7DA4_2880, // v_cmpx_eq_u32_e32 0, v20
+        0x7E2C_02C1, // v_mov_b32_e32 v22, -1
+        0x7E2E_0280, // v_mov_b32_e32 v23, 0
+        0x8A7E_7E0F, // s_andn2_b32 exec_lo, s15, exec_lo
+        0x382C_2CB0, // v_or_b32_e32 v22, 48, v22
+        0xDC30_8000, 0x027D_0016, // global_load_dword v2, v[22:23], off
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBEFE_030E, // s_mov_b32 exec_lo, s14
+        0xDC74_8000, 0x0002_011C, // global_store_dwordx2 v28, v[1:2], s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
     /// [`WALK`] that keeps the pointer of a triangle's node only, as the title's do, and ends with
-    /// [`CORNERS`].
-    fn corners() -> Vec<u32> {
+    /// `end`.
+    fn ending(end: &[u32]) -> Vec<u32> {
         let mut words = WALK[..WALK.len() - 6].to_vec();
         let keep = words.iter().position(|&w| w == 0x7E28_030B).unwrap();
         // v_and_b32_e32 v30, 7, v11; v_cmp_eq_u32_e32 vcc_lo, 6, v30; v_cndmask_b32_e32 v20, v11, v20, vcc_lo
         words.splice(keep..=keep, [0x363C_1687, 0x7D84_3C86, 0x0228_290B]);
         // The loop is two words longer.
         *words.iter_mut().find(|w| **w == 0xBF89_FFE2).unwrap() -= 2;
-        words.extend(CORNERS);
+        words.extend(end);
         words
     }
 
@@ -675,7 +731,7 @@ mod tests {
 
         // A hit's vertices come from title memory, by the raw buffer that says where.
         assert!(!on.root_srvs.contains(&SLOT_PLACES));
-        let corners = translated(&corners(), true);
+        let corners = translated(&ending(CORNERS), true);
         assert_eq!(last(), Some(Ok(1)));
         assert!(corners.memory && [SLOT_PLACES, SLOT_STRUCTURE].iter().all(|s| corners.root_srvs.contains(s)));
 
@@ -684,6 +740,16 @@ mod tests {
         let kept = translated(&words, true);
         assert!(last().unwrap().unwrap_err().contains("instance mask"));
         assert_eq!(kept.dxil, translated(&words, false).dxil);
+    }
+
+    /// A field of the hit is the query's also where the lanes that missed wrote the registers of its
+    /// address before the load.
+    #[test]
+    fn a_field_is_found_behind_a_write_of_other_lanes() {
+        let native = native(&ending(MISSED));
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let (_, queries) = take_all(&p).unwrap();
+        assert!(matches!(queries[0].fields[..], [(_, crate::ir::sites::Field::TriangleGeometry)]), "{:?}", queries[0].fields);
     }
 
     /// What the title reads once for a wave in one instance, a query's lanes read each for itself.
@@ -703,5 +769,31 @@ mod tests {
         let across = |s: &HostShader| Container::parse(&s.dxil).unwrap().part(crate::FourCC::SFI0).unwrap().data[1] & WAVE_OPS != 0;
         assert_eq!([false, true].map(|queries| across(&translated(&first_lanes(), queries))), [true, false]);
         assert_eq!(last(), Some(Ok(1)));
+    }
+
+    /// The root pointer of a traced structure is 1 also where each lane loads it: nothing of the
+    /// title's structure is read.
+    #[test]
+    fn a_root_pointer_that_each_lane_loads_is_not_read_from_memory() {
+        // [`WALK`] that stores, in place of whether it hit, what `load` puts into v2.
+        let walk = |header: u32, load: [u32; 2]| {
+            let mut words = WALK[..WALK.len() - 3].to_vec();
+            words.extend([
+                0x8716_FF14, 0xFFFF_FF00, // s_and_b32 s22, s20, 0xffffff00
+                header, // s_or_b32 s22, s22, 48 (or 52)
+                0x7E3C_0216, // v_mov_b32_e32 v30, s22
+                0x7E3E_0215, // v_mov_b32_e32 v31, s21
+            ]);
+            words.extend(load);
+            words.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+            words.extend(&WALK[WALK.len() - 3..]);
+            translated(&words, true).dxil
+        };
+        const LOAD: [u32; 2] = [0xDC30_8000, 0x027D_001E]; // global_load_dword v2, v[30:31], off
+        const ONE: [u32; 2] = [0x7E04_0281, 0xBF80_0000]; // v_mov_b32_e32 v2, 1; s_nop 0
+        assert_eq!(walk(0x8816_B016, LOAD), walk(0x8816_B016, ONE));
+        assert_eq!(last(), Some(Ok(1)));
+        // Another dword of the header is what it is.
+        assert_ne!(walk(0x8816_B416, LOAD), walk(0x8816_B416, ONE));
     }
 }
