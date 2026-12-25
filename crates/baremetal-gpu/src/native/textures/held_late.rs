@@ -259,7 +259,7 @@ mod tests {
     fn the_log_names_the_programs_that_use_a_slot() {
         let leak = |words: usize| Box::leak(vec![0u32; words].into_boxed_slice()).as_mut_ptr();
         let memory = std::sync::Arc::new(PoolTable::default());
-        let mut t = Title::new(Recording::default(), memory.clone());
+        let t = Title::new(Recording::default(), memory.clone());
         let (pool, va) = (leak(0x4000), 0x4_0000_0000);
         let info = PoolInfo { id: 1, base: pool as usize, len: 0x1_0000, memory_entry: None };
         memory.pool_created(&info);
