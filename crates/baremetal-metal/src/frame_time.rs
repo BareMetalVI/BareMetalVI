@@ -318,12 +318,14 @@ metrics! {
     SlotOvertaken => ("slot_overtaken", Count),
     SlotOldImage => ("slot_old_image", Count),
     // `BAREMETAL_TYPED_ONCE`: buffers that shaders read as typed, written as such in the read of a submission's slots, and
-    // left to their commands; commands with such shaders that found none left to do; entries kept as they are as a command
-    // looked at its tables again; `verify`: entries compared, and those that differ.
+    // left to their commands; commands with such shaders that found none left to do; of the texel buffers that a command had
+    // left to the GPU again although another reads them, those made again and, also with the switch off, those that are plain
+    // buffers for this submission; `verify`: entries compared, and those that differ.
     TypedOnce => ("typed_once", Count),
     TypedLeft => ("typed_left", Count),
     TypedSkipped => ("typed_skipped", Count),
     TypedKept => ("typed_kept", Count),
+    TypedLost => ("typed_lost", Count),
     TypedCompared => ("typed_compared", Count),
     TypedDiffers => ("typed_differs", Count),
     ToldTake => ("told_take", Ms),
@@ -665,8 +667,8 @@ impl Metric {
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
-                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedCompared
-                    | Self::TypedDiffers
+                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
+                    | Self::TypedCompared | Self::TypedDiffers
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches

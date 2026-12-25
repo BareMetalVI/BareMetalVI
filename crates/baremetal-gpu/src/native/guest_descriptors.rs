@@ -398,6 +398,17 @@ impl GuestHeap {
         self.typed_candidates_count != 0
     }
 
+    /// Calls `f` for each of the `wanted` of the 64 slots from `64 * word` on that a command could make a typed buffer of.
+    #[cfg(target_os = "macos")]
+    pub(super) fn typed_candidates_in(&self, word: usize, wanted: u64, mut f: impl FnMut(usize, &Slot)) {
+        let mut bits = wanted & self.typed_candidates.0.get(word).copied().unwrap_or(0);
+        while bits != 0 {
+            let index = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            f(index, &self.last[index]);
+        }
+    }
+
     #[inline]
     /// Whether the GPU reads slot `index` from the title's own record.
     pub(super) fn claims(&self, index: usize) -> bool {
@@ -1007,6 +1018,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.mirror_guest_fallback_compact(heap, feedback.rejected_compact, readable());
         }
 
+        #[cfg(target_os = "macos")]
+        self.keep_texels(heap);
         let mut guest = heap.guest.borrow_mut();
         if let Some(seen) = guest.generation.replace(generation)
             && seen != generation
@@ -1017,8 +1030,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Snapshot bound/dirty slots into an immutable per-submission staging slice before
             // submitting to the backend so the GPU never reads live ring-heap memory.
             let (mut compact, max_index) = guest.take_compact_snapshot();
-            #[cfg(target_os = "macos")]
-            self.typed_once.verify_given(heap.start, &compact);
             #[cfg(target_os = "macos")]
             let slots = compact.len() as u64;
             #[cfg(target_os = "macos")]
