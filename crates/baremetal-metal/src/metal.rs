@@ -61,6 +61,8 @@ pub struct Metal {
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
     /// by their DXIL and layout.
     compiling: Compiling<Result<ComputeState, String>>,
+    /// Compute pipelines [`Ahead`] has made and nothing has asked for yet.
+    made_ahead: MadeAhead,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
     pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
@@ -182,6 +184,8 @@ fn frame_overlap_splits_only_long_submissions_once() {
 }
 
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+/// By [`compile_key`].
+type MadeAhead = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], crate::archive::Sendable<ComputeState>>>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
     std::cell::RefCell<std::collections::HashMap<[u8; 32], (std::sync::mpsc::Receiver<crate::archive::Sendable<T>>, std::sync::Arc<CompileDone>)>>;
@@ -741,6 +745,7 @@ impl Metal {
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
+            made_ahead: Default::default(),
             compiling_render: Default::default(),
             trace_fails,
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
@@ -826,7 +831,7 @@ impl Metal {
     }
 
     pub fn ahead(&self) -> Result<Ahead, String> {
-        self.compiler().map(Ahead)
+        Ok(Ahead(self.compiler()?, self.made_ahead.clone()))
     }
 
     /// The pipeline archive, if the cache is on.
@@ -906,9 +911,23 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Pipelines waiting for a `pipeline-compile` thread. The one asked for last goes first: it is
-/// the one a frame may be waiting for, behind those earlier frames put off.
-static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// Pipelines waiting for a `pipeline-compile` thread: those a frame waits for, and those whose
+/// draws are left out until they are there ([`graphics_budget`]). The one asked for last goes first:
+/// it is the one a frame may be waiting for, behind those earlier frames put off.
+static JOBS: (std::sync::Mutex<[Vec<Job>; 2]>, std::sync::Condvar) = (std::sync::Mutex::new([Vec::new(), Vec::new()]), std::sync::Condvar::new());
+
+/// The next of `jobs`: one a frame waits for, or, for a thread that takes `all`, one it does not.
+fn next_job<T>([awaited, left_out]: &mut [Vec<T>; 2], all: bool) -> Option<T> {
+    awaited.pop().or_else(|| if all { left_out.pop() } else { None })
+}
+
+/// `BAREMETAL_GRAPHICS_BUDGET_MS`: how long a frame waits for new pipelines of its draws.
+pub fn graphics_budget() -> Option<std::time::Duration> {
+    static BUDGET: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse().ok().map(std::time::Duration::from_millis)
+    })
+}
 
 /// One more reference for each job given to [`compile_later`] and not done yet.
 static OPEN: std::sync::LazyLock<std::sync::Arc<()>> = std::sync::LazyLock::new(Default::default);
@@ -923,7 +942,9 @@ pub fn compiles_open() -> usize {
 /// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
 /// per core at the default priority took every core from the title's threads while a cold world
 /// came into view, and the frame stopped until the backlog was gone (#605).
-fn compile_later(job: Job) {
+/// With [`graphics_budget`] the pool may be full of pipelines nobody waits for, so one thread more
+/// takes only those that a frame does wait for (`awaited`).
+fn compile_later(job: Job, awaited: bool) {
     let open = OPEN.clone();
     let job: Job = Box::new(move || {
         let _open = open;
@@ -932,13 +953,14 @@ fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for _ in 0..baremetal_platform::thread::pool_size(cores) {
-            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+        let pool = baremetal_platform::thread::pool_size(cores);
+        for n in 0..pool + usize::from(graphics_budget().is_some()) {
+            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(move || {
                 baremetal_platform::thread::lower_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
-                        match jobs.pop() {
+                        match next_job(&mut jobs, n < pool) {
                             Some(job) => break job,
                             None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -949,8 +971,8 @@ fn compile_later(job: Job) {
             });
         }
     });
-    JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
-    JOBS.1.notify_one();
+    JOBS.0.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!awaited)].push(job);
+    JOBS.1.notify_all(); // the one thread woken could be the one that does not take it
 }
 
 /// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
@@ -1085,10 +1107,14 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             let (tx, rx) = std::sync::mpsc::channel();
             let done = std::sync::Arc::new(CompileDone::default());
             let finish = Finish(done.clone());
-            compile_later(Box::new(move || {
-                let _finish = finish;
-                let _ = tx.send(crate::archive::Sendable(job()));
-            }));
+            let awaited = graphics_budget().is_none_or(|budget| wait > budget);
+            compile_later(
+                Box::new(move || {
+                    let _finish = finish;
+                    let _ = tx.send(crate::archive::Sendable(job()));
+                }),
+                awaited,
+            );
             if capture_render_wait(wait, &done) {
                 compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
@@ -1203,14 +1229,16 @@ impl Compiler {
     }
 }
 
-/// Makes compute pipelines on the calling thread, for the archive alone (`BAREMETAL_COMPUTE_AHEAD`).
-pub struct Ahead(Compiler);
+/// Makes compute pipelines on the calling thread, for the archive and the frame that will ask for
+/// them (`BAREMETAL_COMPUTE_AHEAD`): one read from the archive only then holds it for 20 ms and more.
+pub struct Ahead(Compiler, MadeAhead);
 
 impl Ahead {
     /// Whether the pipeline had to be compiled (`false`: the archive had it).
     pub fn make(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<bool, String> {
         let before = crate::archive::COMPILES.get();
-        objc2::rc::autoreleasepool(|_| self.0.compute(dxil, layout).map(drop))?;
+        let state = objc2::rc::autoreleasepool(|_| self.0.compute(dxil, layout))?;
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(compile_key(dxil, layout), crate::archive::Sendable(state));
         Ok(crate::archive::COMPILES.get() != before)
     }
 }
@@ -1567,10 +1595,17 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, compute_offlock(), || {
-            let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref()))
-        })?;
+        let key = compile_key(dxil, layout);
+        let ahead = self.made_ahead.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let made = if let Some(state) = ahead {
+            crate::frame_time::count(crate::frame_time::Metric::ComputeAhead, 1);
+            Some(Ok(state.0))
+        } else {
+            within(&self.compiling, key, wait, compute_offlock(), || {
+                let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
+                Ok(move || compiler.compute(&dxil, layout.as_ref()))
+            })?
+        };
         made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 
@@ -1745,7 +1780,7 @@ mod tests {
                 std::thread::current().name().map(str::to_owned),
                 baremetal_platform::thread::current_qos(),
             ));
-        }));
+        }), true);
         let (name, qos) = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a compile thread ran the job");
@@ -2008,6 +2043,18 @@ mod tests {
         let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
         assert!(m.create_compute_pipeline_within(other, None, std::time::Duration::MAX).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
+        // One made ahead is there at once, one time.
+        m.ahead().unwrap().make(AFFINE, None).unwrap();
+        assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_some());
+        assert!(m.made_ahead.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_a_frame_waits_for_goes_before_those_of_draws_left_out() {
+        let mut jobs = [vec![1, 2], vec![3, 4]];
+        assert_eq!(next_job(&mut jobs, false), Some(2));
+        assert_eq!([next_job(&mut jobs, true), next_job(&mut jobs, false)], [Some(1), None]);
+        assert_eq!(next_job(&mut jobs, true), Some(4));
     }
 
     /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new

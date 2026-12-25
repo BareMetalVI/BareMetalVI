@@ -18,9 +18,9 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_SYNC_NAMED_THREADS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
 `BAREMETAL_SUBMIT_LEAD`, `BAREMETAL_HELD_ARRIVE`,
-`BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`, `BAREMETAL_TYPED_ONCE`,
+`BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`, `BAREMETAL_TYPED_ONCE`, `BAREMETAL_KEEP_TYPED_VIEWS`,
 `BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
-`BAREMETAL_CHECK_EARLY`, `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`, `BAREMETAL_QUEUE_FENCE`,
+`BAREMETAL_CHECK_EARLY`, `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`, `BAREMETAL_QUEUE_FENCE`, `BAREMETAL_LIGHT_LAYERS`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
 `BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, and `BAREMETAL_TITLE_ASYNC`. Started helpers wait idle while off.
 `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
@@ -58,7 +58,8 @@ is what `submit` gives in a run without a window, but not in the app in front.
 
 `BAREMETAL_TITLE_ASYNC` must be `0` at launch: in a schedule `1` is the title's own async compute and `0`
 none. The three or four frames on their way when a phase begins are still of the old kind; `title async compute`
-in the log marks the change, which costs one frame the overlap of the title's two threads.
+in the log marks the change, which costs one frame the overlap of the title's two threads. It comes only in
+play: a loading screen keeps the byte it began with.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

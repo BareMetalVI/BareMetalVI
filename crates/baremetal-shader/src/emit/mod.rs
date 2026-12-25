@@ -684,6 +684,11 @@ pub struct Options {
     /// each corner's attributes and console vertex ID `3 * instance + corner`, and the console
     /// instance ID reads 0.
     pub rect_list: bool,
+    /// `(step, first)`: a described vertex program also writes `first + step * instance` to
+    /// `SV_RenderTargetArrayIndex`, so that a host pass with enough layers draws no instance over
+    /// another, nor over those of `step - 1` other draws. The instance counts from 0 in every
+    /// draw. Refused for a program that writes a layer itself.
+    pub instance_layers: Option<(u32, u32)>,
     /// A guessed graphics vertex shader that must also write these parameters (bit n: `TEXCOORD`
     /// n, undefined values) because its pixel shader reads them.
     pub extra_params: u32,
@@ -747,6 +752,7 @@ impl Default for Options {
             zero_copy_memory: false,
             native_f16: false,
             rect_list: false,
+            instance_layers: None,
             extra_params: 0,
             copy_params: [0; 32],
             thread_counts: false,

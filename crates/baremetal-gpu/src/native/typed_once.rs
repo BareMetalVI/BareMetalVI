@@ -56,6 +56,9 @@ pub(in crate::native) struct TypedOnce<D> {
     found: RefCell<Vec<(u64, usize)>>,
     lost: Cell<u64>,
     named: Cell<Option<Instant>>,
+    /// `BAREMETAL_KEEP_TYPED_VIEWS`, and the entries of this submission that it keeps, or would.
+    keep_views: bool,
+    views: RefCell<Vec<(u64, usize)>>,
 }
 
 impl<D> TypedOnce<D> {
@@ -75,7 +78,20 @@ impl<D> TypedOnce<D> {
             found: RefCell::default(),
             lost: Cell::new(0),
             named: Cell::new(None),
+            keep_views: baremetal_core::switches::KEEP_TYPED_VIEWS.on(),
+            views: RefCell::default(),
         }
+    }
+
+    fn keeps_views(&self) -> bool {
+        super::super::super::ab::Switch::KeepTypedViews.enabled(self.keep_views)
+    }
+
+    /// Notes that entry `index` of the heap at `start` shows a typed view that is written again, for
+    /// [`NativeHost::keep_typed_views`]. Whether it stays typed.
+    pub(in crate::native) fn keeps_view(&self, start: u64, index: usize) -> bool {
+        self.views.borrow_mut().push((start, index));
+        self.keeps_views()
     }
 
     pub(in crate::native) fn verifies(&self) -> bool {
@@ -309,15 +325,66 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Names the programs that read the slots [`Self::keep_texels`] has found, once a second at most.
+    /// Once all commands of a submission are prepared: counts the typed views that were written again under them, and makes
+    /// the texel buffers of those that had none at hand.
+    pub(in crate::native) fn keep_typed_views(&self) {
+        let once = &self.typed_once;
+        let mut views = once.views.take();
+        if views.is_empty() {
+            return;
+        }
+        views.sort_unstable();
+        views.dedup();
+        let gathered = self.slots.on.get().then(|| self.slots.wanted.borrow());
+        let heaps = self.heaps.borrow().clone();
+        for heap in &heaps {
+            let read = gathered.as_ref().and_then(|gathered| {
+                let of_heap = |wanted: &&(_, Wanted)| wanted.0 == Rc::as_ptr(heap).cast();
+                gathered.iter().find(of_heap).map(|wanted| &wanted.1.typed)
+            });
+            let from = views.partition_point(|view| view.0 < heap.start);
+            for &(_, index) in views[from..].iter().take_while(|view| view.0 == heap.start) {
+                let plain = || heap.typed_pending.borrow().contains(index);
+                if plain() && once.keeps_views() {
+                    let first = Binding {
+                        typed_buffers: true,
+                        typed_buf_masks: Some(std::array::from_fn(|slot| u64::from(slot == 0))),
+                        ..Binding::default()
+                    };
+                    let table = [Some(Root::Table(heap.clone(), index))];
+                    self.materialize_typed_buffers(&table, Some(&first), None);
+                }
+                let reads = |typed: &Vec<u64>| {
+                    typed
+                        .get(index / 64)
+                        .is_some_and(|bits| bits >> (index % 64) & 1 != 0)
+                };
+                if read.is_some_and(|typed| !reads(typed)) {
+                    frame_time::count(Metric::TypedViewPast, 1);
+                    continue;
+                }
+                once.found.borrow_mut().push((heap.start, index));
+                if plain() {
+                    once.lost.set(once.lost.get() + 1);
+                    frame_time::count(Metric::TypedViewLost, 1);
+                } else {
+                    frame_time::count(Metric::TypedViewKept, 1);
+                }
+            }
+        }
+    }
+
+    /// Names the programs that read the slots [`Self::keep_texels`] and [`Self::keep_typed_views`] have found, once a second at
+    /// most.
     pub(in crate::native) fn name_typed_readers(&self, lists: &[&NativeList<B>]) {
         let once = &self.typed_once;
-        let found = once.found.take();
+        let mut found = once.found.take();
         let lately = |at: Instant| at.elapsed().as_secs() == 0;
         if found.is_empty() || !frame_time::enabled() || once.named.get().is_some_and(lately) {
             return;
         }
         once.named.set(Some(Instant::now()));
+        found.sort_unstable();
         let mut programs = std::collections::BTreeMap::new();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (kind, root, binding) = match cmd {
@@ -333,12 +400,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 };
                 let span = Self::table_span(heap, slot, *first, Some(binding));
-                let reads = |&&(start, index): &&(u64, usize)| {
-                    start == heap.start
-                        && span.contains(&index)
-                        && typed.table(slot, *first).wants(index)
-                };
-                let slots = found.iter().filter(reads).count();
+                let from = found.partition_point(|&at| at < (heap.start, span.start));
+                let slots = found[from..]
+                    .iter()
+                    .take_while(|&&at| at < (heap.start, span.end))
+                    .filter(|at| typed.table(slot, *first).wants(at.1))
+                    .count();
                 if slots != 0 {
                     let pixel = binding.ps.as_ref().map(|ps| ps.name.clone());
                     *programs
@@ -511,9 +578,9 @@ mod tests {
     use super::super::super::direct_vsharp::tests::{
         Texel, Texels, cbv_vsharp, struct_vsharp, write_guest_slot,
     };
-    use super::super::tests::{World, pool, random};
+    use super::super::tests::{World, pool, random, typed_view};
     use super::*;
-    use crate::descriptor::DIRECT_GUEST_UAV_INDEX;
+    use crate::descriptor::{DIRECT_GUEST_UAV_INDEX, View};
     use crate::native::memory::PoolObserver;
     use PrepMode::{Off, On, Verify};
     use baremetal_backend::backend::ComputeBackend;
@@ -641,6 +708,9 @@ mod tests {
             for index in 0..8 {
                 write_guest_slot(&mut world.records[index], u32::MAX, 1, view(index as u64));
             }
+            // And one with a record of its own.
+            world.record(8, &typed_view(0x7000_8000, 64));
+            world.host.typed_once.keep_views = mode != Off;
             let (memory, done) = (world.host.memory.clone(), AtomicBool::new(false));
             let mut plain = 0;
             std::thread::scope(|scope| {
@@ -657,9 +727,9 @@ mod tests {
                     if n >= 500 && (mode != Off || plain != 0) {
                         break;
                     }
-                    let mark = submit(&world, &[(0, 8, Some(0xff)), (0, 8, None)]);
+                    let mark = submit(&world, &[(0, 9, Some(0x1ff)), (0, 9, None)]);
                     finish(&world, mark);
-                    plain += (0..8)
+                    plain += (0..9)
                         .filter(|&index| texture_at(&world, index) == 0)
                         .count() as u64;
                 }
@@ -670,6 +740,76 @@ mod tests {
             assert_eq!(plain != 0, mode == Off, "{mode:?}: {plain} were lost");
             assert_eq!(once.differs.get(), 0);
         }
+    }
+
+    /// The first command reads or writes slot 5 as a typed buffer. The second has its table below, of which 16 entries are read, and
+    /// a page mapped between the two has it read them again: the sea of a frame went missing so.
+    #[test]
+    fn a_typed_view_stays_one_under_an_earlier_command_when_a_page_is_mapped() {
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut desc = [0; 16];
+        (desc[0], desc[1], desc[4], desc[10]) = (2, 1, 64, 0x7000_0000);
+        for view in [
+            typed_view(0x7000_0000, 64),
+            View::Placed(true, resource, desc),
+        ] {
+            // Elsewhere; the same and another page under the view.
+            for (at, id) in [(0x7003_0000, 2), (0x7000_0000, 1), (0x7000_0000, 2)] {
+                for (keeps, light) in [(true, true), (true, false), (false, true)] {
+                    let mut world = World::new((On, light));
+                    world.host.typed_once.keep_views = keeps;
+                    world.record(5, &view);
+                    // The same bytes in an entry that no command reads as typed.
+                    world.record(6, &view);
+                    let list = world.list(&[(5, 1, Some(1)), (0, 1, None)]);
+                    let tables = world.host.clean_tables.begin(true);
+                    world.host.take_slots(&[&list]);
+                    for (n, (root, binding)) in world.host.table_commands(&[&list]).enumerate() {
+                        if n == 1 {
+                            world.host.memory.mapped(at, 0x1_0000, &pool(id), 0);
+                        }
+                        world.host.remirror_tables(root, binding);
+                        world.host.materialize_typed_buffers(root, binding, None);
+                        assert!(
+                            texture_at(&world, 5) != 0 || (n == 1 && !keeps),
+                            "{at:#x} {id}, {n}"
+                        );
+                    }
+                    world.host.keep_typed_views();
+                    drop(tables);
+                    assert_eq!(texture_at(&world, 5) != 0, keeps, "{at:#x} {id}");
+                    assert_eq!(world.host.typed_once.lost.get(), u64::from(!keeps));
+                    assert_eq!(world.host.typed_once.found.borrow().len(), 1);
+                    // A command that reads the bytes as they are finds the same ones in both.
+                    let [typed, plain] = [5, 6].map(|index| {
+                        world
+                            .host
+                            .backend
+                            .argument_words(&world.heap.heap, index)
+                            .unwrap()
+                    });
+                    assert_eq!([typed[0], 0, typed[2] & 0xffff_ffff], plain, "{at:#x} {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_view_stays_one_until_the_title_writes_another() {
+        let mut world = World::new((On, true));
+        world.host.typed_once.keep_views = true;
+        world.record(5, &typed_view(0x7000_0000, 64));
+        world.submit(&[(5, 1, Some(1))]);
+        world.host.memory.mapped(0x7003_0000, 0x1_0000, &pool(2), 0);
+        world.submit(&[(0, 1, None)]);
+        assert!(
+            texture_at(&world, 5) != 0,
+            "the GPU may still run the command that reads it as typed"
+        );
+        world.record(5, &typed_view(0x7000_4000, 64));
+        world.submit(&[(0, 1, None)]);
+        assert_eq!(texture_at(&world, 5), 0, "a new view");
     }
 
     #[test]

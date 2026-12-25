@@ -172,6 +172,16 @@ pub(in crate::native) struct GuestHeap {
 }
 
 impl GuestHeap {
+    /// Who writes entry `index`, for `BAREMETAL_TRACE_LATE_CAUSE`.
+    pub(super) fn written_by(&self, index: usize) -> &'static str {
+        match () {
+            () if self.promoted_bits.contains(index) => "texels",
+            () if self.guest_dirty.contains(index) => "gpu, now",
+            () if self.active.contains(index) => "gpu",
+            () => "cpu",
+        }
+    }
+
     #[inline]
     pub(super) fn mark_dirty(&mut self, index: usize) {
         if self.guest_dirty.set(index) {
@@ -831,6 +841,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.guest_mode == PrepMode::Off {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _time = Timer::new(Metric::TranslateGuests);
         let heaps = self.heaps.borrow().clone();
         let generation = self.memory.generation();
         for heap in heaps {

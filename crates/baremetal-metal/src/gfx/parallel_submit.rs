@@ -53,7 +53,7 @@ impl Metal {
     ) -> Result<(), String> {
         // Coordinator commits all dirty heap residency sets and attaches them to `cb` serially
         // before spawning subordinate render encoder workers.
-        for d in &rp.draws {
+        for d in rp.draws {
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
@@ -76,7 +76,7 @@ impl Metal {
             }
             encode_render_draws_slice(
                 &e,
-                &rp.draws,
+                rp.draws,
                 gates,
                 gated,
                 &self.default_depth,
@@ -135,7 +135,7 @@ impl Metal {
                 subs,
                 update_fences,
                 &slices,
-                &rp.draws,
+                rp.draws,
                 gates,
                 gated,
                 &self.default_depth,
@@ -180,7 +180,7 @@ impl Metal {
                     }
                 }
                 Pass::Render(rp) => {
-                    for d in &rp.draws {
+                    for d in rp.draws {
                         for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                             self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
                         }
@@ -1134,6 +1134,15 @@ pub(super) fn prepare_render_pass_desc(
     desc.setRenderTargetHeight(rt_size.1);
     if targetless {
         desc.setDefaultRasterSampleCount(targetless_samples(dev));
+        let layers = rp.draws.iter().map(|d| match d.call {
+            DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. } => {
+                (d.pipeline.raster.layer_step * instance_count) as usize
+            }
+            _ => 0,
+        });
+        if let Some(layers) = layers.max().filter(|&layers| layers > 1) {
+            desc.setRenderTargetArrayLength(layers);
+        }
     }
     for (i, c) in rp.color.iter().enumerate() {
         // SAFETY: colour attachment index below 8.
@@ -1245,7 +1254,7 @@ pub(super) fn clamp_clear_color(format: MTLPixelFormat, v: [f64; 4]) -> MTLClear
 pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
     let mut gates: Vec<Option<usize>> = Vec::with_capacity(rp.draws.len());
     let mut records = Vec::new();
-    for d in &rp.draws {
+    for d in rp.draws {
         let words = match d.call {
             DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
             DrawCall::Arrays { .. } | DrawCall::Rects => 4,
@@ -1337,7 +1346,7 @@ fn encode_render_worker(
     }
     encode_render_draws_slice(
         &e,
-        &rp.draws,
+        rp.draws,
         &gates,
         gated.as_ref().map(|(g, off)| (&**g, *off)),
         shared.default_depth,
@@ -1428,7 +1437,7 @@ mod clear_color_tests {
                 clear: Some([f64::INFINITY, 0.0, 0.0, 0.0]),
             }],
             depth: None,
-            draws: Vec::new(),
+            draws: &[],
             barrier_before: false,
         };
         let copy = BlitOp::CopyTextureToBuffer {

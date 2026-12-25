@@ -488,6 +488,8 @@ enum PreparedDeferredOp {
         realize: crate::descriptor::CreatedRealize,
         placed_key: usize,
         mirror: bool,
+        /// No entry shows the view, and a texture is made for those that do (`textures/shown.rs`).
+        unseen: bool,
     },
     Copied {
         handle: u64,
@@ -641,7 +643,8 @@ impl CoalesceScratch {
                         }
                         _ => 0,
                     };
-                    out.push(PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror });
+                    let unseen = !mirror && super::textures::shown::on();
+                    out.push(PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror, unseen });
                 }
                 DeferredOp::Copied { handle, record, in_heap } => {
                     if in_heap && !is_last(handle) {
@@ -767,6 +770,7 @@ fn apply_realize_fast(
     realize: crate::descriptor::CreatedRealize,
     placed_key: usize,
     placement: bool,
+    unseen: bool,
 ) {
     match realize {
         crate::descriptor::CreatedRealize::Nothing => {}
@@ -835,7 +839,11 @@ fn apply_realize_fast(
             {
                 let size = super::textures::covered::covers(&info, first);
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, first, true);
+                if unseen {
+                    t.placed_unseen(address, key, pool.id, info, first);
+                } else {
+                    t.placed_view(address, key, pool.id, info, first, true);
+                }
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
                     scratch.known_placed.insert(view, Some(size));
@@ -879,8 +887,8 @@ fn apply_prepared_deferred(
     };
     for op in prepared.drain(..) {
         match op {
-            PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror } => {
-                apply_realize_fast(t, scratch, realize, placed_key, true);
+            PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror, unseen } => {
+                apply_realize_fast(t, scratch, realize, placed_key, true, unseen);
                 if mirror
                     && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
                 {
@@ -906,7 +914,7 @@ fn apply_prepared_deferred(
                         continue;
                     }
                 }
-                apply_realize_fast(t, scratch, realize, placed_key, false);
+                apply_realize_fast(t, scratch, realize, placed_key, false, false);
                 if let Some((heap, index, readable)) = resolved {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
@@ -1955,6 +1963,7 @@ static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
+    super::textures::at_use::submitting();
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
@@ -2183,6 +2192,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     let mut prepared_submit = prepare_deferred_offlock();
     handoff.arm();
     with_title_draining_kind(Metric::HoldSubmit, &mut prepared_submit, |t| {
+        let asked = t.show_grown();
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
             if !unlocked {
@@ -2191,6 +2201,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 }
             }
         }
+        t.log_old_copies(lists);
         // Resolve list-local render targets and clears first so newly created targets are
         // realized before `gpu_written` marks them GPU-owned.
         let segments = {
@@ -2224,6 +2235,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         } else {
             t.submit(queue as usize, segments);
         }
+        t.count_late(asked);
         t.log_dispatches();
         t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
@@ -3064,6 +3076,8 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With it `old`, whose entry goes to another view at once, has no texture to cover.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3185,6 +3199,8 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With it `old`, whose entry goes to another view at once, has no texture to cover.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -5560,12 +5576,7 @@ fn make_host_pipe(
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
-            // Use the source mesh identity for the once-per-shader output-limit warning,
-            // regardless of the stream's stage order or which pixel shader it pairs with.
-            (Some(g), Ok(linked)) => {
-                let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
-            }
+            (Some(g), Ok(linked)) => linked_pipe(t, &linked, g, &mesh.hash),
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
                 Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -5644,13 +5655,24 @@ fn make_host_pipe(
             None => Pipe::Refused(why::NO_VERTEX),
         },
         Some(g) => match find("vertex") {
-            Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
+            Some(vs) => {
+                let made = t.render_pipe(vs, find("pixel"), &g, &name);
+                super::light_layers::pair(t, &stages, vs, find("pixel"), &g, &made);
+                made
+            }
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
                 Pipe::Refused(why::NO_VERTEX)
             }
         },
     }
+}
+
+/// The pipeline of a mesh program linked to its pixel program. `mesh`, the hash of its container, is
+/// the name for the once-per-shader output-limit warning, whichever pixel program it pairs with.
+pub(super) fn linked_pipe(t: &mut MetalTitle, linked: &crate::pipeline::Linked, g: &Graphics, mesh: &str) -> Pipe<Metal> {
+    let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
+    t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {mesh}"))
 }
 
 /// The shader path's counters: pipelines made and cached, refusals by reason.
@@ -5679,29 +5701,41 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
+    let prepared = in_rounds(shaders.iter().collect(), done, |t, open| t.prepare_compute_round(open));
+    with_title(|t| t.pair_second_forms(&shaders));
+    if super::shaders::second_bits() != 0 {
+        let programs = with_title(|t| t.host.second_forms.borrow().len());
+        tracing::info!(programs, bits = super::shaders::second_bits(), "compute programs in two forms (BAREMETAL_SHADER_OPT_B)");
+    }
+    prepared
+}
+
+/// The rounds of [`prepare_compute`]: `round` gets what is open and returns what still is, how many
+/// it made and how many failed.
+pub(super) fn in_rounds<T>(
+    items: Vec<T>,
+    done: &std::sync::atomic::AtomicUsize,
+    mut round: impl FnMut(&mut MetalTitle, Vec<T>) -> (Vec<T>, usize, usize),
+) -> PreparedCompute {
     // A queued Metal compile owns a copy of its DXIL (#8), so only so many are open. The next one
     // starts as one ends: waiting for the slowest of each 64 (up to 39 s) left most threads idle.
     const OPEN: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut made, mut failed) = (0, 0);
-    let mut waiting = shaders.iter();
+    let total = items.len();
+    let mut waiting = items.into_iter();
     let mut open = Vec::new();
     loop {
         open.extend(waiting.by_ref().take(OPEN - open.len()));
-        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut open))) else { break };
+        let Some((still, m, f)) = with_title(|t| round(t, std::mem::take(&mut open))) else { break };
         (open, made, failed) = (still, made + m, failed + f);
-        done.store(shaders.len() - waiting.len() - open.len(), Ordering::Relaxed);
+        done.store(total - waiting.len() - open.len(), Ordering::Relaxed);
         if !open.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         } else if waiting.len() == 0 {
             break;
         }
-    }
-    with_title(|t| t.pair_second_forms(&shaders));
-    if super::shaders::second_bits() != 0 {
-        let programs = with_title(|t| t.host.second_forms.borrow().len());
-        tracing::info!(programs, bits = super::shaders::second_bits(), "compute programs in two forms (BAREMETAL_SHADER_OPT_B)");
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();

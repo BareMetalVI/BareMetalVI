@@ -1355,9 +1355,9 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
     }
 }
 
-/// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
-/// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
-/// the rest); a depth view of a colour texture is not one of them.
+/// Whether a texture of `from` may be viewed as `to`: uncompressed colour formats of one texel
+/// size, or a block format and its sRGB or signed twin. Never wider than what Metal casts (it
+/// asserts on the rest); a depth or stencil view of a colour texture is not one of them.
 fn castable(from: Format, to: Format) -> bool {
     use Format::*;
     let twin = |f| match f {
@@ -1367,10 +1367,7 @@ fn castable(from: Format, to: Format) -> bool {
         Bc6hSigned => Bc6h,
         f => f,
     };
-    if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
-        return false;
-    }
-    if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
+    if from.block().0 == 1 { from.color_castable(to) } else { twin(from) == twin(to) }
 }
 
 fn tex_type(d: TexDim) -> MTLTextureType {
@@ -2908,6 +2905,7 @@ impl ResourceBackend for Metal {
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
         if format != source && !stencil && !castable(t.format, v.format) {
+            frame_time::count(Metric::ViewRefused, 1);
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
@@ -3869,7 +3867,8 @@ impl RenderPipeline {
 /// its draws run in. The title draws such passes with conservative rasterization (light volumes
 /// into a grid of screen tiles, 32 pixels a tile: a tile a volume touches anywhere takes the
 /// light), which Metal does not have. Four sample positions a pixel stand in for it: the pixel
-/// shader runs once for a pixel any of them covers.
+/// shader runs for a pixel any of them covers. As it writes memory it runs once for each that is
+/// covered (measured on an M5 Pro), which these shaders do not notice: they set bits and widen bounds.
 // shortcut: a primitive that crosses a pixel between all four sample positions is missed, where
 // conservative rasterization shades it; expand the primitives in a geometry step if a title's
 // lights are seen to drop out at the edges of their volumes.
@@ -4436,6 +4435,10 @@ impl crate::metal::Compiler {
         }
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
+        }
+        if d.raster.layer_step > 0 {
+            // SAFETY: a class Metal knows; layered pipelines are drawn with triangles only.
+            unsafe { pd.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
         }
         let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
@@ -6293,7 +6296,7 @@ impl Metal {
             &RenderPass {
                 color: vec![ColorTarget { texture: scratch, clear: Some(color) }],
                 depth: None,
-                draws: vec![],
+                draws: &[],
                 barrier_before: true,
             },
             None,
@@ -6444,11 +6447,11 @@ impl Metal {
         };
         // SAFETY: a reader comes with draws that stay as they are while it has clones.
         if !unsafe {
-            self.hand_over_draws(cb, &rp.draws, reader, &mut gates, &gated, rt_size, targetless, set_on_queue, &mut on_heaps)
+            self.hand_over_draws(cb, rp.draws, reader, &mut gates, &gated, rt_size, targetless, set_on_queue, &mut on_heaps)
         } {
             encode_render_draws_slice(
                 &e,
-                &rp.draws,
+                rp.draws,
                 &gates,
                 gated_ref,
                 &self.default_depth,
@@ -6468,7 +6471,7 @@ impl Metal {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
             let names = self.pipe_names.borrow();
             let mut seen: Vec<(usize, usize)> = Vec::new();
-            for d in &rp.draws {
+            for d in rp.draws {
                 let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
                 match seen.iter_mut().find(|(p, _)| *p == k) {
                     Some((_, n)) => *n += 1,
@@ -6597,16 +6600,16 @@ fn bind_root_render_into(
     d: &Draw<'_, Metal>,
     sent: &mut SentRender,
 ) {
-    let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
+    let (root, heaps, pipeline) = (d.root, &d.heaps, d.pipeline);
     let mesh = pipeline.mesh.as_ref();
-    let fragment = d.fragment_root.as_ref().unwrap_or(root);
-    let object = d.object_root.as_ref().unwrap_or(root);
+    let fragment = d.fragment_root.unwrap_or(root);
+    let object = d.object_root.unwrap_or(root);
     let (vs, ps, os) = (
         pipeline.vs_static.as_ref(),
         pipeline.ps_static.as_ref(),
         pipeline.object_static.as_ref(),
     );
-    StaticSamplers::with_args(vs, &root.0, |root| {
+    StaticSamplers::with_args(vs, root, |root| {
         if !root.is_empty() && sent.held.args_changed(usize::from(mesh.is_some()), root) {
             let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
             // SAFETY: setBytes copies the bytes before returning.
@@ -6620,7 +6623,7 @@ fn bind_root_render_into(
         }
     });
     if mesh.is_some_and(|m| m.object) {
-        StaticSamplers::with_args(os, &object.0, |object| {
+        StaticSamplers::with_args(os, object, |object| {
             if !object.is_empty() && sent.held.args_changed(2, object) {
                 // SAFETY: setBytes copies the bytes before returning.
                 unsafe {
@@ -6633,7 +6636,7 @@ fn bind_root_render_into(
             }
         });
     }
-    StaticSamplers::with_args(ps, &fragment.0, |fragment| {
+    StaticSamplers::with_args(ps, fragment, |fragment| {
         if !fragment.is_empty() && sent.held.args_changed(3, fragment) {
             let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
             // SAFETY: setBytes copies the bytes before returning.
@@ -6897,7 +6900,7 @@ pub(crate) fn encode_render_draws_slice(
             }
             continue;
         }
-        for &(slot, b, title) in &d.vertex_buffers {
+        for &(slot, b, title) in d.vertex_buffers {
             let off = title as usize - b.base as usize;
             if sent.vertex_changed(slot, (Retained::as_ptr(&b.buf) as *const u8 as usize, off)) {
                 // SAFETY: the buffer is live and `off` is inside it.
@@ -7641,13 +7644,13 @@ mod render_target_tests {
                 pipeline: &green,
                 topology: Topology::Triangles,
                 state: DrawState::default(),
-                root: RootArgs::default(),
+                root: &[],
                 fragment_root: None,
                 object_root: None,
                 heaps: Heaps::default(),
                 heap_access: Default::default(),
-                resources: vec![],
-                vertex_buffers: vec![],
+                resources: &[],
+                vertex_buffers: &[],
                 index_buffer: None,
                 call: DrawCall::Arrays { vertex_count: 0, instance_count: 0, first_vertex: 0, first_instance: 0 },
                 indirect: Some((&buf, at)),
@@ -7658,8 +7661,8 @@ mod render_target_tests {
                 // SAFETY: inside the buffer.
                 Pass::Blit(vec![BlitOp::Fill { dst: (&buf, unsafe { at.add(64) }), len: 64, value: 7 }]),
                 Pass::Compute(&dispatches),
-                render(Some([0.0; 4]), vec![]),
-                render(None, vec![draw]),
+                render(Some([0.0; 4]), &[]),
+                render(None, std::slice::from_ref(&draw)),
                 Pass::ClearColorRects { target: &target, color: [1.0, 0.0, 0.0, 1.0], rects: &rects },
             ];
             let (queue, fence) = (m.create_queue().unwrap(), m.create_fence(0).unwrap());
@@ -7753,30 +7756,31 @@ mod render_target_tests {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
+        let draws: Vec<_> = draws.iter().map(|&(pipeline, state)| Draw {
+            pipeline,
+            topology: Topology::Triangles,
+            state,
+            root: &[],
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: Default::default(),
+            resources: &[],
+            vertex_buffers: &[],
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }).collect();
         let passes = [Pass::Render(RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
-            draws: draws.iter().map(|&(pipeline, state)| Draw {
-                pipeline,
-                topology: Topology::Triangles,
-                state,
-                root: RootArgs::default(),
-                fragment_root: None,
-                object_root: None,
-                heaps: Heaps::default(),
-                heap_access: Default::default(),
-                resources: vec![],
-                vertex_buffers: vec![],
-                index_buffer: None,
-                call: DrawCall::Arrays {
-                    vertex_count: 3,
-                    instance_count: 1,
-                    first_vertex: 0,
-                    first_instance: 0,
-                },
-                indirect: None,
-                count: None,
-            }).collect(),
+            draws: &draws,
             barrier_before: true,
         })];
         metal.submit_passes(&queue, &PassSubmission {
