@@ -165,6 +165,49 @@ impl Module {
         })
     }
 
+    /// Whether some loop has two ways out that bring one block different values, or that go to different
+    /// blocks. On an M5 Pro (macOS 27.2) a lane can come out as if by the other way (#745): of
+    /// `for i < n { if past(i) { v = 0; break } v = x } v = 1`, a lane that ended the loop had `x` after it,
+    /// not 1, unless it left on its first pass.
+    pub(crate) fn loop_ends_apart(&self) -> bool {
+        let plan = self.plan();
+        let next = |b: usize| successors(self.term(b)).iter().map(|&q| plan.to(q)).collect::<Vec<_>>();
+        let mut from = vec![Vec::new(); self.blocks.len()];
+        for &b in &plan.layout {
+            next(b).iter().for_each(|&q| from[q].push(b));
+        }
+        plan.layout.iter().any(|&head| {
+            let mut work: Vec<usize> =
+                from[head].iter().copied().filter(|&b| plan.pos[b] >= plan.pos[head]).collect();
+            let mut inside = vec![false; self.blocks.len()];
+            inside[head] = true;
+            let looped = !work.is_empty();
+            while let Some(b) = work.pop() {
+                if !std::mem::replace(&mut inside[b], true) {
+                    work.extend(&from[b]);
+                }
+            }
+            // Where each way out comes to, past blocks that do nothing, and what it brings there.
+            let mut ways = plan.layout.iter().filter(|&&b| looped && inside[b]).flat_map(|&b| {
+                next(b).into_iter().filter(|&q| !inside[q]).map(move |q| (b, q))
+            }).map(|(mut b, mut q)| loop {
+                let phis: Vec<u32> =
+                    self.blocks[q].phis.iter().copied().filter(|&i| plan.live[i as usize]).collect();
+                let idle = phis.is_empty() && !self.blocks[q].body.iter().any(|&i| plan.live[i as usize]);
+                if let (true, Some(Term::Br(on))) = (idle, self.term(q)) {
+                    (b, q) = (q, plan.to(on));
+                    continue;
+                }
+                let brings: Vec<V> = phis.iter().filter_map(|&i| {
+                    let Op::Phi(all) = &self.insts[i as usize].op else { return None };
+                    all.iter().find(|&&(_, p)| plan.edge(self, p, q) && plan.src(p) == b).map(|e| e.0)
+                }).collect();
+                break (q, brings);
+            });
+            ways.next().is_some_and(|first| ways.any(|way| way != first))
+        })
+    }
+
     /// The values every thread of a group has alike where the group is together, `met` the blocks
     /// it runs so: constants, the group's id, reads of read-only buffers and pure operations at such
     /// values, reads of one slot of the exchange array (written before a barrier, read after it and

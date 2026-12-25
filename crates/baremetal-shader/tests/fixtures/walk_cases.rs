@@ -119,8 +119,15 @@ pub const REFUSED: &[Case] = &[
 ];
 
 // What each lane would do by its own answer where its wave does one thing, each before `THEN_ACROSS`: miss
-// a scalar the wave has written since, go the other way at a test of the whole wave's.
+// a scalar the wave has written since, go the other way at a test of the whole wave's. And what Metal's
+// compiler gets wrong of a lane's own way (`Module::loop_ends_apart`).
 pub const REFUSED_BEFORE: &[Case] = &[
+    Case {
+        name: "a loop left two ways",
+        body: LEFT_TWO_WAYS,
+        sizes: SIZES,
+        looped: true,
+    },
     Case {
         name: "a scalar of an if",
         body: SCALAR_OF_AN_IF,
@@ -262,6 +269,36 @@ pub const LEAVING: &[u32] = &[
     0x7E12_0502, // v_readfirstlane_b32 s9, v2
     0x4A04_0409, // v_add_nc_u32 v2, s9, v2
     0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
+// A loop each lane leaves by one of two ways: at its own pass with 0, or after its own number of passes
+// with 1.
+pub const LEFT_TWO_WAYS: &[u32] = &[
+    0x7E04_0281, // v_mov_b32 v2, 1
+    0x360A_0087, // v_and_b32 v5, 7, v0
+    0xD548_0004,
+    0x020D_0700, // v_bfe_u32 v4, v0, 3, 3
+    0xBE92_047E, // s_mov_b64 s[18:19], exec
+    0x7DAA_0A80, // v_cmpx_ne_u32 0, v5
+    0xBF88_0011, // s_cbranch_execz done
+    0xBE8A_047E, // s_mov_b64 s[10:11], exec
+    0xBE8E_0380, // s_mov_b32 s14, 0
+    0xBF82_0001, // s_branch first
+    0x87FE_0A0C, // s_and_b64 exec, s[12:13], s[10:11]
+    0xBE8C_047E, // s_mov_b64 s[12:13], exec
+    0x4A04_000E, // v_add_nc_u32 v2, s14, v0
+    0x7DA4_080E, // v_cmpx_eq_u32 s14, v4
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x8A8A_7E0A, // s_andn2_b64 s[10:11], s[10:11], exec
+    0xBF84_0007, // s_cbranch_scc0 done
+    0x87FE_0A0C, // s_and_b64 exec, s[12:13], s[10:11]
+    0x810E_810E, // s_add_i32 s14, s14, 1
+    0xBE8C_047E, // s_mov_b64 s[12:13], exec
+    0x7DAC_0A0E, // v_cmpx_ge_u32 s14, v5
+    0x7E04_0281, // v_mov_b32 v2, 1
+    0x8A8A_7E0A, // s_andn2_b64 s[10:11], s[10:11], exec
+    0xBF85_FFF2, // s_cbranch_scc1 again
+    0xBEFE_0412, // s_mov_b64 exec, s[18:19]
 ];
 
 // In an `if`, a loop of three passes with a read across lanes and an `if` of its own in each.
