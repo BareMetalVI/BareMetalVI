@@ -150,7 +150,8 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
-            return Some(GuestClaim::Cpu);
+            // The view of a texture keeps the check of the buffer that was there, which can have been a texel buffer.
+            return Some(guest_state.claim_non_guest(index, VIEW_TAG, PrepMode::On));
         }
         if prev_stamp.is_some_and(|s| {
             s.direct_pool == Some(tail) && s.record == record && host.stamp_current(s, memory, resources)
@@ -1101,6 +1102,35 @@ pub(super) mod tests {
         assert!(heap.guest.borrow().claims(1) && heap.heap.slots[1] != [0; 3]);
         assert_eq!(heap.heap.slots[2], [0; 3]);
         assert_eq!(*heap.heap.released.borrow(), [0, 1], "neither keeps the texture");
+        crate::descriptor::forget(KEY);
+    }
+
+    /// The host's mark of a texel buffer goes with it: a slot that kept it would not get the same buffer again, nor lose the
+    /// texture when that is released.
+    #[test]
+    fn a_texture_over_a_texel_buffer_takes_its_mark() {
+        const KEY: usize = 0x51_0750_0000;
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        host.register_texture(KEY, &Rc::new(KEY));
+        let read = |typed_buffers| {
+            let roots = [Some(Root::Table(heap.clone(), 0))];
+            let binding = Binding { table_entries: vec![(0, 1)], typed_buffers, ..Binding::default() };
+            host.remirror_tables(&roots, Some(&binding));
+            host.materialize_typed_buffers(&roots, Some(&binding), None);
+            host.backend.argument_words(&heap.heap, 0).unwrap()
+        };
+        write_guest_slot(&mut records[0], u32::MAX, 1, struct_vsharp(0x7000_0400, 8, 16));
+        let (slot, buffer) = (records[0], [0x3000_0400, 1, 128]);
+        for _ in 0..2 {
+            records[0] = slot;
+            assert_eq!(read(true), buffer);
+            crate::descriptor::record(heap.start, crate::descriptor::View::Shader(KEY, None));
+            assert_eq!(records[0][3], slot[3], "the old check stays");
+            assert_ne!(read(false), buffer);
+        }
+        host.release_resource(KEY);
+        assert_eq!(heap.heap.slots[0], [0; 3]);
         crate::descriptor::forget(KEY);
     }
 
