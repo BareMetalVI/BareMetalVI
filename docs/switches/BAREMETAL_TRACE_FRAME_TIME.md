@@ -13,7 +13,8 @@ Off.
 - `2`: the frame line plus the GPU idle split below.
 - `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
   comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
-  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws`, the GPU
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws`, the counts
+  of passes, the GPU
   wait counts and `pipe_offlock` (how long the title's threads, summed, spent on pipelines used for
   the first time: translating and linking their shaders and waiting for the compile, without the
   translation of compute shaders; `pipe_offlocks` counts the steps) (`Metric::light`), and the GPU

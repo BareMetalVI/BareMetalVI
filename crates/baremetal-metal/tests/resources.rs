@@ -594,6 +594,7 @@ fn texture_over_zero_copy_memory() {
     let t = m
         .create_texture_over_memory(&a.buf, a.at(base), &d2(Format::Rgba8Unorm, 4, 4), pitch)
         .unwrap();
+    assert_eq!(m.texture_id(&t), None, "work on the buffer reaches the same texels");
     let g = Grid {
         m: &m,
         dxil: &fixture("sample2d"),

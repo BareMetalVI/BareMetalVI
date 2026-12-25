@@ -954,6 +954,8 @@ pub struct Binding {
     /// The mesh program runs as more than one pass (`MeshPipelineDesc::more`): this binding
     /// describes its first pass only.
     pub split_mesh: bool,
+    /// The planes of its targets the pipeline can change ([`super::host::fold_clears::writes`]).
+    pub writes: u16,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
     /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
@@ -1003,6 +1005,7 @@ impl Default for Binding {
             texture_indices: Vec::new(),
             ps_heap_access: None,
             split_mesh: false,
+            writes: 0,
             name: Rc::from(""),
             rect_strip: false,
             has_buffer_uav: false,
@@ -1342,6 +1345,7 @@ impl Binding {
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
+            writes: 0,
             name: "".into(),
             rect_strip: false,
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),

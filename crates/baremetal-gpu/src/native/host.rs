@@ -318,6 +318,8 @@ mod arena;
 mod held;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
+#[path = "fold_clears.rs"]
+pub(super) mod fold_clears;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "quick_run.rs"]
@@ -880,6 +882,18 @@ enum Group {
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+}
+
+impl Group {
+    /// Its first command, and the one past its last.
+    fn span(&self) -> (usize, usize) {
+        match *self {
+            #[cfg(target_os = "macos")]
+            Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) => (a, a + 1),
+            Group::Clear(a) => (a, a + 1),
+            Group::Compute(a, b) | Group::Blit(a, b) | Group::Render(a, b) => (a, b),
+        }
+    }
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -8135,18 +8149,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
+        let folds = self.fold_clears(&cmds, groups, &pre);
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
-            let first = match g {
-                #[cfg(target_os = "macos")]
-                Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) => *a,
-                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
-            };
+            let first = g.span().0;
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 copy_passes.push((passes.len(), first));
                 let mut ops = pass_slabs.take_blits::<B>();
                 ops.extend(copies.iter().flat_map(|(t, to_depth, _)| t.copy(*to_depth)));
                 passes.push(Pass::Blit(ops));
+            }
+            if folds.iter().any(|f| f.clear == first && !f.verify) {
+                continue;
             }
             passes.push(match g {
                 #[cfg(target_os = "macos")]
@@ -8424,6 +8438,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     })
                 }
             });
+            if let Some(Pass::Render(pass)) = passes.last_mut() {
+                fold_clears::apply(&folds, first, &cmds, pass);
+            }
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]

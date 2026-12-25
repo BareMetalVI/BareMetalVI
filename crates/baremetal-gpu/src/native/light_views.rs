@@ -146,14 +146,24 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         debug_assert!(self.light.borrow().bits.iter().all(|word| *word == 0));
         NotLight(())
     }
+
+    /// The entry of the backend's heap that owns the texture entry `index` shows: of a light entry, its view's.
+    pub(super) fn owner(&self, index: usize) -> usize {
+        let light = self.light.borrow();
+        if light.holds(index) { self.pin(light.of[index]).expect("made with one") } else { index }
+    }
+
+    /// The entry past those of the title and of the pools that owns what view `id` shows.
+    fn pin(&self, id: u32) -> Option<usize> {
+        let pin = self.count + addr::active_reserved() + id as usize;
+        (addr::fits(self.count) && pin + 1 < baremetal_shader::emit::NULL_BUFFER_VIEW as usize).then_some(pin)
+    }
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    /// The entry past those of the title and of the pools that owns what view `id` shows.
-    fn pin(heap: &NativeHeap<B>, id: u32) -> Option<usize> {
-        let pin = heap.count + addr::active_reserved() + id as usize;
-        (addr::fits(heap.count) && pin + 1 < baremetal_shader::emit::NULL_BUFFER_VIEW as usize).then_some(pin)
-    }
+    /// From here on this host reads slots in runs and makes light entries.
+    #[cfg(test)]
+    pub(in crate::native) fn make_light(&mut self) { self.slots = slot_runs::SlotRuns::new(PrepMode::On, true); }
 
     /// The light view of `record` for a slot that shaders read as a typed buffer or not. `None`: the mirror cache has none
     /// that is current, or it has more to an entry than a light one keeps.
@@ -191,7 +201,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if c.image.is_some() && !self.backend.is_whole_texture(entry) { return None; }
         let id = light.free.last().copied().unwrap_or(light.views.len() as u32);
-        let pin = Self::pin(heap, id)?;
+        let pin = heap.pin(id)?;
         if light.free.pop().is_none() { light.views.push(None); }
         self.backend.write_descriptor(&heap.heap, pin, entry);
         light.views[id as usize] = Some(LightView {
@@ -252,7 +262,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     fn settle_entry(&self, heap: &NativeHeap<B>, light: &mut LightViews, index: usize) {
         let Some(id) = light.end(index) else { return };
-        let (view, pin) = (light.view(id), Self::pin(heap, id).expect("made with one"));
+        let (view, pin) = (light.view(id), heap.pin(id).expect("made with one"));
         self.backend.write_descriptor(&heap.heap, index, &self.backend.capture_descriptor(&heap.heap, pin));
         heap.shows(index, view.image);
         let mut stamp = (*view.stamp).clone();
@@ -273,7 +283,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ids.get_mut().retain(|&i| i != id);
                 if ids.get().is_empty() { ids.remove(); }
             }
-            self.backend.release_entries(&heap.heap, &[Self::pin(heap, id).expect("made with one")]);
+            self.backend.release_entries(&heap.heap, &[heap.pin(id).expect("made with one")]);
             light.free.push(id);
         }
     }

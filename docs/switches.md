@@ -240,6 +240,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_REMIRROR_FAST` | enum | off | value | experimental | 1 reuses foreign descriptor clears and defers empty mirror setup; verify checks it against legacy (expires 2026-12-25) |
 | `BAREMETAL_COMPUTE_COMPILE_OFFLOCK` | bool | on | unless 0 | kill switch | 0: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs under the title and list locks again (#1) |
 | `BAREMETAL_RENDER_COMPILE_OFFLOCK` | bool | on | unless 0 | kill switch | 0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again |
+| [`BAREMETAL_RENDER_FOLD_CLEARS`](#baremetal_render_fold_clears) | enum | 0 | value | experimental | 1: a clear is done by the pass that draws next; verify writes a wrong value first (#526, expires 14 days after merge) |
 | `BAREMETAL_RESOURCE_REGISTRY` | enum | 1 | value | experimental | 1 checks live resources in a sharded registry instead of safe_read; verify compares (#1, expires 2026-12-17) |
 | `BAREMETAL_RTV_VIEWS` | bool | on | unless 0 | kill switch | 0: disables layered and same-family color attachment views (#528, expires 7 days after merge) |
 | `BAREMETAL_SAMPLER_REDUCTION` | bool | off | only 1 | experimental | 1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge) |
@@ -907,6 +908,43 @@ Set `BAREMETAL_PROVE_DESCRIPTOR_RELAYS=1` to extend the lockstep retry for missi
 The retry can carry a known empty wave mask through blocks that have one predecessor and jump unconditionally. It stops before a back edge, where the branch's SSA values can change. A stale dword can be replaced by zero only if the existing demanded-lanes proof finds that no lane reads its bits.
 
 The synthetic shader test checks a direct branch, a branch through a jump block, and a case where EXEC would read the missing bits.
+
+### BAREMETAL_RENDER_FOLD_CLEARS
+
+The next render pass that draws into a cleared target clears it as it loads it. Without the
+switch every clear is a render pass of its own, which stores the target for the next one to load.
+
+## Default
+
+`0`.
+
+## Values
+
+`1` folds a clear if all of this holds inside one submission:
+
+- It clears the whole view, not rectangles.
+- The next pass that attaches the texture attaches the very view the clear names, and all its
+  attachments have that view's size, sample count and number of layers.
+- Nothing in between can reach the texture: no other clear, no copy (nor one between a depth
+  texture and its colour twin), no draw or dispatch that names it or may read any texture.
+- No draw of that pass can read it. A draw that may read any texture passes if it writes every
+  plane the clear names: D3D12 lets a draw read no plane that it writes.
+
+`verify` finds the same clears, but each keeps its pass and writes a wrong value there: magenta,
+the other half of the depth range, the inverse stencil. The pass that draws next clears for real,
+so the picture shows whatever reads the target too early. A write in between that the check missed
+would be lost without such a sign, as with `1`; the same check finds reads and writes. `verify`
+counts no mismatches: to compare both ways the host would have to draw everything twice.
+
+`BAREMETAL_AB_SCHEDULE` switches it inside a run. It does nothing with
+`BAREMETAL_FENCE_ON_BARRIER=1`, where the pass of a clear can be the one that waits for the
+title's barrier.
+
+## Measured effect
+
+`clears_folded` on the `frame time:` line counts them, and `passes_render` falls by as many (with
+`verify` it stays). In three captured outdoor frames 30.7 of 65.7 clears a frame fold. What that
+saves in a run is not measured yet. Issue #526.
 
 ### BAREMETAL_SHADER_OPT
 

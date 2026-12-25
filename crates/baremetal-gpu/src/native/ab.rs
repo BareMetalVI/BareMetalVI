@@ -48,10 +48,11 @@ pub(super) enum Switch {
     CoveredNamed,
     RayQueries,
     TypedOnce,
+    FoldClears,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 35] = [
+    const ALL: [(Self, switches::Switch); 36] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -87,6 +88,7 @@ impl Switch {
         (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
         (Self::TypedOnce, switches::TYPED_ONCE),
+        (Self::FoldClears, switches::RENDER_FOLD_CLEARS),
     ];
 
     /// The switch whose full name is `name`.
@@ -483,10 +485,10 @@ mod tests {
             Some(true)
         );
         assert_eq!(Switch::EncodeThread.selected(schedule.overrides(b)), None);
-        let last = Schedule::parse("COMPUTE_BARRIER_AFTER=1;60s").unwrap();
+        let last = Schedule::parse("RENDER_FOLD_CLEARS=1;60s").unwrap();
         for (phase, on) in [(a, true), (b, false)] {
-            assert_eq!(Switch::BarrierAfter.selected(last.overrides(phase)), Some(on));
-            assert_eq!(Switch::ArgPlan.selected(last.overrides(phase)), None);
+            assert_eq!(Switch::FoldClears.selected(last.overrides(phase)), Some(on));
+            assert_eq!(Switch::BarrierAfter.selected(last.overrides(phase)), None);
         }
         for phase in [a, b, a2, b2] {
             for launch in [false, true] {
