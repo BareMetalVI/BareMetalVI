@@ -1,6 +1,6 @@
 //! Git `HEAD` tracking for `apps/baremetal/build.rs`: resolves both the worktree
 //! `gitdir` and shared `commondir` so Cargo reruns `build.rs` whenever a commit
-//! moves the checked-out branch ref, `packed-refs` updates, or `HEAD` changes (#29).
+//! moves the checked-out branch or `HEAD` changes (#29).
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,9 @@ fn push_unique_existing(out: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 /// Existing filesystem paths Cargo must watch so `BAREMETAL_GIT_COMMIT` stays
-/// current across commits, branch switches, packed refs, and linked worktrees.
+/// current across commits and branch switches. The worktree's own log gets a line with
+/// each of them. The branch's ref and `packed-refs` are watched only without a log: they
+/// also change with commits in other worktrees, and the main program was compiled again.
 pub fn watch_paths(start: &Path) -> Vec<PathBuf> {
     let Some((git_dir, common_dir)) = git_dirs(start) else {
         return Vec::new();
@@ -49,7 +51,11 @@ pub fn watch_paths(start: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let head_path = git_dir.join("HEAD");
     push_unique_existing(&mut out, head_path.clone());
-    push_unique_existing(&mut out, git_dir.join("logs/HEAD"));
+    let log = git_dir.join("logs/HEAD");
+    if log.exists() {
+        out.push(log);
+        return out;
+    }
     let Ok(head) = std::fs::read_to_string(&head_path) else {
         return out;
     };
