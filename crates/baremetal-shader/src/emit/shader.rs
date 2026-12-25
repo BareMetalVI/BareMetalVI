@@ -147,7 +147,7 @@ pub(crate) struct Shader {
     pub loose_legacy_mul: bool,
     /// The plain products, with a test for a NaN instead of the tests for a zero.
     pub tested_legacy_mul: bool,
-    /// Give a compute program range checks of its own when finishing (`bitcode/own_checks.rs`).
+    /// Give the program range checks of its own when finishing (`bitcode/own_checks.rs`).
     pub own_checks: bool,
     /// The heap indices of what lies at a fixed place in one of the title's tables: root parameter and entry.
     pub table_views: crate::structure::Map<V, (u8, u32)>,
@@ -695,9 +695,11 @@ impl Shader {
         } else if self.short_legacy_mul || self.loose_legacy_mul {
             self.m.shorten_legacy_mul(self.loose_legacy_mul);
         }
-        // Title memory needs the converter's checks: a page nothing is mapped at is an empty view.
-        if self.own_checks && self.memory.is_none() {
-            self.notes.own_checks = self.m.own_checks(&self.table_views);
+        // Of a draw's programs only those that read title memory have the converter's checks (a page
+        // nothing is mapped at is an empty view), of compute programs that do, all keep them.
+        let draw = self.mesh.is_some() || self.threads.is_none();
+        if self.own_checks && self.memory.is_some() == draw {
+            self.notes.own_checks = self.m.own_checks((!draw).then_some(&self.table_views));
             if self.notes.own_checks.is_some() { self.flags |= flags::RAW_BUFFERS; }
         }
         // The instruction graph is final. Adding metadata below can still retain globals.

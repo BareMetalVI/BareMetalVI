@@ -1,6 +1,6 @@
-//! Compute programs that check their buffer reads themselves (`BAREMETAL_SHADER_OPT` bit 8192, #745).
+//! Programs that check their buffer reads themselves (`BAREMETAL_SHADER_OPT` bits 8192 and 4096, #745).
 //!
-//! A program that writes a typed buffer goes through the converter with range checks: every read through
+//! A compute program that writes a typed buffer goes through the converter with range checks: every read through
 //! a raw or structured view of the heap first asks whether its first dword lies in the view, and reads
 //! nothing where it does not. The writes have no part in that, the texture unit checks them either way.
 //! [`Module::own_checks`] makes such a program right without the converter's checks:
@@ -11,6 +11,10 @@
 //! - Every other read asks what the converter asks, and gives 0 where the answer is no.
 //!
 //! Root views and user data are never checked, nor are they here.
+//!
+//! A vertex or mesh program that reads the title's memory has the converter's checks too: a page nothing is
+//! mapped at is an empty view. With bit 4096 every read of such a program asks, those at fixed offsets as
+//! well, so the host has nothing to look at before a draw.
 use super::*;
 use crate::emit::FixedReads;
 use crate::structure::Set;
@@ -56,11 +60,12 @@ impl Module {
     }
 
     /// The buffer views `written` makes, `None` for one of a root parameter. `None` where the converter
-    /// checks nothing (no typed buffer is written), or more than reads through raw and structured views.
+    /// checks nothing (a compute program that writes no typed buffer), or more than reads through raw and
+    /// structured views.
     fn checked_views(
         &self,
         written: &[u32],
-        entries: &Map<V, (u8, u32)>,
+        entries: Option<&Map<V, (u8, u32)>>,
     ) -> Option<HashMap<V, Option<View>>> {
         let (mut views, mut typed_write) = (HashMap::new(), false);
         for &i in written {
@@ -87,7 +92,9 @@ impl Module {
                     let view = heap.map(|index| {
                         // (`Shader::heap_handle` keeps the index in the heap.)
                         let entry = match self.inst_op(index) {
-                            Some(&Op::Select(_, _, index)) => entries.get(&index).copied(),
+                            Some(&Op::Select(_, _, index)) => {
+                                entries.and_then(|e| e.get(&index)).copied()
+                            }
                             _ => None,
                         };
                         View {
@@ -101,12 +108,16 @@ impl Module {
                 _ => {}
             }
         }
-        typed_write.then_some(views)
+        (typed_write || entries.is_none()).then_some(views)
     }
 
-    /// Bit 8192 (the notes above): the fixed reads the host answers for. `entries` are the heap
-    /// indices of what lies at a fixed place in a table. `None` for a program this has nothing to do in.
-    pub(crate) fn own_checks(&mut self, entries: &Map<V, (u8, u32)>) -> Option<Vec<FixedReads>> {
+    /// The notes above: the fixed reads the host answers for. `entries` are the heap indices of what lies
+    /// at a fixed place in a table, `None` for a program of a draw, which leaves the host no read to
+    /// answer for. `None` for a program this has nothing to do in.
+    pub(crate) fn own_checks(
+        &mut self,
+        entries: Option<&Map<V, (u8, u32)>>,
+    ) -> Option<Vec<FixedReads>> {
         let plan = self.plan();
         let written: Vec<u32> = plan
             .layout
@@ -315,7 +326,7 @@ mod tests {
     fn unchecked_reads_give_what_checked_ones_give() {
         let mut s = program(10);
         let mut today = s.m.test_program();
-        let need = s.m.own_checks(&s.table_views).unwrap();
+        let need = s.m.own_checks(Some(&s.table_views)).unwrap();
         // Dword 9 of the raw view and dword 4 * 3 + 1 of the structured one are the last read first.
         let want = [(0, 40), (1, 56)].map(|(entry, bytes)| FixedReads {
             slot: SLOT,
@@ -356,8 +367,75 @@ mod tests {
         for output in [11, 12, 2] {
             let mut s = program(output);
             let size = s.m.size();
-            assert_eq!(s.m.own_checks(&s.table_views), None, "kind {output}");
+            assert_eq!(s.m.own_checks(Some(&s.table_views)), None, "kind {output}");
             assert_eq!(s.m.size(), size);
+        }
+    }
+
+    /// A program of a draw checks all of its reads, so any of the views may be empty or end inside a
+    /// read, and a page of title memory may be missing. No read starts outside its view.
+    #[test]
+    fn a_program_of_a_draw_checks_every_read() {
+        let mut s = program(2);
+        // Beside the reads above, four dwords at a title address as the lowering reads them: in the view
+        // of the address's page, at its low half less the page's start. The lanes from 32 on ask for a
+        // page nothing is mapped at: the null view, from 0 on.
+        let (b, i32t, void, ret) = (s.entry, s.t.i32, s.t.void, s.t.res_ret);
+        let [page, null, low, start, zero, two, four, half] =
+            [7, 8, 0x9345_0000, 0x9344_FFF0, 0, 2, 4, 32].map(|k| s.m.i32(k));
+        let (undef, all) = (s.m.undef(i32t), s.m.i8(15));
+        let thread = "flattenedThreadIdInGroup.i32";
+        let lane = s.op(b, thread, Attr::ReadNone, i32t, 96, &[]);
+        let mapped = s.m.cmp(b, pred::IULT, lane, half);
+        let index = s.m.select(b, mapped, page, null);
+        let start = s.m.select(b, mapped, start, zero);
+        let at = s.m.bin(b, Bin::Shl, lane, two);
+        let at = s.m.bin(b, Bin::Add, at, low);
+        let at = s.m.bin(b, Bin::Sub, at, start);
+        let h = s.heap_handle(b, index, false, true, (11, 0));
+        let args = [h, at, undef, all, four];
+        let read = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &args);
+        for k in 0..4 {
+            let x = s.m.extract(b, read, k);
+            let x = s.m.cast(b, Cast::Bitcast, x, i32t);
+            let (name, column) = ("storeVertexOutput.i32", s.m.i8(k as u8));
+            let args = [zero, zero, column, x, lane];
+            s.op(b, name, Attr::NoUnwind, void, 171, &args);
+        }
+        let mut today = s.m.test_program();
+        assert_eq!(s.m.own_checks(None), Some(Vec::new()));
+        let mut own = s.m.test_program();
+        let input: Vec<u32> = (0..1000u32)
+            .map(|x| x.wrapping_mul(0x9E37_79B9) | 1)
+            .collect();
+        for bytes in 0..=160 {
+            // (An empty view shows the host's zeros, here past the input.)
+            let view = |start, bytes| (if bytes == 0 { 5000 } else { start }, bytes);
+            let views = vec![
+                (700, 4),
+                (710, 4),
+                view(40, bytes),
+                view(90, bytes + 7),
+                view(150, bytes),
+                view(460, bytes),
+                (0, 0),
+                view(600, bytes),
+                view(0, 0),
+            ];
+            (today.views, today.checked, own.views) = (views.clone(), true, views.clone());
+            let run = |p: &crate::emit::bitcode::TestProgram| p.run(THREADS, &input, false);
+            let (want, got) = (run(&today), run(&own));
+            assert_eq!(want.output, got.output, "{bytes} bytes");
+            assert_eq!(want.vertices, got.vertices, "{bytes} bytes");
+            let lies = |&at: &usize| {
+                let within = |&(start, bytes): &(usize, u32)| {
+                    at == start || (start..start + bytes as usize / 4).contains(&at)
+                };
+                views.iter().any(within)
+            };
+            assert!(got.reads.iter().all(lies), "{bytes} bytes");
+            today.checked = false;
+            assert_ne!(run(&today).output, want.output, "the checks count");
         }
     }
 }

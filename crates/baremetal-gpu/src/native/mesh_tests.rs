@@ -212,7 +212,66 @@ fn a_mesh_shader_reads_its_root_constants() {
     ]);
 }
 
-/// The same through a first-lane read of a value every lane holds. To be run with
+/// A mesh program that reads the title's memory draws the same with the converter's range checks and with
+/// its own (`BAREMETAL_SHADER_OPT` bit 4096), for which the host leaves the converter's out. Its four
+/// dwords lie in a mapped page, begin at the last one of such a page and go on where nothing is mapped, or
+/// lie there altogether.
+#[test]
+fn a_mesh_program_with_checks_of_its_own_draws_the_same() {
+    use super::addr_tests::{Fixture, VA_A, halves};
+    if super::ran_without_shader_opt("mesh_tests::a_mesh_program_with_checks_of_its_own_draws_the_same") { return; }
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
+    words.splice(at..at, [
+        0x7E1A_0280, // v_mov_b32 v13, 0
+        0xDC38_8000, 0x0E08_000D, // global_load_dwordx4 v[14:17], v13, s[8:9]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x0618_1F0E, // v_add_f32 v12, v14, v15
+        0x0618_1910, // v_add_f32 v12, v16, v12
+        0x0618_1911, // v_add_f32 v12, v17, v12
+        0x1004_050C, // v_mul_f32 v2, v12, v2
+        0x1006_070C, // v_mul_f32 v3, v12, v3
+    ]);
+    let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // (An address nothing in the metadata names, here s[8:9], is made two root constants in the first free slot.)
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    let c = baremetal_shader::emit::graphics::container(HwStage::Vs, &code, &meta).unwrap();
+    let forms = [0, 4096].map(|shader_opt| {
+        let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
+        baremetal_shader::emit::translate_with(&c, options).unwrap()
+    });
+    assert!(forms.iter().all(|ms| ms.memory && ms.stage == HwStage::Ms));
+    let ps = translate(HwStage::Ps, RED);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    const ALONE: u64 = 0x7100_0000;
+    f.show(&t, ALONE, 0x1_0000, 0x8_0000);
+    f.put(0x2_0100, &[0.25f32; 4]);
+    f.put(0x8_FFFC, &[1.0f32, -9.0, -9.0, -9.0]);
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    for (ms, checked) in forms.iter().zip([true, false]) {
+        let Pipe::Render(pso, binding) = t.render_pipe(ms, Some(&ps), &state, "mesh") else {
+            panic!("{:?}", t.shaders);
+        };
+        assert_eq!(binding.as_ref().unwrap().layout().unwrap().bounds_checked, checked);
+        for (address, want) in [
+            (VA_A + 0x100, [255, 128, 128, 255]),
+            (ALONE + 0xFFFC, [255, 128, 128, 255]),
+            (0x55_0000_0040, [0; 4]),
+        ] {
+            let (color, mut list) = list_into(&t, &pso, binding.clone());
+            list.set_graphics_root_constants(0, &halves(address));
+            list.dispatch_mesh(1, 1, 1).unwrap();
+            super::run(&t.host, &[&list]);
+            let got = pixels(&t, &color);
+            assert!(got.iter().all(|p| *p == want), "{address:x}, checked {checked}: {got:?}");
+        }
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// [`draw_scaled`] through a first-lane read of a value every lane holds. To be run with
 /// `BAREMETAL_SHADER_OPT` bit 67108864 too, which drops the read's exchange between the two host
 /// waves, and with bit 268435456 on top, which counts the group's one check and no lane that differs.
 #[test]

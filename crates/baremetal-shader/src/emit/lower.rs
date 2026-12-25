@@ -451,7 +451,11 @@ fn lower_program_with(
         lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
         lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
         lower.s.tested_legacy_mul = loose(shader_opt::TESTED_LEGACY_MUL);
-        lower.s.own_checks = parts.native.stage == HwStage::Cs && bit(shader_opt::OWN_CHECKS);
+        lower.s.own_checks = match parts.native.stage {
+            HwStage::Cs => bit(shader_opt::OWN_CHECKS),
+            HwStage::Ps => false,
+            _ => bit(shader_opt::OWN_DRAW_CHECKS),
+        };
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
