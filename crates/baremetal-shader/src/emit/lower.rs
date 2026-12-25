@@ -51,7 +51,7 @@ pub(in crate::emit) use shader_opt::lockstep_first;
 pub use shader_opt::check_same_lanes;
 mod native32;
 #[cfg(test)]
-pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
+pub(crate) use shader_opt::{BITS as SHADER_OPT_BITS, in_both_forms};
 
 type Why = &'static str;
 

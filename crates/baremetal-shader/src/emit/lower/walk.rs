@@ -1462,10 +1462,13 @@ fn a_program_past_the_limit_keeps_todays_form() {
         )
         .unwrap()
     };
+    // Whatever `BAREMETAL_SHADER_OPT` says.
+    shader_opt::BITS.set(Some(0));
     assert!(lower(33554432).walked);
     MOST.set(20);
     let refused = lower(33554432);
     MOST.set(STEPS);
     assert!(!refused.walked);
     assert_eq!(refused.dxil, lower(0).dxil);
+    shader_opt::BITS.set(None);
 }
