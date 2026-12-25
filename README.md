@@ -44,8 +44,8 @@ Known problems with the option on:
 
 - After driving into another district the light in the shade often turns nearly black and stays so. We have not found the cause yet.
 - Updating the ray tracing structure of a moving object in place can make the GPU hang. Most hangs pass in under half a second, some end the run. The option keeps these updates off, which costs 0.5 to 1.5 ms a frame. With them off we saw no hang in 26,700 frames in the world, about 20 minutes in 19 runs, but no run was longer than 4 minutes there.
-- Far trees are missing, and in a few starts some near plants too.
-- Until the shaders are made, the picture stops for seconds at times.
+- Far trees are missing, and in about 1 of 60 starts some near plants too.
+- At the first start the picture can stand still for some minutes after the world appears, while the shaders are made.
 - With Series S, which Automatic picks for base chips and below 32 GB, a man's shirt had wrong colours.
 - A rare crash at start-up (2 of 45 launches in one night). We have not found the cause yet.
 - All of it was tested on one Mac, an M5 Pro with 48 GB.
@@ -62,7 +62,7 @@ The percentages are our own estimates, not measurements. Last update: 25 Decembe
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
 | Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#102). Translating does not prove a shader is correct |
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame; pipeline builds can starve the frame |
-| Picture correctness in the world | `████████░░` | 80% | Far trees are missing, and after a few starts some near plants. The older faults (exploded geometry, missing bodies) did not show in our latest runs, but those cover only one house, one street and one drive |
+| Picture correctness in the world | `████████░░` | 80% | Far trees are missing, and in about 1 of 60 starts some near plants. The older faults (exploded geometry, missing bodies) did not show in our latest runs, but those cover only one house, one street and one drive |
 | Lighting | `████████░░` | 80% | Ray-traced light works indoors and outdoors. After driving into another district the shade often turns nearly black |
 | Stability in the world | `██████░░░░` | 60% | No GPU hang in about 20 minutes in the world with the option's settings, but no run was longer than 4 minutes there. Rare crashes remain, and 16 GB Macs run out of GPU memory |
 | Frame rate in the world | `███████░░░` | 75% | About 23 to 25 fps with hardware ray tracing on an M5 Pro; the goal is 30 fps. The GPU is the limit now. A plain start was at about 12 fps on 8 December (82.5 ms per frame in the house scene on an M5 Max with the reference command). See [Speed](#speed) below |
@@ -110,7 +110,7 @@ Measured on an M5 Max, native arm64, headless, with the reference command from s
 
 The work is planned in the roadmap issue, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023). The top of the list:
 
-1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles; character hair and missing bodies; objects textured in one run and black in the next. Far trees are missing, and in a few starts some near plants too.
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles; character hair and missing bodies; objects textured in one run and black in the next. Far trees are missing, and in about 1 of 60 starts some near plants too.
 2. **Frame rate** in the world (#86).
 3. **Light:** direct light indoors is partly dropped because its shaders are still refused (#102), and bounced light comes only with `--hardware-rays`. With that option the shade often turns nearly black after driving into another district.
 4. **Crashes, freezes and GPU time-outs** in the world. Updating the ray tracing structures of moving objects in place can make the GPU hang, so `--hardware-rays` keeps that off.
@@ -216,7 +216,7 @@ The script remembers the folder: next time `tools/macos/run-native.sh --hardware
 
 1. The build takes a few minutes.
 2. The title's code is translated: about 40 minutes, once. If you have run the command from step 3 before, that work is there already and is used again.
-3. Shaders are made while you play. Until they are there, the picture stops for seconds at times: 23 waits, 12.9 s together, in one of our drives. It gets better with every start. To make them all beforehand, play until you see the world, quit, and run `tools/macos/run-native.sh --hardware-rays --prepare`; that took 53 minutes and about 5 GB on a busy M5 Pro, and you can stop it and go on later.
+3. The shaders are made. At the first start the picture can stand still for some minutes after the world appears. Close other programs and leave it running; the next starts do not have this. Shorter stops still come in places where you have not been: 23 in one of our drives, 12.9 s together. To make the shaders beforehand, play until you see the world, quit, and run `tools/macos/run-native.sh --hardware-rays --prepare`; that took 53 minutes and about 5 GB on a busy M5 Pro, and you can stop it and go on later.
 
 **What to expect:** about 23 to 25 fps on an M5 Pro, measured without a window, at 1280x720 scaled up to 1080p. A smaller chip gives less. The problems we know are listed under [What we are working on now](#what-we-are-working-on-now).
 
