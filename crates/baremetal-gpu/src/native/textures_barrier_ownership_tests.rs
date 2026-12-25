@@ -621,6 +621,8 @@ fn pool_alias_refresh_checks_only_textures_over_changed_ranges() {
     use crate::native::memory::{POOL_RANGES_ASKED, PoolInfo, PoolObserver, PoolTable};
     use baremetal_formats::texture::{Desc, Swizzle};
 
+    // It asks once more for each texture made.
+    let _off = switch::force_off(switch::SHOWN_LEVELS);
     let pools = Arc::new(PoolTable::default());
     let layout = Layout::new(&Desc {
         dimension: Dimension::Tex2d,

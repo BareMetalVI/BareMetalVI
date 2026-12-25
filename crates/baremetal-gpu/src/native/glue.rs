@@ -3075,6 +3075,8 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With it `old`, whose entry goes to another view at once, has no texture to cover.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3196,6 +3198,8 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With it `old`, whose entry goes to another view at once, has no texture to cover.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
     if with_title(|_| ()).is_none() {
         return;
     }
