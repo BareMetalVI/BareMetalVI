@@ -201,6 +201,8 @@ impl DescriptorBackend for Recording {
         {
             return Some([address as u64, 1, u64::from(size) | (1 << 32)]);
         }
+        // An image, as `write_texture` notes one.
+        if size == u32::MAX { return Some([0, address as u64, 0]); }
         Some([address as u64, 0, u64::from(size)])
     }
 
