@@ -57,6 +57,8 @@ mod memory_trace;
 pub(super) mod names;
 #[cfg(target_os = "macos")]
 pub(super) mod under_way;
+#[cfg(target_os = "macos")]
+pub(super) mod at_use;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 512;
@@ -1459,6 +1461,9 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: FastMap<usize, u64>,
+    /// Small linear textures whose memory was written again, and their bytes (`at_use.rs`).
+    #[cfg(target_os = "macos")]
+    rewritten: Vec<(usize, usize)>,
 }
 
 impl Watch {
@@ -1474,6 +1479,8 @@ impl Watch {
         self.seen.remove(&key);
         self.partial.remove(&key);
         self.epoch.remove(&key);
+        #[cfg(target_os = "macos")]
+        self.rewritten.retain(|r| r.0 != key);
     }
 }
 
@@ -4987,6 +4994,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             match detiled {
                 Ok(()) => {
                     t.uploads += 1;
+                    #[cfg(target_os = "macos")]
+                    at_use::uploaded(key, t);
                     stats.detiles += 1;
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
@@ -5185,6 +5194,7 @@ fn apply_uploaded_metadata(
     match args.detiled {
         Ok(()) => {
             t.uploads += 1;
+            at_use::uploaded(key, t);
             stats.detiles += 1;
             if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                 t.uploaded_mips = if args.blank { 0 } else { t.uploaded_mips | args.detiled_mips };

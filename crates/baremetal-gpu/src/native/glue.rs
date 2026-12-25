@@ -1953,6 +1953,7 @@ static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
+    super::textures::at_use::submitting();
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
@@ -2189,6 +2190,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 }
             }
         }
+        t.log_old_copies(lists);
         // Resolve list-local render targets and clears first so newly created targets are
         // realized before `gpu_written` marks them GPU-owned.
         let segments = {
