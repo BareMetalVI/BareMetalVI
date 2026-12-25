@@ -421,7 +421,8 @@ mod tests {
     fn dispatches_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
         /// More records behind one barrier than a table that goes inline has.
         const MANY: usize = 150;
-        set_check_early(Some(true));
+        // With `verify` in the environment the loop would stay with the submitting thread.
+        set_check_early(Some(!crate::gfx::check_early::verifies()));
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let step = step(&metal);

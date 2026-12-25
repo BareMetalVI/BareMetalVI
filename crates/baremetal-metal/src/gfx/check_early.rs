@@ -601,7 +601,11 @@ mod tests {
                     );
                     assert_eq!(
                         compared,
-                        if live == 3 { (12, 0) } else { (0, 0) },
+                        if mode() == Mode::Verify {
+                            (12, 0)
+                        } else {
+                            (0, 0)
+                        },
                         "two records in each of six waves"
                     );
                 }
@@ -632,7 +636,14 @@ mod tests {
                         [count(1), count(2), count(3)],
                         "sets {sets}, mode {live}, encode {encode}"
                     );
-                    assert_eq!(compared, if live == 3 { (2, 0) } else { (0, 0) });
+                    assert_eq!(
+                        compared,
+                        if mode() == Mode::Verify {
+                            (2, 0)
+                        } else {
+                            (0, 0)
+                        }
+                    );
                 }
             }
         }
@@ -662,11 +673,9 @@ mod tests {
                 (counted[1], compared)
             };
             assert_eq!(run(1, Plain, 5), (5, (0, 0)), "off");
-            assert_eq!(
-                run(2, Plain, 7),
-                (5, (0, 0)),
-                "on: the copy made before the write"
-            );
+            // A launch with `verify` checks in a phase "on" too.
+            let on = if verifies() { (7, (1, 1)) } else { (5, (0, 0)) };
+            assert_eq!(run(2, Plain, 7), on, "on: the copy made before the write");
             assert_eq!(
                 run(2, Title, 8),
                 (8, (0, 0)),
