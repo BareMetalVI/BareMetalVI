@@ -28,11 +28,11 @@ prepare() {
   bin_dir="$root/$1/bin"
   cat > "$bin_dir/sysctl" <<'FIXTURE'
 #!/bin/bash
-if [[ "$*" == "-n hw.memsize" ]]; then
-  printf '%s\n' "${LAUNCH_TEST_RAM_BYTES:-34359738368}"
-else
-  exec /usr/sbin/sysctl "$@"
-fi
+case "$*" in
+  "-n hw.memsize") printf '%s\n' "${LAUNCH_TEST_RAM_BYTES:-34359738368}" ;;
+  "-n machdep.cpu.brand_string") printf '%s\n' "${LAUNCH_TEST_CHIP:-Apple M5 Pro}" ;;
+  *) exec /usr/sbin/sysctl "$@" ;;
+esac
 FIXTURE
   chmod +x "$bin_dir/sysctl"
   default="$repo/target"
@@ -744,6 +744,46 @@ test_lift_settings_key() {
   [[ "$a" == "$b" ]] || fail "0.2 and .2 got different lift folders"
 }
 
+# --hardware-rays sets its settings but none that the person set. Without it nothing is set.
+test_hardware_rays() {
+  local log line setting
+  lift_stub
+  fixture "$default"
+  printf '#!/bin/bash\nenv > "$RECORD"\n' > "$default/release/baremetal"
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 ]] || fail "plain launch failed"
+  mv "$RECORD" "$root/plain"
+
+  BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B= run_script run-native.sh --hardware-rays "$input"
+  [[ "$rc" == 0 ]] || fail "launch with --hardware-rays failed"
+  ! grep -q Warning "$root/output" || fail "warned on a Mac with 32 GB"
+  log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
+  line=$(sed -n 's/^# --hardware-rays: //p' "$repo/$log")
+  for setting in BAREMETAL_METAL_RT=1 BAREMETAL_METAL_RT_REFIT=0 BAREMETAL_METAL_TEXTURE_BUDGET_MB=8192 \
+    BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
+    [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
+  done
+  for setting in $line; do
+    grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting"
+    ! grep -q "^${setting%%=*}=" "$root/plain" || fail "a plain launch sets ${setting%%=*}"
+  done
+  grep -Fxq BAREMETAL_OUTPUT=1920x1080 "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" ||
+    fail "the lift was not made for the option's size"
+
+  LAUNCH_TEST_CHIP='Apple M10 Max' LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --hardware-rays "$input"
+  [[ "$rc" == 0 ]] || fail "refused an M10 with 24 GB"
+  contains 'with 24 GB of memory the Mac may swap'
+  grep -Fxq BAREMETAL_METAL_TEXTURE_BUDGET_MB=4096 "$RECORD" || fail "24 GB got the texture limit of 48 GB"
+
+  rm "$RECORD"
+  LAUNCH_TEST_CHIP='Apple M2 Ultra' run_script run-native.sh --hardware-rays "$input"
+  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started on an M2"
+  contains 'needs an M3 or newer with at least 24 GB of memory. This Mac: Apple M2 Ultra, 32 GB.'
+  LAUNCH_TEST_RAM_BYTES=19327352832 run_script run-native.sh --hardware-rays "$input"
+  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started with 18 GB"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
@@ -752,7 +792,7 @@ if [[ $# == 0 ]]; then
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
     launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
     lift_when_missing lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
-    lift_migration_interrupted lift_settings_key
+    lift_migration_interrupted lift_settings_key hardware_rays
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

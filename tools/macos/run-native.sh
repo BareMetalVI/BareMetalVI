@@ -1,7 +1,10 @@
 #!/bin/bash
 # Runs the game natively (arm64, on the lifted title) and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
+# Usage: tools/macos/run-native.sh [--hardware-rays] [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
+#   --hardware-rays       ray tracing on the graphics chip, with the settings tested together with it, at 1280x720
+#                         scaled up to 1080p. For an M3 or newer with 24 GB or more; tested only on an M5 Pro with
+#                         48 GB. A BAREMETAL_* variable you set yourself wins over the option's value.
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       override the saved console (Automatic lets the runtime choose)
@@ -20,6 +23,7 @@ fi
 
 initial_directory="$PWD"
 launch_args=("$@")
+hardware_rays=""
 headless=()
 seconds=0
 console=""
@@ -27,6 +31,7 @@ lifted=""
 relift=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --hardware-rays) hardware_rays=1; shift ;;
     --headless) headless=(--headless); shift ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
@@ -43,7 +48,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$lifted" == /* ]] || lifted="$initial_directory/$lifted"
       shift 2 ;;
     --relift) relift=1; shift ;;
-    -h|--help) sed -n 2,14p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,17p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -51,7 +56,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,14p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,17p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
 settings_dir=$(launcher_settings_dir)
@@ -94,6 +99,52 @@ if [[ "$console" == series-x && "${BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1
   if (( ram_bytes == 0 )); then
     forced_console="console=series-s (forced: physical memory unavailable)"
   fi
+fi
+if [[ -n "$hardware_rays" ]]; then
+  chip=$(sysctl -n machdep.cpu.brand_string 2>/dev/null) || chip="unknown chip"
+  # M1 and M2 trace Metal's structures in software, and the runtime does not check for it.
+  if ! [[ "$chip" =~ ^Apple\ M([0-9]+) && "${BASH_REMATCH[1]}" -ge 3 ]] || (( ram_bytes < 24 * 1073741824 )); then
+    echo "--hardware-rays needs an M3 or newer with at least 24 GB of memory. This Mac: $chip, ${ram_gb} GB. Run without the option." >&2
+    exit 2
+  fi
+  texture_budget=8192
+  # The program took 19 to 20.5 GB on Series X, on the only Mac tried (48 GB). Below 32 GB: half the limit, which is
+  # still what the tested scenes held.
+  if (( ram_bytes < 32 * 1073741824 )); then
+    texture_budget=4096
+    echo "Warning: with ${ram_gb} GB of memory the Mac may swap, and the picture may stutter. 32 GB or more is better for --hardware-rays." >&2
+  fi
+  # Tested together on an M5 Pro with 48 GB. docs/switches.md says what each one does.
+  settings=(
+    # The size, and the title's own upscaler. The lift bakes these in, so they are set before it is looked up.
+    BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6
+    # Rays. Metal's structures need the residency sets, which are on by themselves only from 48 GB.
+    BAREMETAL_METAL_RT=1 BAREMETAL_RAY_QUERIES=1 BAREMETAL_METAL_RESIDENCY_SETS=1
+    BAREMETAL_BVH_BUILDER=1 BAREMETAL_BVH_BRANCH=1 BAREMETAL_BVH_SKIP=1 BAREMETAL_HIT_SKIP=1
+    BAREMETAL_METAL_RT_TOP_REFIT=12
+    # The default, kept here on purpose: updating the objects' structures in place can make the GPU hang
+    # (0.1 to 0.3 s, once a real GPU hang error). The cause is not found yet.
+    BAREMETAL_METAL_RT_REFIT=0
+    # Textures. The first three belong together: they keep only the levels that are shown, under a limit.
+    BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$texture_budget
+    BAREMETAL_TEXTURE_AT_USE=1
+    # Shaders. SHADER_OPT_B needs COMPUTE_BARRIER_AFTER=1.
+    BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_SHADER_OPT=1201669120 BAREMETAL_SHADER_OPT_B=8192
+    BAREMETAL_GRAPHICS_BUDGET_MS=10 BAREMETAL_COMPUTE_AHEAD=5
+    # The GPU's order of work.
+    BAREMETAL_COMPUTE_BARRIER_AFTER=1 BAREMETAL_FAST_ORDER=1 BAREMETAL_VALUE_EVENTS=1 BAREMETAL_TITLE_ASYNC=0
+    BAREMETAL_LIGHT_LAYERS=1
+    # The CPU's work for a frame.
+    BAREMETAL_ENCODE_THREAD=1 BAREMETAL_ENCODE_DRAWS=1 BAREMETAL_FRAME_PACE_TARGET=24 BAREMETAL_TITLE_QOS=fixed
+    BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
+    BAREMETAL_SYNC_NAMED_THREADS=4
+  )
+  hardware_rays="--hardware-rays:"
+  for setting in "${settings[@]}"; do
+    name="${setting%%=*}"
+    [[ -n "${!name+x}" ]] || export "$setting"
+    hardware_rays+=" $name=${!name}"
+  done
 fi
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
@@ -153,6 +204,7 @@ fi
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   [[ -z "$forced_console" ]] || echo "# $forced_console"
+  [[ -z "$hardware_rays" ]] || echo "# $hardware_rays"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   echo "# arm64, lifted title in $lift"
   [[ -z "$lift_warning" ]] || echo "# warning: $lift_warning"
