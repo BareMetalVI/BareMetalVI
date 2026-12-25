@@ -500,6 +500,15 @@ metrics! {
     ValueEventsOwn => ("value_events_own", Count),
     ValueWaitsAhead => ("value_waits_ahead", Count),
     ValueAheadSaved => ("value_ahead_saved", Ms),
+    // Its `verify` (`native/textures/held_late.rs`): pieces of work looked at again once their value was there, the view
+    // slots read for them, slots of a table that had changed by then, names in constants that had, those of them whose
+    // texture was not in place, and pieces looked at too late to tell.
+    ValueLatePieces => ("value_late_pieces", Count),
+    ValueLateSlots => ("value_late_slots", Count),
+    ValueLateDiffers => ("value_late_differs", Count),
+    ValueLateNamed => ("value_late_named", Count),
+    ValueLateMissed => ("value_late_missed", Count),
+    ValueLateUnjudged => ("value_late_unjudged", Count),
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
@@ -576,6 +585,8 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
+                    | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
+                    | Self::ValueLateMissed | Self::ValueLateUnjudged
             )
     }
 }

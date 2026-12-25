@@ -580,7 +580,7 @@ super::switches! {
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
     VALUE_EVENTS: Enum = "0", Gpu, Experimental, Value,
-        "1: an event per queue for the memory values it writes; 2: also no limit on waits (#23, expires 14 days after merge)";
+        "1: an event a queue for memory values; 2: also no limit on waits; verify: 2, checked (#23, expires 14 days after merge)";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
