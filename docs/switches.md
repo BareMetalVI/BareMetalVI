@@ -1490,7 +1490,7 @@ A command buffer that goes to the GPU behind a value was encoded before the work
 - `value_late_named`: slots that only the later words name, or named ones whose view has changed. Most words are no index, so these alone say little. `value_late_missed`: those of them with a texture that the slot's entry did not show even then, if a program of the list may take a view at that word. The list read nothing there: a fault.
 - `value_late_unjudged`: command buffers whose values came before the first look, or with a difference found only once they had run, when the title may use their slots for something else.
 
-The first 16 differences are logged with both contents, and as many found only after the command buffer had run (`running=false`). For a name, `words` says where it stands: the buffer, the offset, the table entry and the program. If no program takes a view there it is a number like any other: logged with `read=false`, not a fault. Not seen: a write between the encoding and the first look, at the end of the same pump, and what the awaited work writes into the title's copy of a texture.
+The first 32 differences are logged with both contents, at most 3 of a command buffer, and as many found only after the command buffer had run (`running=false`). `by` names up to 4 programs that use the slot. For a name, `words` says where it stands: the buffer, the offset, the table entry and the program. If no program takes a view there it is a number like any other: logged with `read=false`, not a fault. Not seen: a write between the encoding and the first look, at the end of the same pump, and what the awaited work writes into the title's copy of a texture.
 
 ## Counters
 
