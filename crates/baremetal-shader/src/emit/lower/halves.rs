@@ -53,7 +53,7 @@
 //! LDS shared by one console wave gets barriers between accesses in console
 //! flow. The existing narrow-wave barrier analysis is retained elsewhere.
 
-use super::{Lower, Why};
+use super::{Lower, Why, shader_opt};
 use crate::emit::bitcode::{Attr, Bin, V, pred};
 use crate::emit::shader::flags;
 use crate::emit::wave::Op;
@@ -319,6 +319,7 @@ impl Lower<'_> {
     pub(super) fn mesh_first_lane(&mut self, x: V, on: V) -> V {
         let at = self.cur;
         let f = self.mesh_thread();
+        let start = self.s.m.exchange_start(at);
         let (lo, _) = self.host_ballot(at, on);
         let i32t = self.s.t.i32;
         // First set bit (-1 for none); the host wave's own lanes, 32 of them.
@@ -347,7 +348,32 @@ impl Lower<'_> {
         self.xchg_barrier(at);
         self.s.flags |= flags::WAVE_OPS;
         let lower_on = self.s.m.cmp(at, pred::NE, lf, z);
-        self.s.m.select(at, lower_on, lv, uv)
+        let first = self.s.m.select(at, lower_on, lv, uv);
+        if shader_opt::on(shader_opt::SAME_LANES) {
+            let check = shader_opt::check_same_lanes().then(|| self.check_first_lane(x, first, f));
+            self.s.m.wave_read(at, start, x, first, check);
+        }
+        first
+    }
+
+    /// `BAREMETAL_SHADER_OPT` bit 268435456: adds up the threads whose `x` is not the hand-over's
+    /// `first` (dword 0 of the lock words' buffer, which a mesh program has no other use for) and
+    /// the checks made, one a group (dword 1), by its first `thread`. The condition, which
+    /// `Module::drop_same_lane_reads` turns off where the lanes may differ, and the atomic.
+    fn check_first_lane(&mut self, x: V, first: V, thread: V) -> [V; 2] {
+        let c = self.cur;
+        let (zero, one, four) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(4));
+        let differs = self.s.m.cmp(c, pred::NE, x, first);
+        let leader = self.s.m.cmp(c, pred::EQ, thread, zero);
+        let counts = self.s.m.bin(c, Bin::Or, differs, leader);
+        let to = self.s.m.select(c, differs, zero, four);
+        let words = self.s.view_writes_handle();
+        let at = self.begin_guarded(Some(counts));
+        let (i32t, unused) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        let args = [words, zero, to, unused, unused, one];
+        let atomic = self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        self.end_guarded(at, &[]);
+        [counts, atomic]
     }
 
     /// The bit each thread reads after lane-mask join `i` of IR block `b`, in a wave64 mesh

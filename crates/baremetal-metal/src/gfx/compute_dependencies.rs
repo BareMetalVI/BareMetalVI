@@ -1,6 +1,6 @@
 //! Elide a title barrier only when two waves can run together (#681).
 
-use super::compute_barriers::{DependencyMode, dependency_mode, track_compute_hazards};
+use super::compute_barriers::{DependencyMode, dependency_mode, may_analyze};
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
@@ -38,7 +38,7 @@ impl PoolRanges {
         base: *const u8,
         len: usize,
     ) -> Option<PoolRange> {
-        if dependency_mode() == DependencyMode::Off && !track_compute_hazards() {
+        if dependency_mode() == DependencyMode::Off && !may_analyze() {
             return None;
         }
         let gpu = buffer.gpuAddress();

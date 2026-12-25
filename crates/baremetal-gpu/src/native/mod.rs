@@ -57,6 +57,8 @@ mod dispatch_how;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
+pub(crate) mod hit_shading;
+#[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
 mod present_dump;
@@ -65,6 +67,7 @@ mod metalfx;
 pub mod prep_error;
 #[cfg(target_os = "macos")]
 mod root_words;
+mod hold_trace;
 pub mod host;
 pub(super) mod interval_index;
 #[cfg(target_os = "macos")]
@@ -87,11 +90,14 @@ pub mod shaders;
 pub mod silent;
 pub mod state;
 pub mod textures;
+pub mod told_slots;
 #[cfg(target_os = "macos")]
 mod timer_wake;
 #[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS
 pub use textures::{note_texture_copy, note_texture_write};
 pub mod title;
+#[cfg(target_os = "macos")]
+pub mod title_scales;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
 pub(crate) mod uav_clear;

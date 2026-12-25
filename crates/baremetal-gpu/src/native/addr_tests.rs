@@ -2403,6 +2403,7 @@ fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() 
 /// signed, the two lowest signed codes -1.0.
 #[test]
 fn short_norms_load_the_nearest_float_of_every_code() {
+    if super::ran_without_shader_opt("addr_tests::short_norms_load_the_nearest_float_of_every_code") { return; }
     #[rustfmt::skip]
     let load = [
         &[

@@ -6,6 +6,9 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
+use baremetal_core::wait_trace;
+
 use crate::clock;
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -145,6 +148,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let _trace = wait_trace::call("execute", this);
+        for &list in lists {
+            drop(wait_trace::call("executed_list", list));
+        }
         crate::native::glue::submit(this, lists);
     }
     #[cfg(not(target_os = "macos"))]
@@ -213,7 +220,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     #[cfg(target_os = "macos")]
     // The GPU signals it after the queue's work; the title's copy of the value follows.
-    crate::native::glue::queue_signal(this, fence, value);
+    {
+        let _trace = wait_trace::call("signal", this);
+        crate::native::glue::queue_signal(this, fence, value);
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = this;
@@ -230,7 +240,10 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     #[cfg(target_os = "macos")]
-    crate::native::glue::queue_wait(this, fence, value);
+    {
+        let _trace = wait_trace::call("queue_wait", this);
+        crate::native::glue::queue_wait(this, fence, value);
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = (this, value);
     S_OK
@@ -424,6 +437,9 @@ extern "system" fn present(
     // The native display path scales the picture and UI planes into the app's layer.
     #[cfg(target_os = "macos")]
     {
+        // SAFETY: the title passes its planes, or null.
+        wait_trace::mark("present_token", || unsafe { plane_parameters.as_ref() }.map_or(0, |p| p.token));
+        let _trace = wait_trace::call("present", this);
         baremetal_platform::thread::promote_frame_thread();
         let found = plane_resources(planes, plane_parameters);
         static WANT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();

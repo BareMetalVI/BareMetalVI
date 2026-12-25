@@ -35,18 +35,23 @@
 //! - **4194304, loose legacy multiply** (#745, after WinMac, sahib453/WinMac): `v_mul_legacy_f32`
 //!   as the plain product wherever the program makes no infinity or NaN for it itself
 //!   (`bitcode/legacy_mul.rs`).
-//! - **8388608, loose maths** (#745, WinMac): fused products and sums, approximate reciprocals, no
-//!   flush of denormals (`fast_math.rs`).
+//! - **8388608, loose maths** (#745, WinMac): a product and the sum it goes into may round once,
+//!   reciprocals may be approximate (`fast_math.rs`).
 //! - **16777216, loose minimum and maximum** (#745, WinMac): the host's own, which of two zeros may
-//!   give either (`fast_math.rs`).
+//!   give either and may keep a denormal (`fast_math.rs`).
 //! - **33554432, real branches** (#745): a compute program the host splits, whose halves read each
 //!   other in code only some lanes run, keeps each lane on its own branches. Only the skips round
 //!   those reads are voted on by the whole group (`walk.rs`); before, all of the program ran in step.
+//! - **67108864, lanes alike** (#745): a mesh program's `v_readfirstlane_b32` reads the lane's own
+//!   value, without the group-shared exchange and its two group barriers, where every lane is
+//!   proven to hold the same one (`bitcode/same_lanes.rs`).
+//! - **268435456, lanes alike checked**: with 67108864, keeps the exchanges and counts the lanes
+//!   that hold another value all the same (`Lower::check_first_lane`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
 //! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576,
-//! 2097152 and 33554432 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change
+//! 2097152, 33554432 and 67108864 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change
 //! shading a little, and leave alone the programs that place a vertex or write depth. Other bits
 //! mean nothing yet.
 
@@ -76,6 +81,14 @@ pub(super) const LOOSE_MATH: u32 = 8388608;
 pub(super) const LOOSE_MINMAX: u32 = 16777216;
 /// The bit of the real branches in groups the host splits (`walk.rs`).
 pub(super) const REAL_BRANCHES: u32 = 33554432;
+/// The bit of the first-lane reads all lanes agree on (`bitcode/same_lanes.rs`).
+pub(super) const SAME_LANES: u32 = 67108864;
+
+/// Whether a mesh program counts the lanes that hold another value than the first one where bit
+/// 67108864 has proven them alike (bit 268435456, only together with it).
+pub fn check_same_lanes() -> bool {
+    on(SAME_LANES) && on(268435456)
+}
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute

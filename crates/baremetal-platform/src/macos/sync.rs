@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use baremetal_core::wait_trace;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -61,6 +63,7 @@ impl Event {
     /// Signals the event. A manual-reset event releases every waiter and
     /// stays set; an auto-reset one releases one and resets.
     pub fn set(&self) {
+        let _trace = wait_trace::call("event_set", self);
         *lock(&self.state) = true;
         if self.manual {
             self.cv.notify_all();
@@ -75,6 +78,7 @@ impl Event {
 
     /// Waits until signalled; `false` if `timeout` passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
+        let _trace = wait_trace::wait("event_wait", self);
         let manual = self.manual;
         wait_until(&self.state, &self.cv, timeout, |set| {
             let was = *set;
@@ -109,6 +113,7 @@ impl Semaphore {
     /// Adds `n` to the count and returns the count before; `None` (and no
     /// change) if that would pass the maximum.
     pub fn release(&self, n: u32) -> Option<u32> {
+        let _trace = wait_trace::call("semaphore_release", self);
         let mut count = lock(&self.count);
         let before = *count;
         if n > self.max - before {
@@ -126,6 +131,7 @@ impl Semaphore {
 
     /// Takes one from the count, waiting for it; `false` on timeout.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
+        let _trace = wait_trace::wait("semaphore_wait", self);
         wait_until(&self.count, &self.cv, timeout, |count| {
             let some = *count > 0;
             if some {
@@ -161,6 +167,7 @@ pub fn wait_on_address(addr: &AtomicU32, expected: u32, timeout: Option<Duration
     {
         return addr.load(Ordering::Acquire) != expected;
     }
+    let _trace = wait_trace::wait("address_wait", addr);
     let deadline = timeout.map(|t| Instant::now() + t);
     let p = addr.as_ptr();
     loop {
@@ -199,12 +206,14 @@ pub fn wait_on_address(addr: &AtomicU32, expected: u32, timeout: Option<Duration
 
 /// Wakes one thread blocked in [`wait_on_address`] on `addr`.
 pub fn wake_one(addr: &AtomicU32) {
+    let _trace = wait_trace::call("address_wake", addr);
     // SAFETY: `addr` is a live 4-byte aligned atomic.
     unsafe { os_sync_wake_by_address_any(addr.as_ptr(), 4, 0) };
 }
 
 /// Wakes every thread blocked in [`wait_on_address`] on `addr`.
 pub fn wake_all(addr: &AtomicU32) {
+    let _trace = wait_trace::call("address_wake", addr);
     // SAFETY: as above.
     unsafe { os_sync_wake_by_address_all(addr.as_ptr(), 4, 0) };
 }

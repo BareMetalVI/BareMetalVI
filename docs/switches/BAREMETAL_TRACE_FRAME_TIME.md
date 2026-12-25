@@ -11,14 +11,20 @@ Off.
 - `1`: the frame line. Its fields are described in `docs/native-host-diagnostics.md` (search
   `BAREMETAL_TRACE_FRAME_TIME=1`).
 - `2`: the frame line plus the GPU idle split below.
+- `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
+  comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws` and the GPU
+  wait counts (`Metric::light`), and the GPU idle split below. A field it does not measure is left
+  out of the line, not written as 0. Barrier hazard tracking for compute dispatches still runs. Test:
+  `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 
-With either value, every 64 presents a `dropped or zeroed work so far` line also gives run totals
+With any of them, every 64 presents a `dropped or zeroed work so far` line also gives run totals
 of work the host drops or replaces with zeros (#17): `depth_rect_clears` (rectangle depth clears,
 dropped), `zero_texture_reads` (texture reads that skipped an upload on the zeroed-texture guess),
 `shaders_refused` (all shader refusals) and `unimplemented_zero` (unimplemented import calls that
 returned 0). `tools/macos/run-summary.sh` reads it.
 
-## GPU idle split (`=2`)
+## GPU idle split (`=2`, `=3`)
 
 Appended to each `frame time:` line: where the GPU's idle time goes. Over the command buffers
 completed in the interval (not the presentation buffer), sorted by GPU start:
@@ -28,6 +34,9 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
   waited for the host CPU.
 - `idle_sched`: the rest of the gap. The buffer was committed but started later: event waits such
   as the queue order event, scheduling.
+- `idle_encode`: of `idle_sched`, the part before the kernel had the buffer. With
+  `BAREMETAL_ENCODE_THREAD` "committed" is the hand-off to that thread, so this is what the GPU
+  waited for the thread.
 - `sched_lat`: commit to GPU start, summed. `in_flight_max`: the most buffers committed and not yet
   completed at once.
 - `held_value`, `held_fence`, `held_action`: how long queue heads stayed held on the CPU before
@@ -40,6 +49,32 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
 Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or unset): one
 atomic load per command buffer and per pump. Test:
 `frame_time::tests::idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own`.
+
+## GPU waits (#23)
+
+What the frame's command buffers wait for on the GPU before they start:
+
+- `gpu_waits_order`: the command buffer before on the same queue, on a shared event.
+  `gpu_waits_order_fast`: the same on a plain event (`BAREMETAL_FAST_ORDER`). `kernel` falls with
+  it: the kernel holds back a command buffer that waits for a shared event.
+- `gpu_waits_fence`: a title fence value another queue's command buffer signals or the CPU does;
+  `gpu_waits_fence_same_queue`: one this queue signals; `gpu_waits_fence_reached`: a value already
+  reached, which costs no wait. `gpu_waits_fence_cbs`: the command buffers with at least one of the
+  first two, so those `BAREMETAL_FAST_ORDER=1` leaves waiting on a shared event.
+- `gpu_wait_rescues`: empty command buffers that raised plain events for the CPU, after a command
+  buffer failed or at a stop.
+- `lone_signals`, `lone_waits`: command buffers without any list, for a title Signal by itself and
+  for the GPU waits before a present; they are part of `executes`. `execute_lone`: the submit
+  thread's time in them.
+- `value_event_early`: memory values whose event was past their number before the list that writes
+  them had run, because another queue's later write was done first. A list waiting for one could
+  start too early. Counted when a pump sees it, so there may be more. 0 with
+  `BAREMETAL_VALUE_EVENTS`.
+- `value_events_own`: command buffers that raised their own queue's event for the values they
+  write (`BAREMETAL_VALUE_EVENTS=1`, `2`).
+- `value_waits_ahead`: waits for a value put on the GPU more than 8 command buffers ahead of its
+  writer (`BAREMETAL_VALUE_EVENTS=2`). `value_ahead_saved`: how much sooner that was than with the
+  limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
 
 ## Baseline counters (#2)
 

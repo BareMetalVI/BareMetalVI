@@ -6,8 +6,8 @@ use baremetal_backend::resources::PresentBackend;
 use baremetal_metal::metal::Metal;
 
 use super::super::host::DescriptorBackend;
-use super::super::title::Wait;
-use super::{NativeList, Title};
+use super::bake::named_offlock::Prepared;
+use super::Title;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
@@ -114,8 +114,11 @@ impl Title<Metal> {
     pub(in crate::native) fn keep_submission_names(
         &mut self,
         lists: &super::super::glue::Lists,
-        _build: impl FnOnce(&Self) -> Vec<(NativeList<Metal>, Vec<Wait>)>,
+        prepared: Option<Prepared>,
     ) -> HashSet<usize> {
+        let prepared = prepared.filter(|p| p.current(self) && p.slots_unchanged());
+        let scan_names = |t: &Self| prepared.as_ref().map_or_else(
+            || super::super::list_local::scan_names_for_lists(t, lists), |p| p.names(t, lists));
         let mode = mode();
         let named = {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
@@ -123,7 +126,7 @@ impl Title<Metal> {
             );
             if mode == Mode::Off {
                 if self.names_wanted() {
-                    let keys = super::super::list_local::scan_names_for_lists(self, lists);
+                    let keys = scan_names(self);
                     self.realize_names(&keys);
                     self.pin_names(&keys);
                     keys
@@ -132,11 +135,11 @@ impl Title<Metal> {
                 }
             } else {
                 self.names_for_frame(crate::frame::current(), mode, |t| {
-                    super::super::list_local::scan_names_for_lists(t, lists)
+                    scan_names(t)
                 })
             }
         };
-        super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
+        super::super::list_local::keep_heap_draw_sources_for_lists(self, lists, prepared);
         named
     }
 }

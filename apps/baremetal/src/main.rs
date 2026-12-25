@@ -175,9 +175,10 @@ fn save_pipelines_at_exit() {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     extern "C" fn at_exit() {
-        save_pipelines_before_exit();
+        // On a thread of its own: `exit` has ended this one's thread-locals, and logging without them panics.
+        if let Ok(thread) = std::thread::Builder::new().spawn(save_pipelines_before_exit) { let _ = thread.join(); }
     }
-    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
+    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a thread).
     unsafe { atexit(at_exit) };
 }
 

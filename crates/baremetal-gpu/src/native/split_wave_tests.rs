@@ -5045,6 +5045,7 @@ fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal(
 /// nothing on; the wave's halves meet again at a count in the same pass of a loop.
 #[test]
 fn lanes_that_skip_code_alone_meet_their_wave_again() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_that_skip_code_alone_meet_their_wave_again") { return; }
     let w = [
         0xBE89_03FFu32, 77, // s_mov_b32 s9, 77
         0x7E04_0285, // v_mov_b32 v2, 5
@@ -5107,6 +5108,7 @@ fn lanes_that_skip_code_alone_meet_their_wave_again() {
 /// not (the guard of such a join is the one of the block before the skip).
 #[test]
 fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows") { return; }
     const INNER: [u32; 8] = [1, 20, 32, 33, 50, 60, 64, 7];
     let mut w = vec![
         0xBE89_03FF, 77, // s_mov_b32 s9, 77

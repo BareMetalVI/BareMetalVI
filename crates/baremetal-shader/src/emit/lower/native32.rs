@@ -196,6 +196,7 @@ pub(crate) fn refusal(x: &Parts) -> Option<Why> {
 mod tests {
     use crate::emit::Options;
     use crate::emit::console_tests::lower_body_options;
+    use crate::emit::lower::SHADER_OPT_BITS;
 
     /// `v_mov_b32 v5, s8` (the group's offset), then `first` writing `s9`, then
     /// `v_add_nc_u32 v2, s9, v0`: the value stored.
@@ -206,9 +207,11 @@ mod tests {
             native_wave32,
             ..Default::default()
         };
-        lower_body_options(&body, 64, 0, options)
-            .expect("lowers")
-            .console_flow
+        // Whatever `BAREMETAL_SHADER_OPT` says.
+        SHADER_OPT_BITS.set(Some(0));
+        let lowered = lower_body_options(&body, 64, 0, options);
+        SHADER_OPT_BITS.set(None);
+        lowered.expect("lowers").console_flow
     }
 
     #[test]

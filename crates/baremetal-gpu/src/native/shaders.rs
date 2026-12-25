@@ -335,8 +335,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
-    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
-    if shader.view_marks && !options().atomic_locks {
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on, or the counts of the
+    // first-lane check, in the same buffer.
+    if shader.view_marks && !options().atomic_locks && !baremetal_shader::emit::check_same_lanes() {
         return Some("needs write marks");
     }
     None
@@ -506,6 +507,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = compute_key(shader);
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
+            if let Pipe::Compute(c) = p {
+                self.host.backend.share_pipeline(&c.pso, name);
+            }
             return p.clone();
         }
         let put_off = self.shaders.put_off;

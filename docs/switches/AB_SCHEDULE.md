@@ -1,15 +1,41 @@
 Set `BAREMETAL_AB_SCHEDULE='PLAIN_READS=0;60s'` to trace an A/B session.
 Phase A uses the listed values. Phase B inverts them. Phases alternate at
-successful presents until exit. Use whole seconds greater than 5. Separate
+successful presents until exit. Use whole seconds greater than 1. Separate
 assignments with commas. The `BAREMETAL_` prefix is optional in each assignment.
+
+For more than two phases, separate their sets with `/`. They take turns as listed,
+and nothing is inverted: `SUBMIT_LOOKAHEAD=1/SUBMIT_LOOKAHEAD=0,PLAIN_READS=0/PLAIN_READS=1;15s`
+has three. A switch that a set does not name keeps its launch value in it.
 
 To start in a scene, set `BAREMETAL_AB_SCHEDULE='@/absolute/path/to/schedule'`.
 Start with the file absent. When the scene is ready, atomically rename a file
 containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
-Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`, and
-`BAREMETAL_TEXTURE_HELPERS`. Started helpers wait idle while off.
+Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
+`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`,
+`BAREMETAL_HIT_SKIP`,
+`BAREMETAL_SYNC_NAMED_THREADS`,
+`BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
+`BAREMETAL_SUBMIT_LEAD`,
+`BAREMETAL_SLOT_RUNS`,
+`BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
+`BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
+`BAREMETAL_CROWD_DENSITY`, and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
+`BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
+default one.
+`BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
+scan reads is kept from the start, also while a phase has it off. So must
+`BAREMETAL_FAST_ORDER`: its plain events are made with the queues, and signalled also
+while a phase waits on the shared ones. `BAREMETAL_VALUE_EVENTS` must be set at launch to the
+value to try: in a schedule `1` is that value. The last three must also be set at launch, to
+their scale: in a schedule `1` is that scale and `0` the title's own. People and
+vehicles come and go slowly, so give those two long phases.
+`BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
+`BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
+schedule stands for their launch value.
+`BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
+is what `submit` gives in a run without a window, but not in the app in front.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are
@@ -18,4 +44,6 @@ recording, and timer handoffs, respectively.
 
 Run `tools/macos/run-summary.sh <log>` for wall time, median frame time, p5 FPS,
 and median CPU terms by phase. The report excludes the first five seconds of
-each phase. CPU terms can overlap. GPU completions count when callbacks run.
+each phase (`ab_settled=0`), so all of a phase of 5 s or less: for those, count the
+time and the frames since the `ab phase` line. CPU terms can overlap. GPU completions
+count when callbacks run.

@@ -67,14 +67,16 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
 
 impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     #[inline]
-    pub(super) fn new(heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+    pub(super) fn new(host: &NativeHost<B>, heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+        let stamps = host.direct_stamps.take();
+        debug_assert!(stamps.is_empty(), "a scan left its stamps behind");
         Self {
             slots_ptr,
             slot_count,
             pairs_ready: false,
             addresses: heap.addresses.borrow(),
             strides: heap.strides.borrow(),
-            stamps: Vec::new(),
+            stamps,
             release: Vec::new(),
             cleanup: Vec::new(),
             pending_clear: Vec::new(),
@@ -178,11 +180,21 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         Some(guest_state.claim_verified_slot_parts(index, head, tail, host.guest_mode))
     }
 
-    pub(super) fn finish(self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
+    pub(super) fn finish(mut self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
         drop((self.addresses, self.strides));
         if !self.stamps.is_empty() {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::MirrorDirect, self.stamps.len() as u64);
             let mut mirrored = heap.mirrored.borrow_mut();
-            for (index, stamp) in self.stamps { mirrored.insert(index, stamp); }
+            for (index, stamp) in self.stamps.drain(..) { mirrored.insert(index, stamp); }
+        }
+        // A heap filled at once while loading must not leave its list behind (80 bytes a stamp).
+        if self.stamps.capacity() <= 1 << 16
+            && super::super::ab::Switch::SmallCuts.enabled(host.small_cuts != PrepMode::Off)
+        {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::maximum(baremetal_metal::frame_time::Metric::StampsKept, self.stamps.capacity() as u64);
+            host.direct_stamps.replace(self.stamps);
         }
         if !self.pending_clear.is_empty() {
             let mut pending = heap.pending_mirror.borrow_mut();
@@ -214,6 +226,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Gives the entries of `slots` in [`NativeHeap::pure`] a stamp that matches no slot: called before the code that goes by
+    /// stamps looks at them.
+    #[inline]
+    pub(super) fn stamp_pure(heap: &NativeHeap<B>, slots: std::ops::Range<usize>) {
+        let mut pure = heap.pure.borrow_mut();
+        for word in slots.start / 64..slots.end.div_ceil(64).min(pure.len()) {
+            let mut bits = pure[word];
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if slots.contains(&index) {
+                    pure[word] &= !(1 << (index % 64));
+                    heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn try_write_direct_vsharp(
@@ -235,9 +265,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]),
             u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]),
         ];
-        // Keep structured views that can be promoted on the GuestHeap path.
+        // Keep structured views that can be promoted on the GuestHeap path, and any view of an entry that an unfinished job
+        // would write over: the next job writes it after that one.
         #[cfg(target_os = "macos")]
-        if guest_descriptors::is_typed_candidate_v(&tail) {
+        if guest_descriptors::is_typed_candidate_v(&tail) || self.slots.on.get() && heap.handed.borrow().unfinished(index) {
             return None;
         }
         if v == NULL_VSHARP {
@@ -278,6 +309,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         end: u64,
         memory: u64,
     ) -> Option<u64> {
+        let (va_start, va_end, gpu_delta) = self.direct_pool_run(heap, addr, size, end)?;
+        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
+        Some(addr.wrapping_add(gpu_delta))
+    }
+
+    /// The title range around `[addr, end)` that one pool buffer holds, and what to add to its addresses for the GPU's.
+    pub(super) fn direct_pool_run(&self, heap: &NativeHeap<B>, addr: u64, size: u64, end: u64) -> Option<(u64, u64, u64)> {
         let m = self.memory.mapping_at(addr)?;
         if end > m.at.saturating_add(m.len) { return None; }
         let pool_at = m.offset.checked_add(addr - m.at)?;
@@ -302,9 +340,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let gpu_lo = self.backend.gpu_address(&buf, (m.base + lo_pool as usize) as *const u8);
         if gpu_lo == 0 { return None; }
-        let gpu_delta = gpu_lo.wrapping_sub(va_start);
-        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
-        Some(addr.wrapping_add(gpu_delta))
+        Some((va_start, va_end, gpu_lo.wrapping_sub(va_start)))
     }
 
     pub(super) fn finish_direct_overwrites(&self, heap: &NativeHeap<B>, release: &[usize], cleanup: &[usize]) {
@@ -397,17 +433,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::mirror_tests::{RecordedBuffer, Recording};
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
     use baremetal_backend::guest_descriptor::{
-        CONSTANT_DWORD3, GuestCompactJob, VIEW_TAG, buffer_dword3, checked_words,
+        CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, VIEW_TAG, buffer_dword3, checked_words,
     };
     use baremetal_backend::resources::{Format, ResourceBackend, SamplerDesc, TextureDesc, ViewDesc};
 
-    struct DirectHeap {
+    pub(in super::super) struct DirectHeap {
         slots: Box<[[u64; 3]]>,
         entries: RefCell<HashMap<usize, (usize, u32)>>,
         released: RefCell<Vec<usize>>,
@@ -426,10 +462,14 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct DirectRecording {
+    pub(in super::super) struct DirectRecording {
         inner: Recording,
         compact_calls: Cell<usize>,
         guest_calls: Cell<usize>,
+        /// `Some`: a GPU that takes its translation jobs. These have not run yet.
+        pub(in super::super) jobs: RefCell<Option<std::collections::VecDeque<Vec<GuestCompactEntry>>>>,
+        /// How many have.
+        pub(in super::super) ran: Cell<u64>,
     }
 
     impl ComputeBackend for DirectRecording {
@@ -474,6 +514,8 @@ mod tests {
         fn wait(&self, f: &Self::Fence, v: u64, timeout: u64) -> bool {
             self.inner.wait(f, v, timeout)
         }
+        fn work_mark(&self) -> Option<u64> { self.jobs.borrow().as_ref().map(|jobs| self.ran.get() + jobs.len() as u64) }
+        fn work_done(&self, mark: u64) -> bool { self.ran.get() >= mark }
     }
 
     impl ResourceBackend for DirectRecording {
@@ -590,6 +632,10 @@ mod tests {
             if !job.entries.is_empty() {
                 self.compact_calls.set(self.compact_calls.get() + 1);
             }
+            if let Some(jobs) = &mut *self.jobs.borrow_mut() {
+                jobs.push_back(job.entries.to_vec());
+                return Some(Vec::new());
+            }
             Some(job.entries.iter().map(|e| e.index).collect())
         }
         fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
@@ -618,12 +664,12 @@ mod tests {
         }
     }
 
-    fn write_guest_slot(dst: &mut [u32; 8], id: u32, generation: u32, v: [u32; 4]) {
+    pub(in super::super) fn write_guest_slot(dst: &mut [u32; 8], id: u32, generation: u32, v: [u32; 4]) {
         let [check, ..] = checked_words([id, generation], v);
         *dst = [VIEW_TAG, id, generation, check, v[0], v[1], v[2], v[3]];
     }
 
-    fn cbv_vsharp(addr: u64, size: u32) -> [u32; 4] {
+    pub(in super::super) fn cbv_vsharp(addr: u64, size: u32) -> [u32; 4] {
         [
             addr as u32,
             ((addr >> 32) as u32) & 0xffff,
@@ -632,7 +678,7 @@ mod tests {
         ]
     }
 
-    fn struct_vsharp(addr: u64, count: u32, stride: u32) -> [u32; 4] {
+    pub(in super::super) fn struct_vsharp(addr: u64, count: u32, stride: u32) -> [u32; 4] {
         [
             addr as u32,
             (((addr >> 32) as u32) & 0xffff) | ((stride & 0x3fff) << 16),
@@ -641,8 +687,8 @@ mod tests {
         ]
     }
 
-    fn setup_direct_host(
-        records: &mut [[u32; 8]; 16],
+    pub(in super::super) fn setup_direct_host(
+        records: &mut [[u32; 8]],
     ) -> (NativeHost<DirectRecording>, Rc<NativeHeap<DirectRecording>>) {
         let mut host = NativeHost::new(DirectRecording::default());
         host.guest_mode = PrepMode::On;
@@ -723,6 +769,35 @@ mod tests {
             [0x9999, 0, 1],
             "unchanged direct_pool stamp skips rewrite"
         );
+    }
+
+    /// `BAREMETAL_SMALL_CUTS`: scans that share one stamp list leave the same stamps and slots as scans with
+    /// a list each, and hand the list on empty.
+    #[test]
+    fn scans_sharing_a_stamp_list_leave_what_scans_with_their_own_do() {
+        let scans = |cuts: PrepMode| {
+            let mut records = [[0u32; 8]; 16];
+            let (mut host, heap) = setup_direct_host(&mut records);
+            host.small_cuts = cuts;
+            let mut left = Vec::new();
+            for (scan, slots) in [(0, 16), (1, 5), (2, 16), (3, 1)] {
+                for i in 0..slots {
+                    let at = 0x7000_0000 + (scan * 16 + i) * 256;
+                    write_guest_slot(&mut records[i as usize], u32::MAX, (scan * 16 + i) as u32, cbv_vsharp(at, 256));
+                }
+                let binding = Binding { table_entries: vec![(0, 16)], ..Binding::default() };
+                host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+                assert!(host.direct_stamps.borrow().is_empty());
+                assert_eq!(host.direct_stamps.borrow().capacity() > 0, cuts != PrepMode::Off);
+                let stamps: Vec<_> = (0..16).map(|i| heap.mirrored.borrow().get(&i).cloned()).collect();
+                assert!(stamps.iter().all(|s| s.as_ref().is_some_and(|s| s.direct_pool.is_some())));
+                // Not the null views behind the heap: their buffer lies elsewhere in each host.
+                left.push((stamps, heap.heap.slots[..16].to_vec()));
+                assert!(left.len() == 1 || left[left.len() - 2] != left[left.len() - 1], "scan {scan} read no slot again");
+            }
+            left
+        };
+        assert_eq!(scans(PrepMode::Off), scans(PrepMode::On));
     }
 
     #[test]

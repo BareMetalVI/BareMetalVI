@@ -94,6 +94,7 @@ const EDGES: &[u32] = &[
 
 #[test]
 fn shorter_legacy_products_give_the_full_forms_bits() {
+    if super::ran_without_shader_opt("legacy_mul_tests::shorter_legacy_products_give_the_full_forms_bits") { return; }
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
     let made = |short_legacy_mul| translate_io(PRODUCTS, 4, 0, 64, Options { short_legacy_mul, ..shaders::options() });

@@ -919,9 +919,14 @@ impl Metal {
         if pending.is_empty() {
             return Ok(());
         }
+        let class = crate::pass_timing::Class::Guest;
+        let timed = self.samples.borrow_mut().as_mut().and_then(|s| s.ours(class, pending.len()));
         let e = Encoding(
-            cb.computeCommandEncoder()
-                .ok_or("no guest descriptor encoder")?,
+            match &timed {
+                Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                None => cb.computeCommandEncoder(),
+            }
+            .ok_or("no guest descriptor encoder")?,
         );
         self.encode_guest_dispatches(cb, &e, pending)?;
         if let Some(order) = order {

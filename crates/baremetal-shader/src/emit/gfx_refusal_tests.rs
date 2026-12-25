@@ -7214,12 +7214,17 @@ fn a_mesh_waterfall_over_the_heap_the_root_signature_places_translates() {
 /// A wave64 mesh program (128 threads, two console waves) lowered with the vertex output of
 /// `v9` at param 0; user data 0-3 in `s8`-`s11`.
 fn lower_ms(code: &[u32], wave32_host: bool) -> Result<Lowered, ShaderError> {
+    lower_ms_with(code, vec![root_const(0, 4)], wave32_host)
+}
+
+/// [`lower_ms`] with other user data.
+pub(super) fn lower_ms_with(code: &[u32], layout: Vec<RootParam>, wave32_host: bool) -> Result<Lowered, ShaderError> {
     use crate::native::{MeshIo, VsOutput};
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 16,
-        layout: vec![root_const(0, 4)],
+        layout,
         used: vec![],
         io: StageIo::Ms(MeshIo {
             outputs: vec![VsOutput {

@@ -313,8 +313,15 @@ pub trait ComputeBackend {
         }
         .map(Some)
     }
-    /// Names a pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
+    /// Names a pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`) and for the list of
+    /// `BAREMETAL_COMPUTE_BARRIER_AFTER`; the default does nothing.
     fn name_pipeline(&self, _p: &Self::Pipeline, _name: &str) {}
+    /// `name`, a program of the same code as the one `p` was made for, runs on `p` too.
+    fn share_pipeline(&self, _p: &Self::Pipeline, _name: &str) {}
+    /// Whether the next submission reads its dispatches' `HeapAccess::ranges`.
+    fn reads_dispatch_ranges(&self) -> bool {
+        true
+    }
     /// Queue the work and return; never waits for the GPU.
     fn submit(&self, queue: &Self::Queue, work: &Submission<'_, Self>) -> Result<(), String>;
     /// `ID3D12Fence::Signal` from the CPU: queues waiting for `value` go on.

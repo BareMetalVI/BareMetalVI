@@ -42,10 +42,13 @@ mod early_depth;
 mod fast_math;
 mod walk;
 #[cfg(test)]
+mod fast_math_tests;
+#[cfg(test)]
 mod early_depth_tests;
 mod shader_opt;
 mod builder;
 pub(in crate::emit) use shader_opt::lockstep_first;
+pub use shader_opt::check_same_lanes;
 mod native32;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -89,6 +92,9 @@ pub(crate) struct Lowered {
     pub lone_skips: usize,
     /// Lanes follow their own branches where they ran in step ([`walk`]).
     pub walked: bool,
+    /// First-lane reads of a mesh program all lanes agree on, and the others (`bitcode/same_lanes.rs`).
+    #[cfg(test)]
+    pub same_lanes: [usize; 2],
     #[cfg(test)]
     pub values: Option<super::bitcode::TestProgram>,
     #[cfg(test)]
@@ -3007,6 +3013,8 @@ impl<'a> Lower<'a> {
                 return Err(unsupported(0, "a value outside the dispatch guard"));
             }
         }
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let same_lanes = self.s.m.drop_same_lane_reads();
         // Metal's converter refuses a pipeline over 32 KiB of thread-group memory. The title's
         // LDS can fill all of it, and the exchange slots come on top (#183).
         if self.x.native.stage == HwStage::Cs && self.s.group_shared_bytes() > METAL_GROUP_SHARED_BYTES {
@@ -3058,6 +3066,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             lone_skips: self.lone.len(),
             walked: walk::taken(),
+            #[cfg(test)]
+            same_lanes,
             #[cfg(test)]
             uniform_barriers: self.s.m.calls_on_all_paths("dx.op.barrier"),
             #[cfg(test)]
@@ -5607,9 +5617,6 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
-        if self.loose_math {
-            return f;
-        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -6133,9 +6140,6 @@ impl<'a> Lower<'a> {
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
-        if self.loose_math {
-            return self.loose_trig(x, cosine);
-        }
         let c = self.cur;
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
@@ -7417,15 +7421,13 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 let k = self.s.m.f32(factor.to_bits());
                 let r = self.ftz(f);
-                f = self.arith(Bin::Mul, r, k);
-                if !self.loose_math {
-                    let x = self.as_int(f);
-                    let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-                    let e = self.s.m.bin(c, Bin::And, x, exp);
-                    let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
-                    let x = self.s.m.select(c, tiny, zero, x);
-                    f = self.as_float(x);
-                }
+                let r = self.s.m.bin(c, Bin::Mul, r, k);
+                let x = self.as_int(r);
+                let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+                let e = self.s.m.bin(c, Bin::And, x, exp);
+                let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
+                let x = self.s.m.select(c, tiny, zero, x);
+                f = self.as_float(x);
             }
         }
         if v.clamp {
@@ -12990,9 +12992,6 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
-                if let Some(r) = self.loose_integer(name, a) {
-                    return int(self, r);
-                }
                 let floor = name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32";
                 let x = a;
                 if floor {

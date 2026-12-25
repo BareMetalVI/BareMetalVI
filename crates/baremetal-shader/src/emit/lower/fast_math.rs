@@ -3,11 +3,11 @@
 //! `emit/lower/fast_math.rs` and `emit/lower.rs`, GPL-3.0-or-later).
 //!
 //! - **8388608, loose maths**: a product and the sum it goes into may round once, and a reciprocal
-//!   may be the approximate one ([`Module::loosen`]); a denormal operand is not read as zero; an
-//!   output modifier is one product; a sine or cosine is not exactly 0 at a half or quarter turn;
-//!   a float becomes an integer in one conversion, which saturates in hardware.
-//! - **16777216, loose minimum and maximum**: the host's own, which of two zeros may give either; a
-//!   median between two constants is a maximum and a minimum, between 0 and 1 a clamp.
+//!   may be the approximate one ([`Module::loosen`]). WinMac's flag also shortens sines, output
+//!   modifiers and conversions to integers: 1.4% less code in the hot programs, left out.
+//! - **16777216, loose minimum and maximum**: the host's own, which of two zeros may give either
+//!   and may keep a denormal; a median between two constants is a maximum and a minimum, between 0
+//!   and 1 a clamp.
 //!
 //! The multiply of bit 4194304 is a pass over the finished module (`bitcode/legacy_mul.rs`).
 //!
@@ -57,26 +57,5 @@ impl Lower<'_> {
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
         self.s.m.select(c, nan, least, median)
-    }
-
-    /// [`Lower::trig_turns`] with bit 8388608.
-    pub(super) fn loose_trig(&mut self, x: V, cosine: bool) -> V {
-        let whole = self.unary(26, x);
-        let part = self.arith(Bin::Sub, x, whole);
-        let k = self.s.m.f32(TWO_PI.to_bits());
-        let angle = self.arith(Bin::Mul, part, k);
-        self.unary(if cosine { 12 } else { 13 }, angle)
-    }
-
-    /// `v_cvt_i32_f32` and `v_cvt_u32_f32` with bit 8388608: the bare cast. Not of a constant: the
-    /// converter folds one that does not fit through it and drops what it feeds (#679).
-    pub(super) fn loose_integer(&mut self, name: &str, x: V) -> Option<V> {
-        let op = match name {
-            "v_cvt_i32_f32" => Cast::FpToSi,
-            "v_cvt_u32_f32" => Cast::FpToUi,
-            _ => return None,
-        };
-        (self.loose_math && self.s.m.const_bits(x).is_none())
-            .then(|| self.s.m.cast(self.cur, op, x, self.s.t.i32))
     }
 }

@@ -2,6 +2,16 @@
 //! emitted graphs of both run in the test executor, in both arrival orders of the host waves.
 use super::Options;
 use super::console_tests::lower_body_options;
+use super::lower::{Lowered, SHADER_OPT_BITS};
+use crate::ShaderError;
+
+/// `body` with or without the option, whatever `BAREMETAL_SHADER_OPT` says.
+fn lower(body: &[u32], threads: u32, lone_skips: bool) -> Result<Lowered, ShaderError> {
+    SHADER_OPT_BITS.set(Some(0));
+    let l = lower_body_options(body, threads, 0, Options { lone_skips, ..Options::default() });
+    SHADER_OPT_BITS.set(None);
+    l
+}
 
 /// `s9`: lane 40's `v0` in the first console wave, 77 in the second. The exchange under a branch
 /// brings the console flow, and that branch must keep the shared answer.
@@ -27,8 +37,7 @@ fn compare(name: &str, body: &[u32]) -> usize {
     ]);
     let mut counts = Vec::new();
     for (form, body, threads) in [("one wave", body, 64), ("two waves", body, 128), ("loop", &looped, 128)] {
-        let lower = |lone_skips| lower_body_options(body, threads, 0, Options { lone_skips, ..Options::default() });
-        let (shared, lone) = match (lower(false), lower(true)) {
+        let (shared, lone) = match (lower(body, threads, false), lower(body, threads, true)) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {
                 assert_eq!(a.err().map(|e| e.to_string()), b.err().map(|e| e.to_string()), "{name}, {form}");
@@ -42,7 +51,7 @@ fn compare(name: &str, body: &[u32]) -> usize {
         }
         counts.push(lone.lone_skips);
         for reverse in [false, true] {
-            let run = |l: &super::lower::Lowered| l.values.as_ref().unwrap().run(threads as usize, &[], reverse);
+            let run = |l: &Lowered| l.values.as_ref().unwrap().run(threads as usize, &[], reverse);
             let (a, b) = (run(&shared), run(&lone));
             assert_eq!(b.writes, vec![1; threads as usize], "{name}, {form}");
             assert_eq!(a.output, b.output, "{name}, {form}, reverse {reverse}");
@@ -130,10 +139,7 @@ fn a_join_of_a_flattened_skip_runs_where_the_skip_ran() {
         body
     };
     assert_eq!(compare("a row of skips", &body(4)), 8);
-    let ors = |skips| {
-        let options = Options { lone_skips: true, ..Options::default() };
-        lower_body_options(&body(skips), 128, 0, options).unwrap().values.unwrap().bit_ors()
-    };
+    let ors = |skips| lower(&body(skips), 128, true).unwrap().values.unwrap().bit_ors();
     assert_eq!(ors(8) - ors(4), 8, "one for each s_or_b64");
 }
 
@@ -196,8 +202,7 @@ fn a_loops_exit_is_never_a_lanes_own() {
         0x88FE_0A7E, // end: s_or_b64 exec, exec, s[10:11]
         0x4A04_0409,
     ]);
-    let lower = |lone_skips| lower_body_options(&body, 128, 0, Options { lone_skips, ..Options::default() }).unwrap();
-    let (shared, lone) = (lower(false), lower(true));
+    let [shared, lone] = [false, true].map(|lone_skips| lower(&body, 128, lone_skips).unwrap());
     assert!(lone.synchronized);
     assert_eq!(lone.lone_skips, 0);
     assert_eq!(shared.dxil, lone.dxil);

@@ -14,6 +14,7 @@ use super::fence_access;
 use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
+use super::textures::bake::named_offlock::{self, Early, Prepared, Taken};
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -1551,7 +1552,9 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 enum Job {
     /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
     /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
-    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
+    ///
+    /// `Err` with `BAREMETAL_SYNC_NAMED_OFFLOCK`: shared with the thread that scans them early.
+    Submit { queue: usize, lists: Result<Taken, Arc<Early>> },
     /// The list was reset or released: its kept recording goes.
     ForgetList(usize),
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
@@ -1626,7 +1629,13 @@ impl<J: Send + 'static> Fifo<J> {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                for job in rx {
+                loop {
+                    let idle = Timer::new(Metric::SubmitIdle);
+                    let Ok(job) = rx.recv() else { break };
+                    drop(idle);
+                    if super::ab::scheduled() {
+                        PENDING_JOBS.done();
+                    }
                     run(job);
                     queued.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -1640,6 +1649,9 @@ impl<J: Send + 'static> Fifo<J> {
     fn push(&self, job: J) -> Result<(), J> {
         let depth = self.depth.fetch_add(1, Ordering::AcqRel) + 1;
         frame_time::maximum(Metric::SubmitQueueDepth, depth as u64);
+        if super::ab::scheduled() {
+            PENDING_JOBS.queue(|| if lookahead_frame() || lead_on() { usize::MAX } else { SUBMIT_QUEUE });
+        }
         self.tx.send(job).map_err(|e| {
             self.depth.fetch_sub(1, Ordering::AcqRel);
             e.0
@@ -1654,6 +1666,125 @@ const SUBMIT_QUEUE: usize = 48;
 
 static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
 
+/// `BAREMETAL_SUBMIT_LOOKAHEAD=frame`: a present waits until the one before it has run, and nothing
+/// else does, as WinMac bounds its queue (`present` in its `metal/queue.rs`, GPL-3.0).
+fn lookahead_frame() -> bool {
+    static FRAME: OnceLock<bool> = OnceLock::new();
+    let launch = *FRAME.get_or_init(|| baremetal_core::switches::SUBMIT_LOOKAHEAD.value() == "frame");
+    super::ab::Switch::SubmitLookahead.enabled(launch)
+}
+
+/// `BAREMETAL_SUBMIT_LEAD` at launch: how many jobs with work may be pending before the title waits.
+///
+/// Four of five jobs only say that a list was reset ([`Job::ForgetList`]) and take no time. Among
+/// [`SUBMIT_QUEUE`] places they leave few for work, and the thread runs dry when the title is slow
+/// to start its next frame. With a lead a reset still waits, so that the title gets no further
+/// ahead (its input would be older), but takes no place.
+pub(super) fn submit_lead() -> usize {
+    static LEAD: OnceLock<usize> = OnceLock::new();
+    *LEAD.get_or_init(|| baremetal_core::switches::SUBMIT_LEAD.value().trim().parse().unwrap_or(0))
+}
+
+fn lead_on() -> bool {
+    super::ab::Switch::SubmitLead.enabled(submit_lead() != 0)
+}
+
+/// How many are queued that the submit thread has not got to.
+struct Pending(Mutex<usize>, std::sync::Condvar);
+
+/// Presents not yet run.
+static PENDING_PRESENT: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+/// Jobs not yet taken, in a run that may switch the look-ahead: its channel has room for a whole
+/// frame, so the 48-job bound of the phases without is kept here.
+static PENDING_JOBS: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+/// Jobs with work not yet taken, in a run started with a [`submit_lead`].
+static PENDING_WORK: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+
+impl Pending {
+    /// Waits until fewer than `limit` are pending. A limit that a switch changes meanwhile holds
+    /// from the next one done.
+    fn room(&self, limit: impl Fn() -> usize) -> std::sync::MutexGuard<'_, usize> {
+        let pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.1.wait_while(pending, |p| *p >= limit()).unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for room, then counts one more.
+    fn queue(&self, limit: impl Fn() -> usize) {
+        *self.room(limit) += 1;
+    }
+
+    /// Waits for room and leaves it to the next one waiting.
+    fn pass(&self, limit: impl Fn() -> usize) {
+        drop(self.room(limit));
+        self.1.notify_one();
+    }
+
+    fn done(&self) {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        drop(pending);
+        self.1.notify_one();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_present_or_job_waits_until_fewer_than_its_limit_are_pending() {
+    static PENDING: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+    static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+    let without_limit = |n| (0..n).for_each(|_| PENDING.queue(|| usize::MAX));
+    without_limit(3);
+    let (tx, queued) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            PENDING.queue(|| LIMIT.load(Ordering::Relaxed));
+            tx.send(()).unwrap();
+        }
+    });
+    PENDING.done();
+    assert!(queued.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "two are left");
+    PENDING.done();
+    queued.recv().unwrap();
+    // A switch lifts the limit of one that waits.
+    without_limit(2);
+    LIMIT.store(usize::MAX, Ordering::Relaxed);
+    PENDING.done();
+    queued.recv().unwrap();
+    assert_eq!(*PENDING.0.lock().unwrap(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn a_reset_waits_for_the_work_ahead_but_takes_no_place() {
+    static WORK: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
+    let lead = || 2;
+    (0..2).for_each(|_| WORK.queue(lead));
+    let (tx, went) = std::sync::mpsc::channel();
+    for reset in [true, true, false] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            if reset { WORK.pass(lead) } else { WORK.queue(lead) }
+            tx.send(reset).unwrap();
+        });
+        // Asleep in this order, so that a reset is woken first.
+        assert!(went.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "two are ahead");
+    }
+    let next = || went.recv_timeout(std::time::Duration::from_secs(10)).expect("woken");
+    WORK.done();
+    // The one place goes to the job with work, whoever was woken.
+    while next() {}
+    assert_eq!(*WORK.0.lock().unwrap(), 2);
+    WORK.done();
+    drop(tx);
+    went.iter().for_each(|reset| assert!(reset));
+    assert_eq!(*WORK.0.lock().unwrap(), 1);
+}
+
+thread_local! {
+    /// Set on the title thread that presents.
+    static PRESENTS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn submit_worker() -> Option<&'static Fifo<Queued>> {
     if !production() {
         return None;
@@ -1663,8 +1794,12 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             if !cfg!(test) && !baremetal_core::switches::SUBMIT_THREAD.on() {
                 return None;
             }
-            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
+            // shortcut: 1024 jobs, a stop for a load that never presents; raise it if a frame has more.
+            let wide = lookahead_frame() || super::ab::scheduled() || submit_lead() != 0;
+            let capacity = if wide { 1024 } else { SUBMIT_QUEUE };
+            Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
+                baremetal_platform::thread::promote_submit_thread();
                 let _busy = Timer::new(Metric::SubmitBusy);
                 let kind = job.kind();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
@@ -1680,8 +1815,21 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
 
 fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
+    let presenter = PRESENTS_HERE.get().then(|| Timer::new(Metric::SubmitEnqueuePresenter));
+    if matches!(job, Job::Present { .. }) {
+        PENDING_PRESENT.queue(|| if lookahead_frame() { 1 } else { usize::MAX });
+    }
+    if submit_lead() != 0 {
+        let limit = || if lead_on() { submit_lead() } else { usize::MAX };
+        if matches!(job, Job::ForgetList(_)) {
+            PENDING_WORK.pass(limit);
+            frame_time::count(Metric::SubmitLeadResets, u64::from(lead_on()));
+        } else {
+            PENDING_WORK.queue(limit);
+        }
+    }
     let pushed = w.push(Queued(job));
-    drop(timer);
+    drop((presenter, timer));
     // The thread is gone: run it here.
     if let Err(Queued(job)) = pushed {
         run_job(job);
@@ -1705,12 +1853,16 @@ fn flush(w: &Fifo<Queued>) {
 }
 
 fn run_job(job: Job) {
+    if submit_lead() != 0 && !matches!(job, Job::ForgetList(_) | Job::Flush(_)) {
+        PENDING_WORK.done();
+    }
     match job {
         Job::Submit { queue, lists } => KEPT.with_borrow_mut(|kept| {
+            let (lists, names) = lists.map_or_else(|early| early.take(), |lists| (lists, None));
             let (keys, replaced) = kept.store(lists);
             replaced.into_iter().for_each(super::list_local::retire_list);
             let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
-            submit_now(queue as This, &Lists::Owned(&recordings));
+            submit_now(queue as This, &Lists::Owned(&recordings), names);
         }),
         Job::ForgetList(list) => {
             if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
@@ -1739,6 +1891,7 @@ fn run_job(job: Job) {
         }
         Job::Present { queue, keys } => {
             present_now(queue, &keys);
+            PENDING_PRESENT.done();
         }
         Job::Flush(done) => {
             let _ = done.send(());
@@ -1820,10 +1973,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // Move completed draw/clear marks to `PENDING_DREW` without acquiring `TITLE`; the submit
         // worker drains them before sync/probes so `submit` never blocks the title thread.
         defer_drew();
-        enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
+        let lists = if named_offlock::offlock_mode() == named_offlock::Mode::Off { Ok(taken) } else { Err(Early::start(taken)) };
+        enqueue(w, Job::Submit { queue: queue as usize, lists });
         return;
     }
-    submit_now(queue, &Lists::Live(lists));
+    submit_now(queue, &Lists::Live(lists), None);
 }
 
 /// Moves recorded draw/clear targets from [`DREW`] into [`PENDING_DREW`] without touching `TITLE`.
@@ -1878,7 +2032,7 @@ pub(crate) fn forget_list(this: This) {
     }
 }
 
-fn submit_now(queue: This, lists: &Lists) {
+fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -1931,7 +2085,7 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = t.keep_submission_names(lists, |_| Vec::new());
+                named = t.keep_submission_names(lists, names);
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
@@ -3225,7 +3379,7 @@ fn non_submit_title_locks_do_not_drain_deferred_mirrors_and_submit_drains_in_ord
 
     // Submitting drains all deferred ops in strict write order before prep/execute.
     let q = crate::queue::test_queue(false);
-    submit_now(q, &Lists::Live(&[]));
+    submit_now(q, &Lists::Live(&[]), None);
     assert!(DEFERRED.lock().unwrap().is_empty(), "submit_now must drain DEFERRED");
     assert!(!DEFERRED_ANY.load(Ordering::Acquire));
 
@@ -3681,6 +3835,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     super::exposure::presented();
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
+    PRESENTS_HERE.set(true);
     send(Job::Present { queue: queue as usize, keys });
     drop(present);
     super::textures::maybe_log_watch_trace(false);
@@ -3706,6 +3861,7 @@ fn present_now(queue: usize, keys: &[usize]) {
         _ => {}
     }
     super::ab::present(presented, &SUBMIT_ORDER);
+    super::title_scales::present();
     super::present_dump::presented(queue, keys);
     baremetal_metal::gfx::pace_frame_flights(
         frame_pace_target(),
@@ -5576,10 +5732,14 @@ static BVH_BUILDER_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
 /// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
 pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
-    if crate::pipeline::is_builder(pipeline as This) && (!super::shaders::builder_runs() || builder_held()) {
+    if !crate::pipeline::is_builder(pipeline as This) {
+        return false;
+    }
+    if !super::shaders::builder_runs() || builder_held() {
         BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
         return true;
     }
+    super::hit_shading::structure_built();
     false
 }
 
@@ -7984,7 +8144,11 @@ pub(crate) fn execute_indirect(
             true
         },
         Command::Dispatch => {
-            if super::list_local::try_indirect_dispatch(this, stride, max, records, count) {
+            if super::hit_shading::left_out(this, records, max) {
+                return true;
+            }
+            // `BAREMETAL_HIT_SKIP=verify` copies the record under TITLE.
+            if !super::hit_shading::watched(this) && super::list_local::try_indirect_dispatch(this, stride, max, records, count) {
                 return true;
             }
             with_compute_dispatch(this, max, How::Indirect, ComputeDispatch::Groups, ComputeDispatch::translate, |t, l, pso, lookup_started| {
