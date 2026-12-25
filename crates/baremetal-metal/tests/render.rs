@@ -273,8 +273,8 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         root: RootArgs::default()
             .constants(&[W as u32, W as u32])
             .address(m.heap_address(&res, 0))
-            .address(m.heap_address(&s.smp, 1)),
-        resources: vec![],
+            .address(m.heap_address(&s.smp, 1)).0.leak(),
+        resources: &[],
         heaps: Heaps {
             resource: Some(&res),
             sampler: Some(&s.smp),

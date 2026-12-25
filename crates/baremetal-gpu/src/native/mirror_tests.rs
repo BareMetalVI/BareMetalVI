@@ -472,7 +472,7 @@ impl GraphicsBackend for Recording {
                                 .iter()
                                 .map(|d| CapturedDispatch {
                                     pipeline: std::ptr::from_ref(d.pipeline) as usize,
-                                    root: d.root.0.clone(),
+                                    root: d.root.to_vec(),
                                     resources_len: d.resources.len(),
                                     groups: d.groups,
                                     threads_per_group: d.threads_per_group,

@@ -1,9 +1,10 @@
-//! Submissions whose draws the backend still reads after `execute` has returned
-//! (`GraphicsBackend::submit_passes_kept`, which `BAREMETAL_ENCODE_DRAWS` makes use of).
+//! Submissions whose draws and dispatches the backend still reads after `execute` has returned
+//! (`GraphicsBackend::submit_passes_kept`, which `BAREMETAL_ENCODE_DRAWS` and
+//! `BAREMETAL_ENCODE_DISPATCHES` make use of).
 //!
-//! A `Draw` owns nothing: pipelines and descriptor heaps it borrows from the title's lists, the rest
-//! from the [`PrepArena`], in which the draws themselves lie too. Both are kept here, unused and
-//! unchanged, until every clone of `reader` is gone; `execute` looks at its start and never waits.
+//! A `Draw` or `Dispatch` owns nothing: pipelines and descriptor heaps it borrows from the title's
+//! lists, the rest from the [`PrepArena`], in which they themselves lie too. Both are kept here, unused
+//! and unchanged, until every clone of `reader` is gone; `execute` looks at its start and never waits.
 //! They are taken back on the thread that handed them over, so the `Rc`s in them stay on one thread.
 
 use std::collections::VecDeque;
@@ -37,7 +38,7 @@ impl<B: GraphicsBackend> Held<B> {
         Arc::get_mut(&mut self.reader).is_none()
     }
 
-    /// With `lists`; none if nobody reads the submission's draws.
+    /// With `lists`; none if nobody reads the submission's draws and dispatches.
     pub(super) fn with(mut self, lists: &[Rc<NativeList<B>>]) -> Option<Self> {
         if !self.read() {
             return None;

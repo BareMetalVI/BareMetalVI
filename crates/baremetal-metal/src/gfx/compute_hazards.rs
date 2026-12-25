@@ -375,7 +375,7 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     if !d.heap_access.ranges_complete || (d.heap_access.all_stages != 0 && d.heap_access.unbounded_buffers) {
         return true;
     }
-    if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) {
+    if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views) {
         let mut lookup = None;
         for &(index, writes) in roots {
             if index >= heap.count {
@@ -648,9 +648,9 @@ impl Wave {
         // W2-01's resolved 1-slot `RootPair` ranges) are already exact in `access.ranges`.
         let has_pool_pairs = access.ranges.iter().any(|r| r.pool_pairs);
         let roots = if has_pool_pairs {
-            d.root_heap_views.as_deref()?
+            d.root_heap_views?
         } else {
-            d.root_heap_views.as_deref().unwrap_or(&[])
+            d.root_heap_views.unwrap_or(&[])
         };
         let slots = access
             .ranges
@@ -734,6 +734,7 @@ impl Wave {
     }
 }
 
+#[derive(Default)]
 pub(super) struct PlannedPass<'d, 'r> {
     pub(super) active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
     /// Parallel to `active`: `true` when `active[i].1` is a synthetic buffer-only hazard barrier
@@ -1171,7 +1172,7 @@ mod tests {
 
     #[test]
     fn guest_heap_dispatch_without_guest_slots_joins_wave() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
         use objc2_foundation::NSString;
         use objc2_metal::{MTLDevice, MTLLibrary};
@@ -1194,8 +1195,8 @@ mod tests {
         let ranges = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
         let dispatch = || Dispatch {
             pipeline: &pipeline,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -1206,7 +1207,7 @@ mod tests {
                 buffer_only: true,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(Vec::new()),
+            root_heap_views: Some(&[]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -1443,7 +1444,7 @@ mod tests {
 
     #[test]
     fn fast_title_va_decoder_and_range_memo_match_gpu_resolution() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::guest_descriptor::{
             CONSTANT_DWORD3, GuestCompactEntry, buffer_dword3, buffer_words,
         };
@@ -1508,8 +1509,8 @@ mod tests {
         let r2 = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
         let mk = |pipe, ranges| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -1522,7 +1523,7 @@ mod tests {
                 va_aliases: false,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(Vec::new()),
+            root_heap_views: Some(&[]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -1581,7 +1582,7 @@ mod tests {
 
     #[test]
     fn unresolved_non_empty_guest_vsharp_sets_heap_unknown_and_keeps_raw_barrier() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
@@ -1613,8 +1614,8 @@ mod tests {
         let r1 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
         let mk = |pipe, ranges| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -1717,7 +1718,7 @@ mod tests {
 
     #[test]
     fn a_listed_program_is_waited_for_and_no_other() {
-        use crate::backend::{HeapAccess, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, Heaps};
         use BarrierBefore::{Arguments, Plain, TitleBuffers};
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
@@ -1725,8 +1726,8 @@ mod tests {
         let (listed, other) = make_test_pipelines(&metal);
         let dispatch = |pipeline, groups, barrier_before| Dispatch {
             pipeline,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Option::None, sampler: Option::None },
             heap_access: HeapAccess::default(),
             root_heap_views: Option::None,
@@ -1771,7 +1772,7 @@ mod tests {
 
     #[test]
     fn unbounded_textures_only_allows_elision_while_unbounded_buffers_forces_barrier() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -1797,8 +1798,8 @@ mod tests {
         }];
         let mk = |pipe, root_slot, all_stages| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -1812,7 +1813,7 @@ mod tests {
                 buffer_only: false,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(vec![(root_slot, true)]),
+            root_heap_views: Some(vec![(root_slot, true)].leak()),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -1868,7 +1869,7 @@ mod tests {
 
     #[test]
     fn read_only_textures_with_exact_buffer_slots_do_not_bail_to_heap_unknown() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -1920,8 +1921,8 @@ mod tests {
         ];
         let mk = |pipe, ranges, roots| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -1943,8 +1944,8 @@ mod tests {
             barrier_before: None,
         };
         let dispatches = [
-            mk(&p1, &ro_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &ro_tex_and_pair, Some(vec![(5, true)])),
+            mk(&p1, &ro_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &ro_tex_and_pair, Some(&[(5, true)])),
         ];
         let mut wave = Wave::default();
         wave.add(&metal, &dispatches[0], false, false, &resolve);
@@ -1984,8 +1985,8 @@ mod tests {
             },
         ];
         let rw_dispatches = [
-            mk(&p1, &rw_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &ro_tex_and_pair, Some(vec![(5, true)])),
+            mk(&p1, &rw_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &ro_tex_and_pair, Some(&[(5, true)])),
         ];
         let mut rw_wave = Wave::default();
         rw_wave.add(&metal, &rw_dispatches[0], false, false, &resolve);
@@ -2023,8 +2024,8 @@ mod tests {
             },
         ];
         let buf_tex_dispatches = [
-            mk(&p1, &ro_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &buf_tex_and_pair, Some(vec![(5, true)])),
+            mk(&p1, &ro_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &buf_tex_and_pair, Some(&[(5, true)])),
         ];
         let mut bt_wave = Wave::default();
         bt_wave.add(&metal, &buf_tex_dispatches[1], false, false, &resolve);
@@ -2062,8 +2063,8 @@ mod tests {
             },
         ];
         let typed_disjoint = [
-            mk(&p1, &ro_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &typed_range, Some(vec![(5, false)])),
+            mk(&p1, &ro_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &typed_range, Some(&[(5, false)])),
         ];
         let mut typed_wave = Wave::default();
         typed_wave.add(&metal, &typed_disjoint[1], false, false, &resolve);
@@ -2082,7 +2083,7 @@ mod tests {
 
     #[test]
     fn exact_non_pool_pair_ranges_elide_without_root_heap_views() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -2116,8 +2117,8 @@ mod tests {
         }];
         let mk = |pipe, ranges| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -2167,7 +2168,7 @@ mod tests {
 
     #[test]
     fn buffer_only_synthetic_hazards_select_buffers_only_barrier_scope() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use crate::gfx::compute_barriers::Mode;
         use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
         use objc2_metal::MTLBarrierScope;
@@ -2208,8 +2209,8 @@ mod tests {
         ];
         let mk = |pipe, ranges, barrier_before| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -2372,9 +2373,9 @@ mod tests {
             pool_pairs: false,
         }];
         let mut d0 = mk(&p1, &typed_pair_0, None);
-        d0.root_heap_views = Some(vec![(4, true)]);
+        d0.root_heap_views = Some(&[(4, true)]);
         let mut d1 = mk(&p2, &raw_pair_1, None);
-        d1.root_heap_views = Some(vec![(5, true)]);
+        d1.root_heap_views = Some(&[(5, true)]);
         let d2 = mk(&p1, &raw_read_5, None);
         let merged = [d0, d1, d2];
         let (planned_merged, _) = plan_with_mode(
@@ -2396,7 +2397,7 @@ mod tests {
 
     #[test]
     fn read_only_host_resources_and_disjoint_root_cbv_allow_exact_hazard_elision() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -2422,8 +2423,8 @@ mod tests {
         let cbv_disjoint = [(metal.gpu_address(&pool, unsafe { pool.base.add(512) }), 256u64)];
         let d0 = Dispatch {
             pipeline: &p1,
-            root: RootArgs::default(),
-            resources: vec![&host_table],
+            root: &[],
+            resources: vec![&host_table].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2437,7 +2438,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(0, true)]),
+            root_heap_views: Some(&[(0, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2446,8 +2447,8 @@ mod tests {
         };
         let d1 = Dispatch {
             pipeline: &p2,
-            root: RootArgs::default(),
-            resources: vec![&host_table, &pool],
+            root: &[],
+            resources: vec![&host_table, &pool].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2461,7 +2462,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &cbv_disjoint,
             },
-            root_heap_views: Some(vec![(1, true)]),
+            root_heap_views: Some(&[(1, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2487,8 +2488,8 @@ mod tests {
         let cbv_overlap = [(metal.gpu_address(&pool, pool.base), 256u64)];
         let d0_w = Dispatch {
             pipeline: &p1,
-            root: RootArgs::default(),
-            resources: vec![&host_table],
+            root: &[],
+            resources: vec![&host_table].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2502,7 +2503,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(0, true)]),
+            root_heap_views: Some(&[(0, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2511,8 +2512,8 @@ mod tests {
         };
         let d1_overlap = Dispatch {
             pipeline: &p2,
-            root: RootArgs::default(),
-            resources: vec![&host_table, &pool],
+            root: &[],
+            resources: vec![&host_table, &pool].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2526,7 +2527,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &cbv_overlap,
             },
-            root_heap_views: Some(vec![(1, true)]),
+            root_heap_views: Some(&[(1, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2551,8 +2552,8 @@ mod tests {
         // 3. `untracked_resources: true` conservatively sets WHOLE_BUFFER and keeps the barrier.
         let d0_u = Dispatch {
             pipeline: &p1,
-            root: RootArgs::default(),
-            resources: vec![&pool],
+            root: &[],
+            resources: vec![&pool].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2566,7 +2567,7 @@ mod tests {
                 untracked_resources: true,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(0, true)]),
+            root_heap_views: Some(&[(0, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2575,8 +2576,8 @@ mod tests {
         };
         let d1_u = Dispatch {
             pipeline: &p2,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2590,7 +2591,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(1, true)]),
+            root_heap_views: Some(&[(1, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2616,7 +2617,7 @@ mod tests {
 
     #[test]
     fn pure_waw_skips_synthetic_barrier_while_raw_war_and_title_buffers_narrow() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -2634,8 +2635,8 @@ mod tests {
 
         let mk = |pipe, ranges, all_stages, barrier_before| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages,
@@ -2647,7 +2648,7 @@ mod tests {
                 unbounded_buffers: false,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(vec![(0, ranges[0].writes)]),
+            root_heap_views: Some(vec![(0, ranges[0].writes)].leak()),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,

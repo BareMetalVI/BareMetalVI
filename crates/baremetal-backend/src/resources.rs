@@ -1145,11 +1145,11 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
-    /// [`Self::submit_passes`], after which the backend may go on reading the render passes' draws
-    /// on another thread, as long as it holds a clone of `reader`; without one it may not.
+    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws and
+    /// dispatches on another thread, as long as it holds a clone of `reader`; without one it may not.
     ///
     /// # Safety
-    /// Until then the draws, and all they borrow, stay where and as they are.
+    /// Until then the draws and dispatches, and all they borrow, stay where and as they are.
     unsafe fn submit_passes_kept(
         &self,
         queue: &Self::Queue,

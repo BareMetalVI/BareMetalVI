@@ -55,10 +55,11 @@ pub(super) enum Switch {
     CheckEarly,
     LightLayers,
     KeepTypedViews,
+    EncodeDispatches,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 42] = [
+    const ALL: [(Self, switches::Switch); 43] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -101,6 +102,7 @@ impl Switch {
         (Self::CheckEarly, switches::CHECK_EARLY),
         (Self::LightLayers, switches::LIGHT_LAYERS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
+        (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
     ];
 
     /// The switch whose full name is `name`.
@@ -427,6 +429,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
+        baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
         baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));

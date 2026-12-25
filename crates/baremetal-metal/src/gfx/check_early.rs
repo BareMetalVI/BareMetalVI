@@ -297,6 +297,7 @@ mod tests {
                 fragment: false,
                 pool_pairs: false,
             }];
+            let resources = [&self.buf];
             let dispatches: Vec<_> = steps
                 .iter()
                 .map(|&(barrier_before, from, counter, writes)| {
@@ -304,13 +305,11 @@ mod tests {
                     let spin = if a + b == 0 { 0 } else { 400_000 };
                     Dispatch {
                         pipeline: &self.step,
-                        root: RootArgs(
-                            [counter as u32, spin, a, b, writes[0].1, writes[1].1]
-                                .iter()
-                                .flat_map(|w| w.to_le_bytes())
-                                .collect(),
-                        ),
-                        resources: vec![&self.buf],
+                        root: [counter as u32, spin, a, b, writes[0].1, writes[1].1]
+                            .map(u32::to_le_bytes)
+                            .concat()
+                            .leak(),
+                        resources: &resources,
                         heaps: Heaps {
                             resource: Some(&self.heap),
                             sampler: None,
@@ -342,7 +341,13 @@ mod tests {
                 passes: &[Pass::Compute(&dispatches)],
                 signals: &[(&self.fence, self.done)],
             };
-            self.metal.submit_passes(&self.queue, &work).unwrap();
+            let reader = std::sync::Arc::new(());
+            // SAFETY: the dispatches and what they borrow live, unchanged, until after the wait.
+            unsafe {
+                self.metal
+                    .submit_passes_kept(&self.queue, &work, Some(&reader))
+            }
+            .unwrap();
             assert!(self.metal.wait(&self.fence, self.done, 5000));
             // The completed handler runs after the fence.
             let start = std::time::Instant::now();

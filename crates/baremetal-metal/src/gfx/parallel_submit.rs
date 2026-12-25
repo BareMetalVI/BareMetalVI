@@ -741,13 +741,13 @@ fn encode_gates_into_worker(
         .gates_pso
         .ok_or_else(|| "no precompiled gates pipeline".to_string())?;
     let (uses, dispatches) = (&mut ctx.use_resource_count, &mut ctx.gate_dispatch_count);
+    let ring = &mut ctx.gate_table_ring;
     crate::encode_parallel::encode_gates_core(
-        shared.dev,
         gates_pso,
         None,
         &mut ctx.gate_table_scratch,
         &mut ctx.gate_used_scratch,
-        &mut ctx.gate_table_ring,
+        |len| ring.alloc(shared.dev, len, GATE_RING_ALIGN),
         e,
         records,
         shared.set_on_queue,
@@ -803,25 +803,32 @@ pub(super) enum ComputeGateOp<'a> {
     ),
 }
 
+/// What the loop over a compute pass's dispatches goes by beside their plan.
+#[derive(Clone, Copy)]
+pub(super) struct ComputePass {
+    pub(super) barriers: compute_barriers::ComputeBarriers,
+    pub(super) mode: compute_barriers::Mode,
+    pub(super) barriers_enabled: bool,
+    pub(super) pass_buffer_only: bool,
+    pub(super) batch_gates: bool,
+    pub(super) set_on_queue: bool,
+    pub(super) dedup: bool,
+    /// Where in its buffer the copies made early start (`check_early`).
+    pub(super) early: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     planned: &compute_hazards::PlannedPass<'d, 'r>,
-    barriers: &compute_barriers::ComputeBarriers,
-    mode: compute_barriers::Mode,
-    barriers_enabled: bool,
-    pass_buffer_only: bool,
-    batch_gates: bool,
-    set_on_queue: bool,
-    dedup: bool,
+    pass: ComputePass,
     gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
-    // Where in its buffer the copies made early start (`check_early`).
-    early: Option<usize>,
     mut encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
     mut on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
 ) -> Result<(), String> {
+    let ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup, early } = pass;
     let active = &planned.active;
     let mut gates = 0usize;
     let mut wave_end = 0usize;
@@ -918,7 +925,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
         }
         bind_root_compute_into(
             e,
-            &d.root,
+            d.root,
             &d.heaps,
             d.pipeline.1.as_ref(),
             &mut bound_heaps,
@@ -1019,15 +1026,17 @@ fn encode_compute_planned_worker(
     encode_compute_dispatches_into(
         &e,
         planned,
-        &barriers,
-        shared.narrow_mode,
-        barriers_enabled,
-        pass_buffer_only,
-        shared.batch_gates,
-        shared.set_on_queue,
-        shared.dedup,
+        ComputePass {
+            barriers,
+            mode: shared.narrow_mode,
+            barriers_enabled,
+            pass_buffer_only,
+            batch_gates: shared.batch_gates,
+            set_on_queue: shared.set_on_queue,
+            dedup: shared.dedup,
+            early: None,
+        },
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
-        None,
         |op| match op {
             ComputeGateOp::Batch(recs, out, _) => {
                 encode_gates_into_worker(shared, ctx, &e, recs, out, None, true)

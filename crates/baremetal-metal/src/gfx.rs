@@ -5,7 +5,7 @@
 //! (`IRDescriptorTableSetBuffer` / `SetTexture` / `SetSampler`, 24-byte entries), so no Apple header
 //! is needed at build time.
 
-use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
+use crate::backend::{ComputeBackend, HeapAccess, Heaps, STAGE_FIRST, STAGE_FRAGMENT};
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
@@ -37,10 +37,10 @@ mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
 pub(crate) mod rec;
-pub use rec::{encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, hold_encode_thread, set_encode_thread};
+pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, hold_encode_thread, set_encode_thread};
 pub mod structures;
 use parallel_submit::{
-    ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
+    ComputeGateOp, ComputePass, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,
 };
 use objc2::Message;
@@ -2308,7 +2308,7 @@ impl Metal {
     fn bind_root_compute(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        root: &RootArgs,
+        root: &[u8],
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
         bound_heaps: &mut [Option<usize>; 2],
@@ -3506,7 +3506,7 @@ impl GraphicsBackend for Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
-                    self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps, pass_guest)
+                    self.encode_compute(&cb, dispatches, reader, set_on_queue, order, &mut attached_heaps, pass_guest)
                 }
                 Pass::Upscale(pass) => {
                     self.encode_upscale(&cb, pass, order);
@@ -5858,7 +5858,7 @@ kernel void gates(constant GateEntry *table [[buffer(20)]],
 }
 "#;
 
-/// One indirect record of a render pass ([`Metal::encode_gates`]): its count word and index (if
+/// One indirect record of a render pass ([`Metal::encode_gates_into`]): its count word and index (if
 /// counted), the record, its words, its kind and the trace's name for its pipeline.
 pub(crate) struct GateRecord<'a> {
     pub(crate) count: Option<(&'a Buffer, *const u8, u32)>,
@@ -5868,7 +5868,7 @@ pub(crate) struct GateRecord<'a> {
     pub(crate) pipe: u32,
 }
 
-/// Bytes between two records' words in what [`Metal::encode_gates`] writes: the five words a
+/// Bytes between two records' words in what [`Metal::encode_gates_into`] writes: the five words a
 /// record runs at most, then as many for what it asked for.
 pub(crate) const GATE_STRIDE: usize = 40;
 
@@ -5962,7 +5962,7 @@ impl Metal {
     /// words go to `out` ([`Self::gate_buffer`]) at `out_at`, where the indirect command reads them.
     /// A compute pass's records are gated one by one, each just before its dispatch (an earlier
     /// dispatch of the pass may write a later one's record); a render pass's, all at once
-    /// ([`Self::encode_gates`]).
+    /// ([`Self::encode_gates_into`]).
     #[allow(clippy::too_many_arguments)]
     fn encode_gate(
         &self,
@@ -5991,6 +5991,7 @@ impl Metal {
         )
     }
 
+    #[cfg(test)]
     fn encode_gates(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -6015,12 +6016,11 @@ impl Metal {
         let mut used = self.gate_used_scratch.borrow_mut();
         let mut ring = self.gate_table_ring.borrow_mut();
         crate::encode_parallel::encode_gates_core(
-            &self.dev,
             self.gate_kernel(&self.gates, "gates")?,
             self.gate_stats.as_ref().map(|(b, _)| &**b),
             &mut table,
             &mut used,
-            &mut ring,
+            |len| ring.alloc(&self.dev, len, GATE_RING_ALIGN),
             e,
             records,
             set_on_queue,
@@ -6070,6 +6070,8 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        // For dispatches that stay as they are while it has clones (`submit_passes_kept`).
+        reader: Option<&std::sync::Arc<()>>,
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
@@ -6140,50 +6142,51 @@ impl Metal {
         let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
         let mode_early = check_early::mode();
         let gate_out = if records > 0 { Some(self.checked_copies(mode_early, records)?) } else { None };
-        let mut twice = Vec::new();
-        encode_compute_dispatches_into(
-            &e,
-            &planned,
-            &barriers,
-            mode,
-            barriers_enabled,
-            pass_buffer_only,
-            batch_gates,
-            set_on_queue,
-            encode_dedup(),
-            gate_out.as_ref().map(|(g, off)| (&**g, *off)),
-            gate_out.as_ref().and_then(|&(_, off)| mode_early.place(off, records)),
-            |op| match op {
-                ComputeGateOp::Batch(recs, out, early) => {
-                    if let (check_early::Mode::Verify, Some(behind)) = (mode_early, early) {
-                        twice.extend(recs.iter().zip(out.2..).map(|(r, at)| check_early::Twice { at, words: r.words, pipe: r.pipe, behind }));
+        let early = gate_out.as_ref().and_then(|&(_, off)| mode_early.place(off, records));
+        let mut on_heaps = |heaps: &Heaps<'_, Metal>| {
+            for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
+                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            }
+        };
+        let pass = ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup: encode_dedup(), early };
+        // What compares the early copies is kept by this thread.
+        let reader = reader.filter(|_| mode_early != check_early::Mode::Verify);
+        // SAFETY: a reader comes with dispatches that stay as they are while it has clones.
+        if !unsafe { self.hand_over_dispatches(cb, &mut planned, reader, pass, records, &gate_out, &mut on_heaps) }? {
+            let mut twice = Vec::new();
+            encode_compute_dispatches_into(
+                &e,
+                &planned,
+                pass,
+                gate_out.as_ref().map(|(g, off)| (&**g, *off)),
+                |op| match op {
+                    ComputeGateOp::Batch(recs, out, early) => {
+                        if let (check_early::Mode::Verify, Some(behind)) = (mode_early, early) {
+                            twice.extend(recs.iter().zip(out.2..).map(|(r, at)| check_early::Twice { at, words: r.words, pipe: r.pipe, behind }));
+                        }
+                        self.encode_gates_into(&e, recs, set_on_queue, out, None, early.is_none())
                     }
-                    self.encode_gates_into(&e, recs, set_on_queue, out, None, early.is_none())
-                }
-                ComputeGateOp::Single(count, rec, pipe, out) => {
-                    self.encode_gate(&e, count, rec, 3, 2, set_on_queue, pipe, out)
-                }
-            },
-            |heaps| {
-                for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
-                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-                }
-            },
-            || self.count(|c| c.use_resource += 1),
-            |pso_key, d, gated| {
-                if let (true, Some((g, at))) = (self.trace_fails, gated) {
-                    let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
-                    self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
-                }
-                if self.gate_stats.is_some() {
-                    self.cb_pipes.borrow_mut().push((pso_key as u32, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
-                }
-            },
-        )?;
-        if let Some((out, _)) = gate_out
-            && !twice.is_empty()
-        {
-            self.compare_later(out, twice);
+                    ComputeGateOp::Single(count, rec, pipe, out) => {
+                        self.encode_gate(&e, count, rec, 3, 2, set_on_queue, pipe, out)
+                    }
+                },
+                on_heaps,
+                || self.count(|c| c.use_resource += 1),
+                |pso_key, d, gated| {
+                    if let (true, Some((g, at))) = (self.trace_fails, gated) {
+                        let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
+                        self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
+                    }
+                    if self.gate_stats.is_some() {
+                        self.cb_pipes.borrow_mut().push((pso_key as u32, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
+                    }
+                },
+            )?;
+            if let Some((out, _)) = gate_out
+                && !twice.is_empty()
+            {
+                self.compare_later(out, twice);
+            }
         }
         if let Some(o) = order {
             o.update_compute(&e);
@@ -6336,7 +6339,7 @@ impl Metal {
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };
-        let (mut gates, records) = collect_render_gate_records(rp);
+        let (mut gates, mut records) = collect_render_gate_records(rp);
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
@@ -6352,7 +6355,11 @@ impl Metal {
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
-            let (g, base_off) = self.encode_gates(&c, &records, set_on_queue)?;
+            let (g, base_off) = self.gate_buffer(records.len())?;
+            // SAFETY: a reader comes with draws that stay as they are while it has clones.
+            if !unsafe { self.hand_over_gates(cb, &mut records, reader, set_on_queue, (&g, base_off)) }? {
+                self.encode_gates_into(&c, &records, set_on_queue, (&g, base_off, 0), None, false)?;
+            }
             if self.trace_fails {
                 let at = g.contents().as_ptr() as usize + base_off;
                 let mut args = self.trace_args.borrow_mut();
@@ -6547,14 +6554,14 @@ fn render_encoder_error(rp: &RenderPass<'_, Metal>) -> String {
 
 fn bind_root_compute_into(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-    root: &RootArgs,
+    root: &[u8],
     heaps: &Heaps<'_, Metal>,
     statics: Option<&StaticSamplers>,
     bound_heaps: &mut [Option<usize>; 2],
     bound_static: &mut Option<usize>,
     held: &mut Held,
 ) {
-    StaticSamplers::with_args(statics, &root.0, |root| {
+    StaticSamplers::with_args(statics, root, |root| {
         if !root.is_empty() && held.args_changed(0, root) {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
             unsafe {
@@ -7626,11 +7633,11 @@ mod render_target_tests {
             m.name_pipeline(&kernel, "compute no_work");
             let dispatch = |barrier_before| Dispatch {
                 pipeline: &kernel,
-                root: RootArgs::default(),
-                resources: vec![],
+                root: &[],
+                resources: &[],
                 heaps: Heaps::default(),
                 heap_access: Default::default(),
-                root_heap_views: Some(vec![]),
+                root_heap_views: Some(&[]),
                 groups: [1; 3],
                 threads_per_group: [1; 3],
                 indirect: None,
@@ -10665,7 +10672,7 @@ mod unaligned_typed_view_tests {
         ];
         let (out, base_off) = m.gate_buffer(gate_records.len()).unwrap();
         m.encode_gates_into(&e, &gate_records, false, (&out, base_off, 0), None, true).unwrap();
-        m.bind_root_compute(&e, &RootArgs::default(), &Heaps::default(), None, &mut [None, None], &mut bound_static, &mut held);
+        m.bind_root_compute(&e, &[], &Heaps::default(), None, &mut [None, None], &mut bound_static, &mut held);
         e.endEncoding();
     }
 

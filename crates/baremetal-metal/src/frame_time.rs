@@ -611,6 +611,10 @@ metrics! {
     EncodeLetGoMoved => ("encode_let_go_moved", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDispatches => ("encode_dispatches", Ms),
+    EncodeDispatchesMoved => ("encode_dispatches_moved", Count),
+    EncodeDispatchesChecked => ("encode_dispatches_checked", Count),
+    EncodeDispatchesDiffers => ("encode_dispatches_differs", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
@@ -774,6 +778,8 @@ impl Metric {
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
                     | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
+                    | Self::EncodeDispatches | Self::EncodeDispatchesMoved
+                    | Self::EncodeDispatchesChecked | Self::EncodeDispatchesDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::LightLayersPasses | Self::LightLayers
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
