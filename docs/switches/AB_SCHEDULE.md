@@ -19,6 +19,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
 `BAREMETAL_SUBMIT_LEAD`,
 `BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`,
+`BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
 `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
 `BAREMETAL_CROWD_DENSITY`, and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
@@ -40,6 +41,7 @@ points to: the ray programs bound in earlier runs are then made with the title's
 phase with `0` dispatches that (`second_form` counts them). Leave `BAREMETAL_BVH_SKIP` off with it.
 With `BAREMETAL_RAY_COUNT` a program that writes to images only is dispatched with both walks each
 time, the phase's walk last: both count the same rays (`own_walk` in the log); times mean nothing then.
+`BAREMETAL_COVERED_LEVELS=1` in a phase brings back no texture given up in an earlier one.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
 `BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the
@@ -47,6 +49,10 @@ schedule is their launch value, and in a phase with `0` every structure is built
 `BAREMETAL_METAL_RT_REFIT_BUNCH` too; let a phase without it come after one with full builds only,
 since the levels keep the turns they had.
 `BAREMETAL_METAL_RT_HOLD` too: a phase with it builds no structure, and its rays all miss.
+`BAREMETAL_LIST_TARGETS_LOCAL` is live. `BAREMETAL_FENCE_OFFLOCK` and `BAREMETAL_TWIN_BITS` too, in a run
+started with them on: the list of fences is made at the start, and a descriptor heap gets the form of its
+maps when it is made. A phase with `TWIN_BITS=0` searches the index over those maps, a little dearer (up to
+0.1 ms a frame in the benchmark) than in a run without the switch.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
 

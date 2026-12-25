@@ -46,12 +46,12 @@ pub(crate) fn small_cuts_mismatch(what: &str, index: usize) {
     }
 }
 
-/// `BAREMETAL_TWIN_FAST`: a fast twin pass over `cmds` commands.
-pub(crate) fn twin_fast_pass(cmds: usize) {
+/// `BAREMETAL_TWIN_FAST`: a fast twin pass over `cmds` commands; `by_bits`: the way of `BAREMETAL_TWIN_BITS`.
+pub(crate) fn twin_fast_pass(cmds: usize, by_bits: bool) {
     #[cfg(target_os = "macos")]
-    frame_time::count(Metric::TwinFastHits, cmds as u64);
+    frame_time::count(if by_bits { Metric::TwinBits } else { Metric::TwinFastHits }, cmds as u64);
     #[cfg(not(target_os = "macos"))]
-    let _ = cmds;
+    let _ = (cmds, by_bits);
 }
 
 /// `BAREMETAL_TWIN_FAST=verify`: the fast twin pass disagreed with the legacy one.

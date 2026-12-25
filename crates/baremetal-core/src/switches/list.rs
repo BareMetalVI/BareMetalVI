@@ -230,6 +230,10 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
+        "A placed texture view covers only the memory of the levels it shows, not of the texture's whole mip chain";
+    COVERED_NAMED: Bool = "off", Gpu, Experimental, Number,
+        "Makes a covered texture copy again before a submission whose tables name it";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,
@@ -586,6 +590,8 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    TWIN_BITS: Enum = "0", Gpu, Experimental, Value,
+        "1 asks the heap for a table's depth twins, not a sorted index; verify: as TWIN_FAST=verify (expires 2027-01-25)", requires TWIN_FAST;
     TWIN_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17)";
     TYPED_WRITES_UNCHECKED: Bool = "off", Gpu, Experimental, Number,

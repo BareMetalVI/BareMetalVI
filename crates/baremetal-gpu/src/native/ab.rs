@@ -40,11 +40,16 @@ pub(super) enum Switch {
     MetalRtRefitBunch,
     BvhSkip,
     MetalRtHold,
+    ListTargetsLocal,
+    FenceOfflock,
+    TwinBits,
+    CoveredLevels,
+    CoveredNamed,
     RayQueries,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 28] = [
+    const ALL: [(Self, switches::Switch); 33] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -72,6 +77,11 @@ impl Switch {
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
         (Self::BvhSkip, switches::BVH_SKIP),
         (Self::MetalRtHold, switches::METAL_RT_HOLD),
+        (Self::ListTargetsLocal, switches::LIST_TARGETS_LOCAL),
+        (Self::FenceOfflock, switches::FENCE_OFFLOCK),
+        (Self::TwinBits, switches::TWIN_BITS),
+        (Self::CoveredLevels, switches::COVERED_LEVELS),
+        (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
     ];
 
@@ -250,6 +260,9 @@ impl Schedule {
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
                 // Its programs are looked at from the start.
                 Switch::BvhSkip => super::bvh_skip::at_launch(),
+                // The registry of fences is made as the title starts; a heap's maps are made fast or not with the heap.
+                Switch::FenceOfflock => registered.on(),
+                Switch::TwinBits => registered.value() != "0",
                 // The title's own walks are made before it starts.
                 Switch::RayQueries => super::shaders::walks_in_turn(),
                 _ => true,
@@ -569,12 +582,15 @@ mod tests {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
         assert!(Schedule::parse("HIT_SKIP=1;2s").is_ok());
+        assert!(Schedule::parse("LIST_TARGETS_LOCAL=1;2s").is_ok());
         for (spec, on) in [
             ("FAST_ORDER=0;60s", baremetal_metal::gfx::fast_order_at_launch()),
             ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
             ("SHADER_OPT_B=1;60s", crate::native::shaders::second_bits() != 0),
+            ("FENCE_OFFLOCK=1;60s", switches::FENCE_OFFLOCK.on()),
+            ("TWIN_BITS=1;60s", switches::TWIN_BITS.value() != "0"),
             ("RAY_QUERIES=0;60s", crate::native::shaders::walks_in_turn()),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");

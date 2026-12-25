@@ -24,6 +24,8 @@ pub(super) use metal::*;
 #[cfg(target_os = "macos")]
 mod metal {
     use super::Factories;
+    use crate::native::ab::Switch;
+    use crate::native::fence_offlock;
     use crate::native::glue::MetalTitle;
     use crate::object::This;
     use baremetal_core::fast_hash::{HashMap, HashSet};
@@ -77,16 +79,17 @@ mod metal {
             .expect("shared device installed before the factories")
     }
 
+    /// Live in an A/B phase; a run started with it keeps the registry in every phase.
     pub(in crate::native) fn enabled() -> bool {
         #[cfg(test)]
         if TEST_ON.load(Ordering::Relaxed) {
             return true;
         }
-        super::super::fence_offlock()
+        Switch::FenceOfflock.enabled(fence_offlock())
     }
 
     pub(in crate::native) fn install(title: &mut MetalTitle) {
-        if enabled() || cfg!(test) {
+        if fence_offlock() || cfg!(test) {
             ACCESS.get_or_init(|| Access {
                 device: title.host.backend.shared_sync_device(),
                 fences: Mutex::default(),

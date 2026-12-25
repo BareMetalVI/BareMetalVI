@@ -183,6 +183,8 @@ metrics! {
     ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
     TwinFastMismatch => ("twin_fast_mismatch", Count),
+    // Commands whose twins `BAREMETAL_TWIN_BITS` looked up; `twin` is the time.
+    TwinBits => ("twin_bits", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
@@ -216,6 +218,8 @@ metrics! {
     DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
+    // Due refreshes a sync or submit hold left to the next lock drop (`BAREMETAL_LIST_TARGETS_LOCAL`).
+    RefreshesLeft => ("refreshes_left", Count),
     Submits => ("submits", Count),
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
@@ -417,6 +421,15 @@ metrics! {
     HitSkip => ("hit_skip", Count),
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
+    // Placed copies given up because a newer placement covers them. `BAREMETAL_COVERED_LEVELS`:
+    // placements that covered less than their mip chain. `BAREMETAL_COVERED_NAMED`: copies made again
+    // because a dispatch's or a draw's table names them, their KiB, and those left away for room.
+    CoveredGone => ("covered_gone", Count),
+    CoveredLevels => ("covered_levels", Count),
+    CoveredDispatch => ("covered_dispatch", Count),
+    CoveredDraw => ("covered_draw", Count),
+    CoveredKib => ("covered_kib", Count),
+    CoveredNoRoom => ("covered_no_room", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -620,6 +633,8 @@ impl Metric {
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
+                    | Self::CoveredKib | Self::CoveredNoRoom
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
@@ -638,6 +653,8 @@ impl Metric {
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
+                    | Self::RefreshesLeft | Self::FenceOfflockHits
+                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
             )
     }
 }
