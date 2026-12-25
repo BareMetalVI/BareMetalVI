@@ -30,7 +30,7 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### What we are working on now
 
-This is in `main` since 25 December, and all of it is off by default. `tools/macos/run-native.sh --hardware-rays` switches on what we tested together (see [Try the new version](#try-the-new-version)). The numbers are from our own test runs that day on an M5 Pro with 48 GB (native arm64, headless, Series X, hardware ray tracing on, 1280x720 scaled up to 1080p). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
+This is in `main` since 25 December. Ray tracing and nearly everything else here is off by default; a few repairs always act, two of them in the shader translation. `tools/macos/run-native.sh --hardware-rays` switches on what we tested together (see [Try the new version](#try-the-new-version)). The numbers are from our own test runs that day on an M5 Pro with 48 GB (native arm64, headless, Series X, hardware ray tracing on, 1280x720 scaled up to 1080p). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
 
 | Work | So far |
 | --- | --- |
@@ -52,7 +52,7 @@ Known problems with the option on:
 
 ### Progress
 
-The percentages are our own estimates, not measurements. Last update: 25 December 2026. They describe `main` with `--hardware-rays`. A plain start is still where it was on 8 December: about 65% overall and about 12 fps.
+The percentages are our own estimates, not measurements. Last update: 25 December 2026. They describe `main` with `--hardware-rays`. For a plain start our last figures are from 8 December: about 65% overall and about 12 fps.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -65,7 +65,7 @@ The percentages are our own estimates, not measurements. Last update: 25 Decembe
 | Picture correctness in the world | `████████░░` | 80% | Far trees are missing, and after a few starts some near plants. The older faults (exploded geometry, missing bodies) did not show in our latest runs, but those cover only one house, one street and one drive |
 | Lighting | `████████░░` | 80% | Ray-traced light works indoors and outdoors. After driving into another district the shade often turns nearly black |
 | Stability in the world | `██████░░░░` | 60% | No GPU hang in about 20 minutes in the world with the option's settings, but no run was longer than 4 minutes there. Rare crashes remain, and 16 GB Macs run out of GPU memory |
-| Frame rate in the world | `███████░░░` | 75% | About 23 to 25 fps with hardware ray tracing on an M5 Pro; the goal is 30 fps. The GPU is the limit now. A plain start is at about 12 fps (82.5 ms per frame in the house scene on an M5 Max with the reference command). See [Speed](#speed) below |
+| Frame rate in the world | `███████░░░` | 75% | About 23 to 25 fps with hardware ray tracing on an M5 Pro; the goal is 30 fps. The GPU is the limit now. A plain start was at about 12 fps on 8 December (82.5 ms per frame in the house scene on an M5 Max with the reference command). See [Speed](#speed) below |
 | Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed. Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs. Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down |
 | **Overall, toward a playable first hour** | `████████░░` | **~75%** | |
 
@@ -78,7 +78,7 @@ Measured on an M5 Max, native arm64, headless, with the reference command from s
 | `main` before #180 | about 121 ms | about 8 |
 | #180 with `BAREMETAL_GUEST_DESCRIPTORS=0` | about 101 ms | about 10 |
 | #180 with `BAREMETAL_GD_DIRECT=0` | about 94 ms | about 11 |
-| **`main` now (defaults)** | **82.5 ms** (p95 about 106 to 113 ms) | **about 12** |
+| **`main` on 8 December (defaults)** | **82.5 ms** (p95 about 106 to 113 ms) | **about 12** |
 
 #180 landed the CPU roadmap work from #148 (see [docs/cpu-perf-roadmap.md](docs/cpu-perf-roadmap.md)) and a fixed lock-free direct path for guest descriptors. `BAREMETAL_GUEST_DESCRIPTORS=1` and `BAREMETAL_GD_DIRECT` are on by default; `=0` turns each off.
 
@@ -191,7 +191,7 @@ It summarises the newest log: frame rate over time, refused shaders, dropped wor
 
 `--hardware-rays` starts the title with ray tracing on the graphics chip and with everything we tested together with it. It is off by default.
 
-**Who can:** a Mac with an M3 or newer and at least 32 GB of memory. With 24 to 31 GB it starts with a warning: untested, please tell us. M1, M2 and Macs with less memory cannot use it. There the option stops with a message, and the plain start from step 2 works as before. So far it has run on one Mac only, an M5 Pro with 48 GB and macOS 27.
+**Who can:** a Mac with an M3 or newer and at least 32 GB of memory. With 24 to 31 GB it starts with a warning: untested, please tell us. M1, M2 and Macs with less memory cannot use it. There the option stops with a message; use the plain start from step 2. So far it has run on one Mac only, an M5 Pro with 48 GB and macOS 27.
 
 First get what is on [the list above](#get-it-running). Then, from a fresh clone:
 
