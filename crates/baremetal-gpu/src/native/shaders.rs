@@ -1186,6 +1186,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !more.is_empty() {
             vs_binding.typed_buf_masks = None;
             vs_binding.heap_typed_buffers |= vs_binding.typed_buffers && vs_binding.heap;
+            // Every pass is converted with this one layout, so without checks only where all have their own.
+            if more.iter().any(|pass| baremetal_shader::emit::Notes::of(&pass.dxil).own_checks.is_none()) {
+                vs_binding.fixed_reads = None;
+            }
         }
         // As for compute: without the host's layout the converter makes the user-data block a
         // root CBV (a pointer), while the host writes its dwords inline, so the shader reads its

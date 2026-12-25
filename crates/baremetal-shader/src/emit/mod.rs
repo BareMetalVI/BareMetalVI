@@ -653,7 +653,7 @@ pub struct Options {
     pub lone_skips: bool,
     /// Bits of `BAREMETAL_SHADER_OPT` this translation has whatever the variable says
     /// (`lower/shader_opt.rs`): the inexact maths, 2048, 4194304, 8388608 and 16777216, the
-    /// real branches, 33554432, and the range checks of its own, 8192.
+    /// real branches, 33554432, and the range checks of its own, 4096 and 8192.
     pub shader_opt: u32,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through

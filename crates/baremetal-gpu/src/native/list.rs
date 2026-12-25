@@ -992,7 +992,7 @@ pub struct Binding {
     /// Whether `BAREMETAL_SHADER_OPT` bit 1073741824 changed the program (its dispatches are counted).
     pub every_way: bool,
     /// The buffer reads nothing checks where the converter does not, of a program that checks its others itself
-    /// (`BAREMETAL_SHADER_OPT` bit 8192).
+    /// (`BAREMETAL_SHADER_OPT` bit 8192, and 4096 for a draw's programs, where there are none).
     pub fixed_reads: Option<Vec<baremetal_shader::emit::FixedReads>>,
     /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
     /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
@@ -1445,6 +1445,10 @@ impl Binding {
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::TypedUnchecked, 1);
         }
+        if self.memory && !bounds_checked {
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::OwnDrawChecks, 1);
+        }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,
             bounds_checked,
@@ -1456,7 +1460,8 @@ impl Binding {
     /// bounds checks on buffer accesses for this shader.
     ///
     /// Kept enabled for:
-    /// - Shaders binding the title page table (`memory`), where unmapped 64 KiB pages are size-0 views.
+    /// - Shaders binding the title page table (`memory`), where unmapped 64 KiB pages are size-0 views,
+    ///   unless the program checks its reads itself: a draw's, with `BAREMETAL_SHADER_OPT` bit 4096.
     /// - Shaders using `atomic_locks` (`VIEW_WRITES`) or writing to any buffer UAV (`has_buffer_uav`),
     ///   so stores through a null (size-0) buffer UAV are dropped rather than writing the shared null page.
     /// - Shaders whose only buffer UAVs are typed, unless `typed_unchecked`: the converter leaves a
@@ -1469,7 +1474,7 @@ impl Binding {
     /// host-allocated contiguous `view_addresses` table and texture-only UAV shaders, which
     /// Metal's texture unit bounds-checks in hardware).
     pub(crate) fn needs_bounds_check(&self) -> bool {
-        self.memory
+        self.memory && self.fixed_reads.is_none()
             || self.atomic_locks
             || self.has_buffer_uav
             || self.has_typed_buffer_uav && !self.typed_unchecked
@@ -4492,6 +4497,9 @@ mod title_view_cost {
 
         let with_memory = Binding { dwords: 8, memory: true, ..Binding::default() };
         assert!(with_memory.layout().unwrap().bounds_checked);
+        let own = Binding { fixed_reads: Some(Vec::new()), ..with_memory };
+        assert!(!own.layout().unwrap().bounds_checked, "it checks its reads itself");
+        assert!(Binding { has_buffer_uav: true, ..own }.layout().unwrap().bounds_checked, "but no write");
 
         let with_buf_uav = Binding { dwords: 8, has_buffer_uav: true, ..Binding::default() };
         assert!(with_buf_uav.layout().unwrap().bounds_checked);

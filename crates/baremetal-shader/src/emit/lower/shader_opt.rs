@@ -24,6 +24,9 @@
 //! - **2048, tested legacy multiply** (#745): `v_mul_legacy_f32` as the plain product, and 0 where
 //!   that is a NaN: another value than the console's only where a factor is a NaN already
 //!   (`bitcode/legacy_mul.rs`). With bit 4194304 that one's form is taken, with bit 524288 this one's.
+//! - **4096, own range checks in a draw** (#745): a vertex or mesh program that reads the title's memory
+//!   asks at each of its buffer reads what the converter would ask, and is converted without the
+//!   converter's checks, which keep an address of 64 bits alive for each (`bitcode/own_checks.rs`).
 //! - **8192, own range checks** (#745): a compute program that writes a typed buffer checks its
 //!   buffer reads itself, but for those at fixed offsets, whose views the host looks at before each
 //!   dispatch (`bitcode/own_checks.rs`). For `BAREMETAL_SHADER_OPT_B`: a second form is converted
@@ -65,10 +68,10 @@
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 8192, 262144, 524288, 1048576,
-//! 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 2048, 4194304,
-//! 8388608 and 16777216 do not: they change shading a little, and leave alone the programs that
-//! place a vertex or write depth. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 4096, 8192, 262144, 524288,
+//! 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 2048,
+//! 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the programs
+//! that place a vertex or write depth. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -87,7 +90,8 @@ pub(super) const NATIVE_WAVE32: u32 = 262144;
 pub(super) const LEGACY_MUL: u32 = 524288;
 /// The bit of the legacy multiplies with a test for a NaN (`bitcode/legacy_mul.rs`).
 pub(super) const TESTED_LEGACY_MUL: u32 = 2048;
-/// The bit of the range checks a program makes itself (`bitcode/own_checks.rs`).
+/// The bits of the range checks a program makes itself, of a draw and compute (`bitcode/own_checks.rs`).
+pub(super) const OWN_DRAW_CHECKS: u32 = 4096;
 pub(super) const OWN_CHECKS: u32 = 8192;
 /// The bit of the shorter normalized formats (`Lower::split_norm`).
 pub(super) const SHORT_NORMS: u32 = 1048576;

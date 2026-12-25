@@ -584,6 +584,8 @@ metrics! {
     ComputeHazardSkipped => ("compute_hazard_skipped", Count),
     // Pipelines made without the converter's bounds checks (`BAREMETAL_TYPED_WRITES_UNCHECKED`).
     TypedUnchecked => ("typed_unchecked", Count),
+    // Those of draws whose vertex or mesh program has range checks of its own (`BAREMETAL_SHADER_OPT` bit 4096).
+    OwnDrawChecks => ("own_draw_checks", Count),
     ComputeHazardRaw => ("compute_hazard_barriers_raw", Count),
     ComputeHazardWaw => ("compute_hazard_barriers_waw", Count),
     ComputeHazardWar => ("compute_hazard_barriers_war", Count),
@@ -811,7 +813,7 @@ impl Metric {
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
-                    | Self::TypedUnchecked
+                    | Self::TypedUnchecked | Self::OwnDrawChecks
                     | Self::OrderFences | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
