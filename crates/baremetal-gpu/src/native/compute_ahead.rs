@@ -11,7 +11,7 @@
 //! It gives way to the title: its threads are of the class macOS keeps on the efficiency cores,
 //! and a program is only begun while no compile of a frame is open, a quarter of the cores is idle
 //! and [`KEEP_MEMORY`] and `<GiB>` of the disk are free. The archive is its only record:
-//! the next start goes through the list again and passes what is there.
+//! the next start goes through the list again and reads what is there without such a pause.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -97,9 +97,13 @@ struct Work {
 impl Work {
     fn run(&self, maker: &Ahead) {
         thread::background();
+        let mut kind = 0;
         while let Some(file) = self.files.get(self.next.fetch_add(1, Relaxed)) {
-            self.wait_for_room(file);
-            let kind = match make(maker, file) {
+            // After one that was only read from the archive, the next is likely there too.
+            if kind == 0 {
+                self.wait_for_room(file);
+            }
+            kind = match make(maker, file) {
                 Some(true) => 0,
                 Some(false) => 1,
                 None => 2,

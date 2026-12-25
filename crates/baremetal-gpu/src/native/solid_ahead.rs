@@ -8,7 +8,8 @@
 //! The title describes all its pipelines when it starts, long before it draws with them. [`note`]
 //! keeps the descriptions of this kind, as the title gave them, in a file beside the kept
 //! containers. `translate --cache --pipelines` compiles them with no title running, and a start
-//! reads them from the archive ([`prepare`]) into the library the title's draws look in.
+//! reads them from the archive ([`prepare`]) into the library the title's draws look in, while the
+//! title loads.
 //! `solid_ahead=` on the frame line counts those a first draw found there, `solid_late=` those made
 //! for it.
 
@@ -118,14 +119,12 @@ pub fn pairs() -> Vec<(PathBuf, Option<PathBuf>)> {
 /// after `limit`: a start does not compile for minutes what the command was not run for.
 pub fn prepare(list: Vec<Solid>, limit: Duration, done: &AtomicUsize) -> PreparedCompute {
     let started = Instant::now();
-    let items = list.into_iter().map(|solid| (solid, None)).collect();
-    glue::in_rounds(items, done, |t, open| {
-        if started.elapsed() > limit {
-            (Vec::new(), 0, 0)
-        } else {
-            round(t, open)
-        }
-    })
+    // The programs are read here: a round holds the lock that the title's threads need.
+    let items = list.into_iter().map(|solid| {
+        let linked = (started.elapsed() <= limit).then(|| solid.linked());
+        (solid, linked.flatten())
+    });
+    glue::in_rounds(items, done, round)
 }
 
 type Open = (Solid, Option<Linked>);
@@ -138,9 +137,7 @@ fn round(t: &mut MetalTitle, open: Vec<Open>) -> (Vec<Open>, usize, usize) {
     t.compile_wait = Duration::ZERO;
     let (mut still, mut made, mut failed) = (Vec::new(), 0, 0);
     for (solid, linked) in open {
-        let Some(linked) = linked.or_else(|| solid.linked()) else {
-            continue;
-        };
+        let Some(linked) = linked else { continue };
         let put_off = t.shaders.put_off;
         let pipe = glue::linked_pipe(t, &linked, &solid.state, &solid.mesh);
         if t.shaders.put_off != put_off {
