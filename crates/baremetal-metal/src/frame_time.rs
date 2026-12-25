@@ -150,7 +150,7 @@ metrics! {
     BakeHeldKept => ("bake_held_kept", Count),
     // Their buffers that held something else by then and were searched again.
     BakeHeldChangedBufs => ("bake_held_changed_bufs", Count),
-    // Buffers' table entries with data of the title's own behind them, in scans that still held.
+    // Old buffers' table entries, half covered by the title's data, in scans that still held.
     BakeHeldTails => ("bake_held_tails", Count),
     BakeHeldRevalidated => ("bake_held_revalidated", Count),
     BakeHeldChanged => ("bake_held_changed", Count),
