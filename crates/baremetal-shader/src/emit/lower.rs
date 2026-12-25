@@ -19711,7 +19711,7 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         if walk::on() && self.answered_apart(b) {
-            return Err(unsupported(offset, walk::ANSWERED_APART).into());
+            return Err(unsupported(offset, walk::ANSWERED_APART));
         }
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.pass_exits.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
@@ -22820,7 +22820,7 @@ impl<'a> Lower<'a> {
                     let mut read = ys.iter().zip(ways).filter(|&(&y, n)| y != x && !self.dead_slot_on_edge(b, n, reg, lane)).map(|e| e.0);
                     let first = read.next();
                     if read.any(|y| Some(y) != first) {
-                        return Err(unsupported(p.blocks[b].offset, SCALAR_LANE_JOIN).into());
+                        return Err(unsupported(p.blocks[b].offset, SCALAR_LANE_JOIN));
                     }
                 }
                 self.s.m.set_phi(x, ys.into_iter().zip(qbs).collect());
