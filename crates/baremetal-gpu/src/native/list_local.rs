@@ -3528,7 +3528,7 @@ mod tests {
                         Cmd::Dispatch { groups: [1, 1, 1], .. } => "d1",
                         Cmd::Dispatch { groups: [2, 1, 1], .. } => "d2",
                         Cmd::Dispatch { groups: [3, 1, 1], .. } => "d3",
-                        Cmd::Barrier | Cmd::BufferBarrier => "barrier",
+                        Cmd::Barrier(_) => "barrier",
                         _ => "other",
                     })
                     .collect();
@@ -3548,7 +3548,7 @@ mod tests {
                     Cmd::Dispatch { groups: [1, 1, 1], .. } => "d1",
                     Cmd::Dispatch { groups: [2, 1, 1], .. } => "d2",
                     Cmd::Dispatch { groups: [3, 1, 1], .. } => "d3",
-                    Cmd::Barrier | Cmd::BufferBarrier => "barrier",
+                    Cmd::Barrier(_) => "barrier",
                     _ => "other",
                 })
                 .collect::<Vec<_>>()
@@ -4037,7 +4037,7 @@ mod tests {
             ),
             Cmd::Copy { dst, src, len } => format!("copy {dst:#x} {src:#x} {len}"),
             Cmd::Fill { dst, len, value } => format!("fill {dst:#x} {len} {value}"),
-            Cmd::Barrier => "barrier".into(),
+            Cmd::Barrier(kind) => format!("{kind:?}"),
             _ => panic!("not recorded here"),
         }
     }

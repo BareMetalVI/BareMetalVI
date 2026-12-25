@@ -519,6 +519,7 @@ const CLEAR_REFUSED: &str = "a render target clear with an implausible count";
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(target_os = "macos")]
     {
+        use baremetal_backend::backend::BarrierBefore;
         use baremetal_metal::frame_time::{self, Metric};
         let trace = frame_time::enabled();
         if trace {
@@ -540,9 +541,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             if crate::native::pass_on() {
                 crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, orders));
             }
-            if orders {
-                crate::native::glue::barrier(this);
-            }
+            // One that orders nothing may make an indirect argument all the same.
+            crate::native::glue::barrier_of(this, if orders { BarrierBefore::Title } else { BarrierBefore::Arguments });
         }
     }
     0
@@ -1533,6 +1533,7 @@ fn enhanced_access_orders(sync_before: u32, access_before: u32, access_after: u3
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
     if count > 0 && !_groups.is_null() {
+        use baremetal_backend::backend::BarrierBefore;
         use baremetal_metal::frame_time::{self, Metric};
         frame_time::count(Metric::BarrierEnhancedCalls, 1);
         const GLOBAL_GROUP: u32 = 0;
@@ -1540,6 +1541,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         const BUFFER_GROUP: u32 = 2;
         const LAYOUT_UNDEFINED: u32 = u32::MAX;
         const FLAG_DISCARD: u32 = 0x1;
+        // `D3D12_BARRIER_ACCESS`: after `COMMON` any use may follow.
+        const COMMON: u32 = 0;
+        const INDIRECT_ARGUMENT: u32 = 0x200;
         // The title passes `count` 16-byte barrier groups. Refused: a full barrier instead.
         let Some(groups) = title_items(_groups.cast::<BarrierGroup>(), count, BARRIERS_REFUSED)
         else {
@@ -1547,53 +1551,52 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             return;
         };
         let ownership = crate::native::textures::barrier_ownership();
-        let mut full_orders = false;
-        let mut buf_orders = false;
+        let mut kind = BarrierBefore::None;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
                 continue;
             }
             match g.kind {
-                GLOBAL_GROUP => full_orders = true,
+                GLOBAL_GROUP => kind = BarrierBefore::Title,
                 BUFFER_GROUP => {
                     let Some(bbs) = title_items(g.barriers.cast::<BufferBarrierHeader>(), g.count, BARRIERS_REFUSED)
                     else {
-                        full_orders = true;
+                        kind = BarrierBefore::Title;
                         continue;
                     };
                     if bbs.iter().any(|b| enhanced_access_orders(b.sync_before, b.access_before, b.access_after)) {
-                        buf_orders = true;
+                        kind = kind.and(BarrierBefore::PlainBuffers);
+                    }
+                    if bbs.iter().any(|b| b.access_after == COMMON || b.access_after & INDIRECT_ARGUMENT != 0) {
+                        kind = kind.and(BarrierBefore::Arguments);
                     }
                 }
                 TEXTURE_GROUP => {
                     // Its entries unread when refused: ordered on all of them.
                     let Some(tbs) = title_items(g.barriers.cast::<TextureBarrier>(), g.count, BARRIERS_REFUSED)
                     else {
-                        full_orders = true;
+                        kind = BarrierBefore::Title;
                         continue;
                     };
                     for tb in tbs {
                         if enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
                             || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
                         {
-                            full_orders = true;
+                            kind = kind.and(BarrierBefore::Plain);
                         }
                         if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
                     }
                 }
-                _ => full_orders = true,
+                _ => kind = BarrierBefore::Title,
             }
         }
-        let orders = full_orders || buf_orders;
         if crate::native::pass_on() {
-            crate::native::glue::pass_note_barrier(this, &describe_groups(groups, orders));
+            crate::native::glue::pass_note_barrier(this, &describe_groups(groups, kind.is_set()));
         }
-        if full_orders {
-            crate::native::glue::barrier(this);
-        } else if buf_orders {
-            crate::native::glue::barrier_buffers(this);
+        if kind != BarrierBefore::None {
+            crate::native::glue::barrier_of(this, kind);
         }
     }
     let _ = (this, count);
@@ -2203,18 +2206,22 @@ mod tests {
         let cmds_len = || {
             crate::native::glue::with_list(list, |_, l| l.list.cmd_count()).expect("Metal device")
         };
+        let last = || {
+            crate::native::glue::with_list(list, |_, l| l.list.ends_with_barrier()).expect("Metal device")
+        };
         let reset_cmds = || {
             crate::native::glue::with_list(list, |_, l| l.list.reset()).expect("Metal device");
         };
+        use baremetal_backend::backend::BarrierBefore::*;
 
         // Split-barrier BEGIN_ONLY does not order yet; UAV / transition completion does, and deduplicates.
         reset_cmds();
         let split_begin = Barrier { kind: 0, flags: 1, first: null, second: 0, last: 0 };
         barrier(list, 1, &split_begin);
-        assert_eq!(cmds_len(), 0);
+        assert_eq!((cmds_len(), last()), (1, Arguments));
         barrier(list, 1, &UAV_BARRIER);
         barrier(list, 1, &UAV_BARRIER);
-        assert_eq!(cmds_len(), 1);
+        assert_eq!((cmds_len(), last()), (2, Title));
 
         // Enhanced barriers: `sync_before == 0` texture init does not order; `sync_before != 0` and buffer/global do.
         reset_cmds();
@@ -2242,13 +2249,37 @@ mod tests {
         let buf_init = [0u8; 40];
         let g_buf_init = BarrierGroup { kind: 2, count: 1, barriers: buf_init.as_ptr() };
         barrier_groups(list, 1, (&raw const g_buf_init).cast());
-        assert_eq!(cmds_len(), 0);
+        assert_eq!((cmds_len(), last()), (1, Arguments));
 
         let mut buf_sync = [0u8; 40];
         buf_sync[..4].copy_from_slice(&8u32.to_le_bytes());
         let g_buf = BarrierGroup { kind: 2, count: 1, barriers: buf_sync.as_ptr() };
         barrier_groups(list, 1, (&raw const g_buf).cast());
-        assert_eq!(cmds_len(), 1);
+        assert_eq!((cmds_len(), last()), (2, TitleBuffers));
+
+        // Whether an indirect argument may come of it, also where nothing is ordered.
+        let [common, vertices, uav, srv, argument] = [0, 0x1, 0x10, 0x80, 0x200];
+        let buffer = |access_before, access_after| BufferBarrierHeader { sync_before: 8, sync_after: 8, access_before, access_after, _rest: [0; 24] };
+        let texture = TextureBarrier { sync_before: 8, access_before: uav, access_after: srv, ..tex_init };
+        for (buffers, with_texture, kind) in [
+            (vec![buffer(uav, srv)], false, PlainBuffers),
+            (vec![buffer(uav, srv), buffer(uav, argument | srv)], false, TitleBuffers),
+            (vec![buffer(uav, common)], false, TitleBuffers),
+            (vec![buffer(srv, argument)], false, Arguments),
+            (vec![buffer(srv, vertices)], false, None),
+            (vec![], true, Plain),
+            (vec![buffer(uav, srv)], true, Plain),
+            (vec![buffer(srv, argument)], true, Title),
+        ] {
+            reset_cmds();
+            let groups = [
+                BarrierGroup { kind: 2, count: buffers.len() as u32, barriers: buffers.as_ptr().cast() },
+                BarrierGroup { kind: 1, count: u32::from(with_texture), barriers: (&raw const texture).cast() },
+            ];
+            barrier_groups(list, 2, groups.as_ptr().cast());
+            barrier_groups(list, 2, groups.as_ptr().cast());
+            assert_eq!((cmds_len(), last()), (usize::from(kind != None), kind));
+        }
 
         // Console pipeline syncs (`0x418` / `0x420`) record a barrier.
         reset_cmds();

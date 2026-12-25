@@ -638,6 +638,8 @@ super::switches! {
     // Metal
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
+    CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
+        "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
     COMPUTE_BARRIER_AFTER: List = "off", Metal, Experimental, Value,
         "Own compute barriers only after listed programs, no range analysis: 1 or hashes (#526, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,

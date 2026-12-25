@@ -52,12 +52,13 @@ pub(super) enum Switch {
     QueueFence,
     EncodeLetGo,
     HeldArrive,
+    CheckEarly,
     LightLayers,
     KeepTypedViews,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 41] = [
+    const ALL: [(Self, switches::Switch); 42] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -97,6 +98,7 @@ impl Switch {
         (Self::QueueFence, switches::QUEUE_FENCE),
         (Self::EncodeLetGo, switches::ENCODE_LET_GO),
         (Self::HeldArrive, switches::HELD_ARRIVE),
+        (Self::CheckEarly, switches::CHECK_EARLY),
         (Self::LightLayers, switches::LIGHT_LAYERS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
     ];
@@ -427,6 +429,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
         baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
+        baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
         baremetal_metal::gfx::set_queue_fence(Switch::QueueFence.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));

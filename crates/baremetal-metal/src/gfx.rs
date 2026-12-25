@@ -16,6 +16,8 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 pub(crate) mod fast_order;
 pub use fast_order::{fast_order_at_launch, set_fast_order, set_queue_fence};
+pub(crate) mod check_early;
+pub use check_early::set_check_early;
 mod compute_barriers;
 pub(crate) use compute_barriers::reads_dispatch_ranges;
 pub use compute_barriers::track_compute_hazards;
@@ -5916,6 +5918,7 @@ impl Metal {
     fn retire_gate_rings(&self, mark: u64) {
         self.gate_ring.borrow_mut().retire_submitted(mark);
         self.gate_table_ring.borrow_mut().retire_submitted(mark);
+        self.compare_checks(mark);
     }
 
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
@@ -6135,7 +6138,9 @@ impl Metal {
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one ring-suballocated buffer slice.
         let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
-        let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
+        let mode_early = check_early::mode();
+        let gate_out = if records > 0 { Some(self.checked_copies(mode_early, records)?) } else { None };
+        let mut twice = Vec::new();
         encode_compute_dispatches_into(
             &e,
             &planned,
@@ -6147,9 +6152,13 @@ impl Metal {
             set_on_queue,
             encode_dedup(),
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
+            gate_out.as_ref().and_then(|&(_, off)| mode_early.place(off, records)),
             |op| match op {
-                ComputeGateOp::Batch(recs, out) => {
-                    self.encode_gates_into(&e, recs, set_on_queue, out, None, true)
+                ComputeGateOp::Batch(recs, out, early) => {
+                    if let (check_early::Mode::Verify, Some(behind)) = (mode_early, early) {
+                        twice.extend(recs.iter().zip(out.2..).map(|(r, at)| check_early::Twice { at, words: r.words, pipe: r.pipe, behind }));
+                    }
+                    self.encode_gates_into(&e, recs, set_on_queue, out, None, early.is_none())
                 }
                 ComputeGateOp::Single(count, rec, pipe, out) => {
                     self.encode_gate(&e, count, rec, 3, 2, set_on_queue, pipe, out)
@@ -6171,6 +6180,11 @@ impl Metal {
                 }
             },
         )?;
+        if let Some((out, _)) = gate_out
+            && !twice.is_empty()
+        {
+            self.compare_later(out, twice);
+        }
         if let Some(o) = order {
             o.update_compute(&e);
         }

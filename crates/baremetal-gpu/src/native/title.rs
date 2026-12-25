@@ -546,7 +546,7 @@ fn extract_trailing_value_writes<B: GraphicsBackend>(
         for cmd in list.cmds.iter().rev() {
             match *cmd {
                 Cmd::Fill { dst, len: 1, value } => tail_rev.push((dst, value)),
-                Cmd::Barrier | Cmd::BufferBarrier => continue,
+                Cmd::Barrier(_) => continue,
                 _ => break 'outer,
             }
         }
