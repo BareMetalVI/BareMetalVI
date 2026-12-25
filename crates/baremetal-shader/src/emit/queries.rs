@@ -34,6 +34,25 @@ pub const STRUCTURES: u8 = 4;
 /// host top level is bound at `t<SLOT_STRUCTURE + k>`.
 pub const USER_STRUCTURE: u32 = 0x4c41_0105;
 
+/// Raw root SRV `t<SLOT_PLACES + k>`: the buffer whose start is structure `k` again, for the programs
+/// that read a hit triangle's vertices (`lower::hit_vertex`). At [`PLACES_AT`] three dwords: the
+/// instances, the byte offset of the [`Place`]s, the bytes they take. After the places comes a dword an
+/// instance: where among them its bottom level's geometries start, [`NO_PLACES`] for none.
+pub const SLOT_PLACES: u8 = SLOT_STRUCTURE - STRUCTURES;
+pub const PLACES_AT: u32 = 64;
+/// The offset of a [`Place`] of zeros, which names no memory.
+pub const NO_PLACE: u32 = 80;
+pub const NO_PLACES: u32 = 1 << 31;
+/// Where a geometry's triangles are in title memory. The index buffer's address with the
+/// `PLACE_*` bits; the vertex buffer's address (a quantised one's header) with the stride from bit 48.
+pub type Place = [u64; 2];
+/// The console's packed indices, not 16-bit ones.
+pub const PLACE_PACKED: u64 = 1 << 48;
+/// Corners 0 and 2 of a packed triangle change places.
+pub const PLACE_SWAPPED: u64 = 1 << 49;
+/// The console's quantised positions behind their header, not three floats.
+pub const PLACE_QUANTISED: u64 = 1 << 50;
+
 /// Where the host ray-tracing structure a query traces is bound (root SRV `SLOT_STRUCTURE + k`),
 /// and the title's view of it: the dword `dword` of the table at root parameter `slot`.
 #[derive(Clone, Copy)]
@@ -516,6 +535,50 @@ mod tests {
         0xDC74_8000, 0x0002_011C, // global_store_dwordx2 v28, v[1:2], s[2:3]
         0xBF81_0000, // s_endpgm
     ];
+    /// In place of [`WALK`]'s last six words: a lane that hit stores the triangle's vertices, from
+    /// slots 1, 3 and 2 of its node, to `s[2:3] + 48n`, 16 bytes each.
+    const CORNERS: &[u32] = &[
+        0x7DAA_2880, // v_cmpx_ne_u32_e32 0, v20
+        0x2C2C_2883, // v_lshrrev_b32_e32 v22, 3, v20
+        0x7E2E_0280, // v_mov_b32_e32 v23, 0
+        0xD6FF_0016, 0x0002_2C86, // v_lshlrev_b64 v[22:23], 6, v[22:23]
+        0x1638_00B0, // v_mul_u32_u24_e32 v28, 48, v0
+        0x7E30_0281, // v_mov_b32_e32 v24, 1
+        0x1630_308C, // v_mul_u32_u24_e32 v24, 12, v24
+        0xD70F_6A19, 0x0002_3116, // v_add_co_u32 v25, vcc_lo, v22, v24
+        0x5034_2E80, // v_add_co_ci_u32_e32 v26, vcc_lo, 0, v23, vcc_lo
+        0xDC3C_8000, 0x1F7D_0019, // global_load_dwordx3 v[31:33], v[25:26], off
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xDC7C_8000, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3]
+        0x7E30_0283, // v_mov_b32_e32 v24, 3
+        0x1630_308C, // v_mul_u32_u24_e32 v24, 12, v24
+        0xD70F_6A19, 0x0002_3116, // v_add_co_u32 v25, vcc_lo, v22, v24
+        0x5034_2E80, // v_add_co_ci_u32_e32 v26, vcc_lo, 0, v23, vcc_lo
+        0xDC3C_8000, 0x1F7D_0019, // global_load_dwordx3 v[31:33], v[25:26], off
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xDC7C_8010, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3] offset:16
+        0x7E30_0282, // v_mov_b32_e32 v24, 2
+        0x1630_308C, // v_mul_u32_u24_e32 v24, 12, v24
+        0xD70F_6A19, 0x0002_3116, // v_add_co_u32 v25, vcc_lo, v22, v24
+        0x5034_2E80, // v_add_co_ci_u32_e32 v26, vcc_lo, 0, v23, vcc_lo
+        0xDC3C_8000, 0x1F7D_0019, // global_load_dwordx3 v[31:33], v[25:26], off
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xDC7C_8020, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3] offset:32
+        0xBF81_0000, // s_endpgm
+    ];
+    /// [`WALK`] that keeps the pointer of a triangle's node only, as the title's do, and ends with
+    /// [`CORNERS`].
+    fn corners() -> Vec<u32> {
+        let mut words = WALK[..WALK.len() - 6].to_vec();
+        let keep = words.iter().position(|&w| w == 0x7E28_030B).unwrap();
+        // v_and_b32_e32 v30, 7, v11; v_cmp_eq_u32_e32 vcc_lo, 6, v30; v_cndmask_b32_e32 v20, v11, v20, vcc_lo
+        words.splice(keep..=keep, [0x363C_1687, 0x7D84_3C86, 0x0228_290B]);
+        // The loop is two words longer.
+        *words.iter_mut().find(|w| **w == 0xBF89_FFE2).unwrap() -= 2;
+        words.extend(CORNERS);
+        words
+    }
+
     /// The instance mask's `v_cmp_ne_u32_e32 vcc_lo, 0, v24`.
     const MASK: u32 = 0x7D8A_3080;
 
@@ -566,6 +629,12 @@ mod tests {
         let ruled = translated(RULED, true);
         assert_eq!(last(), Some(Ok(1)));
         assert!(ruled.root_srvs.contains(&SLOT_STRUCTURE));
+
+        // A hit's vertices come from title memory, by the raw buffer that says where.
+        assert!(!on.root_srvs.contains(&SLOT_PLACES));
+        let corners = translated(&corners(), true);
+        assert_eq!(last(), Some(Ok(1)));
+        assert!(corners.memory && [SLOT_PLACES, SLOT_STRUCTURE].iter().all(|s| corners.root_srvs.contains(s)));
 
         // Without the test of the instance mask the walk is not explained: today's code, whole.
         let words: Vec<u32> = WALK.iter().map(|&w| if w == MASK { MASK - 0x80 + 0x81 } else { w }).collect();

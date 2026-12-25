@@ -5705,9 +5705,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            if slot >= super::rt::STRUCTURE_SLOT
-                && let Some(u) = b.user_data.iter().find(|u| super::rt::structure_slot(u) == Some(slot))
-            {
+            if let Some(u) = super::rt::structure_of(&b.user_data, slot) {
                 let title = self.structure_address(root, usize::from(u.slot), u.dword);
                 let header = self.backend.structure_header(title).ok_or_else(|| "no host ray-tracing structures".to_string())?;
                 args = args.address(header);

@@ -19,6 +19,7 @@ use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::gfx::structures as metal;
 use baremetal_shader::RootType;
 use baremetal_shader::emit::UserData;
+use baremetal_shader::emit::queries::{SLOT_PLACES, STRUCTURES};
 use std::rc::Rc;
 
 /// Whether `BAREMETAL_METAL_RT` is on.
@@ -250,7 +251,7 @@ pub fn copied(list: u64, after: Option<usize>, dest: u64, source: u64) {
 /// the user-data dword that names the title's view for each (`STRUCTURE_VIEW + k` for `t248 + k`):
 /// its slot is the root parameter of the descriptor table, its dword where in the table the view
 /// stands. WinMac's numbers; the shader side has them in `emit`.
-pub(super) const STRUCTURE_SLOT: u8 = 248;
+const STRUCTURE_SLOT: u8 = 248;
 const STRUCTURE_VIEW: u32 = 0x4c41_0105;
 
 /// The root SRV of the structure that user-data dword `u` names a view for.
@@ -261,6 +262,18 @@ pub(super) fn structure_slot(u: &UserData) -> Option<u8> {
     kind.checked_sub(STRUCTURE_VIEW)
         .filter(|&k| k < 4)
         .map(|k| STRUCTURE_SLOT + k as u8)
+}
+
+/// The dword of `user_data` that names the structure bound at root SRV `slot`: as a structure, or
+/// four slots lower as the raw buffer that says where its triangles are (`emit::queries::SLOT_PLACES`).
+pub(super) fn structure_of(user_data: &[UserData], slot: u8) -> Option<&UserData> {
+    let k = slot
+        .checked_sub(SLOT_PLACES)
+        .filter(|&k| k < 2 * STRUCTURES)?
+        % STRUCTURES;
+    user_data
+        .iter()
+        .find(|u| structure_slot(u) == Some(STRUCTURE_SLOT + k))
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
@@ -439,6 +452,18 @@ mod tests {
             None
         );
         assert_eq!(structure_slot(&dword(RootType::Table)), None);
+        let named = [
+            dword(RootType::Table),
+            dword(RootType::Other(STRUCTURE_VIEW + 1)),
+        ];
+        let slots: Vec<u8> = (0..=255)
+            .filter(|&s| structure_of(&named, s).is_some())
+            .collect();
+        assert_eq!(
+            slots,
+            [245, 249],
+            "the structure and the raw buffer of its triangles"
+        );
         let mut d = [0u32; 10];
         (d[1], d[4], d[5]) = (11, 0x1000, 2);
         assert_eq!(
