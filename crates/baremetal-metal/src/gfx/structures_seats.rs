@@ -10,6 +10,7 @@
 //!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs.
 
+use super::Metric;
 use baremetal_core::fast_hash::FxHashMap;
 
 /// The seat of an instance that no ray can meet. A builder leaves out what it cannot build, and a
@@ -37,12 +38,23 @@ pub(super) enum Why {
     Due,
 }
 
+impl Why {
+    pub(super) fn metric(self) -> Metric {
+        match self {
+            Why::New => Metric::RtTopFullNew,
+            Why::Room => Metric::RtTopFullRoom,
+            Why::Others => Metric::RtTopFullOthers,
+            Why::Due => Metric::RtTopFullDue,
+        }
+    }
+}
+
 pub(super) struct Seats {
     /// The instances in the title's order.
     pub(super) list: Vec<Seated>,
     /// Each seat's position; of one nobody has, where its last instance would be.
     pub(super) now: Vec<[f32; 3]>,
-    free: Vec<u32>,
+    pub(super) free: Vec<u32>,
     /// Refits in a row.
     refits: u32,
 }
@@ -185,7 +197,8 @@ impl Seats {
         // two ever have one number, the wrong one only keeps the seat warm for the other.
         let spot = |bottom: u64, at: &[f32; 3]| {
             at.iter().fold(bottom, |h, c| {
-                let mixed = (h ^ (c * 2.0).floor() as i32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mixed =
+                    (h ^ (c * 2.0).floor() as i32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 mixed.rotate_left(23)
             })
         };
@@ -230,11 +243,14 @@ impl Seats {
 }
 
 /// The title's index of an instance, 16 bits, goes into the top bytes of its ID and its
-/// contribution, 24 bits each: a ray program reads it there (`Options::ray_seats`), as the
-/// hardware's index is the seat.
+/// contribution, 24 bits each: a ray program reads it there (`Bounds::seated`), as the hardware's
+/// index is the seat.
 pub(super) fn packed(index: usize, id: u32, contribution: u32) -> (u32, u32) {
     let index = index as u32;
-    (id | (index >> 8 & 0xFF) << 24, contribution | (index & 0xFF) << 24)
+    (
+        id | (index >> 8 & 0xFF) << 24,
+        contribution | (index & 0xFF) << 24,
+    )
 }
 
 #[cfg(test)]
@@ -287,21 +303,31 @@ mod tests {
         (p, why) = Seats::next(Some(p), list.clone(), 12);
         assert_eq!(why, None);
         check(&p);
-        assert!((0..420).all(|i| seat_of(&p, 419 - i) == at_first[i]), "each keeps its seat");
+        assert!(
+            (0..420).all(|i| seat_of(&p, 419 - i) == at_first[i]),
+            "each keeps its seat"
+        );
 
         // One goes, one becomes visible, one comes: near where the first was.
         list.reverse();
         let gone = list[200];
         list[200].seat = NONE;
         list[7].seat = 0;
-        let mut came = Seated { bottom: 0xFFFF, ..gone };
+        let mut came = Seated {
+            bottom: 0xFFFF,
+            ..gone
+        };
         came.at[0] += 0.5;
         list.push(came);
         let why;
         (p, why) = Seats::next(Some(p), list.clone(), 12);
         assert_eq!(why, None);
         check(&p);
-        assert_eq!(seat_of(&p, 420), at_first[200], "the nearest seat nobody has");
+        assert_eq!(
+            seat_of(&p, 420),
+            at_first[200],
+            "the nearest seat nobody has"
+        );
         assert_ne!(seat_of(&p, 7), NONE);
         assert!((0..420).all(|i| [7, 200].contains(&i) || seat_of(&p, i) == at_first[i]));
 
@@ -323,14 +349,20 @@ mod tests {
         let why;
         (p, why) = Seats::next(Some(p), more, 12);
         assert_eq!((why, p.now.len()), (Some(Why::Room), 896));
-        assert_eq!(Seats::next(Some(p), list[..9].to_vec(), 12).1, Some(Why::Room));
+        assert_eq!(
+            Seats::next(Some(p), list[..9].to_vec(), 12).1,
+            Some(Why::Room)
+        );
     }
 
     #[test]
     fn the_title_s_index_fits_beside_an_id_and_a_contribution() {
         for index in [0, 1, 255, 256, 4_600, 65_535] {
             let (id, contribution) = packed(index, 0xAB_CDEF, 0x12_3456);
-            assert_eq!([id, contribution].map(|w| w & 0xFF_FFFF), [0xAB_CDEF, 0x12_3456]);
+            assert_eq!(
+                [id, contribution].map(|w| w & 0xFF_FFFF),
+                [0xAB_CDEF, 0x12_3456]
+            );
             assert_eq!((id >> 16 & 0xFF00) | contribution >> 24, index as u32);
         }
     }

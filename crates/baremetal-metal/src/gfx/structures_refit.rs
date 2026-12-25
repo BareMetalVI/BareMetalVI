@@ -22,6 +22,9 @@ pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
 pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
 pub(super) static OFF: AtomicBool = AtomicBool::new(false);
 
+/// Refits of bottom and of top levels, held back by an A/B phase ([`hold_refits`]).
+static HELD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
 /// Refits in a row at most, so a full build every eighth update; levels take theirs in different
@@ -39,6 +42,28 @@ pub(super) fn on() -> bool {
         return true;
     }
     baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT)
+}
+
+/// `BAREMETAL_METAL_RT_TOP_REFIT`: how many refits in a row a top level has at most; 0: each is a
+/// full build.
+pub fn top_refits() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let set = baremetal_core::switches::METAL_RT_TOP_REFIT.value();
+        set.trim().parse().unwrap_or(0)
+    })
+}
+
+/// Holds refits back from now on, for an A/B phase: every build is a full one, as with the switch
+/// off.
+pub fn hold_refits(bottoms: bool, tops: bool) {
+    HELD[0].store(bottoms, Relaxed);
+    HELD[1].store(tops, Relaxed);
+}
+
+/// Whether levels may be refitted at this time.
+pub(super) fn may(top: bool) -> bool {
+    !OFF.load(Relaxed) && !HELD[usize::from(top)].load(Relaxed)
 }
 
 /// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
@@ -60,7 +85,7 @@ pub(super) enum Why {
     NotAsked,
     /// The update starts from another structure than the one at its destination.
     Source,
-    /// A command buffer was slow or failed ([`ended`]).
+    /// A command buffer was slow or failed ([`ended`]), or an A/B phase holds refits back.
     Off,
     /// Nothing whole stands there that is this level's alone and was built to be refitted.
     New,
@@ -276,7 +301,7 @@ pub(super) fn next(
         t => (None, t.is_some_and(|t| t.allowed)),
     };
     let mut tree = same.unwrap_or_else(|| Tree {
-        allowed: job.flags & ALLOW_UPDATE != 0,
+        allowed: false,
         reported: shape.iter().all(|s| s[3] == 0 || matches!(s[2], 6 | 16)),
         shape,
         waiting: Vec::new(),
@@ -292,7 +317,7 @@ pub(super) fn next(
         Some(Why::NotAsked)
     } else if job.source != Some(job.dest) {
         Some(Why::Source)
-    } else if OFF.load(Relaxed) {
+    } else if !may(false) {
         Some(Why::Off)
     } else if other {
         Some(Why::Shape)
@@ -310,7 +335,7 @@ pub(super) fn next(
             counts.full[why as usize] += 1;
             frame_time::count(WHYS[why as usize].1, 1);
             tree.fulls = tree.fulls.saturating_add(1);
-            tree.allowed = job.flags & ALLOW_UPDATE != 0;
+            tree.allowed = job.flags & ALLOW_UPDATE != 0 && may(false);
             (tree.refits, tree.indices) = (0, None);
             (tree.other_indices, tree.lost) = (false, false);
         }

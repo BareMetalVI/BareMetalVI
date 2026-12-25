@@ -550,6 +550,14 @@ metrics! {
     RtFullLost => ("rt_full_lost", Count),
     RtFullSettling => ("rt_full_settling", Count),
     RtFullDue => ("rt_full_due", Count),
+    // Top levels refitted, and those built in full with `BAREMETAL_METAL_RT_TOP_REFIT`, by reason
+    // (`structures_seats.rs`).
+    RtTopRefits => ("rt_top_refits", Count),
+    RtTopFullOff => ("rt_top_full_off", Count),
+    RtTopFullNew => ("rt_top_full_new", Count),
+    RtTopFullRoom => ("rt_top_full_room", Count),
+    RtTopFullOthers => ("rt_top_full_others", Count),
+    RtTopFullDue => ("rt_top_full_due", Count),
 }
 
 impl Metric {
