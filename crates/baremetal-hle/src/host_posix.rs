@@ -719,6 +719,14 @@ pub extern "system" fn ReleaseSemaphore(
                 // SAFETY: the title passes a valid pointer or null.
                 unsafe { previous.write(before as i32) };
             }
+            let recorded = title_async::due(handle as usize);
+            if let Some(recorded) = recorded.and_then(|handle| Waitable::of(handle as *mut c_void)) {
+                let idle = recorded.wait(Some(title_async::LIMIT));
+                title_async::change(idle);
+                if idle && recorded.give_back() {
+                    sync::signalled();
+                }
+            }
             1
         }
         None => {
@@ -795,13 +803,6 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     };
     let got = object.wait(timeout);
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
-    if got && ms == INFINITE && title_async::due(handle as usize) {
-        let idle = object.wait(Some(title_async::LIMIT));
-        title_async::change(idle);
-        if idle && object.give_back() {
-            sync::signalled();
-        }
-    }
     if got {
         WAIT_OBJECT_0
     } else {
@@ -1414,40 +1415,210 @@ mod clock_tests {
     }
 }
 
+/// `BAREMETAL_TITLE_ASYNC=0` on a stand-in for the title's main and render threads. It takes the steps of their
+/// code in its order: title+0x812620 (a turn), +0x23cf6a0 (the hand-over), +0x23ca960 (emptying the pipeline)
+/// and +0x23cf4c0 (the render thread).
 #[cfg(test)]
 mod title_async_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+    use std::mem::offset_of;
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-    /// `BAREMETAL_TITLE_ASYNC=0`: the byte changes only once the frame handed over is recorded as well, and
-    /// the title finds the semaphore as it would without the switch.
-    #[test]
-    fn the_async_byte_changes_while_the_render_thread_waits() {
-        static BYTE: AtomicU8 = AtomicU8::new(1);
-        static RECORDED: AtomicUsize = AtomicUsize::new(0);
-        static MADE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-        let recorded = CreateSemaphoreW(std::ptr::null(), 0, 8, std::ptr::null());
-        RECORDED.store(recorded as usize, Relaxed);
-        let [fence, context] = [0, 1].map(|i| MADE[i].as_ptr() as usize);
-        // SAFETY: statics.
-        unsafe { title_async::hold([BYTE.as_ptr() as usize, RECORDED.as_ptr() as usize, fence, context]) };
-        // The byte and the count left after the title's wait, with `frames` recorded.
-        let hand_over = |frames| {
-            assert_eq!(ReleaseSemaphore(recorded, frames, std::ptr::null_mut()), 1);
-            assert_eq!(WaitForSingleObject(recorded, INFINITE), WAIT_OBJECT_0);
-            let left = std::iter::from_fn(|| (WaitForSingleObject(recorded, 0) == WAIT_OBJECT_0).then_some(()));
-            (BYTE.load(Relaxed), left.count())
-        };
-        for made in &MADE {
-            assert_eq!(hand_over(2), (1, 1), "the title has not made all it needs for a later 1");
-            made.store(1, Relaxed);
+    struct Title {
+        byte: AtomicU8,
+        /// A fence and a recording context of the second queue.
+        made: [AtomicUsize; 2],
+        /// Semaphores: draw lists built, the render thread may go on, frame recorded.
+        built: AtomicUsize,
+        go_on: AtomicUsize,
+        recorded: AtomicUsize,
+        /// The count of the render graph's first node.
+        first_node: AtomicU16,
+        /// The draw lists were built and nothing is added to them.
+        closed: AtomicBool,
+        /// The frame they belong to.
+        lists: AtomicUsize,
+        /// The render thread says a frame is recorded only when it may go on.
+        lock_step: AtomicBool,
+        /// What each frame was told, wherever it asked the byte.
+        told: Mutex<BTreeMap<usize, Vec<u8>>>,
+    }
+
+    static TITLE: Title = Title {
+        byte: AtomicU8::new(1),
+        made: [const { AtomicUsize::new(0) }; 2],
+        built: AtomicUsize::new(0),
+        go_on: AtomicUsize::new(0),
+        recorded: AtomicUsize::new(0),
+        first_node: AtomicU16::new(1),
+        closed: AtomicBool::new(false),
+        lists: AtomicUsize::new(0),
+        lock_step: AtomicBool::new(false),
+        told: Mutex::new(BTreeMap::new()),
+    };
+    /// Frame number that ends the render thread.
+    const END: usize = usize::MAX;
+
+    fn release(semaphore: &AtomicUsize) {
+        assert_eq!(ReleaseSemaphore(semaphore.load(Relaxed) as *mut c_void, 1, std::ptr::null_mut()), 1);
+    }
+
+    fn wait(semaphore: &AtomicUsize) {
+        assert_eq!(WaitForSingleObject(semaphore.load(Relaxed) as *mut c_void, 20_000), WAIT_OBJECT_0);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Turn {
+        /// Without the render graph: the update builds the draw lists.
+        Loading,
+        Play,
+        /// Play, with the pipeline emptied in the middle of the update.
+        Emptied,
+    }
+
+    impl Title {
+        fn ask(&self, frame: usize) {
+            lock(&self.told).entry(frame).or_default().push(self.byte.load(Relaxed));
         }
-        assert_eq!(hand_over(1), (1, 0), "the frame is still being recorded");
-        assert_eq!(hand_over(2), (1, 1), "no second try at once");
-        std::thread::sleep(Duration::from_millis(1100));
-        assert_eq!(hand_over(2), (0, 1));
-        assert_eq!(hand_over(2), (0, 1), "and stays");
-        assert_eq!(CloseHandle(recorded), 1);
+
+        fn close(&self, frame: usize) {
+            self.lists.store(frame, Relaxed);
+            release(&self.built);
+            self.closed.store(true, Relaxed);
+        }
+
+        fn recorded(&self) {
+            release(&self.go_on);
+            wait(&self.recorded);
+            self.closed.store(false, Relaxed);
+        }
+
+        /// One turn of the main thread.
+        fn turn(&self, frame: usize, turn: Turn) {
+            self.ask(frame);
+            if turn == Turn::Emptied {
+                let closed = self.closed.load(Relaxed);
+                if !closed {
+                    self.close(frame);
+                }
+                self.recorded();
+                for _ in 0..3 {
+                    self.close(frame);
+                    self.recorded();
+                }
+                if closed {
+                    self.close(frame);
+                }
+            }
+            self.ask(frame);
+            // The hand-over.
+            if !self.closed.load(Relaxed) {
+                self.close(frame);
+            }
+            self.recorded();
+            if turn != Turn::Loading {
+                self.first_node.store(0, Relaxed);
+                self.ask(frame);
+                self.close(frame);
+                self.first_node.store(1, Relaxed);
+            }
+        }
+
+        fn render(&self) {
+            loop {
+                wait(&self.built);
+                let frame = self.lists.load(Relaxed);
+                if frame == END {
+                    return;
+                }
+                self.ask(frame);
+                std::thread::sleep(Duration::from_millis(2));
+                self.ask(frame);
+                let lock_step = self.lock_step.load(Relaxed);
+                if !lock_step {
+                    release(&self.recorded);
+                }
+                wait(&self.go_on);
+                if lock_step {
+                    release(&self.recorded);
+                }
+            }
+        }
+    }
+
+    /// The byte changes with the end of a frame in play, no frame is told both, and the title finds its
+    /// semaphores as it would without the switch.
+    #[test]
+    fn the_async_byte_changes_between_two_frames() {
+        static OBJECT: AtomicUsize = AtomicUsize::new(0);
+        OBJECT.store(&raw const TITLE as usize, Relaxed);
+        let semaphores = [&TITLE.built, &TITLE.go_on, &TITLE.recorded];
+        for semaphore in semaphores {
+            let handle = CreateSemaphoreW(std::ptr::null(), 0, 8, std::ptr::null());
+            semaphore.store(handle as usize, Relaxed);
+        }
+        let object = OBJECT.as_ptr() as usize;
+        // SAFETY: statics, and fields of those types.
+        unsafe {
+            title_async::hold([
+                TITLE.byte.as_ptr() as usize,
+                TITLE.recorded.as_ptr() as usize,
+                TITLE.made[0].as_ptr() as usize,
+                TITLE.made[1].as_ptr() as usize,
+                object,
+                offset_of!(Title, built),
+                object,
+                offset_of!(Title, first_node),
+            ]);
+        }
+
+        use Turn::*;
+        let mut expected = Vec::new();
+        std::thread::scope(|threads| {
+            threads.spawn(|| TITLE.render());
+            // The next frame, and what all of it is told.
+            let mut turn = |turn, told| {
+                TITLE.turn(expected.len(), turn);
+                expected.push(told);
+            };
+            turn(Loading, 1);
+            turn(Play, 1);
+            TITLE.made[0].store(1, Relaxed);
+            turn(Play, 1);
+            // Now it has all it needs for a later 1.
+            TITLE.made[1].store(1, Relaxed);
+            turn(Emptied, 1);
+            turn(Play, 0);
+            turn(Loading, 0);
+
+            // Nothing runs after a turn without the graph: the byte as another phase leaves it.
+            TITLE.byte.store(1, Relaxed);
+            turn(Loading, 1);
+            turn(Play, 1);
+            turn(Emptied, 0);
+            turn(Loading, 0);
+
+            TITLE.byte.store(1, Relaxed);
+            TITLE.lock_step.store(true, Relaxed);
+            turn(Play, 1);
+            TITLE.lock_step.store(false, Relaxed);
+            // The wait came to its limit, and there is no second one at once.
+            turn(Play, 1);
+            std::thread::sleep(Duration::from_millis(1100));
+            turn(Play, 1);
+            turn(Play, 0);
+
+            TITLE.recorded();
+            TITLE.close(END);
+        });
+        for (frame, told) in lock(&TITLE.told).iter() {
+            assert!(told.iter().all(|told| *told == expected[*frame]), "frame {frame} was told {told:?}");
+        }
+        for semaphore in semaphores {
+            let handle = semaphore.load(Relaxed) as *mut c_void;
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT, "a count is left");
+            assert_eq!(CloseHandle(handle), 1);
+        }
     }
 }
 

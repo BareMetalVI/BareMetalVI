@@ -58,7 +58,8 @@ is what `submit` gives in a run without a window, but not in the app in front.
 
 `BAREMETAL_TITLE_ASYNC` must be `0` at launch: in a schedule `1` is the title's own async compute and `0`
 none. The three or four frames on their way when a phase begins are still of the old kind; `title async compute`
-in the log marks the change, which costs one frame the overlap of the title's two threads.
+in the log marks the change, which costs one frame the overlap of the title's two threads. It comes only in
+play: a loading screen keeps the byte it began with.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

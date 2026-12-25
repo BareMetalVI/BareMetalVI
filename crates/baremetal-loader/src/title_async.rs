@@ -11,15 +11,15 @@ use crate::resolution::{Patched, Site, matches};
 use crate::world_detail::number;
 use baremetal_core::switches::TITLE_ASYNC;
 
-/// Each with how far behind the address its code names the place lies.
-static SITES: [(Site, usize); 4] = [
+/// Each with what its code names: a place, so far behind the address there, or an offset in an object (`None`).
+static SITES: [(Site, Option<usize>); 8] = [
     (
         Site {
             at: 0x522ddf7,
             what: "the async compute byte",
             bytes: &[0x8a, 0x05, 0x5c, 0x5b, 0x71, 0x05],
         },
-        0,
+        Some(0),
     ),
     // The main thread waits on it for the render thread to have recorded a frame.
     (
@@ -28,7 +28,7 @@ static SITES: [(Site, usize); 4] = [
             what: "the end of a recorded frame",
             bytes: &[0x48, 0x8b, 0x0d, 0x41, 0x1e, 0xe4, 0x07],
         },
-        0,
+        Some(0),
     ),
     // Made as the title starts.
     (
@@ -37,7 +37,7 @@ static SITES: [(Site, usize); 4] = [
             what: "a fence of the second queue",
             bytes: &[0x48, 0x8b, 0x0d, 0xcd, 0xf1, 0x0e, 0x05],
         },
-        0,
+        Some(0),
     ),
     // Made with the first frame recorded: the first thread's context for async compute.
     (
@@ -46,16 +46,53 @@ static SITES: [(Site, usize); 4] = [
             what: "the recording threads",
             bytes: &[0x4c, 0x8d, 0x2d, 0xa9, 0x9d, 0x87, 0x05],
         },
-        0x30,
+        Some(0x30),
+    ),
+    // The render thread waits on a semaphore in there for a frame's draw lists.
+    (
+        Site {
+            at: 0x23cf4c6,
+            what: "the draw lists",
+            bytes: &[0x48, 0x8b, 0x05, 0x73, 0xc2, 0x86, 0x07],
+        },
+        Some(0),
+    ),
+    (
+        Site {
+            at: 0x23cf4d0,
+            what: "the wait for the draw lists",
+            bytes: &[0x48, 0x8b, 0x88, 0xc0, 0x04, 0x00, 0x00],
+        },
+        None,
+    ),
+    (
+        Site {
+            at: 0x3d97315,
+            what: "the render graph",
+            bytes: &[0x48, 0x8b, 0x0d, 0x0c, 0xc3, 0x65, 0x05],
+        },
+        Some(0),
+    ),
+    // Releases that semaphore, then sets the count of its first node back to 1.
+    (
+        Site {
+            at: 0x3d973c1,
+            what: "the render graph's end",
+            bytes: &[
+                0xe8, 0x7a, 0xa6, 0x77, 0xfc, 0x66, 0xb8, 0x01, 0x00, 0x66, 0x89, 0x86, 0xe0, 0x0f,
+                0x00, 0x00,
+            ],
+        },
+        None,
     ),
 ];
 
-/// With the switch at 0, the addresses of the byte, of the semaphore's handle, and of the pointers to the
-/// fence and the context, in the title's image of `size` bytes at `base`. Prints what was found or refused.
+/// With the switch at 0, what the sites name in the title's image of `size` bytes at `base`, in their order.
+/// Prints what was found or refused.
 ///
 /// # Safety
 /// The image is mapped.
-pub unsafe fn asked(base: usize, size: usize) -> Option<[usize; 4]> {
+pub unsafe fn asked(base: usize, size: usize) -> Option<[usize; 8]> {
     if TITLE_ASYNC.on() {
         return None;
     }
@@ -77,14 +114,17 @@ pub unsafe fn asked(base: usize, size: usize) -> Option<[usize; 4]> {
 
 /// # Safety
 /// The image is mapped.
-unsafe fn find(base: usize, size: usize) -> Result<[usize; 4], &'static Site> {
-    let mut places = [0; 4];
+unsafe fn find(base: usize, size: usize) -> Result<[usize; 8], &'static Site> {
+    let mut places = [0; 8];
     for (place, (site, behind)) in places.iter_mut().zip(&SITES) {
         // SAFETY: the caller's mapped image; `matches` checks the bounds.
         let Patched::Done = (unsafe { matches(base, size, site) }) else {
             return Err(site);
         };
-        *place = base + number(site) + behind;
+        *place = match behind {
+            Some(behind) => base + number(site) + behind,
+            None => u32::from_le_bytes(*site.bytes.last_chunk().expect("an offset")) as usize,
+        };
     }
     Ok(places)
 }
@@ -106,9 +146,13 @@ mod tests {
         }
         // SAFETY: as above.
         let found = unsafe { find(base, image.len()) }.map_err(|site| site.at);
+        let [byte, recorded, fence, context, lists, graph] = [
+            0xa943959, 0xa210cf8, 0x76b3f68, 0x9c3d6a0, 0x9c3b740, 0x93f3628,
+        ]
+        .map(|at| base + at);
         assert_eq!(
             found,
-            Ok([0xa943959, 0xa210cf8, 0x76b3f68, 0x9c3d6a0].map(|at| base + at))
+            Ok([byte, recorded, fence, context, lists, 0x4c0, graph, 0xfe0])
         );
     }
 }
