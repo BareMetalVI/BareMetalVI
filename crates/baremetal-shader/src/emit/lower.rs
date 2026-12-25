@@ -335,7 +335,7 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // Every lane on its own branches, where the per-lane form as it stands is refused or not exact.
     let walked = || {
         let on = options.shader_opt & shader_opt::REAL_BRANCHES != 0 || shader_opt::on(shader_opt::REAL_BRANCHES);
-        if parts.native.stage != HwStage::Cs || !on {
+        if parts.native.stage != HwStage::Cs || !on || walk::stays_in_step(&parts.native.code) {
             return None;
         }
         let made = walk::exact(parts, guessed, keep, options);

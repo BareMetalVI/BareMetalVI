@@ -102,6 +102,27 @@ pub(super) fn most(p: &Program) -> Option<(usize, usize)> {
     on().then_some((GROWTH.0 * insts, GROWTH.1 * insts))
 }
 
+/// Programs that keep the form in step, by the MD5 of their code (#745): eight that ran slower on
+/// their own branches on an M5 Pro, and three whose lanes take turns at an atomic, which may then
+/// come in another order.
+const IN_STEP: [u128; 11] = [
+    0x74e2_5c6e_f28a_5ff5_adf7_417c_4d2d_13d9,
+    0x5646_47f1_e19f_d2d1_8559_3299_e7cc_cc28,
+    0xaf5b_e36c_a536_28d6_93a3_c3fc_3210_eb4f,
+    0xd6b4_c15c_ea56_f367_6a9e_d37c_8af6_a61b,
+    0x86c5_a493_347c_7178_15cb_8734_dac0_74f7,
+    0xde1a_3395_1db0_7292_772b_a46f_5797_a4dc,
+    0x7ea4_e2cc_6def_292b_7e24_1e5f_216f_fe40,
+    0x8977_62cd_a308_5423_0192_eff5_6413_b3b0,
+    0xc0bf_8130_375a_1e8f_be5c_df74_dbe4_a566,
+    0x2c7b_a357_4960_4197_cb4d_8c01_8906_d2a4,
+    0xb593_bec9_a8d4_8b25_ac23_9ba2_7fe2_d849,
+];
+
+pub(super) fn stays_in_step(code: &[u8]) -> bool {
+    IN_STEP.contains(&u128::from_be_bytes(crate::emit::container::md5(code)))
+}
+
 /// Runs `lower` as a lowering in this form: its result, and the places it asked for.
 fn within<T>(walk: Walk, lower: impl FnOnce() -> T) -> (T, Vec<usize>) {
     struct Reset;
