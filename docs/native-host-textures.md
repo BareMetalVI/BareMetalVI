@@ -576,12 +576,21 @@ title placed 10,510 of them again.
 
 * LEVELS: a view covers, and is covered in, the memory of the levels it shows (from `MostDetailedMip`
   on) and not of the texture's whole mip chain (`Layout::bytes_from`). Mips lie smallest first, so the
-  finer levels the title has not loaded lie over whatever it placed behind the texture. Counter
-  `covered_levels`: views that show less than the chain; `covered_gone`: copies given up.
+  finer levels the title has not loaded lie over whatever it placed behind the texture. And only the
+  levels that the texture's view before it showed too: the title makes the view of a texture it loads
+  first in an entry it uses for many textures and always of all levels, then, 0 to 9 frames later (2 at
+  the median), in the texture's own entry and of the levels it has. The first of the two took the icons.
+  A texture's first view covers its smallest level. In a record of one start (133,441 views of 53,707
+  textures) no texture that a table named later was given up, against 5 of 314 when each view counts
+  with the levels it shows, and 2,326 copies went in place of 38,562; what stayed did not overlap.
+  The copies that stay are whole chains, so there are more of them in memory: over 9 GiB a view counts
+  with all it shows at once (`covered_no_room`). Counters `covered_levels`: views that covered less than
+  the chain; `covered_unsure`: of them those that showed a finer level than the view before;
+  `covered_gone`: copies given up.
 * NAMED: a covered copy that a submission's draw or dispatch takes from a table entry its shader
   declares is made again before that submission's sync, and the placement over it does not cover it
-  again. Counters `covered_draw`, `covered_dispatch`, `covered_kib`, and `covered_no_room` (over 9 GiB of
-  copies nothing comes back); the log names the first of each format: the texture, the program, and
+  again. Counters `covered_draw`, `covered_dispatch`, `covered_kib` (over 9 GiB of copies nothing comes
+  back); the log names the first of each format: the texture, the program, and
   what covered it.
 
 Both rules follow WinMac (sahib453/WinMac), which makes what a slot names on sight and keeps a texture

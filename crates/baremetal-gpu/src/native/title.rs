@@ -838,9 +838,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// cutscene's outfit"; "Interior lighting after the merge", cause 2).
     pub(super) covered_clear: bool,
     pub(super) covered_history: super::textures::CoveredHistory,
-    /// The finest level the last view of a placed texture shows, where that is not level 0
-    /// (`textures/covered.rs`).
-    pub(super) first_levels: HashMap<usize, u8>,
+    /// The levels the last views of a placed texture show, of those with several (`textures/covered.rs`).
+    pub(super) shown_levels: HashMap<usize, super::textures::covered::Shown>,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -1017,7 +1016,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered_queue: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
-            first_levels: Default::default(),
+            shown_levels: Default::default(),
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
