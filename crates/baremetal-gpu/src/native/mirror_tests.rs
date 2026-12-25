@@ -445,7 +445,7 @@ impl GraphicsBackend for Recording {
                     }
                 }
                 Pass::Render(render) => {
-                    for d in &render.draws {
+                    for d in render.draws {
                         let ha = d.heap_access;
                         captured.push(CapturedHeapAccess {
                             all_stages: ha.all_stages,
@@ -496,8 +496,8 @@ impl GraphicsBackend for Recording {
                                 .draws
                                 .iter()
                                 .map(|d| CapturedDraw {
-                                    root: d.root.0.clone(),
-                                    fragment_root: d.fragment_root.as_ref().map(|r| r.0.clone()),
+                                    root: d.root.to_vec(),
+                                    fragment_root: d.fragment_root.map(<[u8]>::to_vec),
                                     resources_len: d.resources.len(),
                                     vertex_buffers: d
                                         .vertex_buffers
@@ -6883,7 +6883,7 @@ fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     crate::descriptor::forget(key_plain);
 }
 
-fn empty_prep() -> Prep<Recording> {
+pub(super) fn empty_prep() -> Prep<Recording> {
     Prep {
         root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0), index: None, blit: (0, 0),
         indirect: None, count: None, heap: None, heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
@@ -7019,10 +7019,8 @@ fn prepared_draw_benchmark() {
         .collect();
     let mut arena = arena::SubmitArena::default();
     let keep = |arena: &mut arena::SubmitArena<Recording>, p: Result<Prep<Recording>, PrepError>| {
-        let mut p = p.unwrap_or_else(|e| panic!("{e}"));
-        arena.prep.prep_roots.push(std::mem::take(&mut p.root));
-        arena.prep.prep_ps_roots.push(p.ps_root.take());
-        arena.prep.preps.push(p);
+        let p = p.unwrap_or_else(|e| panic!("{e}"));
+        arena.prep.keep(p, &mut arena.pass);
     };
     let trace = std::env::var("BAREMETAL_TRACE_FRAME_TIME").unwrap_or_default();
     for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
@@ -7059,7 +7057,7 @@ fn prepared_draw_benchmark() {
                     let Cmd::Draw { root, binding: Some(b), .. } = c else { unreachable!() };
                     let mut p = Prep { root: arena.pass.take_root(), ..empty_prep() };
                     let _ = h.stage_args(root, b, Some(&heap), [1; 3], None, &mut p, &mut arena.prep.prep_bufs, &mut arena.prep.root_cbv_reads);
-                    arena.prep.prep_roots.push(p.root);
+                    arena.prep.keep(p, &mut arena.pass);
                 }
                 let ns = started.elapsed().as_nanos() as f64 / DRAWS as f64;
                 arena.clear();

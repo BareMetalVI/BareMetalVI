@@ -279,9 +279,9 @@ mod tests {
                         }
                     }
                     Pass::Render(render) => {
-                        for draw in &render.draws {
+                        for draw in render.draws {
                             self.draws.borrow_mut().push(RecordedDraw {
-                                root: draw.root.0.clone(),
+                                root: draw.root.to_vec(),
                                 vertex: draw
                                     .vertex_buffers
                                     .iter()

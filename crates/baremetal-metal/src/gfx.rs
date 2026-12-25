@@ -6277,7 +6277,7 @@ impl Metal {
             &RenderPass {
                 color: vec![ColorTarget { texture: scratch, clear: Some(color) }],
                 depth: None,
-                draws: vec![],
+                draws: &[],
                 barrier_before: true,
             },
             None,
@@ -6428,11 +6428,11 @@ impl Metal {
         };
         // SAFETY: a reader comes with draws that stay as they are while it has clones.
         if !unsafe {
-            self.hand_over_draws(cb, &rp.draws, reader, &mut gates, &gated, rt_size, targetless, set_on_queue, &mut on_heaps)
+            self.hand_over_draws(cb, rp.draws, reader, &mut gates, &gated, rt_size, targetless, set_on_queue, &mut on_heaps)
         } {
             encode_render_draws_slice(
                 &e,
-                &rp.draws,
+                rp.draws,
                 &gates,
                 gated_ref,
                 &self.default_depth,
@@ -6452,7 +6452,7 @@ impl Metal {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
             let names = self.pipe_names.borrow();
             let mut seen: Vec<(usize, usize)> = Vec::new();
-            for d in &rp.draws {
+            for d in rp.draws {
                 let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
                 match seen.iter_mut().find(|(p, _)| *p == k) {
                     Some((_, n)) => *n += 1,
@@ -6581,16 +6581,16 @@ fn bind_root_render_into(
     d: &Draw<'_, Metal>,
     sent: &mut SentRender,
 ) {
-    let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
+    let (root, heaps, pipeline) = (d.root, &d.heaps, d.pipeline);
     let mesh = pipeline.mesh.as_ref();
-    let fragment = d.fragment_root.as_ref().unwrap_or(root);
-    let object = d.object_root.as_ref().unwrap_or(root);
+    let fragment = d.fragment_root.unwrap_or(root);
+    let object = d.object_root.unwrap_or(root);
     let (vs, ps, os) = (
         pipeline.vs_static.as_ref(),
         pipeline.ps_static.as_ref(),
         pipeline.object_static.as_ref(),
     );
-    StaticSamplers::with_args(vs, &root.0, |root| {
+    StaticSamplers::with_args(vs, root, |root| {
         if !root.is_empty() && sent.held.args_changed(usize::from(mesh.is_some()), root) {
             let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
             // SAFETY: setBytes copies the bytes before returning.
@@ -6604,7 +6604,7 @@ fn bind_root_render_into(
         }
     });
     if mesh.is_some_and(|m| m.object) {
-        StaticSamplers::with_args(os, &object.0, |object| {
+        StaticSamplers::with_args(os, object, |object| {
             if !object.is_empty() && sent.held.args_changed(2, object) {
                 // SAFETY: setBytes copies the bytes before returning.
                 unsafe {
@@ -6617,7 +6617,7 @@ fn bind_root_render_into(
             }
         });
     }
-    StaticSamplers::with_args(ps, &fragment.0, |fragment| {
+    StaticSamplers::with_args(ps, fragment, |fragment| {
         if !fragment.is_empty() && sent.held.args_changed(3, fragment) {
             let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
             // SAFETY: setBytes copies the bytes before returning.
@@ -6881,7 +6881,7 @@ pub(crate) fn encode_render_draws_slice(
             }
             continue;
         }
-        for &(slot, b, title) in &d.vertex_buffers {
+        for &(slot, b, title) in d.vertex_buffers {
             let off = title as usize - b.base as usize;
             if sent.vertex_changed(slot, (Retained::as_ptr(&b.buf) as *const u8 as usize, off)) {
                 // SAFETY: the buffer is live and `off` is inside it.
@@ -7625,13 +7625,13 @@ mod render_target_tests {
                 pipeline: &green,
                 topology: Topology::Triangles,
                 state: DrawState::default(),
-                root: RootArgs::default(),
+                root: &[],
                 fragment_root: None,
                 object_root: None,
                 heaps: Heaps::default(),
                 heap_access: Default::default(),
-                resources: vec![],
-                vertex_buffers: vec![],
+                resources: &[],
+                vertex_buffers: &[],
                 index_buffer: None,
                 call: DrawCall::Arrays { vertex_count: 0, instance_count: 0, first_vertex: 0, first_instance: 0 },
                 indirect: Some((&buf, at)),
@@ -7642,8 +7642,8 @@ mod render_target_tests {
                 // SAFETY: inside the buffer.
                 Pass::Blit(vec![BlitOp::Fill { dst: (&buf, unsafe { at.add(64) }), len: 64, value: 7 }]),
                 Pass::Compute(&dispatches),
-                render(Some([0.0; 4]), vec![]),
-                render(None, vec![draw]),
+                render(Some([0.0; 4]), &[]),
+                render(None, std::slice::from_ref(&draw)),
                 Pass::ClearColorRects { target: &target, color: [1.0, 0.0, 0.0, 1.0], rects: &rects },
             ];
             let (queue, fence) = (m.create_queue().unwrap(), m.create_fence(0).unwrap());
@@ -7737,30 +7737,31 @@ mod render_target_tests {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
+        let draws: Vec<_> = draws.iter().map(|&(pipeline, state)| Draw {
+            pipeline,
+            topology: Topology::Triangles,
+            state,
+            root: &[],
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: Default::default(),
+            resources: &[],
+            vertex_buffers: &[],
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }).collect();
         let passes = [Pass::Render(RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
-            draws: draws.iter().map(|&(pipeline, state)| Draw {
-                pipeline,
-                topology: Topology::Triangles,
-                state,
-                root: RootArgs::default(),
-                fragment_root: None,
-                object_root: None,
-                heaps: Heaps::default(),
-                heap_access: Default::default(),
-                resources: vec![],
-                vertex_buffers: vec![],
-                index_buffer: None,
-                call: DrawCall::Arrays {
-                    vertex_count: 3,
-                    instance_count: 1,
-                    first_vertex: 0,
-                    first_instance: 0,
-                },
-                indirect: None,
-                count: None,
-            }).collect(),
+            draws: &draws,
             barrier_before: true,
         })];
         metal.submit_passes(&queue, &PassSubmission {
