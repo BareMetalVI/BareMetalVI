@@ -284,6 +284,8 @@ pub struct Progress {
 
 const SAMPLE: Duration = Duration::from_secs(5);
 const WINDOW: Duration = Duration::from_secs(30);
+/// From here on every compute pipeline that is left is being compiled already.
+const LAST: usize = 10;
 
 pub static PROGRESS: Progress = Progress::new();
 
@@ -344,13 +346,11 @@ impl Progress {
             marks.pop_front();
         }
         let recent = marks.front().map(|m| (done.saturating_sub(m.1), now - m.0));
-        progress_text(
-            step,
-            done,
-            total,
-            refused,
-            compute_eta(done, total, elapsed, recent),
-        )
+        // The last ones are the slow ones: one took over a minute, with "about 1 s left".
+        let last = done > 0 && (1..=LAST).contains(&remaining);
+        let left = (!last).then(|| compute_eta(done, total, elapsed, recent)).flatten();
+        progress_text(step, done, total, refused, left)
+            .map(|(text, bar)| (if last { text + ", finishing the last ones" } else { text }, bar))
     }
 }
 
@@ -972,5 +972,7 @@ mod tests {
         );
         p.start(2, 2, None);
         assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 0 / 2");
+        p.done.store(1, Ordering::Relaxed);
+        assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 1 / 2, finishing the last ones");
     }
 }
