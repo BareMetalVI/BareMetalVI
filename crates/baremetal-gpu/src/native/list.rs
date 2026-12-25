@@ -111,6 +111,11 @@ impl PendingTyped {
         self.typed_count == 0
     }
 
+    /// Whether one of the entries `mask` names from `at` on waits, or without a mask any at all.
+    pub(super) fn waits(&self, at: usize, mask: Option<u64>) -> bool {
+        !self.is_empty() && mask.is_none_or(|mask| any_bit(&self.typed, at, mask))
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         self.typed
             .get(index >> 6)
@@ -220,6 +225,13 @@ impl PendingTyped {
             }
         }
     }
+}
+
+/// Whether `words` has one of the bits of `mask`, whose lowest stands for bit `at`.
+pub(super) fn any_bit(words: &[u64], at: usize, mask: u64) -> bool {
+    let bits = u128::from(mask) << (at % 64);
+    let word = |i: usize| words.get(at / 64 + i).copied().unwrap_or(0);
+    word(0) & bits as u64 != 0 || word(1) & (bits >> 64) as u64 != 0
 }
 
 /// Immutable, thread-safe metadata for a [`NativeHeap`] shared via `Arc` across worker threads.

@@ -6835,6 +6835,14 @@ fn materialize_typed_buffers_respects_per_slot_masks_and_fallback() {
 }
 
 #[test]
+fn any_bit_looks_from_an_entry_on_and_into_the_next_word() {
+    let words = [1 << 5, 1 << 1]; // Bits 5 and 65.
+    let any = |at, mask| super::super::list::any_bit(&words, at, mask);
+    assert!(any(5, 1) && any(0, 1 << 5) && any(65, 1) && any(62, 1 << 3) && any(2, 1 << 63));
+    assert!(!any(62, !(1 << 3)) && !any(6, 1) && !any(1, 1 << 63) && !any(0, !(1 << 5)) && !any(128, u64::MAX));
+}
+
+#[test]
 fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());

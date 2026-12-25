@@ -5503,21 +5503,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_typed {
             return;
         }
-        let masks = binding.and_then(|b| match &b.ps {
-            Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
-            None => b.typed_buf_masks,
-        });
+        // What the shaders read as typed of the table at root `slot`, both stages together. `None`: any of it.
+        let typed_reads = |slot: usize| {
+            let of = |b: &Binding| Some(b.typed_buf_masks.as_ref()?.get(slot).copied().unwrap_or(0));
+            let b = binding?;
+            Some(of(b)? | b.ps.as_deref().map_or(Some(0), of)?)
+        };
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates() || self.typed_once.verifies();
+        let direct_typed_candidates = |h: &NativeHeap<B>, at: usize, mask| h.guest.borrow().has_typed_candidates(at, mask) || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
-        let direct_typed_candidates = |_: &NativeHeap<B>| false;
+        let direct_typed_candidates = |_: &NativeHeap<B>, _: usize, _: Option<u64>| false;
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
         });
         if !super::descriptors::tracing_formats()
-            && !root.iter().any(|r| {
-                matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource
-                    && (!h.typed_pending.borrow().is_empty() || direct_typed_candidates(h)))
+            && !root.iter().enumerate().any(|(slot, r)| {
+                let Some(Root::Table(h, at)) = r else { return false };
+                let mask = typed_reads(slot);
+                h.kind == HeapKind::Resource
+                    && mask != Some(0)
+                    && (h.typed_pending.borrow().waits(*at, mask) || direct_typed_candidates(h, *at, mask))
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
@@ -5604,13 +5609,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let slot_mask = match masks {
-                Some(m) => match m.get(slot).copied() {
-                    Some(sm) if sm != 0 => Some(sm),
-                    _ => continue,
-                },
-                None => None,
-            };
+            let slot_mask = typed_reads(slot);
+            if slot_mask == Some(0) {
+                continue;
+            }
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
             if super::descriptors::tracing_formats() {
