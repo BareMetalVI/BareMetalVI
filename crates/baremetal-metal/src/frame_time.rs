@@ -267,11 +267,15 @@ metrics! {
     PipeOfflocks => ("pipe_offlocks", Count),
     // Compute pipelines made ahead that the title's dispatches took.
     ComputeAhead => ("compute_ahead", Count),
-    // Pipelines that shade solid objects, at the title's first draw with them: there, or made for it.
+    // Pipelines of the kinds that are made ahead (`solid_ahead`), at the title's first draw with
+    // them: there, or made for it.
     SolidAhead => ("solid_ahead", Count),
     SolidLate => ("solid_late", Count),
     // Render pipelines given what Metal had compiled for one that differs only in what a draw sets.
     PipeShared => ("pipe_shared", Count),
+    // Programs translated again while the title runs, for how a draw or dispatch uses them
+    // (integer targets, rectangles, thread counts, layers): the plain translation did not do.
+    FormsLate => ("forms_late", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -783,7 +787,7 @@ impl Metric {
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
                     | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
-                    | Self::PipeShared
+                    | Self::PipeShared | Self::FormsLate
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits

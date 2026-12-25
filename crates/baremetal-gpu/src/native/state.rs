@@ -600,6 +600,19 @@ impl Graphics {
             && self.color_formats().is_ok_and(|formats| formats.len() == 6)
     }
 
+    /// The colour targets of integer formats (bit n: target n). A pixel program is translated for
+    /// them apart (`shaders::translate_targets`).
+    pub fn integer_targets(&self) -> u8 {
+        self.color_formats().map_or(0, |formats| super::shaders::integer_targets(&formats))
+    }
+
+    /// Whether its draws are rectangle lists (draw topology 17), for which its vertex program is
+    /// translated apart (`shaders::translate_rect`): the title creates such pipelines, and only
+    /// them, with topology type 19.
+    pub fn rectangles(&self) -> bool {
+        self.topology_type == 19
+    }
+
     pub fn stencil(&self) -> Option<StencilState> {
         let face = |f: [u32; 4]| StencilFace {
             fail: stencil_op(f[0]),

@@ -1514,11 +1514,23 @@ fn read_stream(
 /// [`state_of`] can read in another process.
 #[cfg(target_os = "macos")]
 pub(crate) fn plain_state(stream: &[u8]) -> Vec<u8> {
+    subobjects(stream, &[8, 10, 11, 14, 15, 16, 17, 21])
+}
+
+/// [`plain_state`] without what each draw sets (rasterizer, depth and stencil): Metal compiles the
+/// same pipeline whatever these are.
+#[cfg(target_os = "macos")]
+pub(crate) fn compiled_state(stream: &[u8]) -> Vec<u8> {
+    subobjects(stream, &[8, 14, 15, 16, 17])
+}
+
+#[cfg(target_os = "macos")]
+fn subobjects(stream: &[u8], kinds: &[u32]) -> Vec<u8> {
     let (mut plain, mut at) = (Vec::new(), 0);
     while let Some(kind) = stream.get(at..at + 4) {
         let kind = u32::from_le_bytes(kind.try_into().expect("4 bytes"));
         let Some(whole) = subobject(kind).and_then(|(size, _)| stream.get(at..at + size)) else { break };
-        if matches!(kind, 8 | 10 | 11 | 14..=17 | 21) {
+        if kinds.contains(&kind) {
             let data = plain.len() + 4;
             plain.extend_from_slice(whole);
             // The unused bytes behind the 8-bit masks hold what lay there, in each run something else.

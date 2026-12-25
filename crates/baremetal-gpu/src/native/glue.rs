@@ -5576,7 +5576,7 @@ fn make_host_pipe(
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
-            (Some(g), Ok(linked)) => linked_pipe(t, &linked, g, &mesh.hash),
+            (Some(g), Ok(linked)) => linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash)),
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
                 Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -5586,7 +5586,7 @@ fn make_host_pipe(
     }
     // A pixel shader drawing into integer targets is translated for them (Metal refuses a float
     // output for an integer attachment).
-    let integer = graphics.as_ref().and_then(|g| g.color_formats().ok()).map_or(0, |c| super::shaders::integer_targets(&c));
+    let integer = graphics.as_ref().map_or(0, Graphics::integer_targets);
     let mut hosts = Vec::new();
     for (stage, shader) in &stages {
         let rectangle = rect && *stage == "vertex" && graphics.as_ref().is_some_and(|g| !g.is_guessed());
@@ -5668,11 +5668,11 @@ fn make_host_pipe(
     }
 }
 
-/// The pipeline of a mesh program linked to its pixel program. `mesh`, the hash of its container, is
-/// the name for the once-per-shader output-limit warning, whichever pixel program it pairs with.
-pub(super) fn linked_pipe(t: &mut MetalTitle, linked: &crate::pipeline::Linked, g: &Graphics, mesh: &str) -> Pipe<Metal> {
+/// The pipeline of a mesh program linked to its pixel program. `name`, by the hash of its container, is
+/// also that of the once-per-shader output-limit warning, whichever pixel program it pairs with.
+pub(super) fn linked_pipe(t: &mut MetalTitle, linked: &crate::pipeline::Linked, g: &Graphics, name: &str) -> Pipe<Metal> {
     let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-    t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {mesh}"))
+    t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, name)
 }
 
 /// The shader path's counters: pipelines made and cached, refusals by reason.
@@ -8954,7 +8954,8 @@ pub(crate) fn make_host_pipe_for_test(
     stages: Vec<(&'static str, Arc<crate::pipeline::Shader>)>,
     graphics: Option<Graphics>,
 ) -> Pipe<Metal> {
-    make_host_pipe(t, stages, graphics, false)
+    let rect = graphics.as_ref().is_some_and(Graphics::rectangles);
+    make_host_pipe(t, stages, graphics, rect)
 }
 
 #[cfg(test)]

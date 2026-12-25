@@ -11,8 +11,8 @@
 //! The plain translation is made (`native::shaders::translate`, what a run's prewarm asks for),
 //! and `--cache` also links the mesh+pixel pairs earlier runs drew ([`link`]). The translations a
 //! run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts) and
-//! the render pipelines, which need a run's state, are still the run's; but for the pipelines that
-//! shade solid objects, whose state a run notes (`solid_ahead`).
+//! the render pipelines, which need a run's state, are still the run's; but for the pipelines
+//! whose state a run notes (`solid_ahead`).
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -49,15 +49,20 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<bool> {
         files.len(),
         started.elapsed().as_secs_f64()
     );
-    let mut pairs = shaders::linked_pairs();
-    pairs.extend(solid_ahead::pairs());
-    pairs.sort();
-    pairs.dedup();
+    let pairs = shaders::linked_pairs();
     let started = Instant::now();
     let [cached, linked, refused, damaged] = link(&pairs, threads);
     println!(
         "mesh pairs   {} in {:.1} s: {cached} already cached, {linked} linked, {refused} refused, {damaged} damaged",
         pairs.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let noted = solid_ahead::list();
+    let started = Instant::now();
+    let [cached, translated, refused, damaged] = each(&noted, threads, "noted pipelines", solid_ahead::Solid::translate);
+    println!(
+        "noted pipelines {} in {:.1} s: programs of {cached} already cached, of {translated} translated, {refused} refused, {damaged} damaged",
+        noted.len(),
         started.elapsed().as_secs_f64()
     );
     Ok(every)
@@ -69,19 +74,31 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<bool> {
 /// mesh draws until those are made. Returns how many were cached already, linked now, refused
 /// now, and missing or damaged (a container a run kept is gone or cut short).
 fn link(pairs: &[(PathBuf, Option<PathBuf>)], threads: usize) -> [usize; 4] {
+    each(pairs, threads, "mesh pairs", |(mesh, pixel)| {
+        let mesh = shaders::read_kept(mesh)?;
+        let pixel = match pixel {
+            Some(pixel) => Some(shaders::read_kept(pixel)?),
+            None => None,
+        };
+        Some(shaders::link(&mesh, pixel.as_deref()))
+    })
+}
+
+/// Calls `make` for each of `items` on `threads` workers: it returns whether the result was cached
+/// already and whether it is one (`false`: refused), `None` without the container. Counted as
+/// [`link`] says.
+fn each<T: Sync>(
+    items: &[T],
+    threads: usize,
+    what: &str,
+    make: impl Fn(&T) -> Option<(bool, bool)> + Sync,
+) -> [usize; 4] {
     let counts = [const { AtomicUsize::new(0) }; 4];
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         let work = || {
-            while let Some((mesh, pixel)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let mesh = shaders::read_kept(mesh);
-                let pixel = pixel.as_deref().map(shaders::read_kept);
-                let read = match (mesh, pixel) {
-                    (Some(mesh), None) => Some(shaders::link(&mesh, None)),
-                    (Some(mesh), Some(Some(pixel))) => Some(shaders::link(&mesh, Some(&pixel))),
-                    _ => None,
-                };
-                let k = match read {
+            while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let k = match make(item) {
                     Some((true, _)) => 0,
                     Some((false, true)) => 1,
                     Some((false, false)) => 2,
@@ -90,8 +107,8 @@ fn link(pairs: &[(PathBuf, Option<PathBuf>)], threads: usize) -> [usize; 4] {
                 counts[k].fetch_add(1, Ordering::Relaxed);
             }
         };
-        let workers = 0..threads.clamp(1, pairs.len().max(1));
-        report(&workers.map(|_| s.spawn(work)).collect::<Vec<_>>(), &counts, pairs.len(), "mesh pairs");
+        let workers = 0..threads.clamp(1, items.len().max(1));
+        report(&workers.map(|_| s.spawn(work)).collect::<Vec<_>>(), &counts, items.len(), what);
     });
     counts.map(AtomicUsize::into_inner)
 }
@@ -536,7 +553,7 @@ fn prepare(every: bool) {
     }
 }
 
-/// The pipelines that shade solid objects (`solid_ahead`): with `every` all are compiled. A start
+/// The pipelines that `solid_ahead` keeps: with `every` all are compiled. A start
 /// reads them while the title loads: that takes 10 to 30 s, and the first world more.
 fn solid(every: bool) {
     let list = solid_ahead::list();

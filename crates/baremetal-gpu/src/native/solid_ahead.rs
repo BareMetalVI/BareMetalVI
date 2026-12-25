@@ -1,12 +1,17 @@
-//! The pipelines that shade solid objects ([`Graphics::solid_shading`]), made before the title's
-//! first draw with them (`BAREMETAL_COMPUTE_AHEAD`, as `compute_ahead` does for compute programs).
+//! Pipelines made before the title's first draw with them (`BAREMETAL_COMPUTE_AHEAD`, as
+//! `compute_ahead` does for compute programs), of two kinds.
 //!
-//! The title draws a solid object's depth first and shades it in a second draw. With that second
-//! draw left out (`BAREMETAL_GRAPHICS_BUDGET_MS`) the object is black, so it is always waited for:
-//! up to 0.7 s on the title's thread for a pipeline that Metal has to compile.
+//! Those that shade solid objects ([`Graphics::solid_shading`]): the title draws a solid object's
+//! depth first and shades it in a second draw. With that second draw left out
+//! (`BAREMETAL_GRAPHICS_BUDGET_MS`) the object is black, so it is always waited for: up to 0.7 s
+//! on the title's thread for a pipeline that Metal has to compile.
+//!
+//! Those whose programs are translated apart for how they draw: a pixel program into integer
+//! targets, as all light programs do, a vertex program for rectangle lists. 250 such translations
+//! held the title's thread in the first frame of the world.
 //!
 //! The title describes all its pipelines when it starts, long before it draws with them. [`note`]
-//! keeps the descriptions of this kind, as the title gave them, in a file beside the kept
+//! keeps the descriptions of these kinds, as the title gave them, in a file beside the kept
 //! containers. `translate --cache --pipelines` compiles them with no title running, and a start
 //! reads them from the archive ([`prepare`]) into the library the title's draws look in, while the
 //! title loads.
@@ -24,11 +29,23 @@ use super::glue::{self, MetalTitle, PreparedCompute};
 use super::{compute_ahead, shaders, state::Graphics, title::Pipe};
 use crate::pipeline::{self, Linked, Shader};
 
-/// A pipeline of the file: the short hashes of its mesh and pixel containers, and its state.
+/// A pipeline of the file: its first stage ([`first_stage`]), the short hashes of that and of its
+/// pixel container, and its state.
 pub struct Solid {
-    mesh: String,
+    stage: &'static str,
+    first: String,
     pixel: Option<String>,
     state: Graphics,
+}
+
+/// What the pipelines of the two kinds begin with: a mesh program shades solid objects, a vertex
+/// program draws rectangles or into integer targets. `None` for all other pipelines.
+pub(super) fn first_stage(state: &Graphics) -> Option<&'static str> {
+    if state.solid_shading() {
+        Some("mesh")
+    } else {
+        (state.integer_targets() != 0 || state.rectangles()).then_some("vertex")
+    }
 }
 
 /// The file; `None` with the switch off.
@@ -37,11 +54,12 @@ fn file() -> Option<PathBuf> {
     Some(crate::shader_cache::first_binds_file()?.with_file_name("solid-pipelines.txt"))
 }
 
-/// Keeps the pipeline the title creates from `stream`, if it shades solid objects. A failed write
-/// is not fatal: the next run notes what is missing.
+/// Keeps the pipeline the title creates from `stream`, if it is of the two kinds; one of those that
+/// are the same to Metal ([`compiled`]). A failed write is not fatal: the next run notes what is
+/// missing.
 pub(crate) fn note(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) {
     static KNOWN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    if !state.solid_shading() {
+    if first_stage(state).is_none() {
         return;
     }
     let Some(file) = file() else { return };
@@ -51,9 +69,9 @@ pub(crate) fn note(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) {
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_with(|| {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        text.lines().map(str::to_owned).collect()
+        text.lines().filter_map(compiled).collect()
     });
-    if known.insert(line.clone()) {
+    if compiled(&line).is_some_and(|compiled| known.insert(compiled)) {
         let file = std::fs::File::options()
             .create(true)
             .append(true)
@@ -62,7 +80,7 @@ pub(crate) fn note(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) {
     }
 }
 
-/// `<mesh> <pixel or none> <state in hex>`. `None` for a pipeline of other stages or with state
+/// `<first> <pixel or none> <state in hex>`. `None` for a pipeline of other stages or with state
 /// behind a pointer (a vertex program's inputs): its first draw makes it.
 fn line(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) -> Option<String> {
     let stage = |name| {
@@ -71,25 +89,36 @@ fn line(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) -> Option<Stri
             .find(|s| s.stage == name)
             .map(|s| s.hash.as_str())
     };
-    let (mesh, pixel) = (stage("mesh")?, stage("pixel"));
+    let (first, pixel) = (stage(first_stage(state)?)?, stage("pixel"));
     let plain = pipeline::plain_state(stream);
     if shaders.len() != 1 + usize::from(pixel.is_some()) || pipeline::state_of(&plain) != *state {
         return None;
     }
     let hex: String = plain.iter().map(|byte| format!("{byte:02x}")).collect();
-    Some(format!("{mesh} {} {hex}", pixel.unwrap_or("none")))
+    Some(format!("{first} {} {hex}", pixel.unwrap_or("none")))
+}
+
+/// What a line's pipeline has in common with those that Metal compiles once for all of them.
+fn compiled(line: &str) -> Option<String> {
+    let (programs, hex) = line.rsplit_once(' ')?;
+    let state = pipeline::compiled_state(&bytes(hex)?);
+    Some(format!("{programs} {state:?}"))
+}
+
+fn bytes(hex: &str) -> Option<Vec<u8>> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect()
 }
 
 fn parse(line: &str) -> Option<Solid> {
     let mut parts = line.split(' ');
-    let [mesh, pixel, hex] = [parts.next()?, parts.next()?, parts.next()?];
-    let plain: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
-        .collect();
-    let state = pipeline::state_of(&plain?);
-    state.solid_shading().then(|| Solid {
-        mesh: mesh.to_owned(),
+    let [first, pixel, hex] = [parts.next()?, parts.next()?, parts.next()?];
+    let state = pipeline::state_of(&bytes(hex)?);
+    Some(Solid {
+        stage: first_stage(&state)?,
+        first: first.to_owned(),
         pixel: (pixel != "none").then(|| pixel.to_owned()),
         state,
     })
@@ -98,31 +127,27 @@ fn parse(line: &str) -> Option<Solid> {
 /// The pipelines the title described in earlier runs; none with the switch off.
 pub fn list() -> Vec<Solid> {
     let text = file().and_then(|file| std::fs::read_to_string(file).ok());
-    text.unwrap_or_default().lines().filter_map(parse).collect()
+    text.as_deref().map_or_else(Vec::new, described)
 }
 
-/// The files of their containers, to be linked first (as `shaders::linked_pairs`).
-pub fn pairs() -> Vec<(PathBuf, Option<PathBuf>)> {
-    let Some(kept) = crate::prewarm::kept_dir() else {
-        return Vec::new();
-    };
-    let files = |solid: Solid| {
-        (
-            kept.join(solid.mesh),
-            solid.pixel.map(|pixel| kept.join(pixel)),
-        )
-    };
-    list().into_iter().map(files).collect()
+/// One for each pipeline Metal compiles: files of older builds hold several.
+fn described(text: &str) -> Vec<Solid> {
+    let mut seen = HashSet::new();
+    text.lines()
+        .filter(|line| compiled(line).is_some_and(|compiled| seen.insert(compiled)))
+        .filter_map(parse)
+        .collect()
 }
 
-/// Makes the pipelines of `list` whose programs are linked already ([`pairs`]). None is begun
+/// Makes the pipelines of `list` whose programs are there already ([`Solid::translate`]). None is begun
 /// after `limit`: a start does not compile for minutes what the command was not run for.
 pub fn prepare(list: Vec<Solid>, limit: Duration, done: &AtomicUsize) -> PreparedCompute {
     let started = Instant::now();
     // The programs are read here: a round holds the lock that the title's threads need.
     let items = list.into_iter().map(|solid| {
-        let linked = (started.elapsed() <= limit).then(|| solid.linked());
-        (solid, linked.flatten())
+        let programs = (started.elapsed() <= limit).then(|| solid.kept_programs(false));
+        let linked = programs.flatten().and_then(|(_, linked)| linked);
+        (solid, linked)
     });
     glue::in_rounds(items, done, round)
 }
@@ -139,7 +164,7 @@ fn round(t: &mut MetalTitle, open: Vec<Open>) -> (Vec<Open>, usize, usize) {
     for (solid, linked) in open {
         let Some(linked) = linked else { continue };
         let put_off = t.shaders.put_off;
-        let pipe = glue::linked_pipe(t, &linked, &solid.state, &solid.mesh);
+        let pipe = glue::linked_pipe(t, &linked, &solid.state, &solid.name());
         if t.shaders.put_off != put_off {
             still.push((solid, Some(linked)));
         } else if matches!(pipe, Pipe::Render(..)) {
@@ -153,15 +178,55 @@ fn round(t: &mut MetalTitle, open: Vec<Open>) -> (Vec<Open>, usize, usize) {
 }
 
 impl Solid {
-    /// Its programs, from the linked cache only.
-    fn linked(&self) -> Option<Linked> {
+    /// What `glue::make_host_pipe` calls it.
+    fn name(&self) -> String {
+        match &self.pixel {
+            Some(pixel) if self.stage == "vertex" => format!("vertex {} pixel {pixel}", self.first),
+            _ => format!("{} {}", self.stage, self.first),
+        }
+    }
+
+    /// Translates its programs, for the command: whether the caches held them already, and whether
+    /// there are any (`false`: refused). `None` without their containers.
+    pub fn translate(&self) -> Option<(bool, bool)> {
+        let (cached, programs) = self.kept_programs(true)?;
+        Some((cached, programs.is_some()))
+    }
+
+    fn kept_programs(&self, make: bool) -> Option<(bool, Option<Linked>)> {
         let kept = crate::prewarm::kept_dir()?;
-        let mesh = shaders::read_kept(&kept.join(&self.mesh))?;
+        let first = shaders::read_kept(&kept.join(&self.first))?;
         let pixel = match &self.pixel {
             Some(pixel) => Some(shaders::read_kept(&kept.join(pixel))?),
             None => None,
         };
-        pipeline::link_cached(&mesh, pixel.as_deref(), false).1
+        Some(self.programs(&first, pixel.as_deref(), make))
+    }
+
+    /// Whether the caches hold its programs as it draws with them, and these programs; what the
+    /// caches do not hold is made if `make`.
+    fn programs(&self, first: &[u8], pixel: Option<&[u8]>, make: bool) -> (bool, Option<Linked>) {
+        if self.stage == "mesh" {
+            return pipeline::link_cached(first, pixel, make);
+        }
+        // No extra parameters: the plain translation, or that for rectangles.
+        let (rect, none) = (self.state.rectangles(), [0; 32]);
+        let integer = self.state.integer_targets();
+        let cached = shaders::extra_cached(first, rect, 0, none, None)
+            && pixel.is_none_or(|pixel| shaders::targets_cached(pixel, integer));
+        if !cached && !make {
+            return (false, None);
+        }
+        let first = shaders::translate_extra(first, rect, 0, none, None);
+        let pixel = pixel.map(|pixel| shaders::translate_targets(pixel, integer));
+        let linked = first.and_then(|first| {
+            Ok(Linked {
+                passes: vec![Arc::new(first)],
+                pixel: pixel.transpose()?.map(Arc::new),
+                fit: baremetal_shader::emit::Fitted::AsLinked,
+            })
+        });
+        (cached, linked.ok())
     }
 }
 
@@ -169,11 +234,23 @@ impl Solid {
 mod tests {
     use super::*;
 
-    /// A creation stream: `mesh` (or, as stage 1, a vertex program) and `pixel`, six targets, and a
-    /// depth tested GREATER_EQUAL and written. `unused`: what lay in the bytes behind the masks.
-    fn stream(stage: u64, mesh: &[u8], pixel: &[u8], unused: u32) -> Vec<u8> {
+    const MESH: u64 = 24;
+    const VERTEX: u64 = 1;
+    const SIX: &[u32] = &[28; 6];
+
+    /// A creation stream: `first` (a program of `stage`) and `pixel`, `targets` by their formats, a
+    /// topology type (3: triangles) and a depth tested GREATER_EQUAL and written. `unused`: what lay
+    /// in the bytes behind the masks.
+    fn stream(
+        stage: u64,
+        first: &[u8],
+        pixel: &[u8],
+        targets: &[u32],
+        topology: u32,
+        unused: u32,
+    ) -> Vec<u8> {
         let mut stream = Vec::new();
-        for (kind, code) in [(stage, mesh), (2, pixel)] {
+        for (kind, code) in [(stage, first), (2, pixel)] {
             for word in [kind, code.as_ptr() as u64, code.len() as u64] {
                 stream.extend(word.to_le_bytes());
             }
@@ -181,7 +258,9 @@ mod tests {
         let target = [0, 0, 2, 1, 1, 2, 1, 1, 0, 0xf | unused << 8];
         let blend = [&[8, 0, 1], &target.repeat(8)[..], &[0]].concat();
         let depth = [11, 1, 1, 7, 0, 0xffff | unused << 16, 1, 1, 1, 8, 1, 1, 1, 8];
-        let formats = [15, 28, 28, 28, 28, 28, 28, 0, 0, 6, 16, 40, 14, 3];
+        let mut formats = [&[15], targets].concat();
+        formats.resize(9, 0);
+        formats.extend([targets.len() as u32, 16, 40, 14, topology]);
         for word in [&blend[..], &depth, &formats].concat() {
             stream.extend(u32::to_le_bytes(word));
         }
@@ -200,57 +279,82 @@ mod tests {
     #[test]
     fn a_pipeline_is_kept_as_the_title_described_it() {
         let (mesh, pixel) = (b"solid mesh".to_vec(), b"solid pixel".to_vec());
-        let first = stream(24, &mesh, &pixel, 0);
-        let (shaders, state) = created(&first);
-        let kept = line(&first, &shaders, &state).expect("it shades solid objects");
-        let read = parse(&kept).expect("a whole line");
-        assert_eq!(read.mesh, shaders[0].hash);
-        assert_eq!(read.pixel.as_deref(), Some(shaders[1].hash.as_str()));
-        assert_eq!(read.state, state);
+        // One that shades solid objects, one that draws into an integer target (R32_UINT), and one
+        // that draws rectangles.
+        let kinds: [(_, _, &[u32], _); 3] =
+            [(MESH, "mesh", SIX, 3), (VERTEX, "vertex", &[10, 42], 3), (VERTEX, "vertex", &[10], 19)];
+        for (stage, name, targets, topology) in kinds {
+            let first = stream(stage, &mesh, &pixel, targets, topology, 0);
+            let (shaders, state) = created(&first);
+            let kept = line(&first, &shaders, &state).expect(name);
+            let read = parse(&kept).expect("a whole line");
+            assert_eq!((read.stage, &read.first), (name, &shaders[0].hash));
+            assert_eq!(read.pixel.as_deref(), Some(shaders[1].hash.as_str()));
+            assert_eq!(read.state, state);
 
-        let (mesh, pixel) = (mesh.clone(), pixel.clone());
-        let again = stream(24, &mesh, &pixel, 0x1a5a);
-        assert_ne!(again, first, "its programs lie elsewhere in the next run");
-        assert_eq!(line(&again, &shaders, &state).as_ref(), Some(&kept));
+            let (mesh, pixel) = (mesh.clone(), pixel.clone());
+            let again = stream(stage, &mesh, &pixel, targets, topology, 0x1a5a);
+            assert_ne!(again, first, "its programs lie elsewhere in the next run");
+            assert_eq!(line(&again, &shaders, &state).as_ref(), Some(&kept));
 
-        assert!(parse(&kept[..kept.len() - 200]).is_none(), "cut short");
-        let vertex = stream(1, &mesh, &pixel, 0);
-        let (shaders, state) = created(&vertex);
-        assert_eq!(line(&vertex, &shaders, &state), None);
+            assert!(parse(&kept[..kept.len() - 200]).is_none(), "cut short");
+            // Behind the programs and the blend state: a stencil mask, which each draw sets, and
+            // the first target's format, which is in Metal's pipeline.
+            for (at, same) in [(48 + 84 * 4 + 5 * 4, true), (48 + 84 * 4 + 15 * 4, false)] {
+                let mut other = first.clone();
+                other[at] ^= 1;
+                let other = line(&other, &shaders, &created(&other).1).unwrap();
+                assert_ne!(other, kept);
+                assert_eq!(compiled(&other) == compiled(&kept), same, "{at}");
+                let listed = described(&format!("{kept}\n{other}\n{kept}\n")).len();
+                assert_eq!(listed, 2 - usize::from(same), "{at}");
+            }
+        }
+        for (stage, targets) in [(VERTEX, SIX), (VERTEX, &[10, 28]), (MESH, &[10, 42])] {
+            let other = stream(stage, &mesh, &pixel, targets, 3, 0);
+            let (shaders, state) = created(&other);
+            assert_eq!(line(&other, &shaders, &state), None, "{stage} {targets:?}");
+        }
     }
 
     /// What is made from the file is what the title's first draw asks for: there, without a wait.
     #[test]
     fn a_pipeline_made_ahead_serves_the_titles_first_draw() {
-        let Some(mut t) = crate::native::tests::addr_tests::title() else {
-            return;
-        };
-        let (mesh, pixel) = baremetal_shader::native::synthetic::grid_pair(6, false, 64);
-        let (shaders, state) = created(&stream(24, &mesh, &pixel, 0));
-        let solid = Solid {
-            mesh: shaders[0].hash.clone(),
-            pixel: None,
-            state: state.clone(),
-        };
-        let linked = pipeline::link(&mesh, Some(&pixel), shaders::mesh_fit()).unwrap();
-        let (mut open, mut made) = (vec![(solid, Some(linked))], 0);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !open.is_empty() {
-            let (still, now, failed) = round(&mut t, open);
-            assert_eq!(failed, 0);
-            assert!(Instant::now() < deadline, "never made");
-            (open, made) = (still, made + now);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(made, 1);
-        let counts = |t: &MetalTitle| (t.shaders.pipelines, t.shaders.put_off, t.shaders.cached);
-        assert_eq!(counts(&t), (0, 0, 0), "not the title's own work");
+        use baremetal_shader::native::synthetic::{grid_pair, memory_pair};
+        let kinds: [(_, _, &[u32], _); 3] = [
+            (MESH, grid_pair(6, false, 64), SIX, 3),
+            (VERTEX, memory_pair(), &[42], 3),
+            (VERTEX, memory_pair(), &[28], 19),
+        ];
+        for (stage, (first, pixel), targets, topology) in kinds {
+            let Some(mut t) = crate::native::tests::addr_tests::title() else {
+                return;
+            };
+            let stream = stream(stage, &first, &pixel, targets, topology, 0);
+            let (shaders, state) = created(&stream);
+            let solid = parse(&line(&stream, &shaders, &state).unwrap()).unwrap();
+            let name = solid.stage;
+            let (_, linked) = solid.programs(&first, Some(&pixel), true);
+            assert!(linked.is_some(), "{name}");
+            let (mut open, mut made) = (vec![(solid, linked)], 0);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !open.is_empty() {
+                let (still, now, failed) = round(&mut t, open);
+                assert_eq!(failed, 0, "{name}");
+                assert!(Instant::now() < deadline, "never made");
+                (open, made) = (still, made + now);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(made, 1);
+            let counts = |t: &MetalTitle| (t.shaders.pipelines, t.shaders.put_off, t.shaders.cached);
+            assert_eq!(counts(&t), (0, 0, 0), "not the title's own work");
 
-        // The whole suite is one frame, past its budget by now: this starts a new one.
-        glue::with_spent_frame_budget(|| ());
-        let stages = ["mesh", "pixel"].into_iter().zip(shaders).collect();
-        let drawn = glue::make_host_pipe_for_test(&mut t, stages, Some(state));
-        assert!(matches!(drawn, Pipe::Render(..)), "{:?}", t.shaders);
-        assert_eq!(counts(&t), (0, 0, 1));
+            // The whole suite is one frame, past its budget by now: this starts a new one.
+            glue::with_spent_frame_budget(|| ());
+            let stages = [name, "pixel"].into_iter().zip(shaders).collect();
+            let drawn = glue::make_host_pipe_for_test(&mut t, stages, Some(state));
+            assert!(matches!(drawn, Pipe::Render(..)), "{name}: {:?}", t.shaders);
+            assert_eq!(counts(&t), (0, 0, 1), "{name}");
+        }
     }
 }
