@@ -228,13 +228,13 @@ mod tests {
             pipeline,
             topology: Topology::Triangles,
             state: DrawState::default(),
-            root: RootArgs(vec![7; 16]),
+            root: &[7; 16],
             fragment_root: None,
             object_root: None,
             heaps: Heaps::default(),
             heap_access: Default::default(),
-            resources: vec![buf],
-            vertex_buffers: vec![],
+            resources: vec![buf].leak(),
+            vertex_buffers: &[],
             index_buffer: None,
             call: DrawCall::Arrays {
                 vertex_count: 3,
@@ -300,7 +300,7 @@ mod tests {
             assert_eq!(now, notes(draws), "{what}: other notes the second time");
             last = now;
         };
-        draws[1].root.0[9] = 8;
+        draws[1].root = &[7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 7, 7, 7, 7, 7];
         changed(&draws, "an argument");
         draws[1].state.scissor = Some([0, 0, 4, 4]);
         changed(&draws, "the scissor");
@@ -308,9 +308,9 @@ mod tests {
         changed(&draws, "the blend factor");
         draws[1].pipeline = &other;
         changed(&draws, "the pipeline");
-        draws[1].vertex_buffers.push((0, &buf, at));
+        draws[1].vertex_buffers = vec![(0, &buf, at.cast_const())].leak();
         changed(&draws, "a vertex buffer");
-        draws[1].vertex_buffers[0].2 = at.wrapping_add(16);
+        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const())].leak();
         changed(&draws, "its offset");
         draws[1].index_buffer = Some((&buf, at));
         draws[1].call = INDEXED;
@@ -345,7 +345,7 @@ mod tests {
                     clear: Some([1.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: vec![left],
+                draws: &[left],
                 barrier_before: true,
             })];
             let (queue, fence) = (
@@ -402,7 +402,7 @@ mod tests {
                     clear: None,
                 }],
                 depth: None,
-                draws: vec![draw],
+                draws: &[draw],
                 barrier_before: true,
             })];
             let work = PassSubmission {

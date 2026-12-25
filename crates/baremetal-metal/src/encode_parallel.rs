@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn parallel_render_encoder_matches_serial_pixels_across_300_draws() {
-        use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs};
+        use crate::backend::{ComputeBackend, HeapAccess, Heaps};
         use crate::gfx::RenderPipeline;
         use crate::metal::Metal;
         use crate::resources::{
@@ -1259,13 +1259,13 @@ mod tests {
                 }
                 draws.push(Draw {
                     pipeline: &pipeline,
-                    root: RootArgs(root),
+                    root: root.leak(),
                     fragment_root: None,
                     object_root: None,
-                    resources: Vec::new(),
+                    resources: &[],
                     heaps: Heaps { resource: None, sampler: None },
                     heap_access: HeapAccess::default(),
-                    vertex_buffers: Vec::new(),
+                    vertex_buffers: &[],
                     index_buffer: None,
                     topology: Topology::Triangles,
                     state: DrawState {
@@ -1295,6 +1295,7 @@ mod tests {
 
         // 1. Parallel path: single render pass with 300 draws (>= 256) -> MTLParallelRenderCommandEncoder,
         //    followed by a blit readback pass verifying fence update ordering after parallel render.
+        let all_par = make_draws();
         let passes_par = [
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1302,7 +1303,7 @@ mod tests {
                     clear: Some([0.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: make_draws(),
+                draws: &all_par,
                 barrier_before: false,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
@@ -1331,8 +1332,8 @@ mod tests {
 
         // 2. Serial reference: split the same 300 draws into two 150-draw serial passes (< 256 each)
         //    so each uses a standard single MTLRenderCommandEncoder with identical draw order.
-        let mut all_ser = make_draws();
-        let second_half = all_ser.split_off(150);
+        let all_ser = make_draws();
+        let (first_half, second_half) = all_ser.split_at(150);
         let passes_ser = [
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1340,7 +1341,7 @@ mod tests {
                     clear: Some([0.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: all_ser,
+                draws: first_half,
                 barrier_before: false,
             }),
             Pass::Render(RenderPass {

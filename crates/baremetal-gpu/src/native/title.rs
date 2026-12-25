@@ -849,6 +849,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) covered_history: super::textures::CoveredHistory,
     /// The levels the last views of a placed texture show, of those with several (`textures/covered.rs`).
     pub(super) shown_levels: HashMap<usize, super::textures::covered::Shown>,
+    /// Textures made again with finer levels that their entries do not show yet (`textures/shown.rs`).
+    pub(super) grown: HashSet<usize>,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -1032,6 +1034,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
             shown_levels: Default::default(),
+            grown: Default::default(),
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),

@@ -1505,9 +1505,10 @@ struct BufferBarrierHeader {
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<BufferBarrierHeader>() == 40);
 
-/// Pure read-only `D3D12_BARRIER_ACCESS` bits (excludes `COMMON = 0`, `NO_ACCESS`, and all writes).
+/// Pure read-only `D3D12_BARRIER_ACCESS` bits (excludes `COMMON = 0`, `NO_ACCESS`, and all writes:
+/// of a copy and a resolve only the sources, 0x800 and 0x2000, not the targets, 0x400 and 0x1000).
 #[cfg(target_os = "macos")]
-const READ_ONLY_BARRIER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x400 | 0x1000 | 0x4000 | 0x1_0000;
+const READ_ONLY_BARRIER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
 
 /// Returns `true` when an enhanced barrier entry requires GPU ordering on Metal.
 ///
@@ -2476,23 +2477,29 @@ mod tests {
     #[test]
     fn enhanced_access_orders_elides_only_pure_read_to_read_transitions() {
         const SRV: u32 = 0x80;
-        const COPY_SRC: u32 = 0x400;
+        const COPY_DST: u32 = 0x400;
+        const COPY_SRC: u32 = 0x800;
+        const RESOLVE_DST: u32 = 0x1000;
+        const RESOLVE_SRC: u32 = 0x2000;
         const DSV_READ: u32 = 0x40;
         const UAV: u32 = 0x10;
         const RT: u32 = 0x8;
-        const COPY_DST: u32 = 0x800;
         const COMMON: u32 = 0;
         const NO_ACCESS: u32 = 0x8000_0000;
 
         // Pure read -> read transitions need no Metal barrier.
         assert!(!enhanced_access_orders(0x10, SRV, COPY_SRC));
         assert!(!enhanced_access_orders(0x10, DSV_READ, SRV));
+        assert!(!enhanced_access_orders(0x10, RESOLVE_SRC, SRV));
         assert!(!enhanced_access_orders(0, UAV, SRV), "sync_before=0 never orders");
 
         // RAW, WAR, WAW, COMMON, and NO_ACCESS must keep ordering.
         assert!(enhanced_access_orders(0x10, UAV, SRV), "RAW must order");
         assert!(enhanced_access_orders(0x10, SRV, UAV), "WAR must order");
         assert!(enhanced_access_orders(0x10, RT, COPY_DST), "WAW must order");
+        assert!(enhanced_access_orders(0x10, COPY_DST, SRV), "a read of what a copy wrote must order");
+        assert!(enhanced_access_orders(0x10, SRV, COPY_DST), "a copy over what was read must order");
+        assert!(enhanced_access_orders(0x10, RESOLVE_DST, SRV), "a read of what a resolve wrote must order");
         assert!(enhanced_access_orders(0x10, COMMON, SRV), "COMMON before must order");
         assert!(enhanced_access_orders(0x10, SRV, COMMON), "COMMON after must order");
         assert!(enhanced_access_orders(0x10, NO_ACCESS, SRV), "NO_ACCESS must order");

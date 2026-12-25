@@ -52,11 +52,12 @@ pub(super) enum Switch {
     QueueFence,
     EncodeLetGo,
     HeldArrive,
+    LightLayers,
     KeepTypedViews,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 40] = [
+    const ALL: [(Self, switches::Switch); 41] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -96,6 +97,7 @@ impl Switch {
         (Self::QueueFence, switches::QUEUE_FENCE),
         (Self::EncodeLetGo, switches::ENCODE_LET_GO),
         (Self::HeldArrive, switches::HELD_ARRIVE),
+        (Self::LightLayers, switches::LIGHT_LAYERS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
     ];
 

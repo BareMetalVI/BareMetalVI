@@ -13,6 +13,10 @@ holds back when it is submitted goes with the look of its submission, as before.
 
 Its effect has not been measured yet.
 
+It differed in the game on 25 December 2026: `verify` counted 4,685 view slots in 1,184 of 4,804 frames, with no GPU error
+and 87 right pictures of 87. In 15 of the first 16 the title had written in between (`again=0`). Leave it off until that is
+repaired.
+
 ## Values
 
 - `0` (default): off.

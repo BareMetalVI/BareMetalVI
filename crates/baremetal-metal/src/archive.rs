@@ -308,9 +308,10 @@ impl Archive {
     }
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
-        // The compute pipelines made ahead are about 1 GB, and must not push out what runs drew.
+        // The pipelines made ahead are about 2 GB. They must not push out what runs drew, and are the
+        // oldest files themselves after some sessions: four times the room.
         let ahead = baremetal_core::switches::COMPUTE_AHEAD.var().is_ok();
-        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES << u32::from(ahead))
+        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES << (2 * u32::from(ahead)))
     }
 
     fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {

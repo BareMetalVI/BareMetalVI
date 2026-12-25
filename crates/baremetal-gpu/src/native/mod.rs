@@ -76,6 +76,8 @@ pub(super) mod interval_index;
 pub(crate) use command_verify::PrepMode as GuestMode;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
+#[cfg(target_os = "macos")]
+mod light_layers;
 pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
@@ -107,6 +109,8 @@ pub mod title_scales;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
 pub mod compute_ahead;
+#[cfg(target_os = "macos")]
+pub mod solid_ahead;
 #[cfg(target_os = "macos")]
 pub(crate) mod uav_clear;
 #[cfg(target_os = "macos")]

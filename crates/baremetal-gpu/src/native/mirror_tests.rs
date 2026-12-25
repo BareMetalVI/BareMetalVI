@@ -25,7 +25,7 @@ pub(in crate::native) struct Recording {
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
-    capture_details: Cell<bool>,
+    pub(super) capture_details: Cell<bool>,
     wraps: RefCell<Vec<(usize, usize)>>,
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
@@ -39,7 +39,7 @@ pub(in crate::native) struct Recording {
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
-    uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    pub(in crate::native) uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -445,7 +445,7 @@ impl GraphicsBackend for Recording {
                     }
                 }
                 Pass::Render(render) => {
-                    for d in &render.draws {
+                    for d in render.draws {
                         let ha = d.heap_access;
                         captured.push(CapturedHeapAccess {
                             all_stages: ha.all_stages,
@@ -496,8 +496,8 @@ impl GraphicsBackend for Recording {
                                 .draws
                                 .iter()
                                 .map(|d| CapturedDraw {
-                                    root: d.root.0.clone(),
-                                    fragment_root: d.fragment_root.as_ref().map(|r| r.0.clone()),
+                                    root: d.root.to_vec(),
+                                    fragment_root: d.fragment_root.map(<[u8]>::to_vec),
                                     resources_len: d.resources.len(),
                                     vertex_buffers: d
                                         .vertex_buffers
@@ -2175,6 +2175,14 @@ impl CoveredCopies {
 
     /// As [`Self::place`], of a texture of `mips` levels that its view shows from level `first` on.
     pub(in crate::native) fn place_from(&mut self, at: usize, size: u32, mips: u32, first: u8) -> usize {
+        let (address, key, info) = self.placed(at, size, mips);
+        self.title.placed_view(address, key, 1, info, first, true);
+        assert!(self.title.host.knows(key));
+        key
+    }
+
+    /// Address, key and description of such a texture.
+    pub(in crate::native) fn placed(&self, at: usize, size: u32, mips: u32) -> (u64, usize, crate::native::textures::TextureInfo) {
         use crate::native::textures::{TextureInfo, placed_key};
         use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let address = self.memory.as_ptr() as u64 + at as u64;
@@ -2189,19 +2197,33 @@ impl CoveredCopies {
             depth_or_layers: 1, flags: 0, size: layout.size as usize, layout,
             memory: address as *const u8,
         };
-        self.title.placed_view(address, key, 1, info, first, true);
-        assert!(self.title.host.knows(key));
-        key
+        (address, key, info)
     }
 
     pub(in crate::native) fn show(&mut self, key: usize) -> Rc<NativeHeap<Recording>> {
-        let start = self.records.as_ptr() as u64;
-        let heap = self.title.host.heap(HeapKind::Resource, start, 1).unwrap();
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
-        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
-        assert!(self.title.host.mirror(start).unwrap());
+        let heap = self.show_from(key, 0, 1);
+        assert!(heap.shows_texture(key));
         heap
+    }
+
+    /// An entry that shows `count` levels of texture `key` from `first` on.
+    pub(in crate::native) fn show_from(&mut self, key: usize, first: u32, count: u32) -> Rc<NativeHeap<Recording>> {
+        let start = self.records.as_ptr() as u64;
+        let there = self.title.host.heap_at(start).map(|(heap, _)| heap);
+        let heap = there.unwrap_or_else(|| self.title.host.heap(HeapKind::Resource, start, 1).unwrap());
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, first, count);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        self.title.host.backend.capture_details.set(true);
+        self.title.host.mirror(start).unwrap();
+        heap
+    }
+
+    /// The host texture that the entry shows, and its first level shown and their number.
+    pub(in crate::native) fn entry(&self, heap: &NativeHeap<Recording>) -> (usize, (usize, usize)) {
+        let details = self.title.host.backend.details.borrow();
+        let Some(EntryDetail::Image(Some(view), _)) = details.get(&(&heap.heap as *const _ as usize, 0)) else { panic!("no view") };
+        (heap.heap.borrow()[&0].0, view.mips)
     }
 
     fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
@@ -4121,7 +4143,7 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
 
 /// A resource heap of 32 entries over `slots`, each a constant buffer view of its own in a mapped
 /// pool (#15).
-fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
+pub(super) fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
     h.memory().mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
     views_in(h, slots)
 }
@@ -6861,7 +6883,7 @@ fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     crate::descriptor::forget(key_plain);
 }
 
-fn empty_prep() -> Prep<Recording> {
+pub(super) fn empty_prep() -> Prep<Recording> {
     Prep {
         root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0), index: None, blit: (0, 0),
         indirect: None, count: None, heap: None, heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
@@ -6997,10 +7019,8 @@ fn prepared_draw_benchmark() {
         .collect();
     let mut arena = arena::SubmitArena::default();
     let keep = |arena: &mut arena::SubmitArena<Recording>, p: Result<Prep<Recording>, PrepError>| {
-        let mut p = p.unwrap_or_else(|e| panic!("{e}"));
-        arena.prep.prep_roots.push(std::mem::take(&mut p.root));
-        arena.prep.prep_ps_roots.push(p.ps_root.take());
-        arena.prep.preps.push(p);
+        let p = p.unwrap_or_else(|e| panic!("{e}"));
+        arena.prep.keep(p, &mut arena.pass);
     };
     let trace = std::env::var("BAREMETAL_TRACE_FRAME_TIME").unwrap_or_default();
     for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
@@ -7037,7 +7057,7 @@ fn prepared_draw_benchmark() {
                     let Cmd::Draw { root, binding: Some(b), .. } = c else { unreachable!() };
                     let mut p = Prep { root: arena.pass.take_root(), ..empty_prep() };
                     let _ = h.stage_args(root, b, Some(&heap), [1; 3], None, &mut p, &mut arena.prep.prep_bufs, &mut arena.prep.root_cbv_reads);
-                    arena.prep.prep_roots.push(p.root);
+                    arena.prep.keep(p, &mut arena.pass);
                 }
                 let ns = started.elapsed().as_nanos() as f64 / DRAWS as f64;
                 arena.clear();
