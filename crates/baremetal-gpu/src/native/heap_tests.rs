@@ -1398,6 +1398,8 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     assert!(fmt.typed_buffers, "bufferLoad/bufferStore marks TypedBuffer use");
     assert!(!raw.typed_buffers, "rawBufferLoad/rawBufferStore does not mark TypedBuffer use");
     assert!(!img.typed_buffers, "Texture2D getDimensions does not mark TypedBuffer use");
+    let writes = |b: &Binding| (b.has_buffer_uav, b.has_typed_buffer_uav);
+    assert_eq!([&fmt, &raw].map(writes), [(true, true), (true, false)], "typed writes are told apart");
     assert!(raw.buffer_only);
     assert!(!fmt.buffer_only, "typed buffers can use Metal texture views");
     assert!(!img.buffer_only, "a texture read keeps full scope");
