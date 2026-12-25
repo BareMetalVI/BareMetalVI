@@ -5327,7 +5327,7 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.span_prune = true;
     h.refresh_spans();
     let spans = h.spans.borrow();
-    assert_eq!(spans.len(), super::IDLE_SPANS);
+    assert_eq!(spans.len(), super::IDLE_SPANS + 3, "shown spans and the one in use do not count towards the limit");
     assert!(spans.contains_key(&(0x5_0000_0000, 0x2_0000)), "heap-shown span 0 is kept");
     assert!(spans.contains_key(&sampler_span), "sampler-heap reference keeps its span");
     assert!(!spans.contains_key(&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)), "oldest unreferenced span 1 is pruned");
