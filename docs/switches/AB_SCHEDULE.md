@@ -42,6 +42,10 @@ schedule is their launch value, and in a phase with `0` every structure is built
 `BAREMETAL_METAL_RT_REFIT_BUNCH` too; let a phase without it come after one with full builds only,
 since the levels keep the turns they had.
 `BAREMETAL_METAL_RT_HOLD` too: a phase with it builds no structure, and its rays all miss.
+`BAREMETAL_LIST_TARGETS_LOCAL` is live. `BAREMETAL_FENCE_OFFLOCK` and `BAREMETAL_TWIN_BITS` too, in a run
+started with them on: the list of fences is made at the start, and a descriptor heap gets the form of its
+maps when it is made. A phase with `TWIN_BITS=0` searches the index over those maps, a little dearer (up to
+0.1 ms a frame in the benchmark) than in a run without the switch.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
 

@@ -183,6 +183,8 @@ metrics! {
     ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
     TwinFastMismatch => ("twin_fast_mismatch", Count),
+    // Commands whose twins `BAREMETAL_TWIN_BITS` looked up; `twin` is the time.
+    TwinBits => ("twin_bits", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
@@ -216,6 +218,8 @@ metrics! {
     DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
+    // Due refreshes a sync or submit hold left to the next lock drop (`BAREMETAL_LIST_TARGETS_LOCAL`).
+    RefreshesLeft => ("refreshes_left", Count),
     Submits => ("submits", Count),
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
@@ -638,6 +642,8 @@ impl Metric {
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
+                    | Self::RefreshesLeft | Self::FenceOfflockHits
+                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
             )
     }
 }

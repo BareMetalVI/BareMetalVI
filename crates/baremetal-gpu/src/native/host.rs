@@ -419,6 +419,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     structures: RefCell<std::collections::VecDeque<Option<Rc<dyn std::any::Any>>>>,
     twin_fast: super::command_verify::PrepMode,
+    twin_bits: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
     release_generation: Cell<u64>,
@@ -1136,6 +1137,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             structures: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
+            twin_bits: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_BITS),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -2877,9 +2879,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_buffers: RefCell::new(super::list::OwnShown::new(count, false)),
             spanned: RefCell::new(super::list::SpannedEntries::new(count, false)),
             unmapped: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(count, false)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(count, false)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(count, false)),
+            // `BAREMETAL_TWIN_BITS` asks these for single entries, which costs more than the index in the ordered form.
+            twin_uavs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
+            twin_srvs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
+            depth_srvs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
             twin_index: Default::default(),
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
             used: Default::default(),
@@ -6818,7 +6821,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<TwinCopy<B>>> {
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
-        match self.twin_fast {
+        let mode = if self.twin_bits == PrepMode::Verify { PrepMode::Verify } else { self.twin_fast };
+        match mode {
             super::command_verify::PrepMode::Off => self.twin_copies_before_legacy(cmds, cut, true),
             super::command_verify::PrepMode::On => self.twin_copies_before_fast(cmds, cut, true),
             super::command_verify::PrepMode::Verify => {
@@ -6974,7 +6978,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        super::fast_trace::twin_fast_pass(cmds.len());
+        // `BAREMETAL_TWIN_BITS`: a table asks the heap's bit for each entry. The index of the entries is
+        // out of date at nearly every submission.
+        let by_bits = super::ab::Switch::TwinBits.enabled(self.twin_bits != PrepMode::Off);
+        super::fast_trace::twin_fast_pass(cmds.len(), by_bits);
         let host_twins_ver = self.twins_version.get();
         let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
@@ -6982,6 +6989,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pre: Vec<Vec<TwinCopy<B>>> = Vec::new();
         let mut last_heap: (usize, bool, usize, usize) = (0, false, usize::MAX, 0);
         let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
+        // The twins newer than their depth texture: without one, reading a depth side needs no copy.
+        let ahead = Cell::new(twins.values().flatten().filter(|t| t.newer.get() == twin::TWIN).count());
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
@@ -6992,6 +7001,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if writes {
                     t.newer.set(side);
                 }
+                ahead.set(ahead.get() + usize::from(t.newer.get() == twin::TWIN) - usize::from(was == twin::TWIN));
             };
             let mut of_tex = |t: &Rc<B::Texture>| -> Option<Rc<Twin<B>>> {
                 let ptr = Rc::as_ptr(t) as usize;
@@ -7059,6 +7069,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
                 if end <= *at {
+                    continue;
+                }
+                if by_bits {
+                    let views = h.slot_has_views.borrow();
+                    let shown = || super::entries::set_bits(&views, *at..end);
+                    if shown().next().is_none() {
+                        continue;
+                    }
+                    for (entries, side, writes) in
+                        [(&h.depth_srvs, twin::DEPTH, false), (&h.twin_srvs, twin::TWIN, false), (&h.twin_uavs, twin::TWIN, true)]
+                    {
+                        if side == twin::DEPTH && ahead.get() == 0 {
+                            continue;
+                        }
+                        let entries = entries.borrow();
+                        for key in shown().filter_map(|slot| entries.get(&slot)) {
+                            if let Some(t) = twins.get(key).and_then(Option::as_ref)
+                                && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
+                            {
+                                need(t, side, writes);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let h_ptr = Rc::as_ptr(h) as usize;
@@ -8977,6 +9010,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn twin_copies_before_fast_matches_legacy() {
+        // As without `BAREMETAL_TWIN_BITS`, with it, and in the other phase of a run started with it.
+        for (launch, now) in [(PrepMode::Off, PrepMode::Off), (PrepMode::On, PrepMode::On), (PrepMode::On, PrepMode::Off)] {
+            twin_copies_match(launch, now);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn twin_copies_match(launch: PrepMode, now: PrepMode) {
         let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
         let desc = TextureDesc {
             render_target: true,
@@ -8988,7 +9029,9 @@ mod tests {
         let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
         let plane = twin.planes[0].texture.clone();
         h.twins.borrow_mut().insert(101, Some(twin.clone()));
+        h.twin_bits = launch;
         let heap = h.heap(HeapKind::Resource, 0x1000, 32).unwrap();
+        h.twin_bits = now;
         heap.depth_srvs.borrow_mut().insert(2, 101);
         heap.twin_srvs.borrow_mut().insert(4, 101);
         heap.twin_uavs.borrow_mut().insert(20, 101);
@@ -9033,7 +9076,7 @@ mod tests {
             count: None,
             records: (0, 1),
         };
-        let cmds = [&c0, &c1, &c2, &c3, &c4];
+        let cmds = [&c0, &c1, &c4, &c2, &c3, &c4];
         let mut cut_legacy = vec![false; cmds.len()];
         h.twin_fast = super::super::command_verify::PrepMode::Off;
         let pre_legacy = h.twin_copies_before(&cmds, &mut cut_legacy);

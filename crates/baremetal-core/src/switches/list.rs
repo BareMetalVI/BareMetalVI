@@ -586,6 +586,8 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    TWIN_BITS: Enum = "0", Gpu, Experimental, Value,
+        "1 asks the heap for a table's depth twins, not a sorted index; verify: as TWIN_FAST=verify (expires 2027-01-25)", requires TWIN_FAST;
     TWIN_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17)";
     TYPED_WRITES_UNCHECKED: Bool = "off", Gpu, Experimental, Number,
