@@ -145,10 +145,16 @@ const UNTESTED: [u128; 14] = [
     0x3169_3f40_34c6_3f82_178d_76df_baff_51a6,
     0xb564_debf_3b49_1bcc_bdd6_1571_742c_e0d7,
 ];
+/// Wrong on their own branches in the game, though the same on a CPU and in the chip test: of 105 programs
+/// switched one by one in a run, this one alone made the whole sea go (it culls the water's patches).
+const WRONG: [u128; 1] = [0xf75f_f301_e597_4f35_feae_745e_605f_2ea4];
 
 pub(super) fn stays_in_step(code: &[u8]) -> bool {
     let code = u128::from_be_bytes(crate::emit::container::md5(code));
-    SLOWER.contains(&code) || TURNS.contains(&code) || UNTESTED.contains(&code)
+    SLOWER.contains(&code)
+        || TURNS.contains(&code)
+        || UNTESTED.contains(&code)
+        || WRONG.contains(&code)
 }
 
 /// Runs `lower` as a lowering in this form: its result, and the places it asked for.
