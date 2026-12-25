@@ -7668,7 +7668,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             arena: Some(self.submit_arena.take()),
         };
         let arena = restore.arena.as_mut().expect("taken above");
-        self.held.borrow_mut().let_go(arena);
+        self.held.borrow_mut().let_go();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
@@ -7759,7 +7759,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 eprintln!("PASSFAIL exec={exec} li={li} ci={ci} err={e}");
             }
             match prepared {
-                Ok(mut p) => {
+                Ok(p) => {
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         #[cfg(target_os = "macos")]
@@ -7770,16 +7770,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.count_structure_readers(c);
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    let prep_idx = arena.prep.preps.len();
                     let has_count = p.count.is_some();
                     cmds.push(c);
+                    let prep_idx = arena.prep.keep(p, &mut arena.pass);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
-                    let p_root = std::mem::take(&mut p.root);
-                    let p_ps_root = p.ps_root.take();
-                    arena.prep.prep_roots.push(p_root);
-                    arena.prep.prep_ps_roots.push(p_ps_root);
-                    arena.prep.preps.push(p);
-                    arena.prep.prep_uses.push(1);
                     // The other records of an `ExecuteIndirect`: share the preparation by index,
                     // resolving only each record's own indirect address and count index (#11).
                     #[cfg(target_os = "macos")]
@@ -7790,7 +7784,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             arena.prep.cmd_barriers.push(BarrierBefore::None);
                             cmds.push(c);
                             arena.prep.slots.push(PrepSlot::record(prep_idx, record));
-                            arena.prep.prep_uses[prep_idx] += 1;
                         }
                         Err(e) => {
                             self.unmapped.set(self.unmapped.get() + 1);
@@ -7876,16 +7869,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::Cmds, 1);
             match self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check) {
-                Ok(mut p) => {
+                Ok(p) => {
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    let prep_idx = arena.prep.preps.len();
                     cmds.push(c);
+                    let prep_idx = arena.prep.keep(p, &mut arena.pass);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
-                    arena.prep.prep_roots.push(std::mem::take(&mut p.root));
-                    arena.prep.prep_ps_roots.push(p.ps_root.take());
-                    arena.prep.preps.push(p);
-                    arena.prep.prep_uses.push(1);
                 }
                 Err(e) => {
                     lost_fill(c, &e);
@@ -7943,9 +7932,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_vertex,
             prep_blit,
             preps,
-            prep_roots,
-            prep_ps_roots,
-            prep_uses,
+            root_bytes,
+            root_spans,
             slots,
             heap_ranges,
             root_cbv_reads,
@@ -7953,11 +7941,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             groups,
             copy_passes,
             compute_spans,
+            draws: draw_slab,
+            buffers: buffer_slab,
+            streams: stream_slab,
             ..
         } = prep_arena;
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = pass_slabs.buffers.take_as();
+        let mut buffers: Vec<&B::Buffer> = buffer_slab.take_as();
         buffers.extend(prep_bufs.iter().map(|b| &**b));
         buffers.extend(prep_vertex.iter().map(|(_, buffer, _)| &**buffer));
         buffers.extend(prep_blit.iter().map(|b| &*b.0));
@@ -7974,7 +7965,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         drop(resident);
-        pass_slabs.buffers.put_from(buffers);
 
         #[cfg(target_os = "macos")]
         let track_hazards = baremetal_metal::gfx::track_compute_hazards();
@@ -7991,6 +7981,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let pick = super::ab::pick();
         let mut in_second = 0;
+        // The argument blocks of a preparation: its own, and the pixel stage's.
+        let blocks = |prep: usize| {
+            let (start, end, pixel_end) = root_spans[prep];
+            (&root_bytes[start..end], pixel_end.map(|pixel_end| &root_bytes[end..pixel_end]))
+        };
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
         compute_spans.reserve(groups.len());
@@ -8012,18 +8007,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         frame_time::count(Metric::EveryWayDispatches, 1);
                     }
                     let entry = &slots[k];
-                    let prep_idx = entry.prep;
-                    let prep = &preps[prep_idx];
-                    let uses = &mut prep_uses[prep_idx];
-                    let root = if *uses <= 1 {
-                        *uses = 0;
-                        std::mem::take(&mut prep_roots[prep_idx])
-                    } else {
-                        *uses -= 1;
-                        let mut r = pass_slabs.take_root();
-                        r.0.extend_from_slice(&prep_roots[prep_idx].0);
-                        r
-                    };
+                    let prep = &preps[entry.prep];
+                    let mut root = pass_slabs.take_root();
+                    root.0.extend_from_slice(blocks(entry.prep).0);
                     let root_heap_views = pso.binding.as_ref().filter(|_| track_hazards).and_then(|b| {
                         let mut v = pass_slabs.take_root_views();
                         if b.heap_access.bound_root_pairs_into(&root, &mut v) {
@@ -8133,6 +8119,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
+        // Every draw of the submission; the passes take theirs from it in order.
+        let mut streams: Vec<(usize, &B::Buffer, *const u8)> = stream_slab.take_as();
+        streams.extend(prep_vertex.iter().map(|(slot, buffer, at)| (*slot, &**buffer, *at)));
+        let mut draws: Vec<Draw<'_, B>> = draw_slab.take_as();
+        for (k, &cmd) in cmds.iter().enumerate() {
+            let Cmd::Draw { pso, binding, topology, heaps: h, state, call, .. } = cmd else { continue };
+            let entry = &slots[k];
+            let prep = &preps[entry.prep];
+            let (root, fragment_root) = blocks(entry.prep);
+            draws.push(Draw {
+                pipeline: &**pso,
+                topology: *topology,
+                state: *state,
+                root,
+                fragment_root,
+                object_root: None,
+                heaps: match &prep.heap {
+                    Some(m) => Heaps {
+                        resource: Some(&m.heap),
+                        sampler: h.1.as_ref().map(|s| &s.heap),
+                    },
+                    None => heaps(h),
+                },
+                heap_access: HeapAccess {
+                    all_stages: prep.heap_all_stages,
+                    all_writes: prep.heap_all_writes,
+                    ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
+                    ranges_complete: prep.heap_ranges_complete,
+                    guest_descriptors,
+                    buffer_only: false,
+                    unbounded_buffers: binding.as_ref().map_or(
+                        prep.heap_all_stages != 0,
+                        |b| {
+                            let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
+                                && b.effective_unbounded_buffers();
+                            let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
+                                && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
+                            vs_unbounded || ps_unbounded
+                        },
+                    ),
+                    va_aliases,
+                    untracked_resources: prep.untracked_resources,
+                    root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
+                },
+                resources: &buffers[prep.bufs.0..prep.bufs.1],
+                vertex_buffers: &streams[prep.vertex.0..prep.vertex.1],
+                index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
+                call: *call,
+                indirect: entry.indirect(prep.indirect.as_ref()),
+                count: entry.count(prep.count.as_ref()),
+            });
+        }
+        let mut left = &draws[..];
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
@@ -8290,7 +8329,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 clear: *d,
                                 clear_stencil: *s,
                             }),
-                            draws: Vec::new(),
+                            draws: &[],
                             barrier_before: cmd_barriers[*k].is_set(),
                         })
                     }
@@ -8314,102 +8353,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }));
                         v
                     };
-                    let mut draws = pass_slabs.take_draws::<B>();
-                    for k in *a..*b {
-                        let Cmd::Draw {
-                            pso,
-                            binding,
-                            topology,
-                            heaps: h,
-                            state,
-                            call,
-                            ..
-                        } = cmds[k]
-                        else {
-                            unreachable!()
-                        };
-                        let entry = &slots[k];
-                        let prep_idx = entry.prep;
-                        let prep = &preps[prep_idx];
-                        let uses = &mut prep_uses[prep_idx];
-                        let (root, fragment_root) = if *uses <= 1 {
-                            *uses = 0;
-                            (
-                                std::mem::take(&mut prep_roots[prep_idx]),
-                                prep_ps_roots[prep_idx].take(),
-                            )
-                        } else {
-                            *uses -= 1;
-                            let mut r = pass_slabs.take_root();
-                            r.0.extend_from_slice(&prep_roots[prep_idx].0);
-                            let fr = prep_ps_roots[prep_idx].as_ref().map(|ps| {
-                                let mut pr = pass_slabs.take_root();
-                                pr.0.extend_from_slice(&ps.0);
-                                pr
-                            });
-                            (r, fr)
-                        };
-                        let resources = if prep.bufs.0 == prep.bufs.1 {
-                            Vec::new()
-                        } else {
-                            let mut r = pass_slabs.take_buf_refs::<B>();
-                            r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                            r
-                        };
-                        let vertex_buffers = if prep.vertex.0 == prep.vertex.1 {
-                            Vec::new()
-                        } else {
-                            let mut v = pass_slabs.take_vertex_refs::<B>();
-                            v.extend(
-                                prep_vertex[prep.vertex.0..prep.vertex.1]
-                                    .iter()
-                                    .map(|(slot, buf, ptr)| (*slot, &**buf, *ptr)),
-                            );
-                            v
-                        };
-                        draws.push(Draw {
-                            pipeline: &**pso,
-                            topology: *topology,
-                            state: *state,
-                            root,
-                            fragment_root,
-                            object_root: None,
-                            heaps: match &prep.heap {
-                                Some(m) => Heaps {
-                                    resource: Some(&m.heap),
-                                    sampler: h.1.as_ref().map(|s| &s.heap),
-                                },
-                                None => heaps(h),
-                            },
-                            heap_access: HeapAccess {
-                                all_stages: prep.heap_all_stages,
-                                all_writes: prep.heap_all_writes,
-                                ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
-                                ranges_complete: prep.heap_ranges_complete,
-                                guest_descriptors,
-                                buffer_only: false,
-                                unbounded_buffers: binding.as_ref().map_or(
-                                    prep.heap_all_stages != 0,
-                                    |b| {
-                                        let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
-                                            && b.effective_unbounded_buffers();
-                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
-                                            && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
-                                        vs_unbounded || ps_unbounded
-                                    },
-                                ),
-                                va_aliases,
-                                untracked_resources: prep.untracked_resources,
-                                root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
-                            },
-                            resources,
-                            vertex_buffers,
-                            index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
-                            call: *call,
-                            indirect: entry.indirect(prep.indirect.as_ref()),
-                            count: entry.count(prep.count.as_ref()),
-                        });
-                    }
+                    let (draws, rest) = left.split_at(b - a);
+                    left = rest;
                     Pass::Render(RenderPass {
                         color: color_targets,
                         depth: depth.as_ref().map(|t| DepthTarget {
@@ -8442,11 +8387,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let reader = held.as_ref().map(|held| &held.reader);
         // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
         let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
-        let held = held.zip(owned).and_then(|(held, lists)| held.take(&mut passes, lists));
-        // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
+        let held = held.zip(owned).and_then(|(held, lists)| held.with(lists));
+        // Recycle `Pass`, `Dispatch` and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
         pass_slabs.recycle_dispatches(dispatches);
+        // Only their lengths are forgotten: what `held` keeps stays readable.
+        draw_slab.put_from(draws);
+        buffer_slab.put_from(buffers);
+        stream_slab.put_from(streams);
         pass_slabs.gpu_waits.put_from(gpu_waits);
         #[cfg(target_os = "macos")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {

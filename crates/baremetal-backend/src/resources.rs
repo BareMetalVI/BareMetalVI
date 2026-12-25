@@ -878,20 +878,23 @@ pub struct DrawState {
     pub blend_factor: [f32; 4],
 }
 
+/// Owns nothing, so whoever made it can let another thread read it and later use its memory again
+/// without looking at it.
 pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     pub pipeline: &'a B::RenderPipeline,
     pub topology: Topology,
     pub state: DrawState,
-    pub root: RootArgs,
+    /// The argument block (`RootArgs`).
+    pub root: &'a [u8],
     /// The pixel stage's own argument block, if it has one (else it reads `root`).
-    pub fragment_root: Option<RootArgs>,
+    pub fragment_root: Option<&'a [u8]>,
     /// Amplification arguments (else it reads `root`); unused without an object stage.
-    pub object_root: Option<RootArgs>,
+    pub object_root: Option<&'a [u8]>,
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
-    pub resources: Vec<&'a B::Buffer>,
+    pub resources: &'a [&'a B::Buffer],
     /// `(input slot, buffer, title address)` for each bound vertex stream.
-    pub vertex_buffers: Vec<(usize, &'a B::Buffer, *const u8)>,
+    pub vertex_buffers: &'a [(usize, &'a B::Buffer, *const u8)],
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,
     pub call: DrawCall,
     /// `ExecuteIndirect`: the call's counts are read on the GPU from this title address (the
@@ -905,7 +908,7 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
 pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
-    pub draws: Vec<Draw<'a, B>>,
+    pub draws: &'a [Draw<'a, B>],
     /// True when the title recorded a barrier or pipeline sync before this pass.
     pub barrier_before: bool,
 }
