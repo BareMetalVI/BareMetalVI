@@ -247,6 +247,8 @@ mod tests {
         let counts = |t: &MetalTitle| (t.shaders.pipelines, t.shaders.put_off, t.shaders.cached);
         assert_eq!(counts(&t), (0, 0, 0), "not the title's own work");
 
+        // The whole suite is one frame, past its budget by now: this starts a new one.
+        glue::with_spent_frame_budget(|| ());
         let stages = ["mesh", "pixel"].into_iter().zip(shaders).collect();
         let drawn = glue::make_host_pipe_for_test(&mut t, stages, Some(state));
         assert!(matches!(drawn, Pipe::Render(..)), "{:?}", t.shaders);
