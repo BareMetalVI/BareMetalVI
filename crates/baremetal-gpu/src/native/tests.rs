@@ -20,6 +20,8 @@ mod addr_tests;
 mod barrier_fence_tests;
 #[path = "bvh_tests.rs"]
 mod bvh_tests;
+#[path = "ray_query_tests.rs"]
+mod ray_query_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
 #[path = "cvt_nan_tests.rs"]

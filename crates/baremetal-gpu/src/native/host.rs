@@ -6018,6 +6018,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
         let locks = self.lock_words()?;
         super::fast_trace::same_lanes_checked(&locks);
+        super::shaders::note_ray_counts(locks.ptr().wrapping_add(baremetal_shader::emit::ATOMIC_LOCKS_AT as usize).cast());
         let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
         bufs.push(locks.buf.clone());
         p.untracked_resources = true;

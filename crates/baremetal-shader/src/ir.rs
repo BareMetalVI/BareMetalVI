@@ -270,7 +270,23 @@ pub fn build_bounded(
         });
     }
     split_irreducible(&mut blocks)?;
+    Ok(numbered(blocks, wave64, vgprs))
+}
 
+/// `blocks`, whose exits are set and whose instructions name the registers they read and write, as
+/// a program: the joins made and every value numbered. For a program rebuilt from another's
+/// instructions ([`sites`]): the values those held are not kept.
+pub(crate) fn rebuilt(mut blocks: Vec<Block>, of: &Program) -> Program {
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    let mut p = numbered(blocks, of.wave64, of.vgprs);
+    p.thread_counts = of.thread_counts;
+    p
+}
+
+fn numbered(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -329,14 +345,16 @@ pub fn build_bounded(
         }
     }
     remove_trivial_phis(&mut blocks, values);
-    Ok(Program {
+    Program {
         wave64,
         vgprs,
         blocks,
         inputs,
         thread_counts: false,
-    })
+    }
 }
+
+pub mod sites;
 
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
