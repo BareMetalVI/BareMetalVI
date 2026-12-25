@@ -343,6 +343,9 @@ struct Bottom {
     decoded: Option<RawBuffer>,
     usage: MTLAccelerationStructureUsage,
 }
+// SAFETY: Metal's buffers may be used and let go of on any thread, and nothing in it changes.
+unsafe impl Send for Bottom {}
+unsafe impl Sync for Bottom {}
 
 /// A geometry of a bottom level.
 struct Part {
