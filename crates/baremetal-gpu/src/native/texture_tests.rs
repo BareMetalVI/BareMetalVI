@@ -5616,6 +5616,10 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
     let words: Vec<u32> = (0..len / 4).map(|_| rng.below(ENTRIES + ENTRIES / 4) as u32).collect();
     pool.write(0, &words);
     let pools = t.host.memory();
+    // A root view near the end is read past it: into this last page, not into whatever else is mapped behind the pool,
+    // which may change between two scans.
+    let len = len - page_size();
+    pools.unmapped(pool.va(len) as usize, page_size());
 
     // The second heap ends inside the tables; the third is read through the kernel.
     let memory: Vec<Vec<u32>> = [ENTRIES, VIEWS - 7, ENTRIES].map(|n| vec![0u32; n * 8]).into();
