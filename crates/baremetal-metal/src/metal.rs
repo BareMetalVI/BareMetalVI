@@ -64,7 +64,9 @@ pub struct Metal {
     /// Compute pipelines [`Ahead`] has made and nothing has asked for yet.
     made_ahead: MadeAhead,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
-    pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
+    pub(crate) compiling_render: Compiling<Result<crate::gfx::Compiled, String>>,
+    /// With `BAREMETAL_COMPUTE_AHEAD`, what they made, for pipelines that differ only in what a draw sets.
+    pub(crate) compiled_render: std::cell::RefCell<std::collections::HashMap<[u8; 32], crate::gfx::Compiled>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
     pub(crate) trace_fails: bool,
     /// Whether traced command buffers are also made with encoder execution status: not with
@@ -745,6 +747,7 @@ impl Metal {
             compiling: Default::default(),
             made_ahead: Default::default(),
             compiling_render: Default::default(),
+            compiled_render: Default::default(),
             trace_fails,
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
             passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER

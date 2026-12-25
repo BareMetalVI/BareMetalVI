@@ -1512,7 +1512,14 @@ pub(crate) fn plain_state(stream: &[u8]) -> Vec<u8> {
         let kind = u32::from_le_bytes(kind.try_into().expect("4 bytes"));
         let Some(whole) = subobject(kind).and_then(|(size, _)| stream.get(at..at + size)) else { break };
         if matches!(kind, 8 | 10 | 11 | 14..=17 | 21) {
+            let data = plain.len() + 4;
             plain.extend_from_slice(whole);
+            // The unused bytes behind the 8-bit masks hold what lay there, in each run something else.
+            match kind {
+                8 => (0..8).for_each(|target| plain[data + 45 + target * 40..][..3].fill(0)),
+                11 | 21 => plain[data + 18..][..2].fill(0),
+                _ => {}
+            }
         }
         at += whole.len();
     }
