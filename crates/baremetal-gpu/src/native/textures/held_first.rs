@@ -95,10 +95,10 @@ impl Read {
         }
     }
 
-    /// [`Self::entry`] of a whole slot. A buffer's view takes only 16 bytes on the console, and the
-    /// title puts other data right behind the last one of a table. The check word does not stand
-    /// for that, so the second half counts too. The same goes for a slot that the title is just
-    /// writing: the finished one differs from it.
+    /// [`Self::entry`] of a whole slot. A buffer's record that its check word does not fit is mostly
+    /// an old one, left in the 16 bytes between a new table and the title's data behind it, which
+    /// covers its second half. The scan goes by that half too, so it counts. The same goes for a
+    /// slot that the title is just writing: the finished one differs from it.
     pub(super) fn slot(&mut self, at: usize, slot: &[u8; 32]) {
         self.entry(at, slot[..16].try_into().expect("16 bytes"));
         if is_direct_guest(slot[..12].try_into().expect("12 bytes")) && !valid_slot(slot) {
