@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn parallel_render_encoder_matches_serial_pixels_across_300_draws() {
-        use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs};
+        use crate::backend::{ComputeBackend, HeapAccess, Heaps};
         use crate::gfx::RenderPipeline;
         use crate::metal::Metal;
         use crate::resources::{
