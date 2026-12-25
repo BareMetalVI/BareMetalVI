@@ -12,11 +12,12 @@
 //! copy again only once the GPU is past the work. So a comparison inside the call sees the finished picture,
 //! whichever way the work names the texture (a table, a heap index), and costs the submit thread only the
 //! upload: a changed texture gets the mark the scanner gives, which the submission takes before its work.
-//! The first time a texture is written again is still found the old way.
+//! The first times a texture is written again are still found the old way.
 //!
 //! `verify` leaves the copies as they are without the switch and logs those a submission's tables name that
 //! are not what memory holds, and those whose memory changed between their submission and the next frame.
-//! `check` does both: it must log no listed texture.
+//! `check` does both: it must log no listed texture for a program that reads it. (Both go by the range a
+//! table declares, and a program may read less of it.)
 
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
@@ -33,8 +34,11 @@ use super::{Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, probe_hash,
 
 /// Guess: what a CPU draws every frame is linear and small. (All the title's linear textures are.)
 const SMALL: usize = 64 << 10;
-/// Bytes a call reads at most (about 50 us). shortcut: the textures written longest ago are left to the
-/// scanner again, when `texture_at_use_kib` comes near this times `submits`.
+/// Guess: uploads from which on the CPU draws a texture over and over. Many small linear ones get a second
+/// upload and no more, when their contents arrive; those filled the list, and the occluders fell out of it.
+const OFTEN: u64 = 8;
+/// Bytes a call reads at most: 18 us from the cache. shortcut: what a full list loses is left to the
+/// scanner again, to be raised when `texture_at_use_out` counts on in a still view.
 const MOST: usize = 512 << 10;
 
 /// Whether the textures are compared and renewed, and whether old copies read are logged.
@@ -61,15 +65,17 @@ pub(super) fn uploaded<B: ResourceBackend>(key: usize, t: &Tracked<B>) {
     }
 }
 
-/// Lists `t` if its memory was written again since its first upload: the last one written last.
+/// Lists `t` if its memory was written often. A full list loses what was written least often, of equals the oldest.
 fn list<B: ResourceBackend>(w: &mut Watch, key: usize, t: &Tracked<B>) {
-    if t.uploads < 2 || !small_linear(t) {
+    if t.uploads < OFTEN || !small_linear(t) {
         return;
     }
     w.rewritten.retain(|r| r.0 != key);
-    w.rewritten.push((key, t.info.size));
+    w.rewritten.push((key, t.info.size, t.uploads));
     while w.rewritten.iter().map(|r| r.1).sum::<usize>() > MOST {
-        w.rewritten.remove(0);
+        let least = (0..w.rewritten.len()).min_by_key(|&i| w.rewritten[i].2).unwrap();
+        w.rewritten.remove(least);
+        count(Metric::TextureAtUseOut, 1);
     }
 }
 
@@ -92,7 +98,7 @@ pub(in crate::native) fn submitting() {
 /// the title was done writing, and what is read here is what the work about to be submitted has to see.
 fn compare(watched: &Watched, renew: bool, buf: &mut Vec<u8>) -> [u64; 3] {
     let listed: Vec<_> = watch_in(watched, |w| {
-        w.rewritten.iter().filter_map(|&(key, _)| {
+        w.rewritten.iter().filter_map(|&(key, ..)| {
             Some((key, *w.entries.get(&key)?, w.pools.get(&key).cloned(), w.partial.contains(&key), w.seen.get(&key).copied()))
         }).collect()
     });
@@ -206,10 +212,10 @@ mod tests {
         let listed = || watch(|w| w.rewritten.iter().map(|r| r.0).collect::<Vec<_>>());
 
         f.title.sync_dirty();
-        for n in 0..9 {
+        for n in 0..3 * OFTEN as usize {
             let i = n % 3;
             watch(|w| list(w, keys[i], &f.title.textures[&keys[i]]));
-            assert_eq!(listed().contains(&keys[i]), n >= 3, "from the first time it was written again");
+            assert_eq!(listed().contains(&keys[i]), n / 3 + 1 >= OFTEN as usize, "once it is written often");
             let drawn = draw(i, n as u32);
             watch(|w| w.dirty.insert(keys[i]));
             f.title.sync_dirty();
@@ -240,11 +246,11 @@ mod tests {
             assert_eq!(f.title.textures[&keys[i]].last, Some(drawn), "frame {i} reads its own");
         }
 
-        // A full list drops what was written longest ago, and a released texture is gone from it.
-        watch(|w| w.rewritten.insert(1, (1, MOST - 3 * size)));
+        // A full list loses what was written least often, and a released texture is gone from it.
+        watch(|w| w.rewritten.insert(0, (1, MOST - 3 * size, u64::MAX)));
         watch(|w| list(w, keys[1], &f.title.textures[&keys[1]]));
-        assert_eq!(listed(), [keys[0], 1, keys[2], keys[1]]);
-        watch(|w| w.rewritten[1].1 += 1);
+        assert_eq!(listed(), [1, keys[0], keys[2], keys[1]]);
+        watch(|w| w.rewritten[0].1 += 1);
         watch(|w| list(w, keys[1], &f.title.textures[&keys[1]]));
         assert_eq!(listed(), [1, keys[2], keys[1]]);
         watch(|w| w.released(keys[2]));

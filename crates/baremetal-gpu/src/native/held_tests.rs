@@ -1,7 +1,10 @@
-//! `BAREMETAL_ENCODE_DRAWS`: submissions whose draws the encode thread has not read yet.
+//! `BAREMETAL_ENCODE_DRAWS`, `BAREMETAL_ENCODE_DISPATCHES`: submissions whose draws and dispatches the
+//! encode thread has not read yet.
 
 use super::*;
-use baremetal_metal::gfx::{hold_encode_thread, set_encode_draws, set_encode_thread};
+use baremetal_metal::gfx::{
+    hold_encode_thread, set_encode_dispatches, set_encode_draws, set_encode_thread,
+};
 
 struct Switched;
 
@@ -9,18 +12,21 @@ impl Drop for Switched {
     fn drop(&mut self) {
         set_encode_thread(None);
         set_encode_draws(None);
+        set_encode_dispatches(None);
     }
 }
 
-/// The encode thread stands still while several submissions go ahead of it. Each has draws, roots
-/// and a list of its own, and its caller lets go of the list at once: every target must still get
-/// its own submission's picture, and once that is drawn nothing may be held any more.
+/// The encode thread stands still while several submissions go ahead of it. Each has draws,
+/// dispatches, roots and a list of its own, and its caller lets go of the list at once: every target
+/// must still get its own submission's picture and every buffer its numbers, and once that is done
+/// nothing may be held any more.
 #[test]
 fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
     let Some(h) = host() else { return };
     let _switched = Switched;
     set_encode_thread(Some(true));
     set_encode_draws(Some(true));
+    set_encode_dispatches(Some(true));
     const AHEAD: usize = 6;
     const TILE: usize = 4;
     const W: usize = AHEAD * TILE;
@@ -34,7 +40,7 @@ fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
             1.0,
         ]
     };
-    let pool = Pool::new(&h, 2);
+    let pool = Pool::new(&h, 4);
     for n in 0..AHEAD {
         let c = colour(n + 1);
         pool.write(
@@ -46,6 +52,12 @@ fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
             ],
         );
     }
+    // Two dispatches for each submission, the second indirect: 64 numbers times its own, plus its own.
+    let affine = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let (numbers, groups, results) = (16384, 16384 + 256, 32768);
+    pool.write(numbers, &(0..64).collect::<Vec<u32>>());
+    pool.write(groups, &[1u32; 3]);
+    let result = |n: usize, k: usize| results + (2 * n + k) * 256;
     let tri = triangle_pipeline(&h);
     let white = h
         .texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1))
@@ -96,6 +108,17 @@ fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
             }));
             l.draw_instanced(3, 1, 0, 0).unwrap();
         }
+        l.set_compute_pipeline(&affine);
+        l.set_compute_root_view(1, pool.va(numbers));
+        for k in 0..2 {
+            l.set_compute_root_constants(0, &[n as u32 + 2, 10 * n as u32 + k as u32]);
+            l.set_compute_root_view(2, pool.va(result(n, k)));
+            match k {
+                0 => l.dispatch(1, 1, 1),
+                _ => l.dispatch_indirect(pool.va(groups)),
+            }
+            .unwrap();
+        }
         let l = Rc::new(l);
         h.execute_held(
             &q,
@@ -128,6 +151,14 @@ fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
                 out[x * 4..][..4],
                 want.map(|c| (c * 255.0) as u8),
                 "submission {n}, column {x}"
+            );
+        }
+        for k in 0..2 {
+            let got: Vec<u32> = pool.read(result(n, k), 64);
+            let want = (0..64).map(|i| i * (n as u32 + 2) + 10 * n as u32 + k as u32);
+            assert!(
+                got.iter().copied().eq(want),
+                "submission {n}, dispatch {k}: {got:?}"
             );
         }
     }

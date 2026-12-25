@@ -390,6 +390,9 @@ metrics! {
     TypedViewKept => ("typed_view_kept", Count),
     TypedViewLost => ("typed_view_lost", Count),
     TypedViewPast => ("typed_view_past", Count),
+    // Slots that a command of the submission reads as typed and that show no texels once it is ready to run, though their view
+    // could: asked of the entries themselves, so that it does not rest on what the counts above know.
+    TypedPlain => ("typed_plain", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -512,11 +515,12 @@ metrics! {
     // copies given up under such work.
     CoveredUnderWay => ("covered_under_way", Count),
     // `BAREMETAL_TEXTURE_AT_USE`: small linear textures compared with memory at `ExecuteCommandLists`, their
-    // KiB, and those found changed; `verify`: old copies that a submission's tables name, and textures
-    // written after the submission that reads them.
+    // KiB, those found changed, and those that a full list lost; `verify`: old copies that a submission's
+    // tables name, and textures written after the submission that reads them.
     TextureAtUse => ("texture_at_use", Count),
     TextureAtUseKib => ("texture_at_use_kib", Count),
     TextureRenewed => ("texture_renewed", Count),
+    TextureAtUseOut => ("texture_at_use_out", Count),
     TextureOldRead => ("texture_old_read", Count),
     TextureWrittenLate => ("texture_written_late", Count),
     // `BAREMETAL_SHOWN_LEVELS`: textures made without the levels no view shows and the KiB of title
@@ -609,6 +613,10 @@ metrics! {
     EncodeLetGoMoved => ("encode_let_go_moved", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDispatches => ("encode_dispatches", Ms),
+    EncodeDispatchesMoved => ("encode_dispatches_moved", Count),
+    EncodeDispatchesChecked => ("encode_dispatches_checked", Count),
+    EncodeDispatchesDiffers => ("encode_dispatches_differs", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
@@ -772,12 +780,14 @@ impl Metric {
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
                     | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
+                    | Self::EncodeDispatches | Self::EncodeDispatchesMoved
+                    | Self::EncodeDispatchesChecked | Self::EncodeDispatchesDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::LightLayersPasses | Self::LightLayers
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
-                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureOldRead
-                    | Self::TextureWrittenLate
+                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureAtUseOut
+                    | Self::TextureOldRead | Self::TextureWrittenLate
                     | Self::ShownLevels | Self::ShownKib | Self::ShownGrown | Self::ShownUnseen | Self::ShownLate
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
@@ -792,7 +802,7 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
                     | Self::TypedCompared | Self::TypedDiffers
-                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast
+                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches

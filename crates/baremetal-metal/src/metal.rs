@@ -1852,8 +1852,8 @@ mod tests {
             root: RootArgs::default()
                 .constants(&[mul, add])
                 .address(mem.gpu(m, src))
-                .address(mem.gpu(m, dst)),
-            resources: vec![&mem.buf],
+                .address(mem.gpu(m, dst)).0.leak(),
+            resources: vec![&mem.buf].leak(),
             heaps: Default::default(),
             heap_access: Default::default(),
             root_heap_views: None,

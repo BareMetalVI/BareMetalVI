@@ -297,11 +297,12 @@ struct Found {
     old_images: u64,
 }
 
-/// Whether an entry is a texel buffer, as far as it shows that of the view `tail`.
+/// Whether an entry is a texel buffer, as far as it shows that of the view `tail`. The GPU sees a pool at a multiple of its
+/// own 16 KiB pages, not of the title's 64 KiB.
 #[inline]
 fn shows_texels([gpu, texture, size]: [u64; 3], tail: &[u8; 16]) -> bool {
     let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
-    texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0xffff == 0
+    texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0x3fff == 0
 }
 
 /// One heap while its wanted slots are read.

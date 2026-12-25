@@ -1245,25 +1245,22 @@ impl Default for StageHeapAccess {
 }
 
 impl StageHeapAccess {
-    pub(super) fn bound_root_pairs_into(
-        &self,
-        root: &RootArgs,
-        out: &mut Vec<(usize, bool)>,
-    ) -> bool {
-        out.clear();
+    /// Adds the slots to `out`; false, and nothing added, when one is not known.
+    pub(super) fn bound_root_pairs_into(&self, root: &[u8], out: &mut Vec<(usize, bool)>) -> bool {
+        let before = out.len();
         for &elem in &self.bounded {
             match elem {
                 StageHeapElem::RootPair { dword, writes } => {
                     let at = dword as usize * 4;
-                    let Some(bytes) = root.0.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
-                        out.clear();
+                    let Some(bytes) = root.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
+                        out.truncate(before);
                         return false;
                     };
                     let index = u32::from_le_bytes(bytes);
                     out.push((index as usize, writes));
                 }
                 StageHeapElem::Pairs { .. } => {
-                    out.clear();
+                    out.truncate(before);
                     return false;
                 }
                 _ => {}
@@ -1274,7 +1271,7 @@ impl StageHeapAccess {
 
     pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
         let mut views = Vec::new();
-        self.bound_root_pairs_into(root, &mut views).then_some(views)
+        self.bound_root_pairs_into(&root.0, &mut views).then_some(views)
     }
 }
 

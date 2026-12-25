@@ -118,6 +118,17 @@ impl<'a> Ahead<'a> {
             early: None,
         }
     }
+
+    /// For the thread that makes the calls: the records, if they have a place. The pass then needs
+    /// only the copies.
+    pub(super) fn take(&mut self) -> Option<Self> {
+        Some(Self {
+            gates: Vec::new(),
+            early: Some(self.early.clone()?),
+            records: std::mem::take(&mut self.records),
+            behind: self.behind,
+        })
+    }
 }
 
 /// The first render passes of `passes`, up to a barrier that makes arguments. Nothing else is
@@ -286,6 +297,9 @@ mod tests {
     /// The counter of a dispatch without groups.
     const IDLE: usize = 63;
 
+    /// Who makes the calls: this thread, this one for the encode thread to repeat, or that one.
+    const ENCODE: [u8; 3] = [0, 1, 2];
+
     /// A draw pass: the barrier in front of it and the record its draw runs. The counter of the same
     /// number ends as its vertices.
     type DrawPass = (BarrierBefore, usize);
@@ -358,21 +372,10 @@ mod tests {
             // SAFETY: the descriptor has a colour attachment at index 0.
             unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }
                 .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-            let draw = RenderPipeline {
-                pso: metal
-                    .dev
-                    .newRenderPipelineStateWithDescriptor_error(&desc)
-                    .unwrap(),
-                depth: None,
-                cull: None,
-                raster: Raster::default(),
-                stencil: false,
-                targetless: false,
-                mesh: None,
-                object_static: None,
-                vs_static: None,
-                ps_static: None,
-            };
+            let draw = metal
+                .dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .unwrap();
             let target = metal
                 .create_texture(&TextureDesc {
                     render_target: true,
@@ -393,7 +396,7 @@ mod tests {
                 fence,
                 done: 0,
                 step,
-                draw,
+                draw: RenderPipeline::test_msl(draw),
                 target,
                 heap,
                 buf,
@@ -411,20 +414,21 @@ mod tests {
         fn run(
             &mut self,
             live: u8,
-            encode_thread: bool,
+            encode: u8,
             steps: &[Step],
             draws: &[DrawPass],
         ) -> (Vec<u32>, (usize, usize)) {
             eprintln!(
-                "  mode {live}, encode thread {encode_thread}, {} dispatches, {} draw passes",
+                "  mode {live}, encode {encode}, {} dispatches, {} draw passes",
                 steps.len(),
                 draws.len()
             );
             LIVE.store(live, Relaxed);
-            set_encode_thread(Some(encode_thread));
+            set_encode_thread(Some(encode > 0));
+            set_encode_draws(Some(encode > 1));
+            set_encode_dispatches(Some(encode > 1));
             COMPARED.set((0, 0));
             self.words()[..64].fill(0);
-            let buf = &self.buf;
             let ranges = [crate::backend::HeapRange {
                 start: 0,
                 end: 1,
@@ -445,6 +449,7 @@ mod tests {
                     unsafe { self.at.add(record(n) * 4) }.cast_const(),
                 )
             };
+            let resources = [&self.buf];
             let dispatches: Vec<_> = steps
                 .iter()
                 .map(|&(barrier_before, from, counter, writes)| {
@@ -452,13 +457,11 @@ mod tests {
                     let spin = if a + b == 0 { 0 } else { 400_000 };
                     Dispatch {
                         pipeline: &self.step,
-                        root: RootArgs(
-                            [counter as u32, spin, a, b, writes[0].1, writes[1].1]
-                                .iter()
-                                .flat_map(|w| w.to_le_bytes())
-                                .collect(),
-                        ),
-                        resources: vec![&self.buf],
+                        root: [counter as u32, spin, a, b, writes[0].1, writes[1].1]
+                            .map(u32::to_le_bytes)
+                            .concat()
+                            .leak(),
+                        resources: &resources,
                         heaps: Heaps {
                             resource: Some(&self.heap),
                             sampler: None,
@@ -492,7 +495,7 @@ mod tests {
                         sampler: None,
                     },
                     heap_access,
-                    resources: std::slice::from_ref(&buf),
+                    resources: &resources,
                     vertex_buffers: &[],
                     index_buffer: None,
                     call: DrawCall::Arrays {
@@ -523,7 +526,13 @@ mod tests {
                 passes: &passes,
                 signals: &[(&self.fence, self.done)],
             };
-            self.metal.submit_passes(&self.queue, &work).unwrap();
+            let reader = std::sync::Arc::new(());
+            // SAFETY: the dispatches and what they borrow live, unchanged, until after the wait.
+            unsafe {
+                self.metal
+                    .submit_passes_kept(&self.queue, &work, Some(&reader))
+            }
+            .unwrap();
             assert!(self.metal.wait(&self.fence, self.done, 5000));
             // The completed handler runs after the fence.
             let start = std::time::Instant::now();
@@ -543,6 +552,8 @@ mod tests {
         fn drop(&mut self) {
             set_check_early(None);
             set_encode_thread(None);
+            set_encode_draws(None);
+            set_encode_dispatches(None);
             set_barrier_after(None);
         }
     }
@@ -558,7 +569,7 @@ mod tests {
         const TOO_MANY: usize = 40;
         bench.words()[record(TOO_MANY)..][..3].copy_from_slice(&[4_194_305, 1, 1]);
         for round in 0..3 {
-            for encode_thread in [false, true] {
+            for encode in ENCODE {
                 for live in [1, 2, 3] {
                     let groups =
                         |wave: usize| 1 + (wave as u32 * 5 + round * 7 + u32::from(live)) % 13;
@@ -575,14 +586,14 @@ mod tests {
                         ));
                         steps.push((Nothing, Some(TOO_MANY), TOO_MANY, [(0, 0); 2]));
                     }
-                    let (counted, compared) = bench.run(live, encode_thread, &steps, &[]);
+                    let (counted, compared) = bench.run(live, encode, &steps, &[]);
                     let expected: Vec<_> = (0..13)
                         .map(|wave| if wave == 0 { 1 } else { groups(wave) })
                         .collect();
                     assert_eq!(
                         (&counted[..13], counted[TOO_MANY]),
                         (&expected[..], 0),
-                        "mode {live}, encode thread {encode_thread}"
+                        "mode {live}, encode {encode}"
                     );
                     assert_eq!(
                         compared,
@@ -603,7 +614,7 @@ mod tests {
             let Some(mut bench) = Bench::new(|metal| metal.with_residency_sets(sets)) else {
                 return;
             };
-            for encode_thread in [false, true] {
+            for encode in ENCODE {
                 for live in [1, 2, 3] {
                     let count = |n: usize| 3 + (n as u32 * 5 + u32::from(live)) % 13;
                     let steps: [Step; 2] = [
@@ -611,11 +622,11 @@ mod tests {
                         (Title, None, 0, [(3, count(3)), (0, 0)]),
                     ];
                     let draws = [(Nothing, 1), (Plain, 2), (Title, 3)];
-                    let (counted, compared) = bench.run(live, encode_thread, &steps, &draws);
+                    let (counted, compared) = bench.run(live, encode, &steps, &draws);
                     assert_eq!(
                         counted[1..4],
                         [count(1), count(2), count(3)],
-                        "sets {sets}, mode {live}, encode thread {encode_thread}"
+                        "sets {sets}, mode {live}, encode {encode}"
                     );
                     assert_eq!(compared, if live == 3 { (2, 0) } else { (0, 0) });
                 }
@@ -632,18 +643,21 @@ mod tests {
         let Some(mut bench) = Bench::new(|metal| metal.with_passes_per_buffer(2)) else {
             return;
         };
-        bench.words()[record(1)..][..3].copy_from_slice(&[5, 1, 1]);
-        for (draw, encode_thread) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (draw, encode) in [false, true]
+            .into_iter()
+            .flat_map(|draw| ENCODE.map(|e| (draw, e)))
+        {
             let mut run = |live, before, groups| {
                 let write: Step = (Nothing, None, 0, [(1, groups), (0, 0)]);
                 let (counted, compared) = if draw {
-                    bench.run(live, encode_thread, &[write], &[(before, 1)])
+                    bench.run(live, encode, &[write], &[(before, 1)])
                 } else {
                     let read = (before, Some(1), 1, [(0, 0); 2]);
-                    bench.run(live, encode_thread, &[write, read], &[])
+                    bench.run(live, encode, &[write, read], &[])
                 };
                 (counted[1], compared)
             };
+            assert_eq!(run(1, Plain, 5), (5, (0, 0)), "off");
             assert_eq!(
                 run(2, Plain, 7),
                 (5, (0, 0)),
@@ -660,7 +674,6 @@ mod tests {
                 (10, (0, 0)),
                 "verify, behind a barrier that says so"
             );
-            assert_eq!(run(1, Plain, 5), (5, (0, 0)), "off");
         }
         // What else says so in front of a draw pass: a barrier that orders nothing in the last wave,
         // one in front of a dispatch that does not run, and the end of the command buffer.
@@ -671,8 +684,11 @@ mod tests {
         ] {
             let write: Step = (Nothing, None, 0, [(1, groups), (0, 0)]);
             let last = (last.0, last.1, last.2, [(0, 0); 2]);
-            let (counted, _) = bench.run(2, true, &[write, last], draws);
-            assert_eq!(counted[1], groups);
+            for encode in ENCODE {
+                bench.words()[record(1)] = 0;
+                let (counted, _) = bench.run(2, encode, &[write, last], draws);
+                assert_eq!(counted[1], groups, "encode {encode}");
+            }
         }
     }
 

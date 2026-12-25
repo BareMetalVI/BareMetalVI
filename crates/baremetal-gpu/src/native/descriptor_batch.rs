@@ -169,9 +169,11 @@ impl Check {
         (self.compared, self.differences)
     }
 
-    pub(super) fn report(self, submission: u64) {
+    pub(super) fn report<B: DescriptorBackend>(self, host: &NativeHost<B>, lists: &[&NativeList<B>], submission: u64) {
         #[cfg(target_os = "macos")]
-        if let Some(late) = self.late { late.report(submission); }
+        if let Some(late) = self.late { late.report(host, lists, submission); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (host, lists);
         if self.dependencies.is_some() {
             tracing::info!(
                 submission,
