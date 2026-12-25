@@ -21,6 +21,9 @@
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //! - **1024, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **131072, one wave votes** (#745): with bit 33554432, a compute group of exactly one console wave
+//!   that bit alone refuses votes on each branch its lanes cannot take apart, and all of them go the
+//!   way of the wave there (`walk::one_wave`, `apart.rs`). Before, such a program ran in step.
 //! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
 //!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
 //! - **524288, shorter legacy multiply** (#745): `v_mul_legacy_f32` as one multiply-add with +0, or
@@ -58,7 +61,7 @@
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576,
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 131072, 262144, 524288, 1048576,
 //! 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 4194304, 8388608 and 16777216 do
 //! not: they change shading a little, and leave alone the programs that place a vertex or write depth. Other bits
 //! mean nothing yet.
@@ -93,6 +96,8 @@ pub(super) const REAL_BRANCHES: u32 = 33554432;
 pub(super) const SAME_LANES: u32 = 67108864;
 /// The bit of the joins that take what a branch has chosen (`Module::settle_joins`).
 pub(super) const SETTLED_JOINS: u32 = 134217728;
+/// The bit of the votes of a group that is one console wave (`walk::one_wave`), with [`REAL_BRANCHES`].
+pub(super) const ONE_WAVE: u32 = 131072;
 /// The bit of the barriers on every way (`lockstep.rs`).
 const EVERY_WAY: u32 = 1073741824;
 

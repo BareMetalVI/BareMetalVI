@@ -22,29 +22,38 @@ const INPUT: [u32; 32] = [
     12, 13, 14,
 ];
 
-/// The bit of this form.
+/// The bit of this form, and with that by which a group of one console wave votes on more branches.
 const WALK: u32 = 33554432;
+const ONE_WAVE: u32 = WALK | 131072;
 
 /// `body` as it is translated, if it is: with the lanes of an early out kept to the end where it must
-/// be so, as `emit_fast` does.
+/// be so, as `emit_fast` does. With `shader_opt` alone, whatever `BAREMETAL_SHADER_OPT` says: each test
+/// names the forms it compares.
 fn translated(body: &[u32], threads: u32, shader_opt: u32) -> Option<Lowered> {
     let options = Options {
         shader_opt,
         ..Default::default()
     };
-    lower_body_options(body, threads, 1024, options)
+    SHADER_OPT_BITS.set(Some(0));
+    let lowered = lower_body_options(body, threads, 1024, options)
         .ok()
         .or_else(|| {
             let native = body_native(body, threads, 1024);
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
             lower_native_options(&native, &crate::ir::keep_lanes_to_end(&p)?, options).ok()
-        })
+        });
+    SHADER_OPT_BITS.set(None);
+    lowered
 }
 
 /// Runs `body` in today's form and with real branches, and compares what each lane stores and which
 /// memory is read. The group barriers of both, if this form was taken.
 fn compare(name: &str, body: &[u32], threads: u32) -> Option<(usize, usize)> {
-    let new = translated(body, threads, WALK).filter(|n| n.walked)?;
+    compare_with(WALK, name, body, threads)
+}
+
+fn compare_with(bits: u32, name: &str, body: &[u32], threads: u32) -> Option<(usize, usize)> {
+    let new = translated(body, threads, bits).filter(|n| n.walked)?;
     let old = translated(body, threads, 0)
         .unwrap_or_else(|| panic!("{name}, {threads}: only translated in this form"));
     let mut barriers = (0, 0);
@@ -159,6 +168,45 @@ fn a_lane_outside_a_read_of_shared_memory_reads_inside_it() {
     }
 }
 
+/// What a lane on its own branches would miss of its wave, or do without it: a group of one console wave
+/// votes there and goes that wave's way, with its lanes in the lower half alone, in the upper, in both
+/// or in none. A group of more threads or fewer keeps today's form.
+#[test]
+fn one_wave_votes_where_its_lanes_would_miss_something() {
+    // v_mov_b32 v5, 1, and after the sum v_mov_b32 v2, v5
+    let sum = [&[0x7E0A_0281], WAVE_SUM, &THEN_ADDED_TO[1..]].concat();
+    let cases = REFUSED.iter().map(|c| (c.name, c.body.to_vec()));
+    let before = REFUSED_BEFORE
+        .iter()
+        .map(|c| (c.name, [c.body, THEN_ACROSS].concat()));
+    let below = [0, 1, 20, 32, 50, 64].map(|k| 0x7D88_0080 + k); // v_cmp_gt_u32 vcc, k, v0
+    let above = [31, 40, 62, 63].map(|k| 0x7D82_0080 + k); // v_cmp_lt_u32 vcc, k, v0
+    for (name, body) in cases.chain(before).chain([("whole-wave results", sum)]) {
+        for lanes in below.into_iter().chain(above) {
+            let once = with_lanes(&body, lanes);
+            for (passes, body) in [(1, &once), (2, &twice(&once))] {
+                let name = format!("{name}, lanes {lanes:x}, {passes} passes");
+                let (step, own) = compare_with(ONE_WAVE, &name, body, 64).expect(&name);
+                assert!(own <= step, "{name}: {own} barriers, {step} in step");
+                for threads in [40, 128] {
+                    assert_eq!(compare_with(ONE_WAVE, &name, body, threads), None, "{name}");
+                }
+            }
+        }
+    }
+}
+
+/// The bit alone changes nothing, nor what the lanes take on their own branches without it.
+#[test]
+fn one_wave_adds_to_the_other_form_only_what_that_refuses() {
+    let dxil = |body: &[u32], bits| translated(body, 64, bits).unwrap().dxil;
+    for case in CASES {
+        let alone = [0, ONE_WAVE ^ WALK].map(|bits| dxil(case.body, bits));
+        let own = [WALK, ONE_WAVE].map(|bits| dxil(case.body, bits));
+        assert!(alone[0] == alone[1] && own[0] == own[1], "{}", case.name);
+    }
+}
+
 #[test]
 fn an_if_a_lane_outside_it_cannot_walk_keeps_todays_form() {
     for case in REFUSED {
@@ -188,8 +236,6 @@ fn what_a_lane_would_miss_of_its_wave_keeps_todays_form() {
 #[test]
 fn a_way_out_of_a_loop_brings_what_its_branch_chose() {
     const SETTLED: u32 = 134217728;
-    // Its own bits alone: with this one in `BAREMETAL_SHADER_OPT` both forms are the settled one.
-    SHADER_OPT_BITS.set(Some(0));
     let alone = &LEFT_TWO_WAYS[..LEFT_TWO_WAYS.len() - THEN_ACROSS.len()];
     let [old, new] = [0, SETTLED].map(|bits| translated(alone, 64, bits).unwrap());
     let stored = |l: &Lowered| l.values.as_ref().unwrap().run(64, &INPUT, false).output;
@@ -198,5 +244,4 @@ fn a_way_out_of_a_loop_brings_what_its_branch_chose() {
     assert!(new.dxil.len() < old.dxil.len());
     let own = [WALK, WALK | SETTLED].map(|bits| translated(LEFT_TWO_WAYS, 128, bits).unwrap());
     assert!(own[0].walked && own[0].dxil == own[1].dxil);
-    SHADER_OPT_BITS.set(None);
 }

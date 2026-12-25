@@ -43,6 +43,7 @@ mod rect;
 mod early_depth;
 mod fast_math;
 mod walk;
+mod apart;
 #[cfg(test)]
 mod fast_math_tests;
 #[cfg(test)]
@@ -336,11 +337,14 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let trace = *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some());
     // Every lane on its own branches, where the per-lane form as it stands is refused or not exact.
     let walked = || {
-        let on = options.shader_opt & shader_opt::REAL_BRANCHES != 0 || shader_opt::on(shader_opt::REAL_BRANCHES);
-        if parts.native.stage != HwStage::Cs || !on || walk::stays_in_step(&parts.native.code) {
+        let on = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
+        if parts.native.stage != HwStage::Cs || !on(shader_opt::REAL_BRANCHES) || walk::stays_in_step(&parts.native.code) {
             return None;
         }
-        let made = walk::exact(parts, guessed, keep, options);
+        let mut made = walk::exact(parts, guessed, keep, options);
+        if made.is_err() && on(shader_opt::ONE_WAVE) {
+            made = walk::one_wave(parts, guessed, keep, options);
+        }
         if matches!(made, Err(walk::TOO_LARGE)) {
             super::REAL_BRANCHES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1269,14 +1273,16 @@ fn reads_console_lanes(x: &Parts, cs: &crate::native::ComputeIo) -> bool {
 
 /// The bodies of the loops that lanes can leave at different passes ([`Lower::lane_loops`]), by
 /// each block's place in reverse postorder (`usize::MAX`: unreached).
-fn lane_loops(p: &Program, st: &Structured, rpo: &[usize]) -> Vec<Set<usize>> {
+/// `voted`: the whole group takes the branches it votes on alike, a 32-lane wave alone does not.
+fn lane_loops(p: &Program, st: &Structured, rpo: &[usize], voted: bool) -> Vec<Set<usize>> {
+    let one = |a: &Atom| matches!(a, Atom::Uniform(_)) || voted && matches!(a, Atom::HostBranch(_));
     wide_loops::natural_loops(p, rpo)
         .into_values()
         .filter(|body| {
             body.iter().any(|&b| match st.exits[b] {
                 LaneExit::Branch { when, taken, not_taken } => {
                     (!body.contains(&taken) || !body.contains(&not_taken))
-                        && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
+                        && !st.bools.support(when).iter().all(one)
                 }
                 _ => false,
             })
@@ -3093,7 +3099,9 @@ impl<'a> Lower<'a> {
                 let halves = self.s.threads.map_or(0, |t| t.iter().product::<u32>()).div_ceil(64) * 2;
                 self.s.m.batch_exchanges(halves, 8);
                 self.s.m.elide_exchange_releases();
-                if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
+                // (there the group votes round a barrier of the title's as well)
+                let title: &[usize] = if walk::votes() { &[] } else { &self.title_barriers };
+                if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(title)) {
                     return Err(unsupported(0, "a group barrier some threads could go round"));
                 }
             }
@@ -4568,7 +4576,7 @@ impl<'a> Lower<'a> {
         // The ballot of `v` is taken where `v` is made ([`Self::mask_dword`]); a join after the
         // loop is made where the lanes are back together.
         let at = self.def_block.get(&v).copied();
-        let left = loops.iter().any(|body| {
+        let mut left = loops.iter().filter(|body| {
             !body.contains(&self.cur_ir)
                 // The mask's atoms, or the register's own making: per lane, a lane's bit of
                 // `~EXEC` from its last pass is 0, so that mask can fold to no lane at all.
@@ -4577,7 +4585,12 @@ impl<'a> Lower<'a> {
                 // lane's own bit, right where each lane's is.
                 && (data && at.is_some_and(|b| body.contains(&b)) || !self.kept_after_leaving(v, body, 0))
         });
-        if left { Err(LEFT_LOOP_MASK) } else { Ok(()) }
+        // (one wave of the console in the group leaves such a loop by a vote)
+        let voted = |body: &Set<usize>| {
+            let exits = walk::lane_exits(self.x.st, body);
+            walk::votes() && !exits.is_empty() && exits.into_iter().all(|b| walk::ask(walk::Ask::Vote(b)))
+        };
+        if left.all(voted) { Ok(()) } else { Err(LEFT_LOOP_MASK) }
     }
 
     /// Whether lane mask `v`, read after the loop `body`, holds in each lane the bit that lane's
@@ -4791,7 +4804,7 @@ impl<'a> Lower<'a> {
     /// from its header back to the sources of its back edges) with a per-lane branch out of it,
     /// one whose condition is not uniform (an EXEC or VCC test).
     fn lane_loops(&self) -> &Vec<Set<usize>> {
-        self.lane_loops.get_or_init(|| lane_loops(self.x.p, self.x.st, &self.rpo))
+        self.lane_loops.get_or_init(|| lane_loops(self.x.p, self.x.st, &self.rpo, walk::on()))
     }
 
     /// Both dwords of the lane mask joined by phi `i` of block `b` (`lo`, its low dword's
@@ -19823,7 +19836,8 @@ impl<'a> Lower<'a> {
             .insts
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
-        if walk::on() && self.answered_apart(b) {
+        let apart = if walk::votes() { self.goes_apart(b) } else { walk::on() && self.answered_apart(b) };
+        if apart && !walk::ask(walk::Ask::Vote(b)) {
             return Err(unsupported(offset, walk::ANSWERED_APART));
         }
         let term = match self.x.st.exits[b] {
@@ -19897,6 +19911,12 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // Both ways go back, each to a loop of its own: the second has a limit too.
+                // shortcut: only in the form of `walk.rs`; the others leave that loop without one, as
+                // before, since a repair there changes what they emit with no switch set (#745).
+                if walk::on() && back(self, taken) && back(self, not_taken) {
+                    limited_edge = Some((not_taken, self.count_iteration(not_taken, pred::IULT)));
+                }
                 let cond = self.limited_exit(b, cond, taken);
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
@@ -22882,6 +22902,7 @@ impl<'a> Lower<'a> {
                 && !(if walk::on() { !self.lanes_meet(b) } else { self.uniform_join(b, |_| true) })
                 // Copies of one value round every edge: the same whichever edge a lane took.
                 && self.copy_leaf(phi.value).is_none()
+                && !walk::ask(walk::Ask::Join(b))
             {
                 retry.push((phi.value, SCALAR_LANE_JOIN));
                 continue 'phi;
@@ -22932,7 +22953,7 @@ impl<'a> Lower<'a> {
                     let ways = (0..p.blocks[b].preds.len()).filter(|&n| self.tail[p.blocks[b].preds[n]].is_some());
                     let mut read = ys.iter().zip(ways).filter(|&(&y, n)| y != x && !self.dead_slot_on_edge(b, n, reg, lane)).map(|e| e.0);
                     let first = read.next();
-                    if read.any(|y| Some(y) != first) {
+                    if read.any(|y| Some(y) != first) && !walk::ask(walk::Ask::Join(b)) {
                         return Err(unsupported(p.blocks[b].offset, SCALAR_LANE_JOIN));
                     }
                 }

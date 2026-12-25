@@ -159,6 +159,71 @@ fn an_extra_parameter_beside_a_half_of_its_index_links_with_its_own_values() {
     );
 }
 
+/// Lanes that leave a loop by two ways (#745), each pixel a lane of its own: `LEFT_TWO_WAYS` of the shader
+/// crate's fixtures, whose first way brings 0, and the same with the pass and the lane's number there. Its
+/// second way brings what its own branch chose, so once as it is and once settled (`BAREMETAL_SHADER_OPT`
+/// bit 134217728).
+#[test]
+fn a_loop_left_two_ways_gives_every_pixel_its_own_value() {
+    #[allow(dead_code)] // the compute programs
+    mod cases {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
+    }
+    let mut vs = COVER.to_vec();
+    let at = vs.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
+    vs.splice(
+        at..at,
+        [
+            0x060E_04F2, 0x0610_06F2, // v_add_f32 v7, 1.0, v2; v_add_f32 v8, 1.0, v3
+            0x100E_0EF6, 0x1010_10F6, // v_mul_f32 v7, 4.0, v7; v_mul_f32 v8, 4.0, v8
+            0xF800_020F, 0x0604_0807, // exp param0 v7, v8, v4, v6
+        ],
+    );
+    let vs = translate(HwStage::Vs, &vs);
+    let body = &cases::LEFT_TWO_WAYS[..cases::LEFT_TWO_WAYS.len() - cases::THEN_ACROSS.len()];
+    let program = |zero: bool, shader_opt: u32| {
+        // v0 = x + 8 * y
+        let mut words = vec![
+            0xC808_0000, 0xC809_0001, 0xC80C_0100, 0xC80D_0101, // v_interp_p1/p2_f32 v2, attr0.x; v3, attr0.y
+            0x7E04_0F02, 0x7E06_0F03, 0xD746_0000, 0x0409_0703, // v_cvt_u32_f32 v2; v3; v_lshl_add_u32 v0, v3, 3, v2
+        ];
+        // (without `v_mov_b32 v2, 0` the first way keeps the pass and the lane's number)
+        words.extend(body.iter().map(|&w| if w == 0x7E04_0280 && !zero { 0xBF80_0000 } else { w }));
+        words.extend([
+            0x7E04_0D02, 0x7E06_0D00, // v_cvt_f32_u32 v2, v2; v3, v0
+            0x1004_04FF, 0x3B80_8081, 0x1006_06FF, 0x3B80_8081, // v_mul_f32 v2, 1/255, v2; v3, 1/255, v3
+            0x7E08_02F2, 0xF800_180F, 0x0403_0302, 0xBF81_0000, // v_mov_b32 v4, 1.0; exp mrt0 v2, v3, v3, v4; s_endpgm
+        ]);
+        let mut meta = [0; 0x10];
+        meta[12] = 0x40;
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(HwStage::Ps, &code, &meta).unwrap();
+        let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
+        baremetal_shader::emit::translate_with(&c, options).unwrap()
+    };
+    let programs = [true, false].map(|zero| (zero, [0, 134217728].map(|bits| program(zero, bits))));
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let mut wrong = Vec::new();
+    for (zero, forms) in &programs {
+        for (ps, form) in forms.iter().zip(["as it is", "settled"]) {
+            eprintln!("first way brings 0: {zero}, {form}");
+            let pixels = draw(&mut t, &heap, &vs, ps, |l| l.draw_instanced(3, 1, 0, 0).unwrap());
+            let mut lanes: Vec<_> = pixels.iter().map(|p| p[1]).collect();
+            lanes.sort_unstable();
+            assert!(lanes.iter().copied().eq(0..64), "{lanes:?}");
+            for &[got, lane, ..] in &pixels {
+                let (passes, own) = (lane & 7, lane >> 3);
+                let want = if own >= passes { 1 } else if *zero { 0 } else { own + lane };
+                if got != want {
+                    wrong.push(format!("first way brings 0: {zero}, {form}: lane {lane} got {got}, not {want}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A pixel shader that loads the image descriptor at heap entry 1 (byte 0x20 from the heap base in
 /// s2, high half 0) and writes its texel (0, 0).
 const PS_HEAP: &[u32] = &[

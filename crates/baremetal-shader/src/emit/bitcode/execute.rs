@@ -551,6 +551,7 @@ impl TestProgram {
                                 vec![(start..end).fold(0u32, |sum, l| sum.wrapping_add(arg(1, l) as u32)) as u64]
                             }
                             "dx.op.waveAllTrue" => vec![u64::from((start..end).all(|l| arg(1, l) != 0))],
+                            "dx.op.waveAnyTrue" => vec![u64::from((start..end).any(|l| arg(1, l) != 0))],
                             "dx.op.waveReadLaneFirst.i32" => vec![arg(1, start)],
                             "dx.op.waveReadLaneAt.i32" => vec![arg(1, start + arg(2, id) as usize)],
                             "dx.op.waveActiveBallot" => vec![
