@@ -97,7 +97,7 @@ pub(super) fn lower_native_program(
     lower_native_options(native, p, super::Options::default())
 }
 
-fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
+pub(super) fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
     lower_structured(native, p, &structure::structure(p)?, options)
 }
 

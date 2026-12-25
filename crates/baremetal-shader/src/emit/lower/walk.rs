@@ -19,8 +19,8 @@
 //! 2. a lane outside the EXEC the skip tested does nothing in the region that anything sees, comes
 //!    out of it outside EXEC, and reads no memory the console would not ([`idle`], [`reads_apart`]);
 //! 3. every read across the halves is exchanged, or gives the same in both (`Lower::exchange_site`
-//!    refuses the others), and every lane write in code some lanes skip is read back only as the
-//!    spilled SGPR it is ([`lanes_exact`]);
+//!    refuses the others); in code some lanes skip, every lane write is read back only as the
+//!    spilled SGPR it is, and nothing takes what registers hold in the lanes around ([`lanes_exact`]);
 //! 4. every group barrier is met by every thread of the group: an exchange stands only in the
 //!    blocks the group runs together ([`together`]), and the finished module is checked again for
 //!    it on its own (`Module::group_meets_barriers`).
@@ -144,7 +144,12 @@ pub(super) fn reads_apart(b: usize, inst: &Inst) -> bool {
         inst.fields,
         Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
     ) && !inst.writes.is_empty()
-        && WALK.with_borrow(|w| w.as_ref().is_some_and(|w| w.opened[b]))
+        && walked_outside(b)
+}
+
+/// Whether lanes that went round block `b` walk it, in this form.
+pub(super) fn walked_outside(b: usize) -> bool {
+    WALK.with_borrow(|w| w.as_ref().is_some_and(|w| w.opened[b]))
 }
 
 /// Adds the blocks the whole group runs together to `once`, in this form.
@@ -405,9 +410,32 @@ fn lanes_exact(x: &Parts, together: &[bool]) -> bool {
                 .all(|(_, inst)| match inst.name() {
                     "v_readlane_b32" => threads > 32 || restored(x.st, inst),
                     "v_writelane_b32" => only_spilled(p, x.st, inst.writes[0].1),
-                    _ => true,
+                    _ => !reads_around(inst),
                 })
         })
+}
+
+/// Whether `inst` takes what registers hold in the lanes around it, in EXEC or not. The console has
+/// their old values there; the lanes that went another way have none.
+fn reads_around(inst: &Inst) -> bool {
+    match &inst.fields {
+        Fields::Valu(v) => {
+            inst.name().starts_with("v_permlane")
+                || matches!(
+                    v.dpp,
+                    Some(Dpp::Row { fi: true, .. } | Dpp::Lanes { fi: true, .. })
+                )
+        }
+        // (a sample's gradients)
+        _ => matches!(
+            inst.name(),
+            "ds_swizzle_b32"
+                | "image_sample"
+                | "image_sample_o"
+                | "image_sample_b"
+                | "image_sample_b_o"
+        ),
+    }
 }
 
 fn restored(st: &Structured, inst: &Inst) -> bool {
@@ -631,7 +659,9 @@ impl Lower<'_> {
         self.exchange_site(b)?;
         let t = self.s.m.bool(true);
         let some = self.s.m.bin(at, Bin::Xor, none, t);
+        let start = self.s.m.exchange_start(at);
         let (some, _) = self.group_vote(at, some, None);
+        self.s.m.exchange_end(at, start);
         let none = self.s.m.bin(at, Bin::Xor, some, t);
         self.votes.insert(b, none);
         Ok(none)

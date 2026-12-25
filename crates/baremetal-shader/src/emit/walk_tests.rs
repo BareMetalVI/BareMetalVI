@@ -2,9 +2,9 @@
 //! emitted graphs of both run in the test executor, in both arrival orders of the host waves. It
 //! stops at a group barrier some thread does not come to.
 use super::Options;
-use super::console_tests::{body_native, lower_body_options, lower_native_program};
+use super::console_tests::{body_native, lower_body_options, lower_native_options};
 use super::lower::Lowered;
-use cases::{CASES, Case, IN_AN_IF, LOADS, REFUSED, twice, with_lanes};
+use cases::{CASES, Case, IN_AN_IF, LOADS, PLACE_IN_IT, REFUSED, twice, with_lanes};
 
 mod cases {
     include!(concat!(
@@ -19,29 +19,30 @@ const INPUT: [u32; 32] = [
     12, 13, 14,
 ];
 
-/// `body` as it is translated today, if it is: with the lanes of an early out kept to the end where
-/// it must be so, as `emit_fast` does.
-fn today(body: &[u32], threads: u32) -> Option<Lowered> {
-    lower_body_options(body, threads, 1024, Options::default())
+/// The bit of this form.
+const WALK: u32 = 33554432;
+
+/// `body` as it is translated, if it is: with the lanes of an early out kept to the end where it must
+/// be so, as `emit_fast` does.
+fn translated(body: &[u32], threads: u32, shader_opt: u32) -> Option<Lowered> {
+    let options = Options {
+        shader_opt,
+        ..Default::default()
+    };
+    lower_body_options(body, threads, 1024, options)
         .ok()
         .or_else(|| {
             let native = body_native(body, threads, 1024);
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-            lower_native_program(&native, &crate::ir::keep_lanes_to_end(&p)?).ok()
+            lower_native_options(&native, &crate::ir::keep_lanes_to_end(&p)?, options).ok()
         })
 }
 
 /// Runs `body` in today's form and with real branches, and compares what each lane stores and which
 /// memory is read. The group barriers of both, if this form was taken.
 fn compare(name: &str, body: &[u32], threads: u32) -> Option<(usize, usize)> {
-    let options = Options {
-        shader_opt: 33554432,
-        ..Default::default()
-    };
-    let new = lower_body_options(body, threads, 1024, options)
-        .ok()
-        .filter(|n| n.walked)?;
-    let old = today(body, threads)
+    let new = translated(body, threads, WALK).filter(|n| n.walked)?;
+    let old = translated(body, threads, 0)
         .unwrap_or_else(|| panic!("{name}, {threads}: only translated in this form"));
     let mut barriers = (0, 0);
     for reverse in [false, true] {
@@ -103,8 +104,9 @@ fn everywhere(case: &Case) -> (usize, usize) {
 #[test]
 fn an_if_round_a_lane_read_is_walked_by_the_whole_group_or_skipped_by_it() {
     let got = [0, 20].map(|k| compare("if", &below(IN_AN_IF, k), 128).expect("taken"));
-    // The vote alone where no lane is in it; with a lane in it, the vote and the read.
-    assert_eq!((got[0].1, got[1].1), (2, 4), "{got:?}");
+    // The vote alone where no lane is in it; with a lane in it, the vote and the read. Each has slots
+    // of its own, so one barrier does.
+    assert_eq!((got[0].1, got[1].1), (1, 2), "{got:?}");
 }
 
 #[test]
@@ -123,6 +125,25 @@ fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
             "{}",
             case.name
         );
+    }
+}
+
+/// (Today's form is not run: it reads at the place itself, which the executor does not have.)
+#[test]
+fn a_lane_that_went_round_a_read_of_shared_memory_reads_inside_it() {
+    for (k, threads) in [(1, 64), (20, 64), (20, 128), (50, 256), (64, 128)] {
+        let new = translated(&below(PLACE_IN_IT, k), threads, WALK).unwrap();
+        assert!(new.walked, "below {k}, {threads}");
+        for reverse in [false, true] {
+            let run = new
+                .values
+                .as_ref()
+                .unwrap()
+                .run(threads as usize, &INPUT, reverse);
+            let want = |t: u32| if t < k { (t ^ 32) + 40 } else { 0 };
+            let want: Vec<_> = (0..threads).map(want).collect();
+            assert_eq!(run.output, want, "below {k}, {threads}, reverse {reverse}");
+        }
     }
 }
 

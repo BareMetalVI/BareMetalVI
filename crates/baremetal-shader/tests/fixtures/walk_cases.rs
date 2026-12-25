@@ -28,11 +28,12 @@ pub const CASES: &[Case] = &[
         sizes: SIZES,
         looped: true,
     },
-    // (in a loop its lanes would leave at different passes)
+    // (in a loop its lanes would leave at different passes; in larger groups they are kept to the end,
+    // `ir::keep_lanes_to_end`, and no skip is left round the reads)
     Case {
         name: "an early out",
         body: EARLY_OUT,
-        sizes: SIZES,
+        sizes: &[64],
         looped: false,
     },
     Case {
@@ -76,8 +77,15 @@ pub const CASES: &[Case] = &[
 ];
 
 // What a wave with no lane in the `if` would do wrong there: change a scalar it reads later, loop
-// without end, read memory at a place it made up.
+// without end, read memory at a place it made up. And what a lane in it would: take the register of
+// one that went round it.
 pub const REFUSED: &[Case] = &[
+    Case {
+        name: "the lanes around",
+        body: AROUND,
+        sizes: SIZES,
+        looped: true,
+    },
     Case {
         name: "a scalar read after",
         body: READ_AFTER,
@@ -281,6 +289,26 @@ pub const SHARED: &[u32] = &[
     0x4A04_0504, // v_add_nc_u32 v2, v4, v2
 ];
 
+// In an `if`, the lanes read the other half's shared memory at a place that is far outside it in the lanes that went round.
+pub const PLACE_IN_IT: &[u32] = &[
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    0x7E0A_02C1, // v_mov_b32 v5, -1
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0007, // s_cbranch_execz join
+    0x3A0A_02FF,
+    0x0000_0080, // v_xor_b32 v5, 0x80, v1
+    0xD8D8_0000,
+    0x0200_0005, // ds_read_b32 v2, v5
+    0xD760_0009,
+    0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
 // One thread alone writes, reads and writes a slot of shared memory, and reads itself as the first lane; the group reads the slot after the title's own barrier.
 pub const ONE_THREAD: &[u32] = &[
     0x7E04_0280, // v_mov_b32 v2, 0
@@ -336,6 +364,24 @@ pub const READ_AFTER: &[u32] = &[
     0x0001_5100, // v_readlane_b32 s9, v0, 40
     0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
     0x7E04_0209, // v_mov_b32 v2, s9
+];
+
+// In an `if` each lane takes or not, a register of the lane beside it; then an `if` round a read across lanes.
+pub const AROUND: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0002, // s_cbranch_execz join
+    0xD8D4_80B1,
+    0x0200_0000, // ds_swizzle_b32 v2, v0 quad_perm:[1,0,3,2]
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0003, // s_cbranch_execz join
+    0xD760_0009,
+    0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
 ];
 
 // In the `if`, a loop of as many passes as the first lane in it says: a wave with none has no count.

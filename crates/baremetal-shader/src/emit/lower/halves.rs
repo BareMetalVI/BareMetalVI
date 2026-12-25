@@ -63,7 +63,7 @@ impl Lower<'_> {
     /// Bitwise OR preserves both votes independently; no extra shared storage.
     pub(super) fn group_vote(&mut self, at: usize, on: V, abort: Option<V>) -> (V, Option<V>) {
         let f = self.console_flat();
-        let index = if self.communicating {
+        let index = if self.half_slots() {
             let five = self.s.m.i32(5);
             self.s.m.bin(at, Bin::LShr, f, five)
         } else { f };
@@ -80,7 +80,7 @@ impl Lower<'_> {
         let mut any = self.s.m.i32(0);
         let lanes = self.s.threads.unwrap().iter().product::<u32>();
         for lane in (0..lanes).step_by(32) {
-            let lane = self.s.m.i32(if self.communicating { lane / 32 } else { lane });
+            let lane = self.s.m.i32(if self.half_slots() { lane / 32 } else { lane });
             let p = self.xchg_slot(at, lane);
             let x = self.s.m.load(at, p);
             any = self.s.m.bin(at, Bin::Or, any, x);
@@ -120,6 +120,12 @@ impl Lower<'_> {
     /// written so, and what the wave reads there is then plainly the same in the whole group.
     fn one_wave(&self) -> bool {
         super::walk::on() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 64)
+    }
+
+    /// Whether an exchange takes one slot a host wave, not one a thread: several then have slots of
+    /// their own (`batch_exchanges`), and one's reads need no barrier before the next one's stores.
+    fn half_slots(&self) -> bool {
+        self.communicating || super::walk::on()
     }
 
     /// The group-shared slot `index`.
@@ -300,7 +306,7 @@ impl Lower<'_> {
             }
             None => hi,
         };
-        if self.synchronized { self.s.m.exchange_end(at, start); }
+        if self.synchronized || super::walk::on() { self.s.m.exchange_end(at, start); }
         Ok((lo, hi))
     }
 
@@ -457,7 +463,7 @@ impl Lower<'_> {
         let start = self.s.m.exchange_start(c);
         let f = self.console_flat();
         // One slot per host half: every thread of it stores the same value.
-        let (slot_index, value) = if self.communicating {
+        let (slot_index, value) = if self.half_slots() {
             let five = self.s.m.i32(5);
             let low = self.s.m.bin(c, Bin::And, lane, k31);
             let value = self.read_lane(x, low);
@@ -470,7 +476,7 @@ impl Lower<'_> {
         let wave = if self.one_wave() { z } else { self.s.m.bin(c, Bin::And, f, not63) };
         let lane = self.s.m.bin(c, Bin::And, lane, k63);
         let src = self.s.m.bin(c, Bin::Or, wave, lane);
-        let index = if self.communicating {
+        let index = if self.half_slots() {
             let five = self.s.m.i32(5);
             self.s.m.bin(c, Bin::LShr, src, five)
         } else { src };
@@ -482,7 +488,7 @@ impl Lower<'_> {
             Some(there) => self.s.m.select(c, there, r, z),
             None => r,
         };
-        if self.synchronized { self.s.m.exchange_end(c, start); }
+        if self.synchronized || super::walk::on() { self.s.m.exchange_end(c, start); }
         Ok(result)
     }
 
@@ -732,6 +738,7 @@ impl Lower<'_> {
         let f = self.console_flat();
         let (five, six, one) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(1));
         let half = self.s.m.bin(c, Bin::LShr, f, five);
+        let start = self.s.m.exchange_start(c);
         let slot = self.xchg_slot(c, half);
         self.s.m.store(c, slot, bits);
         self.xchg_barrier(c);
@@ -741,6 +748,7 @@ impl Lower<'_> {
         let (lo_p, hi_p) = (self.xchg_slot(c, lo_at), self.xchg_slot(c, hi_at));
         let (lo, hi) = (self.s.m.load(c, lo_p), self.s.m.load(c, hi_p));
         self.xchg_barrier(c);
+        if super::walk::on() { self.s.m.exchange_end(c, start); }
         let (lo, hi) = if float {
             (self.as_float(lo), self.as_float(hi))
         } else {

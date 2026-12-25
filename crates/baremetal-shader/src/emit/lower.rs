@@ -346,8 +346,12 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
         match wide_loops::lower_host(parts, guessed, keep, options) {
-            Err(ShaderError::Unsupported { what: DIVERGENT_EXCHANGE | SPLIT_LDS, .. })
-                if let Some(lowered) = walked() => return Ok(lowered),
+            // (What none of the forms below takes runs with two lanes a thread, `lockstep.rs`: no
+            // exchanges at all, and less work than this form.)
+            Err(ShaderError::Unsupported { what: what @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
+                if (eligible && console::retry_reason(what)
+                    || predicate::eligible(parts) && predicate::enabled(parts, options))
+                    && let Some(lowered) = walked() => return Ok(lowered),
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
             Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
@@ -2982,8 +2986,14 @@ impl<'a> Lower<'a> {
             self.lower_blocks(&order, self.s.entry)?;
             self.each_lane(|l| l.fill_phis())?;
             self.check_lone_skips()?;
-            if walk::taken() && !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
-                return Err(unsupported(0, "a group barrier some threads could go round"));
+            if walk::taken() {
+                // As in the synchronized form (`lower_synchronized`).
+                let halves = self.s.threads.map_or(0, |t| t.iter().product::<u32>()).div_ceil(64) * 2;
+                self.s.m.batch_exchanges(halves, 8);
+                self.s.m.elide_exchange_releases();
+                if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
+                    return Err(unsupported(0, "a group barrier some threads could go round"));
+                }
             }
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
@@ -7959,6 +7969,14 @@ impl<'a> Lower<'a> {
         let a = match const_guarded {
             Some((_, base)) => self.s.m.i32(base),
             None => self.vgprs(inst, addr.as_ref().ok_or_else(no_address)?, 1)?[0],
+        };
+        // A lane that went round this code may hold any number there: it reads the first word.
+        let a = match guard.filter(|_| name.starts_with("ds_read") && walk::walked_outside(b)) {
+            Some(on) if self.s.m.int_value(a).is_none() => {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(self.cur, on, a, zero)
+            }
+            _ => a,
         };
         // Dword accesses use the dword containing the byte address. Byte and
         // half accesses select the byte within that dword.
