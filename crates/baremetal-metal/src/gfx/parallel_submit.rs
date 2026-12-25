@@ -1,5 +1,6 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use crate::backend::BarrierBefore;
 use crate::pass_timing::{Class, Facts};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
@@ -52,7 +53,7 @@ impl Metal {
     ) -> Result<(), String> {
         // Coordinator commits all dirty heap residency sets and attaches them to `cb` serially
         // before spawning subordinate render encoder workers.
-        for d in &rp.draws {
+        for d in rp.draws {
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
@@ -75,7 +76,7 @@ impl Metal {
             }
             encode_render_draws_slice(
                 &e,
-                &rp.draws,
+                rp.draws,
                 gates,
                 gated,
                 &self.default_depth,
@@ -134,7 +135,7 @@ impl Metal {
                 subs,
                 update_fences,
                 &slices,
-                &rp.draws,
+                rp.draws,
                 gates,
                 gated,
                 &self.default_depth,
@@ -179,7 +180,7 @@ impl Metal {
                     }
                 }
                 Pass::Render(rp) => {
-                    for d in &rp.draws {
+                    for d in rp.draws {
                         for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                             self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
                         }
@@ -740,13 +741,13 @@ fn encode_gates_into_worker(
         .gates_pso
         .ok_or_else(|| "no precompiled gates pipeline".to_string())?;
     let (uses, dispatches) = (&mut ctx.use_resource_count, &mut ctx.gate_dispatch_count);
+    let ring = &mut ctx.gate_table_ring;
     crate::encode_parallel::encode_gates_core(
-        shared.dev,
         gates_pso,
         None,
         &mut ctx.gate_table_scratch,
         &mut ctx.gate_used_scratch,
-        &mut ctx.gate_table_ring,
+        |len| ring.alloc(shared.dev, len, GATE_RING_ALIGN),
         e,
         records,
         shared.set_on_queue,
@@ -792,7 +793,8 @@ fn encode_gate_worker(
 }
 
 pub(super) enum ComputeGateOp<'a> {
-    Batch(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize)),
+    /// With the barrier in front of their wave where they are made one wave before it.
+    Batch(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize), Option<BarrierBefore>),
     Single(
         Option<(&'a Buffer, *const u8, u32)>,
         (&'a Buffer, *const u8),
@@ -801,26 +803,38 @@ pub(super) enum ComputeGateOp<'a> {
     ),
 }
 
+/// What the loop over a compute pass's dispatches goes by beside their plan.
+#[derive(Clone, Copy)]
+pub(super) struct ComputePass {
+    pub(super) barriers: compute_barriers::ComputeBarriers,
+    pub(super) mode: compute_barriers::Mode,
+    pub(super) barriers_enabled: bool,
+    pub(super) pass_buffer_only: bool,
+    pub(super) batch_gates: bool,
+    pub(super) set_on_queue: bool,
+    pub(super) dedup: bool,
+    /// Where in its buffer the copies made early start (`check_early`).
+    pub(super) early: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     planned: &compute_hazards::PlannedPass<'d, 'r>,
-    barriers: &compute_barriers::ComputeBarriers,
-    mode: compute_barriers::Mode,
-    barriers_enabled: bool,
-    pass_buffer_only: bool,
-    batch_gates: bool,
-    set_on_queue: bool,
-    dedup: bool,
+    pass: ComputePass,
     gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
     mut encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
     mut on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
 ) -> Result<(), String> {
+    let ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup, early } = pass;
     let active = &planned.active;
     let mut gates = 0usize;
     let mut wave_end = 0usize;
+    let wave_from = |start: usize| start + 1 + active[start + 1..].iter().take_while(|(_, before)| !before.is_set()).count();
+    // The next wave's records are checked and in their place.
+    let mut checked = false;
     let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
     let mut bound_pso: Option<usize> = None;
     let mut bound_heaps: [Option<usize>; 2] = [None, None];
@@ -851,24 +865,35 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
         let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
         let gated = if batch_gates {
             if idx >= wave_end {
-                let mut end = idx + 1;
-                while end < active.len() && !active[end].1.is_set() {
-                    end += 1;
-                }
+                let wave = idx..wave_from(idx);
+                wave_end = wave.end;
                 if let Some((out, out_base)) = gate_out {
-                    batch_records.clear();
-                    for &(bd, _) in &active[idx..end] {
-                        if let Some(record) = bd.indirect {
-                            let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                    let next = early.and_then(|base| {
+                        let behind = active.get(wave_end)?.1;
+                        let next = wave_end..wave_from(wave_end);
+                        let is_final = !active[next.clone()].iter().any(|(_, before)| before.makes_arguments());
+                        is_final.then_some((next, base, Some(behind)))
+                    });
+                    let mut first = gates;
+                    for (wave, base, behind) in std::iter::once((wave, out_base, None)).chain(next) {
+                        batch_records.clear();
+                        for &(bd, _) in &active[wave] {
+                            if let Some(record) = bd.indirect {
+                                let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                            }
                         }
-                    }
-                    if !batch_records.is_empty() {
-                        encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, out_base, gates)))?;
-                        bound_pso = None;
+                        if !std::mem::take(&mut checked) && !batch_records.is_empty() {
+                            encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, base, first), behind))?;
+                            bound_pso = None;
+                            if behind.is_some() {
+                                checked = base == out_base;
+                                frame_time::count(Metric::CheckEarly, 1);
+                            }
+                        }
+                        first += batch_records.len();
                     }
                 }
-                wave_end = end;
             }
             match (d.indirect, gate_out) {
                 (Some(_), Some((out, out_base))) => {
@@ -900,7 +925,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
         }
         bind_root_compute_into(
             e,
-            &d.root,
+            d.root,
             &d.heaps,
             d.pipeline.1.as_ref(),
             &mut bound_heaps,
@@ -1001,16 +1026,19 @@ fn encode_compute_planned_worker(
     encode_compute_dispatches_into(
         &e,
         planned,
-        &barriers,
-        shared.narrow_mode,
-        barriers_enabled,
-        pass_buffer_only,
-        shared.batch_gates,
-        shared.set_on_queue,
-        shared.dedup,
+        ComputePass {
+            barriers,
+            mode: shared.narrow_mode,
+            barriers_enabled,
+            pass_buffer_only,
+            batch_gates: shared.batch_gates,
+            set_on_queue: shared.set_on_queue,
+            dedup: shared.dedup,
+            early: None,
+        },
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
         |op| match op {
-            ComputeGateOp::Batch(recs, out) => {
+            ComputeGateOp::Batch(recs, out, _) => {
                 encode_gates_into_worker(shared, ctx, &e, recs, out, None, true)
             }
             ComputeGateOp::Single(count, rec, pipe, out) => {
@@ -1115,6 +1143,15 @@ pub(super) fn prepare_render_pass_desc(
     desc.setRenderTargetHeight(rt_size.1);
     if targetless {
         desc.setDefaultRasterSampleCount(targetless_samples(dev));
+        let layers = rp.draws.iter().map(|d| match d.call {
+            DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. } => {
+                (d.pipeline.raster.layer_step * instance_count) as usize
+            }
+            _ => 0,
+        });
+        if let Some(layers) = layers.max().filter(|&layers| layers > 1) {
+            desc.setRenderTargetArrayLength(layers);
+        }
     }
     for (i, c) in rp.color.iter().enumerate() {
         // SAFETY: colour attachment index below 8.
@@ -1226,7 +1263,7 @@ pub(super) fn clamp_clear_color(format: MTLPixelFormat, v: [f64; 4]) -> MTLClear
 pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
     let mut gates: Vec<Option<usize>> = Vec::with_capacity(rp.draws.len());
     let mut records = Vec::new();
-    for d in &rp.draws {
+    for d in rp.draws {
         let words = match d.call {
             DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
             DrawCall::Arrays { .. } | DrawCall::Rects => 4,
@@ -1318,7 +1355,7 @@ fn encode_render_worker(
     }
     encode_render_draws_slice(
         &e,
-        &rp.draws,
+        rp.draws,
         &gates,
         gated.as_ref().map(|(g, off)| (&**g, *off)),
         shared.default_depth,
@@ -1409,7 +1446,7 @@ mod clear_color_tests {
                 clear: Some([f64::INFINITY, 0.0, 0.0, 0.0]),
             }],
             depth: None,
-            draws: Vec::new(),
+            draws: &[],
             barrier_before: false,
         };
         let copy = BlitOp::CopyTextureToBuffer {

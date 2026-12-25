@@ -200,7 +200,7 @@ pub(super) fn builds(count: u32, descs: u64, step: u64) -> Vec<StructureOp> {
 fn last_structures<B: DescriptorBackend>(cmds: &[Cmd<B>]) -> Option<usize> {
     let at = cmds
         .iter()
-        .rposition(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))?;
+        .rposition(|c| !matches!(c, Cmd::Barrier(_)))?;
     matches!(cmds[at], Cmd::Structures(_)).then_some(at)
 }
 
@@ -300,6 +300,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 mod tests {
     use super::*;
     use crate::descriptor::View;
+    use baremetal_backend::backend::BarrierBefore;
 
     fn at<T>(words: &[T]) -> u64 {
         words.as_ptr() as u64
@@ -483,11 +484,11 @@ mod tests {
         let mut cmds: Cmds = Vec::new();
         assert_eq!(last_structures(&cmds), None);
         join(&mut cmds, None, vec![StructureOp::End(1)]);
-        cmds.extend([Cmd::Barrier, Cmd::BufferBarrier]);
+        cmds.extend([BarrierBefore::Title, BarrierBefore::TitleBuffers].map(Cmd::Barrier));
         let after = last_structures(&cmds);
         assert_eq!(after, Some(0));
         // What the builder's own call records meanwhile.
-        cmds.push(Cmd::Barrier);
+        cmds.push(Cmd::Barrier(BarrierBefore::Title));
         join(&mut cmds, after, vec![StructureOp::End(2)]);
         assert_eq!(cmds.len(), 4);
         let Cmd::Structures(ops) = &cmds[0] else {

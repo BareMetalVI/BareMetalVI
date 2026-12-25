@@ -5,6 +5,7 @@
 mod intervals;
 
 use self::intervals::{Totals, Tracker, Window};
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +32,8 @@ fn intervals() -> std::sync::MutexGuard<'static, Tracker<Option<(u64, bool)>>> {
 #[derive(Clone, Copy, PartialEq)]
 enum Level {
     Off,
-    /// `BAREMETAL_TRACE_FRAME_TIME=3`: only [`Metric::light`], nothing timed per draw (#23).
+    /// `BAREMETAL_TRACE_FRAME_TIME=3`: only [`Metric::light`], and [`Metric::step`] of one command in
+    /// [`STEPPED`]: nothing timed per draw (#23).
     Light,
     Full,
 }
@@ -48,7 +50,12 @@ fn level() -> Level {
         }
         let _ = ORIGIN.set(Instant::now());
         intervals().start(host_clock());
-        if trace.var().is_ok_and(|v| v.trim() == "3") { Level::Light } else { Level::Full }
+        if trace.var().is_ok_and(|v| v.trim() == "3") {
+            step_cost();
+            Level::Light
+        } else {
+            Level::Full
+        }
     })
 }
 
@@ -68,9 +75,30 @@ pub fn detailed() -> bool {
 fn wants(level: Level, metric: Metric) -> bool {
     match level {
         Level::Off => false,
-        Level::Light => metric.light(),
+        Level::Light => metric.light() || metric.step() && UNTIL_STEPPED.load(Relaxed) == 0,
         Level::Full => true,
     }
+}
+
+/// With the light level the submit thread times the steps of one command in this many, and counts
+/// them for all. A prime, so that it does not fall in with how the title repeats its commands.
+const STEPPED: u64 = 101;
+/// Commands left before the next one whose steps are timed; 0 while that one is prepared. Only the
+/// submit thread writes it.
+static UNTIL_STEPPED: AtomicU64 = AtomicU64::new(1);
+/// Steps timed so far.
+static STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// What the timer of a step adds to its own time, and to that of a step around it, in nanoseconds.
+fn step_cost() -> (i64, i64) {
+    static COST: OnceLock<(i64, i64)> = OnceLock::new();
+    *COST.get_or_init(|| {
+        const TIMERS: u32 = 10_000;
+        let started = Instant::now();
+        let own: Duration = (0..TIMERS).map(|_| std::hint::black_box(Instant::now()).elapsed()).sum();
+        let around = started.elapsed() / TIMERS;
+        ((own / TIMERS).as_nanos() as i64, around.as_nanos() as i64)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +231,17 @@ metrics! {
     // The kernel's priority of the thread that writes the line, the submit thread when there is
     // one (`BAREMETAL_TITLE_QOS`).
     SubmitPriority => ("submit_priority", Count),
+    // Of `submit_busy`: the title lock held by the submit thread, for every kind of work and with
+    // what it drained, and the submit thread waiting for that lock.
+    SubmitHeld => ("submit_held", Ms),
+    SubmitLockWait => ("submit_lock_wait", Ms),
+    // What the thread that writes the line used since the one before: processor time, the kernel's
+    // part of it (page faults), its part on the slower cores, instructions and cycles.
+    SubmitCpu => ("submit_cpu", Ms),
+    SubmitSystem => ("submit_system", Ms),
+    SubmitSlowCore => ("submit_slow_core", Ms),
+    SubmitInstructions => ("submit_instructions", Count),
+    SubmitCycles => ("submit_cycles", Count),
     PaceFrame => ("pace_frame", Ms),
     PaceFrameWaits => ("pace_frame_waits", Count),
     PaceSubmit => ("pace_submit", Ms),
@@ -226,8 +265,11 @@ metrics! {
     SyncProbe => ("sync_probe", Ms),
     PipeOfflock => ("pipe_offlock", Ms),
     PipeOfflocks => ("pipe_offlocks", Count),
-    // Compute pipelines compiled in the background before a dispatch asked for them.
+    // Compute pipelines made ahead that the title's dispatches took.
     ComputeAhead => ("compute_ahead", Count),
+    // Pipelines that shade solid objects, at the title's first draw with them: there, or made for it.
+    SolidAhead => ("solid_ahead", Count),
+    SolidLate => ("solid_late", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -240,6 +282,15 @@ metrics! {
     LoneSignals => ("lone_signals", Count),
     LoneWaits => ("lone_waits", Count),
     Prep => ("prep", Ms),
+    // The same five during `prep`.
+    PrepCpu => ("prep_cpu", Ms),
+    PrepSystem => ("prep_system", Ms),
+    PrepSlowCore => ("prep_slow_core", Ms),
+    PrepInstructions => ("prep_instructions", Count),
+    PrepCycles => ("prep_cycles", Count),
+    // Of `prep`: sorting the lists' value writes, which looks through the commands of later lists.
+    PrepValueWrites => ("prep_value_writes", Ms),
+    TranslateGuests => ("translate_guests", Ms),
     Cmds => ("cmds", Count),
     PrepDispatch => ("prep_dispatch", Ms),
     PrepDispatches => ("prep_dispatches", Count),
@@ -247,6 +298,9 @@ metrics! {
     SecondForm => ("second_form", Count),
     // Those that ran the first after all, for a view shorter than the second's fixed reads.
     SecondShort => ("second_short", Count),
+    // `BAREMETAL_LIGHT_LAYERS`: passes drawn with a layer a light, and the lights in them.
+    LightLayersPasses => ("light_layers_passes", Count),
+    LightLayers => ("light_layers", Count),
     PrepDraw => ("prep_draw", Ms),
     PrepDraws => ("prep_draws", Count),
     PrepOtherCmd => ("prep_other", Ms),
@@ -300,6 +354,13 @@ metrics! {
     SlotReads => ("slot_reads", Count),
     // Slots a table's scan still finished: image, typed and other views.
     SlotViews => ("slot_views", Count),
+    // Of those: stamped for the same view already; and of the views that could have gone `BAREMETAL_SLOT_VIEWS`' short way,
+    // those the mirror cache did not have, those with more than an entry (a span, a twin), and those whose texel buffer a
+    // command had yet to make.
+    SlotSame => ("slot_same", Count),
+    SlotUncached => ("slot_uncached", Count),
+    SlotMore => ("slot_more", Count),
+    SlotUntexelled => ("slot_untexelled", Count),
     // Buffer slots left to the GPU's translation.
     SlotStrided => ("slot_strided", Count),
     SlotRanges => ("slot_ranges", Count),
@@ -322,14 +383,25 @@ metrics! {
     SlotOvertaken => ("slot_overtaken", Count),
     SlotOldImage => ("slot_old_image", Count),
     // `BAREMETAL_TYPED_ONCE`: buffers that shaders read as typed, written as such in the read of a submission's slots, and
-    // left to their commands; commands with such shaders that found none left to do; entries kept as they are as a command
-    // looked at its tables again; `verify`: entries compared, and those that differ.
+    // left to their commands; commands with such shaders that found none left to do; of the texel buffers that a command had
+    // left to the GPU again although another reads them, those made again and, also with the switch off, those that are plain
+    // buffers for this submission; `verify`: entries compared, and those that differ.
     TypedOnce => ("typed_once", Count),
     TypedLeft => ("typed_left", Count),
     TypedSkipped => ("typed_skipped", Count),
     TypedKept => ("typed_kept", Count),
+    TypedLost => ("typed_lost", Count),
     TypedCompared => ("typed_compared", Count),
     TypedDiffers => ("typed_differs", Count),
+    // Entries that showed a typed view when a table over them was read again for a command that does not read it as one:
+    // those still typed once all commands of the submission are prepared; those that are plain buffers then, as happens with
+    // `BAREMETAL_KEEP_TYPED_VIEWS=0`; and those that no command of this submission reads as typed, but one still on the GPU may.
+    TypedViewKept => ("typed_view_kept", Count),
+    TypedViewLost => ("typed_view_lost", Count),
+    TypedViewPast => ("typed_view_past", Count),
+    // Slots that a command of the submission reads as typed and that show no texels once it is ready to run, though their view
+    // could: by what the slots are then, not by what the counts above were told.
+    TypedPlain => ("typed_plain", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -387,6 +459,8 @@ metrics! {
     MirrorNull => ("mirror_null", Count),
     ViewMade => ("view_made", Count),
     ViewCached => ("view_cached", Count),
+    // Views of a format Metal cannot cast the texture to: left in a heap over an object made anew.
+    ViewRefused => ("view_refused", Count),
     TexbufMade => ("texbuf_made", Count),
     TexbufCached => ("texbuf_cached", Count),
     EntrySame => ("entry_same", Count),
@@ -449,6 +523,23 @@ metrics! {
     // `BAREMETAL_COVERED_UNDER_WAY`: covered copies kept for work the GPU had not finished; `verify`:
     // copies given up under such work.
     CoveredUnderWay => ("covered_under_way", Count),
+    // `BAREMETAL_TEXTURE_AT_USE`: small linear textures compared with memory at `ExecuteCommandLists`, their
+    // KiB, those found changed, and those that a full list lost; `verify`: old copies that a submission's
+    // tables name, and textures written after the submission that reads them.
+    TextureAtUse => ("texture_at_use", Count),
+    TextureAtUseKib => ("texture_at_use_kib", Count),
+    TextureRenewed => ("texture_renewed", Count),
+    TextureAtUseOut => ("texture_at_use_out", Count),
+    TextureOldRead => ("texture_old_read", Count),
+    TextureWrittenLate => ("texture_written_late", Count),
+    // `BAREMETAL_SHOWN_LEVELS`: textures made without the levels no view shows and the KiB of title
+    // memory those take, textures made again with a finer level, views that no entry showed; and what a
+    // submission's entries name that was not there for it (0 if the switch works).
+    ShownLevels => ("shown_levels", Count),
+    ShownKib => ("shown_kib", Count),
+    ShownGrown => ("shown_grown", Count),
+    ShownUnseen => ("shown_unseen", Count),
+    ShownLate => ("shown_late", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -515,14 +606,29 @@ metrics! {
     EncBlit => ("enc_blit", Ms),
     EncGate => ("enc_gate", Ms),
     Gates => ("gates", Count),
+    // `BAREMETAL_CHECK_EARLY`: waves whose indirect records were checked beside the wave before. `verify`: records it
+    // compared, and those that changed in between.
+    CheckEarly => ("check_early", Count),
+    CheckEarlyCompared => ("check_early_compared", Count),
+    CheckEarlyDiffers => ("check_early_differs", Count),
     Commit => ("commit", Ms),
     EncodeReplay => ("encode_replay", Ms),
     EncodeReplays => ("encode_replays", Count),
+    // Freeing what finished command buffers held: this thread's time, and the encode thread's
+    // (`BAREMETAL_ENCODE_LET_GO`) with the objects it was given.
+    LetGo => ("let_go", Ms),
+    EncodeLetGo => ("encode_let_go", Ms),
+    EncodeLetGoMoved => ("encode_let_go_moved", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDispatches => ("encode_dispatches", Ms),
+    EncodeDispatchesMoved => ("encode_dispatches_moved", Count),
+    EncodeDispatchesChecked => ("encode_dispatches_checked", Count),
+    EncodeDispatchesDiffers => ("encode_dispatches_differs", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
+    EncodeDrawsLists => ("encode_draws_lists", Ms),
     EncodeDrawsChecked => ("encode_draws_checked", Count),
     EncodeDrawsDiffers => ("encode_draws_differs", Count),
     EncRenderParallel => ("enc_render_parallel", Count),
@@ -534,12 +640,18 @@ metrics! {
     // those already reached (no wait), and the command buffers with one or more not reached. Then
     // the empty command buffers that raised plain events.
     GpuWaitsOrder => ("gpu_waits_order", Count),
+    // Fences made to order the encoders of a command buffer (`BAREMETAL_QUEUE_FENCE` keeps them).
+    OrderFences => ("order_fences", Count),
     GpuWaitsOrderFast => ("gpu_waits_order_fast", Count),
     GpuWaitsFence => ("gpu_waits_fence", Count),
     GpuWaitsFenceSameQueue => ("gpu_waits_fence_same_queue", Count),
     GpuWaitsFenceReached => ("gpu_waits_fence_reached", Count),
     GpuWaitsFenceCbs => ("gpu_waits_fence_cbs", Count),
     GpuWaitRescues => ("gpu_wait_rescues", Count),
+    // Lists the title gave its compute queues (`BAREMETAL_TITLE_ASYNC`), and queue heads that had waited 100 ms or
+    // more for a memory value when they went on.
+    ComputeQueueLists => ("compute_queue_lists", Count),
+    HeldLong => ("held_long", Count),
     // Memory values lists write and wait for (`native/title.rs`, `BAREMETAL_VALUE_EVENTS`): writes
     // whose event was at their number before the writer had run, writes signalled on their queue's
     // own event, waits put on the GPU further ahead of the writer than the limit, and by how long.
@@ -556,6 +668,17 @@ metrics! {
     ValueLateNamed => ("value_late_named", Count),
     ValueLateMissed => ("value_late_missed", Count),
     ValueLateUnjudged => ("value_late_unjudged", Count),
+    // `BAREMETAL_HELD_ARRIVE`: looks of submissions at lists that wait which were left out, looks at lists whose waits
+    // hold, the lists in them, their time, and the longest that a list which could go was kept by them (microseconds).
+    // `verify`: view slots in which such a look differs from a scan right before the lists go, and lists that a second
+    // pump left although their waits held.
+    HeldArriveSaved => ("held_arrive_saved", Count),
+    HeldArriveLooks => ("held_arrive_looks", Count),
+    HeldArriveLists => ("held_arrive_lists", Count),
+    HeldArrive => ("held_arrive", Ms),
+    HeldArriveWaitUs => ("held_arrive_wait_us", Count),
+    HeldArriveDiffers => ("held_arrive_differs", Count),
+    HeldArriveMissed => ("held_arrive_missed", Count),
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
@@ -632,7 +755,7 @@ impl Metric {
 
     /// Measured by the light level: what is timed at most once per lock hold, submission, list,
     /// command buffer or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
-    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`].
+    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`]. [`Self::step`] has the rest.
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -640,6 +763,11 @@ impl Metric {
                 self,
                 Self::LockHeld | Self::LockWait | Self::LockTakes | Self::LockMaxHold
                     | Self::HoldOther | Self::DrainDeferred | Self::DrainRetired
+                    | Self::SubmitHeld | Self::SubmitLockWait
+                    | Self::SubmitCpu | Self::SubmitSystem | Self::SubmitSlowCore | Self::SubmitInstructions | Self::SubmitCycles
+                    | Self::PrepCpu | Self::PrepSystem | Self::PrepSlowCore | Self::PrepInstructions | Self::PrepCycles
+                    | Self::PrepValueWrites | Self::TranslateGuests | Self::RefreshSpans | Self::Released | Self::Resident
+                    | Self::Segments | Self::SyncJobs | Self::SyncApplyProbes | Self::SyncUpload
                     | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::SubmitLeadResets | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
@@ -651,38 +779,72 @@ impl Metric {
                     | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
-                    | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead
+                    | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
-                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
-                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
+                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld | Self::ViewRefused
+                    | Self::LetGo | Self::EncodeLetGo | Self::EncodeLetGoMoved
+                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
+                    | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
+                    | Self::EncodeDispatches | Self::EncodeDispatchesMoved
+                    | Self::EncodeDispatchesChecked | Self::EncodeDispatchesDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
+                    | Self::LightLayersPasses | Self::LightLayers
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
+                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureAtUseOut
+                    | Self::TextureOldRead | Self::TextureWrittenLate
+                    | Self::ShownLevels | Self::ShownKib | Self::ShownGrown | Self::ShownUnseen | Self::ShownLate
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
                     | Self::TypedUnchecked
-                    | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
+                    | Self::OrderFences | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
-                    | Self::GpuWaitRescues
+                    | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
+                    | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
-                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedCompared
-                    | Self::TypedDiffers
+                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
+                    | Self::TypedCompared | Self::TypedDiffers
+                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
+                    | Self::CheckEarly | Self::CheckEarlyCompared | Self::CheckEarlyDiffers
                     | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
+                    | Self::HeldArriveSaved | Self::HeldArriveLooks | Self::HeldArriveLists | Self::HeldArrive
+                    | Self::HeldArriveWaitUs | Self::HeldArriveDiffers | Self::HeldArriveMissed
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
                     | Self::RefreshesLeft | Self::FenceOfflockHits
                     | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
+            )
+    }
+
+    /// The preparation of one command, by its kind.
+    #[inline]
+    fn command(self) -> bool {
+        matches!(self, Self::PrepDispatch | Self::PrepDraw | Self::PrepOtherCmd)
+    }
+
+    /// The preparation of a command and its steps, with their counts: the light level estimates
+    /// these from one command in [`STEPPED`].
+    #[inline]
+    fn step(self) -> bool {
+        self.command()
+            || matches!(
+                self,
+                Self::PrepDispatches | Self::PrepDraws | Self::PrepOthers
+                    | Self::PrepResolve | Self::PrepRemirror | Self::Typed | Self::Args
+                    | Self::PrepTranslated | Self::PrepMemory | Self::PrepViewAddr | Self::PrepPairs
+                    | Self::PrepLocks | Self::PrepRootArgs | Self::PrepRanges
+                    | Self::NoteWritten | Self::MoreRecords
             )
     }
 }
@@ -741,10 +903,14 @@ impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
             // Left out, not zero: the light level did not measure it.
-            if self.level == Level::Light && !metric.light() {
+            if self.level == Level::Light && !metric.light() && !metric.step() {
                 continue;
             }
             match unit {
+                // The estimate of a step too short to time can end below zero.
+                Unit::Ms if self.level == Level::Light && metric.step() => {
+                    write!(f, " {name}={:.3}", (value as i64).max(0) as f64 / 1_000_000.0)?;
+                }
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,
             }
@@ -802,13 +968,46 @@ impl Drop for CpuScope {
     }
 }
 
+type ThreadCounts = [[u64; 4]; 2];
+
+/// Adds what the calling thread used since `before`: processor time, the kernel's part of it, its
+/// part on the slower cores, instructions and cycles. Returns the counts now.
+fn used_since(before: Option<ThreadCounts>, metrics: [Metric; 5]) -> Option<ThreadCounts> {
+    let now = baremetal_platform::thread::self_counts();
+    if let (Some(before), Some(now)) = (before, now) {
+        let of = |core: usize, i: usize| now[core][i] - before[core][i];
+        let both = |i| of(0, i) + of(1, i);
+        let used = [both(2) + both(3), both(3), of(1, 2) + of(1, 3), both(0), both(1)];
+        metrics.into_iter().zip(used).for_each(|(metric, n)| TOTAL.add(metric, n));
+    }
+    now
+}
+
+/// What the thread uses during [`Metric::Prep`].
+struct PrepCounts(Option<ThreadCounts>);
+
+impl Drop for PrepCounts {
+    fn drop(&mut self) {
+        use Metric::*;
+        used_since(self.0, [PrepCpu, PrepSystem, PrepSlowCore, PrepInstructions, PrepCycles]);
+    }
+}
+
+thread_local! {
+    /// Whether this is the submit thread, the one that times [`Metric::SubmitBusy`].
+    static SUBMITS: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
 /// their time and count together on exit, including early returns and errors.
 pub struct Timer {
     started: Option<Instant>,
     metric: Metric,
     count: Option<Metric>,
+    /// [`STEPS`] at the start.
+    steps: u64,
     _cpu: Option<CpuScope>,
+    _used: Option<PrepCounts>,
 }
 
 impl Timer {
@@ -824,9 +1023,32 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = wants(level(), metric).then(Instant::now);
+        let level = level();
+        if metric.command() && level == Level::Light {
+            let left = UNTIL_STEPPED.load(Relaxed);
+            UNTIL_STEPPED.store(if left == 0 { STEPPED - 1 } else { left - 1 }, Relaxed);
+        }
+        let on = wants(level, metric);
+        if on && matches!(metric, Metric::SubmitBusy) {
+            SUBMITS.set(true);
+        }
+        let used = (on && matches!(metric, Metric::Prep)).then(|| PrepCounts(baremetal_platform::thread::self_counts()));
+        let steps = if on && metric.step() { STEPS.load(Relaxed) } else { 0 };
+        let started = on.then(Instant::now);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
-        Self { started, metric, count, _cpu: cpu }
+        Self { started, metric, count, steps, _cpu: cpu, _used: used }
+    }
+
+    /// Counts a step of one command for all, without what its timer and those inside it cost.
+    fn add_step(&self, took: Duration) {
+        let (own, around) = step_cost();
+        let inside = STEPS.fetch_add(1, Relaxed) - self.steps;
+        let ns = nanos(took) as i64 - own - inside as i64 * around;
+        // Below zero where the clock is too coarse: the sum over many commands is right.
+        TOTAL.add(self.metric, (ns * STEPPED as i64) as u64);
+        if let Some(count) = self.count {
+            TOTAL.add(count, STEPPED);
+        }
     }
 
     #[inline]
@@ -840,6 +1062,9 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(started) = self.started {
             let took = started.elapsed();
+            if self.metric.step() && level() == Level::Light {
+                return self.add_step(took);
+            }
             TOTAL.add(self.metric, nanos(took));
             let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
@@ -862,6 +1087,9 @@ pub struct LockTiming {
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
+    if SUBMITS.get() {
+        TOTAL.add(Metric::SubmitLockWait, nanos(held.duration_since(waiting)));
+    }
     wait_trace::step("title_lock_wait", waiting, held.duration_since(waiting), false);
     TOTAL.add(Metric::LockTakes, 1);
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
@@ -874,6 +1102,9 @@ pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     wait_trace::step(FIELDS[kind as usize].0, timing.held, held, false);
     let ns = nanos(held);
     TOTAL.add(Metric::LockHeld, ns);
+    if SUBMITS.get() {
+        TOTAL.add(Metric::SubmitHeld, ns);
+    }
     TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
 }
@@ -1102,6 +1333,13 @@ pub fn report(phase: Option<Phase>) {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     TOTAL.max(Metric::SubmitPriority, baremetal_platform::thread::current_priority() as u64);
+    thread_local! {
+        static BEFORE: Cell<Option<ThreadCounts>> = const { Cell::new(None) };
+    }
+    BEFORE.with(|before| {
+        use Metric::*;
+        before.set(used_since(before.get(), [SubmitCpu, SubmitSystem, SubmitSlowCore, SubmitInstructions, SubmitCycles]));
+    });
     let snapshot = TOTAL.snapshot();
     crate::pass_timing::frame_ended(snapshot.values[Metric::Draws as usize]);
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
@@ -1307,11 +1545,34 @@ mod tests {
         let counters = Counters::new();
         counters.add(Draws, 12_856);
         let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
-        assert!(line.contains(" draws=12856 ") && line.contains(" lock_held=") && !line.contains("remirror="));
+        assert!(line.contains(" draws=12856 ") && line.contains(" lock_held=") && !line.contains(" remirror="));
         for &metric in METRICS {
             assert!(wants(Level::Full, metric) && !wants(Level::Off, metric));
             assert!(!metric.samples_cpu() || metric.light());
         }
+    }
+
+    #[test]
+    fn a_step_counts_for_all_commands_without_what_the_timers_in_it_cost() {
+        let step = |steps| Timer {
+            started: None, metric: Metric::PrepDraw, count: Some(Metric::PrepDraws), steps, _cpu: None, _used: None,
+        };
+        let total = |metric: Metric| TOTAL.values[metric as usize].swap(0, Relaxed) as i64;
+        let (own, around) = step_cost();
+        STEPS.fetch_add(3, Relaxed);
+        step(STEPS.load(Relaxed) - 3).add_step(Duration::from_nanos(1000));
+        assert_eq!(total(Metric::PrepDraw), (1000 - own - 3 * around) * STEPPED as i64);
+        assert_eq!(total(Metric::PrepDraws), STEPPED as i64);
+        // One the clock saw no time pass in, then a long one: the sum keeps what the first lacked.
+        step(STEPS.load(Relaxed)).add_step(Duration::ZERO);
+        step(STEPS.load(Relaxed)).add_step(Duration::from_nanos(500));
+        assert_eq!(total(Metric::PrepDraw), (500 - 2 * own) * STEPPED as i64);
+        assert_eq!(total(Metric::PrepDraws), 2 * STEPPED as i64);
+        let counters = Counters::new();
+        counters.add(Metric::PrepLocks, -70_000_i64 as u64);
+        counters.add(Metric::PrepRanges, 1_234_000);
+        let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
+        assert!(line.contains(" prep_locks=0.000 prep_root_args=0.000 prep_ranges=1.234 "), "{line}");
     }
 
     #[test]

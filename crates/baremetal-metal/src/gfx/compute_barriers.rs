@@ -58,6 +58,7 @@ pub(super) enum Mode {
     Verify,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ComputeBarriers {
     enabled: bool,
     scope: MTLBarrierScope,
@@ -78,13 +79,13 @@ impl ComputeBarriers {
 
     pub(super) fn boundary(recorded: BarrierBefore, before: bool, enabled: bool) -> BarrierBefore {
         if !before {
-            return BarrierBefore::None;
+            return recorded.left_out();
         }
         if enabled {
             let metric = match recorded {
-                BarrierBefore::None => Metric::ComputeBarriersSynthetic,
-                BarrierBefore::TitleBuffers | BarrierBefore::Title => Metric::ComputeBarriersTitle,
+                BarrierBefore::None | BarrierBefore::Arguments => Metric::ComputeBarriersSynthetic,
                 BarrierBefore::Required => Metric::ComputeBarriersList,
+                _ => Metric::ComputeBarriersTitle,
             };
             frame_time::count(metric, 1);
         }

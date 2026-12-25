@@ -89,7 +89,7 @@ impl GraphicsBackend for Capture {
                 }
                 Pass::Render(render) => {
                     self.render_barriers.borrow_mut().push(render.barrier_before);
-                    for draw in &render.draws {
+                    for draw in render.draws {
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
                                 .iter()

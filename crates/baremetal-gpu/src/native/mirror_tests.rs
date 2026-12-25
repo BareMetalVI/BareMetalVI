@@ -25,7 +25,7 @@ pub(in crate::native) struct Recording {
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
-    capture_details: Cell<bool>,
+    pub(super) capture_details: Cell<bool>,
     wraps: RefCell<Vec<(usize, usize)>>,
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
@@ -39,7 +39,7 @@ pub(in crate::native) struct Recording {
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
-    uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    pub(in crate::native) uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -445,7 +445,7 @@ impl GraphicsBackend for Recording {
                     }
                 }
                 Pass::Render(render) => {
-                    for d in &render.draws {
+                    for d in render.draws {
                         let ha = d.heap_access;
                         captured.push(CapturedHeapAccess {
                             all_stages: ha.all_stages,
@@ -472,7 +472,7 @@ impl GraphicsBackend for Recording {
                                 .iter()
                                 .map(|d| CapturedDispatch {
                                     pipeline: std::ptr::from_ref(d.pipeline) as usize,
-                                    root: d.root.0.clone(),
+                                    root: d.root.to_vec(),
                                     resources_len: d.resources.len(),
                                     groups: d.groups,
                                     threads_per_group: d.threads_per_group,
@@ -496,8 +496,8 @@ impl GraphicsBackend for Recording {
                                 .draws
                                 .iter()
                                 .map(|d| CapturedDraw {
-                                    root: d.root.0.clone(),
-                                    fragment_root: d.fragment_root.as_ref().map(|r| r.0.clone()),
+                                    root: d.root.to_vec(),
+                                    fragment_root: d.fragment_root.map(<[u8]>::to_vec),
                                     resources_len: d.resources.len(),
                                     vertex_buffers: d
                                         .vertex_buffers
@@ -2175,6 +2175,14 @@ impl CoveredCopies {
 
     /// As [`Self::place`], of a texture of `mips` levels that its view shows from level `first` on.
     pub(in crate::native) fn place_from(&mut self, at: usize, size: u32, mips: u32, first: u8) -> usize {
+        let (address, key, info) = self.placed(at, size, mips);
+        self.title.placed_view(address, key, 1, info, first, true);
+        assert!(self.title.host.knows(key));
+        key
+    }
+
+    /// Address, key and description of such a texture.
+    pub(in crate::native) fn placed(&self, at: usize, size: u32, mips: u32) -> (u64, usize, crate::native::textures::TextureInfo) {
         use crate::native::textures::{TextureInfo, placed_key};
         use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let address = self.memory.as_ptr() as u64 + at as u64;
@@ -2189,19 +2197,33 @@ impl CoveredCopies {
             depth_or_layers: 1, flags: 0, size: layout.size as usize, layout,
             memory: address as *const u8,
         };
-        self.title.placed_view(address, key, 1, info, first, true);
-        assert!(self.title.host.knows(key));
-        key
+        (address, key, info)
     }
 
     pub(in crate::native) fn show(&mut self, key: usize) -> Rc<NativeHeap<Recording>> {
-        let start = self.records.as_ptr() as u64;
-        let heap = self.title.host.heap(HeapKind::Resource, start, 1).unwrap();
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
-        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
-        assert!(self.title.host.mirror(start).unwrap());
+        let heap = self.show_from(key, 0, 1);
+        assert!(heap.shows_texture(key));
         heap
+    }
+
+    /// An entry that shows `count` levels of texture `key` from `first` on.
+    pub(in crate::native) fn show_from(&mut self, key: usize, first: u32, count: u32) -> Rc<NativeHeap<Recording>> {
+        let start = self.records.as_ptr() as u64;
+        let there = self.title.host.heap_at(start).map(|(heap, _)| heap);
+        let heap = there.unwrap_or_else(|| self.title.host.heap(HeapKind::Resource, start, 1).unwrap());
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, first, count);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        self.title.host.backend.capture_details.set(true);
+        self.title.host.mirror(start).unwrap();
+        heap
+    }
+
+    /// The host texture that the entry shows, and its first level shown and their number.
+    pub(in crate::native) fn entry(&self, heap: &NativeHeap<Recording>) -> (usize, (usize, usize)) {
+        let details = self.title.host.backend.details.borrow();
+        let Some(EntryDetail::Image(Some(view), _)) = details.get(&(&heap.heap as *const _ as usize, 0)) else { panic!("no view") };
+        (heap.heap.borrow()[&0].0, view.mips)
     }
 
     fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
@@ -3937,7 +3959,7 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
     h.memory.mapped(0x7000_0000, 65536, &pool, 0);
     let generation = h.memory.generation();
-    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false), Err(Miss::Cold));
+    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false, false), Err(Miss::Cold));
     assert_eq!(h.miss_counter(Miss::Cold, None, None, Nothing::Foreign).reason.get(), Miss::Uncacheable);
     assert_eq!(h.miss_counter(Miss::Stale, None, None, Nothing::Foreign).reason.get(), Miss::Stale);
     assert_eq!(h.miss_counter(Miss::Disabled, None, None, Nothing::Foreign).reason.get(), Miss::Disabled);
@@ -3945,11 +3967,11 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
         crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0x7000_0000 + i * 256, 256));
         h.mirror(start + i * 32).unwrap();
     }
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Evicted));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false, false), Err(Miss::Evicted));
     h.memory.unmapped(0x7000_0000, 65536);
-    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false), Err(Miss::Stale));
+    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false, false), Err(Miss::Stale));
     h.cache_mirrors = false;
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Disabled));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false, false), Err(Miss::Disabled));
 }
 
 #[test]
@@ -4121,7 +4143,7 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
 
 /// A resource heap of 32 entries over `slots`, each a constant buffer view of its own in a mapped
 /// pool (#15).
-fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
+pub(super) fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
     h.memory().mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
     views_in(h, slots)
 }
@@ -5305,7 +5327,7 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.span_prune = true;
     h.refresh_spans();
     let spans = h.spans.borrow();
-    assert_eq!(spans.len(), super::IDLE_SPANS);
+    assert_eq!(spans.len(), super::IDLE_SPANS + 3, "shown spans and the one in use do not count towards the limit");
     assert!(spans.contains_key(&(0x5_0000_0000, 0x2_0000)), "heap-shown span 0 is kept");
     assert!(spans.contains_key(&sampler_span), "sampler-heap reference keeps its span");
     assert!(!spans.contains_key(&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)), "oldest unreferenced span 1 is pruned");
@@ -6329,8 +6351,8 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
     assert_eq!(dispatches.len(), 4, "1 direct + 3 indirect compute records");
     let CapturedPass::Render { ref draws, .. } = baseline[2] else { panic!("expected Render") };
     assert_eq!(draws.len(), 3, "1 direct + 2 indirect draw records");
-    let allocs_after_warm = h.submit_arena_slab_allocs();
-    assert!(allocs_after_warm > 0, "warm-up must allocate initial arena slabs");
+    let after_warm = h.submit_arena_caps();
+    assert_ne!(after_warm, Default::default(), "warm-up must allocate initial arena slabs");
 
     // Repeated steady-state submissions must produce bit-identical passes with 0 new slab allocs.
     for run in 0..6 {
@@ -6342,8 +6364,8 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
             "pass sequence diverged on steady-state submission {run}"
         );
         assert_eq!(
-            h.submit_arena_slab_allocs(),
-            allocs_after_warm,
+            h.submit_arena_caps(),
+            after_warm,
             "steady-state submission {run} must not grow or reallocate any arena slab"
         );
     }
@@ -6844,6 +6866,14 @@ fn materialize_typed_buffers_respects_per_slot_masks_and_fallback() {
 }
 
 #[test]
+fn any_bit_looks_from_an_entry_on_and_into_the_next_word() {
+    let words = [1 << 5, 1 << 1]; // Bits 5 and 65.
+    let any = |at, mask| super::super::list::any_bit(&words, at, mask);
+    assert!(any(5, 1) && any(0, 1 << 5) && any(65, 1) && any(62, 1 << 3) && any(2, 1 << 63));
+    assert!(!any(62, !(1 << 3)) && !any(6, 1) && !any(1, 1 << 63) && !any(0, !(1 << 5)) && !any(128, u64::MAX));
+}
+
+#[test]
 fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());
@@ -6892,7 +6922,7 @@ fn quick_run_lazy_aux_views_clears_and_replays_cached_entries() {
     crate::descriptor::forget(key_plain);
 }
 
-fn empty_prep() -> Prep<Recording> {
+pub(super) fn empty_prep() -> Prep<Recording> {
     Prep {
         root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0), index: None, blit: (0, 0),
         indirect: None, count: None, heap: None, heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
@@ -7028,10 +7058,8 @@ fn prepared_draw_benchmark() {
         .collect();
     let mut arena = arena::SubmitArena::default();
     let keep = |arena: &mut arena::SubmitArena<Recording>, p: Result<Prep<Recording>, PrepError>| {
-        let mut p = p.unwrap_or_else(|e| panic!("{e}"));
-        arena.prep.prep_roots.push(std::mem::take(&mut p.root));
-        arena.prep.prep_ps_roots.push(p.ps_root.take());
-        arena.prep.preps.push(p);
+        let p = p.unwrap_or_else(|e| panic!("{e}"));
+        arena.prep.keep(p, &mut arena.pass);
     };
     let trace = std::env::var("BAREMETAL_TRACE_FRAME_TIME").unwrap_or_default();
     for mode in [PrepMode::Off, PrepMode::On, PrepMode::Off, PrepMode::On] {
@@ -7068,7 +7096,7 @@ fn prepared_draw_benchmark() {
                     let Cmd::Draw { root, binding: Some(b), .. } = c else { unreachable!() };
                     let mut p = Prep { root: arena.pass.take_root(), ..empty_prep() };
                     let _ = h.stage_args(root, b, Some(&heap), [1; 3], None, &mut p, &mut arena.prep.prep_bufs, &mut arena.prep.root_cbv_reads);
-                    arena.prep.prep_roots.push(p.root);
+                    arena.prep.keep(p, &mut arena.pass);
                 }
                 let ns = started.elapsed().as_nanos() as f64 / DRAWS as f64;
                 arena.clear();

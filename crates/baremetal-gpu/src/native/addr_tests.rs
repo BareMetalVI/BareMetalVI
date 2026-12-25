@@ -229,7 +229,7 @@ pub(super) fn try_translate_native(
     emit_with(&c, native, &p, &st, &io, &res, options)
 }
 
-pub(super) fn title() -> Option<Title<Metal>> {
+pub(in crate::native) fn title() -> Option<Title<Metal>> {
     title_with(|metal| metal)
 }
 

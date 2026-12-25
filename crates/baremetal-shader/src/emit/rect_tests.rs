@@ -145,3 +145,21 @@ fn described_graphics_programs_read_title_memory_through_the_page_table() {
         assert_eq!(shader.user_data_dwords(), 4, "{stage:?}: the address, rounded up to four dwords");
     }
 }
+
+/// `Options::instance_layers`: the program also writes a layer to draw into, from its instance's
+/// number, in a register of its own; everything else it writes stays. No other stage can.
+#[test]
+fn a_vertex_program_also_writes_its_instance_as_the_layer() {
+    let options = Options { instance_layers: Some((4, 1)), ..Default::default() };
+    let outputs = |options| -> Vec<(String, u8, Option<u32>)> {
+        let dxil = super::translate_with(&program::vertex_container(), options).unwrap().dxil;
+        let part = super::signature(Container::parse(&dxil).unwrap().part(FourCC::OSG1).unwrap().data);
+        part.unwrap().into_iter().map(|e| (e.name, e.kind, e.row)).collect()
+    };
+    let (plain, mut layered) = (outputs(Options::default()), outputs(options));
+    let layer = layered.pop().unwrap();
+    assert_eq!(layered, plain);
+    assert_eq!((layer.0.as_str(), layer.1), ("SV_RenderTargetArrayIndex", 4));
+    assert!(plain.iter().all(|e| e.2 < layer.2));
+    assert!(super::translate_with(&program::pixel_container(), options).is_err());
+}

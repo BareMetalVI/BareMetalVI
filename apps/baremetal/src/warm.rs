@@ -11,15 +11,17 @@
 //! The plain translation is made (`native::shaders::translate`, what a run's prewarm asks for),
 //! and `--cache` also links the mesh+pixel pairs earlier runs drew ([`link`]). The translations a
 //! run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts) and
-//! the render pipelines, which need a run's state, are still the run's.
+//! the render pipelines, which need a run's state, are still the run's; but for the pipelines that
+//! shade solid objects, whose state a run notes (`solid_ahead`).
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use baremetal_gpu::native::{compute_ahead, shaders};
+use baremetal_gpu::native::{compute_ahead, shaders, solid_ahead};
 use baremetal_shader::HwStage;
 use baremetal_shader::emit::HostShader;
 
@@ -47,7 +49,10 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<bool> {
         files.len(),
         started.elapsed().as_secs_f64()
     );
-    let pairs = shaders::linked_pairs();
+    let mut pairs = shaders::linked_pairs();
+    pairs.extend(solid_ahead::pairs());
+    pairs.sort();
+    pairs.dedup();
     let started = Instant::now();
     let [cached, linked, refused, damaged] = link(&pairs, threads);
     println!(
@@ -67,28 +72,46 @@ fn link(pairs: &[(PathBuf, Option<PathBuf>)], threads: usize) -> [usize; 4] {
     let counts = [const { AtomicUsize::new(0) }; 4];
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, pairs.len().max(1)) {
-            s.spawn(|| {
-                while let Some((mesh, pixel)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mesh = shaders::read_kept(mesh);
-                    let pixel = pixel.as_deref().map(shaders::read_kept);
-                    let read = match (mesh, pixel) {
-                        (Some(mesh), None) => Some(shaders::link(&mesh, None)),
-                        (Some(mesh), Some(Some(pixel))) => Some(shaders::link(&mesh, Some(&pixel))),
-                        _ => None,
-                    };
-                    let k = match read {
-                        Some((true, _)) => 0,
-                        Some((false, true)) => 1,
-                        Some((false, false)) => 2,
-                        None => 3,
-                    };
-                    counts[k].fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }
+        let work = || {
+            while let Some((mesh, pixel)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let mesh = shaders::read_kept(mesh);
+                let pixel = pixel.as_deref().map(shaders::read_kept);
+                let read = match (mesh, pixel) {
+                    (Some(mesh), None) => Some(shaders::link(&mesh, None)),
+                    (Some(mesh), Some(Some(pixel))) => Some(shaders::link(&mesh, Some(&pixel))),
+                    _ => None,
+                };
+                let k = match read {
+                    Some((true, _)) => 0,
+                    Some((false, true)) => 1,
+                    Some((false, false)) => 2,
+                    None => 3,
+                };
+                counts[k].fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let workers = 0..threads.clamp(1, pairs.len().max(1));
+        report(&workers.map(|_| s.spawn(work)).collect::<Vec<_>>(), &counts, pairs.len(), "mesh pairs");
     });
     counts.map(AtomicUsize::into_inner)
+}
+
+/// Waits for `workers`, with a line every 10 s: a cold cache takes minutes.
+fn report(workers: &[ScopedJoinHandle<'_, ()>], counts: &[AtomicUsize], total: usize, what: &str) {
+    let started = Instant::now();
+    let mut shown = started;
+    while !workers.iter().all(|w| w.is_finished()) {
+        std::thread::sleep(Duration::from_millis(100));
+        if shown.elapsed() >= Duration::from_secs(10) {
+            shown = Instant::now();
+            let done: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+            let secs = started.elapsed().as_secs_f64();
+            eprintln!(
+                "{done} of {total} {what}, {secs:.0} s, about {:.0} s left",
+                secs * (total - done) as f64 / done.max(1) as f64
+            );
+        }
+    }
 }
 
 fn cores() -> usize {
@@ -270,7 +293,8 @@ impl TranslationEta {
 }
 
 /// Where the prewarm before the title is, for the window: the step (0 none, 1 translating, 2
-/// compiling compute pipelines), how many of how many are done, how many were refused, since when.
+/// compiling compute pipelines, 3 those of solid objects), how many of how many are done, how many
+/// were refused, since when.
 pub struct Progress {
     step: AtomicUsize,
     total: AtomicUsize,
@@ -284,6 +308,8 @@ pub struct Progress {
 
 const SAMPLE: Duration = Duration::from_secs(5);
 const WINDOW: Duration = Duration::from_secs(30);
+/// From here on every compute pipeline that is left is being compiled already.
+const LAST: usize = 10;
 
 pub static PROGRESS: Progress = Progress::new();
 
@@ -344,13 +370,11 @@ impl Progress {
             marks.pop_front();
         }
         let recent = marks.front().map(|m| (done.saturating_sub(m.1), now - m.0));
-        progress_text(
-            step,
-            done,
-            total,
-            refused,
-            compute_eta(done, total, elapsed, recent),
-        )
+        // The last ones are the slow ones: one took over a minute, with "about 1 s left".
+        let last = done > 0 && (1..=LAST).contains(&remaining);
+        let left = (!last).then(|| compute_eta(done, total, elapsed, recent)).flatten();
+        progress_text(step, done, total, refused, left)
+            .map(|(text, bar)| (if last { text + ", finishing the last ones" } else { text }, bar))
     }
 }
 
@@ -378,6 +402,7 @@ fn progress_text(
     let what = match step {
         1 => "Preparing shaders",
         2 => "Compiling compute pipelines",
+        3 => "Preparing pipelines of solid objects",
         _ => return None,
     };
     let done = done.min(total);
@@ -485,6 +510,8 @@ fn prepare(every: bool) {
     let shaders = compute.len();
     PROGRESS.start(2, shaders, None);
     let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
+    let secs = compiling.elapsed().as_secs();
+    solid(every);
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
         shaders,
@@ -494,7 +521,7 @@ fn prepare(every: bool) {
         conversions_miss = p.conversions_miss,
         archive_hit = p.archive_hit,
         archive_miss = p.archive_miss,
-        secs = compiling.elapsed().as_secs(),
+        secs,
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
     );
@@ -502,6 +529,29 @@ fn prepare(every: bool) {
     if let Some(places) = shaders::second_forms_by_place() {
         tracing::info!("second forms by place: {places}");
     }
+}
+
+/// The pipelines that shade solid objects (`solid_ahead`): with `every` all are compiled, a start
+/// reads them, some seconds.
+fn solid(every: bool) {
+    let list = solid_ahead::list();
+    if list.is_empty() {
+        return;
+    }
+    let (began, pipelines) = (Instant::now(), list.len());
+    PROGRESS.start(3, pipelines, None);
+    let limit = Duration::from_secs(if every { u64::MAX } else { 60 });
+    let p = solid_ahead::prepare(list, limit, &PROGRESS.done);
+    tracing::info!(
+        pipelines,
+        made = p.made,
+        failed = p.failed,
+        conversions_miss = p.conversions_miss,
+        archive_hit = p.archive_hit,
+        archive_miss = p.archive_miss,
+        secs = began.elapsed().as_secs(),
+        "pipelines of solid objects made before the title"
+    );
 }
 
 /// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new
@@ -537,7 +587,6 @@ fn translate(
     let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
     let (kept, unbound) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
-    let started = Instant::now();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))
             .map(|_| {
@@ -599,20 +648,8 @@ fn translate(
                 })
             })
             .collect();
-        // A line every 10 s: a cold cache takes minutes.
-        let mut shown = Instant::now();
-        while log && !workers.iter().all(|w| w.is_finished()) {
-            std::thread::sleep(Duration::from_millis(100));
-            if shown.elapsed() >= Duration::from_secs(10) {
-                shown = Instant::now();
-                let done: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-                let secs = started.elapsed().as_secs_f64();
-                eprintln!(
-                    "{done} of {} containers, {secs:.0} s, about {:.0} s left",
-                    files.len(),
-                    secs * (files.len() - done) as f64 / done.max(1) as f64
-                );
-            }
+        if log {
+            report(&workers, &counts, files.len(), "containers");
         }
     });
     (
@@ -972,5 +1009,7 @@ mod tests {
         );
         p.start(2, 2, None);
         assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 0 / 2");
+        p.done.store(1, Ordering::Relaxed);
+        assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 1 / 2, finishing the last ones");
     }
 }

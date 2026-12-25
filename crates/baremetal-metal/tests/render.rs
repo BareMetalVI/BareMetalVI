@@ -115,7 +115,8 @@ impl<'a> Scene<'a> {
             pipeline: &self.pipe,
             topology: Topology::Triangles,
             state: DrawState::default(),
-            root: self.root(z),
+            // Leaked: a draw only borrows its lists.
+            root: self.root(z).0.leak(),
             fragment_root: None,
             object_root: None,
             heaps: Heaps {
@@ -123,8 +124,8 @@ impl<'a> Scene<'a> {
                 sampler: Some(&self.smp),
             },
             heap_access: Default::default(),
-            resources: vec![],
-            vertex_buffers: vec![(0, &self.arena.buf, self.arena.at(verts))],
+            resources: &[],
+            vertex_buffers: vec![(0, &self.arena.buf, self.arena.at(verts).cast_const())].leak(),
             index_buffer: idx.then(|| (&self.arena.buf, self.arena.at(4096) as *const u8)),
             call,
             indirect: None,
@@ -143,7 +144,7 @@ impl<'a> Scene<'a> {
                 clear: Some(1.0),
                 clear_stencil: Some(0),
             }),
-            draws,
+            draws: draws.leak(),
             barrier_before: true,
         })
     }
@@ -272,8 +273,8 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         root: RootArgs::default()
             .constants(&[W as u32, W as u32])
             .address(m.heap_address(&res, 0))
-            .address(m.heap_address(&s.smp, 1)),
-        resources: vec![],
+            .address(m.heap_address(&s.smp, 1)).0.leak(),
+        resources: &[],
         heaps: Heaps {
             resource: Some(&res),
             sampler: Some(&s.smp),
@@ -639,7 +640,9 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
             root: RootArgs::default()
                 .constants(&[0.5f32.to_bits(), 0, 0, 0])
                 .address(m.heap_address(&s.res, 1))
-                .address(m.heap_address(&s.smp, 0)),
+                .address(m.heap_address(&s.smp, 0))
+                .0
+                .leak(),
             fragment_root: None,
             object_root: None,
             heaps: Heaps {
@@ -647,8 +650,8 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 sampler: Some(&s.smp),
             },
             heap_access: Default::default(),
-            resources: vec![],
-            vertex_buffers: vec![(0, &s.arena.buf, s.arena.at(512))],
+            resources: &[],
+            vertex_buffers: &[(0, &s.arena.buf, s.arena.at(512))],
             index_buffer: None,
             call,
             indirect: None,
@@ -664,7 +667,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 clear: Some(1.0),
                 clear_stencil: Some(0),
             }),
-            draws: vec![present],
+            draws: &[present],
             barrier_before: true,
         });
         s.submit(&[s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]), second]);
@@ -759,16 +762,16 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
         pipeline: &pipe,
         topology: Topology::Triangles,
         state: DrawState::default(),
-        root: s.root(0.5),
-        fragment_root: Some(RootArgs::default().constants(&[index as u32, 0, 0, 0])),
+        root: &s.root(0.5).0,
+        fragment_root: Some(&RootArgs::default().constants(&[index as u32, 0, 0, 0]).0),
         object_root: None,
         heaps: Heaps {
             resource: Some(&heap),
             sampler: Some(&s.smp),
         },
         heap_access: Default::default(),
-        resources: vec![],
-        vertex_buffers: vec![(0, &s.arena.buf, s.arena.at(512))],
+        resources: &[],
+        vertex_buffers: &[(0, &s.arena.buf, s.arena.at(512))],
         index_buffer: None,
         call,
         indirect: None,
@@ -784,7 +787,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             clear: Some(1.0),
             clear_stencil: Some(0),
         }),
-        draws: vec![present],
+        draws: &[present],
         barrier_before: true,
     });
     s.submit(&[
@@ -951,7 +954,7 @@ fn a_depth_target_is_read_through_a_blit() {
         let pass = Pass::Render(RenderPass {
             color: vec![ColorTarget { texture: &color, clear: Some([0.0; 4]) }],
             depth: Some(DepthTarget { texture: &depth, clear: Some(0.25), clear_stencil: Some(0) }),
-            draws: vec![],
+            draws: &[],
             barrier_before: true,
         });
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[pass], signals: &[(&f, 1)] }).unwrap();

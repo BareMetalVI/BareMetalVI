@@ -48,10 +48,18 @@ pub(super) enum Switch {
     CoveredNamed,
     RayQueries,
     TypedOnce,
+    TitleAsync,
+    QueueFence,
+    EncodeLetGo,
+    HeldArrive,
+    CheckEarly,
+    LightLayers,
+    KeepTypedViews,
+    EncodeDispatches,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 35] = [
+    const ALL: [(Self, switches::Switch); 43] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -87,6 +95,14 @@ impl Switch {
         (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
         (Self::TypedOnce, switches::TYPED_ONCE),
+        (Self::TitleAsync, switches::TITLE_ASYNC),
+        (Self::QueueFence, switches::QUEUE_FENCE),
+        (Self::EncodeLetGo, switches::ENCODE_LET_GO),
+        (Self::HeldArrive, switches::HELD_ARRIVE),
+        (Self::CheckEarly, switches::CHECK_EARLY),
+        (Self::LightLayers, switches::LIGHT_LAYERS),
+        (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
+        (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
     ];
 
     /// The switch whose full name is `name`.
@@ -269,6 +285,8 @@ impl Schedule {
                 Switch::TwinBits => registered.value() != "0",
                 // The title's own walks are made before it starts.
                 Switch::RayQueries => super::shaders::walks_in_turn(),
+                // 1 is the title's own, and only a run started with 0 has looked for its byte.
+                Switch::TitleAsync => super::title_async::held(),
                 _ => true,
             };
             if !ready {
@@ -411,8 +429,12 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
+        baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
+        baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
+        baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
+        baremetal_metal::gfx::set_queue_fence(Switch::QueueFence.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         let held = |switch: Switch| switch.selected(overrides) == Some(false);
         structures::hold_refits(
@@ -575,6 +597,7 @@ mod tests {
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
+            "TITLE_ASYNC=1;60s",
             "SHADER_OPT=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",

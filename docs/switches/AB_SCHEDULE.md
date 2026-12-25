@@ -13,16 +13,17 @@ containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
-`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, `BAREMETAL_ENCODE_DRAWS`,
+`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`, `BAREMETAL_ENCODE_DRAWS`, `BAREMETAL_ENCODE_DISPATCHES`,
+`BAREMETAL_ENCODE_LET_GO`,
 `BAREMETAL_HIT_SKIP`, `BAREMETAL_BVH_SKIP`, `BAREMETAL_RAY_QUERIES`, `BAREMETAL_SHADER_OPT_B`,
 `BAREMETAL_SYNC_NAMED_THREADS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
-`BAREMETAL_SUBMIT_LEAD`,
-`BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`, `BAREMETAL_TYPED_ONCE`,
+`BAREMETAL_SUBMIT_LEAD`, `BAREMETAL_HELD_ARRIVE`,
+`BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`, `BAREMETAL_TYPED_ONCE`, `BAREMETAL_KEEP_TYPED_VIEWS`,
 `BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
-`BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
+`BAREMETAL_CHECK_EARLY`, `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`, `BAREMETAL_QUEUE_FENCE`, `BAREMETAL_LIGHT_LAYERS`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
-`BAREMETAL_CROWD_DENSITY`, and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
+`BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, and `BAREMETAL_TITLE_ASYNC`. Started helpers wait idle while off.
 `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
 default one.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
@@ -55,6 +56,11 @@ maps when it is made. A phase with `TWIN_BITS=0` searches the index over those m
 0.1 ms a frame in the benchmark) than in a run without the switch.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
+
+`BAREMETAL_TITLE_ASYNC` must be `0` at launch: in a schedule `1` is the title's own async compute and `0`
+none. The three or four frames on their way when a phase begins are still of the old kind; `title async compute`
+in the log marks the change, which costs one frame the overlap of the title's two threads. It comes only in
+play: a loading screen keeps the byte it began with.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are
