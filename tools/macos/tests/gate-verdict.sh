@@ -84,7 +84,7 @@ runner() {
   done
 }
 runner & rpid=$!
-trap 'kill $rpid 2>/dev/null; rm -rf "$dir"' EXIT
+trap 'kill $rpid 2>/dev/null || true; rm -rf "$dir"' EXIT
 gate() { PATH="$dir/bin:$PATH" GATE_WORKSPACE=$ws GATE_POLL=1 "$macos/gate.sh" "$@" > "$dir/out" 2>&1; }
 flow() { local rc=0; gate "${@:3}" || rc=$?; [ "$rc" = "$1" ] || fail "flow $2: exit $rc, wanted $1"; }
 last() { tail -1 "$ws/data/gate-ledger.tsv" | cut -f3; }

@@ -3063,10 +3063,15 @@ fn waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_
             _ => CANARY,
         })
         .collect();
+    runs_right_at_world_scale(w, 1, &want);
+}
+
+/// One group of four waves of `w` (`lds` units of LDS), then 4,096: each must have stored `want`.
+fn runs_right_at_world_scale(w: &[u32], lds: u32, want: &[u32]) {
     for groups in [1u32, 4_096] {
         let Some(mut t) = title() else { return };
         let f = Fixture::new(&t);
-        let cs = translate_io(w, 5, 1 << 15, 256, several_waves());
+        let cs = translate_io(w, 5, lds << 15, 256, several_waves());
         let Pipe::Compute(pso) = t.compute_pipe(&cs, "early exit") else { panic!("not made: {:?}", t.shaders) };
         let [c, d] = halves(VA_A + 0x4_0000);
         let mut l = NativeList::default();
@@ -3077,6 +3082,58 @@ fn waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
         assert_eq!(f.get(DST, 256), want, "{groups} groups");
     }
+}
+
+/// [`EARLY_EXIT_BEFORE_BARRIER`] with three passes of a counted loop behind its barrier, each adding
+/// the wave's lane 35 to every lane, then a second barrier, behind which each thread reads what
+/// thread 99 - t came to. `BAREMETAL_SHADER_OPT` bit 1073741824 puts it in the paired form; the
+/// values are the same without it.
+const EARLY_EXIT_BEFORE_TWO_BARRIERS: [u32; 32] = [
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7D88_00FF,
+    0x0000_0064, // v_cmp_gt_u32 vcc, 100, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    skip_execz(26), // waves 2 and 3: to the end
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+    0x4C06_00FF,
+    0x0000_0063, // v_sub_nc_u32 v3, 99, v0
+    0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+    0xD8D8_0000,
+    0x0200_0003, // ds_read_b32 v2, v3
+    S_WAITCNT_LGKM,
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xD760_0006,
+    0x0001_4702, // loop: v_readlane_b32 s6, v2, 35
+    0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+    0x8007_8107, // s_add_u32 s7, s7, 1
+    0xBF0A_8307, // s_cmp_lt_u32 s7, 3
+    0xBF85_FFFA, // s_cbranch_scc1 loop
+    0xD834_0200,
+    0x0000_0201, // ds_write_b32 v1, v2 offset:512
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+    0xD8D8_0200,
+    0x0200_0003, // ds_read_b32 v2, v3 offset:512
+    S_WAITCNT_LGKM,
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    S_ENDPGM,
+];
+
+#[test]
+fn waves_that_end_before_two_barriers_and_a_loop_leave_the_others_at_them_at_world_scale() {
+    // Before the second barrier thread t has 99 - t, and in wave 0 its lane 35's 64, 128 and 256 more.
+    let want: Vec<u32> = (0..256u32)
+        .map(|t| match t {
+            0..36 => t,
+            36..100 => t + 448,
+            _ => CANARY,
+        })
+        .collect();
+    runs_right_at_world_scale(&EARLY_EXIT_BEFORE_TWO_BARRIERS, 2, &want);
 }
 
 /// The paired form by group count (a measurement): groups of four console waves, more and more of
@@ -5037,5 +5094,209 @@ fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal(
             .map(|l| data + if l < limit { 10 } else { 0 } + scc_bonus + 5 + 9)
             .collect();
         assert_eq!(got, want, "data={data} limit={limit}");
+    }
+}
+
+/// Code only some lanes need, jumped over by each lane alone (`Options::lone_skips`, #745), gives
+/// what asking both halves of the wave first gives, for cut-offs that leave a half, a wave or
+/// nothing on; the wave's halves meet again at a count in the same pass of a loop.
+#[test]
+fn lanes_that_skip_code_alone_meet_their_wave_again() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_that_skip_code_alone_meet_their_wave_again") { return; }
+    let w = [
+        0xBE89_03FFu32, 77, // s_mov_b32 s9, 77
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0xBE8E_0382, // s_mov_b32 s14, 2
+        0x7D88_00BC, // loop: v_cmp_gt_u32 vcc, 60, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(2),
+        0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0x7D88_0004, // v_cmp_gt_u32 vcc, s4, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(1),
+        0x4A04_0500, // v_add_nc_u32 v2, v0, v2
+        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+        0x7D88_049E, // v_cmp_gt_u32 vcc, 30, v2
+        0xBE8F_106A, // s_bcnt1_i32_b64 s15, vcc
+        0x4A04_040F, // v_add_nc_u32 v2, s15, v2
+        0x808E_810E, // s_sub_u32 s14, s14, 1
+        0xBF07_800E, // s_cmp_lg_u32 s14, 0
+        0xBF85_FFEF, // s_cbranch_scc1 loop
+        0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let made = |lone_skips| {
+        let options = baremetal_shader::emit::Options { lone_skips, ..fast_path() };
+        translate_wave(&w, 5, 0, 128, true, options)
+    };
+    let (shared, lone) = (made(false), made(true));
+    assert_ne!(shared.dxil, lone.dxil);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for cut in [0u32, 1, 20, 32, 50, 64, 100, 128] {
+        let mut want = vec![5u32; 128];
+        for _ in 0..2 {
+            for (lane, x) in want.iter_mut().enumerate().take(cut as usize) {
+                *x += lane as u32;
+            }
+            for wave in want.chunks_mut(64) {
+                let few = wave.iter().filter(|&&x| x < 30).count() as u32;
+                wave.iter_mut().for_each(|x| *x += few);
+            }
+        }
+        for (lane, x) in want.iter_mut().enumerate() {
+            *x += if lane < 64 { 40 } else { 77 };
+        }
+        for (name, cs) in [("shared", &shared), ("lone", &lone)] {
+            dispatch(&mut t, cs, &[0, 0, c, d, cut], false);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            assert_eq!(f.get(DST, 128), want, "{name}, lanes below {cut}");
+        }
+    }
+}
+
+/// The same without a loop, so in the flattened form of a group of two waves: a row of skips, each
+/// with a skip and a store of its own inside. A lane runs what follows a skip whether it took it or
+/// not (the guard of such a join is the one of the block before the skip).
+#[test]
+fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows") { return; }
+    const INNER: [u32; 8] = [1, 20, 32, 33, 50, 60, 64, 7];
+    let mut w = vec![
+        0xBE89_03FF, 77, // s_mov_b32 s9, 77
+        V_LSHLREV_V1_2_V0,
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0x7D88_00BC, // v_cmp_gt_u32 vcc, 60, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(2),
+        0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+    ];
+    for k in INNER {
+        w.extend([
+            0x7D88_0004, // v_cmp_gt_u32 vcc, s4, v0
+            0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+            skip_execz(8),
+            0x4A04_0483, // v_add_nc_u32 v2, 3, v2
+            0x7D88_0080 + k, // v_cmp_gt_u32 vcc, k, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            skip_execz(3),
+            0x4A04_0500, // v_add_nc_u32 v2, v0, v2
+            0xDC70_8200, 0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:512
+            0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
+            0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+        ]);
+    }
+    w.push(0x4A04_0409); // v_add_nc_u32 v2, s9, v2
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    let made = |lone_skips| {
+        let options = baremetal_shader::emit::Options { lone_skips, ..fast_path() };
+        translate_wave(&w, 5, 0, 128, true, options)
+    };
+    let (shared, lone) = (made(false), made(true));
+    assert_ne!(shared.dxil, lone.dxil);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for cut in [0u32, 1, 20, 32, 50, 64, 100, 128] {
+        let mut want = vec![0u32; 256];
+        for lane in 0..128 {
+            let mut x = 5;
+            for k in INNER.into_iter().filter(|_| lane < cut) {
+                x += 3;
+                if lane < k {
+                    x += lane;
+                    want[128 + lane as usize] = x;
+                }
+            }
+            want[lane as usize] = x + if lane < 64 { 40 } else { 77 };
+        }
+        for (name, cs) in [("shared", &shared), ("lone", &lone)] {
+            f.put(DST, &[0; 256]);
+            dispatch(&mut t, cs, &[0, 0, c, d, cut], false);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            assert_eq!(f.get(DST, 256), want, "{name}, lanes below {cut}");
+        }
+    }
+}
+
+/// The programs `lower/walk.rs` in `baremetal_shader` is tested with on the CPU (#745), in groups of more
+/// than one console wave, each in a loop too where it can be, and stored by lane: name, threads, passes,
+/// and its code in step and with lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432). Those
+/// this bit refuses come in a group of one console wave, which votes on more branches (131072). The
+/// smallest come first. The first bit leaves two lanes a thread alone, which these programs run as in one
+/// wave (`emit/lockstep.rs`), and in more by default (`paired_waves`, switched off here).
+fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [baremetal_shader::emit::HostShader; 2])> {
+    #[allow(dead_code)] // the programs that load through a table or are refused are for the CPU
+    mod cases {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
+    }
+    let own = cases::CASES.iter().map(|c| (c, c.body.to_vec(), 33554432));
+    let across = |c: &'static cases::Case| (c, [c.body, cases::THEN_ACROSS].concat());
+    // (none here has the table that a scalar load of theirs reads)
+    let refused = cases::REFUSED.iter().filter(|c| c.name != "its own place");
+    let voted = refused.map(|c| (c, c.body.to_vec())).chain(cases::REFUSED_BEFORE.iter().map(across));
+    let mut programs = Vec::new();
+    for (case, body, bits) in own.chain(voted.map(|(c, body)| (c, body, 33554432 + 131072))) {
+        let once = cases::with_lanes(&body, 0x7D88_0004); // v_cmp_gt_u32 vcc, s4, v0
+        let looped = case.looped.then(|| cases::twice(&once));
+        for (n, body) in [Some(once), looped].into_iter().flatten().enumerate() {
+            let mut words = body;
+            words.extend([0xBF80_0000, V_LSHLREV_V1_2_V0]); // s_nop 0
+            words.extend(GLOBAL_STORE_V2_AT_V1);
+            words.push(S_ENDPGM);
+            let sizes = case.sizes.iter().filter(|&&t| (t > 64) == (bits == 33554432));
+            programs.extend(sizes.map(|&threads| (threads, n + 1, words.clone(), case.name, bits)));
+        }
+    }
+    programs.sort_by_key(|(threads, passes, words, ..)| (*passes, *threads, words.len()));
+    let forms = |(threads, passes, words, name, bits): (u32, usize, Vec<u32>, &'static str, u32)| {
+        // (a group of one wave takes these forms only without the title's memory beside its own)
+        let lds = if threads > 64 { 2 << 15 } else { 0 };
+        let [step, own] = [0, bits].map(|shader_opt| {
+            let options = baremetal_shader::emit::Options { shader_opt, paired_waves: false, ..shaders::options() };
+            translate_io(&words, 5, lds, threads, options)
+        });
+        (name, threads, passes, [step, own])
+    };
+    programs.into_iter().map(forms).collect()
+}
+
+/// Without a GPU too: the next test compares two forms.
+#[test]
+fn programs_for_lanes_on_their_own_branches_take_that_form() {
+    if super::ran_without_shader_opt("split_wave_tests::programs_for_lanes_on_their_own_branches_take_that_form") { return; }
+    let mut same = programs_of_lanes_on_their_own_branches();
+    same.retain(|(.., [step, own])| step.dxil == own.dxil);
+    let same: Vec<_> = same.into_iter().map(|(name, threads, passes, _)| (name, threads, passes)).collect();
+    assert_eq!(same, []);
+}
+
+/// Lanes on their own branches store what they store in step, one group a dispatch, with the lanes
+/// below `s4` in their `if`. Each program is named before it starts, so that one that hangs is known.
+#[test]
+fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_on_their_own_branches_store_what_they_stored_in_step") { return; }
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for (name, threads, passes, [step, own]) in programs_of_lanes_on_their_own_branches() {
+        for lanes in [0u32, 1, 20, 32, 50, 64, 100, 256] {
+            let program = format!("{name}, {threads} threads, lanes below {lanes}, passes {passes}");
+            let [a, b] = [(&step, "in step"), (&own, "on their own branches")].map(|(cs, form)| {
+                eprintln!("{program}, {form}");
+                f.put(DST, &[CANARY; 256]);
+                dispatch(&mut t, cs, &[0, 0, c, d, lanes], false);
+                assert_eq!(t.shaders.refusals(), 0, "{program}: {:?}", t.shaders.refused);
+                f.get(DST, 256)
+            });
+            assert_eq!(b, a, "{program}");
+        }
     }
 }

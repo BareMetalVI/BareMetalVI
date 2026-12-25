@@ -30,6 +30,8 @@ pub mod native;
 pub mod prepare;
 pub mod resolve;
 pub mod resolution;
+pub mod title_async;
+pub mod world_detail;
 
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{

@@ -35,13 +35,15 @@ pub(super) struct Capture {
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
-    render_barriers: RefCell<Vec<bool>>,
+    render_barriers: RefCell<Vec<BarrierBefore>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
     pub(super) buffer_writes: RefCell<Vec<(usize, usize, usize, u32)>>,
     // When set, `submit_passes` fails with it: (whether the command buffer committed, the pass
     // indices dropped from it).
     pub(super) refuse: std::cell::RefCell<Option<(bool, Vec<usize>)>>,
+    // The last submission's, which counts as being read until it is taken out.
+    reader: RefCell<Option<std::sync::Arc<()>>>,
 }
 
 pub(super) enum CapturedDescriptor {
@@ -51,6 +53,10 @@ pub(super) enum CapturedDescriptor {
 
 impl super::host::DescriptorBackend for Capture {
     type Descriptor = CapturedDescriptor;
+    type HeapWriter<'a> = super::host::DirectHeapWriter<'a, Self>;
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+        super::host::DirectHeapWriter::new(self, heap)
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         if let Some(t) = heap.borrow()[index] { return CapturedDescriptor::Texture(t); }
         let writes = self.buffer_writes.borrow();
@@ -85,7 +91,7 @@ impl GraphicsBackend for Capture {
                 }
                 Pass::Render(render) => {
                     self.render_barriers.borrow_mut().push(render.barrier_before);
-                    for draw in &render.draws {
+                    for draw in render.draws {
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
                                 .iter()
@@ -98,6 +104,16 @@ impl GraphicsBackend for Capture {
             }
         }
         Ok(())
+    }
+
+    unsafe fn submit_passes_kept(
+        &self,
+        queue: &(),
+        work: &PassSubmission<'_, Self>,
+        reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
+        *self.reader.borrow_mut() = reader.cloned();
+        self.submit_passes(queue, work)
     }
 
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
@@ -177,6 +193,12 @@ impl ResourceBackend for Capture {
     fn create_texture(&self, desc: &TextureDesc) -> Result<TextureDesc, String> {
         Ok(*desc)
     }
+    fn texture_id(&self, t: &TextureDesc) -> Option<usize> {
+        Some(std::ptr::from_ref(t) as usize)
+    }
+    fn clearable_attachment(&self, target: &TextureDesc, attachments: &[&TextureDesc]) -> Option<usize> {
+        attachments.iter().position(|t| std::ptr::eq(*t, target))
+    }
     fn create_texture_view(&self, tex: &TextureDesc, view: &ViewDesc) -> Result<TextureDesc, String> {
         self.views.borrow_mut().push(*view);
         Ok(TextureDesc {
@@ -230,6 +252,23 @@ fn a_submission_that_never_committed_pays_its_value_writes_on_the_cpu() {
     assert!(err.is_err(), "the backend refused the submission");
     assert_eq!(&mem[0x100..0x108], &[0xAB; 8], "the lost submission's first fill was not paid");
     assert_eq!(&mem[0x200..0x204], &[0x5A; 4], "the lost submission's second fill was not paid");
+}
+
+/// The backend can refuse a pass whose gates the encode thread has yet to make
+/// (`BAREMETAL_ENCODE_DISPATCHES`).
+#[test]
+fn a_refused_submission_is_held_while_it_is_read() {
+    let host = NativeHost::new(Capture::default());
+    *host.backend.refuse.borrow_mut() = Some((true, vec![0]));
+    let list = Rc::new(NativeList::default());
+    let owned = std::slice::from_ref(&list);
+    host.execute_held(&(), &[&*list], Some(owned), &[], &[]).unwrap_err();
+    let reader = host.backend.reader.take();
+    assert!(reader.is_some());
+    assert_eq!((host.held(), Rc::strong_count(&list)), (1, 2), "let go of too early");
+    drop(reader);
+    host.execute(&(), &[&NativeList::default()], &[], &[]).unwrap_err();
+    assert_eq!((host.held(), Rc::strong_count(&list)), (0, 1), "still held");
 }
 
 #[test]
@@ -352,7 +391,7 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
 #[test]
 fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect() {
     use super::list::ComputePso;
-    use BarrierBefore::{None as NoBarrier, Required, Title};
+    use BarrierBefore::{Arguments, None as NoBarrier, Plain, Required, Title};
     let host = NativeHost::new(Capture::default());
     let mem = vec![0u8; 0x4000].into_boxed_slice();
     let alias = aliased_pool(&host, &mem);
@@ -395,7 +434,62 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),
-        vec![true],
+        vec![Title],
         "barrier before a dropped draw carries onto the next kept render pass"
     );
+
+    // One between two draws of a pass orders nothing there, but may make an indirect argument.
+    for (inside, told) in [(Plain, NoBarrier), (Title, Arguments)] {
+        let host = NativeHost::new(Capture::default());
+        let mut list = NativeList::default();
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.barrier_of(inside);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        host.execute(&(), &[&list], &[], &[]).unwrap();
+        assert_eq!(*host.backend.render_barriers.borrow(), vec![told]);
+    }
+}
+
+/// A clear that the next pass does has no pass to tell its barrier: what comes next tells it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_barrier_in_front_of_a_folded_clear_is_told_by_what_comes_next() {
+    use super::command_verify::PrepMode;
+    use super::host::fold_clears::FORCED;
+    use super::list::{Binding, ComputePso, StageHeapAccess};
+    use BarrierBefore::{None as NoBarrier, Plain, TitleBuffers};
+    // Programs that read no texture.
+    let heap_access = StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() };
+    let binding = || Binding { heap_access: heap_access.clone(), ..Binding::default() };
+    let [first, second] = [0; 2].map(|_| Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1)));
+    let pso = Rc::new(ComputePso { pso: (), threads: [64, 1, 1], binding: Some(binding()) });
+    let told = |mode, compute: bool| {
+        let host = NativeHost::new(Capture::default());
+        let mut list = NativeList::default();
+        list.barrier_of(TitleBuffers);
+        list.clear_render_target(&first, [0.0; 4]);
+        list.clear_render_target(&second, [0.0; 4]);
+        list.barrier_of(Plain);
+        if compute {
+            list.set_compute_pipeline(&pso);
+            list.dispatch(1, 1, 1).unwrap();
+        }
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(binding())));
+        list.set_render_targets(&[first.clone(), second.clone()], None);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        FORCED.set(Some(mode));
+        host.execute(&(), &[&list], &[], &[]).unwrap();
+        FORCED.set(None);
+        (host.backend.compute_barriers.take(), host.backend.render_barriers.take())
+    };
+    let both = Plain.and(TitleBuffers);
+    assert!(both.makes_arguments());
+    for mode in [PrepMode::Off, PrepMode::Verify] {
+        assert_eq!(told(mode, false), (vec![], vec![TitleBuffers, NoBarrier, Plain]));
+    }
+    assert_eq!(told(PrepMode::On, false), (vec![], vec![both]));
+    assert_eq!(told(PrepMode::On, true), (vec![vec![both]], vec![NoBarrier]));
 }

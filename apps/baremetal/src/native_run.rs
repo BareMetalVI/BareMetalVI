@@ -415,6 +415,14 @@ pub fn run(
     // The image lives as long as the process: title threads outlive `run`.
     let image: &'static NativeImage = Box::leak(Box::new(image));
     connect_gpu();
+    // SAFETY: the image stays mapped, and the code compared names numbers in its writable data.
+    unsafe {
+        let scales = baremetal_loader::world_detail::asked(image.base(), image.info().size_of_image as usize);
+        baremetal_gpu::native::title_scales::hold(&scales);
+        if let Some(places) = baremetal_loader::title_async::asked(image.base(), image.info().size_of_image as usize) {
+            baremetal_gpu::native::title_async::hold(places);
+        }
+    }
     // The title's graphics go to a layer: the window's, or one with no window.
     let layer = baremetal_gpu::native::create_layer(crate::window::WIDTH, crate::window::HEIGHT)
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;

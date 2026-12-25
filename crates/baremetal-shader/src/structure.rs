@@ -286,6 +286,15 @@ impl Bools {
         self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
     }
 
+    /// Like [`Self::meet`], out of a `budget` of splits that many searches share: yes once it is spent.
+    pub fn meet_within(&self, all: &[(Bool, bool)], budget: &mut usize) -> bool {
+        let most = (*budget).min(MAX_MEET);
+        let mut left = most;
+        let met = self.meet_in(all.to_vec(), &mut left, &mut HashSet::new());
+        *budget -= most - left;
+        met
+    }
+
     /// `refuted`: conditions no lane meets, so a split reaching them again
     /// stops at once (diagrams sharing most atoms reach the same ones often).
     fn meet_in(
@@ -804,6 +813,9 @@ pub struct Structured {
     /// Lockstep in the paired form (`emit/lockstep.rs`): each host thread runs two console
     /// lanes, so a console wave of 64 is one host wave of 32. Set by the lockstep retry.
     pub paired: bool,
+    /// `paired` only by the proof of `BAREMETAL_SHADER_OPT` bit 1073741824 (`lockstep.rs`,
+    /// `on_every_way`).
+    pub every_way: bool,
     /// Per host-wide branch, the original lane predicate and whether the vote is any or all.
     pub(crate) host_branches: Map<usize, (Bool, bool)>,
 }
@@ -1400,7 +1412,8 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let mut w = self.branch(last);
+                let voted = self.host_branches.get(&b).copied();
+                let mut w = self.branch(last, voted.is_some());
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if self.discard_def(last).is_some_and(|d| self.kills.contains(&d)) {
@@ -1410,7 +1423,7 @@ impl<'a> Lanes<'a> {
                         w = Bool::TRUE;
                     }
                 }
-                if let Some(&any) = self.host_branches.get(&b) {
+                if let Some(any) = voted {
                     self.host_conditions.insert(b, (w, any));
                     w = self.b.atom(Atom::HostBranch(b), self.index[b]);
                 }
@@ -1606,6 +1619,7 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
             paired: false,
+            every_way: false,
             host_branches: self.host_conditions,
         })
     }
@@ -3242,8 +3256,9 @@ impl<'a> Lanes<'a> {
         false
     }
 
-    /// The per-lane condition under which a block's closing branch is taken.
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    /// The per-lane condition under which a block's closing branch is taken; what the lane adds to it
+    /// where the host's lanes vote on it (`voted`): VCCZ is of the lanes outside EXEC too.
+    fn branch(&mut self, inst: &Inst, voted: bool) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => {
@@ -3265,7 +3280,7 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
+                let any = if voted { vcc } else { self.b.and(vcc, exec) };
                 if n.ends_with("nz") {
                     any
                 } else {

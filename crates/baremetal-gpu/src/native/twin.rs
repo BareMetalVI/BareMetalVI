@@ -138,6 +138,89 @@ impl<B: GraphicsBackend> Twin<B> {
     }
 }
 
+/// Per-heap cached sorted twin slot index, rebuilt incrementally only when a heap's twin
+/// descriptor tables (`depth_srvs` / `twin_srvs` / `twin_uavs`) or `NativeHost::twins` change.
+#[derive(Default)]
+pub(crate) struct CachedTwinIndex {
+    pub(crate) valid: bool,
+    depth_ver: u64,
+    srv_ver: u64,
+    uav_ver: u64,
+    host_twins_ver: u64,
+    pub(crate) min_slot: usize,
+    pub(crate) max_slot: usize,
+    pub(crate) depth_srvs: Vec<(usize, usize)>,
+    pub(crate) twin_srvs: Vec<(usize, usize)>,
+    pub(crate) twin_uavs: Vec<(usize, usize)>,
+}
+
+impl CachedTwinIndex {
+    #[inline]
+    pub(crate) fn is_current(
+        &self,
+        depth_ver: u64,
+        srv_ver: u64,
+        uav_ver: u64,
+        host_twins_ver: u64,
+    ) -> bool {
+        self.valid
+            && self.depth_ver == depth_ver
+            && self.srv_ver == srv_ver
+            && self.uav_ver == uav_ver
+            && self.host_twins_ver == host_twins_ver
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        depth: &super::entries::Entries<usize>,
+        srv: &super::entries::Entries<usize>,
+        uav: &super::entries::Entries<usize>,
+        host_twins_ver: u64,
+        has_twin: impl Fn(&usize) -> bool,
+    ) -> (bool, usize, usize) {
+        let depth_ver = depth.version();
+        let srv_ver = srv.version();
+        let uav_ver = uav.version();
+        let twins_changed = !self.valid || self.host_twins_ver != host_twins_ver;
+        let rebuild = |entries: &super::entries::Entries<usize>, out: &mut Vec<(usize, usize)>| {
+            out.clear();
+            if entries.is_empty() {
+                return;
+            }
+            entries.for_each(|i, key| {
+                if has_twin(key) {
+                    out.push((i, *key));
+                }
+            });
+        };
+        if twins_changed || self.depth_ver != depth_ver {
+            rebuild(depth, &mut self.depth_srvs);
+            self.depth_ver = depth_ver;
+        }
+        if twins_changed || self.srv_ver != srv_ver {
+            rebuild(srv, &mut self.twin_srvs);
+            self.srv_ver = srv_ver;
+        }
+        if twins_changed || self.uav_ver != uav_ver {
+            rebuild(uav, &mut self.twin_uavs);
+            self.uav_ver = uav_ver;
+        }
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        for v in [&self.depth_srvs, &self.twin_srvs, &self.twin_uavs] {
+            if let (Some(&(first, _)), Some(&(last, _))) = (v.first(), v.last()) {
+                lo = lo.min(first);
+                hi = hi.max(last + 1);
+            }
+        }
+        self.min_slot = lo;
+        self.max_slot = hi;
+        self.host_twins_ver = host_twins_ver;
+        self.valid = true;
+        (lo != usize::MAX, lo, hi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +282,40 @@ mod tests {
         assert_eq!(plane_formats(Format::D32Float).unwrap(), &[(Format::R32Float, 4)]);
         assert_eq!(plane_formats(Format::D16Unorm).unwrap(), &[(Format::R16Unorm, 2)]);
         assert!(plane_formats(Format::R32Float).is_none());
+    }
+
+    #[test]
+    fn cached_twin_index_reuses_versions_and_tracks_bounds() {
+        let mut depth = super::super::entries::Entries::new(128, false);
+        let mut srv = super::super::entries::Entries::new(128, false);
+        let uav = super::super::entries::Entries::new(128, false);
+        depth.insert(10, 1);
+        depth.insert(20, 2); // key 2 has no twin
+        srv.insert(50, 1);
+
+        let mut idx = CachedTwinIndex::default();
+        assert!(!idx.is_current(depth.version(), srv.version(), uav.version(), 1));
+        let (any, lo, hi) = idx.refresh(&depth, &srv, &uav, 1, |&k| k == 1);
+        assert!(any);
+        assert_eq!((lo, hi), (10, 51));
+        assert_eq!(idx.depth_srvs, vec![(10, 1)]);
+        assert_eq!(idx.twin_srvs, vec![(50, 1)]);
+        assert!(idx.twin_uavs.is_empty());
+        assert!(idx.is_current(depth.version(), srv.version(), uav.version(), 1));
+
+        // Bumping host_twins_ver invalidates and picks up newly-twinned key 2.
+        assert!(!idx.is_current(depth.version(), srv.version(), uav.version(), 2));
+        let (any2, lo2, hi2) = idx.refresh(&depth, &srv, &uav, 2, |&k| k == 1 || k == 2);
+        assert!(any2);
+        assert_eq!((lo2, hi2), (10, 51));
+        assert_eq!(idx.depth_srvs, vec![(10, 1), (20, 2)]);
+
+        // Removing all live entries marks index empty.
+        depth.remove(&10);
+        depth.remove(&20);
+        srv.remove(&50);
+        let (any3, lo3, hi3) = idx.refresh(&depth, &srv, &uav, 2, |&k| k == 1 || k == 2);
+        assert!(!any3);
+        assert_eq!((lo3, hi3), (usize::MAX, 0));
     }
 }

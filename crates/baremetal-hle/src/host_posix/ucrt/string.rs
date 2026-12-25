@@ -23,6 +23,8 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
     #[cfg(target_os = "macos")]
     baremetal_gpu::native::note_texture_copy(dst as usize, n);
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::told_slots::copied(dst as u64, n);
     dst
 }
 
@@ -34,6 +36,8 @@ pub extern "system" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u
     unsafe { std::ptr::copy(src, dst, n) };
     #[cfg(target_os = "macos")]
     baremetal_gpu::native::note_texture_copy(dst as usize, n);
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::told_slots::copied(dst as u64, n);
     dst
 }
 

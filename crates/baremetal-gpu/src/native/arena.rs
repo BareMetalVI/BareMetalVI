@@ -10,8 +10,8 @@ use std::mem::{ManuallyDrop, align_of, size_of};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use baremetal_backend::backend::{BarrierBefore, Dispatch, HeapRange, RootArgs};
-use baremetal_backend::resources::{BlitOp, ColorTarget, Draw, GraphicsBackend, Pass};
+use baremetal_backend::backend::{BarrierBefore, HeapRange, RootArgs};
+use baremetal_backend::resources::{BlitOp, ColorTarget, GraphicsBackend, Pass};
 
 use super::{Group, Prep, PrepSlot};
 
@@ -56,7 +56,8 @@ impl ReusableVec {
         self.elem_align = 0;
     }
 
-    pub(super) fn capacity(&self) -> usize {
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
         self.cap
     }
 
@@ -116,15 +117,16 @@ impl Drop for ReusableVec {
     }
 }
 
-/// Snapshot of slab and pool capacities before a submission, used to detect any steady-state growth.
-pub(super) struct ArenaCaps {
+/// Slab and pool capacities, which steady-state submissions must leave as they are.
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::native) struct ArenaCaps {
     prep_bufs: usize,
     prep_vertex: usize,
     prep_blit: usize,
     preps: usize,
-    prep_roots: usize,
-    prep_ps_roots: usize,
-    prep_uses: usize,
+    root_bytes: usize,
+    root_spans: usize,
     slots: usize,
     heap_ranges: usize,
     cut: usize,
@@ -135,34 +137,28 @@ pub(super) struct ArenaCaps {
     cmds: usize,
     dropped: usize,
     buffers: usize,
+    draws: usize,
+    streams: usize,
     dispatches: usize,
+    root_views: usize,
+    root_view_spans: usize,
     passes: usize,
     gpu_waits: usize,
     root_pool_cap: usize,
-    root_views_pool_cap: usize,
-    buf_ref_pool_cap: usize,
-    vertex_ref_pool_cap: usize,
-    draw_vec_pool_cap: usize,
     color_vec_pool_cap: usize,
     blit_vec_pool_cap: usize,
 }
 
-/// Reusable lifetime-scoped slabs and sub-vector pools for `Pass`/`Dispatch`/`Draw` building.
+/// Reusable lifetime-scoped slabs and sub-vector pools for `Pass` building.
 /// Separated from [`PrepArena`] so Rust permits simultaneous `&PrepArena` and `&mut PassSlabs`
 /// borrows during pass construction.
 #[derive(Default)]
 pub(super) struct PassSlabs {
     pub(super) cmds: ReusableVec,
     pub(super) dropped: ReusableVec,
-    pub(super) buffers: ReusableVec,
-    pub(super) dispatches: ReusableVec,
     pub(super) passes: ReusableVec,
     pub(super) gpu_waits: ReusableVec,
     root_pool: Vec<RootArgs>,
-    root_views_pool: Vec<Vec<(usize, bool)>>,
-    buf_ref_pool: Vec<ReusableVec>,
-    vertex_ref_pool: Vec<ReusableVec>,
-    draw_vec_pool: Vec<ReusableVec>,
     color_vec_pool: Vec<ReusableVec>,
     blit_vec_pool: Vec<ReusableVec>,
 }
@@ -183,78 +179,6 @@ impl PassSlabs {
         r.0.clear();
         if r.0.capacity() > 0 && self.root_pool.len() < MAX_POOL_VECS {
             self.root_pool.push(r);
-        }
-    }
-
-    pub(super) fn take_root_views(&mut self) -> Vec<(usize, bool)> {
-        if let Some(mut v) = self.root_views_pool.pop() {
-            v.clear();
-            v
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn recycle_root_views(&mut self, mut v: Vec<(usize, bool)>) {
-        v.clear();
-        if v.capacity() > 0 && self.root_views_pool.len() < MAX_POOL_VECS {
-            self.root_views_pool.push(v);
-        }
-    }
-
-    pub(super) fn take_buf_refs<'a, B: GraphicsBackend>(&mut self) -> Vec<&'a B::Buffer> {
-        if let Some(mut slot) = self.buf_ref_pool.pop() {
-            slot.take_as()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn recycle_buf_refs<B: GraphicsBackend>(&mut self, v: Vec<&B::Buffer>) {
-        if v.capacity() > 0 && self.buf_ref_pool.len() < MAX_POOL_VECS {
-            let mut slot = ReusableVec::default();
-            slot.put_from(v);
-            self.buf_ref_pool.push(slot);
-        }
-    }
-
-    pub(super) fn take_vertex_refs<'a, B: GraphicsBackend>(
-        &mut self,
-    ) -> Vec<(usize, &'a B::Buffer, *const u8)> {
-        if let Some(mut slot) = self.vertex_ref_pool.pop() {
-            slot.take_as()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn recycle_vertex_refs<B: GraphicsBackend>(
-        &mut self,
-        v: Vec<(usize, &B::Buffer, *const u8)>,
-    ) {
-        if v.capacity() > 0 && self.vertex_ref_pool.len() < MAX_POOL_VECS {
-            let mut slot = ReusableVec::default();
-            slot.put_from(v);
-            self.vertex_ref_pool.push(slot);
-        }
-    }
-
-    pub(super) fn take_draws<'a, B: GraphicsBackend>(&mut self) -> Vec<Draw<'a, B>> {
-        if let Some(mut slot) = self.draw_vec_pool.pop() {
-            slot.take_as()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn recycle_draws<B: GraphicsBackend>(&mut self, mut v: Vec<Draw<'_, B>>) {
-        for draw in v.drain(..) {
-            self.recycle_draw(draw);
-        }
-        if v.capacity() > 0 && self.draw_vec_pool.len() < MAX_POOL_VECS {
-            let mut slot = ReusableVec::default();
-            slot.put_from(v);
-            self.draw_vec_pool.push(slot);
         }
     }
 
@@ -290,38 +214,17 @@ impl PassSlabs {
         }
     }
 
-    pub(super) fn recycle_draw<B: GraphicsBackend>(&mut self, draw: Draw<'_, B>) {
-        self.recycle_root(draw.root);
-        if let Some(frag) = draw.fragment_root {
-            self.recycle_root(frag);
-        }
-        if let Some(obj) = draw.object_root {
-            self.recycle_root(obj);
-        }
-        self.recycle_buf_refs::<B>(draw.resources);
-        self.recycle_vertex_refs::<B>(draw.vertex_buffers);
-    }
-
-    pub(super) fn recycle_dispatch<B: GraphicsBackend>(&mut self, dispatch: Dispatch<'_, B>) {
-        self.recycle_root(dispatch.root);
-        self.recycle_buf_refs::<B>(dispatch.resources);
-        if let Some(views) = dispatch.root_heap_views {
-            self.recycle_root_views(views);
-        }
-    }
-
     pub(super) fn recycle_pass<B: GraphicsBackend>(&mut self, pass: Pass<'_, B>) {
         match pass {
             Pass::Render(render) => {
                 self.recycle_colors::<B>(render.color);
-                self.recycle_draws::<B>(render.draws);
             }
             Pass::Blit(ops) => {
                 self.recycle_blits::<B>(ops);
             }
             Pass::Compute(_) | Pass::ClearColorRects { .. } => {}
             #[cfg(target_os = "macos")]
-            Pass::Ambient(_) | Pass::Upscale(_) => {}
+            Pass::Ambient(_) | Pass::Upscale(_) | Pass::Structures(_) => {}
         }
     }
 
@@ -331,16 +234,6 @@ impl PassSlabs {
         }
         self.passes.put_from(passes);
     }
-
-    pub(super) fn recycle_dispatches<B: GraphicsBackend>(
-        &mut self,
-        mut dispatches: Vec<Dispatch<'_, B>>,
-    ) {
-        for dispatch in dispatches.drain(..) {
-            self.recycle_dispatch(dispatch);
-        }
-        self.dispatches.put_from(dispatches);
-    }
 }
 
 /// Owned flat bump slabs for `NativeHost::prep` and `NativeHost::execute`.
@@ -349,9 +242,10 @@ pub(super) struct PrepArena<B: GraphicsBackend> {
     pub(super) prep_vertex: Vec<(usize, Rc<B::Buffer>, *const u8)>,
     pub(super) prep_blit: Vec<(Rc<B::Buffer>, *const u8)>,
     pub(super) preps: Vec<Prep<B>>,
-    pub(super) prep_roots: Vec<RootArgs>,
-    pub(super) prep_ps_roots: Vec<Option<RootArgs>>,
-    pub(super) prep_uses: Vec<u32>,
+    /// The argument blocks of `preps`, one behind the other.
+    pub(super) root_bytes: Vec<u8>,
+    /// By prep: where its block starts and ends, and where the pixel stage's own, which follows, ends.
+    pub(super) root_spans: Vec<(usize, usize, Option<usize>)>,
     pub(super) slots: Vec<PrepSlot<B>>,
     pub(super) heap_ranges: Vec<HeapRange>,
     pub(super) root_cbv_reads: Vec<(u64, u64)>,
@@ -360,6 +254,16 @@ pub(super) struct PrepArena<B: GraphicsBackend> {
     pub(super) groups: Vec<Group>,
     pub(super) copy_passes: Vec<(usize, usize)>,
     pub(super) compute_spans: Vec<(usize, usize)>,
+    /// The heap slots the dispatches' root views are bound at, and by command where a dispatch's own
+    /// are, if all are known. Only for the hazards between them.
+    pub(super) root_views: Vec<(usize, bool)>,
+    pub(super) root_view_spans: Vec<Option<(usize, usize)>>,
+    /// The submission's dispatches and draws, and the buffers and vertex streams they name: borrowed
+    /// from the slabs above and dropped without being read.
+    pub(super) dispatches: ReusableVec,
+    pub(super) draws: ReusableVec,
+    pub(super) buffers: ReusableVec,
+    pub(super) streams: ReusableVec,
 }
 
 impl<B: GraphicsBackend> Default for PrepArena<B> {
@@ -369,9 +273,8 @@ impl<B: GraphicsBackend> Default for PrepArena<B> {
             prep_vertex: Vec::new(),
             prep_blit: Vec::new(),
             preps: Vec::new(),
-            prep_roots: Vec::new(),
-            prep_ps_roots: Vec::new(),
-            prep_uses: Vec::new(),
+            root_bytes: Vec::new(),
+            root_spans: Vec::new(),
             slots: Vec::new(),
             heap_ranges: Vec::new(),
             root_cbv_reads: Vec::new(),
@@ -380,6 +283,12 @@ impl<B: GraphicsBackend> Default for PrepArena<B> {
             groups: Vec::new(),
             copy_passes: Vec::new(),
             compute_spans: Vec::new(),
+            root_views: Vec::new(),
+            root_view_spans: Vec::new(),
+            dispatches: ReusableVec::default(),
+            draws: ReusableVec::default(),
+            buffers: ReusableVec::default(),
+            streams: ReusableVec::default(),
         }
     }
 }
@@ -401,19 +310,31 @@ impl<B: GraphicsBackend> PrepArena<B> {
         self.root_cbv_reads.truncate(cbv_start);
     }
 
-    /// Resets every slab in O(1) while retaining high-water-mark heap capacity.
-    pub(super) fn clear(&mut self, pass: &mut PassSlabs) {
-        for r in self.prep_roots.drain(..) {
-            pass.recycle_root(r);
-        }
-        for r in self.prep_ps_roots.drain(..).flatten() {
-            pass.recycle_root(r);
-        }
+    /// Adds a finished preparation and returns its index. Its argument blocks are copied behind the
+    /// others, so that the next command is prepared in the same blocks, which are still in the cache.
+    pub(super) fn keep(&mut self, mut prep: Prep<B>, pass: &mut PassSlabs) -> usize {
+        let start = self.root_bytes.len();
+        self.root_bytes.extend_from_slice(&prep.root.0);
+        pass.recycle_root(std::mem::take(&mut prep.root));
+        let end = self.root_bytes.len();
+        let pixel_end = prep.ps_root.take().map(|root| {
+            self.root_bytes.extend_from_slice(&root.0);
+            pass.recycle_root(root);
+            self.root_bytes.len()
+        });
+        self.root_spans.push((start, end, pixel_end));
+        self.preps.push(prep);
+        self.preps.len() - 1
+    }
+
+    /// Resets every slab while retaining high-water-mark heap capacity.
+    pub(super) fn clear(&mut self) {
+        self.root_bytes.clear();
+        self.root_spans.clear();
         self.prep_bufs.clear();
         self.prep_vertex.clear();
         self.prep_blit.clear();
         self.preps.clear();
-        self.prep_uses.clear();
         self.slots.clear();
         self.heap_ranges.clear();
         self.root_cbv_reads.clear();
@@ -422,6 +343,8 @@ impl<B: GraphicsBackend> PrepArena<B> {
         self.groups.clear();
         self.copy_passes.clear();
         self.compute_spans.clear();
+        self.root_views.clear();
+        self.root_view_spans.clear();
     }
 }
 
@@ -429,8 +352,6 @@ impl<B: GraphicsBackend> PrepArena<B> {
 pub(super) struct SubmitArena<B: GraphicsBackend> {
     pub(super) prep: PrepArena<B>,
     pub(super) pass: PassSlabs,
-    /// Cumulative slab capacity growth + pool miss count (for steady-state zero-alloc tests).
-    slab_allocs: u64,
 }
 
 impl<B: GraphicsBackend> Default for SubmitArena<B> {
@@ -438,20 +359,16 @@ impl<B: GraphicsBackend> Default for SubmitArena<B> {
         Self {
             prep: PrepArena::default(),
             pass: PassSlabs::default(),
-            slab_allocs: 0,
         }
     }
 }
 
 impl<B: GraphicsBackend> SubmitArena<B> {
     pub(super) fn clear(&mut self) {
-        self.prep.clear(&mut self.pass);
+        self.prep.clear();
     }
 
-    pub(super) fn slab_allocs(&self) -> u64 {
-        self.slab_allocs
-    }
-
+    #[cfg(test)]
     pub(super) fn snapshot_caps(&self) -> ArenaCaps {
         let pool_cap = |p: &[ReusableVec]| p.iter().map(ReusableVec::capacity).sum();
         ArenaCaps {
@@ -459,9 +376,8 @@ impl<B: GraphicsBackend> SubmitArena<B> {
             prep_vertex: self.prep.prep_vertex.capacity(),
             prep_blit: self.prep.prep_blit.capacity(),
             preps: self.prep.preps.capacity(),
-            prep_roots: self.prep.prep_roots.capacity(),
-            prep_ps_roots: self.prep.prep_ps_roots.capacity(),
-            prep_uses: self.prep.prep_uses.capacity(),
+            root_bytes: self.prep.root_bytes.capacity(),
+            root_spans: self.prep.root_spans.capacity(),
             slots: self.prep.slots.capacity(),
             heap_ranges: self.prep.heap_ranges.capacity(),
             cut: self.prep.cut.capacity(),
@@ -471,59 +387,25 @@ impl<B: GraphicsBackend> SubmitArena<B> {
             compute_spans: self.prep.compute_spans.capacity(),
             cmds: self.pass.cmds.capacity(),
             dropped: self.pass.dropped.capacity(),
-            buffers: self.pass.buffers.capacity(),
-            dispatches: self.pass.dispatches.capacity(),
+            buffers: self.prep.buffers.capacity(),
+            draws: self.prep.draws.capacity(),
+            streams: self.prep.streams.capacity(),
+            dispatches: self.prep.dispatches.capacity(),
+            root_views: self.prep.root_views.capacity(),
+            root_view_spans: self.prep.root_view_spans.capacity(),
             passes: self.pass.passes.capacity(),
             gpu_waits: self.pass.gpu_waits.capacity(),
             root_pool_cap: self.pass.root_pool.iter().map(|r| r.0.capacity()).sum(),
-            root_views_pool_cap: self.pass.root_views_pool.iter().map(Vec::capacity).sum(),
-            buf_ref_pool_cap: pool_cap(&self.pass.buf_ref_pool),
-            vertex_ref_pool_cap: pool_cap(&self.pass.vertex_ref_pool),
-            draw_vec_pool_cap: pool_cap(&self.pass.draw_vec_pool),
             color_vec_pool_cap: pool_cap(&self.pass.color_vec_pool),
             blit_vec_pool_cap: pool_cap(&self.pass.blit_vec_pool),
         }
-    }
-
-    pub(super) fn record_growth(&mut self, before: &ArenaCaps) {
-        let grew = |now: usize, prev: usize| u64::from(now > prev);
-        let pool_cap = |p: &[ReusableVec]| p.iter().map(ReusableVec::capacity).sum();
-        let root_pool_cap: usize = self.pass.root_pool.iter().map(|r| r.0.capacity()).sum();
-        let root_views_pool_cap: usize = self.pass.root_views_pool.iter().map(Vec::capacity).sum();
-        self.slab_allocs += grew(self.prep.prep_bufs.capacity(), before.prep_bufs)
-            + grew(self.prep.prep_vertex.capacity(), before.prep_vertex)
-            + grew(self.prep.prep_blit.capacity(), before.prep_blit)
-            + grew(self.prep.preps.capacity(), before.preps)
-            + grew(self.prep.prep_roots.capacity(), before.prep_roots)
-            + grew(self.prep.prep_ps_roots.capacity(), before.prep_ps_roots)
-            + grew(self.prep.prep_uses.capacity(), before.prep_uses)
-            + grew(self.prep.slots.capacity(), before.slots)
-            + grew(self.prep.heap_ranges.capacity(), before.heap_ranges)
-            + grew(self.prep.cut.capacity(), before.cut)
-            + grew(self.prep.cmd_barriers.capacity(), before.cmd_barriers)
-            + grew(self.prep.groups.capacity(), before.groups)
-            + grew(self.prep.copy_passes.capacity(), before.copy_passes)
-            + grew(self.prep.compute_spans.capacity(), before.compute_spans)
-            + grew(self.pass.cmds.capacity(), before.cmds)
-            + grew(self.pass.dropped.capacity(), before.dropped)
-            + grew(self.pass.buffers.capacity(), before.buffers)
-            + grew(self.pass.dispatches.capacity(), before.dispatches)
-            + grew(self.pass.passes.capacity(), before.passes)
-            + grew(self.pass.gpu_waits.capacity(), before.gpu_waits)
-            + grew(root_pool_cap, before.root_pool_cap)
-            + grew(root_views_pool_cap, before.root_views_pool_cap)
-            + grew(pool_cap(&self.pass.buf_ref_pool), before.buf_ref_pool_cap)
-            + grew(pool_cap(&self.pass.vertex_ref_pool), before.vertex_ref_pool_cap)
-            + grew(pool_cap(&self.pass.draw_vec_pool), before.draw_vec_pool_cap)
-            + grew(pool_cap(&self.pass.color_vec_pool), before.color_vec_pool_cap)
-            + grew(pool_cap(&self.pass.blit_vec_pool), before.blit_vec_pool_cap);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::host::mirror_tests::Recording;
+    use crate::native::host::mirror_tests::{Recording, empty_prep};
 
     #[test]
     fn reusable_vec_preserves_allocation_across_lifetimes_and_drops_elements() {
@@ -561,17 +443,38 @@ mod tests {
     }
 
     #[test]
+    fn the_argument_blocks_of_a_submission_lie_one_behind_the_other() {
+        let mut arena = SubmitArena::<Recording>::default();
+        for (block, pixel) in [
+            (vec![1, 2], None),
+            (vec![], Some(vec![3])),
+            (vec![4], Some(vec![])),
+        ] {
+            let prep = Prep {
+                root: RootArgs(block),
+                ps_root: pixel.map(RootArgs),
+                ..empty_prep()
+            };
+            arena.prep.keep(prep, &mut arena.pass);
+        }
+        assert_eq!(arena.prep.root_bytes, [1, 2, 3, 4]);
+        // An empty block of its own is not the same as none: then the pixel stage reads the first.
+        let spans = [(0, 2, None), (2, 2, Some(3)), (3, 4, Some(4))];
+        assert_eq!(arena.prep.root_spans, spans);
+    }
+
+    #[test]
     fn submit_arena_steady_state_repeated_cycles_perform_zero_new_slab_allocations() {
         let mut arena = SubmitArena::<Recording>::default();
         let run_cycle = |arena: &mut SubmitArena<Recording>| {
-            let before = arena.snapshot_caps();
             let mut cmds: Vec<&u32> = arena.pass.cmds.take_as();
             let items = [1u32, 2, 3, 4];
             for item in &items {
                 cmds.push(item);
-                let mut r = arena.pass.take_root();
-                r.0.extend_from_slice(&item.to_le_bytes());
-                arena.prep.prep_roots.push(r);
+                let mut prep = empty_prep();
+                prep.root = arena.pass.take_root();
+                prep.root.0.extend_from_slice(&item.to_le_bytes());
+                arena.prep.keep(prep, &mut arena.pass);
                 arena.prep.cut.push(false);
                 arena.prep.cmd_barriers.push(BarrierBefore::None);
                 arena.prep.heap_ranges.push(HeapRange {
@@ -581,31 +484,28 @@ mod tests {
                     fragment: false,
                     pool_pairs: false,
                 });
-                let mut views = arena.pass.take_root_views();
-                views.push((*item as usize, false));
-                arena.pass.recycle_root_views(views);
+                arena.prep.root_views.push((*item as usize, false));
             }
             let mut blits = arena.pass.take_blits::<Recording>();
             blits.reserve(2);
             arena.pass.recycle_blits::<Recording>(blits);
             arena.pass.cmds.put_from(cmds);
             arena.clear();
-            arena.record_growth(&before);
         };
 
         // Cold cycle warms slabs and pools.
         run_cycle(&mut arena);
-        let after_warm = arena.slab_allocs();
-        assert!(after_warm > 0, "warm-up cycle must allocate initial slabs");
+        let after_warm = arena.snapshot_caps();
+        assert_ne!(after_warm, ArenaCaps::default(), "warm-up cycle must allocate initial slabs");
 
         // Steady-state repeated cycles must perform zero new slab allocations or pool misses.
         for _ in 0..16 {
             run_cycle(&mut arena);
+            assert_eq!(
+                arena.snapshot_caps(),
+                after_warm,
+                "steady-state arena reuse must incur zero new slab allocations"
+            );
         }
-        assert_eq!(
-            arena.slab_allocs(),
-            after_warm,
-            "steady-state arena reuse must incur zero new slab allocations"
-        );
     }
 }

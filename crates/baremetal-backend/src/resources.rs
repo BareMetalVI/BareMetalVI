@@ -1,7 +1,7 @@
 //! Descriptor heaps, textures, samplers and render passes: the second slice of the seam (`backend`
 //! has queues, fences and compute). Platform neutral, no Metal types.
 
-use crate::backend::{ComputeBackend, Dispatch, HeapAccess, Heaps, RootArgs, RootLayout};
+use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
 
 /// Which descriptor heap type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,9 +144,10 @@ impl Format {
     }
 
     /// Uncompressed colour formats that can view the same texels without copying or conversion.
-    /// Depth and block formats are outside this rule, even when their element sizes match.
+    /// Depth, stencil and block formats are outside this rule, even when their element sizes match.
     pub fn color_castable(self, to: Format) -> bool {
-        !self.is_depth() && !to.is_depth() && self.block().0 == 1 && self.block() == to.block()
+        let color = |f: Format| !f.is_depth() && f != Format::X32Stencil8 && f.block().0 == 1;
+        color(self) && color(to) && self.block() == to.block()
     }
 
     /// Bytes of one row of `width` texels (of blocks, for BC).
@@ -465,6 +466,22 @@ pub trait ResourceBackend: ComputeBackend {
     fn is_texture_view_of(&self, _view: &Self::Texture, _texture: &Self::Texture) -> bool {
         false
     }
+    /// What `t` shares with every view of the same texture and with nothing else. `None` when its
+    /// texels are title memory, which other work reaches under other names, or the backend can't tell.
+    fn texture_id(&self, _t: &Self::Texture) -> Option<usize> {
+        None
+    }
+    /// The [`Self::texture_id`] of what entry `index` of a resource heap shows (for a buffer, an id
+    /// no texture has).
+    fn entry_texture_id(&self, _heap: &Self::Heap, _index: usize) -> Option<usize> {
+        None
+    }
+    /// Which of a render pass's `attachments` is the very view `target`, if clearing it as the pass
+    /// loads it does what a pass of its own would: only when every attachment has the target's
+    /// size, sample count and number of layers.
+    fn clearable_attachment(&self, _target: &Self::Texture, _attachments: &[&Self::Texture]) -> Option<usize> {
+        None
+    }
     /// A render attachment that addresses every array slice selected by the view.
     fn create_layered_target_view(
         &self,
@@ -735,6 +752,9 @@ pub struct Raster {
     pub depth_clip: bool,
     /// Constant bias in depth units, slope scale, clamp; 0 0 0 is none.
     pub depth_bias: (f32, f32, f32),
+    /// Not 0: the vertex program was given layers to write (`emit::Options::instance_layers`), all
+    /// below this many times the draw's instances. A pass without targets gets that many.
+    pub layer_step: u32,
 }
 
 impl Default for Raster {
@@ -744,6 +764,7 @@ impl Default for Raster {
             wireframe: false,
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
+            layer_step: 0,
         }
     }
 }
@@ -878,20 +899,23 @@ pub struct DrawState {
     pub blend_factor: [f32; 4],
 }
 
+/// Owns nothing, so whoever made it can let another thread read it and later use its memory again
+/// without looking at it.
 pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     pub pipeline: &'a B::RenderPipeline,
     pub topology: Topology,
     pub state: DrawState,
-    pub root: RootArgs,
+    /// The argument block (`RootArgs`).
+    pub root: &'a [u8],
     /// The pixel stage's own argument block, if it has one (else it reads `root`).
-    pub fragment_root: Option<RootArgs>,
+    pub fragment_root: Option<&'a [u8]>,
     /// Amplification arguments (else it reads `root`); unused without an object stage.
-    pub object_root: Option<RootArgs>,
+    pub object_root: Option<&'a [u8]>,
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
-    pub resources: Vec<&'a B::Buffer>,
+    pub resources: &'a [&'a B::Buffer],
     /// `(input slot, buffer, title address)` for each bound vertex stream.
-    pub vertex_buffers: Vec<(usize, &'a B::Buffer, *const u8)>,
+    pub vertex_buffers: &'a [(usize, &'a B::Buffer, *const u8)],
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,
     pub call: DrawCall,
     /// `ExecuteIndirect`: the call's counts are read on the GPU from this title address (the
@@ -905,9 +929,10 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
 pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
-    pub draws: Vec<Draw<'a, B>>,
-    /// True when the title recorded a barrier or pipeline sync before this pass.
-    pub barrier_before: bool,
+    pub draws: &'a [Draw<'a, B>],
+    /// The barrier or pipeline sync the title recorded before this pass. One between its draws orders
+    /// nothing here, but counts in `makes_arguments`.
+    pub barrier_before: BarrierBefore,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.
@@ -1041,6 +1066,8 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
+    /// What [`GraphicsBackend::prepare_structures`] made.
+    Structures(std::rc::Rc<dyn std::any::Any>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
@@ -1098,6 +1125,24 @@ impl std::error::Error for SubmitFailure {}
 pub trait GraphicsBackend: ResourceBackend {
     type RenderPipeline;
 
+    /// Makes the ray-tracing structures the title's builder is asked for in `ops`, for a
+    /// [`Pass::Structures`] of the submission being put together: called in submission order.
+    /// `resolve` finds the buffer that holds a range of title memory. `None`: nothing to encode.
+    #[allow(clippy::type_complexity)]
+    fn prepare_structures(
+        &self,
+        _ops: &[crate::structures::StructureOp],
+        _resolve: &mut dyn FnMut(u64, u64) -> Option<(std::rc::Rc<Self::Buffer>, *const u8)>,
+    ) -> Option<std::rc::Rc<dyn std::any::Any>> {
+        None
+    }
+
+    /// What a shader is given for the top level the title built at `title`, as of the last
+    /// [`GraphicsBackend::prepare_structures`]: an empty one where there is none.
+    fn structure_header(&self, _title: Option<u64>) -> Option<u64> {
+        None
+    }
+
     /// Converted VS (+ PS) DXIL to a render pipeline: input layout, target formats, depth state, culling.
     fn create_render_pipeline(
         &self,
@@ -1117,6 +1162,19 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws and
+    /// dispatches on another thread, as long as it holds a clone of `reader`; without one it may not.
+    ///
+    /// # Safety
+    /// Until then the draws and dispatches, and all they borrow, stay where and as they are.
+    unsafe fn submit_passes_kept(
+        &self,
+        queue: &Self::Queue,
+        work: &PassSubmission<'_, Self>,
+        _reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
+        self.submit_passes(queue, work)
+    }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws
@@ -1168,6 +1226,8 @@ mod tests {
             (D32Float, R32Float, false),
             (D16Unorm, R16Unorm, false),
             (D32FloatS8, Rgba16Float, false),
+            (X32Stencil8, Rgba16Float, false),
+            (X32Stencil8, Rg32Uint, false),
             (Bc1, Rgba16Float, false),
             (Bc7, Rgba32Uint, false),
             (Bc7, Bc7Srgb, false),

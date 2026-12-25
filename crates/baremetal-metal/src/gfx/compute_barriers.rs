@@ -1,6 +1,6 @@
 //! Scope selection and frame counts for barriers emitted by the pass encoder.
 
-use super::Order;
+use super::{Order, own_barriers};
 use crate::backend::{BarrierBefore, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
@@ -35,8 +35,20 @@ pub(super) fn exact_hazard_mode() -> DependencyMode {
     })
 }
 
-pub fn track_compute_hazards() -> bool {
+/// Whether some submission of this run reads what the range analysis needs.
+pub(super) fn may_analyze() -> bool {
     frame_time::enabled() || exact_hazard_mode() != DependencyMode::Off
+}
+
+/// The same for the next submission.
+pub fn track_compute_hazards() -> bool {
+    may_analyze() && !own_barriers::listed_only()
+}
+
+/// Whether the next submission reads the heap ranges of its dispatches: for the range analysis,
+/// for `BAREMETAL_COMPUTE_DEP_BARRIERS`, or to name their resources without residency sets.
+pub(crate) fn reads_dispatch_ranges(metal: &Metal) -> bool {
+    !own_barriers::listed_only() || dependency_mode() != DependencyMode::Off || !metal.residency_sets
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +58,7 @@ pub(super) enum Mode {
     Verify,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ComputeBarriers {
     enabled: bool,
     scope: MTLBarrierScope,
@@ -66,13 +79,13 @@ impl ComputeBarriers {
 
     pub(super) fn boundary(recorded: BarrierBefore, before: bool, enabled: bool) -> BarrierBefore {
         if !before {
-            return BarrierBefore::None;
+            return recorded.left_out();
         }
         if enabled {
             let metric = match recorded {
-                BarrierBefore::None => Metric::ComputeBarriersSynthetic,
-                BarrierBefore::Title => Metric::ComputeBarriersTitle,
+                BarrierBefore::None | BarrierBefore::Arguments => Metric::ComputeBarriersSynthetic,
                 BarrierBefore::Required => Metric::ComputeBarriersList,
+                _ => Metric::ComputeBarriersTitle,
             };
             frame_time::count(metric, 1);
         }
@@ -139,8 +152,10 @@ pub(super) fn order_before_pass(
         ),
         // Consecutive render passes already order draws to the same target.
         Pass::Render(_) if *wave_has_render => (true, None),
-        Pass::Render(rp) => (rp.barrier_before, Some(Metric::RenderBarrierPassBoundaries)),
-        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => (true, None),
+        Pass::Render(rp) => (rp.barrier_before.is_set(), Some(Metric::RenderBarrierPassBoundaries)),
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::Structures(_) => {
+            (true, None)
+        },
     };
     if let Some(order) = order
         && barrier

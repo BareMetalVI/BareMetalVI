@@ -407,6 +407,17 @@ fn result(r: Result<(), Error>) -> HRESULT {
     }
 }
 
+/// Reports CPU-tiled texture bytes written into title memory so `TEXTURE_WRITE_WATCH`
+/// catches subresource updates written via `XGTextureComputer::CopyIntoSubresource`.
+fn report_tiled_write(at: usize, len: usize) {
+    #[cfg(test)]
+    tests::REPORTED.with(|r| r.borrow_mut().push((at, len)));
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::note_texture_write(at, len);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (at, len);
+}
+
 /// `(tiled base, plane, subresource, linear, row pitch, depth pitch)`.
 extern "system" fn copy_into(
     this: This,
@@ -425,17 +436,22 @@ extern "system" fn copy_into(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
+    let dst_len = a.tiled - offset;
     // SAFETY: the title's memory holds the whole texture and its rows.
-    let (tiled, linear) = unsafe {
+    let (dst_ptr, tiled_slice, linear) = unsafe {
+        let ptr = tiled.add(offset);
         (
-            std::slice::from_raw_parts_mut(tiled.add(offset), a.tiled - offset),
+            ptr as usize,
+            std::slice::from_raw_parts_mut(ptr, dst_len),
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
     let r = a
         .layout
-        .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
-    if r.is_err() {
+        .tile(tiled_slice, a.mip, a.slice, linear, row as usize, depth as usize);
+    if r.is_ok() {
+        report_tiled_write(dst_ptr, dst_len);
+    } else {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
     }
     result(r)
@@ -916,6 +932,31 @@ mod tests {
         .unwrap();
         // SAFETY: live until `release(c)` below.
         assert_eq!(unsafe { (*c).functions() }, BRIDGED.0.as_ptr());
+        assert_eq!(release(c), 0);
+    }
+
+    thread_local! {
+        pub(super) static REPORTED: std::cell::RefCell<Vec<(usize, usize)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    #[test]
+    fn copy_into_reports_tiled_write_range() {
+        type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let c = create(&desc(64, 64, 1, 28, 0x10a));
+        let into: Into = slot(c, 8);
+        let tiled_bytes = computer(c).texture.size as usize;
+        let mut tiled = vec![0u8; tiled_bytes];
+        let linear = vec![0x5Au8; 64 * 64 * 4];
+        REPORTED.with(|r| r.borrow_mut().clear());
+        assert_eq!(
+            into(c, tiled.as_mut_ptr(), 0, 0, linear.as_ptr(), 64 * 4, 0),
+            S_OK
+        );
+        REPORTED.with(|r| {
+            assert_eq!(r.borrow().as_slice(), &[(tiled.as_ptr() as usize, tiled_bytes)]);
+        });
         assert_eq!(release(c), 0);
     }
 }

@@ -56,6 +56,12 @@ const BUFFER: u32 = 1;
 /// SRV `ViewDimension` of a ray-tracing acceleration structure: no resource, its address in the
 /// description's `Location` (dwords 4-5).
 const ACCELERATION_STRUCTURE: u32 = 11;
+/// The title address of the ray-tracing structure that `view` is a view of.
+pub(super) fn structure_location(view: &View) -> Option<u64> {
+    let View::Shader(_, Some(d)) = view else { return None };
+    let location = u64::from(d[4]) | u64::from(d[5]) << 32;
+    (d[1] == ACCELERATION_STRUCTURE && location != 0).then_some(location)
+}
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_1D_ARRAY: u32 = 3;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
@@ -123,13 +129,14 @@ pub(crate) fn buffer_words(
         baremetal_backend::guest_descriptor::buffer_words(addr, 0, size, buffer_dword3(true))
     };
     match view {
+        #[cfg(target_os = "macos")]
+        View::DirectBuffer(v, _) => Some(*v),
         View::Constant(addr, size) => Some(constant_words(*addr, *size)),
         // The probe tracers read the structure's address from the descriptor as data (#54). The
         // resource is ignored (D3D12 passes null). shortcut: a placed view of dimension 11 is not
         // handled, `texture_words` takes it first; upgrade if a title places one.
         View::Shader(_, Some(d)) if d[1] == ACCELERATION_STRUCTURE => {
-            let location = u64::from(d[4]) | u64::from(d[5]) << 32;
-            (location != 0).then(|| raw(location, u64::from(u32::MAX)))
+            structure_location(view).map(|location| raw(location, u64::from(u32::MAX)))
         }
         View::Shader(r, Some(d)) if d[1] == BUFFER => {
             let first = u64::from(d[4]) | u64::from(d[5]) << 32;
@@ -182,10 +189,8 @@ pub(crate) fn guest_words(
     };
     let lookup = |_| buffer.filter(|&(addr, _, own)| addr != 0 && !own).map(|(addr, width, _)| (addr, width));
     let words @ [lo, hi, count, _] = buffer_words(view, lookup)?;
-    if let Some((format, stride, flags, writable)) = buffer_format(view, |r| lookup(r).is_some())
-        && (stride != (hi >> 16) & 0x3fff
-            || (flags & FLAG_RAW == 0
-                && (stride == 0 || typed_buffer_format(format, stride, flags, writable).is_some())))
+    if let Some((_, stride, flags, _)) = buffer_format(view, |r| lookup(r).is_some())
+        && (stride != (hi >> 16) & 0x3fff || (flags & FLAG_RAW == 0 && stride == 0))
     {
         return None;
     }
@@ -378,6 +383,11 @@ pub(super) fn stride_word<T, S: std::hash::BuildHasher>(view: &View, resources: 
     }
     let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
     let (format, stride, flags) = match view {
+        #[cfg(target_os = "macos")]
+        View::DirectBuffer(v, _) => {
+            use baremetal_backend::guest_descriptor::{is_null_vsharp, vsharp_range};
+            return if is_null_vsharp(*v) { 0 } else { vsharp_range(*v).2 };
+        }
         View::Constant(..) => return 4,
         View::Shader(r, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[7], d[8]),
         View::Unordered(r, _, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[5], d[8]),
@@ -573,6 +583,11 @@ pub(super) fn decode<T, S: std::hash::BuildHasher>(view: &View, resources: &Hash
         Res::Texture(_) => None,
     };
     match view {
+        #[cfg(target_os = "macos")]
+        View::DirectBuffer(v, _) => {
+            let (addr, size, _) = baremetal_backend::guest_descriptor::vsharp_range(*v);
+            Some(Decoded::Buffer { addr, size: u32::try_from(size).ok()? })
+        }
         View::Constant(addr, size) => Some(Decoded::Buffer {
             addr: *addr,
             size: *size,
@@ -748,6 +763,14 @@ pub(super) fn typed_buffer<T, S: std::hash::BuildHasher>(
     view: &View,
     resources: &HashMap<usize, Res<T>, S>,
 ) -> Option<(Format, bool, bool)> {
+    #[cfg(target_os = "macos")]
+    if let View::DirectBuffer(v, writable) = view {
+        let [_, hi, _, kind] = *v;
+        let stride = (hi >> 16) & 0x3fff;
+        return (kind != CONSTANT_DWORD3 && (kind >> 28) & 3 != 3 && stride != 0)
+            .then(|| typed_buffer_format(0, stride, 0, *writable))
+            .flatten();
+    }
     let (dxgi, stride, flags, writable) = buffer_format(view, |r| registered_buffer(resources, r).is_some())?;
     typed_buffer_format(dxgi, stride, flags, writable)
 }

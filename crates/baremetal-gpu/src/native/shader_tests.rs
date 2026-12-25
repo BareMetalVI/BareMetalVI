@@ -7,6 +7,7 @@ use crate::native::memory::PoolTable;
 use crate::native::shaders::{self, ShaderStats};
 use crate::native::state::{self, Graphics};
 use crate::native::title::{Pipe, Title};
+use std::rc::Rc;
 use std::sync::Arc;
 use baremetal_metal::metal::Metal;
 use baremetal_shader::HwStage;
@@ -41,6 +42,7 @@ fn host_shader(stage: HwStage, dxil: Vec<u8>) -> HostShader {
         memory: false,
         memory_writes: false,
         view_addresses: false,
+        sampler_words: false,
         heap: false,
         heap_writes: false,
         view_marks: false,
@@ -197,6 +199,101 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
     assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
     assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
+}
+
+/// `BAREMETAL_SHADER_OPT_B`: the second form of a program is found by the pipeline the title gets, and
+/// only code may tell the two forms apart.
+#[test]
+fn the_second_form_of_a_program_is_found_by_its_first() {
+    if super::ran_without_shader_opt("shader_tests::the_second_form_of_a_program_is_found_by_its_first") { return; }
+    let first = host_shader(HwStage::Cs, read("tests/affine.dxil"));
+    let with = |dxil| HostShader { dxil: read(dxil), ..first.clone() };
+    let second = with("tests/fixtures/heap_rw.dxil");
+    assert!(shaders::binds_alike(&first, &second));
+    assert!(!shaders::binds_alike(&first, &HostShader { memory: true, ..second.clone() }), "another argument");
+    assert!(!shaders::binds_alike(&first, &with("tests/fixtures/tex_fill.dxil")), "another group size");
+
+    // One that only writes a typed buffer: with the host's bit its second form is the same code without bounds checks.
+    let store = [
+        0xBE8A_0304, 0xBE8B_0380, // s_mov_b32 s10, s4; s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, 0xBF8C_C07F, // s_load_dwordx4 s[12:15], s[10:11], 0x0; s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xE010_2000, 0x8003_0000, // buffer_store_format_x v0, v0, s[12:15], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut uav = [0u8; 32];
+    (uav[0], uav[16]) = (0x41, 1);
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[20..22].copy_from_slice(&[4, 4]);
+    let typed = shaders::translate(&crate::pipeline::test_compute_container(&store, &[uav], 7)).unwrap();
+    let checked = |name, bits| shaders::compute_binding(name, &typed, bits).needs_bounds_check();
+    assert!(checked("compute c", shaders::SECOND_UNCHECKED) && checked("compute c second", 33554432));
+    assert!(!checked("compute c second", shaders::SECOND_UNCHECKED));
+
+    // One that reads a buffer too, with bit 8192: the second form checks its reads itself, or leaves them to the host.
+    let load_and_store = [
+        0xBE8A_0304, 0xBE8B_0380, // s_mov_b32 s10, s4; s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0xF408_0405, 0xFA00_0020, 0xBF8C_C07F, // s_load_dwordx4 s[16:19], s[10:11], 0x20; s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xE030_0800, 0x8004_0100, 0xBF8C_3F70, // buffer_load_dword v1, off, s[16:19], 0 offset:2048; s_waitcnt vmcnt(0)
+        0xE010_2000, 0x8003_0100, // buffer_store_format_x v1, v0, s[12:15], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut srv = uav;
+    (srv[4], srv[8]) = (1, 8);
+    let container = crate::pipeline::test_compute_container(&load_and_store, &[uav, srv], 7);
+    let [today, own] = [("compute d", 0), ("compute d second", 8192)].map(|(name, shader_opt)| {
+        let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
+        shaders::compute_binding(name, &baremetal_shader::emit::translate_with(&container, options).unwrap(), 8192)
+    });
+    assert!(today.needs_bounds_check() && today.fixed_reads.is_none() && !own.needs_bounds_check());
+    let reads: Vec<_> = own.fixed_reads.iter().flatten().map(|read| (read.entry, read.bytes)).collect();
+    assert_eq!(reads, [(1, 2052)]);
+
+    let Some(mut t) = title() else { return };
+    let [a, b, c] = ["compute aaaaaaaa", "compute cccccccc", "compute bbbbbbbb"].map(str::to_owned);
+    let made = [a, b.clone(), b + shaders::SECOND, c.clone(), c + shaders::SECOND];
+    let made: Vec<_> = made.into_iter().zip([with("tests/fixtures/tex_fill.dxil"), first, second, typed.clone(), typed]).collect();
+    let [a, b, b2, c, c2] = [0, 1, 2, 3, 4].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
+        Pipe::Compute(pso) => pso,
+        _ => panic!("{:?}", t.shaders),
+    });
+    t.pair_second_forms(&made);
+    let pairs = t.host.second_forms.borrow();
+    for (first, second, known_by) in [(&b, &b2, (0xcccc_cccc, 1)), (&c, &c2, (0xbbbb_bbbb, 0))] {
+        assert!(!Rc::ptr_eq(first, second));
+        let form = &pairs[&(Rc::as_ptr(first) as usize)];
+        assert!(Rc::ptr_eq(&form.pso, second));
+        assert_eq!((form.program, form.place), known_by);
+    }
+    assert!(!pairs.contains_key(&(Rc::as_ptr(&a) as usize)) && pairs.len() == 2);
+}
+
+/// `BAREMETAL_AB_SCHEDULE` with `RAY_QUERIES`: the title's own walk of a ray program is found by its
+/// form with ray queries, and is no second form that may take its place at any time.
+#[test]
+fn the_own_walk_of_a_ray_program_is_found_by_its_queries() {
+    let Some(mut t) = title() else { return };
+    let end = [0xBF81_0000]; // s_endpgm
+    let own = shaders::translate(&crate::pipeline::test_compute_container(&end, &[], 7)).unwrap();
+    let mut queries = own.clone();
+    queries.root_srvs.push(baremetal_shader::emit::queries::SLOT_STRUCTURE);
+    let mut made = [("compute a".to_owned(), queries), ("compute a second".to_owned(), own)];
+    let [queries, own] = [0, 1].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
+        Pipe::Compute(pso) => pso,
+        _ => panic!("{:?}", t.shaders),
+    });
+    t.pair_second_forms(&made);
+    assert!(t.own_walk(&queries).is_some_and(|(pso, both)| Rc::ptr_eq(&pso, &own) && !both));
+    assert!(t.own_walk(&own).is_none() && t.host.second_forms.borrow().is_empty());
+    let (other, last) = t.walks(queries.clone());
+    assert!(other.is_none() && Rc::ptr_eq(&last, &queries), "with no schedule the queries stay");
+    // Where both are counted, the other one goes first.
+    made[1].0 = "compute a same rays second".to_owned();
+    t.pair_second_forms(&made);
+    let (other, last) = t.walks(queries.clone());
+    assert!(other.is_some_and(|pso| Rc::ptr_eq(&pso, &own)) && Rc::ptr_eq(&last, &queries));
 }
 
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing

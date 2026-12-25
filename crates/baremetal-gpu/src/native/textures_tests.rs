@@ -61,6 +61,68 @@ fn covered_clear_history_is_bounded_and_keeps_exemptions() {
 }
 
 #[test]
+fn heap_read_protection_survives_100_submissions_and_releases_after_keep_window() {
+    let mut f = super::super::host::mirror_tests::CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
+    f.place(0x800, 16);
+    assert!(f.title.covered.contains_key(&old));
+
+    // Stamp `old` as heap-read at the current submission.
+    let stamp = f.title.sync_serial;
+    f.title.heap_read.insert(old, stamp);
+
+    // 100 submissions later (past the old 64-submission window, within HEAP_READ_KEEP = 512):
+    // `old` stays protected from `give_up_covered`.
+    f.title.sync_serial = stamp + 100;
+    assert!(f.title.heap_read_lately(old));
+    assert!(!f.title.covered_needs_names());
+    f.title.give_up_covered();
+    assert!(weak.upgrade().is_some(), "kept across 100 submissions");
+    assert!(!f.title.host.is_covered(old));
+    assert!(heap.shows_texture(old));
+
+    // Once older than HEAP_READ_KEEP submissions, `give_up_covered` releases it cleanly.
+    f.title.sync_serial = stamp + HEAP_READ_KEEP + 1;
+    assert!(!f.title.heap_read_lately(old));
+    assert!(f.title.covered_needs_names());
+    f.title.give_up_covered();
+    assert!(weak.upgrade().is_none(), "released once older than HEAP_READ_KEEP");
+    assert!(f.title.host.is_covered(old));
+    assert!(!heap.shows_texture(old));
+}
+
+#[test]
+fn covered_history_retains_more_than_4096_pairs_up_to_limit() {
+    assert_eq!(CoveredHistory::LIMIT, 16384);
+    let mut h = CoveredHistory::default();
+    h.record(1, 2);
+    for i in 3..8003 {
+        h.record(i, 0);
+    }
+    assert_eq!(h.released.len(), 8001);
+    assert_eq!(h.order.len(), 8001);
+    // Still retained well past the old 4096 cap, so reviving `2` exempts `(1, 2)`.
+    h.revived(2);
+    assert!(!h.may_cover(1, 2) && !h.may_cover(2, 1));
+    assert_eq!(h.copied, 1);
+
+    // Recording past `LIMIT` (16384) evicts the oldest remaining un-exempted pair (`(3, 0)`).
+    let next = 8003;
+    for i in next..next + CoveredHistory::LIMIT {
+        h.record(i, 0);
+    }
+    assert_eq!(h.released.len(), CoveredHistory::LIMIT);
+    assert_eq!(h.order.len(), CoveredHistory::LIMIT);
+    assert!(h.placed_over(0, 3), "oldest un-exempted pair rotated out past 16384");
+    assert!(
+        !h.placed_over(0, next + CoveredHistory::LIMIT - 1),
+        "recent pair within 16384 window still triggers ping-pong exemption"
+    );
+}
+
+#[test]
 fn unmapped_level_bytes_counts_only_wholly_unmapped_levels() {
     use baremetal_formats::texture::{Desc, Swizzle};
 

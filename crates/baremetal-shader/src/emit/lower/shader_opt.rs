@@ -1,5 +1,6 @@
-//! `BAREMETAL_SHADER_OPT`: exact translator speed-ups, off by default (an experiment and a
-//! translation switch, so part of the shader cache key). A bitmask, decimal or `0x` hex:
+//! `BAREMETAL_SHADER_OPT`: translator speed-ups, off by default (an experiment and a translation
+//! switch, so part of the shader cache key), exact but for the four loose ones. A bitmask, decimal
+//! or `0x` hex:
 //!
 //! - **64, wide loads** (64bitMango `759c4d6b`, carried by the Halfwave fork line,
 //!   0xjohnnydev/VIctory-macOS-halfwave50, GPL-3.0): the dwords of one console load
@@ -20,10 +21,60 @@
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //! - **1024, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **2048, tested legacy multiply** (#745): `v_mul_legacy_f32` as the plain product, and 0 where
+//!   that is a NaN: another value than the console's only where a factor is a NaN already
+//!   (`bitcode/legacy_mul.rs`). With bit 4194304 that one's form is taken, with bit 524288 this one's.
+//! - **4096, own range checks in a draw** (#745): a vertex or mesh program that reads the title's memory
+//!   asks at each of its buffer reads what the converter would ask, and is converted without the
+//!   converter's checks, which keep an address of 64 bits alive for each (`bitcode/own_checks.rs`).
+//! - **8192, own range checks** (#745): a compute program that writes a typed buffer checks its
+//!   buffer reads itself, but for those at fixed offsets, whose views the host looks at before each
+//!   dispatch (`bitcode/own_checks.rs`). For `BAREMETAL_SHADER_OPT_B`: a second form is converted
+//!   without the converter's checks, a first form would have both.
+//! - **131072, one wave votes** (#745): with bit 33554432, a compute group of exactly one console wave
+//!   that bit alone refuses votes on each branch its lanes cannot take apart, and all of them go the
+//!   way of the wave there (`walk::one_wave`, `apart.rs`). Before, such a program ran in step.
+//! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
+//!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
+//! - **524288, shorter legacy multiply** (#745): `v_mul_legacy_f32` as one multiply-add with +0, or
+//!   that and one select, where its operands are proven not to need more (`bitcode/legacy_mul.rs`).
+//! - **1048576, shorter normalized formats** (WinMac, sahib453/WinMac #75): a typed load's UNORM or
+//!   SNORM code of up to 16 bits becomes the nearest float with a product and a multiply-add
+//!   instead of an integer division and its rounding ([`Lower::split_norm`]).
+//! - **2097152, lanes skip alone** (#745): a branch that jumps over code no lane of the console
+//!   wave needs is decided by each lane's own bit, without the ballots and group barriers that ask
+//!   both halves of the wave, where that code does nothing for a lane that is off
+//!   (`lone_skip.rs`).
+//! - **4194304, loose legacy multiply** (#745, after WinMac, sahib453/WinMac): `v_mul_legacy_f32`
+//!   as the plain product wherever the program makes no infinity or NaN for it itself
+//!   (`bitcode/legacy_mul.rs`).
+//! - **8388608, loose maths** (#745, WinMac): a product and the sum it goes into may round once,
+//!   reciprocals may be approximate (`fast_math.rs`).
+//! - **16777216, loose minimum and maximum** (#745, WinMac): the host's own, which of two zeros may
+//!   give either and may keep a denormal (`fast_math.rs`).
+//! - **33554432, real branches** (#745): a compute program the host splits, whose halves read each
+//!   other in code only some lanes run, keeps each lane on its own branches. Only the skips round
+//!   those reads are voted on by the whole group (`walk.rs`); before, all of the program ran in step.
+//! - **67108864, lanes alike** (#745): a mesh program's `v_readfirstlane_b32` reads the lane's own
+//!   value, without the group-shared exchange and its two group barriers, where every lane is
+//!   proven to hold the same one (`bitcode/same_lanes.rs`).
+//! - **134217728, settled joins** (#745): a value a branch chooses for itself is brought to the join
+//!   behind it as the one chosen, in every program (`Module::settle_joins`). The form of bit 33554432
+//!   does so without the bit, because Metal's compiler gets some of its loops wrong otherwise.
+//! - **268435456, lanes alike checked**: with 67108864, keeps the exchanges and counts the lanes
+//!   that hold another value all the same (`Lower::check_first_lane`).
+//! - **1073741824, barriers on every way** (#745): a wave64 compute group of several waves also
+//!   takes lockstep's paired form, one host wave a console wave, where a title barrier lies outside
+//!   a loop and on every way through the program but those of waves that end early with nothing left
+//!   to do (`lockstep.rs`, `on_every_way`). Before, the early end and a counted loop kept such a
+//!   program out, and each read across the halves of a wave was a meeting of the whole group.
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 4096, 8192, 131072, 262144,
+//! 524288, 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits
+//! 2048, 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the
+//! programs that place a vertex or write depth. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -36,6 +87,45 @@ pub(super) const WIDE_LOADS: u32 = 64;
 pub(super) const QUAD_SWAP: u32 = 128;
 /// The bit of one wave in lockstep first.
 pub(super) const LOCKSTEP_FIRST: u32 = 512;
+/// The bit of the 32-lane waves of proven wave64 compute (`native32.rs`).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
+/// The bit of the shorter legacy multiplies (`bitcode/legacy_mul.rs`).
+pub(super) const LEGACY_MUL: u32 = 524288;
+/// The bit of the legacy multiplies with a test for a NaN (`bitcode/legacy_mul.rs`).
+pub(super) const TESTED_LEGACY_MUL: u32 = 2048;
+/// The bits of the range checks a program makes itself, of a draw and compute (`bitcode/own_checks.rs`).
+pub(super) const OWN_DRAW_CHECKS: u32 = 4096;
+pub(super) const OWN_CHECKS: u32 = 8192;
+/// The bit of the shorter normalized formats (`Lower::split_norm`).
+pub(super) const SHORT_NORMS: u32 = 1048576;
+/// The bit of the branches each lane decides alone (`lone_skip.rs`).
+pub(super) const LONE_SKIPS: u32 = 2097152;
+/// The bits of the inexact multiply (`bitcode/legacy_mul.rs`), maths, and minimum and maximum
+/// (`fast_math.rs`).
+pub(super) const LOOSE_LEGACY_MUL: u32 = 4194304;
+pub(super) const LOOSE_MATH: u32 = 8388608;
+pub(super) const LOOSE_MINMAX: u32 = 16777216;
+/// The bit of the real branches in groups the host splits (`walk.rs`).
+pub(super) const REAL_BRANCHES: u32 = 33554432;
+/// The bit of the first-lane reads all lanes agree on (`bitcode/same_lanes.rs`).
+pub(super) const SAME_LANES: u32 = 67108864;
+/// The bit of the joins that take what a branch has chosen (`Module::settle_joins`).
+pub(super) const SETTLED_JOINS: u32 = 134217728;
+/// The bit of the votes of a group that is one console wave (`walk::one_wave`), with [`REAL_BRANCHES`].
+pub(super) const ONE_WAVE: u32 = 131072;
+/// The bit of the barriers on every way (`lockstep.rs`).
+const EVERY_WAY: u32 = 1073741824;
+
+/// Whether lockstep's paired form takes the barriers bit 1073741824 proves.
+pub(in crate::emit) fn every_way() -> bool {
+    on(EVERY_WAY)
+}
+
+/// Whether a mesh program counts the lanes that hold another value than the first one where bit
+/// 67108864 has proven them alike (bit 268435456, only together with it).
+pub fn check_same_lanes() -> bool {
+    on(SAME_LANES) && on(268435456)
+}
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 512): wave64 compute
@@ -74,6 +164,26 @@ pub(super) fn on(bit: u32) -> bool {
 thread_local! {
     /// [`on`]'s bits for the test running on this thread.
     pub(crate) static BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a test's loop: `cases` with the lanes of a wave in step, then again (`true`) with each lane on
+/// its own branches ([`REAL_BRANCHES`]), whatever `BAREMETAL_SHADER_OPT` says of that. Its other bits
+/// count in both.
+#[cfg(test)]
+pub(crate) fn in_both_forms<T>(
+    cases: impl IntoIterator<Item = T> + Clone,
+) -> impl Iterator<Item = (bool, T)> {
+    let others = bits(Some(&baremetal_core::switches::SHADER_OPT.value())) & !REAL_BRANCHES;
+    [0, REAL_BRANCHES]
+        .into_iter()
+        .flat_map(move |own| {
+            BITS.set(Some(others | own));
+            cases.clone().into_iter().map(move |case| (own != 0, case))
+        })
+        .chain(std::iter::from_fn(|| {
+            BITS.set(None);
+            None
+        }))
 }
 
 /// `BAREMETAL_SHADER_OPT`'s bits; none when unset or unreadable. Pure, for testing.

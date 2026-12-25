@@ -4,7 +4,9 @@
 //!
 //! Induction at region boundaries: a wave's PC and previous block are uniform;
 //! each live SSA value is the value from that wave's last execution of its defining
-//! block. A matching PC selects the original phi edge, executes the block, commits
+//! block. (Lanes of a wave may differ inside code `lower/lone_skip.rs` let some of them skip;
+//! it has no wave operation, and they are together again at its join, in the same pass.) A
+//! matching PC selects the original phi edge, executes the block, commits
 //! its values and follows its original edge. Other waves retain their state and
 //! only participate in exchanges. No resource effect is speculated (the lowerer
 //! guards them with the supplied `on` placeholder). Cyclic components run in

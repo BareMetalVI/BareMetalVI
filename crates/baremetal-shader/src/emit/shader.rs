@@ -3,7 +3,7 @@
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
 use super::bitcode::{Attr, Md, Module, Ty, Uses, V, pred};
-use super::container::{self, Binding, Psv, SigElement};
+use super::container::{self, Binding, Notes, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -45,6 +45,9 @@ pub const NULL_BUFFER_VIEW: u32 = HEAP_VIEWS - 2;
 /// The view-mark table's register: `t2` (a raw root SRV) in
 /// [`MEMORY_SPACE`] (`emit`, "Write marks").
 pub const VIEW_MARKS: u32 = 2;
+/// The sampler-words table's register: `t3` (a raw root SRV) in
+/// [`MEMORY_SPACE`]: four dwords per sampler-heap index (#11).
+pub const SAMPLER_WORDS_REG: u32 = 3;
 /// The written-pages bitmap of buffer views: `u1` (a raw root UAV) in
 /// [`MEMORY_SPACE`].
 pub const VIEW_WRITES: u32 = 1;
@@ -74,6 +77,8 @@ pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     /// 16-bit types present; with [`NATIVE_LOW_PRECISION`], native ones.
     pub const LOW_PRECISION: u64 = 1 << 5;
+    /// A target layer from a vertex program.
+    pub const LAYER_EVERY_STAGE: u64 = 1 << 9;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// UAVs in a vertex, geometry or mesh program.
@@ -85,6 +90,8 @@ pub(crate) mod flags {
     pub const BARYCENTRICS: u64 = 1 << 22;
     /// The 16-bit types are native (`half`, `i16`), not minimum precision.
     pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
+    /// Inline ray queries (`D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1`).
+    pub const RAY_QUERIES: u64 = 1 << 25;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -136,10 +143,22 @@ pub(crate) struct Shader {
     /// `a` and `b` and when `a` is taken. An operation on `a` runs on both,
     /// and the result is chosen.
     pub sampler_choices: Vec<(V, V, V)>,
+    /// Shorten legacy multiplies when finishing (`bitcode/legacy_mul.rs`).
+    pub short_legacy_mul: bool,
+    /// The same, taking memory and inputs for finite and a zero's sign for unimportant.
+    pub loose_legacy_mul: bool,
+    /// The plain products, with a test for a NaN instead of the tests for a zero.
+    pub tested_legacy_mul: bool,
+    /// Give the program range checks of its own when finishing (`bitcode/own_checks.rs`).
+    pub own_checks: bool,
+    /// The heap indices of what lies at a fixed place in one of the title's tables: root parameter and entry.
+    pub table_views: crate::structure::Map<V, (u8, u32)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// Root SRVs that are host ray-tracing structures ([`Shader::structure_handle`]).
+    pub structures: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     /// The title-memory page table's handle, once read.
@@ -148,6 +167,9 @@ pub(crate) struct Shader {
     pub memory_dirty: Option<V>,
     /// The view addresses' handle, once a descriptor's address is read.
     pub view_addresses: Option<V>,
+    /// The sampler-words table's handle (`t3` in [`MEMORY_SPACE`]), once a
+    /// sampler descriptor's words are read as data.
+    pub sampler_words: Option<V>,
     /// The view-mark table's and the buffer views' written-pages bitmap's
     /// handles, once a write through a view is marked.
     pub view_marks: Option<V>,
@@ -168,6 +190,8 @@ pub(crate) struct Shader {
     /// The thread-group size the host runs, where it is not [`Self::threads`] (the console's):
     /// lockstep's paired form runs two console lanes a thread, so half as many threads.
     pub host_threads: Option<[u32; 3]>,
+    /// What the container tells the host beside the code.
+    pub notes: Notes,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
@@ -223,12 +247,19 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             sampler_choices: Vec::new(),
+            short_legacy_mul: false,
+            loose_legacy_mul: false,
+            tested_legacy_mul: false,
+            own_checks: false,
+            table_views: Default::default(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            structures: Vec::new(),
             root_uavs: Vec::new(),
             memory: None,
             memory_dirty: None,
             view_addresses: None,
+            sampler_words: None,
             view_marks: None,
             view_writes: None,
             view_index: std::collections::HashMap::new(),
@@ -238,6 +269,7 @@ impl Shader {
             nonuniform_handles: 0,
             threads: None,
             host_threads: None,
+            notes: Notes::default(),
             wave_size: None,
             lds_dwords: 0,
             lds: None,
@@ -398,6 +430,25 @@ impl Shader {
         h
     }
 
+    /// The handle of the host ray-tracing structure at root SRV `slot` (`t<slot>` in
+    /// [`ROOT_CBV_SPACE`]), which a ray query traces.
+    pub fn structure_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.structures.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // Resource kind 16: RTAccelerationStructure.
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAY_QUERIES;
+        self.structures.push((slot, h));
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`.
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
@@ -507,6 +558,17 @@ impl Shader {
         }
         let h = self.memory_space_handle(VIEW_MARKS, false);
         self.view_marks = Some(h);
+        h
+    }
+
+    /// The handle of the sampler-words table (`t3` in [`MEMORY_SPACE`], a raw
+    /// buffer: per sampler-heap index, four dwords), made in the entry block.
+    pub fn sampler_words_handle(&mut self) -> V {
+        if let Some(h) = self.sampler_words {
+            return h;
+        }
+        let h = self.memory_space_handle(SAMPLER_WORDS_REG, false);
+        self.sampler_words = Some(h);
         h
     }
 
@@ -630,6 +692,18 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.tested_legacy_mul && !self.loose_legacy_mul {
+            self.m.test_legacy_mul();
+        } else if self.short_legacy_mul || self.loose_legacy_mul {
+            self.m.shorten_legacy_mul(self.loose_legacy_mul);
+        }
+        // Of a draw's programs only those that read title memory have the converter's checks (a page
+        // nothing is mapped at is an empty view), of compute programs that do, all keep them.
+        let draw = self.mesh.is_some() || self.threads.is_none();
+        if self.own_checks && self.memory.is_some() == draw {
+            self.notes.own_checks = self.m.own_checks((!draw).then_some(&self.table_views));
+            if self.notes.own_checks.is_some() { self.flags |= flags::RAW_BUFFERS; }
+        }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
         // The flags of what lowering made, as the module writes it: what only
@@ -673,10 +747,12 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.structures.is_empty()
             || !self.root_uavs.is_empty()
             || self.memory.is_some()
             || self.memory_dirty.is_some()
             || self.view_addresses.is_some()
+            || self.sampler_words.is_some()
             || self.view_marks.is_some()
             || self.view_writes.is_some()
         {
@@ -734,33 +810,43 @@ impl Shader {
             }
             let mut srvs = None;
             if !self.root_srvs.is_empty()
+                || !self.structures.is_empty()
                 || self.memory.is_some()
                 || self.view_addresses.is_some()
                 || self.view_marks.is_some()
+                || self.sampler_words.is_some()
             {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
+                // A host ray-tracing structure is an SRV of its own type and kind (16).
+                let rt = (!self.structures.is_empty()).then(|| {
+                    let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    self.m.undef(p)
+                });
                 let mut list = Vec::new();
-                let all: Vec<(u32, u32)> = self
+                let all: Vec<(u32, u32, u32)> = self
                     .root_srvs
                     .iter()
-                    .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot)))
-                    .chain(self.memory.map(|_| (MEMORY_SPACE, 0)))
-                    .chain(self.view_addresses.map(|_| (MEMORY_SPACE, 1)))
-                    .chain(self.view_marks.map(|_| (MEMORY_SPACE, VIEW_MARKS)))
+                    .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot), 11))
+                    .chain(self.memory.map(|_| (MEMORY_SPACE, 0, 11)))
+                    .chain(self.view_addresses.map(|_| (MEMORY_SPACE, 1, 11)))
+                    .chain(self.view_marks.map(|_| (MEMORY_SPACE, VIEW_MARKS, 11)))
+                    .chain(self.sampler_words.map(|_| (MEMORY_SPACE, SAMPLER_WORDS_REG, 11)))
+                    .chain(self.structures.iter().map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot), 16)))
                     .collect();
-                for (n, (space, slot)) in all.into_iter().enumerate() {
+                for (n, (space, slot, kind)) in all.into_iter().enumerate() {
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(rt.filter(|_| kind == 16).unwrap_or(u))),
                         Some(empty),
                         Some(i32c(&mut self, space)),
                         Some(i32c(&mut self, slot)),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, kind)),
                         Some(i32c(&mut self, 0)),
                         None,
                     ];
@@ -769,7 +855,7 @@ impl Shader {
                         kind: 4,
                         space,
                         register: slot,
-                        dxil_kind: 11,
+                        dxil_kind: kind,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1010,6 +1096,9 @@ impl Shader {
         if self.flags & flags::ROVS != 0 {
             features |= 0x1000;
         }
+        if self.flags & flags::LAYER_EVERY_STAGE != 0 {
+            features |= 0x2000;
+        }
         if self.flags & flags::WAVE_OPS != 0 {
             features |= 0x4000;
         }
@@ -1022,6 +1111,9 @@ impl Shader {
         if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
             // D3D_SHADER_FEATURE_NATIVE_16BIT_SHADER_OPS (minimum precision would be 0x10).
             features |= 0x4_0000;
+        }
+        if self.flags & flags::RAY_QUERIES != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
@@ -1063,6 +1155,8 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        let notes = self.notes.data();
+        parts.extend(notes.as_ref().map(|data| (b"PRIV", &data[..])));
         container::build(&parts)
     }
 

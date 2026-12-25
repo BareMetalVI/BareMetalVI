@@ -65,18 +65,16 @@ fn triangle_direct_and_indirect(amplified: bool) {
                 pipeline: &pipe,
                 topology: Topology::Triangles,
                 state: DrawState::default(),
-                root: RootArgs::default()
-                    .constants(&if amplified { [0f32; 4] } else { tint }.map(f32::to_bits)),
+                root: args(if amplified { [0f32; 4] } else { tint }),
                 fragment_root: None,
-                object_root: amplified
-                    .then(|| RootArgs::default().constants(&tint.map(f32::to_bits))),
+                object_root: amplified.then(|| args(tint)),
                 heap_access: Default::default(),
                 heaps: Heaps {
                     resource: None,
                     sampler: None,
                 },
-                resources: vec![],
-                vertex_buffers: vec![],
+                resources: &[],
+                vertex_buffers: &[],
                 index_buffer: None,
                 call: DrawCall::Mesh { groups: [1; 3] },
                 count: None,
@@ -96,8 +94,8 @@ fn triangle_direct_and_indirect(amplified: bool) {
                     clear: Some([0.; 4]),
                 }],
                 depth: None,
-                draws: vec![draw],
-                barrier_before: true,
+                draws: vec![draw].leak(),
+                barrier_before: baremetal_metal::backend::BarrierBefore::Title,
             }));
             let q = m.create_queue().unwrap();
             m.make_resident(&q, &[&arena.buf]).unwrap();
@@ -135,12 +133,17 @@ fn color_target(m: &Metal) -> baremetal_metal::gfx::Texture {
     m.create_texture(&td).unwrap()
 }
 
+/// An argument block of four numbers, leaked: a draw only borrows it.
+fn args(numbers: [f32; 4]) -> &'static [u8] {
+    RootArgs::default().constants(&numbers.map(f32::to_bits)).0.leak()
+}
+
 fn mesh_draw(pipe: &baremetal_metal::gfx::RenderPipeline) -> Draw<'_, Metal> {
     Draw {
         pipeline: pipe,
         topology: Topology::Triangles,
         state: DrawState::default(),
-        root: RootArgs::default(),
+        root: &[],
         fragment_root: None,
         object_root: None,
         heap_access: Default::default(),
@@ -148,8 +151,8 @@ fn mesh_draw(pipe: &baremetal_metal::gfx::RenderPipeline) -> Draw<'_, Metal> {
             resource: None,
             sampler: None,
         },
-        resources: vec![],
-        vertex_buffers: vec![],
+        resources: &[],
+        vertex_buffers: &[],
         index_buffer: None,
         call: DrawCall::Mesh { groups: [1; 3] },
         indirect: None,
@@ -167,7 +170,7 @@ fn submit_mesh<'a>(
     let q = m.create_queue().unwrap();
     // Exercise queue residency and inter-encoder fences as well as useResource fallback.
     if !draw.resources.is_empty() {
-        m.make_resident(&q, &draw.resources).unwrap();
+        m.make_resident(&q, draw.resources).unwrap();
     }
     passes.push(Pass::Render(RenderPass {
         color: vec![ColorTarget {
@@ -175,8 +178,8 @@ fn submit_mesh<'a>(
             clear: Some([0., 0., 1., 1.]),
         }],
         depth: None,
-        draws: vec![draw],
-        barrier_before: true,
+        draws: vec![draw].leak(),
+        barrier_before: baremetal_metal::backend::BarrierBefore::Title,
     }));
     let f = m.create_fence(0).unwrap();
     m.submit_passes(
@@ -220,8 +223,8 @@ fn mesh_uav_proves_execution_without_rasterization() {
             arena.write(128, &groups);
             arena.write(256, &[0u32; 256]);
             let mut draw = mesh_draw(&pipe);
-            draw.root = RootArgs::default().address(m.gpu_address(&arena.buf, arena.at(256)));
-            draw.resources.push(&arena.buf);
+            draw.root = RootArgs::default().address(m.gpu_address(&arena.buf, arena.at(256))).0.leak();
+            draw.resources = vec![&arena.buf].leak();
             draw.call = DrawCall::Mesh { groups };
             draw.indirect = indirect.then_some((&arena.buf, arena.at(64) as *const u8));
             let passes = if indirect {
@@ -282,8 +285,8 @@ fn a_gpu_count_buffer_limits_indirect_mesh_dispatches() {
             arena.write(132, &[u32::MAX]);
             arena.write(256, &[0u32; 256]);
             let mut draw = mesh_draw(&pipe);
-            draw.root = RootArgs::default().address(m.gpu_address(&arena.buf, arena.at(256)));
-            draw.resources.push(&arena.buf);
+            draw.root = RootArgs::default().address(m.gpu_address(&arena.buf, arena.at(256))).0.leak();
+            draw.resources = vec![&arena.buf].leak();
             draw.indirect = Some((&arena.buf, arena.at(64)));
             draw.count = Some((&arena.buf, arena.at(132), index));
             submit_mesh(&m, &color, draw, vec![Pass::Blit(vec![BlitOp::Copy {
@@ -379,7 +382,7 @@ fn mesh_culling_matches_winding() {
                 })
                 .unwrap();
             let mut draw = mesh_draw(&pipe);
-            draw.root = RootArgs::default().constants(&[1f32, 0., 0., 1.].map(f32::to_bits));
+            draw.root = args([1f32, 0., 0., 1.]);
             let pixels = submit_mesh(&m, &color, draw, vec![]);
             let expected = if visible {
                 [255, 0, 0, 255]
@@ -478,7 +481,7 @@ fn a_mesh_pipeline_of_passes_draws_every_pass() {
                 arena.write(64, &[0u32; 3]);
                 arena.write(128, &[1u32; 3]);
                 let mut draw = mesh_draw(&pipe);
-                draw.resources.push(&arena.buf);
+                draw.resources = vec![&arena.buf].leak();
                 draw.indirect = indirect.then_some((&arena.buf, arena.at(64) as *const u8));
                 let copy = Pass::Blit(vec![BlitOp::Copy {
                     src: (&arena.buf, arena.at(128)),

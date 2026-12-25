@@ -471,7 +471,7 @@ impl PresentBackend for Metal {
                 None => cb.presentDrawable(presentable),
             }
             if let Some(started) = crate::frame_time::start() {
-                let timing = crate::frame_time::GpuSubmission::begin(started);
+                let timing = crate::frame_time::GpuSubmission::begin_present(started);
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                     // SAFETY: Metal passes the command buffer that completed.
                     let done = unsafe { done.as_ref() };

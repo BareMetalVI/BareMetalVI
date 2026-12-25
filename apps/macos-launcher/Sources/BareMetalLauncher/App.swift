@@ -45,6 +45,8 @@ final class AppModel {
     }
     /// The open Settings page; nil when the sheet is closed.
     var settingsPage: SettingsPage?
+    var showingSaves = false
+    var saveMessage: String?
     var switches: [SwitchInfo] = []
     var art = GameArt.empty
 
@@ -194,13 +196,62 @@ final class AppModel {
         return nil
     }
 
+    func openSaves() {
+        saveMessage = nil
+        showingSaves = true
+    }
+
+    @discardableResult
+    func addSave(name: String, folder: URL) -> Bool {
+        guard !runner.isActive, let gameFolder = settings.gameFolder else { return false }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return false }
+        var path = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        if settings.data.saveProfiles.contains(where: { $0.path == path }) {
+            saveMessage = "This folder is already in your saves."
+            return false
+        }
+        if SaveDirectory.isSlot(folder) {
+            do {
+                path = try SaveDirectory.importSlot(folder, game: gameFolder,
+                                                    library: Shell.supportDirectory.appendingPathComponent("Imported Saves")).path
+            } catch {
+                saveMessage = error.localizedDescription
+                return false
+            }
+        } else if let problem = SaveDirectory.problem(at: folder, gameFolder: gameFolder) {
+            saveMessage = problem
+            return false
+        }
+        let profile = SaveProfile(name: name, path: path)
+        var updated = settings.data
+        updated.saveProfiles.append(profile)
+        updated.selectedSaveID = profile.id
+        settings.data = updated
+        saveMessage = nil
+        return true
+    }
+
+    func selectSave(_ profile: SaveProfile?) {
+        guard !runner.isActive else { return }
+        settings.data.selectedSaveID = profile?.id
+        saveMessage = nil
+    }
+
     func launch() {
-        guard !needsGameFolder else { return }
+        guard !needsGameFolder, !runner.isActive else { return }
         if firstRunDemo {
             demoSetupComplete = true
             return
         }
         guard launchProblem == nil, let build = selectedBuild, let folder = settings.gameFolder else { return }
+        if let save = settings.selectedSaveProfile?.folder,
+           let problem = SaveDirectory.problem(at: save, gameFolder: folder) {
+            saveMessage = problem
+            showingSaves = true
+            return
+        }
+        saveMessage = nil
         let data = settings.data
         // The window mode lives in the runtime's own settings, which run-native.sh reads.
         let runtimeSettings = Shell.runtimeSettingsDirectory
@@ -212,7 +263,8 @@ final class AppModel {
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
             dataDirectory: data.dataDirectory.map { URL(fileURLWithPath: $0) },
-            cacheDirectory: data.cacheDirectory.map { URL(fileURLWithPath: $0) }), store: settings)
+            cacheDirectory: data.cacheDirectory.map { URL(fileURLWithPath: $0) },
+            saveProfile: settings.selectedSaveProfile), store: settings)
     }
 
     /// Test hook: `--autoplay <seconds>` presses Play once the launcher is ready and Stop after
@@ -250,9 +302,12 @@ struct LauncherApp: App {
                     if model.firstRunDemo {
                         model.settings.loadPresets()
                     } else {
-                        if let page = LaunchOptions.page {
+                        if let page = LaunchOptions.value("--page") {
                             await model.checkGameFolder()
-                            if !model.needsGameFolder { model.settingsPage = page }
+                            if !model.needsGameFolder {
+                                if page == "saves" { model.openSaves() }
+                                else { model.settingsPage = SettingsPage(rawValue: page) }
+                            }
                         }
                         await model.refreshBuilds()
                         await model.autoplay()
@@ -267,6 +322,8 @@ struct LauncherApp: App {
                 Button("Settings…") { model.settingsPage = .general }
                     .keyboardShortcut(",")
                     .disabled(model.needsGameFolder)
+                Button("Saves…") { model.openSaves() }
+                    .disabled(model.needsGameFolder)
             }
         }
     }
@@ -280,7 +337,6 @@ enum LaunchOptions {
         guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }
         return arguments[index + 1]
     }
-    static var page: SettingsPage? { value("--page").flatMap(SettingsPage.init(rawValue:)) }
     static var firstRunDemo: Bool {
         CommandLine.arguments.contains("--first-run-demo") ||
             Bundle.main.object(forInfoDictionaryKey: "BareMetalFirstRunDemo") as? Bool == true
@@ -316,6 +372,11 @@ struct RootView: View {
                     .environment(\.theme, model.theme)
                     .tint(model.theme.accent)
                     .accentColor(model.theme.accent)
+            }
+            .sheet(isPresented: $model.showingSaves) {
+                SavesView()
+                    .environment(model)
+                    .tint(model.theme.accent)
             }
             .alert("Setup complete", isPresented: $model.demoSetupComplete) {
                 Button("OK", role: .cancel) {}
