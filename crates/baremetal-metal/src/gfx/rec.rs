@@ -29,6 +29,8 @@ type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 type ComputeEncoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 type BlitEncoder = ProtocolObject<dyn MTLBlitCommandEncoder>;
+type StructureEncoder = ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>;
+type Structure = ProtocolObject<dyn MTLAccelerationStructure>;
 type Buf = ProtocolObject<dyn MTLBuffer>;
 type Tex = ProtocolObject<dyn MTLTexture>;
 type Fence = ProtocolObject<dyn MTLFence>;
@@ -74,6 +76,7 @@ enum Encoder {
     Render(Retained<RenderEncoder>),
     Compute(Retained<ComputeEncoder>),
     Blit(Retained<BlitEncoder>),
+    Structures(Retained<StructureEncoder>),
 }
 
 /// A replay: calls to an encoder Metal would not make are dropped.
@@ -96,6 +99,7 @@ impl Player<'_> {
             Encoder::Render(e) => e.endEncoding(),
             Encoder::Compute(e) => e.endEncoding(),
             Encoder::Blit(e) => e.endEncoding(),
+            Encoder::Structures(e) => e.endEncoding(),
         }
     }
 }
@@ -231,6 +235,29 @@ define_class!(
             self.push(|p| p.begin(p.cb.blitCommandEncoder().map(Encoder::Blit)));
             Some(self.retain())
         }
+        #[unsafe(method_id(accelerationStructureCommandEncoderWithDescriptor:))]
+        fn begin_structures_with(
+            &self,
+            desc: &MTLAccelerationStructurePassDescriptor,
+        ) -> Retained<Self> {
+            let desc = desc.retain();
+            self.push(move |p| {
+                let made =
+                    p.cb.accelerationStructureCommandEncoderWithDescriptor(&desc);
+                p.begin(Some(Encoder::Structures(made)))
+            });
+            self.retain()
+        }
+        #[unsafe(method_id(accelerationStructureCommandEncoder))]
+        fn begin_structures(&self) -> Option<Retained<Self>> {
+            self.push(|p| {
+                p.begin(
+                    p.cb.accelerationStructureCommandEncoder()
+                        .map(Encoder::Structures),
+                )
+            });
+            Some(self.retain())
+        }
         #[unsafe(method(encodeWaitForEvent:value:))]
         fn wait_event(&self, event: &Event, value: u64) {
             let event = event.retain();
@@ -280,6 +307,7 @@ define_class!(
             self.push(move |p| match &p.on {
                 Encoder::Compute(e) => e.waitForFence(&fence),
                 Encoder::Blit(e) => e.waitForFence(&fence),
+                Encoder::Structures(e) => e.waitForFence(&fence),
                 _ => {}
             });
         }
@@ -289,6 +317,7 @@ define_class!(
             self.push(move |p| match &p.on {
                 Encoder::Compute(e) => e.updateFence(&fence),
                 Encoder::Blit(e) => e.updateFence(&fence),
+                Encoder::Structures(e) => e.updateFence(&fence),
                 _ => {}
             });
         }
@@ -354,6 +383,28 @@ define_class!(
                 e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                     &buf, offset, group,
                 )
+            });
+        }
+    }
+
+    /// The acceleration structure encoder.
+    impl Recorder {
+        #[unsafe(method(buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:))]
+        fn build_structure(
+            &self,
+            structure: &Structure,
+            desc: &MTLAccelerationStructureDescriptor,
+            scratch: &Buf,
+            offset: usize,
+        ) {
+            let (structure, desc) = (structure.retain(), desc.retain());
+            let scratch = scratch.retain();
+            self.push(move |p| {
+                if let Encoder::Structures(e) = &p.on {
+                    e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                        &structure, &desc, &scratch, offset,
+                    )
+                }
             });
         }
     }
@@ -708,6 +759,20 @@ pub(super) fn record(cb: Retained<CommandBuffer>, mode: Mode) -> Retained<Comman
 pub(super) fn recorded(cb: &CommandBuffer) -> bool {
     let object: &objc2::runtime::AnyObject = cb.as_ref();
     object.class() == Recorder::class()
+}
+
+/// Runs `lost` when `cb` is replayed, if Metal would not make one of its encoders so far.
+/// Nothing is done for a `cb` that is not recorded: its encoders were refused to the caller.
+pub(super) fn on_refusal(cb: &CommandBuffer, lost: impl FnOnce() + 'static) {
+    if recorded(cb) {
+        // SAFETY: `recorded` says that `cb` is a `Recorder`.
+        let this = unsafe { &*std::ptr::from_ref(cb).cast::<Recorder>() };
+        this.push(move |p| {
+            if p.refused > 0 {
+                lost()
+            }
+        });
+    }
 }
 
 struct Job {

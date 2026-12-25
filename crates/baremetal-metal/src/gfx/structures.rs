@@ -1364,6 +1364,8 @@ impl Metal {
             e.end();
         }
         let lost = p.lost.clone();
+        rec::on_refusal(cb, move || lost.store(true, Relaxed));
+        let lost = p.lost.clone();
         let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
         let landed =
             block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
