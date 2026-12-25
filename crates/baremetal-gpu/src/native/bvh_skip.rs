@@ -10,9 +10,12 @@
 //! `verify` leaves nothing out. It counts the builds that `1` would leave out (`bvh_skip`), the
 //! dispatches of programs that walk in software (`bvh_skip_walks`), and the draws and dispatches
 //! that are given one of those structures: by the builder itself (`bvh_skip_own`, which shows that
-//! the look finds them) and by any other program (`bvh_skip_readers`, named once each).
-// shortcut: a buffer that a program finds by a number or an address in its data is not seen; its code
-// has to be read for that, as it was for those that sort and shade hits.
+//! the look finds them) and by any other program (`bvh_skip_readers`, named once each). A view of a
+//! structure counts where the program can read memory by the address in it. A program whose rays are
+//! queries has such views for the Metal structures they stand for: one that could also read them is
+//! counted by itself (`bvh_skip_query_views`) and named.
+// shortcut: what a program reads at an address in its data is not seen; the code of those named for
+// their queries has to be read for that, as it was for those that sort and shade hits.
 
 use super::command_verify::PrepMode;
 use super::host::{DescriptorBackend, EntryView, NativeHost};
@@ -187,11 +190,29 @@ fn is_builders(name: &str) -> bool {
         .any(|hash| name.contains(hash.as_str()))
 }
 
+/// How a ray query's program that also reads memory by address is given a structure.
+const QUERY: &str = "its own query's view";
+
 /// Counts a reader and names it the first time.
 fn reader(program: &str, how: &'static str, at: u64) {
     static NAMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    count(Metric::BvhSkipReaders, 1);
-    if lock(&NAMED).insert(format!("{program} {how}")) {
+    let queries = how == QUERY;
+    let metric = if queries {
+        Metric::BvhSkipQueryViews
+    } else {
+        Metric::BvhSkipReaders
+    };
+    count(metric, 1);
+    if !lock(&NAMED).insert(format!("{program} {how}")) {
+        return;
+    }
+    if queries {
+        tracing::warn!(
+            program,
+            at = format_args!("{at:#x}"),
+            "bvh skip: a ray query's program can read memory by address, its code must not read the structure"
+        );
+    } else {
         tracing::warn!(
             program,
             how,
@@ -266,17 +287,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let dwords = Self::step(HeapKind::Resource) as u32 / 4;
+        let mut own = None;
         for &(slot, entries) in &b.table_entries {
             for entry in 0..entries {
                 let (table, dword) = (usize::from(slot), entry as u32 * dwords);
                 if let Some(at) = self.structure_address(root, table, dword) {
-                    // A query's own view only names the Metal structure that is bound for it.
+                    if !(b.memory && b.view_addresses) || !meets(structures, at, 1) {
+                        continue;
+                    }
+                    // A query's own view names the Metal structure that is bound for it.
                     let query = |u: &UserData| {
                         rt::structure_slot(u).is_some() && (u.slot, u.dword) == (slot, dword)
                     };
-                    if !b.user_data.iter().any(query) && meets(structures, at, 1) {
+                    if !b.user_data.iter().any(query) {
                         return Some(("a view of it", at));
                     }
+                    own = own.or(Some((QUERY, at)));
                 } else if let Some(EntryView::Buffer { addr, size, .. }) =
                     self.entry_view(root, table, entry as u64)
                     && meets(structures, addr, u64::from(size))
@@ -285,7 +311,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        None
+        own
     }
 }
 
@@ -416,10 +442,12 @@ mod tests {
             crate::descriptor::create_cbv(null, &[at, 0, 256, 0], start + 32 * entry);
         }
         let structures = BTreeMap::from([(AT, (1024, 0))]);
-        let table = |at, entries, user_data| {
+        let table = |at, entries, user_data, by_address| {
             let b = Binding {
                 table_entries: vec![(1, entries)],
                 user_data,
+                memory: by_address,
+                view_addresses: by_address,
                 ..Binding::default()
             };
             h.given(
@@ -435,10 +463,14 @@ mod tests {
             root: RootType::Other(0x4c41_0105),
             dword: 0,
         };
-        assert_eq!(table(0, 1, Vec::new()), Some("a view of it"));
-        assert_eq!(table(0, 1, vec![query]), None, "a query's own");
-        assert_eq!(table(1, 1, Vec::new()), Some("a buffer view"));
-        assert_eq!(table(2, 2, Vec::new()), None);
+        assert_eq!(table(0, 1, Vec::new(), true), Some("a view of it"));
+        assert_eq!(table(0, 1, Vec::new(), false), None, "in reach, never read");
+        assert_eq!(table(0, 1, vec![query], false), None);
+        assert_eq!(table(0, 1, vec![query], true), Some(QUERY));
+        let both = table(0, 2, vec![query], true);
+        assert_eq!(both, Some("a buffer view"), "the reader for certain");
+        assert_eq!(table(1, 1, Vec::new(), true), Some("a buffer view"));
+        assert_eq!(table(2, 2, Vec::new(), true), None);
         let reads = |c: &Cmd<Recording>| {
             h.structure_readers(c, &structures)
                 .iter()
@@ -452,6 +484,8 @@ mod tests {
             let binding = Binding {
                 name: "compute 0123".into(),
                 table_entries: vec![(0, 1)],
+                memory: true,
+                view_addresses: true,
                 ..Binding::default()
             };
             let dispatch = Cmd::Dispatch {
