@@ -117,12 +117,13 @@ enum Reach {
 
 impl<B: DescriptorBackend> NativeHost<B> {
     /// The clears of a submission that a later pass of it does. `pre`: the copies made before each
-    /// command ([`Self::twin_copies_before`]).
+    /// command ([`Self::twin_copies_before`]). `barriers`: the barrier in front of each.
     pub(super) fn fold_clears(
         &self,
         cmds: &[&Cmd<B>],
         groups: &[Group],
         pre: &[Vec<TwinCopy<B>>],
+        barriers: &mut [BarrierBefore],
     ) -> Vec<Fold> {
         if mode() == PrepMode::Off {
             return Vec::new();
@@ -130,6 +131,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let folds: Vec<_> = (0..groups.len())
             .filter_map(|n| self.fold_clear(cmds, &groups[n..], pre))
             .collect();
+        // Such a clear has no pass to tell its barrier (`BAREMETAL_CHECK_EARLY` asks): what comes
+        // next does.
+        for fold in folds.iter().filter(|f| !f.verify) {
+            let before = std::mem::take(&mut barriers[fold.clear]);
+            barriers[fold.clear + 1] = barriers[fold.clear + 1].and(before);
+        }
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(
             baremetal_metal::frame_time::Metric::ClearsFolded,

@@ -8071,6 +8071,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 root_view_spans.push(known.then_some((start, root_views.len())));
             }
         }
+        let folds = self.fold_clears(&cmds, groups, &pre, cmd_barriers);
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
         compute_spans.reserve(groups.len());
@@ -8187,7 +8188,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
-        let folds = self.fold_clears(&cmds, groups, &pre);
         // Every draw of the submission; the passes take theirs from it in order.
         let mut streams: Vec<(usize, &B::Buffer, *const u8)> = stream_slab.take_as();
         streams.extend(prep_vertex.iter().map(|(slot, buffer, at)| (*slot, &**buffer, *at)));
