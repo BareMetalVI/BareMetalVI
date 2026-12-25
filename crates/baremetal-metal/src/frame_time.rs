@@ -226,6 +226,8 @@ metrics! {
     SyncProbe => ("sync_probe", Ms),
     PipeOfflock => ("pipe_offlock", Ms),
     PipeOfflocks => ("pipe_offlocks", Count),
+    // Compute pipelines compiled in the background before a dispatch asked for them.
+    ComputeAhead => ("compute_ahead", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -648,7 +650,7 @@ impl Metric {
                     | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
-                    | Self::PipeOfflock | Self::PipeOfflocks
+                    | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
@@ -843,6 +845,9 @@ impl Drop for Timer {
             TOTAL.add(self.metric, nanos(took));
             let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
+            if matches!(self.metric, Metric::PipeOfflock) && took >= Duration::from_millis(20) {
+                tracing::info!(ms = took.as_millis() as u64, "a new pipeline held one of the title's threads");
+            }
         }
         // On its own at the light level, which counts passes but does not time them.
         if let Some(count) = self.count {

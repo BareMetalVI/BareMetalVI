@@ -976,6 +976,9 @@ pub struct Binding {
     /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
     /// to scanning every table slot conservatively.
     pub bake_buf_masks: Option<[u64; 16]>,
+    /// The buffer words this stage computes heap indices from ([`Binding::takes_index`]): root table slot, entry in the
+    /// table, byte offset in the buffer there (`None`: at a computed one). `None`: an index that cannot be followed.
+    pub index_words: Option<Vec<(u8, u32, Option<u32>)>>,
     #[doc(hidden)]
     pub bake_meta_cache: BakeMetaCell,
 }
@@ -1013,6 +1016,7 @@ impl Default for Binding {
             typed_unchecked: false,
             every_way: false,
             bake_buf_masks: None,
+            index_words: None,
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -1098,6 +1102,17 @@ impl Binding {
                 })
             })
             .clone()
+    }
+
+    /// Whether a stage may take a view at the index in the dword at byte `offset` of the buffer that entry `entry` of the
+    /// table at root `slot` views. Not seen: a stage that finds the same buffer by a way of its own.
+    pub(super) fn takes_index(&self, slot: usize, entry: usize, offset: usize) -> bool {
+        let here = |&(s, e, at): &(u8, u32, Option<u32>)| {
+            (usize::from(s), e as usize) == (slot, entry) && at.is_none_or(|at| at as usize == offset)
+        };
+        self.split_mesh
+            || self.index_words.as_ref().is_none_or(|words| words.iter().any(here))
+            || self.ps.as_ref().is_some_and(|ps| ps.takes_index(slot, entry, offset))
     }
 
     /// The stage's argument plan (`BAREMETAL_ARG_PLAN`), made at first use.
@@ -1354,6 +1369,7 @@ impl Binding {
             every_way: baremetal_shader::Container::parse(&shader.dxil)
                 .is_ok_and(|c| c.part(baremetal_shader::FourCC::PRIV).is_some()),
             bake_buf_masks: info.bake_buf_masks,
+            index_words: info.index_words,
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -1462,6 +1478,7 @@ struct DxilInfo {
     has_buffer_uav: bool,
     has_typed_buffer_uav: bool,
     bake_buf_masks: Option<[u64; 16]>,
+    index_words: Option<Vec<(u8, u32, Option<u32>)>>,
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -1491,6 +1508,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             has_buffer_uav: true,
             has_typed_buffer_uav: true,
             bake_buf_masks: None,
+            index_words: None,
         })
 }
 
@@ -1557,6 +1575,14 @@ fn scan_dxil_info(
         And(u32, u32),
         Select(u32, u32),
         Phi(u32, u16),
+        /// Computed from these values (in `phi_args`), and in no other way known here.
+        From(u32, u16),
+        /// A handle of the view at a heap index, or of a root view.
+        Handle(Option<u32>),
+    }
+    fn from(values: &[u32], all: &mut Vec<u32>) -> Node {
+        all.extend(values);
+        Node::From((all.len() - values.len()) as u32, values.len() as u16)
     }
 
     struct HeapHandle {
@@ -1606,6 +1632,7 @@ fn scan_dxil_info(
     let mut fn_cbuf_load_i32: Option<u64> = None;
     let mut fn_raw_buf_load_f32: Option<u64> = None;
     let mut texture_reads = Vec::new();
+    let mut input_reads = Vec::new();
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
@@ -1616,6 +1643,7 @@ fn scan_dxil_info(
     let mut bake_buf_masks = [0u64; 16];
     let mut bake_buf_unbounded = false;
     let mut texture_indices = Vec::new();
+    let mut index_words = Some(Vec::new());
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
 
@@ -1799,6 +1827,8 @@ fn scan_dxil_info(
                                             || scratch.starts_with(b"dx.op.sample")
                                         {
                                             texture_reads.push(val_id);
+                                        } else if scratch.starts_with(b"dx.op.loadInput.") {
+                                            input_reads.push(val_id);
                                         }
                                     } else {
                                         for _ in 0..n {
@@ -1879,7 +1909,7 @@ fn scan_dxil_info(
                                                 8 => Node::LShr(a, b),
                                                 10 => Node::And(a, b),
                                                 11 => Node::Or(a, b),
-                                                _ => Node::Other,
+                                                _ => from(&[a, b], &mut phi_args),
                                             };
                                             nodes.push(node);
                                             inst_id += 1;
@@ -1894,7 +1924,7 @@ fn scan_dxil_info(
                                                 Some(Node::RawWord { index, offset }) if ops.get(2) == Some(&11) => {
                                                     Node::RawBits { index, offset }
                                                 }
-                                                _ => Node::Other,
+                                                _ => from(&[v], &mut phi_args),
                                             };
                                             nodes.push(node);
                                             inst_id += 1;
@@ -1913,7 +1943,7 @@ fn scan_dxil_info(
                                                 Some(Node::RawLoad { index, offset }) if idx == 0 => {
                                                     Node::RawWord { index, offset }
                                                 }
-                                                _ => Node::Other,
+                                                _ => from(&[agg], &mut phi_args),
                                             };
                                             nodes.push(node);
                                             inst_id += 1;
@@ -1942,7 +1972,12 @@ fn scan_dxil_info(
                                             nodes.push(Node::Phi(start, len));
                                             inst_id += 1;
                                         }
-                                        20 | 28 | 38 | 43 | 46 => {
+                                        // A comparison: its yes or no is no index.
+                                        28 => {
+                                            nodes.push(Node::From(0, 0));
+                                            inst_id += 1;
+                                        }
+                                        20 | 38 | 43 | 46 => {
                                             nodes.push(Node::Other);
                                             inst_id += 1;
                                         }
@@ -1983,7 +2018,7 @@ fn scan_dxil_info(
                                                     Some((0, MEMORY_SPACE, 0)) => Node::MemoryTable,
                                                     _ => {
                                                         bake_buf_unbounded = true;
-                                                        Node::Other
+                                                        Node::Handle(None)
                                                     }
                                                 }
                                             } else if Some(callee) == fn_annotate && ops.len() == 7 {
@@ -1999,7 +2034,9 @@ fn scan_dxil_info(
                                                 }
                                                 let may_be_typed_kind = kind.is_none() || kind == Some(10);
                                                 let mut raw = None;
+                                                let mut of = None;
                                                 if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
+                                                    of = Some(handle.index);
                                                     handle.annotated = true;
                                                     handle.writes |= is_uav;
                                                     handle.typed_buffer |= may_be_typed_kind;
@@ -2025,13 +2062,13 @@ fn scan_dxil_info(
                                                     _ if !is_uav && matches!(kind, Some(1..=9)) => {
                                                         Node::TextureHandle(h_val)
                                                     }
-                                                    _ => raw.map_or(Node::Other, Node::RawHandle),
+                                                    _ => raw.map_or(Node::Handle(of), Node::RawHandle),
                                                 }
                                             } else if Some(callee) == fn_cbuf_load_i32 && ops.len() == 7 {
                                                 let cbv_h = u32::try_from(arg(1)?).ok()?;
                                                 match (node_at(cbv_h, &nodes), const_raw(arg(2)?)) {
                                                     (Some(Node::UserCbv), Some(row)) => Node::UserRow(row),
-                                                    _ => Node::Other,
+                                                    _ => from(&[cbv_h], &mut phi_args),
                                                 }
                                             } else if Some(callee) == fn_raw_buf_load_f32 && ops.len() == 10 {
                                                 let srv_h = u32::try_from(arg(1)?).ok()?;
@@ -2040,7 +2077,7 @@ fn scan_dxil_info(
                                                     Some(Node::RawHandle(index)) if const_raw(arg(4)?) == Some(1) => {
                                                         Node::RawLoad { index, offset: u32::try_from(arg(2)?).ok()? }
                                                     }
-                                                    _ => Node::Other,
+                                                    _ => from(&[srv_h], &mut phi_args),
                                                 }
                                             } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
                                                 let idx_val = u32::try_from(arg(1)?).ok()?;
@@ -2082,6 +2119,7 @@ fn scan_dxil_info(
                                                 {
                                                     has_buffer_uav = true;
                                                     typed_buf_unbounded = true;
+                                                    index_words = None;
                                                 }
                                                 if texture_reads.contains(&callee)
                                                     && let Some(h) = arg(1).and_then(|id| u32::try_from(id).ok())
@@ -2090,7 +2128,17 @@ fn scan_dxil_info(
                                                 {
                                                     handle.sampled = true;
                                                 }
-                                                Node::Other
+                                                let args: Option<Vec<u32>> = (1..ops.len() - 4).map(|k| u32::try_from(arg(k)?).ok()).collect();
+                                                match args.filter(|_| !input_reads.contains(&callee)) {
+                                                    // What an operation on a view gives comes from the view, not from where in it.
+                                                    Some(args) => match args.first().and_then(|&h| node_at(h, &nodes)) {
+                                                        Some(Node::Handle(_) | Node::RawHandle(_) | Node::TextureHandle(_) | Node::UserCbv | Node::MemoryTable) => {
+                                                            from(&args[..1], &mut phi_args)
+                                                        }
+                                                        _ => from(&args, &mut phi_args),
+                                                    },
+                                                    None => Node::Other,
+                                                }
                                             };
                                             nodes.push(node);
                                             inst_id += 1;
@@ -2427,6 +2475,7 @@ fn scan_dxil_info(
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
                         let mut local = Vec::new();
+                        let mut computed = Vec::new();
                         for handle in heap_handles {
                             if !handle.annotated {
                                 has_buffer_uav = true;
@@ -2482,6 +2531,7 @@ fn scan_dxil_info(
                                     }
                                 }
                             } else {
+                                computed.push(idx_id);
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
                                 if may_be_typed {
@@ -2490,6 +2540,40 @@ fn scan_dxil_info(
                                 if may_be_bake_buf {
                                     bake_buf_unbounded = true;
                                 }
+                            }
+                        }
+                        // Back from the indices no table gives to the buffer words they are computed from.
+                        let mut followed = vec![false; nodes.len()];
+                        while let Some(v) = computed.pop() {
+                            // Below the first instruction are only constants.
+                            let Some(k) = u64::from(v).checked_sub(inst_base) else { continue };
+                            if followed.get_mut(k as usize).is_some_and(|f| std::mem::replace(f, true)) {
+                                continue;
+                            }
+                            let (view, offset) = match node_of(v) {
+                                Some(
+                                    Node::Add(a, b) | Node::Sub(a, b) | Node::LShr(a, b) | Node::Shl(a, b)
+                                    | Node::And(a, b) | Node::Or(a, b) | Node::Select(a, b),
+                                ) => {
+                                    computed.extend([a, b]);
+                                    continue;
+                                }
+                                Some(Node::Phi(start, len) | Node::From(start, len)) => {
+                                    computed.extend(&phi_args[start as usize..start as usize + usize::from(len)]);
+                                    continue;
+                                }
+                                Some(Node::RawLoad { index, offset } | Node::RawWord { index, offset } | Node::RawBits { index, offset }) => (index, constant(offset)),
+                                Some(Node::RawHandle(index) | Node::Handle(Some(index))) => (index, None),
+                                // Memory the program wrote itself, or what the stage before it gave.
+                                Some(Node::Other) | None => {
+                                    index_words = None;
+                                    break;
+                                }
+                                // User data, root views, title memory by address, textures.
+                                Some(_) => continue,
+                            };
+                            if let (Some(words), Some((slot, entry))) = (&mut index_words, raw_view(view)) {
+                                words.push((slot, entry, offset));
                             }
                         }
                     }
@@ -2524,6 +2608,7 @@ fn scan_dxil_info(
         has_buffer_uav: has_buffer_uav || !complete,
         has_typed_buffer_uav,
         bake_buf_masks: (!bake_buf_unbounded && complete).then_some(bake_buf_masks),
+        index_words: index_words.filter(|_| complete),
     })
 }
 

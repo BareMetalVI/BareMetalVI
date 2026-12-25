@@ -382,9 +382,9 @@ fn main() -> Result<()> {
                     paths.is_empty(),
                     "on a Mac the warm-up translates the containers earlier runs kept, not files: give no paths"
                 );
-                warm::native(jobs)?;
+                let every = warm::native(jobs)?;
                 if pipelines {
-                    warm::pipelines();
+                    warm::pipelines(every);
                 }
                 Ok(())
             }

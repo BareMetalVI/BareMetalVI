@@ -226,10 +226,10 @@ fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
     );
 }
 
-/// The texture indices found in a pixel shader whose table 1 entry 7 (in `s[12:15]`) and table 2
-/// entry 20 (in `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a heap
-/// index in entry 20 that it then samples through.
-fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
+/// The binding of a pixel shader whose table 1 entry 7 (in `s[12:15]`) and table 2 entry 20 (in
+/// `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a word in entry 20.
+/// `index` makes it the heap index that the shader then samples through.
+fn indexing_through(offset: &[u32], index: &[u32]) -> crate::native::list::Binding {
     let mut code = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xBE87_0380, // s_mov_b32 s7, 0
@@ -241,15 +241,19 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
     code.extend_from_slice(&[
         0xF420_0548, 0x2A00_0000, // s_buffer_load_dword s21, s[16:19], s21
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ]);
+    code.extend_from_slice(index);
+    code.extend_from_slice(&[
         0x8F15_8515, // s_lshl_b32 s21, s21, 5
         0xBE83_0380, // s_mov_b32 s3, 0
         0xF40C_0101, 0x2A00_0000, // s_load_dwordx8 s[4:11], s[2:3], s21
     ]);
     code.extend_from_slice(&PS_HEAP[3..]);
-    use baremetal_shader::native::{NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use baremetal_shader::native::{NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource};
     let param = |root, user_data, slot| RootParam {
         root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
     };
+    let input = PsInput { usage: Usage::Generic, row: 0, mask: 1, attr: 0, flat: true, fp16: false, pack2: false, row2: 0 };
     let used = |table_offset_dwords, user_data, slot| UsedResource {
         kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 4,
         user_data, slot,
@@ -264,7 +268,7 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
             param(RootType::Table, 6, 2),
         ],
         used: vec![used(56, 4, 1), used(160, 6, 2)],
-        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        io: StageIo::Ps { inputs: vec![input], input_addr: 0, db_shader_control: 0, patches: vec![] },
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     use baremetal_shader::{Container, emit, io, ir, resource, structure};
@@ -277,7 +281,39 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
     let resources = resource::track(&ir, &program.layout, program.stage, Some(&structured)).unwrap();
     let raised = io::raise(&ir, &program).unwrap();
     let ps = emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap();
-    crate::native::list::Binding::of(&ps).texture_indices
+    crate::native::list::Binding::of(&ps)
+}
+
+/// The texture indices [`indexing_through`] finds with no more to an index than its word.
+fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
+    indexing_through(offset, &[]).texture_indices
+}
+
+/// The words a program takes as heap indices are found through what it computes with them. A word
+/// that only says where the index is, is none.
+#[test]
+fn the_words_that_become_heap_indices_are_found() {
+    let taken = |offset: &[u32], index: &[u32]| {
+        let b = indexing_through(offset, index);
+        [(1, 7, 28), (1, 7, 32), (2, 20, 8), (2, 20, 12)].map(|(slot, entry, at)| b.takes_index(slot, entry, at))
+    };
+    let words = [
+        0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+        0xF420_0586, 0xFA00_0020, // s_buffer_load_dword s22, s[12:15], 32
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    let with = |last: &[u32]| [&words[..], last].concat();
+    let fixed = with(&[0xBE95_0388]); // s_mov_b32 s21, 8
+    let loaded = with(&[0x8015_8814]); // s_add_u32 s21, s20, 8
+    assert_eq!(taken(&fixed, &[]), [false, false, true, false]);
+    assert_eq!(taken(&loaded, &[]), [false, false, true, true], "at an offset only the program knows");
+    let mixed = [0x8915_1615]; // s_xor_b32 s21, s21, s22
+    assert_eq!(taken(&fixed, &mixed), [false, true, true, false]);
+    let handed = [
+        0xC83E_0002, // v_interp_mov_f32 v15, p0, attr0.x
+        0x7E2A_050F, // v_readfirstlane_b32 s21, v15
+    ];
+    assert_eq!(taken(&fixed, &handed), [true; 4], "whatever the stage before took it from");
 }
 
 /// A texture index read from a raw table SRV at an offset that is a dword of another raw table

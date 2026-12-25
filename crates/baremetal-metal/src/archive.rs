@@ -28,6 +28,7 @@
 //! those of a write that fails otherwise (a full disk), or at an exit with no time left to split
 //! it. A file Metal refuses (another GPU or OS) is deleted.
 
+use baremetal_platform::thread;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -307,7 +308,9 @@ impl Archive {
     }
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
-        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES)
+        // The compute pipelines made ahead are about 1 GB, and must not push out what runs drew.
+        let ahead = baremetal_core::switches::COMPUTE_AHEAD.var().is_ok();
+        Self::open_in_capped(dev, dir, MAX_ARCHIVE_BYTES << u32::from(ahead))
     }
 
     fn open_in_capped(dev: &Dev, dir: &std::path::Path, max_bytes: u64) -> Option<Arc<Archive>> {
@@ -872,6 +875,11 @@ pub fn compile_cpu_time() -> Duration {
         .total(Instant::now())
 }
 
+thread_local! {
+    /// Compiles the calling thread asked for: pipelines no archive had.
+    pub(crate) static COMPILES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn compile_with_deadline<P: 'static>(
     what: &str,
     crash_key: &str,
@@ -892,6 +900,7 @@ fn compile_within<P: 'static>(
         let _compiling = CompileSpan::enter();
         Sendable(compile())
     };
+    COMPILES.set(COMPILES.get() + 1);
     let late_key = crash_key.to_owned();
     let started = Instant::now();
     let made = with_deadline(deadline, job, move |r| {
@@ -984,7 +993,13 @@ fn with_deadline<T: Send + 'static>(
     let gave_up = Arc::new(Mutex::new(false));
     let (tx, rx) = mpsc::channel();
     let flag = gave_up.clone();
+    // Metal's compiler service works in the class of the thread that asks, and a new thread starts
+    // in the default class, whatever its maker's.
+    let background = thread::current_qos_class() == thread::QOS_CLASS_UTILITY;
     std::thread::spawn(move || {
+        if background {
+            thread::background();
+        }
         let r = f();
         let gave_up = flag.lock().unwrap_or_else(|e| e.into_inner());
         if *gave_up {
@@ -1215,6 +1230,17 @@ mod tests {
         );
         assert_eq!(slow, None);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(2));
+    }
+
+    #[test]
+    fn a_background_threads_compile_stays_in_the_background() {
+        let asked = || with_deadline(Duration::from_secs(5), thread::current_qos_class, |_| ()).unwrap();
+        assert_eq!(asked(), thread::QOS_CLASS_DEFAULT);
+        let asked = std::thread::spawn(move || {
+            thread::background();
+            asked()
+        });
+        assert_eq!(asked.join().unwrap(), thread::QOS_CLASS_UTILITY);
     }
 
     /// A compile refused at its deadline that then ends without an error is kept (in the archive,
