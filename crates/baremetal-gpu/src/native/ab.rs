@@ -540,7 +540,6 @@ mod tests {
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
             "SHADER_OPT=1;60s",
-            "SHADER_OPT_B=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
@@ -557,6 +556,7 @@ mod tests {
             ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
+            ("SHADER_OPT_B=1;60s", crate::native::shaders::second_bits() != 0),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
         }
