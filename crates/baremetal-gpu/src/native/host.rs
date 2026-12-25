@@ -4643,13 +4643,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             else { return Ok(true); };
             Some(view)
         } else { None };
+        // Whether the entry has this very view already.
+        let again = heap.mirrored.borrow().get(&index).is_some_and(|stamp| stamp.record == record);
         Self::forget_entry(heap, index);
         #[cfg(not(target_os = "macos"))]
         let direct_guest = false;
         let miss = if direct_guest {
             mirror_cache::Miss::Uncacheable
         } else {
-            match self.cached_mirror(heap, index, record, memory, epoch, promote_typed) {
+            match self.cached_mirror(heap, index, record, memory, epoch, promote_typed, again) {
                 Ok(()) => return Ok(true),
                 Err(reason) => reason,
             }
@@ -4800,12 +4802,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 let typed_info = typed_buffer(&view, &resources);
                 // Every scan writes a direct view again, and an earlier command may still read its entry as a texel buffer.
-                let texels = direct_guest && self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
-                    .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain);
+                let texels = if direct_guest {
+                    self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
+                        .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain)
+                } else {
+                    again && !promote_typed && typed_info.is_some() && self.stays_typed(heap, index)
+                };
                 let kept = typed_info.is_some_and(|(fmt, writable, _)| {
                     texels && self.backend.write_typed_buffer(&heap.heap, index, &buf, ptr, size, fmt, writable)
                 });
                 if !kept { self.backend.write_buffer(&heap.heap, index, &buf, ptr, size); }
+                // The cache takes the plain entry.
+                cacheable &= !kept;
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
@@ -7919,6 +7927,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(prep);
         batch_check.report(self.submissions.get());
         self.translate_guests();
+        #[cfg(target_os = "macos")]
+        self.keep_typed_views();
         #[cfg(target_os = "macos")]
         self.name_typed_readers(lists);
 
