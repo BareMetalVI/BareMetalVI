@@ -102,10 +102,9 @@ pub(super) fn most(p: &Program) -> Option<(usize, usize)> {
     on().then_some((GROWTH.0 * insts, GROWTH.1 * insts))
 }
 
-/// Programs that keep the form in step, by the MD5 of their code (#745): eight that ran slower on
-/// their own branches on an M5 Pro, three whose lanes take turns at an atomic, which may then come in
-/// another order, and fourteen no made-up input takes through, so no GPU has run them in this form.
-const IN_STEP: [u128; 25] = [
+/// Programs that keep the form in step, by the MD5 of their code (#745). These ran slower on their own
+/// branches on an M5 Pro.
+const SLOWER: [u128; 8] = [
     0x74e2_5c6e_f28a_5ff5_adf7_417c_4d2d_13d9,
     0x5646_47f1_e19f_d2d1_8559_3299_e7cc_cc28,
     0xaf5b_e36c_a536_28d6_93a3_c3fc_3210_eb4f,
@@ -114,9 +113,15 @@ const IN_STEP: [u128; 25] = [
     0xde1a_3395_1db0_7292_772b_a46f_5797_a4dc,
     0x7ea4_e2cc_6def_292b_7e24_1e5f_216f_fe40,
     0x8977_62cd_a308_5423_0192_eff5_6413_b3b0,
+];
+/// The lanes of these take turns at an atomic, which may then come in another order.
+const TURNS: [u128; 3] = [
     0xc0bf_8130_375a_1e8f_be5c_df74_dbe4_a566,
     0x0b84_27ec_8564_17a6_bdd9_772e_dcbe_3f3c,
     0xb593_bec9_a8d4_8b25_ac23_9ba2_7fe2_d849,
+];
+/// No made-up input takes these through, so no GPU has run them on their own branches.
+const UNTESTED: [u128; 14] = [
     0xa51f_6592_e986_e8dd_0b8d_1d76_5ca8_2c94,
     0x7e6b_2547_5365_ef46_c75d_8437_b848_3677,
     0xaf87_d979_c9dd_f5d4_b5e5_08d2_16e8_7294,
@@ -134,7 +139,8 @@ const IN_STEP: [u128; 25] = [
 ];
 
 pub(super) fn stays_in_step(code: &[u8]) -> bool {
-    IN_STEP.contains(&u128::from_be_bytes(crate::emit::container::md5(code)))
+    let code = u128::from_be_bytes(crate::emit::container::md5(code));
+    SLOWER.contains(&code) || TURNS.contains(&code) || UNTESTED.contains(&code)
 }
 
 /// Runs `lower` as a lowering in this form: its result, and the places it asked for.
