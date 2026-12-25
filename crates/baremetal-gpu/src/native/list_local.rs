@@ -1576,28 +1576,50 @@ pub(super) enum HeapRoot<'a> {
     Constants(&'a [u32]),
 }
 
-/// A recorded draw or dispatch whose shaders index the resource heap `heap`.
+/// A draw or dispatch whose shaders index the resource heap `heap`.
 pub(super) struct HeapDraw<'a> {
     pub binding: &'a Binding,
     pub heap: &'a NativeHeap<Metal>,
+    /// Where the heap's `Rc` is: the list's interned heap ([`fast_heap`]), or a command of a list that was held
+    /// ([`held_heap`]).
     pub heap_slot: u32,
     pub dispatch: bool,
-    entries: &'a [FastRootEntry],
-    fast: &'a FastState<Metal>,
+    args: Args<'a>,
+}
+
+/// The root arguments of a [`HeapDraw`].
+enum Args<'a> {
+    Recorded(&'a [FastRootEntry], &'a FastState<Metal>),
+    /// Of a list that was held, and the heaps by whose places its tables' heaps are numbered.
+    Held(&'a [Option<Root<Metal>>], &'a [Rc<NativeHeap<Metal>>]),
 }
 
 impl<'a> HeapDraw<'a> {
     pub fn root(&self, slot: usize) -> Option<HeapRoot<'a>> {
-        Some(match *self.entries.get(slot)? {
-            FastRootEntry::None => return None,
-            FastRootEntry::View(a) => HeapRoot::View(a),
-            FastRootEntry::Table(h, at) => HeapRoot::Table(h, self.fast.heaps[h as usize].inner.as_deref()?, at),
-            FastRootEntry::Constants(w) => HeapRoot::Constants(&self.fast.root_words[w.range()]),
+        Some(match self.args {
+            Args::Recorded(entries, fast) => match *entries.get(slot)? {
+                FastRootEntry::None => return None,
+                FastRootEntry::View(a) => HeapRoot::View(a),
+                FastRootEntry::Table(h, at) => HeapRoot::Table(h, fast.heaps[h as usize].inner.as_deref()?, at),
+                FastRootEntry::Constants(w) => HeapRoot::Constants(&fast.root_words[w.range()]),
+            },
+            Args::Held(roots, heaps) => match roots.get(slot)?.as_ref()? {
+                Root::View(a) => HeapRoot::View(*a),
+                Root::Table(heap, at) => {
+                    let known = heaps.iter().position(|h| Rc::ptr_eq(h, heap));
+                    HeapRoot::Table(known.map_or(u32::MAX, |h| h as u32), heap, *at)
+                }
+                Root::Constants(words) => HeapRoot::Constants(words),
+            },
         })
     }
 
     pub fn roots(&self) -> impl Iterator<Item = (usize, HeapRoot<'a>)> {
-        (0..self.entries.len()).filter_map(|slot| Some((slot, self.root(slot)?)))
+        let len = match self.args {
+            Args::Recorded(entries, _) => entries.len(),
+            Args::Held(roots, _) => roots.len(),
+        };
+        (0..len).filter_map(|slot| Some((slot, self.root(slot)?)))
     }
 }
 
@@ -1625,7 +1647,38 @@ pub(super) fn heap_draws<'a>(l: &'a MetalList, range: std::ops::Range<usize>, mu
             last = None;
         }
         let Some(heap) = fast.heaps[heap_slot as usize].inner.as_deref() else { continue };
-        visit(&HeapDraw { binding, heap, heap_slot, dispatch, entries: &fast.root_entries[roots.range()], fast });
+        let args = Args::Recorded(&fast.root_entries[roots.range()], fast);
+        visit(&HeapDraw { binding, heap, heap_slot, dispatch, args });
+    }
+}
+
+/// [`heap_draws`] for a list that was held: every one, as `HeapDrawScan::visit_native_list` takes them.
+pub(super) fn held_draws<'a>(
+    l: &'a super::list::NativeList<Metal>,
+    range: std::ops::Range<usize>,
+    heaps: &'a [Rc<NativeHeap<Metal>>],
+    mut visit: impl FnMut(&HeapDraw<'a>),
+) {
+    for at in range {
+        let (binding, root, heap, dispatch) = match &l.cmds[at] {
+            Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } => (&**b, root, heap, false),
+            Cmd::Dispatch { pso, root, heaps: (Some(heap), _), .. } => match &pso.binding {
+                Some(b) => (b, root, heap, true),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if super::textures::bake::is_heap_draw(binding) {
+            visit(&HeapDraw { binding, heap, heap_slot: at as u32, dispatch, args: Args::Held(root, heaps) });
+        }
+    }
+}
+
+/// The resource heap that command `at` of a list that was held is bound with.
+pub(super) fn held_heap(l: &super::list::NativeList<Metal>, at: u32) -> Rc<NativeHeap<Metal>> {
+    match &l.cmds[at as usize] {
+        Cmd::Draw { heaps: (Some(heap), _), .. } | Cmd::Dispatch { heaps: (Some(heap), _), .. } => heap.clone(),
+        _ => unreachable!("`held_draws` gives only commands with a heap"),
     }
 }
 

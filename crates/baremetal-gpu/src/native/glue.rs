@@ -1138,6 +1138,7 @@ fn with_title_untraced<R>(
                 );
                 let mut title = Title::new(metal, pools().clone());
                 title.set_texture_budget(budget);
+                title.held_split = Some(super::textures::bake::list_split::scan_released);
                 fence_access::install(&mut title);
                 super::list_local::reset_all();
                 *guard = Some(Shared(title, TitleDeferScratch::default()));

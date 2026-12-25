@@ -86,6 +86,12 @@ What the frame's command buffers wait for on the GPU before they start:
   limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
 - `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
   `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
+- `held_arrive_saved`: waiting lists that submissions no longer look at
+  ([`BAREMETAL_HELD_ARRIVE`](BAREMETAL_HELD_ARRIVE.md)), each time one does not. `held_arrive_looks`: looks at lists whose
+  waits hold, `held_arrive_lists`: the lists in them, `held_arrive`: their time, uploads included, on any thread.
+  It is part of `sync_named_ensure` and, on several threads, of the `sync_named_split` fields as well.
+  `held_arrive_wait_us`: the longest that the looks of one pump kept a list that could have gone, in microseconds.
+  `held_arrive_differs`, `held_arrive_missed`: faults that its `verify` found.
 
 ## Draws on the encode thread (#1023)
 

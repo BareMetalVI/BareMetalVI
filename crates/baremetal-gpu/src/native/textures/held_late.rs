@@ -154,7 +154,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Where slot `index` of `heap` is and what is in it, zeros if it cannot be read.
-    fn slot(&self, heap: &NativeHeap<B>, index: usize) -> (u64, Slot) {
+    pub(super) fn slot(&self, heap: &NativeHeap<B>, index: usize) -> (u64, Slot) {
         let slot = self.host.read_guest_slot(heap, index, self.host.records_readable_heap(heap));
         (heap.start + index as u64 * 32, slot.unwrap_or_default())
     }

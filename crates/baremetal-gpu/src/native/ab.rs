@@ -48,10 +48,11 @@ pub(super) enum Switch {
     CoveredNamed,
     RayQueries,
     TypedOnce,
+    HeldArrive,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 35] = [
+    const ALL: [(Self, switches::Switch); 36] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -87,6 +88,7 @@ impl Switch {
         (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
         (Self::TypedOnce, switches::TYPED_ONCE),
+        (Self::HeldArrive, switches::HELD_ARRIVE),
     ];
 
     /// The switch whose full name is `name`.

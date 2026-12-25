@@ -549,6 +549,17 @@ metrics! {
     ValueLateNamed => ("value_late_named", Count),
     ValueLateMissed => ("value_late_missed", Count),
     ValueLateUnjudged => ("value_late_unjudged", Count),
+    // `BAREMETAL_HELD_ARRIVE`: looks of submissions at lists that wait which were left out, looks at lists whose waits
+    // hold, the lists in them, their time, and the longest that a list which could go was kept by them (microseconds).
+    // `verify`: view slots in which such a look differs from a scan right before the lists go, and lists that a second
+    // pump left although their waits held.
+    HeldArriveSaved => ("held_arrive_saved", Count),
+    HeldArriveLooks => ("held_arrive_looks", Count),
+    HeldArriveLists => ("held_arrive_lists", Count),
+    HeldArrive => ("held_arrive", Ms),
+    HeldArriveWaitUs => ("held_arrive_wait_us", Count),
+    HeldArriveDiffers => ("held_arrive_differs", Count),
+    HeldArriveMissed => ("held_arrive_missed", Count),
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
@@ -672,6 +683,8 @@ impl Metric {
                     | Self::EveryWayDispatches
                     | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
+                    | Self::HeldArriveSaved | Self::HeldArriveLooks | Self::HeldArriveLists | Self::HeldArrive
+                    | Self::HeldArriveWaitUs | Self::HeldArriveDiffers | Self::HeldArriveMissed
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
                     | Self::RefreshesLeft | Self::FenceOfflockHits
