@@ -45,6 +45,8 @@ mod staging;
 mod subresource;
 
 #[cfg(target_os = "macos")]
+mod exposure_trace;
+#[cfg(target_os = "macos")]
 pub(super) mod write_watch;
 #[cfg(target_os = "macos")]
 pub use write_watch::{note_texture_copy, note_texture_write};
@@ -2608,6 +2610,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .flatten();
         #[cfg(target_os = "macos")]
         life::made(key, &info);
+        #[cfg(target_os = "macos")]
+        exposure_trace::made(key, &info);
         self.pending.insert(key, info);
         if let Some(placed) = placed {
             self.alias_placed_late(placed, key);
