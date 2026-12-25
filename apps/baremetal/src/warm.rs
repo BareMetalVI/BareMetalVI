@@ -487,6 +487,16 @@ pub fn before_title() {
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
     );
+    if let Some(places) = shaders::second_forms_by_place() {
+        tracing::info!("second forms by place: {places}");
+    }
+}
+
+/// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new
+/// `BAREMETAL_SHADER_OPT` value or translator, whose first run otherwise compiles for one to three minutes.
+pub fn pipelines() {
+    before_title();
+    while baremetal_gpu::save_pipeline_archives(Duration::from_secs(60)) > 0 {}
 }
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.

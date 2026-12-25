@@ -14,6 +14,7 @@ mod synchronized;
 mod exchanges;
 mod legacy_mul;
 mod same_lanes;
+mod reuse;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]

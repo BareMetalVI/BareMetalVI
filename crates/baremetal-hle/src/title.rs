@@ -479,7 +479,10 @@ pub mod arm64 {
                         provenance: Provenance::Title,
                     } => {
                         report.title += 1;
-                        address
+                        let name = entry.symbol.to_string();
+                        crate::rt_builder::observed(&module.dll, &name, address)
+                            .and_then(|ours| stub_named(ours, Some(format!("{}!{name}", module.dll))))
+                            .unwrap_or(address)
                     }
                     Resolution::Found {
                         address,

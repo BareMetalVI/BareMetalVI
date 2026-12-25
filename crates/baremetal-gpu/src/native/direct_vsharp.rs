@@ -152,7 +152,8 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
-            return Some(GuestClaim::Cpu);
+            // The view of a texture keeps the check of the buffer that was there, which can have been a texel buffer.
+            return Some(guest_state.claim_non_guest(index, VIEW_TAG, PrepMode::On));
         }
         if prev_stamp.is_some_and(|s| {
             s.direct_pool == Some(tail) && s.record == record && host.stamp_current(s, memory, resources)
@@ -1214,22 +1215,57 @@ pub(super) mod tests {
         let mut records = [[0u32; 8]; 16];
         let (host, heap) = setup_direct_host(&mut records);
         host.register_texture(KEY, &Rc::new(KEY));
-        for index in 0..3 {
+        for index in 0..4 {
             let handle = heap.start + index * 32;
             crate::descriptor::record(handle, crate::descriptor::View::Shader(KEY, None));
             assert_eq!(host.mirror(handle), Ok(true));
         }
-        // One that the CPU writes and one that the GPU translates.
+        let read = || host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&Binding { table_entries: vec![(0, 4)], ..Binding::default() }));
+        // One that the CPU writes, one that the GPU translates, and one that a view the host keeps follows.
         write_guest_slot(&mut records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
         write_guest_slot(&mut records[1], u32::MAX, 1, struct_vsharp(0x7000_1000, 8, 8));
+        write_guest_slot(&mut records[2], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
         host.register_texture(KEY, &Rc::new(KEY + 1));
         host.remirror_shown(KEY);
-        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&Binding { table_entries: vec![(0, 3)], ..Binding::default() }));
+        read();
+        crate::descriptor::record(heap.start + 2 * 32, crate::descriptor::View::Constant(0x7000_0800, 512));
+        read();
         host.release_resource(KEY);
         assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 256]);
         assert!(heap.guest.borrow().claims(1) && heap.heap.slots[1] != [0; 3]);
-        assert_eq!(heap.heap.slots[2], [0; 3]);
+        assert_eq!(heap.heap.slots[2], [0x3000_0800, 0, 512]);
+        assert_eq!(heap.heap.slots[3], [0; 3]);
         assert_eq!(*heap.heap.released.borrow(), [0, 1], "neither keeps the texture");
+        crate::descriptor::forget(KEY);
+    }
+
+    /// The host's mark of a texel buffer goes with it: a slot that kept it would not get the same buffer again, nor lose the
+    /// texture when that is released.
+    #[test]
+    fn a_texture_over_a_texel_buffer_takes_its_mark() {
+        const KEY: usize = 0x51_0750_0000;
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        host.register_texture(KEY, &Rc::new(KEY));
+        let read = |typed_buffers| {
+            let roots = [Some(Root::Table(heap.clone(), 0))];
+            let binding = Binding { table_entries: vec![(0, 1)], typed_buffers, ..Binding::default() };
+            host.remirror_tables(&roots, Some(&binding));
+            host.materialize_typed_buffers(&roots, Some(&binding), None);
+            host.backend.argument_words(&heap.heap, 0).unwrap()
+        };
+        write_guest_slot(&mut records[0], u32::MAX, 1, struct_vsharp(0x7000_0400, 8, 16));
+        // It starts at element 64 of its texture.
+        let (slot, buffer) = (records[0], [0x3000_0400, 1, 64 << 32 | 128]);
+        for _ in 0..2 {
+            records[0] = slot;
+            assert_eq!(read(true), buffer);
+            crate::descriptor::record(heap.start, crate::descriptor::View::Shader(KEY, None));
+            assert_eq!(records[0][3], slot[3], "the old check stays");
+            assert_ne!(read(false), buffer);
+        }
+        host.release_resource(KEY);
+        assert_eq!(heap.heap.slots[0], [0; 3]);
         crate::descriptor::forget(KEY);
     }
 

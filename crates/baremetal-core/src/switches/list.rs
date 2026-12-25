@@ -104,9 +104,9 @@ super::switches! {
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
     KEYS: List = "unset", Hle, Stable, Value,
-        "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
+        "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
-        "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+        "File path: each <key>[:<held>] line appended while the title runs is held that long, or 0.2 s (live input)";
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
     MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
@@ -188,7 +188,7 @@ super::switches! {
     BAKE_HELD_ONCE: String = "1", Gpu, Experimental, Value,
         "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
     BAKE_HELD_FIRST: Enum = "off", Gpu, Experimental, Value,
-        "1: held lists keep what their own submission's scan found. verify scans them too (#167, expires 2027-01-08)", requires BAKE_HELD_ONCE;
+        "1: held lists keep their own submission's scan; verify scans both. Not for use yet, see note (#167, expires 2027-01-08)", requires BAKE_HELD_ONCE;
     BAKE_HELD_WIDE_HASH: Enum = "off", Gpu, Experimental, Value,
         "1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge)", requires BAKE_HELD_ONCE;
     BAKE_SCAN_FAST: Enum = "1", Gpu, Experimental, Value,
@@ -211,8 +211,13 @@ super::switches! {
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
+    BVH_BRANCH: Enum = "0", Gpu, Experimental, Value,
+        "Ray node tests, builder on: 1 runs only the test a lane needs, 2 also shares equal page-table lookups; same results",
+        requires BVH_BUILDER;
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
+    BVH_SKIP: Enum = "0", Gpu, Experimental, Value,
+        "1 leaves out the title's ray structure builds of every frame (rays are queries); verify counts readers (exp. 2027-01-25)", requires RAY_QUERIES;
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,
@@ -290,7 +295,7 @@ super::switches! {
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HIT_SKIP: Enum = "0", Gpu, Experimental, Value,
-        "1 leaves out the shading of ray hits while rays are off; verify runs it and counts records with groups (exp. 2027-01-25)";
+        "1: no shading of ray hits while rays are off; all: nor with them (wrong picture); verify counts (exp. 2027-01-25)";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -377,6 +382,14 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
+    RAY_COUNT: List = "unset", Gpu, Diagnostic, Value,
+        "Logs rays, misses and hit distances of the named programs' ray walks, the title's own or ray queries";
+    RAY_QUERIES: List = "0", Gpu, Experimental, Value,
+        "Ray programs whose walks are recognised trace the Metal structures: 1 all, or a list of program hash prefixes",
+        requires METAL_RT;
+    RAY_QUERY_REACH: Float = "unset", Gpu, Experimental, Value,
+        "Longest ray a ray query traces, in the title's units: what is further is missed; unset, the program's own",
+        requires RAY_QUERIES;
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -399,6 +412,8 @@ super::switches! {
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
     SHADER_OPT_B: Int = "unset", Gpu, Diagnostic, Value,
         "Compute programs in a second form, with these BAREMETAL_SHADER_OPT bits too; the A/B schedule switches it live (#745)";
+    SHADER_OPT_B_PICK: List = "unset", Gpu, Diagnostic, Value,
+        "Which programs run their second form, one entry per A/B phase: by place, program or all (#745)", requires SHADER_OPT_B;
     SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,
         "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
     SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,
@@ -575,6 +590,8 @@ super::switches! {
         "1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17)";
     TYPED_ONCE: Enum = "off", Gpu, Experimental, Value,
         "With SLOT_RUNS, 1 writes a buffer that shaders read as typed once a submission; verify compares (expires 2027-01-25)", requires SLOT_RUNS;
+    TYPED_WRITES_UNCHECKED: Bool = "off", Gpu, Experimental, Number,
+        "No converter bounds checks where the only buffer writes are typed (#745, expires 14 days after merge)";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
@@ -582,7 +599,7 @@ super::switches! {
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
     VALUE_EVENTS: Enum = "0", Gpu, Experimental, Value,
-        "1: an event per queue for the memory values it writes; 2: also no limit on waits (#23, expires 14 days after merge)";
+        "1: an event a queue for memory values; 2: also no limit on waits; verify: 2, checked (#23, expires 14 days after merge)";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -629,6 +646,18 @@ super::switches! {
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
+    METAL_RT: Bool = "off", Metal, Experimental, OnlyOne,
+        "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
+    METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Logs sizes, formats, distances and unchanged inputs of the structures built, and which top levels are used (CPU cost)", requires METAL_RT;
+    METAL_RT_HOLD: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "For measuring what the structures cost: none is built again, and every ray misses", requires METAL_RT;
+    METAL_RT_REFIT: Bool = "off", Metal, Experimental, OnlyOne,
+        "Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge)", requires METAL_RT;
+    METAL_RT_REFIT_BUNCH: Bool = "off", Metal, Experimental, OnlyOne,
+        "Full builds of refitted bottom levels in every fourth frame only, each in every 16th (expires 14 days after merge)", requires METAL_RT_REFIT;
+    METAL_RT_TOP_REFIT: Int = "0", Metal, Experimental, Value,
+        "Refits of a top level in a row before a full build (12 is a good value; WinMac port, expires 14 days after merge)", requires METAL_RT;
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

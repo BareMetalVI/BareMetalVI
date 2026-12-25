@@ -23,6 +23,8 @@ pub(crate) enum Class {
     Gates,
     /// Our descriptor translation ahead of a submission.
     Guest,
+    /// Our ray-tracing structures (`BAREMETAL_METAL_RT`): the builds, and the decodes ahead of them.
+    Structures,
     Blit,
     Render { size: (usize, usize), colors: usize, depth: bool, samples: usize, draws: bool },
 }
@@ -55,6 +57,7 @@ impl fmt::Display for Class {
             Class::Compute(n) => write!(f, "compute {n}-{}", if *n == 2 { 9 } else { 99 }),
             Class::Gates => write!(f, "gates"),
             Class::Guest => write!(f, "guest descriptors"),
+            Class::Structures => write!(f, "structures"),
             Class::Blit => write!(f, "blit"),
             Class::Render { size: (w, h), colors, depth, samples, draws } => {
                 write!(f, "render {w}x{h} {colors}c{}", if *depth { "+d" } else { "" })?;

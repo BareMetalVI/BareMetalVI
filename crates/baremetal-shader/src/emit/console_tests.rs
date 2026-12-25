@@ -291,9 +291,12 @@ fn saveexec_scc_tests_new_exec_not_saved_exec() {
         0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
         0x7E04_0209, // v_mov_b32 v2, s9
     ];
-    let l = lower_body(&body, 64, false).unwrap();
-    assert_eq!(l.wave_size, Some(32));
-    assert!(l.exchanges);
+    for _ in lower::in_both_forms([()]) {
+        let l = lower_body(&body, 64, false).unwrap();
+        assert_eq!(l.wave_size, Some(32));
+        assert!(l.exchanges);
+        assert_eq!(l.values.unwrap().run(64, &[], false).output, [42; 64]);
+    }
 }
 
 #[test]
@@ -346,9 +349,12 @@ fn several_console_waves_if_convert_acyclic_divergent_flow() {
         0x7E04_0209, // v2 = s9
         0x88FE_0A7E, // restore EXEC
     ];
-    assert!(lower_body(&body, 64, false).unwrap().console_flow);
-    let l = lower_body(&body, 128, false).unwrap();
-    assert!(l.predicated && l.uniform_barriers);
+    for (own, threads) in lower::in_both_forms([64, 128]) {
+        let l = lower_body(&body, threads, false).unwrap();
+        let form = (l.walked, l.console_flow, l.predicated);
+        assert_eq!(form, (own, !own, !own && threads == 128));
+        assert!(l.uniform_barriers || !l.predicated);
+    }
 }
 
 #[test]
@@ -363,7 +369,6 @@ fn title_memory_with_lds_does_not_enter_console_flow() {
         0x7E04_0209,
         0x88FE_0A7E,
     ];
-    assert!(lower_body(&branch, 64, true).unwrap().console_flow);
     let mut body = vec![
         0xBE8C_03FF,
         0x0000_1000, // s12 = an arbitrary address
@@ -373,14 +378,18 @@ fn title_memory_with_lds_does_not_enter_console_flow() {
     ];
     body.extend(branch);
     body.push(0x4A04_040E); // consume the title-memory load
-    let err = lower_body(&body, 64, true)
-        .err()
-        .expect("conservative #439 exclusion");
-    assert!(
-        err.to_string()
-            .contains("cross-lane operation between host waves"),
-        "{err}"
-    );
+    for (own, ()) in lower::in_both_forms([()]) {
+        let l = lower_body(&branch, 64, true).unwrap();
+        assert_eq!((l.console_flow, l.walked), (!own, own));
+        let err = lower_body(&body, 64, true)
+            .err()
+            .expect("conservative #439 exclusion");
+        assert!(
+            err.to_string()
+                .contains("cross-lane operation between host waves"),
+            "{err}"
+        );
+    }
 }
 
 #[test]

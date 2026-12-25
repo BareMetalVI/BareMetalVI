@@ -67,6 +67,18 @@ pub const CASES: &[Case] = &[
         sizes: &[64, 128, 256],
         looped: true,
     },
+    Case {
+        name: "a test a wave answers as one",
+        body: ONE_ANSWER,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a loop that counts its lanes",
+        body: LANES_LEFT,
+        sizes: SIZES,
+        looped: true,
+    },
     // (a title barrier in a loop is left to `emit::unrolled`)
     Case {
         name: "memory of one thread",
@@ -101,6 +113,65 @@ pub const REFUSED: &[Case] = &[
     Case {
         name: "its own place",
         body: ITS_OWN_PLACE,
+        sizes: SIZES,
+        looped: true,
+    },
+];
+
+// What each lane would do by its own answer where its wave does one thing, each before `THEN_ACROSS`: miss
+// a scalar the wave has written since, go the other way at a test of the whole wave's.
+pub const REFUSED_BEFORE: &[Case] = &[
+    Case {
+        name: "a scalar of an if",
+        body: SCALAR_OF_AN_IF,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a scalar of one lane",
+        body: OF_ONE_LANE,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a scalar of two ways",
+        body: OF_TWO_WAYS,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a loop's count",
+        body: COUNT_OF_A_LOOP,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a test of VCC",
+        body: SOME_LANE,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a test of SCC",
+        body: SOME_LANE_IN_SCC,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a test of all lanes",
+        body: EVERY_LANE,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a test of lanes that are off",
+        body: LANES_OFF,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a way round what follows",
+        body: WAY_ROUND,
         sizes: SIZES,
         looped: true,
     },
@@ -432,4 +503,163 @@ pub const ITS_OWN_PLACE: &[u32] = &[
     0x4A04_000F, // v_add_nc_u32 v2, s15, v0
     0x4A04_0409, // v_add_nc_u32 v2, s9, v2
     0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
+// A test of the whole wave that all its lanes in EXEC answer alike, each wave its own way; then `THEN_ACROSS`.
+pub const ONE_ANSWER: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7E12_0500, // v_readfirstlane_b32 s9, v0
+    0x7E06_0209, // v_mov_b32 v3, s9
+    0x7D82_0689, // v_cmp_lt_u32 vcc, 9, v3
+    0x0206_0680, // v_cndmask_b32 v3, 0, v3, vcc
+    0x7D8A_0680, // v_cmp_ne_u32 vcc, 0, v3
+    0xBF86_0001, // s_cbranch_vccz other
+    0x7E04_0287, // v_mov_b32 v2, 7
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0003, // s_cbranch_execz join
+    0xD760_0009,
+    0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
+// A loop that goes on while lanes are left, its test made by the lanes that are done; then `THEN_ACROSS`.
+pub const LANES_LEFT: &[u32] = &[
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x3608_0087, // v_and_b32 v4, 7, v0
+    0xBE8C_047E, // s_mov_b64 s[12:13], exec
+    0xBE8E_047E, // s_mov_b64 s[14:15], exec
+    0x4A04_0483, // v_add_nc_u32 v2, 3, v2
+    0x4A08_08C1, // v_add_nc_u32 v4, -1, v4
+    0x7D08_0880, // v_cmp_gt_i32 vcc, 0, v4
+    0xBE90_246A, // s_and_saveexec_b64 s[16:17], vcc
+    0x8A8E_7E0E, // s_andn2_b64 s[14:15], s[14:15], exec
+    0xBF84_0002, // s_cbranch_scc0 done
+    0x87FE_0E10, // s_and_b64 exec, s[16:17], s[14:15]
+    0xBF82_FFF8, // s_branch loop
+    0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0003, // s_cbranch_execz join
+    0xD760_0009,
+    0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
+// An `if` round a read across lanes, for which this form is asked for.
+pub const THEN_ACROSS: &[u32] = &[
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0003, // s_cbranch_execz join
+    0xD760_0009,
+    0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
+// A scalar written in an `if`, read by every lane after it.
+pub const SCALAR_OF_AN_IF: &[u32] = &[
+    0xBE89_03FF,
+    0x0000_004D, // s_mov_b32 s9, 0x4d
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0001, // s_cbranch_execz join
+    0xBE89_0387, // s_mov_b32 s9, 7
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    0x7E04_0209, // v_mov_b32 v2, s9
+];
+
+// What the wave's third lane alone finds, for all of them.
+pub const OF_ONE_LANE: &[u32] = &[
+    0xD765_0003,
+    0x0201_00C1, // v_mbcnt_lo_u32_b32 v3, -1, 0
+    0xD766_0003,
+    0x0202_06C1, // v_mbcnt_hi_u32_b32 v3, -1, v3
+    0xBE89_03FF,
+    0x0000_004D, // s_mov_b32 s9, 0x4d
+    0x7D84_0683, // v_cmp_eq_u32 vcc, 3, v3
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0002, // s_cbranch_execz join
+    0x4A08_00B2, // v_add_nc_u32 v4, 50, v0
+    0x7E12_0504, // v_readfirstlane_b32 s9, v4
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    0x7E04_0209, // v_mov_b32 v2, s9
+];
+
+// A scalar each of two ways writes, neither a branch straight to where they meet.
+pub const OF_TWO_WAYS: &[u32] = &[
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0002, // s_cbranch_execz other
+    0xBE89_0387, // s_mov_b32 s9, 7
+    0xBF82_0001, // s_branch join
+    0xBE89_0388, // s_mov_b32 s9, 8
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    0x7E04_0209, // v_mov_b32 v2, s9
+];
+
+// How many passes the longest of the wave's lanes stayed in a loop.
+pub const COUNT_OF_A_LOOP: &[u32] = &[
+    0x3606_0087, // v_and_b32 v3, 7, v0
+    0xBE89_0380, // s_mov_b32 s9, 0
+    0xBE8C_047E, // s_mov_b64 s[12:13], exec
+    0x8009_8109, // s_add_u32 s9, s9, 1
+    0x7D82_0609, // v_cmp_lt_u32 vcc, s9, v3
+    0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+    0xBF89_FFFC, // s_cbranch_execnz loop
+    0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    0x7E04_0209, // v_mov_b32 v2, s9
+];
+
+// What every lane does if some lane of the wave is below the constant.
+pub const SOME_LANE: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBF86_0001, // s_cbranch_vccz none
+    0x7E04_0287, // v_mov_b32 v2, 7
+];
+pub const SOME_LANE_IN_SCC: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0x878C_6A7E, // s_and_b64 s[12:13], exec, vcc
+    0xBF84_0001, // s_cbranch_scc0 none
+    0x7E04_0287, // v_mov_b32 v2, 7
+];
+// What every lane does unless all of them are.
+pub const EVERY_LANE: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBF12_7E6A, // s_cmp_eq_u64 vcc, exec
+    0xBF85_0001, // s_cbranch_scc1 all
+    0x7E04_0287, // v_mov_b32 v2, 7
+];
+// What the lanes of an `if` do if some lane is not in it.
+pub const LANES_OFF: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0003, // s_cbranch_execz join
+    0x8AEA_7E0A, // s_andn2_b64 vcc, s[10:11], exec
+    0xBF86_0001, // s_cbranch_vccz join
+    0x7E04_0287, // v_mov_b32 v2, 7
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+// What every lane does if none is below the constant; those that are on are off after it.
+pub const WAY_ROUND: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0xBE8C_047E, // s_mov_b64 s[12:13], exec
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBF87_0001, // s_cbranch_vccnz some
+    0x7E04_0287, // v_mov_b32 v2, 7
+    0x8AFE_7E0C, // s_andn2_b64 exec, s[12:13], exec
+    0x7E04_0289, // v_mov_b32 v2, 9
+    0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+];
+
+// After `WAVE_SUM`, an instruction that adds to the register its whole-wave code leaves.
+pub const THEN_ADDED_TO: &[u32] = &[
+    0x3E0A_0100, // v_mac_f32 v5, v0, v0
+    0x7E04_0305, // v_mov_b32 v2, v5
 ];

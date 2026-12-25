@@ -92,10 +92,18 @@ fn prepare(
         st.paired = native.wave64;
         let once = super::lower::once_blocks(q);
         let alike = group_blocks(q, &st, cs, &once);
-        if let Some(offset) = (0..q.blocks.len()).find_map(|b| {
-            let at = q.blocks[b].insts.iter().find(|i| i.name() == "s_barrier")?;
-            (!once[b] && !alike[b]).then_some(at.machine.offset)
-        }) {
+        let mut uneven: Vec<_> = (0..q.blocks.len())
+            .filter_map(|b| {
+                let at = q.blocks[b].insts.iter().find(|i| i.name() == "s_barrier")?;
+                (!once[b] && !alike[b]).then_some((b, at.machine.offset))
+            })
+            .collect();
+        if st.paired && !uneven.is_empty() && super::lower::every_way() {
+            let (free, cycles) = (free_blocks(q, &st), cycles(q));
+            uneven.retain(|&(b, _)| cycles[b].is_some() || !on_every_way(q, &free, b));
+            st.every_way = uneven.is_empty();
+        }
+        if let Some(&(_, offset)) = uneven.first() {
             // The paired halves are one host program counter: a wave that takes another way
             // around the barrier would run them apart. The last-chance retry (loops proven
             // alike, `GROUP_LOOPS`) still refusing, a wave64 group falls back to the unpaired
@@ -166,21 +174,8 @@ fn uniform_smem(inst: &Inst) -> bool {
         && (inst.name().starts_with("s_load_") || inst.name().starts_with("s_buffer_load_"))
 }
 
-/// Blocks holding a title barrier that every console wave of the group still running reaches
-/// alike (false for the others): each SCC their reach condition tests is the same in every wave
-/// ([`group_split`] has none of them), or every branch on it is an early exit, one way running to
-/// the end with no barrier, LDS write or memory write.
-/// A title barrier there is reached once by all live waves or skipped by all (the tiled
-/// lighting's barriers behind a constant buffer's flag, a group OR read back from LDS, and an exit
-/// of waves with no lane on screen; issue #1). In a cycle, also every edge into, out of and back
-/// around it must be taken alike, so that all live waves make the same passes and reach the
-/// barrier once on each (#273; the shape AnastasisKon worked out there). Because the exiting side
-/// writes neither LDS nor memory, nothing it does races with waves released from the barrier.
-/// Guess: Metal's group barrier does not wait for a simdgroup that ended without reaching it, as
-/// the console's barrier does not wait for an ended wave (`barrier_blocks`).
-fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo, once: &[bool]) -> Vec<bool> {
-    let mut once_above = OnceAbove::new(p, st, once);
-    let split = group_split(p, st, cs, &mut once_above);
+/// Blocks every path from which ends with no barrier, LDS write or memory write.
+fn free_blocks(p: &Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
     let side_effect = |i: &Inst| {
         let name = i.name();
@@ -206,7 +201,6 @@ fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo, onc
                 _ => false,
             }
     };
-    // Blocks every path from which ends with no barrier, LDS write or memory write.
     let mut free = vec![false; n];
     loop {
         let mut changed = false;
@@ -226,6 +220,45 @@ fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo, onc
             break;
         }
     }
+    free
+}
+
+/// Whether every way through `p` passes block `b`, but for those that turn into a `free` block
+/// ([`free_blocks`]) where they could still have gone there. Outside a cycle, each console wave
+/// still running then reaches a barrier there exactly once, whatever the branches on the way test;
+/// a wave that left does nothing more.
+fn on_every_way(p: &Program, free: &[bool], b: usize) -> bool {
+    let (mut seen, mut left) = (vec![false; p.blocks.len()], vec![0]);
+    while let Some(q) = left.pop() {
+        if q == b || free[q] || std::mem::replace(&mut seen[q], true) {
+            continue;
+        }
+        let next = p.blocks[q].exit.successors();
+        if next.iter().all(|&s| free[s]) {
+            return false;
+        }
+        left.extend(next);
+    }
+    true
+}
+
+/// Blocks holding a title barrier that every console wave of the group still running reaches
+/// alike (false for the others): each SCC their reach condition tests is the same in every wave
+/// ([`group_split`] has none of them), or every branch on it is an early exit, one way running to
+/// the end with no barrier, LDS write or memory write.
+/// A title barrier there is reached once by all live waves or skipped by all (the tiled
+/// lighting's barriers behind a constant buffer's flag, a group OR read back from LDS, and an exit
+/// of waves with no lane on screen; issue #1). In a cycle, also every edge into, out of and back
+/// around it must be taken alike, so that all live waves make the same passes and reach the
+/// barrier once on each (#273; the shape AnastasisKon worked out there). Because the exiting side
+/// writes neither LDS nor memory, nothing it does races with waves released from the barrier.
+/// Guess: Metal's group barrier does not wait for a simdgroup that ended without reaching it, as
+/// the console's barrier does not wait for an ended wave (`barrier_blocks`).
+fn group_blocks(p: &Program, st: &Structured, cs: &crate::native::ComputeIo, once: &[bool]) -> Vec<bool> {
+    let mut once_above = OnceAbove::new(p, st, once);
+    let split = group_split(p, st, cs, &mut once_above);
+    let n = p.blocks.len();
+    let free = free_blocks(p, st);
     let exit_only = |v: Value| {
         (0..n).all(|q| match st.exits[q] {
             LaneExit::Branch { when, taken, not_taken } if st.bools.support(when).contains(&Atom::Uniform(v)) => {

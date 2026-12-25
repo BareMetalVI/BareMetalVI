@@ -813,6 +813,9 @@ pub struct Structured {
     /// Lockstep in the paired form (`emit/lockstep.rs`): each host thread runs two console
     /// lanes, so a console wave of 64 is one host wave of 32. Set by the lockstep retry.
     pub paired: bool,
+    /// `paired` only by the proof of `BAREMETAL_SHADER_OPT` bit 1073741824 (`lockstep.rs`,
+    /// `on_every_way`).
+    pub every_way: bool,
     /// Per host-wide branch, the original lane predicate and whether the vote is any or all.
     pub(crate) host_branches: Map<usize, (Bool, bool)>,
 }
@@ -1615,6 +1618,7 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
             paired: false,
+            every_way: false,
             host_branches: self.host_conditions,
         })
     }

@@ -5,7 +5,8 @@ use super::Options;
 use super::console_tests::{body_native, lower_body_options, lower_native_options};
 use super::lower::Lowered;
 use cases::{
-    CASES, Case, IN_AN_IF, LOADS, PLACE_IN_IT, REFUSED, THEN_PAST_A_WAY_OUT, twice, with_lanes,
+    CASES, Case, IN_AN_IF, LOADS, PLACE_IN_IT, REFUSED, REFUSED_BEFORE, THEN_ACROSS, THEN_ADDED_TO,
+    THEN_PAST_A_WAY_OUT, WAVE_SUM, twice, with_lanes,
 };
 
 mod cases {
@@ -162,5 +163,23 @@ fn a_lane_outside_a_read_of_shared_memory_reads_inside_it() {
 fn an_if_a_lane_outside_it_cannot_walk_keeps_todays_form() {
     for case in REFUSED {
         assert_eq!(everywhere(case), (0, 0), "{}", case.name);
+    }
+}
+
+#[test]
+fn what_a_lane_would_miss_of_its_wave_keeps_todays_form() {
+    let before = REFUSED_BEFORE
+        .iter()
+        .map(|c| (c, [c.body, THEN_ACROSS].concat()));
+    let sum = Case {
+        name: "whole-wave results added to",
+        body: &[],
+        sizes: &[64, 128, 256],
+        looped: true,
+    };
+    let sum = (&sum, [&[0x7E0A_02F2], WAVE_SUM, THEN_ADDED_TO].concat()); // v_mov_b32 v5, 1.0
+    for (case, body) in before.chain([sum]) {
+        let body = body.leak();
+        assert_eq!(everywhere(&Case { body, ..*case }), (0, 0), "{}", case.name);
     }
 }

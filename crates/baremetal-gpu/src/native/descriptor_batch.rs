@@ -190,7 +190,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The root arguments and shaders of the commands `execute` prepares.
-    pub(super) fn table_commands<'a>(&'a self, lists: &'a [&NativeList<B>]) -> impl Iterator<Item = (&'a [Option<Root<B>>], Option<&'a Binding>)> {
+    pub(in crate::native) fn table_commands<'a>(&'a self, lists: &'a [&NativeList<B>]) -> impl Iterator<Item = (&'a [Option<Root<B>>], Option<&'a Binding>)> {
         lists.iter().flat_map(|list| &list.cmds).filter_map(|cmd| match cmd {
             Cmd::Dispatch { root, pso, .. } => Some((&root[..], pso.binding.as_ref())),
             Cmd::Draw {
