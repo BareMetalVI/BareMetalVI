@@ -169,6 +169,12 @@ pub const REFUSED_BEFORE: &[Case] = &[
         sizes: SIZES,
         looped: true,
     },
+    Case {
+        name: "a way round what follows",
+        body: WAY_ROUND,
+        sizes: SIZES,
+        looped: true,
+    },
 ];
 
 // `body` with `compare` for the lanes of its `if`.
@@ -639,6 +645,17 @@ pub const LANES_OFF: &[u32] = &[
     0xBF86_0001, // s_cbranch_vccz join
     0x7E04_0287, // v_mov_b32 v2, 7
     0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+// What every lane does if none is below the constant; those that are on are off after it.
+pub const WAY_ROUND: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0xBE8C_047E, // s_mov_b64 s[12:13], exec
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBF87_0001, // s_cbranch_vccnz some
+    0x7E04_0287, // v_mov_b32 v2, 7
+    0x8AFE_7E0C, // s_andn2_b64 exec, s[12:13], exec
+    0x7E04_0289, // v_mov_b32 v2, 9
+    0xBEFE_040C, // s_mov_b64 exec, s[12:13]
 ];
 
 // After `WAVE_SUM`, an instruction that adds to the register its whole-wave code leaves.
