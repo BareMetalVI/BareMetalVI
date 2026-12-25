@@ -794,31 +794,38 @@ fn scripted() -> Vec<u8> {
     let read = *lock(&READ);
     let mut held = lock(&SCRIPT).held(Instant::now(), read);
     if let Some(live) = &*LIVE {
-        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now()));
+        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now(), read));
     }
     held
 }
 
 /// `BAREMETAL_KEYS_FILE`: keys appended to a file while the game runs. The file
 /// is read from where the last read stopped, at most every 100 ms; the key of each new
-/// complete line ([`key_held`]) is held from then.
+/// complete line ([`key_held`]) is held from then, a frame longer than [`LONGEST`] counting as that long.
 /// Lines already in the file when the run starts are skipped, so one file can
 /// serve several runs.
 struct LiveKeys {
     path: std::path::PathBuf,
     read: u64,
     checked: Option<Instant>,
+    polled: Instant,
     pressed: Vec<(Instant, u8)>,
 }
 
 impl LiveKeys {
     fn new(path: std::path::PathBuf) -> Self {
         let read = std::fs::metadata(&path).map_or(0, |m| m.len());
-        LiveKeys { path, read, checked: None, pressed: Vec::new() }
+        LiveKeys { path, read, checked: None, polled: Instant::now(), pressed: Vec::new() }
     }
 
-    /// The keys held at `now`, after reading lines appended since the last read.
-    fn held(&mut self, now: Instant) -> Vec<u8> {
+    /// The keys held at `now`, after reading lines appended since the last read. The title last read its input at `read`.
+    fn held(&mut self, now: Instant, read: Option<Instant>) -> Vec<u8> {
+        if read.is_some_and(|read| now.duration_since(read) >= LONGEST) {
+            for (until, _) in &mut self.pressed {
+                *until += now.duration_since(self.polled);
+            }
+        }
+        self.polled = now;
         if self.checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100)) {
             self.checked = Some(now);
             self.poll(now);
@@ -1807,22 +1814,30 @@ mod tests {
         std::fs::write(&path, "Enter\n").unwrap();
         let mut live = LiveKeys::new(path.clone());
         let t0 = Instant::now();
-        assert!(live.held(t0).is_empty(), "a line from before the run");
+        assert!(live.held(t0, None).is_empty(), "a line from before the run");
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"Down\nnonsense\nEnt").unwrap();
-        assert!(live.held(t0 + Duration::from_millis(50)).is_empty(), "read again only after 100 ms");
+        assert!(live.held(t0 + Duration::from_millis(50), None).is_empty(), "read again only after 100 ms");
         let t1 = t0 + Duration::from_millis(100);
-        assert_eq!(live.held(t1), [0x28]);
+        assert_eq!(live.held(t1, None), [0x28]);
         f.write_all(b"er\n").unwrap();
         let t2 = t1 + Duration::from_millis(150);
-        assert_eq!(live.held(t2), [0x28, 0x0D]);
-        assert_eq!(live.held(t2 + Duration::from_millis(60)), [0x0D], "Down let go after 0.2 s");
-        assert!(live.held(t2 + Duration::from_millis(400)).is_empty());
+        assert_eq!(live.held(t2, None), [0x28, 0x0D]);
+        assert_eq!(live.held(t2 + Duration::from_millis(60), None), [0x0D], "Down let go after 0.2 s");
+        assert!(live.held(t2 + Duration::from_millis(400), None).is_empty());
         f.write_all(b"C:3\n").unwrap();
         let t3 = t2 + Duration::from_millis(500);
-        assert_eq!(live.held(t3), [b'C']);
-        assert_eq!(live.held(t3 + Duration::from_millis(2900)), [b'C'], "held as long as the line says");
-        assert!(live.held(t3 + Duration::from_millis(3000)).is_empty());
+        assert_eq!(live.held(t3, None), [b'C']);
+        assert_eq!(live.held(t3 + Duration::from_millis(2900), None), [b'C'], "held as long as the line says");
+        assert!(live.held(t3 + Duration::from_millis(3000), None).is_empty());
+        f.write_all(b"W:1\n").unwrap();
+        let t4 = t3 + Duration::from_millis(4000);
+        assert_eq!(live.held(t4, Some(t4)), [b'W']);
+        assert_eq!(live.held(t4 + Duration::from_millis(90), Some(t4)), [b'W']);
+        assert_eq!(live.held(t4 + Duration::from_millis(5000), Some(t4)), [b'W'], "a long frame does not use the time up");
+        let t5 = t4 + Duration::from_millis(5000);
+        assert_eq!(live.held(t5 + Duration::from_millis(900), Some(t5 + Duration::from_millis(850))), [b'W']);
+        assert!(live.held(t5 + Duration::from_millis(920), Some(t5 + Duration::from_millis(850))).is_empty());
         assert_eq!(key_named(" q "), Some(b'Q'));
         assert_eq!(key_named("Escape"), None);
     }
