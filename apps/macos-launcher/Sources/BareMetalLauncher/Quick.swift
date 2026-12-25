@@ -128,6 +128,8 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
     var warning: String?
     /// The console profile the preset picks; nil leaves the tester's choice.
     var console: ConsoleModel?
+    /// Whether selecting this preset opens the Quick settings sidebar by default.
+    var showQuickSettings = false
     var builtIn = false
 
     static func == (a: LauncherPreset, b: LauncherPreset) -> Bool { a.id == b.id }
@@ -150,6 +152,7 @@ struct LauncherPreset: Codable, Identifiable, Hashable {
         captureEvery = try c.decodeIfPresent(Int.self, forKey: .captureEvery)
         warning = try c.decodeIfPresent(String.self, forKey: .warning)
         console = try c.decodeIfPresent(ConsoleModel.self, forKey: .console)
+        showQuickSettings = try c.decodeIfPresent(Bool.self, forKey: .showQuickSettings) ?? false
         builtIn = try c.decodeIfPresent(Bool.self, forKey: .builtIn) ?? false
     }
 

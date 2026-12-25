@@ -216,7 +216,16 @@ pub(super) fn serves(dll: &str) -> bool {
             && baremetal_loader::native::dll::find(dll).is_none())
 }
 
+/// The title's own `vcruntime140` copies that also write view records (`BAREMETAL_TOLD_SLOTS`). Both are one
+/// function there, which allows overlap, so ours is `memmove` for both.
+fn told_copy(dll: &str, name: &str) -> bool {
+    dll == "vcruntime140.dll" && matches!(name, "memcpy" | "memmove")
+}
+
 pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
+    if told_copy(dll, name) && baremetal_gpu::native::told_slots::wants_copies() {
+        return string::lookup("memmove");
+    }
     if !serves(dll) {
         return None;
     }
@@ -295,6 +304,8 @@ mod tests {
         assert!(lookup("vcruntime140.dll", "memmove").is_some());
         assert!(lookup("vcruntime140.dll", "memcmp").is_some());
         assert!(lookup("vcruntime140.dll", "strlen").is_some());
+        assert!(told_copy("vcruntime140.dll", "memcpy") && told_copy("vcruntime140.dll", "memmove"));
+        assert!(!told_copy("vcruntime140.dll", "memset") && !told_copy("ucrtbase.dll", "memcpy"));
         assert!(!serves("msvcp140.dll"));
         assert!(!serves("kernel32.dll"));
     }

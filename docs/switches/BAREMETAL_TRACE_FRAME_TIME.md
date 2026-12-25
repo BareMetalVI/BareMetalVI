@@ -11,14 +11,25 @@ Off.
 - `1`: the frame line. Its fields are described in `docs/native-host-diagnostics.md` (search
   `BAREMETAL_TRACE_FRAME_TIME=1`).
 - `2`: the frame line plus the GPU idle split below.
+- `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
+  comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws`, the counts
+  of passes, the GPU
+  wait counts and `pipe_offlock` (how long the title's threads, summed, spent on pipelines used for
+  the first time: translating and linking their shaders and waiting for the compile, without the
+  translation of compute shaders; `pipe_offlocks` counts the steps) (`Metric::light`), and the GPU
+  idle split below. The steps of one command in 101 are timed all the same, see
+  [the submit thread](#the-submit-thread). A field it does not measure is left
+  out of the line, not written as 0. Barrier hazard tracking for compute dispatches still runs. Test:
+  `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 
-With either value, every 64 presents a `dropped or zeroed work so far` line also gives run totals
+With any of them, every 64 presents a `dropped or zeroed work so far` line also gives run totals
 of work the host drops or replaces with zeros (#17): `depth_rect_clears` (rectangle depth clears,
 dropped), `zero_texture_reads` (texture reads that skipped an upload on the zeroed-texture guess),
 `shaders_refused` (all shader refusals) and `unimplemented_zero` (unimplemented import calls that
 returned 0). `tools/macos/run-summary.sh` reads it.
 
-## GPU idle split (`=2`)
+## GPU idle split (`=2`, `=3`)
 
 Appended to each `frame time:` line: where the GPU's idle time goes. Over the command buffers
 completed in the interval (not the presentation buffer), sorted by GPU start:
@@ -28,6 +39,9 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
   waited for the host CPU.
 - `idle_sched`: the rest of the gap. The buffer was committed but started later: event waits such
   as the queue order event, scheduling.
+- `idle_encode`: of `idle_sched`, the part before the kernel had the buffer. With
+  `BAREMETAL_ENCODE_THREAD` "committed" is the hand-off to that thread, so this is what the GPU
+  waited for the thread.
 - `sched_lat`: commit to GPU start, summed. `in_flight_max`: the most buffers committed and not yet
   completed at once.
 - `held_value`, `held_fence`, `held_action`: how long queue heads stayed held on the CPU before
@@ -40,6 +54,86 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
 Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or unset): one
 atomic load per command buffer and per pump. Test:
 `frame_time::tests::idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own`.
+
+## The submit thread
+
+- `submit_busy`: its jobs. Of it, `submit_held` is the title lock held by this thread (every
+  `hold_*` of its own, `drain_deferred`, `drain_retired`) and `submit_lock_wait` its waiting for
+  that lock; the rest runs without the lock (`sync_probe`, `sync_prepare` and what has no field).
+- `submit_cpu`: the processor time of the thread that writes the line since the last one. Less than
+  `submit_busy` is time it did not run in a job: waiting for a lock, or not scheduled.
+  `submit_system`: the kernel's part of it, page faults for the most. `submit_slow_core`: its part
+  on the slower type of core. `submit_instructions`, `submit_cycles`: what it ran in that time.
+  `prep_cpu`, `prep_system`, `prep_slow_core`, `prep_instructions`, `prep_cycles`: the same during
+  `prep`. All ten are 0 where macOS does not give a thread its counters.
+- With `3` the preparation of a command (`prep_draw`, `prep_dispatch`, `prep_other`, with the counts
+  `prep_draws`, `prep_dispatches`, `prep_others`) and its steps are timed for one command in 101 and
+  counted 101 times, less what the timers cost: right as a mean over many frames, not for one.
+  The steps: `prep_remirror` (table slots), `typed`, `args` with `prep_translated`, `prep_memory`,
+  `prep_view_addr`, `prep_locks`, `prep_pairs` and `prep_root_args` in it, `prep_ranges`,
+  `prep_resolve` (vertex, index and indirect buffers), and after the preparation `note_written`
+  and `more_records`. Test: `frame_time::tests::a_step_counts_for_all_commands_without_what_the_timers_in_it_cost`.
+- `prep_value_writes`: of `prep`, sorting the lists' value writes. `translate_guests`: handing the
+  title's own descriptors to the GPU's translation, part of `execute` outside `prep`.
+
+## GPU waits (#23)
+
+What the frame's command buffers wait for on the GPU before they start:
+
+- `gpu_waits_order`: the command buffer before on the same queue, on a shared event.
+  `gpu_waits_order_fast`: the same on a plain event (`BAREMETAL_FAST_ORDER`). `kernel` falls with
+  it: the kernel holds back a command buffer that waits for a shared event.
+- `gpu_waits_fence`: a title fence value another queue's command buffer signals or the CPU does;
+  `gpu_waits_fence_same_queue`: one this queue signals; `gpu_waits_fence_reached`: a value already
+  reached, which costs no wait. `gpu_waits_fence_cbs`: the command buffers with at least one of the
+  first two, so those `BAREMETAL_FAST_ORDER=1` leaves waiting on a shared event.
+- `gpu_wait_rescues`: empty command buffers that raised plain events for the CPU, after a command
+  buffer failed or at a stop.
+- `order_fences`: fences made to order the encoders of a command buffer: one for each on an ordered
+  queue, none once every queue has its own with `BAREMETAL_QUEUE_FENCE=1`.
+- `lone_signals`, `lone_waits`: command buffers without any list, for a title Signal by itself and
+  for the GPU waits before a present; they are part of `executes`. `execute_lone`: the submit
+  thread's time in them.
+- `refreshes_left`: due fence refreshes a sync or submit hold left to the next drop of the title
+  lock (`BAREMETAL_LIST_TARGETS_LOCAL=1`). `fence_offlock_hits`: fence polls, waits and signals done
+  without that lock (`BAREMETAL_FENCE_OFFLOCK=1`).
+- `twin`: the look before each command for depth textures and their writable twins, as part of
+  `execute`. `twin_bits`: commands it did the way of `BAREMETAL_TWIN_BITS=1`; `twin_fast_hits`: the
+  other way. `twin_fast_mismatch`: submissions in which `verify` found another answer than the old scan.
+- `value_event_early`: memory values whose event was past their number before the list that writes
+  them had run, because another queue's later write was done first. A list waiting for one could
+  start too early. Counted when a pump sees it, so there may be more. 0 with
+  `BAREMETAL_VALUE_EVENTS`.
+- `value_events_own`: command buffers that raised their own queue's event for the values they
+  write (`BAREMETAL_VALUE_EVENTS=1`, `2`).
+- `value_waits_ahead`: waits for a value put on the GPU more than 8 command buffers ahead of its
+  writer (`BAREMETAL_VALUE_EVENTS=2`). `value_ahead_saved`: how much sooner that was than with the
+  limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
+- `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
+  `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
+- `held_arrive_saved`: waiting lists that submissions no longer look at
+  ([`BAREMETAL_HELD_ARRIVE`](BAREMETAL_HELD_ARRIVE.md)), each time one does not. `held_arrive_looks`: looks at lists whose
+  waits hold, `held_arrive_lists`: the lists in them, `held_arrive`: their time, uploads included, on any thread.
+  It is part of `sync_named_ensure` and, on several threads, of the `sync_named_split` fields as well.
+  `held_arrive_wait_us`: the longest that the looks of one pump kept a list that could have gone, in microseconds.
+  `held_arrive_differs`, `held_arrive_missed`: faults that its `verify` found.
+
+## Draws and dispatches on the encode thread (#1023)
+
+- `encode_draws`: that thread's time turning draws into Metal's calls (`BAREMETAL_ENCODE_DRAWS`), part of
+  `encode_replay`. `encode_draws_moved`: how many draws.
+- `encode_dispatches`: the same of dispatches and of the gates of indirect draws
+  (`BAREMETAL_ENCODE_DISPATCHES`). `encode_dispatches_moved`: how many, a gated record counted as one.
+- `encode_draws_back`: the submit thread's time taking both back afterwards, part of `execute`.
+  `encode_draws_lists`: its time dropping their lists, which `execute`'s caller does without the switch.
+- `build`: the submit thread's time making passes, draws and dispatches of the prepared commands, part of
+  `execute`.
+- `let_go`: the submit thread's time freeing the textures, views and buffers that finished command
+  buffers held. `encode_let_go`: the encode thread's (`BAREMETAL_ENCODE_LET_GO`), part of
+  `encode_replay`. `encode_let_go_moved`: how many objects it was given.
+- `encode_draws_checked`: with `BAREMETAL_ENCODE_DRAWS=verify`, the draws whose calls both threads made
+  and compared. `encode_draws_differs`: the render passes among them whose calls differed; a fault.
+  `encode_dispatches_checked`, `encode_dispatches_differs`: the same of `BAREMETAL_ENCODE_DISPATCHES`.
 
 ## Baseline counters (#2)
 

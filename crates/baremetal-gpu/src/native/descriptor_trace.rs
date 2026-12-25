@@ -285,7 +285,7 @@ fn covers(ranges: &[(usize, usize)], index: usize) -> bool {
 }
 
 /// The pixel stage's resource-heap reads, when the pipeline has a pixel shader.
-fn pixel_access(b: &Binding) -> Option<&StageHeapAccess> {
+pub(super) fn pixel_access(b: &Binding) -> Option<&StageHeapAccess> {
     b.ps_heap_access.as_ref().or(b.ps.as_ref().map(|p| &p.heap_access))
 }
 

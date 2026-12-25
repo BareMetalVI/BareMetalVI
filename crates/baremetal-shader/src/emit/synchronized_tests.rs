@@ -1,4 +1,5 @@
 use super::console_tests::lower_body;
+use super::lower::in_both_forms;
 mod cases {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -8,15 +9,16 @@ mod cases {
 
 #[test]
 fn scalar_counter_values_survive_zero_one_and_twelve_trips_in_different_waves() {
-    for (a, b, fixed) in [
+    for (own, (a, b, fixed)) in in_both_forms([
         (0, 12, false),
         (1, 0, false),
         (12, 1, false),
         (12, 12, true),
-    ] {
+    ]) {
         for threads in [112, 128, 256] {
             let l = lower_body(&cases::counter(a, b, fixed), threads, false).unwrap();
-            assert!(l.synchronized && l.exchanges);
+            assert_eq!(l.walked, own && fixed);
+            assert!(l.synchronized != l.walked && l.exchanges);
             for reverse in [false, true] {
                 let got = l
                     .values
@@ -359,7 +361,7 @@ fn a_decoder_proven_far_jump_keeps_its_target_in_the_schedule() {
 #[test]
 fn coordinator_fixtures_lower_with_the_native_root_constants_and_memory_layout() {
     use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
-    for body in [
+    for (_, body) in in_both_forms([
         cases::counter(0, 12, false),
         cases::counter(12, 12, true),
         cases::hoisted_counter(0, 12),
@@ -369,7 +371,7 @@ fn coordinator_fixtures_lower_with_the_native_root_constants_and_memory_layout()
         cases::EXEC_PERMUTE.to_vec(),
         cases::range(false),
         cases::atomic(0, 12, false),
-    ] {
+    ]) {
         let mut words = body;
         words.extend([0x3402_0082, 0xDC70_8000, 0x0002_0201, 0xBF81_0000]);
         let native = NativeProgram {
@@ -392,7 +394,7 @@ fn coordinator_fixtures_lower_with_the_native_root_constants_and_memory_layout()
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let l = super::console_tests::lower_native(&native).unwrap();
-        assert!(l.synchronized && l.exchanges);
+        assert!(l.synchronized != l.walked && l.exchanges);
     }
 }
 

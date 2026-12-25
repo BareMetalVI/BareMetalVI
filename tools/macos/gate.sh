@@ -83,7 +83,8 @@ verdict() {
 
 # One gate at a time: data/gate-src is shared. Re-exec under the lock; the nested calls inherit GATE_LOCKED.
 case " $* " in *" --verdict "*|*" -h "*|*" --help "*) ;; *)
-  [ "${GATE_LOCKED:-}" = 1 ] || { mkdir -p "$ws/data" && GATE_LOCKED=1 exec /usr/bin/lockf -k -t 3600 "$ws/data/gate.lock" "$0" "$@"; exit 3; } ;;
+  # Linux CI has no /usr/bin/lockf; its runners are single-use, so no lock is needed there.
+  [ "${GATE_LOCKED:-}" = 1 ] || [ ! -x /usr/bin/lockf ] || { mkdir -p "$ws/data" && GATE_LOCKED=1 exec /usr/bin/lockf -k -t 3600 "$ws/data/gate.lock" "$0" "$@"; exit 3; } ;;
 esac
 threshold=4; p95_threshold=10; post=0; mode=gate; step=0
 while [ $# -gt 0 ]; do

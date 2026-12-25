@@ -52,6 +52,7 @@ impl Lower<'_> {
         (self.split_barriers, self.order_fences) = self.lds_phase_barriers();
         self.lower_blocks(order, self.s.entry)?;
         self.fill_phis()?;
+        self.check_lone_skips()?;
         if self.communicating {
             let halves = self.s.threads.unwrap().iter().product::<u32>().div_ceil(64) * 2;
             self.s.m.batch_exchanges(halves, 8);
@@ -62,7 +63,22 @@ impl Lower<'_> {
         let mut edges: Vec<_> = self.edges.values().copied().collect();
         edges.sort_unstable();
         edges.dedup();
-        regions.extend(edges.into_iter().map(|b| (b, b, None)));
+        if self.lone.is_empty() {
+            regions.extend(edges.into_iter().map(|b| (b, b, None)));
+        } else {
+            // A pass of a cycle visits its regions in this order. A lane that skips code alone
+            // must be back with its wave in the same pass, so an edge follows the block it leaves.
+            let mut leaving: Map<usize, Vec<usize>> = Map::default();
+            for (&(from, _), &edge) in &self.edges {
+                leaving.entry(self.tail[from].expect("a lowered block")).or_default().push(edge);
+            }
+            for region in std::mem::take(&mut regions) {
+                let mut out = leaving.remove(&region.1).unwrap_or_default();
+                out.sort_unstable();
+                regions.push(region);
+                regions.extend(out.into_iter().map(|b| (b, b, None)));
+            }
+        }
         if let Some(b) = self.abort {
             regions.push((b, b, None));
         }

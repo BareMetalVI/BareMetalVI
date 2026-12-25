@@ -10,9 +10,14 @@
 //!
 //! One piece of work runs at a time. [`run`] answers false when the helpers are busy with
 //! another caller's work or could not be started; the caller then does the work its own way.
+//!
+//! The work given must be a loop that takes the next item until none is left: a helper that wakes
+//! only after the calling thread has come out of it takes no part and is not waited for.
 
 #[cfg(target_os = "macos")]
-use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
+use super::{
+    MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_glyph_one, probe_one,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
@@ -28,18 +33,19 @@ pub(crate) fn on() -> bool {
     on
 }
 
-/// The work of one [`run`], its lifetime erased: `run` does not return before every helper is
-/// done with it.
+/// The work of one [`run`], its lifetime erased: `run` does not return before every helper that
+/// took it is done with it.
 #[derive(Clone, Copy)]
 struct Task(*const (dyn Fn() + Sync + 'static));
-// SAFETY: the pointee is `Sync`, and `run` keeps it alive until the helpers have finished it.
+// SAFETY: the pointee is `Sync`, and `run` keeps it alive until no helper has it or can get it.
 unsafe impl Send for Task {}
 
 struct State {
-    /// Counts the pieces of work handed out; a helper runs each one once.
+    /// Counts the pieces of work handed out; a helper runs each one at most once.
     epoch: u64,
-    task: Option<Task>,
-    /// Helpers that have not finished the current piece of work.
+    /// The current piece of work and how many more helpers may take it.
+    task: Option<(Task, usize)>,
+    /// Helpers that took the current piece of work and have not finished it.
     running: usize,
     panicked: bool,
 }
@@ -93,26 +99,27 @@ fn pool() -> Option<&'static Pool> {
     })
 }
 
-/// A helper: runs each piece of work once, then waits for the next.
+/// A helper: takes each piece of work that still wants one, then waits for the next.
 fn help(pool: &'static Pool) {
     let mut seen = 0;
+    let mut s = pool.state();
     loop {
-        let task = {
-            let mut s = pool.state();
-            while s.epoch == seen {
-                s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            seen = s.epoch;
-            s.task
-        };
-        let panicked = if let Some(Task(work)) = task {
-            // A panic must not end the helper: `run` would wait for it for good.
-            // SAFETY: `run` keeps the work alive until `running` reaches 0 below.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() })).is_err()
-        } else {
-            false
-        };
-        let mut s = pool.state();
+        if s.epoch == seen {
+            s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        seen = s.epoch;
+        let Some((Task(work), wanted @ 1..)) = &mut s.task else { continue };
+        *wanted -= 1;
+        let work = *work;
+        s.running += 1;
+        drop(s);
+        // A panic must not end the helper: `run` would wait for it for good.
+        // SAFETY: `run_on` keeps the work alive until `running` reaches 0 below.
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() }))
+                .is_err();
+        s = pool.state();
         s.panicked |= panicked;
         s.running -= 1;
         if s.running == 0 {
@@ -121,8 +128,8 @@ fn help(pool: &'static Pool) {
     }
 }
 
-/// Runs `work` on the calling thread and on every helper at once, and returns when all of them
-/// have returned from it. False (and `work` not run) when the helpers are busy with another
+/// Runs `work` on the calling thread and on the helpers at once, and returns when all that took
+/// part have returned from it. False (and `work` not run) when the helpers are busy with another
 /// caller's work or none could be started.
 pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
     run_always(work)
@@ -130,14 +137,20 @@ pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
 
 /// Runs `work` across the persistent helper threads without checking `BAREMETAL_TEXTURE_HELPERS`.
 pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
+    run_on(HELPERS, work)
+}
+
+/// [`run`] with at most `helpers` helpers beside the calling thread.
+pub(crate) fn run_on(helpers: usize, work: &(dyn Fn() + Sync)) -> bool {
     let Some(pool) = pool() else { return false };
     let _busy = match pool.busy.try_lock() {
         Ok(g) => g,
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => return false,
     };
-    // SAFETY: only the lifetime changes. `Finish` (below) waits for every helper to be done with
-    // the work before this function returns or unwinds, so the reference outlives every use.
+    // SAFETY: only the lifetime changes. `Finish` (below) takes the work back and waits for every
+    // helper that has it before this function returns or unwinds, so the reference outlives every
+    // use.
     let task = unsafe {
         std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
             work,
@@ -146,20 +159,23 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
     {
         let mut s = pool.state();
         s.panicked = false;
-        s.task = Some(Task(task));
+        s.task = Some((Task(task), helpers));
         s.epoch += 1;
-        s.running = pool.helpers.load(Ordering::Acquire);
     }
-    pool.wake.notify_all();
+    if helpers < HELPERS {
+        (0..helpers).for_each(|_| pool.wake.notify_one());
+    } else {
+        pool.wake.notify_all();
+    }
 
     struct Finish(&'static Pool);
     impl Drop for Finish {
         fn drop(&mut self) {
             let mut s = self.0.state();
+            s.task = None;
             while s.running > 0 {
                 s = self.0.done.wait(s).unwrap_or_else(|e| e.into_inner());
             }
-            s.task = None;
         }
     }
     let finish = Finish(pool);
@@ -193,20 +209,25 @@ pub(super) fn spread_round(
     let next = AtomicUsize::new(0);
     let samples = std::sync::Mutex::new(Vec::with_capacity(entries.len()));
     let work = || {
-        let mut scratch = Vec::new();
-        let mut mine = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Relaxed);
-            let Some(job) = entries.get(i) else { break };
-            if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
-                break;
-            }
-            mine.push((i, probe_one(memory, round, job, &mut scratch)));
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(mine);
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut mine = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(job) = entries.get(i) else { break };
+                if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
+                    break;
+                }
+                mine.push((i, probe_one(memory, round, job, &mut scratch)));
+            }
+            samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(mine);
+        });
     };
     if !run(&work) {
         return None;
@@ -222,32 +243,94 @@ pub(super) fn spread_round(
     Some(samples.into_iter().map(|(_, s)| s).collect())
 }
 
+/// Whole-texture glyph probes spread over the kept helpers and the calling thread in order.
+#[cfg(target_os = "macos")]
+pub(super) fn spread_glyphs(
+    memory: &PoolTable,
+    entries: &[ProbeJob],
+) -> Option<(Vec<ProbeSample>, [std::time::Duration; 2])> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<ProbeSample>> = (0..entries.len()).map(|_| OnceLock::new()).collect();
+    let started = std::time::Instant::now();
+    let work = || {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(job) = entries.get(i) else { break };
+                let _ = slots[i].set(probe_glyph_one(memory, job, &mut scratch));
+            }
+        });
+    };
+    if !run(&work) {
+        return None;
+    }
+    let wall = started.elapsed();
+    let samples: Vec<ProbeSample> = slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("glyph probe written once"))
+        .collect();
+    let any_blank = entries.iter().any(|j| j.blank);
+    let any_whole = entries.iter().any(|j| !j.blank);
+    let elapsed = match (any_whole, any_blank) {
+        (true, false) => [wall, std::time::Duration::ZERO],
+        (false, true) => [std::time::Duration::ZERO, wall],
+        _ => [wall / 2, wall / 2],
+    };
+    Some((samples, elapsed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Runs work that `helpers` helpers must join: each thread in it waits for the others.
+    /// Returns the calls and the threads they came from.
+    fn meet(helpers: usize) -> (usize, usize) {
+        let (calls, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let ids = Mutex::new(std::collections::HashSet::new());
+        let work = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ids.lock().unwrap().insert(std::thread::current().id());
+            while calls.load(Ordering::Relaxed) <= helpers {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            left.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(run_on(helpers, &work));
+        let calls = calls.into_inner();
+        assert_eq!(left.into_inner(), calls, "run waits for every helper that took part");
+        (calls, ids.into_inner().unwrap().len())
+    }
+
     #[test]
-    fn work_runs_once_on_every_thread_and_run_waits_for_all() {
-        for _ in 0..50 {
-            let calls = AtomicUsize::new(0);
-            let ids = Mutex::new(std::collections::HashSet::new());
+    fn work_runs_once_on_each_thread_asked_for_and_run_waits_for_them() {
+        for round in 0..50 {
+            for helpers in [threads() - 1, round % threads()] {
+                assert_eq!(meet(helpers), (helpers + 1, helpers + 1), "the helpers and the caller");
+            }
+        }
+    }
+
+    /// Work that is over before a helper wakes: the caller does not wait for one to come, and none
+    /// touches the work afterwards.
+    #[test]
+    fn a_helper_that_comes_too_late_takes_no_part() {
+        let (now, late) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        for round in 0..2000 {
             let work = || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                ids.lock().unwrap().insert(std::thread::current().id());
-                std::thread::sleep(std::time::Duration::from_micros(200));
+                late.fetch_add(usize::from(now.load(Ordering::SeqCst) != round), Ordering::Relaxed);
             };
             assert!(run(&work));
-            assert_eq!(
-                calls.load(Ordering::Relaxed),
-                threads(),
-                "every helper and the caller, once"
-            );
-            assert_eq!(
-                ids.lock().unwrap().len(),
-                threads(),
-                "each on its own thread"
-            );
+            now.store(round + 1, Ordering::SeqCst);
         }
+        assert_eq!(meet(threads() - 1).0, threads(), "they are all there for the next work");
+        assert_eq!(late.into_inner(), 0);
     }
 
     #[test]
@@ -259,7 +342,7 @@ mod tests {
         };
         assert!(run(&work));
         let nested = nested.into_inner().unwrap();
-        assert_eq!(nested.len(), threads());
+        assert!(!nested.is_empty());
         assert!(
             nested.iter().all(|&ran| !ran),
             "the helpers are busy with the outer work"
@@ -269,18 +352,20 @@ mod tests {
     #[test]
     fn a_panicking_helper_fails_the_batch_and_the_pool_can_run_again() {
         let caller = std::thread::current().id();
+        let came = std::sync::atomic::AtomicBool::new(false);
         let work = || {
             if std::thread::current().id() != caller {
+                came.store(true, Ordering::Relaxed);
                 panic!("a helper's work fails");
             }
+            while !came.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
         };
-        assert!(std::panic::catch_unwind(|| run(&work)).is_err());
-        let calls = AtomicUsize::new(0);
-        let count = || {
-            calls.fetch_add(1, Ordering::Relaxed);
-        };
-        assert!(run(&count), "the helpers live on");
-        assert_eq!(calls.load(Ordering::Relaxed), threads());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&work))).is_err()
+        );
+        assert_eq!(meet(threads() - 1).0, threads(), "the helpers live on");
     }
 
     /// Texture reads give the same results on the kept helpers as on the threads made per batch
@@ -435,6 +520,26 @@ mod tests {
             let kept = summary(prepare_with(&jobs, true));
             assert_eq!(own.len(), jobs.len());
             assert_eq!(kept, own);
+        }
+
+        #[test]
+        fn spread_glyphs_matches_serial_glyph_probes() {
+            let memory = memory();
+            let make = || {
+                let mut jobs = probe_jobs(&memory, std::time::Duration::from_secs(5));
+                jobs.glyphs = jobs.rounds[0].drain(..12).enumerate().map(|(i, mut j)| {
+                    j.blank = i % 2 == 1;
+                    j
+                }).collect();
+                jobs.rounds = [Vec::new(), Vec::new()];
+                jobs
+            };
+            let serial = read_probes_with(make(), false);
+            let parallel = read_probes_with(make(), true);
+            let summary = |r: ProbeResults| -> Vec<_> {
+                r.glyphs.into_iter().map(|(j, s)| (j.key, s)).collect()
+            };
+            assert_eq!(summary(parallel), summary(serial));
         }
     }
 }

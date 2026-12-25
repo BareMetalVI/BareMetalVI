@@ -19,7 +19,7 @@ use baremetal_pipeline::{Cache, CacheKey, Converter};
 use baremetal_shader::emit::{Fitted, FittedMesh, HostShader, StaticSampler, UserData};
 use baremetal_shader::{HwStage, RootType};
 
-const MAGIC: &[u8; 4] = b"VLK1";
+const MAGIC: &[u8; 4] = b"VLK2";
 const REFUSED: &[u8; 4] = b"VLKE";
 const LAST_USED: &str = "last-used";
 const KEEP_BUILDS: usize = 3;
@@ -282,6 +282,7 @@ fn encode_shader(out: &mut Vec<u8>, s: &HostShader) {
         memory,
         memory_writes,
         view_addresses,
+        sampler_words,
         heap,
         heap_writes,
         view_marks,
@@ -334,7 +335,8 @@ fn encode_shader(out: &mut Vec<u8>, s: &HostShader) {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*sampler_words) << 6,
     );
     word(out, splits.len() as u32);
     for &(a, b) in splits {
@@ -471,6 +473,7 @@ fn decode_shader(r: &mut Reader<'_>) -> Option<HostShader> {
         memory: flags & 1 != 0,
         memory_writes: flags & 2 != 0,
         view_addresses: flags & 4 != 0,
+        sampler_words: flags & 64 != 0,
         heap: flags & 8 != 0,
         heap_writes: flags & 16 != 0,
         view_marks: flags & 32 != 0,
@@ -543,6 +546,7 @@ mod tests {
             memory: true,
             memory_writes: false,
             view_addresses: true,
+            sampler_words: true,
             heap: true,
             heap_writes: false,
             view_marks: false,

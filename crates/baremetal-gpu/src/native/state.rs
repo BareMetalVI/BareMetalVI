@@ -124,6 +124,8 @@ pub struct Graphics {
     guess: Option<Guess>,
     /// A rectangle strip drawn as instances of one rectangle ([`Graphics::one_rect`]).
     one_rect: bool,
+    /// [`Raster::layer_step`], for a vertex program made to write layers (`light_layers`).
+    pub layer_step: u32,
 }
 
 /// What a draw gives a guessed pipeline that the description does not.
@@ -159,6 +161,7 @@ impl Default for Graphics {
             bound: None,
             guess: None,
             one_rect: false,
+            layer_step: 0,
         }
     }
 }
@@ -413,6 +416,16 @@ impl Graphics {
         !self.rt_formats.is_empty() || self.depth_format != 0
     }
 
+    /// Whether the state declares target formats that exactly match the active draw targets.
+    /// Standard D3D12 PSOs drawn against different bound attachments (e.g. typeless/SRGB aliases
+    /// or unbound depth) must specialize to the bound targets so Metal's pipeline attachment
+    /// formats match the active `MTLRenderPassDescriptor`.
+    pub fn targets_match(&self, color: &[Format], depth: Option<Format>) -> bool {
+        self.names_targets()
+            && self.color_formats().ok().as_deref() == Some(color)
+            && self.depth_format().ok() == Some(depth)
+    }
+
     /// This state for a draw into the given targets: the console's pipelines name no formats, the
     /// draw's bound targets do.
     pub fn with_targets(mut self, color: Vec<Format>, depth: Option<Format>) -> Self {
@@ -579,6 +592,27 @@ impl Graphics {
             .then(|| (self.depth_write, compare(self.depth_func)))
     }
 
+    /// Whether its draws shade solid objects: six colour targets, and the depth it writes. The title
+    /// draws such an object's depth in a pass of its own first, so a shading draw that is left out
+    /// leaves a black object.
+    pub fn solid_shading(&self) -> bool {
+        self.depth_test().is_some_and(|(write, _)| write)
+            && self.color_formats().is_ok_and(|formats| formats.len() == 6)
+    }
+
+    /// The colour targets of integer formats (bit n: target n). A pixel program is translated for
+    /// them apart (`shaders::translate_targets`).
+    pub fn integer_targets(&self) -> u8 {
+        self.color_formats().map_or(0, |formats| super::shaders::integer_targets(&formats))
+    }
+
+    /// Whether its draws are rectangle lists (draw topology 17), for which its vertex program is
+    /// translated apart (`shaders::translate_rect`): the title creates such pipelines, and only
+    /// them, with topology type 19.
+    pub fn rectangles(&self) -> bool {
+        self.topology_type == 19
+    }
+
     pub fn stencil(&self) -> Option<StencilState> {
         let face = |f: [u32; 4]| StencilFace {
             fail: stencil_op(f[0]),
@@ -610,6 +644,7 @@ impl Graphics {
             wireframe: self.fill == 2,
             depth_clip: self.depth_clip,
             depth_bias: (self.bias.0 as f32, self.bias.2, self.bias.1),
+            layer_step: self.layer_step,
         }
     }
 }
@@ -982,6 +1017,24 @@ mod tests {
         v
     }
 
+    #[test]
+    fn solid_shading_is_six_targets_and_the_depth_it_writes() {
+        let state = |targets: u32, depth: [u32; 2]| {
+            let mut g = Graphics::default();
+            let mut formats = [28; 9];
+            formats[8] = targets;
+            for (kind, data) in [(15, &formats[..]), (11, &[&depth[..], &[7; 11]].concat())] {
+                // SAFETY: a whole subobject of `kind`, without pointers.
+                unsafe { g.read(kind, sub(kind, data).as_ptr()) };
+            }
+            g.solid_shading()
+        };
+        assert!(state(6, [1, 1]));
+        assert!(!state(5, [1, 1]), "another number of targets");
+        assert!(!state(6, [1, 0]), "a depth it only tests");
+        assert!(!state(6, [0, 1]), "no depth");
+    }
+
     /// The text pipeline's image: straight alpha on target 0 (`e5010504`), the rest disabled.
     #[test]
     fn blend_is_read_from_the_register_image() {
@@ -1043,6 +1096,26 @@ mod tests {
         let unknown_dxgi = 0xFFFF_FFFFu32;
         let g = Graphics { rt_formats: vec![unknown_dxgi], ..Default::default() };
         assert_eq!(g.color_formats(), Err(unknown_dxgi));
+    }
+
+    #[test]
+    fn targets_match_detects_standard_pso_attachment_mismatches() {
+        // Standard PSO declaring RGBA8_UNORM + D32_FLOAT.
+        let g = Graphics {
+            rt_formats: vec![28],
+            depth_format: 40,
+            ..Default::default()
+        };
+        assert!(g.targets_match(&[Format::Rgba8Unorm], Some(Format::D32Float)));
+        // Missing depth target (legal in D3D12, invalid in Metal if PSO keeps Depth32Float).
+        assert!(!g.targets_match(&[Format::Rgba8Unorm], None));
+        // Format alias (SRGB vs UNORM) or different RTV count.
+        assert!(!g.targets_match(&[Format::Rgba8UnormSrgb], Some(Format::D32Float)));
+        assert!(!g.targets_match(&[], Some(Format::D32Float)));
+        // Specializing with `with_targets` overrides both color and depth to match the active pass.
+        let specialized = g.with_targets(vec![Format::Rgba8UnormSrgb], None);
+        assert_eq!(specialized.color_formats(), Ok(vec![Format::Rgba8UnormSrgb]));
+        assert_eq!(specialized.depth_format(), Ok(None));
     }
 
     #[test]

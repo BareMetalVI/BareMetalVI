@@ -723,6 +723,32 @@ impl Layout {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.xor.is_some()
     }
 
+    /// The bytes from the texture's start that mip `first` and the smaller ones take: the smaller a
+    /// mip, the nearer the start it lies, so a title that streams textures has memory for the
+    /// smaller mips only, and another texture right behind them. All of the layout where slices
+    /// follow each other (each holds its whole chain). Ported from WinMac (sahib453/WinMac),
+    /// `crates/winmac-formats/src/texture.rs`.
+    pub fn bytes_from(&self, first: u32) -> u64 {
+        let whole = first == 0
+            || self.slices != 1
+            || self.thick
+            || self.desc.dimension == Dimension::Tex3d
+            || self.desc.samples != 1
+            || first >= self.desc.mips;
+        if whole {
+            return self.size;
+        }
+        self.mips[first as usize..]
+            .iter()
+            .map(|m| match m.tail {
+                Some(_) => self.alignment,
+                None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+            })
+            .max()
+            .unwrap_or(self.size)
+            .min(self.size)
+    }
+
     /// This layout with the surface's pipe-bank XOR: the value the title's swizzle supplies for the
     /// surface (in units of 256 bytes, the low bits of the descriptor's address), of which the
     /// pipe and bank bits count. Does nothing for modes without XOR.
@@ -2151,6 +2177,18 @@ mod tests {
         assert_eq!(l.mips[2].offset, 4096);
         assert_eq!(l.mips[1].offset, 8192);
         assert_eq!(l.mips[0].offset, 8192 + 16384);
+    }
+
+    /// What a view from mip `first` on shows ends where the next finer mip starts.
+    #[test]
+    fn the_smaller_mips_take_the_first_bytes() {
+        let l = Layout::new(&desc(64, 64, 9, 16, Swizzle::SW_4KB_S)).unwrap();
+        let ends: Vec<u64> = (0..9).map(|mip| l.bytes_from(mip)).collect();
+        assert_eq!(ends, [l.size, l.mips[0].offset, l.mips[1].offset, 4096, 4096, 4096, 4096, 4096, 4096]);
+        assert_eq!(l.bytes_from(9), l.size, "a level the texture has not");
+        // Slices each hold their chain: the whole texture.
+        let l = Layout::new(&Desc { depth: 2, ..desc(64, 64, 9, 16, Swizzle::SW_4KB_S) }).unwrap();
+        assert_eq!(l.bytes_from(4), l.size);
     }
 
     /// A volume deeper than its block keeps its whole chain in the tail when

@@ -147,7 +147,7 @@ kernel void update_mean(constant Estimate &s [[buffer(0)]],
     // colour, or (gain above 0) of the light that follows the sky dome, as
     // `crate::ambient_set::SOURCE` works it out.
     float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);
-    if (s.sky_gain > 0.0f) {
+    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {
         least_light = sky_light(sky, uint2(s.sky_width, s.sky_height), s.sky_gain, s.sky_least, s.sky_power);
     }
     cells[FLOOR_AT] = float4(least_light, 1.0f);
@@ -164,35 +164,50 @@ kernel void place_cells(constant Estimate &s [[buffer(0)]],
 
 kernel void gather_light(constant Estimate &s [[buffer(0)]],
     device float4 *cells [[buffer(1)]], Depth depth [[texture(1)]], device float4 *points [[buffer(2)]],
-    uint3 at [[thread_position_in_grid]]) {
+    uint3 at [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (cells[CELLS].w == 0.0f) return;
+    const bool valid = at.x < PX && at.y < PY;
     float2 size = float2(s.width, s.height);
-    float3 p = seen(depth, s, (int2)(((float2)at.xy + 0.5f) * size / float2(PX, PY)), size);
+    float3 p = valid
+        ? seen(depth, s, (int2)(((float2)at.xy + 0.5f) * size / float2(PX, PY)), size)
+        : float3(0.0f);
     float r2 = 0.25f + 0.0025f * p.z * p.z;
     float whole = 0.0f;
     float3 toward(0.0f), light(0.0f), red(0.0f), green(0.0f), blue(0.0f);
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25f * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    threadgroup float4 tile_pos[64];
+    threadgroup float4 tile_rad[64];
+    for (uint base = 0; base < CELLS; base += 64) {
+        tile_rad[tid] = cells[base + tid];
+        tile_pos[tid] = cells[CELLS + 1 + base + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid) {
+            for (uint j = 0; j < 64; j++) {
+                float4 c = tile_pos[j];
+                float3 L = tile_rad[j].rgb;
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25f * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (!valid) return;
     if (all(at.xy == 0)) cells[POINTS_VALID] = float4(1.0f);
     whole = max(whole, 1e-6f);
-    light /= whole;
-    toward /= whole;
+    float inv_whole = 1.0f / whole;
+    light *= inv_whole;
+    toward *= inv_whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
 }
 
 kernel void raise_light(constant Estimate &s [[buffer(0)]],
@@ -321,7 +336,9 @@ struct Floor {
 };
 // The light, from the sky's mean when it follows the sky (gain above 0).
 float3 from_around(texture2d<float, access::read> sky, constant Floor &s) {
-    if (s.gain <= 0.0f) return float3(s.tint_r, s.tint_g, s.tint_b) * s.level;
+    if (s.gain <= 0.0f || s.sky_width == 0 || s.sky_height == 0) {
+        return float3(s.tint_r, s.tint_g, s.tint_b) * s.level;
+    }
     return sky_light(sky, uint2(s.sky_width, s.sky_height), s.gain, s.least, s.power);
 }
 // The point seen at a texel, in metres from the eye (x right, y up, z away).

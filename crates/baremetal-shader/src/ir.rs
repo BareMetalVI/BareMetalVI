@@ -252,7 +252,7 @@ pub fn build_bounded(
             };
         }
         let m0 = m0_max.get(&machine.offset).copied();
-        if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, m0)? {
+        if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, m0, true)? {
             let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
@@ -270,7 +270,23 @@ pub fn build_bounded(
         });
     }
     split_irreducible(&mut blocks)?;
+    Ok(numbered(blocks, wave64, vgprs))
+}
 
+/// `blocks`, whose exits are set and whose instructions name the registers they read and write, as
+/// a program: the joins made and every value numbered. For a program rebuilt from another's
+/// instructions ([`sites`]): the values those held are not kept.
+pub(crate) fn rebuilt(mut blocks: Vec<Block>, of: &Program) -> Program {
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    let mut p = numbered(blocks, of.wave64, of.vgprs);
+    p.thread_counts = of.thread_counts;
+    p
+}
+
+fn numbered(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -329,14 +345,16 @@ pub fn build_bounded(
         }
     }
     remove_trivial_phis(&mut blocks, values);
-    Ok(Program {
+    Program {
         wave64,
         vgprs,
         blocks,
         inputs,
         thread_counts: false,
-    })
+    }
 }
+
+pub mod sites;
 
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
@@ -467,7 +485,12 @@ fn dominator_intervals(idom: &[usize], order: &[usize], entry: usize) -> (Vec<us
 /// blocks' `usize::MAX`); `order` is reverse postorder, `index` each
 /// block's position in it.
 pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<usize> {
-    let mut idom = vec![usize::MAX; blocks.len()];
+    idoms_of(|b| &blocks[b].preds, order, index)
+}
+
+/// [`idoms`] of any graph whose block `b` has the predecessors `preds(b)`.
+pub(crate) fn idoms_of<'a>(preds: impl Fn(usize) -> &'a [usize], order: &[usize], index: &[usize]) -> Vec<usize> {
+    let mut idom = vec![usize::MAX; index.len()];
     let Some(&entry) = order.first() else {
         return idom;
     };
@@ -488,7 +511,7 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
         changed = false;
         for &b in &order[1..] {
             let mut new = usize::MAX;
-            for &q in blocks[b].preds.iter().filter(|&&q| idom[q] != usize::MAX) {
+            for &q in preds(b).iter().filter(|&&q| idom[q] != usize::MAX) {
                 new = if new == usize::MAX {
                     q
                 } else {
@@ -802,8 +825,16 @@ const DROPPED: &[&str] = &[
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
+/// The VGPRs `inst` names as operands: what it reads, without the old values its writes keep in
+/// lanes outside EXEC.
+pub(crate) fn operand_vgprs(inst: &Inst, wave64: bool) -> Option<Vec<u8>> {
+    let lanes = 1 + u8::from(wave64);
+    let (reads, _) = effects(&inst.machine, &inst.fields, inst.name(), lanes, 256, None, false).ok()??;
+    Some(reads.into_iter().filter_map(|r| if let Reg::V(v) = r { Some(v) } else { None }).collect())
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
-/// the IR drops it.
+/// the IR drops it. `keeps`: with the old values of the VGPRs it writes.
 fn effects(
     inst: &Instruction,
     fields: &Fields,
@@ -811,6 +842,7 @@ fn effects(
     lanes: u8,
     vgprs: u16,
     m0_max: Option<u8>,
+    keeps: bool,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -1074,7 +1106,7 @@ fn effects(
     if vector {
         r.extend(mask(EXEC));
         // Lanes disabled in EXEC keep the old value.
-        r.extend(w.iter().filter(|w| matches!(w, Reg::V(_))));
+        r.extend(w.iter().filter(|w| keeps && matches!(w, Reg::V(_))));
     }
     let mut seen: RegSet = [0; REGS.div_ceil(64)];
     r.retain(|&reg| {

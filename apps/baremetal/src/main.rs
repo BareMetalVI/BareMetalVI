@@ -98,7 +98,8 @@ enum Command {
         /// Also create a host D3D12 pipeline for each emitted shader. With
         /// `--cache`: then make every pipeline of the title's shader pack
         /// into the host pipeline library `run` reads (on this GPU and
-        /// driver; a second time only what is not there yet).
+        /// driver; a second time only what is not there yet). On a Mac: the
+        /// compute pipelines `run` makes before the title.
         #[arg(long)]
         pipelines: bool,
         /// Print one line per program and outcome.
@@ -175,9 +176,10 @@ fn save_pipelines_at_exit() {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     extern "C" fn at_exit() {
-        save_pipelines_before_exit();
+        // On a thread of its own: `exit` has ended this one's thread-locals, and logging without them panics.
+        if let Ok(thread) = std::thread::Builder::new().spawn(save_pipelines_before_exit) { let _ = thread.join(); }
     }
-    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
+    // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a thread).
     unsafe { atexit(at_exit) };
 }
 
@@ -372,15 +374,19 @@ fn main() -> Result<()> {
             ..
         } => {
             // The native host's warm-up goes from the containers earlier runs
-            // kept, and its Metal libraries and pipelines are made in the run.
+            // kept. With `--pipelines` it also makes the compute pipelines a run
+            // makes before the title; render pipelines need a run's state.
             #[cfg(target_os = "macos")]
             {
-                anyhow::ensure!(!pipelines, "--pipelines needs a Windows host for now");
                 anyhow::ensure!(
                     paths.is_empty(),
                     "on a Mac the warm-up translates the containers earlier runs kept, not files: give no paths"
                 );
-                warm::native(jobs)
+                let every = warm::native(jobs)?;
+                if pipelines {
+                    warm::pipelines(every);
+                }
+                Ok(())
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -513,7 +519,7 @@ mod build_git_tests {
     }
 
     #[test]
-    fn linked_worktree_watches_common_branch_ref_and_packed_refs() {
+    fn linked_worktree_watches_its_own_log_and_without_one_the_common_refs() {
         let root = unique_temp("worktree");
         let common = root.join("main-repo/.git");
         let worktree_git = common.join("worktrees/feature");
@@ -542,9 +548,11 @@ mod build_git_tests {
         .unwrap();
 
         let watched = build_git::watch_paths(&worktree_checkout);
+        assert_eq!(watched, [worktree_git.join("HEAD"), worktree_git.join("logs/HEAD")]);
+        fs::remove_file(worktree_git.join("logs/HEAD")).unwrap();
+        let watched = build_git::watch_paths(&worktree_checkout);
         assert!(watched.iter().all(|p| p.exists()));
-        assert!(watched.iter().any(|p| p.ends_with("HEAD") && !p.ends_with("logs/HEAD")));
-        assert!(watched.iter().any(|p| p.ends_with("logs/HEAD")));
+        assert!(watched.contains(&worktree_git.join("HEAD")));
         assert!(watched.iter().any(|p| p.ends_with("refs/heads/feat/hud")));
         assert!(watched.iter().any(|p| p.ends_with("packed-refs")));
         assert_eq!(build_git::branch(&worktree_checkout), "feat/hud");
@@ -553,8 +561,8 @@ mod build_git_tests {
             Some("e20c939")
         );
 
-        // Advancing the branch ref without touching the worktree's HEAD updates
-        // a watched file and resolves the new short commit (#29).
+        // Advancing the branch ref without touching the worktree's HEAD resolves
+        // the new short commit (#29).
         fs::write(
             common.join("refs/heads/feat/hud"),
             "41d6563000000000000000000000000000000000\n",

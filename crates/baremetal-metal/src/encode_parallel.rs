@@ -2,7 +2,7 @@
 //!
 //! Splits large multi-pass submissions across 2–4 worker threads into FIFO-enqueued
 //! `MTLCommandBuffer`s ordered by monotonic `MTLSharedEvent` tickets and a strict
-//! [`MonotonicCommitGate`], and splits single large render passes (`>= 256` draws)
+//! [`MonotonicCommitGate`], and splits single large render passes (256 draws by default)
 //! across subordinate encoders of an `MTLParallelRenderCommandEncoder`.
 //!
 //! Thread-safety contract:
@@ -17,8 +17,7 @@
 
 use crate::frame_time::{self, Metric, Timer};
 use crate::gfx::{
-    BufferRing, Encoding, GATE_RING_ALIGN, GATE_STRIDE, GateRecord, SubmitPool,
-    encode_render_draws_slice, size,
+    Encoding, GATE_STRIDE, GateRecord, SubmitPool, encode_render_draws_slice, size,
 };
 use crate::metal::{Buffer, Metal};
 use crate::resources::Draw;
@@ -27,7 +26,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDepthStencilState, MTLDevice, MTLFence,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDepthStencilState, MTLFence,
     MTLRenderCommandEncoder, MTLRenderStages, MTLResourceOptions, MTLResourceUsage, MTLSharedEvent,
 };
 use std::ops::Range;
@@ -40,8 +39,20 @@ pub(crate) const PARALLEL_MIN_PASSES: usize = 4;
 /// Maximum concurrent encode workers (sized for Apple Silicon P-cores without oversubscription).
 pub(crate) const PARALLEL_MAX_WORKERS: usize = 4;
 
-/// Minimum draw count in a single render pass before splitting with `MTLParallelRenderCommandEncoder`.
-pub(crate) const PARALLEL_RENDER_MIN_DRAWS: usize = 256;
+/// Minimum draw count in a render pass before splitting with `MTLParallelRenderCommandEncoder`.
+pub(crate) fn parallel_render_min_draws() -> usize {
+    static MIN_DRAWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_DRAWS.get_or_init(|| {
+        let raw = baremetal_core::switches::PARALLEL_RENDER_MIN_DRAWS.var();
+        parse_parallel_render_min_draws(raw.ok().as_deref())
+    })
+}
+
+fn parse_parallel_render_min_draws(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n != 0)
+        .map_or(256, |n| n.max(16))
+}
 
 /// Returns the number of parallel workers to use for `max_chunks` pieces (`1..=PARALLEL_MAX_WORKERS`).
 pub(crate) fn worker_count(max_chunks: usize) -> usize {
@@ -122,6 +133,9 @@ pub(crate) fn plan_draw_slices(draw_count: usize, max_workers: usize) -> Vec<Ran
     }
     slices
 }
+
+/// Up to here the gates' table goes inline, as `setBytes` takes at most 4 KiB.
+pub(crate) const INLINE_TABLE: usize = 4096;
 
 /// Per-worker encoding scratch and Metal resource pools (owned exclusively by one worker at a time).
 pub(crate) struct EncodeContext {
@@ -265,7 +279,11 @@ impl ScopedPool {
             local();
             return;
         }
-        debug_assert!(count <= self.handles.len());
+        assert!(
+            count <= self.handles.len(),
+            "ScopedPool::run received {count} jobs for {} workers",
+            self.handles.len()
+        );
         struct WaitGuard<'s>(&'s (Mutex<PoolState>, Condvar, Condvar));
         impl Drop for WaitGuard<'_> {
             fn drop(&mut self) {
@@ -342,6 +360,14 @@ impl EncodeWorkerPool {
             .threads
             .get_or_insert_with(|| ScopedPool::new(PARALLEL_MAX_WORKERS.saturating_sub(1)));
         f(&mut self.workers[..count], threads)
+    }
+
+    /// Runs `f` with the persistent [`ScopedPool`] without allocating per-CB `EncodeContext`s.
+    pub(crate) fn with_threads<R>(&mut self, f: impl FnOnce(&ScopedPool) -> R) -> R {
+        let threads = self
+            .threads
+            .get_or_insert_with(|| ScopedPool::new(PARALLEL_MAX_WORKERS.saturating_sub(1)));
+        f(threads)
     }
 
     /// Retires ring slabs used across the active workers against `mark`.
@@ -549,6 +575,7 @@ pub(crate) fn signal_events_cpu(events: &[(Retained<ProtocolObject<dyn MTLShared
             event.setSignaledValue(*value);
         }
     }
+    crate::gfx::fast_order::raise_twins(events.iter().map(|(event, value)| (&**event, *value)));
 }
 
 /// Attaches a completion handler to `cb` that unconditionally signals every `(event, value)` pair
@@ -574,16 +601,16 @@ pub(crate) fn attach_error_signal_handler(
     unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
 }
 
-/// Encodes a batch of indirect draw/dispatch gate records into `e` using the provided scratch and
-/// ring buffer (shared by serial and parallel encode paths).
+/// Encodes a batch of indirect draw/dispatch gate records into `e` using the provided scratch and,
+/// for a table longer than [`INLINE_TABLE`], the buffer `place` gives (shared by serial and parallel
+/// encode paths).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gates_core(
-    dev: &ProtocolObject<dyn MTLDevice>,
     gates_pso: &ProtocolObject<dyn MTLComputePipelineState>,
     gate_stats: Option<&ProtocolObject<dyn MTLBuffer>>,
     table: &mut Vec<u8>,
     used: &mut HashSet<usize>,
-    gate_table_ring: &mut BufferRing,
+    place: impl FnOnce(usize) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String>,
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     records: &[GateRecord<'_>],
     set_on_queue: bool,
@@ -623,8 +650,8 @@ pub(crate) fn encode_gates_core(
             table.extend(word.to_le_bytes());
         }
     }
-    let table_buf = if table.len() > 4096 {
-        let (buf, off) = gate_table_ring.alloc(dev, table.len(), GATE_RING_ALIGN)?;
+    let table_buf = if table.len() > INLINE_TABLE {
+        let (buf, off) = place(table.len())?;
         // SAFETY: `off + table.len() <= buf.length()` in a shared ring slab exclusive until completion.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -751,6 +778,7 @@ pub(crate) fn encode_gate_core(
 /// `(total_use_resource, first_error)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_parallel_render_slices(
+    pool: &ScopedPool,
     mut subs: Vec<SendObj<dyn MTLRenderCommandEncoder>>,
     mut update_fences: Vec<Option<Retained<ProtocolObject<dyn MTLFence>>>>,
     slices: &[Range<usize>],
@@ -767,7 +795,8 @@ pub(crate) fn run_parallel_render_slices(
     let gated_send = gated.map(|(g, off)| (SendRef(g), off));
     let draws_ref = SendRef(draws);
     let gates_ref = SendRef(gates);
-    let mut results: Vec<Result<u64, String>> = vec![Ok(0); slices.len()];
+    let mut results: Vec<Result<u64, String>> =
+        vec![Err("parallel render worker panicked".to_string()); slices.len()];
     let last_idx = slices.len() - 1;
     let last_sub = subs.pop().unwrap();
     let last_uf = update_fences.pop().unwrap();
@@ -777,14 +806,15 @@ pub(crate) fn run_parallel_render_slices(
     let worker_fences: Vec<Option<SendObj<dyn MTLFence>>> =
         update_fences.into_iter().map(|f| f.map(SendObj)).collect();
 
-    std::thread::scope(|scope| {
-        for (((sub, uf), slice), res_slot) in subs
-            .into_iter()
-            .zip(worker_fences)
-            .zip(slices[..last_idx].iter().cloned())
-            .zip(worker_results.iter_mut())
-        {
-            scope.spawn(move || {
+    let jobs: Vec<_> = subs
+        .into_iter()
+        .zip(worker_fences)
+        .zip(slices[..last_idx].iter().cloned())
+        .zip(worker_results.iter_mut())
+        .map(|(((sub, uf), slice), res_slot)| {
+            let mut work = Some((sub, uf, slice, res_slot));
+            move || {
+                let Some((sub, uf, slice, res_slot)) = work.take() else { return };
                 let _pool = SubmitPool::push();
                 let enc = Encoding::new(sub.into_inner());
                 let mut uses = 0u64;
@@ -800,6 +830,7 @@ pub(crate) fn run_parallel_render_slices(
                     dedup,
                     |_| {},
                     || uses += 1,
+                    || frame_time::count(Metric::Draws, 1),
                 );
                 if let Some(f) = uf {
                     let f = f.into_inner();
@@ -807,8 +838,11 @@ pub(crate) fn run_parallel_render_slices(
                 }
                 enc.end();
                 *res_slot = r.map(|()| uses);
-            });
-        }
+            }
+        })
+        .collect();
+
+    pool.dispatch(jobs, || {
         // Encode the last draw slice on the coordinator thread.
         let enc = Encoding::new(last_sub.into_inner());
         let mut uses = 0u64;
@@ -824,6 +858,7 @@ pub(crate) fn run_parallel_render_slices(
             dedup,
             |_| {},
             || uses += 1,
+            || frame_time::count(Metric::Draws, 1),
         );
         if let Some(f) = &last_uf {
             enc.updateFence_afterStages(f, MTLRenderStages::Fragment);
@@ -852,6 +887,33 @@ pub(crate) fn run_parallel_render_slices(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn render_threshold_parses_positive_counts_and_falls_back() {
+        use baremetal_core::switches::PARALLEL_RENDER_MIN_DRAWS;
+
+        assert_eq!(parse_parallel_render_min_draws(None), 256);
+        assert_eq!(
+            parse_parallel_render_min_draws(Some(PARALLEL_RENDER_MIN_DRAWS.default)),
+            256
+        );
+        for raw in ["", "invalid", "0", "-1", "18446744073709551616"] {
+            assert_eq!(parse_parallel_render_min_draws(Some(raw)), 256);
+        }
+        for (raw, expected) in [("1", 16), ("16", 16), ("64", 64), ("96", 96)] {
+            assert_eq!(parse_parallel_render_min_draws(Some(raw)), expected);
+        }
+    }
+
+    #[test]
+    fn guest_parallel_encoding_requires_opt_in() {
+        use baremetal_core::switches::PARALLEL_ENCODE_GUEST;
+        use std::ffi::OsStr;
+
+        assert!(!PARALLEL_ENCODE_GUEST.on_for(None));
+        assert!(!PARALLEL_ENCODE_GUEST.on_for(Some(OsStr::new("0"))));
+        assert!(PARALLEL_ENCODE_GUEST.on_for(Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn plan_pass_chunks_balances_weights_and_preserves_order() {
@@ -909,7 +971,7 @@ mod tests {
 
     #[test]
     fn parallel_multi_cb_encoding_matches_serial_ordering_and_outputs() {
-        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps};
         use crate::metal::{Metal, Pipeline};
         use crate::resources::{BlitOp, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
         use objc2_foundation::NSString;
@@ -979,8 +1041,8 @@ mod tests {
             }
             Dispatch {
                 pipeline: &pso,
-                root: RootArgs(root),
-                resources: vec![&buf_a, &buf_b],
+                root: root.leak(),
+                resources: vec![&buf_a, &buf_b].leak(),
                 heaps: Heaps {
                     resource: Some(&heap),
                     sampler: None,
@@ -1035,8 +1097,9 @@ mod tests {
                 .submit_passes(&queue, &PassSubmission { waits: &[], passes: &passes, signals: &signals })
                 .unwrap();
             let committed_delta = metal.committed.get() - committed_before;
+            // The encode thread puts all of it into one.
             assert!(
-                committed_delta >= 2,
+                committed_delta >= 2 || matches!(baremetal_core::switches::ENCODE_THREAD.value().as_str(), "1" | "inline"),
                 "8-pass submission should split across >=2 parallel CBs (got {committed_delta})"
             );
             assert!(metal.wait(&fence, fence_val, 5000));
@@ -1083,7 +1146,7 @@ mod tests {
 
     #[test]
     fn parallel_render_encoder_matches_serial_pixels_across_300_draws() {
-        use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs};
+        use crate::backend::{BarrierBefore, ComputeBackend, HeapAccess, Heaps};
         use crate::gfx::RenderPipeline;
         use crate::metal::Metal;
         use crate::resources::{
@@ -1198,13 +1261,13 @@ mod tests {
                 }
                 draws.push(Draw {
                     pipeline: &pipeline,
-                    root: RootArgs(root),
+                    root: root.leak(),
                     fragment_root: None,
                     object_root: None,
-                    resources: Vec::new(),
+                    resources: &[],
                     heaps: Heaps { resource: None, sampler: None },
                     heap_access: HeapAccess::default(),
-                    vertex_buffers: Vec::new(),
+                    vertex_buffers: &[],
                     index_buffer: None,
                     topology: Topology::Triangles,
                     state: DrawState {
@@ -1234,6 +1297,7 @@ mod tests {
 
         // 1. Parallel path: single render pass with 300 draws (>= 256) -> MTLParallelRenderCommandEncoder,
         //    followed by a blit readback pass verifying fence update ordering after parallel render.
+        let all_par = make_draws();
         let passes_par = [
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1241,8 +1305,8 @@ mod tests {
                     clear: Some([0.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: make_draws(),
-                barrier_before: false,
+                draws: &all_par,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_par,
@@ -1270,8 +1334,8 @@ mod tests {
 
         // 2. Serial reference: split the same 300 draws into two 150-draw serial passes (< 256 each)
         //    so each uses a standard single MTLRenderCommandEncoder with identical draw order.
-        let mut all_ser = make_draws();
-        let second_half = all_ser.split_off(150);
+        let all_ser = make_draws();
+        let (first_half, second_half) = all_ser.split_at(150);
         let passes_ser = [
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1279,8 +1343,8 @@ mod tests {
                     clear: Some([0.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: all_ser,
-                barrier_before: false,
+                draws: first_half,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1289,7 +1353,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: second_half,
-                barrier_before: false,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_ser,
@@ -1487,8 +1551,8 @@ mod tests {
     }
 
     #[test]
-    fn parallel_multi_cb_with_guest_descriptors_preserves_ordering_and_outputs() {
-        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
+    fn guest_parallel_eligibility_and_chunk_zero_ordering() {
+        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps};
         use crate::metal::{Metal, Pipeline};
         use crate::resources::{BlitOp, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
         use baremetal_backend::guest_descriptor::{
@@ -1500,9 +1564,11 @@ mod tests {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
+        let mut metal = metal.with_residency_sets(true);
         if !metal.residency_sets() {
             return;
         }
+        metal.passes_per_buffer = None;
         // Compute kernel: reads uint32 array at descriptor slot 0 (`src`, populated by GPU guest
         // descriptor translation!), writes `src[i] + 1` to descriptor slot 1 (`dst`).
         let src = r#"
@@ -1564,18 +1630,21 @@ mod tests {
             table_ptr.cast::<u32>().add(at + 1).write(0x1_0000);
         }
         let src_v = buffer_words(0x1_0000, 0, BYTES as u32, buffer_dword3(true));
-        let fallbacks = metal.translate_guest_compact(
-            &heap,
-            &GuestCompactJob {
-                entries: &[GuestCompactEntry { index: 0, v: src_v }],
-                max_index: 0,
-                table: Some(&table),
-                pairs_first: FIRST,
-                addresses: None,
-                strides: None,
-            },
-        );
-        assert!(fallbacks.is_empty());
+        let stage_guest = || {
+            let fallbacks = metal.translate_guest_compact(
+                &heap,
+                &GuestCompactJob {
+                    entries: &[GuestCompactEntry { index: 0, v: src_v }],
+                    max_index: 0,
+                    table: Some(&table),
+                    pairs_first: FIRST,
+                    addresses: None,
+                    strides: None,
+                },
+            );
+            assert!(fallbacks.is_empty());
+        };
+        stage_guest();
 
         let ranges = [
             HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
@@ -1583,8 +1652,8 @@ mod tests {
         ];
         let mk_dispatch = || Dispatch {
             pipeline: &pso,
-            root: RootArgs((N as u32).to_le_bytes().to_vec()),
-            resources: vec![&buf_a, &buf_b],
+            root: (N as u32).to_le_bytes().to_vec().leak(),
+            resources: vec![&buf_a, &buf_b].leak(),
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -1607,8 +1676,7 @@ mod tests {
             count: None,
             barrier_before: BarrierBefore::Title,
         };
-        // 1. Default `submit_passes` MUST keep guest-bearing submissions on a single CB
-        //    (avoiding 2x CB/residency-set kernel overhead and preserving `fuse_guest`).
+        // Small submissions stay on a single CB even with guest parallelism enabled.
         let d_batch: Vec<_> = (0..12).map(|_| mk_dispatch()).collect();
         let passes = [
             Pass::Blit(vec![BlitOp::Fill { dst: (&buf_a, ptr_a), len: BYTES, value: 0x05 }]),
@@ -1621,17 +1689,10 @@ mod tests {
             Pass::Compute(&d_batch),
         ];
 
+        let work = PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] };
         let committed_before = metal.committed.get();
-        metal
-            .submit_passes(
-                &queue,
-                &PassSubmission {
-                    waits: &[],
-                    passes: &passes,
-                    signals: &[(&fence, 1)],
-                },
-            )
-            .unwrap();
+        assert!(metal.try_submit_guest_parallel_for_test(&queue, &work).is_none());
+        metal.submit_passes(&queue, &work).unwrap();
         let committed_delta = metal.committed.get() - committed_before;
         assert_eq!(
             committed_delta, 1,
@@ -1666,5 +1727,120 @@ mod tests {
         // SAFETY: GPU finished (`fence2` reached 1); `ptr_b` holds `N` u32s.
         let out2 = unsafe { std::slice::from_raw_parts(ptr_b.cast::<u32>(), N) };
         assert_eq!(out2, &vec![0x0505_0505u32 + 4; N]);
+
+        // Start with a valid stale descriptor so the first compute pass must see the
+        // chunk 0 guest update to read buf_a. Each subsequent pass consumes the last result.
+        metal.write_buffer(&heap, 0, &buf_b, ptr_b, BYTES as u32);
+        stage_guest();
+        let heavy: Vec<_> = (0..64).map(|_| mk_dispatch()).collect();
+        let short = [Pass::Compute(&heavy), Pass::Compute(&heavy), Pass::Compute(&heavy)];
+        let short_work = PassSubmission { waits: &[], passes: &short, signals: &[] };
+        assert!(metal.try_submit_guest_parallel_for_test(&queue, &short_work).is_none());
+
+        let copy_back = || Pass::Blit(vec![BlitOp::Copy {
+            src: (&buf_b, ptr_b),
+            dst: (&buf_a, ptr_a),
+            len: BYTES,
+        }]);
+        let mut large = [
+            Pass::Compute(&heavy[..31]),
+            copy_back(),
+            Pass::Compute(&heavy[..32]),
+            copy_back(),
+            Pass::Compute(&heavy[..32]),
+            copy_back(),
+            Pass::Compute(&heavy[..32]),
+        ];
+        let below_threshold = PassSubmission { waits: &[], passes: &large, signals: &[] };
+        assert!(metal.try_submit_guest_parallel_for_test(&queue, &below_threshold).is_none());
+        large[0] = Pass::Compute(&heavy[..32]);
+
+        // Release the submission wait and previous queue ticket in both orders.
+        for (run, release_queue_first) in [false, true].into_iter().enumerate() {
+            if run > 0 {
+                metal.write_buffer(&heap, 0, &buf_b, ptr_b, BYTES as u32);
+                stage_guest();
+            }
+            let base = queue.3.get() + 1;
+            queue.3.set(base);
+            let gate = metal.create_fence(0).unwrap();
+            let value = 2 + run as u64;
+            let work = PassSubmission {
+                waits: &[(&gate, 1)],
+                passes: &large,
+                signals: &[(&fence, value)],
+            };
+            let before_parallel = metal.committed.get();
+            let result = metal.try_submit_guest_parallel_for_test(&queue, &work);
+            let release_queue = || signal_events_cpu(&[(queue.2.clone(), base)]);
+            let release_submission = || metal.signal(&gate, 1);
+            let blocked = if release_queue_first {
+                release_queue();
+                let blocked = !metal.wait(&fence, value, 20);
+                release_submission();
+                blocked
+            } else {
+                release_submission();
+                let blocked = !metal.wait(&fence, value, 20);
+                release_queue();
+                blocked
+            };
+
+            result.expect("128 dispatches should split across command buffers").unwrap();
+            assert!(metal.wait(&fence, value, 5000));
+            assert!(blocked);
+            let chunks = metal.committed.get() - before_parallel;
+            assert!(chunks >= 2);
+            assert_eq!(queue.3.get(), base + chunks);
+            assert_eq!(queue.2.signaledValue(), base + chunks);
+            // SAFETY: the last chunk signaled the fence after all readback writes.
+            let out = unsafe { std::slice::from_raw_parts(ptr_b.cast::<u32>(), N) };
+            assert_eq!(out, &[0x0505_0505u32 + 7 + 3 * run as u32; N]);
+        }
+    }
+
+    #[test]
+    fn encode_worker_pool_with_threads_reuses_persistent_threads() {
+        let mut pool = EncodeWorkerPool::new(MTLResourceOptions::StorageModeShared);
+        let mut ids_first = [std::thread::current().id(); 3];
+        let mut ids_second = [std::thread::current().id(); 3];
+        pool.with_threads(|threads| {
+            let jobs: Vec<_> = ids_first
+                .iter_mut()
+                .map(|slot| move || *slot = std::thread::current().id())
+                .collect();
+            threads.dispatch(jobs, || {});
+        });
+        pool.with_threads(|threads| {
+            let jobs: Vec<_> = ids_second
+                .iter_mut()
+                .map(|slot| move || *slot = std::thread::current().id())
+                .collect();
+            threads.dispatch(jobs, || {});
+        });
+        assert_eq!(ids_first, ids_second);
+        for id in ids_first {
+            assert_ne!(id, std::thread::current().id());
+        }
+
+        // A panicking worker does not deadlock the coordinator, and pre-filled Err slots surface
+        // the panic instead of silently succeeding.
+        let mut outcomes: [Result<u64, &'static str>; 2] = [Err("panicked"), Err("panicked")];
+        pool.with_threads(|threads| {
+            let jobs: Vec<_> = outcomes
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, slot)| {
+                    move || {
+                        if idx == 0 {
+                            panic!("synthetic worker panic");
+                        }
+                        *slot = Ok(42);
+                    }
+                })
+                .collect();
+            threads.dispatch(jobs, || {});
+        });
+        assert_eq!(outcomes, [Err("panicked"), Ok(42)]);
     }
 }

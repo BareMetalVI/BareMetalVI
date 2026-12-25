@@ -8,7 +8,7 @@
 // would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -166,7 +166,7 @@ trait Source: Send {
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
+            lock(&FAR).get(&vk).copied().unwrap_or(1.0)
         } else {
             0.0
         }
@@ -715,57 +715,124 @@ fn key_named(key: &str) -> Option<u8> {
     })
 }
 
-/// How long a scripted key is held.
-const HELD: Duration = Duration::from_millis(200);
+/// `<key>[:<seconds>[:<share>]]`: a scripted key, how long it is held, 0.2 s if it does not say
+/// (the hold time is ported from WinMac (sahib453/WinMac), `crates/winmac-hle/src/modules/gameinput.rs`),
+/// and how far it moves its stick or trigger of the stand-in pad, all the way if it does not say.
+fn key_held(entry: &str) -> Option<(u8, Duration, f32)> {
+    let mut parts = entry.split(':').map(str::trim);
+    let vk = key_named(parts.next()?)?;
+    let held = parts.next().unwrap_or("0.2").parse().ok()?;
+    let share = parts.next().unwrap_or("1").parse().ok().filter(|share| (0.0..=1.0).contains(share))?;
+    Some((vk, Duration::try_from_secs_f64(held).ok()?, share))
+}
 
-/// Debugging aid: `BAREMETAL_KEYS=<seconds>:<key>,...` holds each key for
-/// 0.2 s that long after input starts, with or without focus. A key is a
+/// The share each key of `BAREMETAL_KEYS_FILE` said last.
+static FAR: Mutex<BTreeMap<u8, f32>> = Mutex::new(BTreeMap::new());
+
+/// When the title last asked for a reading, which it does once a frame.
+static READ: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// What a frame moves the title on by at most. Guess: it does not catch up with a longer one.
+const LONGEST: Duration = Duration::from_millis(100);
+
+/// `BAREMETAL_KEYS` and the clock its times go by.
+struct Script {
+    /// When each key goes down, which, and how long for.
+    keys: Vec<(Duration, u8, Duration)>,
+    /// From the first entry that says how long it is held to the end of the last: the drive.
+    drive: Option<(Duration, Duration)>,
+    clock: Duration,
+    polled: Instant,
+}
+
+impl Script {
+    fn new(list: &str, now: Instant) -> Script {
+        let mut script = Script { keys: Vec::new(), drive: None, clock: Duration::ZERO, polled: now };
+        for entry in list.split(',') {
+            let Some((at, key)) = entry.split_once(':') else { continue };
+            let Some(at) = at.trim().parse().ok().and_then(|at| Duration::try_from_secs_f64(at).ok()) else { continue };
+            let Some((vk, held, _)) = key_held(key) else { continue };
+            script.keys.push((at, vk, held));
+            if key.contains(':') {
+                let (from, to) = script.drive.unwrap_or((at, at));
+                script.drive = Some((from.min(at), to.max(at + held)));
+            }
+        }
+        script
+    }
+
+    /// The keys held at `now`; the title last read its input at `read`. While the drive lasts the clock
+    /// stands still once a frame takes longer than [`LONGEST`], so a run that stops to compile
+    /// steers at the same places as one that does not.
+    fn held(&mut self, now: Instant, read: Option<Instant>) -> Vec<u8> {
+        let before = self.clock;
+        let driving = self.drive.is_some_and(|(from, to)| (from..to).contains(&before));
+        if !driving || read.is_some_and(|read| now.duration_since(read) < LONGEST) {
+            self.clock += now.duration_since(self.polled);
+        }
+        self.polled = now;
+        let passed = |at: Duration| before < at && self.clock >= at;
+        if let Some((from, to)) = self.drive {
+            // The run scripts look for these two lines.
+            if passed(from) {
+                tracing::info!("drive: began");
+            }
+            if passed(to) {
+                tracing::info!("drive: ended");
+            }
+        }
+        self.keys.iter().filter(|&&(at, _, held)| (at..at + held).contains(&self.clock)).map(|&(_, vk, _)| vk).collect()
+    }
+}
+
+/// Debugging aid: `BAREMETAL_KEYS=<seconds>:<key>[:<held>],...` holds each key for
+/// `held` seconds (0.2) that long after input starts, with or without focus. A key is a
 /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
 /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
 /// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
-/// appended to that file while the game runs (one key name) is held 0.2 s from
-/// when the host reads it ([`LiveKeys`]).
+/// appended to that file while the game runs (`<key>[:<held>[:<share>]]`) is held from
+/// when the host reads it ([`LiveKeys`]), and moves its stick or trigger by that share.
 fn scripted() -> Vec<u8> {
-    static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
-        let list = baremetal_core::switches::KEYS.var().unwrap_or_default();
-        let keys = list.split(',').filter_map(|entry| {
-            let (at, key) = entry.split_once(':')?;
-            Some((Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?, key_named(key)?))
-        });
-        (Instant::now(), keys.collect())
-    });
+    static SCRIPT: LazyLock<Mutex<Script>> =
+        LazyLock::new(|| Mutex::new(Script::new(&baremetal_core::switches::KEYS.var().unwrap_or_default(), Instant::now())));
     static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
         baremetal_core::switches::KEYS_FILE.var_os().map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
     });
-    let (start, keys) = &*SCRIPT;
-    let now = start.elapsed();
-    let mut held: Vec<u8> = keys.iter().filter(|&&(at, _)| (at..at + HELD).contains(&now)).map(|&(_, vk)| vk).collect();
+    let read = *lock(&READ);
+    let mut held = lock(&SCRIPT).held(Instant::now(), read);
     if let Some(live) = &*LIVE {
-        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now()));
+        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now(), read));
     }
     held
 }
 
 /// `BAREMETAL_KEYS_FILE`: keys appended to a file while the game runs. The file
-/// is read from where the last read stopped, at most every 100 ms; each new
-/// complete line naming a key ([`key_named`]) is held for [`HELD`] from then.
+/// is read from where the last read stopped, at most every 100 ms; the key of each new
+/// complete line ([`key_held`]) is held from then, a frame longer than [`LONGEST`] counting as that long.
 /// Lines already in the file when the run starts are skipped, so one file can
 /// serve several runs.
 struct LiveKeys {
     path: std::path::PathBuf,
     read: u64,
     checked: Option<Instant>,
+    polled: Instant,
     pressed: Vec<(Instant, u8)>,
 }
 
 impl LiveKeys {
     fn new(path: std::path::PathBuf) -> Self {
         let read = std::fs::metadata(&path).map_or(0, |m| m.len());
-        LiveKeys { path, read, checked: None, pressed: Vec::new() }
+        LiveKeys { path, read, checked: None, polled: Instant::now(), pressed: Vec::new() }
     }
 
-    /// The keys held at `now`, after reading lines appended since the last read.
-    fn held(&mut self, now: Instant) -> Vec<u8> {
+    /// The keys held at `now`, after reading lines appended since the last read. The title last read its input at `read`.
+    fn held(&mut self, now: Instant, read: Option<Instant>) -> Vec<u8> {
+        if read.is_some_and(|read| now.duration_since(read) >= LONGEST) {
+            for (until, _) in &mut self.pressed {
+                *until += now.duration_since(self.polled);
+            }
+        }
+        self.polled = now;
         if self.checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100)) {
             self.checked = Some(now);
             self.poll(now);
@@ -793,10 +860,11 @@ impl LiveKeys {
         let Some(end) = text.rfind('\n') else { return };
         self.read += end as u64 + 1;
         for line in text[..end].lines() {
-            match key_named(line) {
-                Some(vk) => {
+            match key_held(line) {
+                Some((vk, held, share)) => {
                     tracing::info!(key = line.trim(), "live key (BAREMETAL_KEYS_FILE)");
-                    self.pressed.push((now + HELD, vk));
+                    lock(&FAR).insert(vk, share);
+                    self.pressed.push((now + held, vk));
                 }
                 None if !line.trim().is_empty() => tracing::warn!(line, "BAREMETAL_KEYS_FILE: not a key name"),
                 None => {}
@@ -1214,6 +1282,8 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    baremetal_core::wait_trace::mark("input", || u64::from(kind));
+    *lock(&READ) = Some(Instant::now());
     let hub = hub(this);
     let mut state = hub.state();
     let newest = |i: usize| {
@@ -1752,19 +1822,65 @@ mod tests {
         std::fs::write(&path, "Enter\n").unwrap();
         let mut live = LiveKeys::new(path.clone());
         let t0 = Instant::now();
-        assert!(live.held(t0).is_empty(), "a line from before the run");
+        assert!(live.held(t0, None).is_empty(), "a line from before the run");
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"Down\nnonsense\nEnt").unwrap();
-        assert!(live.held(t0 + Duration::from_millis(50)).is_empty(), "read again only after 100 ms");
+        assert!(live.held(t0 + Duration::from_millis(50), None).is_empty(), "read again only after 100 ms");
         let t1 = t0 + Duration::from_millis(100);
-        assert_eq!(live.held(t1), [0x28]);
+        assert_eq!(live.held(t1, None), [0x28]);
         f.write_all(b"er\n").unwrap();
         let t2 = t1 + Duration::from_millis(150);
-        assert_eq!(live.held(t2), [0x28, 0x0D]);
-        assert_eq!(live.held(t2 + Duration::from_millis(60)), [0x0D], "Down let go after 0.2 s");
-        assert!(live.held(t2 + Duration::from_millis(400)).is_empty());
+        assert_eq!(live.held(t2, None), [0x28, 0x0D]);
+        assert_eq!(live.held(t2 + Duration::from_millis(60), None), [0x0D], "Down let go after 0.2 s");
+        assert!(live.held(t2 + Duration::from_millis(400), None).is_empty());
+        f.write_all(b"C:3\n").unwrap();
+        let t3 = t2 + Duration::from_millis(500);
+        assert_eq!(live.held(t3, None), [b'C']);
+        assert_eq!(live.held(t3 + Duration::from_millis(2900), None), [b'C'], "held as long as the line says");
+        assert!(live.held(t3 + Duration::from_millis(3000), None).is_empty());
+        f.write_all(b"W:1\n").unwrap();
+        let t4 = t3 + Duration::from_millis(4000);
+        assert_eq!(live.held(t4, Some(t4)), [b'W']);
+        assert_eq!(live.held(t4 + Duration::from_millis(90), Some(t4)), [b'W']);
+        assert_eq!(live.held(t4 + Duration::from_millis(5000), Some(t4)), [b'W'], "a long frame does not use the time up");
+        let t5 = t4 + Duration::from_millis(5000);
+        assert_eq!(live.held(t5 + Duration::from_millis(900), Some(t5 + Duration::from_millis(850))), [b'W']);
+        assert!(live.held(t5 + Duration::from_millis(920), Some(t5 + Duration::from_millis(850))).is_empty());
+        // Half way, until the next line for the key says how far.
+        f.write_all(b"K:1:0.5\n").unwrap();
+        let t6 = t5 + Duration::from_millis(2000);
+        assert_eq!(fallback(&held(live.held(t6, Some(t6)))).right_y, -0.5);
+        f.write_all(b"K:1\n").unwrap();
+        let t7 = t6 + Duration::from_millis(100);
+        assert_eq!(fallback(&held(live.held(t7, Some(t7)))).right_y, -1.0);
         assert_eq!(key_named(" q "), Some(b'Q'));
         assert_eq!(key_named("Escape"), None);
+    }
+
+    /// A scripted key is held 0.2 s or as long as its entry says. The clock is the wall clock but
+    /// for the drive (the entries that say how long), where a long frame counts as 0.1 s.
+    #[test]
+    fn a_scripted_drive_does_not_go_on_during_a_long_frame() {
+        let t0 = Instant::now();
+        let ms = |ms| t0 + Duration::from_millis(ms);
+        let mut script = Script::new("1:Enter, 2:W:3,4:A:0.5,nonsense,7:Enter,8:Q:x", t0);
+        // The title has not read its input yet: only the drive minds.
+        assert!(script.held(ms(900), None).is_empty());
+        assert_eq!(script.held(ms(1100), None), [0x0D]);
+        assert!(script.held(ms(1200), None).is_empty(), "0.2 s if the entry does not say");
+        assert_eq!(script.held(ms(2000), None), [b'W']);
+        assert_eq!(script.held(ms(2090), Some(ms(1995))), [b'W']);
+        // A frame of 5 s: the key stays down and the clock where it was, at 2.09 s.
+        assert_eq!(script.held(ms(4000), Some(ms(1995))), [b'W']);
+        assert_eq!(script.held(ms(6990), Some(ms(1995))), [b'W']);
+        assert_eq!(script.clock, Duration::from_millis(2090));
+        // The next frame goes on from there, to 4.09 s.
+        assert_eq!(script.held(ms(8990), Some(ms(8990))), [b'W', b'A']);
+        assert_eq!(script.held(ms(9890), Some(ms(9890))), [b'W'], "4.99 s");
+        assert!(script.held(ms(9900), Some(ms(9900))).is_empty(), "5 s: the drive is over");
+        // The wall clock again.
+        assert_eq!(script.held(ms(11900), Some(ms(9900))), [0x0D], "7 s");
+        assert_eq!(script.drive, Some((Duration::from_secs(2), Duration::from_secs(5))));
     }
     use baremetal_pe::ImportSymbol;
 

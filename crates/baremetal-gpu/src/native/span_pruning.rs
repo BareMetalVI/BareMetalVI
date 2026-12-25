@@ -24,12 +24,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         let mut spans = self.spans.borrow_mut();
-        let excess = spans.len() - IDLE_SPANS;
         let mut idle: Vec<_> = spans
             .iter()
             .filter(|&(&key, span)| !shown.contains(&key) && span.used < now)
             .map(|(&key, span)| (span.used, key))
             .collect();
+        // Counted without the shown ones: with more than the limit of those alone, every range a root
+        // view shows would go at each submission, and the span made again makes each table that was
+        // checked before it be read again.
+        let excess = idle.len().saturating_sub(IDLE_SPANS);
         idle.sort_unstable();
 
         let mut pruned = 0;

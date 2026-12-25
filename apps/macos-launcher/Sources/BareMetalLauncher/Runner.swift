@@ -43,6 +43,7 @@ final class GameRunner {
     private var firstTime: Double?
     private var environment: [String: String] = [:]
     private var checkout: URL?
+    private var runSaveDirectory: URL?
 
     struct Launch {
         var build: BuildInfo
@@ -54,6 +55,7 @@ final class GameRunner {
         var captureEvery: Int?
         var dataDirectory: URL?
         var cacheDirectory: URL?
+        var saveProfile: SaveProfile? = nil
     }
 
     func launch(_ launch: Launch, store: SettingsStore) {
@@ -67,6 +69,21 @@ final class GameRunner {
         }
         if let directory = launch.dataDirectory { env["BAREMETAL_DATA_DIR"] = directory.path }
         if let directory = launch.cacheDirectory { env["BAREMETAL_CACHE_DIR"] = directory.path }
+        if let profile = launch.saveProfile {
+            do {
+                let usual = env["BAREMETAL_DATA_DIR"].map { URL(fileURLWithPath: $0, relativeTo: launch.build.path).absoluteURL }
+                    ?? store.dataDirectory
+                let run = try SaveDirectory.makeRunDirectory(saves: profile.folder, usual: usual, game: launch.gameFolder)
+                runSaveDirectory = run
+                env["BAREMETAL_DATA_DIR"] = run.path
+            } catch {
+                reset()
+                output.append("Could not prepare \(profile.name): \(error.localizedDescription)")
+                phase = "Not started"
+                state = .finished(-1)
+                return
+            }
+        }
         environment = env
         checkout = launch.build.path
 
@@ -98,6 +115,7 @@ final class GameRunner {
         } catch {
             output.append("Could not start: \(error.localizedDescription)")
             state = .finished(-1)
+            clearRunSaveDirectory()
             return
         }
         tailTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -185,6 +203,7 @@ final class GameRunner {
 
     private func finished(_ status: Int32, store: SettingsStore) {
         readLog()
+        clearRunSaveDirectory()
         tailTimer?.invalidate(); tailTimer = nil
         captureTimer?.invalidate(); captureTimer = nil
         state = .finished(status)
@@ -197,6 +216,11 @@ final class GameRunner {
             await loadSummary()
             screenshots = Self.images(in: [record?.shotsPath, logURL?.deletingLastPathComponent().path].compactMap { $0 })
         }
+    }
+
+    private func clearRunSaveDirectory() {
+        if let runSaveDirectory { try? FileManager.default.removeItem(at: runSaveDirectory) }
+        runSaveDirectory = nil
     }
 
     func loadSummary() async {

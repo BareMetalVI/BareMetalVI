@@ -48,6 +48,8 @@ fn filter() -> Option<&'static Vec<String>> {
 
 struct Row {
     hash: String,
+    /// Of a hit-shading program, for `BAREMETAL_HIT_SKIP=verify`.
+    hits: bool,
     state: &'static str,
     rec_skip: usize,
     count_skip: Option<usize>,
@@ -80,9 +82,10 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Right before indirect dispatch `hashes` (its stage hashes, `compute <hash>`) on `l`, whose first
 /// record is at title address `record` and count (if any) at `count`; `state` "ran" or "dropped".
 pub(super) fn note(t: &mut MetalTitle, l: &mut MetalList, hashes: &[String], record: u64, count: Option<u64>, state: &'static str) {
-    let Some(filter) = filter() else { return };
     let Some(hash) = hashes.iter().find_map(|h| h.strip_prefix("compute ")) else { return };
-    if !filter.is_empty() && !filter.iter().any(|f| hash.starts_with(f.as_str())) {
+    let listed = filter().is_some_and(|f| f.is_empty() || f.iter().any(|f| hash.starts_with(f.as_str())));
+    let hits = super::hit_shading::verifying() && crate::pipeline::hit_shading(l.pipeline as crate::object::This).is_some();
+    if !listed && !hits {
         return;
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,12 +115,12 @@ pub(super) fn note(t: &mut MetalTitle, l: &mut MetalList, hashes: &[String], rec
     };
     let rec_skip = copy(l, record, 0);
     let count_skip = count.map(|c| copy(l, c, 8));
-    f.rows.push(Row { hash: hash.to_owned(), state, rec_skip, count_skip });
+    f.rows.push(Row { hash: hash.to_owned(), hits, state, rec_skip, count_skip });
 }
 
 /// At each present: read back the frames the GPU is done with, and log the totals now and then.
 pub(super) fn present(t: &mut MetalTitle) {
-    if filter().is_none() {
+    if filter().is_none() && !super::hit_shading::verifying() {
         return;
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,6 +147,9 @@ pub(super) fn present(t: &mut MetalTitle) {
                 Some(g) => {
                     e[1] += u64::from(g == 0);
                     e[2] += g;
+                    if r.hits {
+                        super::hit_shading::checked(&r.hash, g);
+                    }
                 }
                 None => e[3] += 1,
             }
@@ -177,7 +183,7 @@ fn read_rows(rows: &[Row], raw: &[u8]) -> Vec<Option<u64>> {
 }
 
 /// The groups one record makes: none with a count of 0, else x * y * z.
-fn groups(rec: [u32; 3], count: Option<u32>) -> u64 {
+pub(super) fn groups(rec: [u32; 3], count: Option<u32>) -> u64 {
     if count == Some(0) {
         return 0;
     }
@@ -190,7 +196,7 @@ mod tests {
     #[test]
     fn an_unwritten_row_is_not_read_as_no_groups() {
         use super::{Row, UNWRITTEN, WORDS, read_rows};
-        let row = |rec_skip, count_skip| Row { hash: String::new(), state: "ran", rec_skip, count_skip };
+        let row = |rec_skip, count_skip| Row { hash: String::new(), hits: false, state: "ran", rec_skip, count_skip };
         let rows = [row(1, None), row(0, Some(2)), row(0, Some(0))];
         let mut words = vec![UNWRITTEN; WORDS * 3];
         // Row 0: record at dword 1 (16, 2, 1), no count.

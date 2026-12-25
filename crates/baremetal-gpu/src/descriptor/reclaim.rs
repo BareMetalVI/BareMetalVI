@@ -588,6 +588,7 @@ impl Pass {
             at[i] = passes;
             freed += 1;
         }
+        super::note_freed_views(freed as u64);
         self.freed += freed as u64;
         self.at < views.list.len()
     }
@@ -1269,15 +1270,21 @@ mod tests {
                 std::thread::yield_now();
             }
         });
+        for _ in 0..3 {
+            lab.sweep();
+        }
+        let views = lab.views.lock().unwrap();
+        records_in(&lab.heap.lock().unwrap(), |i, generation| {
+            assert!(views.get(record(i, generation)).is_ok());
+        });
+        drop(views);
+        // Emptied now: the thread above may already have freed whatever had left the heap.
+        lab.heap.lock().unwrap().fill(0);
         let before = lab.stat(FREED);
         for _ in 0..3 {
             lab.sweep();
         }
         assert!(lab.stat(FREED) > before, "views no longer in the heap are freed");
-        let views = lab.views.lock().unwrap();
-        records_in(&lab.heap.lock().unwrap(), |i, generation| {
-            assert!(views.get(record(i, generation)).is_ok());
-        });
     }
 
     #[cfg(target_os = "macos")]

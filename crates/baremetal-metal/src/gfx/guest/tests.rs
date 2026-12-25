@@ -388,8 +388,8 @@ fn fused_compute_pass_observes_translated_guest_descriptor() {
     let out_gpu = metal.gpu_address(&out_buf, out_ptr);
     let dispatch = crate::backend::Dispatch {
         pipeline: &pipeline,
-        root: crate::backend::RootArgs::default().address(out_gpu),
-        resources: vec![&out_buf],
+        root: crate::backend::RootArgs::default().address(out_gpu).0.leak(),
+        resources: vec![&out_buf].leak(),
         heaps: crate::backend::Heaps {
             resource: Some(&heap),
             sampler: None,
@@ -623,6 +623,40 @@ fn each_rejection_rule_reports_its_reason() {
 }
 
 #[test]
+fn a_late_job_leaves_an_entry_the_cpu_wrote_since_alone() {
+    let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+    with_reject_table(&metal, |heap, table, first| {
+        let view = |size| buffer_words(64, 0, size, buffer_dword3(true));
+        let stage = |entries: &[GuestCompactEntry]| {
+            let job = GuestCompactJob { entries, max_index: 5, table: Some(table), pairs_first: first, addresses: None, strides: None };
+            assert!(metal.translate_guest_compact(heap, &job).is_empty());
+        };
+        let (queue, gate, fence) = (metal.create_queue().unwrap(), metal.create_fence(0).unwrap(), metal.create_fence(0).unwrap());
+        // Two jobs with the entry, the older one behind a wait; entry 5's V# is one the kernel refuses.
+        let submit = |waits: &[_], value| metal.submit_passes(&queue, &PassSubmission { waits, passes: &[], signals: &[(&fence, value)] }).unwrap();
+        stage(&[(1, view(64)), (2, view(64)), (5, view(512))].map(|(index, v)| GuestCompactEntry { index, v }));
+        submit(&[(&gate, 1)], 1);
+        stage(&[(2, view(32)), (3, view(32))].map(|(index, v)| GuestCompactEntry { index, v }));
+        submit(&[], 2);
+        let (buffer, ptr) = metal.host_buffer(256).unwrap();
+        for index in [2, 5] { metal.write_buffer(heap, index, &buffer, ptr, 16); }
+        assert_eq!(heap.argument_words(1), [0; 3], "the jobs have yet to run");
+        metal.signal(&gate, 1);
+        assert!(metal.wait(&fence, 2, 5000));
+        assert_eq!([1, 2, 3, 5].map(|index| heap.argument_words(index)[2]), [64, 16, 32, 16]);
+        // A job after the CPU's write has the entry again.
+        stage(&[GuestCompactEntry { index: 2, v: view(48) }]);
+        submit(&[], 3);
+        assert!(metal.wait(&fence, 3, 5000));
+        assert_eq!(heap.argument_words(2)[2], 48);
+        assert!(poll_feedback(&metal, heap, |_| true).rejected_compact.is_empty());
+    });
+}
+
+#[test]
 fn the_kernel_rejects_exactly_what_the_cpu_rule_rejects() {
     use baremetal_backend::guest_descriptor::{check_vsharp, table_page};
     let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -724,4 +758,50 @@ fn the_kernel_rejects_exactly_what_the_cpu_rule_rejects() {
     assert_eq!(gpu_refused, cpu_refused);
     assert_eq!(feedback.reasons, reasons);
     assert!(reasons.iter().all(|&n| n > 0), "every rule is exercised: {reasons:?}");
+}
+
+#[test]
+fn pair_entries_follow_pool_chunks_switch() {
+    assert_eq!(pair_entries_for(None), PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("0")), PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("1")), CHUNKED_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("2")), CHUNKED_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("3")), CHUNKED_PAIR_ENTRIES);
+}
+
+#[test]
+fn explicit_null_vsharp_writes_zero_entry_without_rejection() {
+    use baremetal_backend::guest_descriptor::{NULL_VSHARP, check_vsharp};
+    let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    with_reject_table(&metal, |heap, table, first| {
+        // Pre-populate slot 0 with a non-zero buffer entry so the GPU must actually overwrite it.
+        let (buf, ptr) = metal.host_buffer(64).unwrap();
+        metal.write_buffer(heap, 0, &buf, ptr, 64);
+        assert_ne!(heap.argument_words(0)[0], 0);
+
+        let entries = [
+            GuestCompactEntry { index: 0, v: NULL_VSHARP },
+            GuestCompactEntry { index: 1, v: buffer_words(0, 0, 64, buffer_dword3(true)) },
+        ];
+        let job = GuestCompactJob {
+            entries: &entries,
+            max_index: 1,
+            table: Some(table),
+            pairs_first: first,
+            addresses: None,
+            strides: None,
+        };
+        assert!(metal.translate_guest_compact(heap, &job).is_empty());
+        let feedback = run_staged_guest(&metal, heap);
+        assert_eq!(heap.argument_words(0), [0, 0, 0], "NULL_VSHARP must zero the GPU slot");
+        assert_eq!(
+            feedback.rejected_compact,
+            vec![(1, entries[1].v)],
+            "NULL_VSHARP must not reject while non-null addr==0 still rejects as Range"
+        );
+        assert_eq!(feedback.reasons, [1, 0, 0, 0, 0]);
+        assert_eq!(check_vsharp(NULL_VSHARP, first, first + 16, |_| (first, 0), |_| (0, 0)), Ok((0, 0)));
+    });
 }

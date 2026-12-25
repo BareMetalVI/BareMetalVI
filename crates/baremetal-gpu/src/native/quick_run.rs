@@ -6,6 +6,19 @@ type Classified = (usize, [u8; 12], Quick);
 pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
 type TableWords = ([u32; 8], u32);
 
+#[inline]
+pub(super) fn reusable_foreign<B: GraphicsBackend>(
+    heap: &NativeHeap<B>,
+    index: usize,
+    previous: &[u8; 12],
+) -> bool {
+    // A pending non-view records a prior clear. With no stamp or auxiliary views, only
+    // the pending bytes would change, and those bytes cannot match a future view record.
+    previous[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+        && heap.slot_has_views.borrow().get(index >> 6)
+            .is_none_or(|word| word & (1u64 << (index & 63)) == 0)
+}
+
 pub(super) struct Switch {
     mode: PrepMode,
     differences: Cell<u64>,
@@ -17,6 +30,11 @@ impl Switch {
             mode,
             differences: Cell::new(0),
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_off(&self) -> bool {
+        self.mode == PrepMode::Off
     }
 
     pub(super) fn mode(&self, descriptor_trace: bool) -> PrepMode {
@@ -43,6 +61,91 @@ struct Buffer<Buf> {
     pool_way: Option<usize>,
 }
 
+/// Per-table filter telling `run_quick` which heap indices may promote cached `TypedBuffer` views.
+#[derive(Clone, Copy)]
+pub(super) enum TypedPromote<'a> {
+    None,
+    All,
+    Mask(usize, u64),
+    /// A bit for each entry of the heap.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Slots(&'a [u64]),
+}
+
+impl TypedPromote<'_> {
+    #[inline]
+    pub(super) fn wants(self, index: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Mask(base, bits) => index.checked_sub(base).is_some_and(|o| o < 64 && (bits >> o) & 1 != 0),
+            Self::Slots(bits) => bits[index / 64] >> (index % 64) & 1 != 0,
+        }
+    }
+}
+
+/// What a command's shaders read as typed buffers: for each root slot, a mask over its table.
+pub(super) struct TypedReads {
+    any: bool,
+    masks: Option<[u64; 16]>,
+}
+
+impl TypedReads {
+    pub(super) fn of(binding: Option<&Binding>) -> Self {
+        Self {
+            any: binding.is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers)),
+            masks: binding.and_then(|b| match &b.ps {
+                Some(ps) => super::super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
+                None => b.typed_buf_masks,
+            }),
+        }
+    }
+
+    /// For the table at root `slot`, whose first entry is `at`.
+    #[inline]
+    pub(super) fn table(&self, slot: usize, at: usize) -> TypedPromote<'static> {
+        match &self.masks {
+            _ if !self.any => TypedPromote::None,
+            None => TypedPromote::All,
+            Some(m) => match m.get(slot).copied().unwrap_or(0) {
+                0 => TypedPromote::None,
+                bits => TypedPromote::Mask(at, bits),
+            },
+        }
+    }
+}
+
+struct LazyWriter<'a, B: DescriptorBackend> {
+    backend: &'a B,
+    heap: &'a B::Heap,
+    writer: Option<B::HeapWriter<'a>>,
+}
+
+impl<'a, B: DescriptorBackend> LazyWriter<'a, B> {
+    #[inline]
+    fn get(&mut self) -> &mut B::HeapWriter<'a> {
+        self.writer
+            .get_or_insert_with(|| self.backend.begin_heap_writes(self.heap))
+    }
+}
+
+impl<B: DescriptorBackend> mirror_cache::HeapWriteSink<B> for LazyWriter<'_, B> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor) {
+        self.get().write_descriptor(index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32) {
+        self.get().write_buffer_words(index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32) {
+        self.get().write_buffer(index, buffer, ptr, size);
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn run_quick(
         &self,
@@ -51,13 +154,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         deps: (u64, u64),
-        mode: PrepMode,
-        promote_typed: bool,
+        (mode, fast): (PrepMode, PrepMode),
+        promote_typed: TypedPromote,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && !matches!(kind, Quick::General) {
-                let n = self.quick_run_prefix(heap, entries, cached_hits, views, deps, promote_typed);
+                let n = match fast {
+                    PrepMode::Off => self.quick_run_prefix::<0, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        self.backend.begin_heap_writes(&heap.heap),
+                    ),
+                    PrepMode::On => self.quick_run_prefix::<1, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        LazyWriter {
+                            backend: &self.backend,
+                            heap: &heap.heap,
+                            writer: None,
+                        },
+                    ),
+                    PrepMode::Verify => self.quick_run_prefix::<2, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        self.backend.begin_heap_writes(&heap.heap),
+                    ),
+                };
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -81,40 +216,88 @@ impl<B: DescriptorBackend> NativeHost<B> {
         None
     }
 
-    fn quick_run_prefix(
+    fn quick_run_prefix<const FAST: u8, W: mirror_cache::HeapWriteSink<B>>(
         &self,
         heap: &NativeHeap<B>,
         entries: &[Classified],
         cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         (memory, epoch): (u64, u64),
-        promote_typed: bool,
+        promote_typed: TypedPromote,
+        mut writer: W,
     ) -> usize {
-        let (mut mirrored, mut pending) =
-            (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
-        let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
-        let mut title = heap.title_views.borrow_mut();
-        let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
-        let (mut spanned, mut unmapped) = (heap.spanned.borrow_mut(), heap.unmapped.borrow_mut());
-        let mut own = heap.own_buffers.borrow_mut();
-        let (mut uavs, mut srvs, mut depth) = (
-            heap.twin_uavs.borrow_mut(),
-            heap.twin_srvs.borrow_mut(),
-            heap.depth_srvs.borrow_mut(),
-        );
-        let mut slot_views = heap.slot_has_views.borrow_mut();
+        struct AuxViews<'a> {
+            spanned: std::cell::RefMut<'a, super::super::list::SpannedEntries>,
+            unmapped: std::cell::RefMut<'a, std::collections::BTreeMap<usize, (u64, u64)>>,
+            own: std::cell::RefMut<'a, super::super::list::OwnShown>,
+            uavs: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            srvs: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            depth: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            live: u8,
+        }
         const LIVE_SPANNED: u8 = 1 << 0;
         const LIVE_UNMAPPED: u8 = 1 << 1;
         const LIVE_OWN: u8 = 1 << 2;
         const LIVE_UAVS: u8 = 1 << 3;
         const LIVE_SRVS: u8 = 1 << 4;
         const LIVE_DEPTH: u8 = 1 << 5;
-        let mut live_views: u8 = (u8::from(!spanned.is_empty()) * LIVE_SPANNED)
-            | (u8::from(!unmapped.is_empty()) * LIVE_UNMAPPED)
-            | (u8::from(!own.of.is_empty()) * LIVE_OWN)
-            | (u8::from(!uavs.is_empty()) * LIVE_UAVS)
-            | (u8::from(!srvs.is_empty()) * LIVE_SRVS)
-            | (u8::from(!depth.is_empty()) * LIVE_DEPTH);
+        impl<'a> AuxViews<'a> {
+            #[cold]
+            #[inline(never)]
+            fn borrow<B: GraphicsBackend>(heap: &'a NativeHeap<B>) -> Self {
+                let spanned = heap.spanned.borrow_mut();
+                let unmapped = heap.unmapped.borrow_mut();
+                let own = heap.own_buffers.borrow_mut();
+                let uavs = heap.twin_uavs.borrow_mut();
+                let srvs = heap.twin_srvs.borrow_mut();
+                let depth = heap.depth_srvs.borrow_mut();
+                let live = (u8::from(!spanned.is_empty()) * LIVE_SPANNED)
+                    | (u8::from(!unmapped.is_empty()) * LIVE_UNMAPPED)
+                    | (u8::from(!own.of.is_empty()) * LIVE_OWN)
+                    | (u8::from(!uavs.is_empty()) * LIVE_UAVS)
+                    | (u8::from(!srvs.is_empty()) * LIVE_SRVS)
+                    | (u8::from(!depth.is_empty()) * LIVE_DEPTH);
+                Self { spanned, unmapped, own, uavs, srvs, depth, live }
+            }
+
+            #[inline]
+            fn remove(&mut self, index: usize) {
+                if self.live == 0 {
+                    return;
+                }
+                if self.live & LIVE_SPANNED != 0 {
+                    self.spanned.remove(&index);
+                    if self.spanned.is_empty() { self.live &= !LIVE_SPANNED; }
+                }
+                if self.live & LIVE_UNMAPPED != 0 {
+                    self.unmapped.remove(&index);
+                    if self.unmapped.is_empty() { self.live &= !LIVE_UNMAPPED; }
+                }
+                if self.live & LIVE_OWN != 0 {
+                    self.own.of.remove(&index);
+                    if self.own.of.is_empty() { self.live &= !LIVE_OWN; }
+                }
+                if self.live & LIVE_UAVS != 0 {
+                    self.uavs.remove(&index);
+                    if self.uavs.is_empty() { self.live &= !LIVE_UAVS; }
+                }
+                if self.live & LIVE_SRVS != 0 {
+                    self.srvs.remove(&index);
+                    if self.srvs.is_empty() { self.live &= !LIVE_SRVS; }
+                }
+                if self.live & LIVE_DEPTH != 0 {
+                    self.depth.remove(&index);
+                    if self.depth.is_empty() { self.live &= !LIVE_DEPTH; }
+                }
+            }
+        }
+        let (mut mirrored, mut pending) =
+            (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
+        let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+        let mut title = heap.title_views.borrow_mut();
+        let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
+        let mut slot_views = heap.slot_has_views.borrow_mut();
+        let mut aux: Option<AuxViews<'_>> = None;
         let mut has_pending = !pending.is_empty();
         #[inline(always)]
         fn take_slot_view_bit(bits: &mut [u64], index: usize) -> bool {
@@ -147,52 +330,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         };
-        let mut pool = self.last_pool.borrow_mut();
-        let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+        let mut pool = None;
+        let mut cache = None;
+        let entry_on = self.entry_mode.get() == EntryMode::On;
+        let pool_chunks = self.pool_chunks.borrow_buffers();
+        let freed_views = crate::descriptor::freed_views();
         let mut processed = 0;
+        let mut local_entry_hits = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_pool_last = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_mirror_cached = 0u64;
         for &(index, record, kind) in entries {
+            let verify_foreign = FAST == 2 && matches!(kind, Quick::VerifyForeign);
+            let kind = if verify_foreign {
+                Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
+            } else {
+                kind
+            };
             match kind {
                 Quick::Cached(hit_idx) => {
                     // Already validated and captured in `classify_changes` under the exact same
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
-                    self.observe_cache_record(record);
+                    self.observe_cached_record(c, record);
                     let mut st = (*c.stamp).clone();
                     st.memory = memory;
-                    let clean = !mirrored.insert(index, st).is_some_and(|s| s.quick_buffer);
-                    if clean && live_views != 0 && take_slot_view_bit(&mut slot_views, index) {
-                        if live_views & LIVE_SPANNED != 0 {
-                            spanned.remove(&index);
-                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
-                        }
-                        if live_views & LIVE_UNMAPPED != 0 {
-                            unmapped.remove(&index);
-                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
-                        }
-                        if live_views & LIVE_OWN != 0 {
-                            own.of.remove(&index);
-                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
-                        }
-                        if live_views & LIVE_UAVS != 0 {
-                            uavs.remove(&index);
-                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
-                        }
-                        if live_views & LIVE_SRVS != 0 {
-                            srvs.remove(&index);
-                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
-                        }
-                        if live_views & LIVE_DEPTH != 0 {
-                            depth.remove(&index);
-                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
-                        }
+                    let old = mirrored.insert(index, st);
+                    let clean = !old.as_ref().is_some_and(|s| s.quick_buffer);
+                    if clean && take_slot_view_bit(&mut slot_views, index) {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
-                    let direct_typed = if promote_typed && let Some((entry, is_typed)) = c.typed.get() {
-                        self.backend.write_descriptor(&heap.heap, index, entry);
+                    let typed_now = promote_typed.wants(index)
+                        || c.pending.0 && old.is_some_and(|s| s.record == record) && self.stays_typed(heap, index);
+                    let direct_typed = if typed_now && let Some((entry, is_typed)) = c.typed.get() {
+                        writer.write_descriptor(index, entry);
                         self.typed_views
                             .set(self.typed_views.get() + u64::from(*is_typed));
                         true
                     } else {
-                        self.backend.write_descriptor(&heap.heap, index, &c.entry);
+                        writer.write_descriptor(index, &c.entry);
                         false
                     };
                     if let Some(pages) = &*addresses {
@@ -201,41 +378,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Some(pages) = &*strides {
                         Self::write_stride_words(pages, index, c.stride, c.image_word);
                     }
-                    let mut added_view = false;
-                    if let Some(span) = c.span {
-                        spanned.insert(index, span);
-                        live_views |= LIVE_SPANNED;
-                        added_view = true;
+                    if c.has_aux {
+                        let a = aux.get_or_insert_with(|| AuxViews::borrow(heap));
+                        if let Some(span) = c.span {
+                            a.spanned.insert(index, span);
+                            a.live |= LIVE_SPANNED;
+                        }
+                        if let Some(key) = c.twin_uav {
+                            a.uavs.insert(index, key);
+                            a.live |= LIVE_UAVS;
+                        }
+                        if let Some(key) = c.twin_srv {
+                            a.srvs.insert(index, key);
+                            a.live |= LIVE_SRVS;
+                        }
+                        if let Some(key) = c.depth_srv {
+                            a.depth.insert(index, key);
+                            a.live |= LIVE_DEPTH;
+                        }
+                        set_slot_view_bit(&mut slot_views, index);
                     }
                     if let Some(tv) = c.title {
                         title.insert(index, tv);
                     } else if !title.is_empty() {
                         title.remove(&index);
                     }
-                    if let Some(key) = c.twin_uav {
-                        uavs.insert(index, key);
-                        live_views |= LIVE_UAVS;
-                        added_view = true;
-                    }
-                    if let Some(key) = c.twin_srv {
-                        srvs.insert(index, key);
-                        live_views |= LIVE_SRVS;
-                        added_view = true;
-                    }
-                    if let Some(key) = c.depth_srv {
-                        depth.insert(index, key);
-                        live_views |= LIVE_DEPTH;
-                        added_view = true;
-                    }
-                    if added_view {
-                        set_slot_view_bit(&mut slot_views, index);
-                    }
                     match c.image {
-                        Some(key) => {
-                            if images.of.insert(index, key) != Some(key) {
-                                images.entries.entry(key).or_default().push(index);
-                            }
-                        }
+                        Some(key) => images.show(index, key),
                         None if clean && !images.of.is_empty() => {
                             images.of.remove(&index);
                         }
@@ -251,8 +420,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = !pending.is_empty();
                     }
                     #[cfg(target_os = "macos")]
-                    if self.trace_mirrors {
-                        frame_time::count(Metric::MirrorCached, 1);
+                    {
+                        local_mirror_cached += 1;
                     }
                 }
                 Quick::Buffer {
@@ -262,8 +431,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     constant,
                     ..
                 } => {
+                    let pool = pool.get_or_insert_with(|| self.last_pool.borrow_mut());
+                    let cache_ref = if entry_on {
+                        Some(&**cache.get_or_insert_with(|| self.entry_cache.borrow()))
+                    } else {
+                        None
+                    };
                     let Some(buffer) =
-                        self.quick_buffer(record, addr, size, &pool, cache.as_deref())
+                        self.quick_buffer(record, addr, size, pool, pool_chunks.as_deref(), cache_ref, freed_views)
                     else {
                         // Let the ordered path drain releases or resolve a new pool or span
                         // once these borrows have been dropped.
@@ -274,35 +449,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         pool.hits.swap(0, way);
                     }
-                    self.count_quick_resolution(buffer.pool_way.is_none());
+                    if buffer.pool_way.is_none() {
+                        local_entry_hits += 1;
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        {
+                            local_pool_last += 1;
+                        }
+                    }
                     let clean = !mirrored
                         .insert(index, self.quick_stamp(record, memory, epoch, key))
                         .is_some_and(|s| s.quick_buffer);
-                    if clean && live_views != 0 && take_slot_view_bit(&mut slot_views, index) {
-                        if live_views & LIVE_SPANNED != 0 {
-                            spanned.remove(&index);
-                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
-                        }
-                        if live_views & LIVE_UNMAPPED != 0 {
-                            unmapped.remove(&index);
-                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
-                        }
-                        if live_views & LIVE_OWN != 0 {
-                            own.of.remove(&index);
-                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
-                        }
-                        if live_views & LIVE_UAVS != 0 {
-                            uavs.remove(&index);
-                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
-                        }
-                        if live_views & LIVE_SRVS != 0 {
-                            srvs.remove(&index);
-                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
-                        }
-                        if live_views & LIVE_DEPTH != 0 {
-                            depth.remove(&index);
-                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
-                        }
+                    if clean && take_slot_view_bit(&mut slot_views, index) {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     tables(index, kind);
                     if let Some(sig) = buffer.sig {
@@ -312,16 +471,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     // Raw backend writes only touch the backend heap.
                     if let Some(words) = buffer.words {
-                        self.backend.write_buffer_words(
-                            &heap.heap,
-                            index,
-                            &buffer.buf,
-                            words,
-                            size,
-                        );
+                        writer.write_buffer_words(index, &buffer.buf, words, size);
                     } else {
-                        self.backend
-                            .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
+                        writer.write_buffer(index, &buffer.buf, buffer.ptr, size);
                     }
                     if clean {
                         if typed.has_slot_metadata(index) {
@@ -341,37 +493,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
                         || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
+                    let snapshot = || Self::quick_slot_words(
+                        index,
+                        self.backend.argument_words(&heap.heap, index),
+                        addresses.as_deref(),
+                        strides.as_deref(),
+                    );
+                    let before = (FAST == 2 && verify_foreign).then(snapshot);
                     let previous = mirrored.remove(&index);
-                    let prev_pending = pending.insert(index, (record, memory, epoch));
-                    has_pending = true;
-                    if live_views != 0
-                        && !previous.as_ref().is_some_and(|s| s.quick_buffer)
-                        && take_slot_view_bit(&mut slot_views, index)
+                    let prev_pending = if record != [0; 12]
+                        && super::is_freelist_slot(&record, heap.count)
                     {
-                        if live_views & LIVE_SPANNED != 0 {
-                            spanned.remove(&index);
-                            if spanned.is_empty() { live_views &= !LIVE_SPANNED; }
-                        }
-                        if live_views & LIVE_UNMAPPED != 0 {
-                            unmapped.remove(&index);
-                            if unmapped.is_empty() { live_views &= !LIVE_UNMAPPED; }
-                        }
-                        if live_views & LIVE_OWN != 0 {
-                            own.of.remove(&index);
-                            if own.of.is_empty() { live_views &= !LIVE_OWN; }
-                        }
-                        if live_views & LIVE_UAVS != 0 {
-                            uavs.remove(&index);
-                            if uavs.is_empty() { live_views &= !LIVE_UAVS; }
-                        }
-                        if live_views & LIVE_SRVS != 0 {
-                            srvs.remove(&index);
-                            if srvs.is_empty() { live_views &= !LIVE_SRVS; }
-                        }
-                        if live_views & LIVE_DEPTH != 0 {
-                            depth.remove(&index);
-                            if depth.is_empty() { live_views &= !LIVE_DEPTH; }
-                        }
+                        let old = pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                        old
+                    } else {
+                        has_pending = true;
+                        pending.insert(index, (record, memory, epoch))
+                    };
+                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer)
+                        && take_slot_view_bit(&mut slot_views, index);
+                    if removed_views {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let already_zeroed = previous.is_none()
@@ -382,17 +525,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !already_zeroed {
                         tables(index, kind);
                     }
+                    if FAST == 2
+                        && let Some(before) = before
+                        && (!already_zeroed || removed_views || before != snapshot()
+                            || mirrored.contains_key(&index)
+                            || pending.get(&index) != Some(&(record, memory, epoch)))
+                    {
+                        self.remirror_foreign_difference(heap, index);
+                    }
                     self.count_quick(record, Some(reason), false);
+                    self.count_again(reason, prev_pending, &record);
                 }
                 _ => break,
-            }
-            #[cfg(target_os = "macos")]
-            if self.trace_mirrors {
-                frame_time::count(Metric::Mirrors, 1);
             }
             processed += 1;
             if self.resources_epoch.get() != epoch {
                 break;
+            }
+        }
+        drop(writer);
+        if local_entry_hits != 0 {
+            self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
+        }
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            if processed != 0 {
+                frame_time::count(Metric::Mirrors, processed as u64);
+            }
+            if local_mirror_cached != 0 {
+                frame_time::count(Metric::MirrorCached, local_mirror_cached);
+            }
+            if local_entry_hits != 0 {
+                frame_time::count(Metric::EntryCacheHits, local_entry_hits);
+            }
+            if local_pool_last != 0 {
+                frame_time::count(Metric::PoolLast, local_pool_last);
             }
         }
         processed
@@ -405,7 +572,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         addr: u64,
         size: u32,
         pool: &PoolHits<B::Buffer>,
+        pool_chunks: Option<&baremetal_core::fast_hash::HashMap<(usize, usize, usize), Rc<B::Buffer>>>,
         cache: Option<&EntryCache<B::Buffer>>,
+        freed_views: u64,
     ) -> Option<Buffer<B::Buffer>> {
         if self.entry_mode.get() == EntryMode::Verify
             || self.quick_buffer_cleanup == PrepMode::Verify
@@ -416,7 +585,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if generation != self.release_generation.get() {
             return None;
         }
-        if cache.is_some_and(|c| c.generation != generation || c.map.len() >= ENTRY_CACHE_LIMIT) {
+        if cache.is_some_and(|c| {
+            c.generation != generation
+                || c.freed_views != freed_views
+                || c.map.len() >= ENTRY_CACHE_LIMIT
+        }) {
             return None;
         }
 
@@ -428,12 +601,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if mapping_first && pool.generation == generation {
             let end = addr.checked_add(u64::from(size.max(1)))?;
             for (way, hit) in pool.hits.iter().enumerate() {
-                let Some((mapping, buf, sig)) = hit else {
+                let Some((mapping, buf, buf_start, buf_end, sig)) = hit else {
                     continue;
                 };
                 if !(mapping.at <= addr && end <= mapping.at.saturating_add(mapping.len)) {
                     continue;
                 }
+                let ptr_u = mapping.base + mapping.offset as usize + (addr - mapping.at) as usize;
+                let need_end = ptr_u.saturating_add(size.max(1) as usize);
+                let hit_buf = if ptr_u >= *buf_start && need_end <= *buf_end {
+                    buf.clone()
+                } else if let Some(chunks) = pool_chunks
+                    && let Some(chunk_buf) = self.pool_chunks.lookup_cached(
+                        chunks,
+                        mapping.pool,
+                        mapping.base,
+                        mapping.pool_len as usize,
+                        ptr_u,
+                        size,
+                    )
+                {
+                    chunk_buf
+                } else {
+                    continue;
+                };
                 // A buffer at an unaligned mapping edge can fit while its followed pages cross
                 // the edge. Let the ordered resolver compute that signature.
                 let sig = if !self.follow_pool_views || size == 0 {
@@ -445,10 +636,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     *sig
                 };
-                let ptr = (mapping.base as u64 + mapping.offset + addr - mapping.at) as *const u8;
-                let words = cache.and_then(|_| self.backend.buffer_words(buf, ptr, size));
+                let ptr = ptr_u as *const u8;
+                let words = cache.and_then(|_| self.backend.buffer_words(&hit_buf, ptr, size));
                 return Some(Buffer {
-                    buf: buf.clone(),
+                    buf: hit_buf,
                     ptr,
                     sig,
                     words,
@@ -469,23 +660,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             words: Some(hit.words),
             pool_way: None,
         })
-    }
-
-    fn count_quick_resolution(&self, ticket_hit: bool) {
-        if ticket_hit {
-            self.entry_hits.set(self.entry_hits.get() + 1);
-        }
-        #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
-            frame_time::count(
-                if ticket_hit {
-                    Metric::EntryCacheHits
-                } else {
-                    Metric::PoolLast
-                },
-                1,
-            );
-        }
     }
 
     #[inline]
@@ -522,6 +696,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: false,
             memory_independent: false,
             quick_buffer: true,
+            direct_pool: None,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
         }
@@ -530,13 +705,47 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Slot {
-    backend: Option<[u64; 3]>,
-    address: Option<[u32; 8]>,
-    stride: Option<[u32; 2]>,
+    words: SlotWords,
     stamp: Option<MirrorStamp>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SlotWords {
+    backend: Option<[u64; 3]>,
+    address: Option<[u32; 8]>,
+    stride: Option<[u32; 2]>,
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
+    #[cold]
+    fn remirror_foreign_difference(&self, heap: &NativeHeap<B>, index: usize) {
+        let differences = self.remirror_fast.differences.get() + 1;
+        self.remirror_fast.differences.set(differences);
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::RemirrorFastMismatch, 1);
+        if differences <= 64 {
+            tracing::warn!(differences, heap = heap.start, index, "remirror foreign reuse differs from the legacy mirror");
+        }
+    }
+
+    fn quick_slot_words(
+        index: usize,
+        backend: Option<[u64; 3]>,
+        addresses: Option<&Pages<B>>,
+        strides: Option<&Pages<B>>,
+    ) -> SlotWords {
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        let read = |pages: &Pages<B>, at: usize| {
+            // SAFETY: the tables allocate aligned dwords for these slots.
+            unsafe { pages.ptr().cast::<u32>().add(at).read_volatile() }
+        };
+        SlotWords {
+            backend,
+            address: addresses.map(|p| std::array::from_fn(|i| read(p, 8 * index + i))),
+            stride: strides.filter(|_| index < views).map(|p| [read(p, index), read(p, views + index)]),
+        }
+    }
+
     fn predict_quick(
         &self,
         heap: &NativeHeap<B>,
@@ -551,12 +760,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } => {
                 let cache =
                     (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+                let pool_chunks = self.pool_chunks.borrow_buffers();
                 let b = self.quick_buffer(
                     record,
                     addr,
                     size,
                     &self.last_pool.borrow(),
+                    pool_chunks.as_deref(),
                     cache.as_deref(),
+                    crate::descriptor::freed_views(),
                 )?;
                 let words = b
                     .words
@@ -577,35 +789,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some((
             generation,
             Slot {
-                backend,
-                address: words.filter(|_| address).map(|w| w.0),
-                stride: words.filter(|_| stride).map(|w| [w.1, 0]),
+                words: SlotWords {
+                    backend,
+                    address: words.filter(|_| address).map(|w| w.0),
+                    stride: words.filter(|_| stride).map(|w| [w.1, 0]),
+                },
                 stamp,
             },
         ))
     }
 
     fn compare_quick(&self, heap: &NativeHeap<B>, index: usize, expected: Slot) {
-        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
-        let read = |pages: &Pages<B>, at: usize| {
-            // SAFETY: the table allocates these slots, and the CPU stores them as aligned dwords.
-            unsafe { pages.ptr().cast::<u32>().add(at).read_volatile() }
-        };
+        let words = Self::quick_slot_words(
+            index,
+            expected.words.backend.and_then(|_| self.backend.argument_words(&heap.heap, index)),
+            heap.addresses.borrow().as_deref(),
+            heap.strides.borrow().as_deref(),
+        );
         let actual = Slot {
-            backend: expected
-                .backend
-                .and_then(|_| self.backend.argument_words(&heap.heap, index)),
-            address: heap
-                .addresses
-                .borrow()
-                .as_ref()
-                .map(|p| std::array::from_fn(|i| read(p, 8 * index + i))),
-            stride: heap
-                .strides
-                .borrow()
-                .as_ref()
-                .filter(|_| index < views)
-                .map(|p| [read(p, index), read(p, views + index)]),
+            words,
             stamp: heap.mirrored.borrow().get(&index).cloned(),
         };
         if expected != actual {

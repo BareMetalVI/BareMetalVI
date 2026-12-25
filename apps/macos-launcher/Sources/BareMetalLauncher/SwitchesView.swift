@@ -182,7 +182,21 @@ struct SwitchRow: View {
                 .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 12)
-            control(value: value).frame(width: 220, alignment: .trailing)
+            HStack(spacing: 8) {
+                control(value: value).frame(width: 220, alignment: .trailing)
+                let pinned = model.settings.isSwitchPinned(info.name)
+                Button {
+                    model.settings.togglePinSwitch(info.name)
+                } label: {
+                    Image(systemName: pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(pinned ? (colorScheme == .dark ? theme.accentSoft : theme.accent) : .secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(pinned ? "Remove from Quick settings" : "Add to Quick settings")
+            }
         }
         .padding(.vertical, 4)
         .overlay(alignment: .leading) {

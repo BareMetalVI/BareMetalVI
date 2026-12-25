@@ -37,11 +37,33 @@ pub const CHUNK: u64 = 1 << 31;
 pub const PAIRS: usize = 256;
 /// Entries the host adds to every resource heap, for the view pairs.
 pub const RESERVED: usize = 2 * PAIRS;
+/// Pairs of views used when sub-pool chunking (`BAREMETAL_POOL_CHUNKS`) is enabled.
+pub const CHUNKED_PAIRS: usize = 2048;
+/// Entries the host adds to every resource heap when sub-pool chunking is enabled.
+pub const CHUNKED_RESERVED: usize = 2 * CHUNKED_PAIRS;
+
+/// Reserved heap entries for `chunked` mode.
+#[inline]
+pub fn reserved_for(chunked: bool) -> usize {
+    if chunked { CHUNKED_RESERVED } else { RESERVED }
+}
+
+/// Active reserved heap entries for the current `BAREMETAL_POOL_CHUNKS` setting.
+pub fn active_reserved() -> usize {
+    static ACTIVE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let chunked = matches!(
+            baremetal_core::switches::POOL_CHUNKS.var().ok().as_deref(),
+            Some("1" | "2" | "3")
+        );
+        reserved_for(chunked)
+    })
+}
 
 /// Whether a resource heap of `count` entries has its pairs below the translator's clamp of heap
 /// indices (and its own null view).
 pub fn fits(count: usize) -> bool {
-    count + RESERVED < baremetal_shader::emit::NULL_BUFFER_VIEW as usize
+    count + active_reserved() < baremetal_shader::emit::NULL_BUFFER_VIEW as usize
 }
 
 /// Level 1 of the table: 4096 dwords (address bits 28-39), a level-2 block number.
@@ -74,7 +96,7 @@ pub struct Mapping {
 /// released (the slot is free for the next pool). `epoch` changes whenever a slot that existed
 /// changes (released or reused), so a heap whose pairs were written in another epoch writes them
 /// all again; otherwise it only needs the ones after those it has.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct Pairs {
     pub keys: Vec<Option<PairKey>>,
     pub epoch: u64,
@@ -82,6 +104,13 @@ pub struct Pairs {
     /// finished. A job queued before the release reads the pair's heap entry when the GPU runs
     /// it; a reused slot would give it another pool's address there (#46).
     pub held: Vec<(usize, Option<u64>)>,
+    limit: usize,
+}
+
+impl Default for Pairs {
+    fn default() -> Self {
+        Self::with_limit(PAIRS)
+    }
 }
 
 #[cfg(test)]
@@ -91,7 +120,12 @@ thread_local! {
 }
 
 impl Pairs {
-    fn pair(&mut self, key: PairKey) -> Option<u32> {
+    /// Creates a pair table capped at `limit` total slots (including null pair 0).
+    pub fn with_limit(limit: usize) -> Self {
+        Self { keys: Vec::new(), epoch: 0, held: Vec::new(), limit }
+    }
+
+    pub(super) fn pair(&mut self, key: PairKey) -> Option<u32> {
         #[cfg(test)]
         SEARCHES.with(|n| n.set(n.get() + 1));
         let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
@@ -104,14 +138,14 @@ impl Pairs {
                     self.epoch += 1;
                     n
                 }
-                None if self.keys.len() + 1 < PAIRS => {
+                None if self.keys.len() + 1 < self.limit => {
                     self.keys.push(Some(key));
                     self.keys.len() - 1
                 }
                 None => {
                     static FULL: std::sync::Once = std::sync::Once::new();
                     FULL.call_once(|| {
-                        tracing::warn!(pairs = PAIRS - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
+                        tracing::warn!(pairs = self.limit - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
                     });
                     return None;
                 }
@@ -149,6 +183,12 @@ impl Pairs {
     pub fn span(key: &PairKey) -> (u64, u32) {
         let from = key.chunk * CHUNK;
         (from, (key.len - from).min(CHUNK + PAGE) as u32)
+    }
+
+    /// The bytes of the pool a chunked pair shows: from `chunk * chunk_bytes`, `chunk_bytes + PAGE` long.
+    pub fn span_with_chunk(key: &PairKey, chunk_bytes: u64) -> (u64, u32) {
+        let from = key.chunk * chunk_bytes;
+        (from, key.len.saturating_sub(from).min(chunk_bytes + PAGE) as u32)
     }
 }
 
@@ -311,6 +351,74 @@ pub fn build_fast(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
 /// allocation capacity.
 pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &mut Vec<u32>) {
     build_into(maps, pairs, first, words);
+}
+
+/// [`build_fast_into`] using `chunk_bytes`-sized chunks and skipping any `(pool, chunk)` not in
+/// `touched` (leaving its pages null).
+pub fn build_fast_chunked_into(
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    words: &mut Vec<u32>,
+    chunk_bytes: u64,
+    touched: &baremetal_core::fast_hash::HashSet<(usize, u64)>,
+    touched_pools: &baremetal_core::fast_hash::HashSet<usize>,
+) {
+    let null = u64::from(pair_index(first, 0));
+    let (is_pow2, shift) = (chunk_bytes.is_power_of_two(), chunk_bytes.trailing_zeros());
+    words.clear();
+    words.resize(LEVEL_1 + BLOCK, 0);
+    if null != 0 { splat_u64_pairs(&mut words[LEVEL_1..], null); }
+    let (mut last, mut last_touched): (Option<(PairKey, Option<u32>)>, Option<(usize, u64, bool)>) = (None, None);
+    for m in maps {
+        if !touched_pools.contains(&m.pool) { continue; }
+        let (from, end) = (m.at.next_multiple_of(PAGE), (m.at + m.len) & !(PAGE - 1));
+        let pool_avail = m.pool_len.saturating_sub(m.offset);
+        if from >= end || (from >> 40) != 0 || pool_avail < PAGE { continue; }
+        let max_pool_end = m.at.saturating_add(pool_avail - PAGE) & !(PAGE - 1);
+        let run_end = end.min(1u64 << 40).min(max_pool_end.saturating_add(PAGE));
+        let mut page = from;
+        while page < run_end {
+            let pool_at = m.offset + (page - m.at);
+            let chunk = if is_pow2 { pool_at >> shift } else { pool_at / chunk_bytes };
+            let next_pool_chunk = if is_pow2 { (chunk + 1) << shift } else { (chunk + 1) * chunk_bytes };
+            let chunk_end = page.saturating_add((next_pool_chunk - pool_at).div_ceil(PAGE).saturating_mul(PAGE)).min(run_end);
+            let include = match last_touched {
+                Some((p, c, inc)) if p == m.pool && c == chunk => inc,
+                _ => {
+                    let inc = touched.contains(&(m.pool, chunk));
+                    last_touched = Some((m.pool, chunk, inc));
+                    inc
+                }
+            };
+            if !include { page = chunk_end; continue; }
+            let key = PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk };
+            let pair = match last {
+                Some((k, pair)) if k == key => pair,
+                _ => { let pair = pairs.pair(key); last = Some((key, pair)); pair }
+            };
+            let Some(pair) = pair else { page = chunk_end; continue; };
+            let pair_word = pair_index(first, pair);
+            let chunk_off = if is_pow2 { chunk << shift } else { chunk * chunk_bytes };
+            let base_word = (m.at as u32).wrapping_add(chunk_off as u32).wrapping_sub(m.offset as u32);
+            while page < chunk_end {
+                let l1 = (page >> 28) as usize;
+                let off = if words[l1] == 0 {
+                    let off = words.len();
+                    words[l1] = ((off - LEVEL_1) / BLOCK) as u32;
+                    words.resize(off + BLOCK, 0);
+                    if null != 0 { splat_u64_pairs(&mut words[off..off + BLOCK], null); }
+                    off
+                } else {
+                    LEVEL_1 + words[l1] as usize * BLOCK
+                };
+                let l1_end = ((l1 as u64 + 1) << 28).min(chunk_end);
+                let (l2_lo, l2_hi) = (((page >> 16) & 0xfff) as usize, (((l1_end - PAGE) >> 16) & 0xfff) as usize);
+                splat_u64_pairs(&mut words[off + l2_lo * 2..off + (l2_hi + 1) * 2], (u64::from(base_word) << 32) | u64::from(pair_word));
+                page = l1_end;
+            }
+        }
+    }
 }
 
 /// Dword ranges in [`PageTableCache::words`] modified by [`PageTableCache::patch_from`].
@@ -604,17 +712,22 @@ fn sorted_root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u6
 }
 
 pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
+    mapped_root_view_chunked(mapping, pairs, first, address, CHUNK)
+}
+
+pub(super) fn mapped_root_view_chunked(
+    mapping: Option<&Mapping>,
+    pairs: &mut Pairs,
+    first: u32,
+    address: u64,
+    chunk_bytes: u64,
+) -> (u32, u32) {
     let null = (pair_index(first, 0), 0);
     let Some(m) = mapping else { return null };
     let pool_at = m.offset + (address - m.at);
-    let key = PairKey {
-        pool: m.pool,
-        base: m.base,
-        len: m.pool_len,
-        chunk: pool_at / CHUNK,
-    };
+    let key = PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk: pool_at / chunk_bytes };
     match pairs.pair(key) {
-        Some(pair) => (pair_index(first, pair), (pool_at - key.chunk * CHUNK) as u32),
+        Some(pair) => (pair_index(first, pair), (pool_at - key.chunk * chunk_bytes) as u32),
         None => null,
     }
 }
@@ -692,15 +805,14 @@ impl<B: ComputeBackend> Pages<B> {
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) == words }
     }
 
-    /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
-    /// dword old or new (one aligned store a dword), not the words all old or all new.
+    /// dword old or new (one aligned store a dword, coalesced into aligned 64/128-bit stores on
+    /// little-endian targets), not the words all old or all new.
+    #[inline]
     pub fn write_at(&self, at: usize, words: &[u32]) {
         assert!((at + words.len()) * 4 <= self.len);
-        for (i, &w) in words.iter().enumerate() {
-            // SAFETY: inside the buffer `buf` keeps, which is dword aligned.
-            unsafe { self.ptr.cast::<u32>().add(at + i).write_volatile(w) };
-        }
+        // SAFETY: `(at + words.len()) * 4 <= self.len` inside the dword-aligned buffer `self.buf`.
+        unsafe { write_words_volatile(self.ptr.cast::<u32>().add(at), words) };
     }
 
     /// Writes `words` from the start.
@@ -717,6 +829,54 @@ impl<B: ComputeBackend> Pages<B> {
         unsafe {
             std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast::<u32>().add(at), words.len());
         }
+    }
+}
+
+/// Coalesced volatile dword writes into coherent shared GPU buffers.
+///
+/// # Safety
+/// `dst..dst.add(words.len())` must be live, writable, and 4-byte aligned.
+#[inline]
+unsafe fn write_words_volatile(dst: *mut u32, words: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        let align = dst as usize;
+        if words.len() == 8 && align & 15 == 0 {
+            let mut lanes = [0u128; 2];
+            for (k, slot) in lanes.iter_mut().enumerate() {
+                let b = k * 4;
+                *slot = u128::from(words[b])
+                    | (u128::from(words[b + 1]) << 32)
+                    | (u128::from(words[b + 2]) << 64)
+                    | (u128::from(words[b + 3]) << 96);
+            }
+            let p = dst.cast::<u128>();
+            // SAFETY: `dst` is 16-byte aligned and covers 32 bytes (`8 * 4`).
+            unsafe {
+                p.write_volatile(lanes[0]);
+                p.add(1).write_volatile(lanes[1]);
+            }
+            return;
+        }
+        if words.len() == 8 && align & 7 == 0 {
+            let p = dst.cast::<u64>();
+            for k in 0..4 {
+                let q = u64::from(words[k * 2]) | (u64::from(words[k * 2 + 1]) << 32);
+                // SAFETY: `dst` is 8-byte aligned and covers 32 bytes.
+                unsafe { p.add(k).write_volatile(q) };
+            }
+            return;
+        }
+        if words.len() == 2 && align & 7 == 0 {
+            let q = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            // SAFETY: `dst` is 8-byte aligned and covers 8 bytes.
+            unsafe { dst.cast::<u64>().write_volatile(q) };
+            return;
+        }
+    }
+    for (i, &w) in words.iter().enumerate() {
+        // SAFETY: caller guarantees `dst..dst.add(words.len())` is live and 4-byte aligned.
+        unsafe { dst.add(i).write_volatile(w) };
     }
 }
 
@@ -1191,6 +1351,7 @@ mod tests {
                 keys: pairs.keys.clone(),
                 epoch: pairs.epoch,
                 held: pairs.held.clone(),
+                limit: pairs.limit,
             };
             let full = build(&all_maps, &mut ref_pairs, FIRST);
             assert_eq!(ref_pairs.keys, pairs.keys, "step {step}: incremental patch must populate identical pairs");
@@ -1223,5 +1384,82 @@ mod tests {
 
         assert!(incremental_patches > 900, "expected >900 incremental patches, got {incremental_patches}");
         assert!(alias_steps > 50, "expected >50 steps with active VA aliases, got {alias_steps}");
+    }
+
+    #[test]
+    fn build_fast_chunked_skips_untouched_chunks_and_pools() {
+        let cb = 4 << 20;
+        let maps = vec![
+            map(0x1000_0000, 2 * cb, 1, 2 * cb, 0),
+            map(0x2000_0000, cb, 2, cb, 0),
+        ];
+        let mut pairs = Pairs::default();
+        let mut words = Vec::new();
+        let mut touched = baremetal_core::fast_hash::HashSet::default();
+        let mut touched_pools = baremetal_core::fast_hash::HashSet::default();
+        touched.insert((1, 1));
+        touched_pools.insert(1);
+        build_fast_chunked_into(&maps, &mut pairs, FIRST, &mut words, cb, &touched, &touched_pools);
+        assert_eq!(pairs.keys.len(), 1);
+        assert_eq!(lookup(&words, 0x1000_0000), None);
+        assert_eq!(lookup(&words, 0x1000_0000 + cb + 0x20), Some((pair_index(FIRST, 1), 0x20)));
+        assert_eq!(lookup(&words, 0x2000_0000), None);
+    }
+
+    #[test]
+    fn mapped_root_view_chunked_uses_chunk_offset() {
+        let cb = 4 << 20;
+        let m = map(0x1000_0000, 2 * cb, 3, 2 * cb, 0);
+        let mut pairs = Pairs::default();
+        let (idx, off) = mapped_root_view_chunked(Some(&m), &mut pairs, FIRST, 0x1000_0000 + cb + 0x80, cb);
+        assert_eq!(idx, pair_index(FIRST, 1));
+        assert_eq!(off, 0x80);
+    }
+
+    #[test]
+    fn pairs_limit_defaults_to_255_and_expands_for_chunking() {
+        let mut def = Pairs::default();
+        let mut chunked = Pairs::with_limit(CHUNKED_PAIRS);
+        for i in 0..PAIRS {
+            let key = PairKey { pool: i + 1, base: (i + 1) * 0x1000, len: PAGE, chunk: 0 };
+            let d = def.pair(key);
+            let c = chunked.pair(key);
+            if i + 1 < PAIRS {
+                assert!(d.is_some());
+            } else {
+                assert!(d.is_none());
+            }
+            assert!(c.is_some());
+        }
+        assert_eq!(def.keys.len(), PAIRS - 1);
+        assert_eq!(chunked.keys.len(), PAIRS);
+    }
+
+    #[test]
+    fn write_at_coalesced_matches_scalar_for_2_8_and_unaligned_words() {
+        let mut backing = vec![0u128; 16]; // 256 bytes, 16-byte aligned
+        let base = backing.as_mut_ptr().cast::<u32>();
+        let w8 = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00, 1, 2, 3, 4];
+        let w2 = [0xDEAD_BEEF, 0xCAFE_BABE];
+        // SAFETY: `backing` is 64 live dwords (16-byte aligned).
+        unsafe {
+            // 16-byte aligned 8-dword write (at = 0)
+            write_words_volatile(base, &w8);
+            // 8-byte (not 16-byte) aligned 8-dword write (at = 10 -> byte 40)
+            write_words_volatile(base.add(10), &w8);
+            // 4-byte (not 8-byte) aligned 8-dword write (at = 21 -> byte 84)
+            write_words_volatile(base.add(21), &w8);
+            // 8-byte aligned 2-dword write (at = 32 -> byte 128)
+            write_words_volatile(base.add(32), &w2);
+            // 4-byte aligned 2-dword write (at = 35 -> byte 140)
+            write_words_volatile(base.add(35), &w2);
+        }
+        // SAFETY: `backing` is 256 bytes = 64 dwords.
+        let got = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u32>(), 64) };
+        assert_eq!(&got[0..8], &w8);
+        assert_eq!(&got[10..18], &w8);
+        assert_eq!(&got[21..29], &w8);
+        assert_eq!(&got[32..34], &w2);
+        assert_eq!(&got[35..37], &w2);
     }
 }

@@ -7,8 +7,50 @@ pub use baremetal_backend::guest_descriptor::{GuestCompactJob, GuestFeedback, Gu
 
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
+/// Batched descriptor-heap write sink opened across consecutive `quick_run_prefix` entries.
+pub trait HeapWriteSink<B: DescriptorBackend + ?Sized> {
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor);
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32);
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32);
+}
+
+/// Default pass-through [`HeapWriteSink`] for backends without a specialized batch writer.
+pub struct DirectHeapWriter<'a, B: DescriptorBackend + ?Sized> {
+    backend: &'a B,
+    heap: &'a B::Heap,
+}
+
+impl<'a, B: DescriptorBackend + ?Sized> DirectHeapWriter<'a, B> {
+    #[inline]
+    pub fn new(backend: &'a B, heap: &'a B::Heap) -> Self {
+        Self { backend, heap }
+    }
+}
+
+impl<B: DescriptorBackend + ?Sized> HeapWriteSink<B> for DirectHeapWriter<'_, B> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor) {
+        self.backend.write_descriptor(self.heap, index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32) {
+        self.backend.write_buffer_words(self.heap, index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32) {
+        self.backend.write_buffer(self.heap, index, buffer, ptr, size);
+    }
+}
+
 pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
+    type HeapWriter<'a>: HeapWriteSink<Self>
+    where
+        Self: 'a;
+
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a>;
     /// Collects completed feedback before the host stages this submission's slots.
     fn take_guest_feedback(&self, _heap: &Self::Heap) -> GuestFeedback {
         GuestFeedback::default()
@@ -36,17 +78,72 @@ pub trait DescriptorBackend: GraphicsBackend {
         }
     }
 
+    /// Raw coherent slot storage `(ptr, count)` when pool residency sets allow direct CPU writes
+    /// of single-pool buffer V# descriptors without routing through `GuestHeap`.
+    fn direct_pool_slots_ptr(&self, _heap: &Self::Heap) -> Option<(*mut [u64; 3], usize)> {
+        None
+    }
+
+    /// Clears a slot's backend guest-active bit after a direct CPU write overwrites a GPU-staged slot.
+    fn clear_guest_active(&self, _heap: &Self::Heap, _index: usize) {}
+
     /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
+
+    /// Whether `entry` shows a texture with memory of its own, not a buffer's.
+    fn is_whole_texture(&self, _entry: &Self::Descriptor) -> bool {
+        true
+    }
+
+    /// The texture `entry` shows a typed buffer view in: its buffer, where it starts there, its elements and their format.
+    fn typed_texture(&self, _entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+        None
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+}
+
+#[cfg(target_os = "macos")]
+impl HeapWriteSink<baremetal_metal::metal::Metal> for baremetal_metal::gfx::HeapWriteBatch<'_> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &baremetal_metal::gfx::Descriptor) {
+        baremetal_metal::gfx::HeapWriteBatch::write_descriptor(self, index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(
+        &mut self,
+        index: usize,
+        buffer: &baremetal_metal::metal::Buffer,
+        words: [u64; 3],
+        size: u32,
+    ) {
+        baremetal_metal::gfx::HeapWriteBatch::write_buffer_words(self, index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(
+        &mut self,
+        index: usize,
+        buffer: &baremetal_metal::metal::Buffer,
+        ptr: *const u8,
+        size: u32,
+    ) {
+        baremetal_metal::gfx::HeapWriteBatch::write_buffer(self, index, buffer, ptr, size);
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
+    type HeapWriter<'a> = baremetal_metal::gfx::HeapWriteBatch<'a>;
+
+    #[inline]
+    fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+        baremetal_metal::metal::Metal::begin_heap_writes(self, heap)
+    }
     fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
         Some(heap.argument_words(index))
     }
@@ -66,8 +163,20 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
         baremetal_metal::metal::Metal::release_entries(self, heap, indices);
     }
+    fn direct_pool_slots_ptr(&self, heap: &Self::Heap) -> Option<(*mut [u64; 3], usize)> {
+        baremetal_metal::metal::Metal::direct_pool_slots_ptr(self, heap)
+    }
+    fn clear_guest_active(&self, heap: &Self::Heap, index: usize) {
+        baremetal_metal::metal::Metal::clear_guest_active(self, heap, index);
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
+    }
+    fn typed_texture(&self, entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+        entry.typed_texture()
+    }
+    fn is_whole_texture(&self, entry: &Self::Descriptor) -> bool {
+        entry.is_whole_texture()
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
@@ -144,15 +253,196 @@ impl MirrorCacheIndex {
     }
 }
 
+enum DirectSlot<E> {
+    Vacant,
+    Removed,
+    Live(u32, Rc<CachedMirror<E>>),
+}
+
+/// Direct-indexed mirror cache keyed by `[VIEW_TAG, view_index, generation]` for O(1) lookups.
+///
+/// Almost every cached descriptor record carries `VIEW_TAG` and a dense `view_index` well below
+/// `DIRECT_LIMIT` (strictly below `DIRECT_GUEST_UAV_INDEX = 0xFFFF_FFFD`). Storing those entries
+/// in a flat `Vec` indexed by `view_index` replaces per-entry 12-byte hashing with one bounds
+/// check and one `u32` generation compare, falling back to `overflow` only for sentinel indices
+/// or generation collisions.
+pub(super) struct MirrorCacheMap<E> {
+    direct: Vec<DirectSlot<E>>,
+    live_direct: Vec<u32>,
+    direct_len: usize,
+    overflow: CacheMap<[u8; 12], Rc<CachedMirror<E>>>,
+}
+
+impl<E> Default for MirrorCacheMap<E> {
+    fn default() -> Self {
+        Self {
+            direct: Vec::new(),
+            live_direct: Vec::new(),
+            direct_len: 0,
+            overflow: CacheMap::default(),
+        }
+    }
+}
+
+impl<E> MirrorCacheMap<E> {
+    /// Upper bound on direct-indexed view slots (strictly below `DIRECT_GUEST_UAV_INDEX = 0xFFFF_FFFD`).
+    const DIRECT_LIMIT: usize = 262_144;
+    const TAG_BYTES: [u8; 4] = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+
+    #[inline(always)]
+    pub(super) fn direct_key(record: &[u8; 12]) -> Option<(usize, u32)> {
+        if record[0..4] != Self::TAG_BYTES {
+            return None;
+        }
+        let idx = u32::from_le_bytes([record[4], record[5], record[6], record[7]]) as usize;
+        if idx >= Self::DIRECT_LIMIT {
+            return None;
+        }
+        let ver = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
+        Some((idx, ver))
+    }
+
+    #[inline(always)]
+    fn make_record(idx: u32, ver: u32) -> [u8; 12] {
+        let mut r = [0u8; 12];
+        r[0..4].copy_from_slice(&Self::TAG_BYTES);
+        r[4..8].copy_from_slice(&idx.to_le_bytes());
+        r[8..12].copy_from_slice(&ver.to_le_bytes());
+        r
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.direct_len + self.overflow.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.direct_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, record: &[u8; 12]) -> Option<&Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(record) {
+            if let Some(DirectSlot::Live(g, v)) = self.direct.get(idx)
+                && *g == ver
+            {
+                return Some(v);
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+        }
+        self.overflow.get(record)
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, record: &[u8; 12]) -> Option<&mut Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(record) {
+            if matches!(self.direct.get(idx), Some(DirectSlot::Live(g, _)) if *g == ver) {
+                return match &mut self.direct[idx] {
+                    DirectSlot::Live(_, v) => Some(v),
+                    _ => unreachable!(),
+                };
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+        }
+        self.overflow.get_mut(record)
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, record: &[u8; 12]) -> bool {
+        self.get(record).is_some()
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        record: [u8; 12],
+        value: Rc<CachedMirror<E>>,
+    ) -> Option<Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(&record) {
+            if idx >= self.direct.len() {
+                let next_len = (idx + 1).next_power_of_two().clamp(1024, Self::DIRECT_LIMIT);
+                self.direct.resize_with(next_len, || DirectSlot::Vacant);
+            }
+            match &mut self.direct[idx] {
+                DirectSlot::Live(g, slot) if *g == ver => {
+                    return Some(std::mem::replace(slot, value));
+                }
+                slot @ DirectSlot::Live(..) => {
+                    let prev = std::mem::replace(slot, DirectSlot::Live(ver, value));
+                    let DirectSlot::Live(old_ver, old_val) = prev else { unreachable!() };
+                    self.overflow.insert(Self::make_record(idx as u32, old_ver), old_val);
+                    return self.overflow.remove(&record);
+                }
+                slot @ DirectSlot::Removed => {
+                    *slot = DirectSlot::Live(ver, value);
+                    self.direct_len += 1;
+                    return self.overflow.remove(&record);
+                }
+                slot @ DirectSlot::Vacant => {
+                    *slot = DirectSlot::Live(ver, value);
+                    self.live_direct.push(idx as u32);
+                    self.direct_len += 1;
+                    return self.overflow.remove(&record);
+                }
+            }
+        }
+        self.overflow.insert(record, value)
+    }
+
+    pub(super) fn remove(&mut self, record: &[u8; 12]) -> Option<Rc<CachedMirror<E>>> {
+        if let Some((idx, ver)) = Self::direct_key(record) {
+            if matches!(self.direct.get(idx), Some(DirectSlot::Live(g, _)) if *g == ver) {
+                let prev = std::mem::replace(&mut self.direct[idx], DirectSlot::Removed);
+                self.direct_len -= 1;
+                let DirectSlot::Live(_, v) = prev else { unreachable!() };
+                return Some(v);
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+        }
+        self.overflow.remove(record)
+    }
+
+    pub(super) fn clear(&mut self) {
+        for idx in self.live_direct.drain(..) {
+            if let Some(slot) = self.direct.get_mut(idx as usize) {
+                *slot = DirectSlot::Vacant;
+            }
+        }
+        self.direct_len = 0;
+        self.overflow.clear();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn keys_vec(&self) -> Vec<[u8; 12]> {
+        let mut out = Vec::with_capacity(self.len());
+        for &idx in &self.live_direct {
+            if let Some(DirectSlot::Live(g, _)) = self.direct.get(idx as usize) {
+                out.push(Self::make_record(idx, *g));
+            }
+        }
+        out.extend(self.overflow.keys().copied());
+        out
+    }
+}
+
 pub(super) struct CachedMirror<E> {
     pub(super) stamp: Rc<MirrorStamp>,
     /// Latest pool-table generation this cached entry is known valid for. Updated in place by
     /// `refresh_spans` when an unrelated pool remap leaves this entry's backing range untouched.
     pub(super) memory: Cell<u64>,
+    /// Frame number on which `observe_cache_record` last recorded this entry in `cache_working`.
+    pub(super) observed_frame: Cell<u64>,
     pub(super) kind: HeapKind,
     pub(super) entry: E,
     pub(super) typed: std::cell::OnceCell<(E, bool)>,
     pub(super) pending: (bool, bool),
+    pub(super) has_aux: bool,
     pub(super) span: Option<SpanRef>,
     pub(super) title: Option<super::super::list::TitleView>,
     pub(super) image: Option<usize>,
@@ -163,6 +453,7 @@ pub(super) struct CachedMirror<E> {
     /// The image metadata word (`descriptors::image_word`).
     pub(super) image_word: u32,
     pub(super) address: [u32; 8],
+    pub(super) sampler_words: [u32; 4],
 }
 
 impl<E> CachedMirror<E> {
@@ -216,7 +507,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         {
             frame_time::count(Metric::QuickBufferCleanupCompared, 1);
-            if !Self::quick_buffer_metadata_empty(heap, index) {
+            if !self.quick_buffer_metadata_empty(heap, index) {
                 frame_time::count(Metric::QuickBufferCleanupMismatch, 1);
             }
         }
@@ -225,7 +516,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[cfg(any(target_os = "macos", test))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn quick_buffer_metadata_empty(heap: &NativeHeap<B>, index: usize) -> bool {
+    pub(super) fn quick_buffer_metadata_empty(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         !heap.spanned.borrow().contains_key(&index)
             && !heap.unmapped.borrow().contains_key(&index)
             && !heap.shows_own_at(index)
@@ -233,7 +524,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !heap.twin_srvs.borrow().contains_key(&index)
             && !heap.depth_srvs.borrow().contains_key(&index)
             && !heap.typed_pending.borrow().has_slot_metadata(index)
-            && heap.shown(index).is_none()
+            && self.shows_at(heap, index).is_none()
     }
 
     #[inline]
@@ -356,6 +647,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         memory: u64,
         epoch: u64,
         promote_typed: bool,
+        again: bool,
     ) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
@@ -369,7 +661,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache.remove(&record);
             return Err(Miss::Stale);
         }
-        self.observe_cache_record(record);
+        self.observe_cached_record(c, record);
+        let promote_typed = promote_typed || again && c.pending.0 && self.stays_typed(heap, index);
         let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
@@ -383,6 +676,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.image_word);
+        }
+        if heap.kind == HeapKind::Sampler
+            && let Some(pages) = &*heap.sampler_words.borrow()
+        {
+            pages.write_at(4 * index, &c.sampler_words);
         }
         let mut any_view = false;
         if let Some(span) = c.span {
@@ -431,22 +729,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.cache_mirrors { return; }
         self.observe_cache_record(stamp.record);
         let pending = heap.typed_pending.borrow();
+        let span = heap.spanned.borrow().get(&index).copied();
+        let twin_uav = heap.twin_uavs.borrow().get(&index).copied();
+        let twin_srv = heap.twin_srvs.borrow().get(&index).copied();
+        let depth_srv = heap.depth_srvs.borrow().get(&index).copied();
+        #[cfg(target_os = "macos")]
+        let observed_frame = if self.trace_mirrors { crate::frame::current() } else { u64::MAX };
+        #[cfg(not(target_os = "macos"))]
+        let observed_frame = u64::MAX;
         let c = Rc::new(CachedMirror {
             memory: Cell::new(stamp.memory),
+            observed_frame: Cell::new(observed_frame),
             stamp: stamp.clone(),
             kind: heap.kind,
             entry: self.backend.capture_descriptor(&heap.heap, index),
             typed: std::cell::OnceCell::new(),
             pending: (pending.contains(index), pending.is_explicit(index)),
-            span: heap.spanned.borrow().get(&index).copied(),
+            has_aux: span.is_some() || twin_uav.is_some() || twin_srv.is_some() || depth_srv.is_some(),
+            span,
             title: heap.title_views.borrow().get(&index).copied(),
-            image: heap.shown(index),
-            twin_uav: heap.twin_uavs.borrow().get(&index).copied(),
-            twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
-            depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
+            image: self.shows_at(heap, index),
+            twin_uav,
+            twin_srv,
+            depth_srv,
             stride: self.stride_word(Some(view)),
             image_word: self.image_word(view),
             address: self.address_words(Some(view)),
+            sampler_words: Self::sampler_word_entry(Some(view)),
         });
         let mut cache = self.mirror_cache.borrow_mut();
         let mut idx = self.mirror_cache_index.borrow_mut();
@@ -456,7 +765,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             if self.trace_mirrors {
                 frame_time::count(Metric::CacheEvictions, cache.len() as u64);
-                self.mirror_misses.borrow_mut().extend(cache.keys().map(|r| (*r, Miss::Evicted)));
+                self.mirror_misses.borrow_mut().extend(cache.keys_vec().into_iter().map(|r| (r, Miss::Evicted)));
             }
             cache.clear();
             idx.clear();
@@ -466,6 +775,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         cache.insert(stamp.record, c);
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
+    }
+
+    #[inline]
+    pub(super) fn observe_cached_record(&self, c: &CachedMirror<B::Descriptor>, record: [u8; 12]) {
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            let frame = crate::frame::current();
+            if c.observed_frame.get() != frame {
+                c.observed_frame.set(frame);
+                self.observe_cache_record(record);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (c, record);
     }
 
     pub(super) fn observe_cache_record(&self, record: [u8; 12]) {
@@ -489,7 +812,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn miss_counter(&self, reason: Miss, decoded: Option<&Decoded>, view: Option<&crate::descriptor::View>, nothing: Nothing) -> MissCounter {
         #[cfg(target_os = "macos")]
-        let kind = self.trace_mirrors.then(|| match decoded {
+        let kind = (self.trace_mirrors || nothing.no_resource()).then(|| match decoded {
             Some(Decoded::Buffer { addr: 0, .. }) => Metric::MissNull,
             Some(Decoded::Buffer { .. }) if matches!(view, Some(crate::descriptor::View::Constant(..))) => Metric::MissConstant,
             Some(Decoded::Buffer { .. }) if view.is_some_and(|v| typed_buffer(v, &self.resources.borrow()).is_some()) => Metric::MissTyped,
@@ -504,6 +827,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             reason: Cell::new(if reason == Miss::Cold && decoded.is_none() { Miss::Uncacheable } else { reason }),
             #[cfg(target_os = "macos")]
             kind,
+        }
+    }
+
+    /// Whether entry `index`, about to be written for the typed view that it has already, stays a texel buffer: if it is one,
+    /// for a command prepared before or still on the GPU. The command that now looks at it need not read it as typed.
+    pub(super) fn stays_typed(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.backend.argument_words(&heap.heap, index).is_some_and(|words| words[1] != 0) && self.typed_once.keeps_view(heap.start, index)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (heap, index);
+            false
         }
     }
 
@@ -524,5 +861,143 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow().get(&record) {
             let _ = c.typed.set((self.backend.capture_descriptor(&heap.heap, index), typed));
         }
+    }
+
+    /// Four console GFX10 sampler words (`SQ_IMG_SAMP_WORD0..3`) for `view`, or zeros for any
+    /// empty or non-sampler slot.
+    pub(super) fn sampler_word_entry(view: Option<&crate::descriptor::View>) -> [u32; 4] {
+        use crate::descriptor::View;
+        match view {
+            Some(View::ConsoleSampler(w)) => {
+                crate::sampler::encode_gfx10_words(&crate::sampler::console_fields(w))
+            }
+            Some(View::Sampler(w)) => {
+                crate::sampler::encode_gfx10_words(&crate::sampler::d3d12_fields(w))
+            }
+            _ => [0; 4],
+        }
+    }
+
+    /// Shared zeroed 32 KiB companion sampler-words table for shaders executed without a bound
+    /// sampler heap.
+    fn empty_sampler_words(&self) -> Result<Rc<super::addr::Pages<B>>, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.sampler_words.is_none() {
+            let bytes = (baremetal_shader::emit::HEAP_SAMPLERS as usize) * 16;
+            c.sampler_words = Some(Rc::new(super::addr::Pages::new(&self.backend, bytes)?));
+        }
+        Ok(c.sampler_words.clone().expect("made above"))
+    }
+
+    /// The companion sampler-words table of sampler `heap` (the translator's root SRV `t3` in
+    /// `MEMORY_SPACE`, four dwords per sampler-heap slot, 32 KiB for `HEAP_SAMPLERS` entries).
+    /// Lazily allocated on first use from current heap records and kept current by mirroring.
+    fn sampler_words(&self, heap: &NativeHeap<B>) -> Result<Rc<super::addr::Pages<B>>, String> {
+        if let Some(made) = &*heap.sampler_words.borrow() {
+            return Ok(made.clone());
+        }
+        let count = (baremetal_shader::emit::HEAP_SAMPLERS as usize).max(heap.count);
+        let pages = Rc::new(super::addr::Pages::new(&self.backend, count * 16)?);
+        self.each_view(heap, |index, view| {
+            pages.write_at(4 * index, &Self::sampler_word_entry(Some(view)));
+        });
+        *heap.sampler_words.borrow_mut() = Some(pages.clone());
+        Ok(pages)
+    }
+
+    /// What a shader that reads samplers' console words as data is given after the view addresses:
+    /// the companion sampler-words table of the bound sampler heap (or a zeroed 32 KiB fallback
+    /// when no sampler heap is bound).
+    pub(super) fn sampler_word_args(
+        &self,
+        heap: Option<&Rc<NativeHeap<B>>>,
+        p: &mut super::Prep<B>,
+        bufs: &mut Vec<Rc<B::Buffer>>,
+    ) -> Result<(), String> {
+        let table = match heap {
+            Some(h) => self.sampler_words(h)?,
+            None => self.empty_sampler_words()?,
+        };
+        let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+        bufs.push(table.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mirror_cache_map_tests {
+    use super::*;
+
+    fn dummy_entry(record: [u8; 12], tag: u32) -> Rc<CachedMirror<u32>> {
+        Rc::new(CachedMirror {
+            stamp: Rc::new(MirrorStamp {
+                record,
+                memory: 1,
+                fixed_null: false,
+                memory_independent: true,
+                quick_buffer: false,
+                direct_pool: None,
+                resources: None,
+                epoch: Cell::new(1),
+            }),
+            memory: Cell::new(1),
+            observed_frame: Cell::new(u64::MAX),
+            kind: HeapKind::Resource,
+            entry: tag,
+            typed: std::cell::OnceCell::new(),
+            pending: (false, false),
+            has_aux: false,
+            span: None,
+            title: None,
+            image: None,
+            twin_uav: None,
+            twin_srv: None,
+            depth_srv: None,
+            stride: 0,
+            image_word: 0,
+            address: [0; 8],
+            sampler_words: [0; 4],
+        })
+    }
+
+    #[test]
+    fn direct_index_handles_dense_views_gen_collisions_sentinels_and_clear() {
+        let mut map = MirrorCacheMap::<u32>::default();
+        let r1 = MirrorCacheMap::<u32>::make_record(42, 1);
+        let r1_gen2 = MirrorCacheMap::<u32>::make_record(42, 2);
+        let sentinel = MirrorCacheMap::<u32>::make_record(0xFFFF_FFFD, 1);
+        let foreign = [0xAA; 12];
+
+        assert!(map.is_empty());
+        map.insert(r1, dummy_entry(r1, 10));
+        map.insert(sentinel, dummy_entry(sentinel, 20));
+        map.insert(foreign, dummy_entry(foreign, 30));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&r1).unwrap().entry, 10);
+        assert_eq!(map.get(&sentinel).unwrap().entry, 20);
+        assert_eq!(map.get(&foreign).unwrap().entry, 30);
+
+        // Generation collision on same view_index keeps both live without losing older entry.
+        map.insert(r1_gen2, dummy_entry(r1_gen2, 11));
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(&r1).unwrap().entry, 10);
+        assert_eq!(map.get(&r1_gen2).unwrap().entry, 11);
+
+        // Repeated remove + re-insert on the same index must not grow `live_direct`.
+        let live_before = map.live_direct.len();
+        for g in 3..10u32 {
+            let rec = MirrorCacheMap::<u32>::make_record(42, g);
+            assert!(map.remove(&MirrorCacheMap::<u32>::make_record(42, g - 1)).is_some());
+            map.insert(rec, dummy_entry(rec, g));
+        }
+        assert_eq!(map.live_direct.len(), live_before);
+        assert_eq!(map.len(), 4);
+
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert!(map.get(&r1).is_none());
+        assert!(map.get(&sentinel).is_none());
     }
 }

@@ -367,6 +367,20 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
     Ok(())
 }
 
+/// The attached unit's `rt_told`, which its descriptor stores mark by, if it was lifted with any such store.
+pub fn told_cells(unit: &Path) -> Option<*mut c_void> {
+    let path = CString::new(unit.to_str()?).ok()?;
+    // SAFETY: RTLD_LAZY | RTLD_NOLOAD finds the unit `attach_unit` loaded and runs nothing. The handle is kept, so the
+    // cells stay.
+    let lib = unsafe { dlopen(path.as_ptr(), 1 | 0x10) };
+    if lib.is_null() {
+        return None;
+    }
+    // SAFETY: lib is a live handle.
+    let cells = unsafe { dlsym(lib, c"rt_told".as_ptr()) };
+    (!cells.is_null()).then_some(cells)
+}
+
 /// Checks that the unit `lib` was lifted from the image mapped at `base`: its `rt_image_id` against
 /// the image's headers.
 ///
