@@ -147,6 +147,18 @@ impl PageWords {
         }
     }
 
+    /// The GPU address of the title's `size` bytes at `addr`, if one mapping holds them.
+    #[inline]
+    fn gpu<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, heap: &NativeHeap<B>, addr: u64, size: u64) -> Option<u64> {
+        if addr == 0 || size == 0 || size > u64::from(u32::MAX) || addr + size > 1 << 40 { return None; }
+        let first = (addr >> PAGE) as usize;
+        let mut word = self.words[first];
+        if word == 0 { word = self.look_up(host, heap, first); }
+        let pages = ((addr + size - 1) >> PAGE) as usize - first + 1;
+        if word == NONE || pages > (word & !BASE) as usize { return None; }
+        Some((word & BASE) + (addr & 0xffff))
+    }
+
     #[cold]
     fn look_up<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, heap: &NativeHeap<B>, page: usize) -> u64 {
         let at = (page as u64) << PAGE;
@@ -426,13 +438,8 @@ impl<B: DescriptorBackend> Scan<'_, B> {
             ([0; 3], [0; 8], 0)
         } else {
             let (addr, size, stride) = vsharp_range(v);
-            if addr == 0 || size == 0 || size > u64::from(u32::MAX) || addr + size > 1 << 40 { return false; }
-            let first = (addr >> PAGE) as usize;
-            let mut word = self.pages.words[first];
-            if word == 0 { word = self.pages.look_up(self.host, self.heap, first); }
-            let pages = ((addr + size - 1) >> PAGE) as usize - first + 1;
-            if word == NONE || pages > (word & !BASE) as usize { return false; }
-            let Some(entry) = made(self, [(word & BASE) + (addr & 0xffff), 0, size], stride) else { return false };
+            let Some(gpu) = self.pages.gpu(self.host, self.heap, addr, size) else { return false };
+            let Some(entry) = made(self, [gpu, 0, size], stride) else { return false };
             // Followed on remaps for shaders that read the entry by a computed index (#1066).
             self.title.insert(index, (addr, size, None));
             self.found.ranges += 1;
@@ -760,7 +767,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // As level 1 leaves them to today's code, which then finds a stamp of nothing.
         self.finish_slots(heap, &light, TypedPromote::Slots(&wanted.typed));
         self.clean_tables.invalidate(heap.start, 0, heap.count);
+        let once = self.typed_once.on.replace(false);
         self.read_tables(heap, wanted);
+        self.typed_once.on.set(once);
         // What the GPU makes of a buffer that today's scan leaves to it: its kernel's rule, on the CPU.
         let (table, first) = (self.memory_table(heap).ok(), addr::pair_index(heap.count as u32, 0));
         // SAFETY: the host wrote all words of the table.

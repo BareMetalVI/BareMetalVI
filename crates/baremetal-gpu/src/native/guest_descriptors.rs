@@ -240,7 +240,7 @@ impl GuestHeap {
     }
 
     #[cfg(target_os = "macos")]
-    fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64) {
+    pub(super) fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64) {
         self.sync_promoted_memory(memory);
         self.promoted_memory = memory;
         self.deactivate(index);
@@ -1017,6 +1017,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Snapshot bound/dirty slots into an immutable per-submission staging slice before
             // submitting to the backend so the GPU never reads live ring-heap memory.
             let (mut compact, max_index) = guest.take_compact_snapshot();
+            #[cfg(target_os = "macos")]
+            self.typed_once.verify_given(heap.start, &compact);
             #[cfg(target_os = "macos")]
             let slots = compact.len() as u64;
             #[cfg(target_os = "macos")]

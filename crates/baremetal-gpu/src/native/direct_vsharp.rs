@@ -465,8 +465,8 @@ pub(super) mod tests {
     pub(in super::super) struct Texel {
         pub(in super::super) start: u64,
         pub(in super::super) width: u64,
-        format: Format,
-        writable: bool,
+        pub(in super::super) format: Format,
+        pub(in super::super) writable: bool,
     }
 
     /// The textures of typed views, as with Metal: neighbours can share one, and it lives as long as something holds it: the
