@@ -6,9 +6,9 @@
 //! differ after the second read.
 use super::*;
 
-/// So many commands of a submission are compared; a longer tail is only counted.
-const LOOKS: usize = 64;
-/// So many changed entries are written out.
+/// Of a longer tail only what moved and what was lost is written out.
+const SHORT: usize = 64;
+/// So many of each are written out.
 const SHOWN: usize = 48;
 
 /// An entry's words, and who writes it.
@@ -24,6 +24,8 @@ pub(super) struct Late {
     commands: usize,
     changes: usize,
     changed: Vec<String>,
+    /// Those that showed a texture or texels, which an earlier command may read, and no longer do.
+    lost: Vec<String>,
 }
 
 fn name(binding: Option<&Binding>) -> String {
@@ -48,26 +50,24 @@ impl Late {
     pub(super) fn look<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>) -> Vec<Entry> {
         self.commands += 1;
         self.moved(host);
-        if self.commands > LOOKS {
-            return Vec::new();
+        if self.commands <= SHORT {
+            self.programs.push(name(binding));
         }
-        self.programs.push(name(binding));
         let mut entries = Vec::new();
         each_entry(host, root, binding, |_, _, _, entry| entries.push(entry));
         entries
     }
 
     pub(super) fn done<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>, before: Vec<Entry>) {
-        if before.is_empty() {
-            return;
-        }
+        let shows = |e: &Entry| e.1 != "gpu, now" && e.0.is_some_and(|words| words[1] != 0);
         let mut before = before.into_iter();
         each_entry(host, root, binding, |slot, heap, index, now| {
             let Some(was) = before.next().filter(|was| *was != now) else { return };
             self.changes += 1;
-            if self.changed.len() < SHOWN {
+            let list = if shows(&was) && !shows(&now) { &mut self.lost } else { &mut self.changed };
+            if list.len() < SHOWN {
                 let view = host.address_words(host.entry_view_of(heap, index).as_ref());
-                self.changed.push(format!("#{} table {slot} entry {index} view {view:x?}: {was:x?} -> {now:x?}", self.commands));
+                list.push(format!("#{} table {slot} entry {index} view {view:x?}: {was:x?} -> {now:x?}", self.commands));
             }
         });
     }
@@ -111,9 +111,9 @@ impl Late {
         if self.commands == 0 {
             return;
         }
-        let short = self.commands <= LOOKS;
+        let short = self.commands <= SHORT;
         tracing::info!(
-            present = crate::native::glue::presents(), submission, commands = self.commands, before = self.before, moved = ?self.moved, changes = self.changes,
+            present = crate::native::glue::presents(), submission, commands = self.commands, before = self.before, moved = ?self.moved, changes = self.changes, lost = ?self.lost,
             programs = ?if short { self.programs } else { Vec::new() }, changed = ?if short { self.changed } else { Vec::new() },
             "tables read again"
         );
@@ -135,6 +135,7 @@ fn each_entry<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<B>
 mod tests {
     use super::super::super::mirror_tests::{Recording, constant_views};
     use super::*;
+    use crate::descriptor::{View, forget, record};
     use crate::native::memory::{PoolInfo, PoolObserver as _};
 
     /// A mapping made and an entry written between two commands: the second one is late, by that mapping, and the entry is
@@ -143,25 +144,35 @@ mod tests {
     fn a_late_look_names_what_moved_and_what_it_changed() {
         let mut host = NativeHost::new(Recording::default());
         host.guest_mode = PrepMode::Off;
+        host.backend.capture_details.set(true);
         let mut slots = [0u32; 8 * 32];
         let heap = constant_views(&host, &mut slots);
         let root = [Some(Root::Table(heap.clone(), 0))];
+        let (key, typed) = (heap.start as usize, heap.start + 5 * 32);
+        host.register_buffer(key, 0x7000_0C04, 64);
+        let mut srv = [0; 10];
+        (srv[0], srv[1], srv[6]) = (41, 1, 4);
+        record(typed, View::Shader(key, Some(srv)));
         let _scope = host.clean_tables.begin(true);
         let mut check = Check { late: Some(Box::default()), ..Check::default() };
         check.sync_tables(&host, &root, None);
         assert_eq!(check.late.take().unwrap().moved, ["#1: the tables were not covered"]);
 
         check.late = Some(Box::default());
+        host.materialize_typed_buffers(&root, None, None);
         host.clean_tables.cover(host.batch_dependencies());
         check.sync_tables(&host, &root, None);
         assert_eq!(check.late.as_ref().unwrap().commands, 0);
         let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
         host.memory.mapped(0x9000_0000, 0x1000, &pool, 0);
-        crate::descriptor::record(heap.start + 2 * 32, crate::descriptor::View::Constant(0x7000_2800, 16));
+        record(heap.start + 2 * 32, View::Constant(0x7000_2800, 16));
+        record(typed, View::Constant(0x7000_0C04, 16));
         check.sync_tables(&host, &root, None);
         let late = check.late.take().unwrap();
-        assert_eq!((late.commands, late.changes, late.moved.len()), (1, 1, 1), "{:?} {:?}", late.moved, late.changed);
+        assert_eq!((late.commands, late.changes, late.moved.len()), (1, 2, 1), "{:?} {:?}", late.moved, late.changed);
+        assert!(late.lost.len() == 1 && late.lost[0].starts_with("#1 table 0 entry 5 "), "{:?}", late.lost);
         assert!(late.moved[0].starts_with("#1: mapping: title 0x90000000+4096 "), "{:?}", late.moved);
         assert!(late.changed[0].starts_with("#1 table 0 entry 2 "), "{:?}", late.changed);
+        forget(key);
     }
 }
