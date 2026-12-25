@@ -17,6 +17,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_HIT_SKIP`,
 `BAREMETAL_SYNC_NAMED_THREADS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
+`BAREMETAL_SUBMIT_LEAD`,
 `BAREMETAL_SLOT_RUNS`,
 `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_DRAW_DISTANCE`, `BAREMETAL_CROWD_DENSITY`,
@@ -30,8 +31,8 @@ while a phase waits on the shared ones. The last three must also be set at launc
 their scale: in a schedule `1` is that scale and `0` the title's own. People and
 vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
-`BAREMETAL_SYNC_NAMED_THREADS` must also be set at launch: `1` in the schedule stands for
-its launch value.
+`BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
+schedule stands for their launch value.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

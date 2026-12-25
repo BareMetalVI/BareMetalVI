@@ -28,10 +28,11 @@ pub(super) enum Switch {
     SubmitLookahead,
     SyncNamedThreads,
     HitSkip,
+    SubmitLead,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 17] = [
+    const ALL: [(Self, switches::Switch); 18] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -49,6 +50,7 @@ impl Switch {
         (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
         (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
         (Self::HitSkip, switches::HIT_SKIP),
+        (Self::SubmitLead, switches::SUBMIT_LEAD),
     ];
 
     /// The switch whose full name is `name`.
@@ -136,6 +138,8 @@ impl Schedule {
                 Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
                 // `1` stands for the number of threads it was started with.
                 Switch::SyncNamedThreads => list_split::Mode::launch().threads != 0,
+                // And here for the lead it was started with.
+                Switch::SubmitLead => super::glue::submit_lead() != 0,
                 // A plain event is made with the shared event it stands in for.
                 Switch::FastOrder => baremetal_metal::gfx::fast_order_at_launch(),
                 // 1 is the scale of the launch, 0 the title's own.
@@ -414,6 +418,7 @@ mod tests {
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
+            "SUBMIT_LEAD=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",

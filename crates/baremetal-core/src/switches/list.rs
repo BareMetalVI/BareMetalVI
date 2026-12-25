@@ -19,6 +19,8 @@ super::switches! {
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Interactive QoS: frame = main, present threads; all or 1 = also workers; submit = submit thread (#50, until 2026-12-16)";
+    TRACE_WAITS: String = "unset", Host, Diagnostic, Value,
+        "File for every wait, wake-up and timed step of each thread, in 16 of every 64 frames (expires 2027-01-25)", requires TRACE_FRAME_TIME;
 
     // App
     ALLOW_SERIES_X_LOW_MEMORY: Bool = "off", App, Stable, OnlyOne,
@@ -411,6 +413,8 @@ super::switches! {
         "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
     SMALL_CUTS: Enum = "0", Gpu, Experimental, Value,
         "1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15)";
+    SUBMIT_LEAD: Int = "0", Gpu, Experimental, Value,
+        "Jobs with work the title may queue before waiting; list resets wait too, taking no place. 0: 48 of any (exp. 2027-01-25)";
     SUBMIT_LOOKAHEAD: Enum = "off", Gpu, Experimental, Value,
         "frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
