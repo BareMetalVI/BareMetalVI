@@ -252,6 +252,19 @@ pub(super) mod tests {
         }
     }
 
+    /// The reader of a submission. Its end waits, as the real caller's does: what the encode thread
+    /// still reads must not go when a check fails.
+    #[derive(Default)]
+    pub(in crate::gfx::rec) struct Reader(pub(in crate::gfx::rec) Arc<()>);
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            while Arc::strong_count(&self.0) > 1 {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     pub(in crate::gfx::rec) fn triangle<'a>(
         pipeline: &'a RenderPipeline,
         buf: &'a Buffer,
@@ -384,7 +397,7 @@ pub(super) mod tests {
                 }],
                 depth: None,
                 draws: &[left],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),
@@ -395,14 +408,14 @@ pub(super) mod tests {
                 passes: &passes,
                 signals: &[(&fence, 1)],
             };
-            let reader = Arc::new(());
+            let reader = Reader::default();
             let held = hold_encode_thread();
-            // SAFETY: `passes` and what they borrow live, unchanged, until after the wait.
-            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader)) }.unwrap();
-            assert_eq!(Arc::strong_count(&reader), 1 + handed_over, "live {live}");
+            // SAFETY: `passes` and what they borrow live, unchanged, until `reader` is gone.
+            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) }.unwrap();
+            assert_eq!(Arc::strong_count(&reader.0), 1 + handed_over, "live {live}");
             drop(held);
             assert!(metal.wait(&fence, 1, 5000), "live {live}");
-            assert_eq!(Arc::strong_count(&reader), 1, "live {live}");
+            assert_eq!(Arc::strong_count(&reader.0), 1, "live {live}");
             let mut pixels = [0; 8 * 8 * 4];
             metal.read_texture(&target, 0, 0, &mut pixels, 8 * 4, 0);
             for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -416,13 +429,11 @@ pub(super) mod tests {
         }
     }
 
-    /// What the loop refuses a pass for is still the caller's error, not a pass without draws.
+    /// What the loop refuses a pass for is still the caller's error, not a pass without draws. The
+    /// gates of its indirect draws may be on their way to the encode thread by then.
     #[test]
     fn a_pass_the_loop_refuses_stays_with_the_submitting_thread() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let _switched = Switched::to(&DRAWS, 2);
-        // The gates of an indirect draw would go there all the same, with a clone of the reader.
-        let _gates_stay = Switched::to(&DISPATCHES, 1);
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
         let (buf, at) = metal.host_buffer(256).unwrap();
@@ -432,9 +443,9 @@ pub(super) mod tests {
         (no_indices.call, no_indices.indirect) = (INDEXED, Some((&buf, at.cast_const())));
         let mut rectangles = triangle(&green, &buf);
         (rectangles.call, rectangles.topology) = (INDEXED, Topology::Rectangles);
-        for (draw, error) in [
-            (no_indices, "without an index buffer"),
-            (rectangles, "non-indexed draw"),
+        for (draw, gates, error) in [
+            (no_indices, 1, "without an index buffer"),
+            (rectangles, 0, "non-indexed draw"),
         ] {
             let passes = [Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -443,19 +454,26 @@ pub(super) mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             })];
             let work = PassSubmission {
                 waits: &[],
                 passes: &passes,
                 signals: &[],
             };
-            let reader = Arc::new(());
-            // SAFETY: nothing may read `passes` afterwards, as the count shows.
-            let refused = unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader)) };
-            assert_eq!(Arc::strong_count(&reader), 1);
-            let said = refused.unwrap_err().to_string();
-            assert!(said.contains(error), "{said}");
+            for (live, handed_over) in [(1, 0), (2, gates)] {
+                let _draws = Switched::to(&DRAWS, 2);
+                let _dispatches = Switched::to(&DISPATCHES, live);
+                let reader = Reader::default();
+                let held = hold_encode_thread();
+                // SAFETY: `passes` and what they borrow live, unchanged, until `reader` is gone.
+                let refused = unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) };
+                let read = Arc::strong_count(&reader.0) - 1;
+                assert_eq!(read, handed_over, "live {live}: {error}");
+                drop(held);
+                let said = refused.unwrap_err().to_string();
+                assert!(said.contains(error), "{said}");
+            }
         }
     }
 }

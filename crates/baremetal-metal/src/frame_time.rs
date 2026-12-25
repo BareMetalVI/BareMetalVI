@@ -349,6 +349,8 @@ metrics! {
     // `BAREMETAL_SLOT_RUNS`: the submit thread's time reading descriptor slots, with the switch on and off.
     SlotTime => ("slot_time", Ms),
     SlotRuns => ("slot_runs", Count),
+    // `BAREMETAL_SLOT_COPIES`: slots the title copied a view to, read before the submission.
+    SlotCopies => ("slot_copies", Count),
     SlotReads => ("slot_reads", Count),
     // Slots a table's scan still finished: image, typed and other views.
     SlotViews => ("slot_views", Count),
@@ -608,9 +610,10 @@ metrics! {
     EncBlit => ("enc_blit", Ms),
     EncGate => ("enc_gate", Ms),
     Gates => ("gates", Count),
-    // `BAREMETAL_CHECK_EARLY`: waves whose indirect records were checked beside the wave before. `verify`: records it
-    // compared, and those that changed in between.
+    // `BAREMETAL_CHECK_EARLY`: waves, and draw passes, whose indirect records were checked beside the wave before.
+    // `verify`: records it compared, and those that changed in between.
     CheckEarly => ("check_early", Count),
+    CheckEarlyPasses => ("check_early_passes", Count),
     CheckEarlyCompared => ("check_early_compared", Count),
     CheckEarlyDiffers => ("check_early_differs", Count),
     Commit => ("commit", Ms),
@@ -808,7 +811,7 @@ impl Metric {
                     | Self::OrderFences | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
-                    | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
+                    | Self::SlotTime | Self::SlotRuns | Self::SlotCopies | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
@@ -818,7 +821,7 @@ impl Metric {
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
-                    | Self::CheckEarly | Self::CheckEarlyCompared | Self::CheckEarlyDiffers
+                    | Self::CheckEarly | Self::CheckEarlyPasses | Self::CheckEarlyCompared | Self::CheckEarlyDiffers
                     | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
                     | Self::HeldArriveSaved | Self::HeldArriveLooks | Self::HeldArriveLists | Self::HeldArrive

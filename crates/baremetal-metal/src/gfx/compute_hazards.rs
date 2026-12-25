@@ -741,6 +741,17 @@ pub(super) struct PlannedPass<'d, 'r> {
     /// whose adjacent waves need no texture/typed-buffer cache flush, so `Mode::Narrow` can emit
     /// `MTLBarrierScope::Buffers` even when the pass also binds read-only textures.
     pub(super) buffer_only_synthetic: Vec<bool>,
+    /// The barriers behind the last dispatch that runs.
+    pub(super) trailing: BarrierBefore,
+}
+
+impl PlannedPass<'_, '_> {
+    /// Whether no buffer became an indirect argument since the last wave started.
+    pub(super) fn ends_final(&self) -> bool {
+        let last_wave = self.active.iter().rposition(|(_, before)| before.is_set());
+        let inside = self.active.iter().skip(last_wave.unwrap_or(0) + 1);
+        !inside.map(|(_, before)| before).chain([&self.trailing]).any(|b| b.makes_arguments())
+    }
 }
 
 pub(super) fn plan_pass<'d, 'r>(
@@ -1011,6 +1022,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     PlannedPass {
         active,
         buffer_only_synthetic,
+        trailing: carry,
     }
 }
 

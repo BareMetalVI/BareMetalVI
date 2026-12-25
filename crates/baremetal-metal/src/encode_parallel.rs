@@ -1146,7 +1146,7 @@ mod tests {
 
     #[test]
     fn parallel_render_encoder_matches_serial_pixels_across_300_draws() {
-        use crate::backend::{ComputeBackend, HeapAccess, Heaps};
+        use crate::backend::{BarrierBefore, ComputeBackend, HeapAccess, Heaps};
         use crate::gfx::RenderPipeline;
         use crate::metal::Metal;
         use crate::resources::{
@@ -1306,7 +1306,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &all_par,
-                barrier_before: false,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_par,
@@ -1344,7 +1344,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: first_half,
-                barrier_before: false,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1353,7 +1353,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: second_half,
-                barrier_before: false,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_ser,

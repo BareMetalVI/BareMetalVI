@@ -22,6 +22,7 @@ pub(super) enum Switch {
     ArgPlan,
     BarrierAfter,
     FastOrder,
+    FoldClears,
     DrawDistance,
     CrowdDensity,
     TrafficDensity,
@@ -56,11 +57,11 @@ pub(super) enum Switch {
     LightLayers,
     KeepTypedViews,
     EncodeDispatches,
-    FoldClears,
+    SlotCopies,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 44] = [
+    const ALL: [(Self, switches::Switch); 45] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -70,6 +71,7 @@ impl Switch {
         (Self::ArgPlan, switches::ARG_PLAN),
         (Self::BarrierAfter, switches::COMPUTE_BARRIER_AFTER),
         (Self::FastOrder, switches::FAST_ORDER),
+        (Self::FoldClears, switches::RENDER_FOLD_CLEARS),
         (Self::DrawDistance, switches::DRAW_DISTANCE),
         (Self::CrowdDensity, switches::CROWD_DENSITY),
         (Self::TrafficDensity, switches::TRAFFIC_DENSITY),
@@ -104,7 +106,7 @@ impl Switch {
         (Self::LightLayers, switches::LIGHT_LAYERS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
         (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
-        (Self::FoldClears, switches::RENDER_FOLD_CLEARS),
+        (Self::SlotCopies, switches::SLOT_COPIES),
     ];
 
     /// The switch whose full name is `name`.

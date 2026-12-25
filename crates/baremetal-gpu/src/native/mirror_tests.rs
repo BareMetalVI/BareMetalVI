@@ -62,7 +62,7 @@ enum CapturedPass {
     Render {
         color: Vec<(usize, Option<[u64; 4]>)>,
         depth: Option<usize>,
-        barrier_before: bool,
+        barrier_before: BarrierBefore,
         draws: Vec<CapturedDraw>,
     },
     Blit(Vec<CapturedBlit>),
