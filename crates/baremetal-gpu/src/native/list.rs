@@ -122,6 +122,12 @@ impl PendingTyped {
             .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
     }
 
+    /// Which of the 64 entries from `64 * word` on are pending.
+    #[cfg(target_os = "macos")]
+    pub(super) fn word(&self, word: usize) -> u64 {
+        self.typed.get(word).copied().unwrap_or(0)
+    }
+
     pub fn count(&self) -> usize {
         self.typed_count
     }

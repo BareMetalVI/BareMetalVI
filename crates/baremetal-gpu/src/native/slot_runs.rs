@@ -10,6 +10,7 @@
 //! `2` only if a shader reads a typed buffer there.
 use super::guest_check::GuestCheck;
 use super::guest_descriptors::is_typed_candidate_v;
+use super::light_views::Long;
 use super::quick_run::{TypedPromote, TypedReads};
 use super::*;
 use baremetal_backend::guest_descriptor::{GuestCompactEntry, NULL_VSHARP, VIEW_TAG, slot_check, vsharp_range};
@@ -279,6 +280,9 @@ impl<B: DescriptorBackend> Gathered<B> {
 struct Found {
     /// Slots that are no plain buffer and may have changed, in order.
     left: Vec<usize>,
+    /// Those of them stamped for the same view, and of the others why they are not light.
+    same: u64,
+    long: [u64; 4],
     /// Slots left to the GPU's translation whose stamp or note must go.
     stale: Vec<usize>,
     release: Vec<usize>,
@@ -371,6 +375,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                     if view && self.light && !same && self.cached(index, &record, typed & bit != 0, (stamps | notes | guest) & bit != 0) {
                         pure &= !bit;
                     } else {
+                        self.found.same += u64::from(same);
                         self.found.left.push(index);
                     }
                 }
@@ -459,7 +464,13 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// else is still kept of the entry.
     #[inline]
     fn cached(&mut self, index: usize, record: &[u8; 12], typed: bool, noted: bool) -> bool {
-        let Some(id) = self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.entries) else { return false };
+        let id = match self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.entries) {
+            Ok(id) => id,
+            Err(why) => {
+                self.found.long[why as usize] += 1;
+                return false;
+            }
+        };
         if noted { self.forget(index); }
         let view = self.views.view(id);
         let (entry, address, strides, title) = (view.entry, view.address, view.strides, view.title);
@@ -649,6 +660,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Metric::SlotRuns, runs),
             (Metric::SlotReads, wanted.list.iter().map(|w| u64::from(w.1.count_ones())).sum()),
             (Metric::SlotViews, found.left.len() as u64),
+            (Metric::SlotSame, found.same),
+            (Metric::SlotUncached, found.long[Long::Uncached as usize]),
+            (Metric::SlotMore, found.long[Long::More as usize]),
+            (Metric::SlotUntexelled, found.long[Long::Untexelled as usize]),
             (Metric::SlotStrided, found.strided),
             (Metric::TypedOnce, found.typed),
             (Metric::TypedLeft, found.typed_left),

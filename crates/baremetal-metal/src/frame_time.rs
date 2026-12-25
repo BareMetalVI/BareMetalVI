@@ -352,6 +352,13 @@ metrics! {
     SlotReads => ("slot_reads", Count),
     // Slots a table's scan still finished: image, typed and other views.
     SlotViews => ("slot_views", Count),
+    // Of those: stamped for the same view already; and of the views that could have gone `BAREMETAL_SLOT_VIEWS`' short way,
+    // those the mirror cache did not have, those with more than an entry (a span, a twin), and those whose texel buffer a
+    // command had yet to make.
+    SlotSame => ("slot_same", Count),
+    SlotUncached => ("slot_uncached", Count),
+    SlotMore => ("slot_more", Count),
+    SlotUntexelled => ("slot_untexelled", Count),
     // Buffer slots left to the GPU's translation.
     SlotStrided => ("slot_strided", Count),
     SlotRanges => ("slot_ranges", Count),
@@ -391,7 +398,7 @@ metrics! {
     TypedViewLost => ("typed_view_lost", Count),
     TypedViewPast => ("typed_view_past", Count),
     // Slots that a command of the submission reads as typed and that show no texels once it is ready to run, though their view
-    // could: asked of the entries themselves, so that it does not rest on what the counts above know.
+    // could: by what the slots are then, not by what the counts above were told.
     TypedPlain => ("typed_plain", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
@@ -797,6 +804,7 @@ impl Metric {
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
+                    | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost

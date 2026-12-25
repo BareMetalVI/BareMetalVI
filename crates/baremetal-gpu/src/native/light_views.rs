@@ -14,6 +14,18 @@ use std::ops::Range;
 #[derive(Clone, Copy)]
 pub(in crate::native) struct NotLight(());
 
+/// Why a view that is not stamped yet goes the long way.
+#[derive(Clone, Copy)]
+pub(super) enum Long {
+    /// The mirror cache has none.
+    Uncached,
+    /// It has more to an entry than a light one keeps.
+    More,
+    /// A shader reads it as a typed buffer, and the texel buffer is not made yet.
+    Untexelled,
+    Other,
+}
+
 /// The light entries of a heap and their views.
 #[derive(Default)]
 pub(in crate::native) struct LightViews {
@@ -155,17 +167,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (addr::fits(heap.count) && pin + 1 < baremetal_shader::emit::NULL_BUFFER_VIEW as usize).then_some(pin)
     }
 
-    /// The light view of `record` for a slot that shaders read as a typed buffer or not. `None`: the mirror cache has none
-    /// that is current, or it has more to an entry than a light one keeps.
+    /// The light view of `record` for a slot that shaders read as a typed buffer or not, if there is one.
     #[inline]
-    pub(super) fn light_view(&self, heap: &NativeHeap<B>, light: &mut LightViews, record: &[u8; 12], typed: bool, deps: Dependencies, entries: *mut [u64; 3]) -> Option<u32> {
-        let (number, _) = mirror_cache::MirrorCacheMap::<B::Descriptor>::direct_key(record)?;
+    pub(super) fn light_view(&self, heap: &NativeHeap<B>, light: &mut LightViews, record: &[u8; 12], typed: bool, deps: Dependencies, entries: *mut [u64; 3]) -> Result<u32, Long> {
+        let (number, _) = mirror_cache::MirrorCacheMap::<B::Descriptor>::direct_key(record).ok_or(Long::Other)?;
         let known = light.latest.get(number).copied();
         if let Some(id) = known
             && let Some(Some(view)) = light.views.get(id as usize)
             && view.checked == deps && view.record == *record
         {
-            return (typed || !view.typed).then_some(id);
+            return (typed || !view.typed).then_some(id).ok_or(Long::Other);
         }
         self.check_light_view(heap, light, (number, known), record, typed, deps, entries)
     }
@@ -174,24 +185,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn check_light_view(
         &self, heap: &NativeHeap<B>, light: &mut LightViews, (number, known): (usize, Option<u32>), record: &[u8; 12],
         typed: bool, deps: Dependencies, entries: *mut [u64; 3],
-    ) -> Option<u32> {
+    ) -> Result<u32, Long> {
         let cache = self.mirror_cache.borrow();
-        let c = cache.get(record).filter(|c| c.kind == heap.kind && !c.has_aux && self.cached_entry_current(c, deps.memory, deps.resources))?;
+        let c = cache.get(record).filter(|c| c.kind == heap.kind).ok_or(Long::Uncached)?;
+        if c.has_aux { return Err(Long::More); }
+        if !self.cached_entry_current(c, deps.memory, deps.resources) { return Err(Long::Other); }
         let (entry, typed) = match c.typed.get() {
             Some((entry, _)) if typed => (entry, true),
             _ if c.pending == (false, false) => (&c.entry, false),
-            _ => return None,
+            None if typed => return Err(Long::Untexelled),
+            _ => return Err(Long::Other),
         };
         if let Some(id) = known
             && let Some(Some(view)) = light.views.get_mut(id as usize)
             && Rc::ptr_eq(&view.stamp, &c.stamp) && view.typed == typed
         {
             view.checked = deps;
-            return known;
+            return Ok(id);
         }
-        if c.image.is_some() && !self.backend.is_whole_texture(entry) { return None; }
+        if c.image.is_some() && !self.backend.is_whole_texture(entry) { return Err(Long::Other); }
         let id = light.free.last().copied().unwrap_or(light.views.len() as u32);
-        let pin = Self::pin(heap, id)?;
+        let pin = Self::pin(heap, id).ok_or(Long::Other)?;
         if light.free.pop().is_none() { light.views.push(None); }
         self.backend.write_descriptor(&heap.heap, pin, entry);
         light.views[id as usize] = Some(LightView {
@@ -203,7 +217,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if number >= light.latest.len() { light.latest.resize((number + 1).next_power_of_two(), u32::MAX); }
         light.latest[number] = id;
         if let Some(key) = c.image { light.images.entry(key).or_default().push(id); }
-        Some(id)
+        Ok(id)
     }
 
     /// Leaves none of the entries `slots` light or pure: called before the code that goes by stamps looks at them.
