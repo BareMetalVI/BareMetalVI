@@ -486,6 +486,28 @@ pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(
     None
 }
 
+/// A compute program's second form, and what `BAREMETAL_SHADER_OPT_B_PICK` knows it by.
+pub(super) struct SecondForm<B: GraphicsBackend> {
+    pub(super) pso: Rc<ComputePso<B>>,
+    /// The first 8 digits of the program's hash.
+    pub(super) program: u32,
+    /// Its place among all programs with a second form, sorted by `program`.
+    pub(super) place: usize,
+}
+
+/// The programs with a second form by their place, for the log. `None` where nothing picks among them.
+pub fn second_forms_by_place() -> Option<String> {
+    if !baremetal_core::switches::SHADER_OPT_B_PICK.is_set() {
+        return None;
+    }
+    super::glue::with_title(|t| {
+        let forms = t.host.second_forms.borrow();
+        let mut places: Vec<_> = forms.values().map(|s| (s.place, s.program)).collect();
+        places.sort_unstable();
+        places.iter().map(|(place, program)| format!("{place}:{program:08x}")).collect::<Vec<_>>().join(" ")
+    })
+}
+
 /// Whether a dispatch set up for `first` can run `second`: only their code differs.
 pub(super) fn binds_alike(first: &HostShader, second: &HostShader) -> bool {
     threads_of(&first.dxil) == threads_of(&second.dxil)
@@ -850,8 +872,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].0, &pair[i].1)));
             if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(second))) = (first, second) {
                 self.host.backend.share_pipeline(&second.pso, &pair[1].0);
-                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second.clone());
+                let hash = pair[0].0.trim_start_matches("compute ").get(..8);
+                let program = hash.and_then(|hash| u32::from_str_radix(hash, 16).ok()).unwrap_or(0);
+                let second = SecondForm { pso: second.clone(), program, place: 0 };
+                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second);
             }
+        }
+        let mut forms = self.host.second_forms.borrow_mut();
+        let mut forms: Vec<_> = forms.values_mut().collect();
+        forms.sort_unstable_by_key(|second| second.program);
+        for (place, second) in forms.into_iter().enumerate() {
+            second.place = place;
         }
     }
 

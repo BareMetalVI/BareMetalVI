@@ -104,7 +104,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_WATCH_HANDLE` | int | unset | value | diagnostic | Hex handle (0x optional) whose waits and releases are logged with the caller chain; 0 or junk is none (needs `BAREMETAL_TRACE_HANDLES`) |
 | `BAREMETAL_XMA_DUMP` | string | unset | value | diagnostic | Directory where the context words and input buffer of the first 32 enabled XMA voices are saved |
 
-## GPU host (`baremetal-gpu`) (228)
+## GPU host (`baremetal-gpu`) (229)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -241,6 +241,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SAMPLER_REDUCTION` | bool | off | only 1 | experimental | 1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge) |
 | `BAREMETAL_SAMPLE_MASK` | bool | off | number | experimental | Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15) |
 | [`BAREMETAL_SHADER_OPT_B`](#baremetal_shader_opt_b) | int | unset | value | diagnostic | Compute programs in a second form, with these BAREMETAL_SHADER_OPT bits too; the A/B schedule switches it live (#745) |
+| [`BAREMETAL_SHADER_OPT_B_PICK`](#baremetal_shader_opt_b_pick) | list | unset | value | diagnostic | Which programs run their second form, one entry per A/B phase: by place, program or all (#745) (needs `BAREMETAL_SHADER_OPT_B`) |
 | `BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES` | bool | off | number | experimental | Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15) |
 | `BAREMETAL_SHADER_SHADOW_OCCLUSION` | bool | off | number | experimental | Uses a synthetic occluder for shadow rays when the BVH builder is off (#54; review by 2026-12-15) |
 | `BAREMETAL_SCAN_TARGETS` | bool | off | set, not empty, not 0 | experimental | The texture scanner also reads render targets, as it did before |
@@ -488,6 +489,7 @@ their scale: in a schedule `1` is that scale and `0` the title's own. People and
 vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 `BAREMETAL_SHADER_OPT_B` must be set at launch, to the bits of the second form: `1` is that form.
+`BAREMETAL_SHADER_OPT_B_PICK` gives each phase in turn the programs that run it.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
 `BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the
@@ -922,6 +924,9 @@ first form's.
 `BAREMETAL_AB_SCHEDULE='SHADER_OPT_B=1;3s'` changes between the second form (`1`) and the launch form (`0`) inside a run.
 Two runs with the same settings differ by up to 0.7 ms of GPU time a frame, so a pair of runs cannot show less.
 
+`BAREMETAL_SHADER_OPT_B_PICK` finds the one program whose second form does something wrong: see
+[its page](BAREMETAL_SHADER_OPT_B_PICK.md).
+
 - `second_form` on the `frame time:` line counts the dispatches that ran a second form. It is 0 in the phases without.
 - The log line `compute programs in two forms` says how many programs have one before the title starts.
 - `BAREMETAL_PASS_TIMING=1` with `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` lists the second form under the program's name and
@@ -938,6 +943,41 @@ runs take them from the pipeline archive. A second form takes about 0.4 MB of me
 
 Added for #745. Tests: `shader_tests::the_second_form_of_a_program_is_found_by_its_first`,
 `mirror_tests::a_dispatch_runs_the_second_form_of_its_program`.
+
+### BAREMETAL_SHADER_OPT_B_PICK
+
+Which programs run the second form of [`BAREMETAL_SHADER_OPT_B`](BAREMETAL_SHADER_OPT_B.md), to find in one run the program
+whose second form breaks the picture (#745).
+
+## Default
+
+Unset: all of them.
+
+## Values
+
+A list with commas, one entry for each phase of `BAREMETAL_AB_SCHEDULE` in turn, from the start again after the last. It counts
+only in phases with `SHADER_OPT_B=1`. A program's place is its rank, from 0, among the hashes of all programs with a second form.
+
+| Entry | Programs that run their second form |
+|---|---|
+| `0` | all |
+| `1` to `10` | those whose place has bit 0 to bit 9 set |
+| `11` to `20` | those whose place has bit 0 to bit 9 clear |
+| `cbf9b65f` | the program whose hash starts so |
+| `-cbf9b65f` | all others |
+
+## What it does
+
+The fault shows in the phases that take the culprit. Entries `1,11,2,12,3,13,...` spell its place: the fault in `3` and not
+in `13` says bit 2 is set. The fault in both, or in neither, means more than one program.
+
+- The log line `second forms by place` lists `place:program` before the title starts.
+- Each `ab phase` line ends in the entry that runs, and `second_form` on the `frame time:` line counts the dispatches.
+
+## Origin
+
+Added for #745. Tests: `ab::tests::a_pick_takes_programs_by_place_or_by_name`,
+`shader_tests::the_second_form_of_a_program_is_found_by_its_first`.
 
 ### BAREMETAL_TEXBUF_WINDOW
 

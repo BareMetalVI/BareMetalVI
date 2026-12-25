@@ -230,7 +230,8 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     assert!(!checked("compute c second", shaders::SECOND_UNCHECKED));
 
     let Some(mut t) = title() else { return };
-    let made = ["compute a", "compute b", "compute b second", "compute c", "compute c second"].map(str::to_owned);
+    let [a, b, c] = ["compute aaaaaaaa", "compute cccccccc", "compute bbbbbbbb"].map(str::to_owned);
+    let made = [a, b.clone(), b + shaders::SECOND, c.clone(), c + shaders::SECOND];
     let made: Vec<_> = made.into_iter().zip([with("tests/fixtures/tex_fill.dxil"), first, second, typed.clone(), typed]).collect();
     let [a, b, b2, c, c2] = [0, 1, 2, 3, 4].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
         Pipe::Compute(pso) => pso,
@@ -238,9 +239,11 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     });
     t.pair_second_forms(&made);
     let pairs = t.host.second_forms.borrow();
-    for (first, second) in [(&b, &b2), (&c, &c2)] {
+    for (first, second, known_by) in [(&b, &b2, (0xcccc_cccc, 1)), (&c, &c2, (0xbbbb_bbbb, 0))] {
         assert!(!Rc::ptr_eq(first, second));
-        assert!(pairs.get(&(Rc::as_ptr(first) as usize)).is_some_and(|pso| Rc::ptr_eq(pso, second)));
+        let form = &pairs[&(Rc::as_ptr(first) as usize)];
+        assert!(Rc::ptr_eq(&form.pso, second));
+        assert_eq!((form.program, form.place), known_by);
     }
     assert!(!pairs.contains_key(&(Rc::as_ptr(&a) as usize)) && pairs.len() == 2);
 }

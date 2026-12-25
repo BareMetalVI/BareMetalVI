@@ -25,6 +25,9 @@ first form's.
 `BAREMETAL_AB_SCHEDULE='SHADER_OPT_B=1;3s'` changes between the second form (`1`) and the launch form (`0`) inside a run.
 Two runs with the same settings differ by up to 0.7 ms of GPU time a frame, so a pair of runs cannot show less.
 
+`BAREMETAL_SHADER_OPT_B_PICK` finds the one program whose second form does something wrong: see
+[its page](BAREMETAL_SHADER_OPT_B_PICK.md).
+
 - `second_form` on the `frame time:` line counts the dispatches that ran a second form. It is 0 in the phases without.
 - The log line `compute programs in two forms` says how many programs have one before the title starts.
 - `BAREMETAL_PASS_TIMING=1` with `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` lists the second form under the program's name and
