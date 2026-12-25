@@ -354,7 +354,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     /// The second form of a compute program (`BAREMETAL_SHADER_OPT_B`), by the address of its first;
     /// the library keeps both.
-    pub(super) second_forms: RefCell<CacheMap<usize, Rc<ComputePso<B>>>>,
+    pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -7908,6 +7908,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
         #[cfg(not(target_os = "macos"))]
         let second_on = false;
+        #[cfg(target_os = "macos")]
+        let pick = super::ab::pick();
         let mut in_second = 0;
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
@@ -7960,6 +7962,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     // Both forms bind what the first does.
                     let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
+                    #[cfg(target_os = "macos")]
+                    let second = second.filter(|s| pick.takes(s.program, s.place));
+                    let second = second.map(|s| &s.pso);
                     in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
                         pipeline: &second.unwrap_or(pso).pso,

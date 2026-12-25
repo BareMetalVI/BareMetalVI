@@ -412,6 +412,8 @@ super::switches! {
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
     SHADER_OPT_B: Int = "unset", Gpu, Diagnostic, Value,
         "Compute programs in a second form, with these BAREMETAL_SHADER_OPT bits too; the A/B schedule switches it live (#745)";
+    SHADER_OPT_B_PICK: List = "unset", Gpu, Diagnostic, Value,
+        "Which programs run their second form, one entry per A/B phase: by place, program or all (#745)", requires SHADER_OPT_B;
     SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,
         "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
     SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,
