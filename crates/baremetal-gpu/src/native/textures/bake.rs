@@ -3159,28 +3159,35 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
-            match cmd {
-                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
-                    self.visit_draw(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
-                        *indirect,
-                    );
-                }
-                Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
-                    let Some(b) = &pso.binding else { continue };
-                    self.visit_dispatch(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
-                        *indirect,
-                    );
-                }
-                _ => {}
+            self.visit_cmd(title, cmd);
+        }
+    }
+
+    /// Looks at one command. Returns its program if it is a draw or dispatch with a view heap.
+    fn visit_cmd<'a>(&mut self, title: &Title<B>, cmd: &'a Cmd<B>) -> Option<&'a Binding> {
+        match cmd {
+            Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
+                self.visit_draw(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
+                    *indirect,
+                );
+                Some(b)
             }
+            Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
+                let b = pso.binding.as_ref()?;
+                self.visit_dispatch(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
+                    *indirect,
+                );
+                Some(b)
+            }
+            _ => None,
         }
     }
 
