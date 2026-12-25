@@ -57,11 +57,20 @@ impl Module {
 
     /// The buffer views `written` makes, `None` for one of a root parameter. `None` where the converter
     /// checks nothing (no typed buffer is written), or more than reads through raw and structured views.
-    fn checked_views(&self, written: &[u32], entries: &Map<V, (u8, u32)>) -> Option<HashMap<V, Option<View>>> {
+    fn checked_views(
+        &self,
+        written: &[u32],
+        entries: &Map<V, (u8, u32)>,
+    ) -> Option<HashMap<V, Option<View>>> {
         let (mut views, mut typed_write) = (HashMap::new(), false);
         for &i in written {
-            let Some(("annotateHandle", _, &[handle, V::Const(props)])) = self.dx_op(V::Inst(i)) else { continue };
-            let Const::Aggregate(props) = &self.consts[props as usize].1 else { return None };
+            let Some(("annotateHandle", _, &[handle, V::Const(props)])) = self.dx_op(V::Inst(i))
+            else {
+                continue;
+            };
+            let Const::Aggregate(props) = &self.consts[props as usize].1 else {
+                return None;
+            };
             let [kind, stride] = [props[0], props[1]].map(|k| self.int_value(V::Const(k)));
             let (kind, stride) = (kind? as u32, stride? as u32);
             let heap = match self.dx_op(handle)? {
@@ -81,7 +90,11 @@ impl Module {
                             Some(&Op::Select(_, _, index)) => entries.get(&index).copied(),
                             _ => None,
                         };
-                        View { kind, stride, entry }
+                        View {
+                            kind,
+                            stride,
+                            entry,
+                        }
                     });
                     views.insert(V::Inst(i), view);
                 }
@@ -95,37 +108,63 @@ impl Module {
     /// indices of what lies at a fixed place in a table. `None` for a program this has nothing to do in.
     pub(crate) fn own_checks(&mut self, entries: &Map<V, (u8, u32)>) -> Option<Vec<FixedReads>> {
         let plan = self.plan();
-        let written: Vec<u32> = plan.layout.iter().flat_map(|&b| &self.blocks[b].body).copied()
-            .filter(|&i| plan.live[i as usize]).collect();
+        let written: Vec<u32> = plan
+            .layout
+            .iter()
+            .flat_map(|&b| &self.blocks[b].body)
+            .copied()
+            .filter(|&i| plan.live[i as usize])
+            .collect();
         let views = self.checked_views(&written, entries)?;
         let fixed = self.fixed_words();
         let word = |v: V| match v {
             V::Inst(j) => fixed[j as usize],
             _ => self.int_value(v).map(|x| x as u32),
         };
-        let mut need: std::collections::BTreeMap<(u8, u32), u32> = std::collections::BTreeMap::new();
+        let mut need: std::collections::BTreeMap<(u8, u32), u32> =
+            std::collections::BTreeMap::new();
         let mut checked: HashMap<u32, (V, View)> = HashMap::new();
         for &i in &written {
-            let Some((name, 139, args)) = self.dx_op(V::Inst(i)) else { continue };
-            let &[handle, at, element, mask, _] = args else { return None };
-            let Some(view) = *views.get(&handle)? else { continue };
-            if name != "rawBufferLoad.f32" || view.stride % 4 != 0 { return None; }
+            let Some((name, 139, args)) = self.dx_op(V::Inst(i)) else {
+                continue;
+            };
+            let &[handle, at, element, mask, _] = args else {
+                return None;
+            };
+            let Some(view) = *views.get(&handle)? else {
+                continue;
+            };
+            if name != "rawBufferLoad.f32" || view.stride % 4 != 0 {
+                return None;
+            }
             let first = match view.kind {
                 11 => word(at).map(|at| at / 4),
-                _ => word(at).zip(word(element)).map(|(at, e)| at.wrapping_mul(view.stride / 4).wrapping_add(e / 4)),
+                _ => word(at)
+                    .zip(word(element))
+                    .map(|(at, e)| at.wrapping_mul(view.stride / 4).wrapping_add(e / 4)),
             };
             let dwords = (self.int_value(mask)? & 15).count_ones();
             match (first, view.entry) {
-                (Some(first), Some(entry)) if first < NULL_VIEW / 4 && 4 * (first + dwords) <= NULL_VIEW => {
+                (Some(first), Some(entry))
+                    if first < NULL_VIEW / 4 && 4 * (first + dwords) <= NULL_VIEW =>
+                {
                     let need = need.entry(entry).or_default();
                     *need = (*need).max(4 * first + 4);
                 }
-                _ => { checked.insert(i, (handle, view)); }
+                _ => {
+                    checked.insert(i, (handle, view));
+                }
             }
         }
-        if need.is_empty() && checked.is_empty() { return None; }
+        if need.is_empty() && checked.is_empty() {
+            return None;
+        }
         self.check_reads(&plan.layout, &checked);
-        Some(need.into_iter().map(|((slot, entry), bytes)| FixedReads { slot, entry, bytes }).collect())
+        Some(
+            need.into_iter()
+                .map(|((slot, entry), bytes)| FixedReads { slot, entry, bytes })
+                .collect(),
+        )
     }
 
     /// Lets each read of `checked` (with its view) read its view's first dword where its own lies past
@@ -147,31 +186,41 @@ impl Module {
                             self.bin(b, Bin::LShr, args[2], two)
                         } else {
                             let stride = self.i32(view.stride / 4);
-                            let (row, element) = (self.bin(b, Bin::Mul, args[2], stride), self.bin(b, Bin::LShr, args[3], two));
+                            let (row, element) = (
+                                self.bin(b, Bin::Mul, args[2], stride),
+                                self.bin(b, Bin::LShr, args[3], two),
+                            );
                             self.bin(b, Bin::Add, row, element)
                         };
                         let lies = self.cmp(b, pred::IULT, first, dwords);
                         let first = self.select(b, lies, first, zero);
-                        (args[1], args[2], args[3]) = (memory, self.bin(b, Bin::Shl, first, two), self.undef(i32t));
+                        (args[1], args[2], args[3]) =
+                            (memory, self.bin(b, Bin::Shl, first, two), self.undef(i32t));
                         self.insts[i as usize].op = Op::Call(load, args);
                         inside.insert(V::Inst(i), lies);
                     }
                     Op::Extract(read, 0..=3) if inside.contains_key(&read) => {
-                        let (x, none) = (self.push(b, ty, op), if ty == i32t { zero } else { self.f32(0) });
+                        let (x, none) = (
+                            self.push(b, ty, op),
+                            if ty == i32t { zero } else { self.f32(0) },
+                        );
                         self.insts[i as usize].op = Op::Select(inside[&read], x, none);
                     }
                     _ => {}
                 }
                 self.blocks[b].body.push(i);
                 if viewed.contains(&V::Inst(i)) {
-                    let Op::Call(annotate, mut args) = self.insts[i as usize].op.clone() else { unreachable!() };
+                    let Op::Call(annotate, mut args) = self.insts[i as usize].op.clone() else {
+                        unreachable!()
+                    };
                     let (props, eleven) = (self.type_of(args[2]), self.i32(11));
                     args[2] = self.aggregate(props, &[eleven, zero]);
                     let memory = self.call(b, V::Func(annotate), args);
                     let dims = self.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let get = self.func_ty(dims, vec![i32t, ty, i32t]);
                     self.ptr(get);
-                    let get = self.function("dx.op.getDimensions", get, Some(Attr::ReadOnly), false);
+                    let get =
+                        self.function("dx.op.getDimensions", get, Some(Attr::ReadOnly), false);
                     let code = self.i32(72);
                     let size = self.call(b, get, vec![code, memory, zero]);
                     let bytes = self.extract(b, size, 0);
@@ -200,7 +249,14 @@ mod tests {
         let (b, i32t, void) = (s.entry, s.t.i32, s.t.void);
         let [zero, two, four, five] = [0, 2, 4, 5].map(|k| s.m.i32(k));
         let undef = s.m.undef(i32t);
-        let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let lane = s.op(
+            b,
+            "flattenedThreadIdInGroup.i32",
+            Attr::ReadNone,
+            i32t,
+            96,
+            &[],
+        );
         let view = |s: &mut Shader, entry: u32, props| {
             let (table, k) = (s.m.i32(32 * FIRST), s.m.i32(32 * entry));
             let at = s.m.bin(b, Bin::Add, table, k);
@@ -224,7 +280,14 @@ mod tests {
                 };
                 let mask = s.m.i8((1 << dwords) - 1);
                 let ret = s.t.res_ret;
-                let read = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, at, element, mask, four]);
+                let read = s.op(
+                    b,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    ret,
+                    139,
+                    &[h, at, element, mask, four],
+                );
                 for k in 0..dwords {
                     let x = s.m.extract(b, read, k);
                     let x = s.m.cast(b, Cast::Bitcast, x, i32t);
@@ -234,7 +297,14 @@ mod tests {
         }
         let h = view(&mut s, 4, (output | 0x1000, 0));
         let (at, mask) = (s.m.bin(b, Bin::Shl, lane, two), s.m.i8(1));
-        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, sum, undef, undef, undef, mask, four]);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, at, undef, sum, undef, undef, undef, mask, four],
+        );
         s.m.terminate(b, Term::Ret);
         s
     }
@@ -247,14 +317,28 @@ mod tests {
         let mut today = s.m.test_program();
         let need = s.m.own_checks(&s.table_views).unwrap();
         // Dword 9 of the raw view and dword 4 * 3 + 1 of the structured one are the last read first.
-        let want = [(0, 40), (1, 56)].map(|(entry, bytes)| FixedReads { slot: SLOT, entry, bytes });
+        let want = [(0, 40), (1, 56)].map(|(entry, bytes)| FixedReads {
+            slot: SLOT,
+            entry,
+            bytes,
+        });
         assert_eq!(need, want);
         let mut own = s.m.test_program();
-        let input: Vec<u32> = (0..1000u32).map(|x| x.wrapping_mul(0x9E37_79B9) | 1).collect();
+        let input: Vec<u32> = (0..1000u32)
+            .map(|x| x.wrapping_mul(0x9E37_79B9) | 1)
+            .collect();
         let (mut differ, zeros) = (0, 5000);
         for bytes in (0..=80).step_by(4).chain([252, 256, 260, 780, 784, 1000]) {
-            for [raw, structured] in [[(40, 40), (90, 56)], [(41, 43), (95, 800)], [(zeros, 0); 2]] {
-                let views = vec![(700, 4), (710, 4), raw, structured, (150, bytes), (460, bytes)];
+            for [raw, structured] in [[(40, 40), (90, 56)], [(41, 43), (95, 800)], [(zeros, 0); 2]]
+            {
+                let views = vec![
+                    (700, 4),
+                    (710, 4),
+                    raw,
+                    structured,
+                    (150, bytes),
+                    (460, bytes),
+                ];
                 (today.views, today.checked, own.views) = (views.clone(), true, views);
                 let [want, got] = [&today, &own].map(|p| p.run(THREADS, &input, false).output);
                 assert_eq!(want, got, "{bytes} bytes");
