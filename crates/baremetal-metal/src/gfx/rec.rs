@@ -925,6 +925,45 @@ mod tests {
         fills_land_in_order(Mode::Thread);
     }
 
+    /// What leaves a heap's residency set stays in it until the encode thread has caught up, however long that takes, and
+    /// a stop can go ahead meanwhile (#357).
+    #[test]
+    fn a_residency_set_waits_for_the_encode_thread_and_lets_a_stop_through() {
+        use super::super::*;
+        const BEHIND: Duration = Duration::from_millis(1500);
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+        let Some(set) = &heap.set else { return };
+        let texture = m
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+            .unwrap();
+        m.write_texture(&heap, 0, &texture, 0.0);
+        heap.commit_set(&m);
+        m.clear_entry(&heap, 0);
+        assert_eq!(set.allocationCount(), 2);
+        *PENDING.0.lock().unwrap() += 1;
+        let started = std::time::Instant::now();
+        let stop = std::thread::spawn(|| {
+            std::thread::sleep(BEHIND);
+            // Other tests hold the gate too, but not for long.
+            let through = (0..1000).any(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                RESIDENCY.0.try_write().is_ok()
+            });
+            *PENDING.0.lock().unwrap() -= 1;
+            PENDING.1.notify_all();
+            through
+        });
+        heap.commit_set_eager(&m);
+        assert!(
+            started.elapsed() >= BEHIND,
+            "it gave up after {:?}",
+            started.elapsed()
+        );
+        assert!(stop.join().unwrap(), "the wait keeps the gate from a stop");
+        assert_eq!(set.allocationCount(), 1);
+    }
+
     #[test]
     fn calls_that_are_never_made_let_go_of_what_they_hold() {
         let held = std::rc::Rc::new(());

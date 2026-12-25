@@ -245,6 +245,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.images.borrow(settled).of.get(&index).copied()
     }
 
+    /// [`NativeHeap::listed`] over all heaps.
+    pub(in crate::native) fn listed(&self) -> u64 {
+        self.heaps.borrow().iter().map(|h| h.listed() as u64).sum()
+    }
+
     fn settle_entry(&self, heap: &NativeHeap<B>, light: &mut LightViews, index: usize) {
         let Some(id) = light.end(index) else { return };
         let (view, pin) = (light.view(id), Self::pin(heap, id).expect("made with one"));
