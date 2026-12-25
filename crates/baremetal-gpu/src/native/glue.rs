@@ -5896,9 +5896,8 @@ fn with_compute_dispatch(
     how: How,
     kind: ComputeDispatch,
     translate: impl Fn(ComputeDispatch, &crate::pipeline::Shader),
-    record: impl FnOnce(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
+    record: impl Fn(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
 ) {
-    let mut record = Some(record);
     let rounds = std::cell::Cell::new(0);
     while let Some(Some(cold)) = with_list(this, |t, l| {
         if skip_builder_dispatches(l.pipeline, count) {
@@ -5953,7 +5952,18 @@ fn with_compute_dispatch(
         if let Pipe::Refused(reason) = &pso {
             pipeline_trace::record(Work::Compute, Skip::from_reason(reason), count);
         }
-        record.take().unwrap()(t, l, pso, lookup_started);
+        let pso = match pso {
+            Pipe::Compute(pso) => {
+                let (other, pso) = t.walks(pso);
+                if let Some(other) = other {
+                    record(t, l, Pipe::Compute(other), lookup_started);
+                    l.list.barrier();
+                }
+                Pipe::Compute(pso)
+            }
+            refused => refused,
+        };
+        record(t, l, pso, lookup_started);
         None
     }) {
         match cold {

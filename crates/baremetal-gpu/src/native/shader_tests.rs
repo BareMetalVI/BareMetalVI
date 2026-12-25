@@ -248,6 +248,32 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     assert!(!pairs.contains_key(&(Rc::as_ptr(&a) as usize)) && pairs.len() == 2);
 }
 
+/// `BAREMETAL_AB_SCHEDULE` with `RAY_QUERIES`: the title's own walk of a ray program is found by its
+/// form with ray queries, and is no second form that may take its place at any time.
+#[test]
+fn the_own_walk_of_a_ray_program_is_found_by_its_queries() {
+    let Some(mut t) = title() else { return };
+    let end = [0xBF81_0000]; // s_endpgm
+    let own = shaders::translate(&crate::pipeline::test_compute_container(&end, &[], 7)).unwrap();
+    let mut queries = own.clone();
+    queries.root_srvs.push(baremetal_shader::emit::queries::SLOT_STRUCTURE);
+    let mut made = [("compute a".to_owned(), queries), ("compute a second".to_owned(), own)];
+    let [queries, own] = [0, 1].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
+        Pipe::Compute(pso) => pso,
+        _ => panic!("{:?}", t.shaders),
+    });
+    t.pair_second_forms(&made);
+    assert!(t.own_walk(&queries).is_some_and(|(pso, both)| Rc::ptr_eq(&pso, &own) && !both));
+    assert!(t.own_walk(&own).is_none() && t.host.second_forms.borrow().is_empty());
+    let (other, last) = t.walks(queries.clone());
+    assert!(other.is_none() && Rc::ptr_eq(&last, &queries), "with no schedule the queries stay");
+    // Where both are counted, the other one goes first.
+    made[1].0 = "compute a same rays second".to_owned();
+    t.pair_second_forms(&made);
+    let (other, last) = t.walks(queries.clone());
+    assert!(other.is_some_and(|pso| Rc::ptr_eq(&pso, &own)) && Rc::ptr_eq(&last, &queries));
+}
+
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing
 /// fails.
 #[test]
