@@ -486,10 +486,12 @@ impl Module {
                 }
                 Some(Op::Bin(Bin::Xor, ..)) => work.extend(self.masked(v, Bin::Xor).map(|x| x.0)),
                 // Not a size, a cosine, an exponential, a fraction or a logarithm.
-                Some(Op::Call(f, args)) if self.funcs[*f as usize].attr == Some(Attr::ReadNone) => {
-                    if !matches!(self.dx_op(v), Some(("unary.f32", 6 | 12 | 21..=23, _))) && real(v) {
-                        work.extend(&args[1..]);
-                    }
+                Some(Op::Call(f, args))
+                    if self.funcs[*f as usize].attr == Some(Attr::ReadNone)
+                        && !matches!(self.dx_op(v), Some(("unary.f32", 6 | 12 | 21..=23, _)))
+                        && real(v) =>
+                {
+                    work.extend(&args[1..]);
                 }
                 _ => {}
             }

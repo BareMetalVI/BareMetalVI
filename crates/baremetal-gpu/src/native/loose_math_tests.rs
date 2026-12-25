@@ -82,9 +82,9 @@ fn may(bits: u32, row: usize, [a, b, c]: [u32; 3], want: u32, got: u32) -> bool 
         }
         3 if bits & MATH != 0 => zero(a) || zeros || near(value(want).abs()),
         4..=8 if bits & MINMAX != 0 => zeros,
-        // A zero for a factor's NaN. In row 11 both factors are what the converter calls numbers, so
-        // Metal's compiler would drop a test for a NaN: that product stays as it was.
-        9 | 10 if bits & TESTED_MUL != 0 => zeros || nan(want) && zero(got),
+        // A zero for a factor's NaN. (In row 11 the loose maximum makes both factors what the converter
+        // calls numbers. Metal's compiler would drop a test there, so that product stays as it was.)
+        9..=11 if bits & TESTED_MUL != 0 => zeros || nan(want) && zero(got),
         // A zero times an infinity from memory gives a NaN; beside the inverse root of zero, which
         // the program makes itself, the test stays.
         9 if bits & LEGACY_MUL != 0 => zeros || zero(a) || zero(b),
