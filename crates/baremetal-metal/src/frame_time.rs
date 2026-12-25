@@ -220,6 +220,8 @@ metrics! {
     GuestSlots => ("guest_slots", Count),
     GuestFallback => ("guest_fallback", Count),
     GuestLateFallback => ("guest_late_fallback", Count),
+    // Entries the CPU wrote while a job the GPU had yet to run held an older view of them.
+    GuestRecalled => ("guest_recalled", Count),
     GuestRejectRange => ("guest_reject_range", Count),
     GuestRejectNoPair => ("guest_reject_no_pair", Count),
     GuestRejectMixed => ("guest_reject_mixed", Count),
@@ -482,7 +484,7 @@ impl Metric {
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
-                    | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
+                    | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo
                     | Self::SlotLate | Self::SlotDiffers

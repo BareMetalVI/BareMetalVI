@@ -938,7 +938,9 @@ mod tests {
         fn run_job(&self) -> bool {
             let backend = &self.host.backend;
             let Some(job) = backend.jobs.borrow_mut().as_mut().and_then(VecDeque::pop_front) else { return false };
-            for entry in job { backend.write_descriptor(&self.heap.heap, entry.index as usize, &entry_of(entry.v)); }
+            let (entries, _) = backend.direct_pool_slots_ptr(&self.heap.heap).unwrap();
+            // SAFETY: only this thread uses the heap, and a job names entries of it.
+            for entry in job { unsafe { entries.add(entry.index as usize).write(entry_of(entry.v)) }; }
             backend.ran.set(backend.ran.get() + 1);
             true
         }
@@ -1193,36 +1195,52 @@ mod tests {
         }
     }
 
-    /// The GPU runs its jobs at any later time. Once none is left, each slot shows the view that the last table had there.
+    /// The GPU runs its jobs at any later time. Once none is left, each slot shows what a host shows that has none.
     #[test]
     fn a_late_gpu_job_does_not_bring_an_old_view_back() {
-        for seed in 1..=60 {
+        for seed in 1..=120 {
             let mut random = random(seed);
-            let mut world = World::new(["2", "verify"][seed as usize % 2]);
-            world.host.backend.jobs.replace(Some(VecDeque::new()));
-            let mut read = [[0; 3]; 200];
+            // With the switch a buffer does not even count on a job leaving alone what the CPU wrote since.
+            let all = seed % 2 == 0;
+            let switch = if all { ["off", "1", "2", "verify"][seed as usize / 2 % 4] } else { ["1", "2", "verify"][seed as usize / 2 % 3] };
+            let mut worlds = ["off", switch].map(World::new);
+            for (key, world) in TEXTURES.into_iter().flat_map(|key| worlds.iter().map(move |w| (key, w))) { world.host.register_texture(key, &Rc::new(key)); }
+            worlds[1].host.backend.jobs.replace(Some(VecDeque::new()));
+            worlds[1].host.backend.recalls.set(all);
+            let mut empty = [false; 200];
             for step in 0..50 {
                 for _ in 0..random(24) {
+                    let (index, kind, few) = (random(200) as usize, random(if all { 9 } else { 6 }), random(3) as usize);
                     let at = 0x7000_0000 + random(480) * 256;
-                    let v = match random(5) {
-                        0 | 1 => cbv_vsharp(at, 256),
-                        2 => struct_vsharp(at, 8, 32),
-                        3 => struct_vsharp(at, 8, 8),
-                        _ => NULL_VSHARP,
-                    };
-                    write_guest_slot(&mut world.records[random(200) as usize], u32::MAX, 1, v);
+                    for world in &mut worlds {
+                        let slot = &mut world.records[index];
+                        match kind {
+                            0 | 1 => write_guest_slot(slot, u32::MAX, 1, cbv_vsharp(at, 256)),
+                            2 => write_guest_slot(slot, u32::MAX, 1, struct_vsharp(at, 8, 32)),
+                            3 | 4 => write_guest_slot(slot, u32::MAX, 1, struct_vsharp(at, 8, 8)),
+                            5 => write_guest_slot(slot, u32::MAX, 1, NULL_VSHARP),
+                            6 => *slot = [0; 8],
+                            7 => world.record(index, &texture_view(TEXTURES[few], false)),
+                            _ => world.record(index, &typed_view(0x7000_0000 + few as u64 * 0x1_8000, 64)),
+                        }
+                    }
                 }
                 // Of a shorter table 16 are read.
                 let (at, slots) = (random(200) as usize, 16 + random(80) as usize);
-                world.submit(&[(at, slots, None)]);
-                for i in at..(at + slots).min(200) { read[i] = entry_of(world.records[i][4..].try_into().unwrap()); }
-                for _ in 0..random(3) { world.run_job(); }
-                if step == 49 { while world.run_job() {} }
-                if world.host.backend.jobs.borrow().as_ref().unwrap().is_empty() {
-                    for i in 0..200 { assert_eq!(world.shown(i).0.0, read[i], "seed {seed}, step {step}, slot {i}"); }
+                for world in &worlds { world.submit(&[(at, slots, None)]); }
+                let late = &worlds[1];
+                // The switch clears the entry of a slot read without a view.
+                for i in at..(at + slots).min(200) { empty[i] = late.holds_view(i).is_none(); }
+                for _ in 0..random(3) { late.run_job(); }
+                if step == 49 { while late.run_job() {} }
+                if late.host.backend.jobs.borrow().as_ref().unwrap().is_empty() {
+                    for i in 0..200 {
+                        let (shown, expected) = (late.shown(i).0.0, worlds[0].shown(i).0.0);
+                        assert!(shown == expected || empty[i] && shown == [0; 3], "{switch}, seed {seed}, step {step}, slot {i}: {shown:x?} {expected:x?}");
+                    }
                 }
             }
-            assert_eq!(world.host.slots.differs.get(), 0);
+            assert_eq!(worlds[1].host.slots.differs.get(), 0);
         }
     }
 

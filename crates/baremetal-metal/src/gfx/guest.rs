@@ -8,8 +8,10 @@ use baremetal_backend::guest_descriptor::{
 use baremetal_shader::emit::HEAP_VIEWS;
 use objc2_foundation::NSString;
 use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::mem::MaybeUninit;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
 
 mod shader;
 
@@ -32,6 +34,8 @@ const CHUNK_SHIFT: usize = 12;
 const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_LEN - 1;
 pub(super) const UNKNOWN_SLOT: (u64, u32) = (0, u32::MAX);
+/// Set in the index of a job's entry once the CPU wrote that heap entry itself: the kernel leaves it alone.
+const RECALLED: u32 = 1 << 31;
 
 #[derive(Default)]
 pub(crate) struct Translator {
@@ -65,9 +69,35 @@ struct GuestSlots {
     resolved: Vec<u64>,
     chunks: Vec<Option<Box<[[u32; 4]; CHUNK_LEN]>>>,
     table: Option<(MtlBuffer, u32, u32)>,
+    /// The jobs the GPU may still have to run, the count of all so far and the last one with each entry, from 1.
+    open: VecDeque<OpenJob>,
+    jobs: u32,
+    last: Vec<u32>,
+}
+
+struct OpenJob {
+    /// Gone before its buffer can be another job's.
+    running: Weak<()>,
+    entries: MtlBuffer,
+    count: usize,
 }
 
 impl GuestSlots {
+    /// The CPU writes entry `index` itself: a job that the GPU runs only later must not put the older view back.
+    // shortcut: a thread of the kernel that has read its entry by now still writes, some microseconds of the frames a job
+    // can wait; let it look again after its write and report that if it is ever seen.
+    fn recall(&self, index: usize) {
+        if self.last.get(index).is_none_or(|&job| job + self.open.len() as u32 <= self.jobs) { return; }
+        for job in self.open.iter().filter(|job| job.running.strong_count() != 0) {
+            // SAFETY: the buffer holds `count` entries of five dwords in order of their index, which the GPU only reads.
+            let entries = unsafe { std::slice::from_raw_parts(job.entries.contents().cast::<[AtomicU32; 5]>().as_ptr(), job.count) };
+            if let Ok(at) = entries.binary_search_by_key(&(index as u32), |e| e[0].load(Relaxed) & !RECALLED) {
+                entries[at][0].fetch_or(RECALLED, Relaxed);
+                frame_time::count(Metric::GuestRecalled, 1);
+            }
+        }
+    }
+
     fn ensure(&mut self, len: usize) {
         let words = len.div_ceil(64);
         if words > self.active.len() {
@@ -182,8 +212,10 @@ impl HeapState {
             return;
         }
         let mut state = self.state.borrow_mut();
-        if let Some(word) = state.active.get_mut(index >> 6) {
-            *word &= !(1u64 << (index & 63));
+        let bit = 1u64 << (index & 63);
+        if let Some(word) = state.active.get_mut(index >> 6) && *word & bit != 0 {
+            *word &= !bit;
+            state.recall(index);
         }
     }
 
@@ -267,6 +299,17 @@ impl HeapState {
             // SAFETY: `chunk_idx == cur_chunk_idx` keeps `cur_chunk` valid within `state.chunks`.
             unsafe { (*cur_chunk)[index & CHUNK_MASK] = entry.v };
         }
+    }
+
+    /// Notes `job`, whose `entries` were staged just now.
+    fn open(&self, job: OpenJob, entries: &[GuestCompactEntry]) {
+        let mut state = self.state.borrow_mut();
+        while state.open.front().is_some_and(|job| job.running.strong_count() == 0) { state.open.pop_front(); }
+        state.open.push_back(job);
+        state.jobs += 1;
+        let (number, slots) = (state.jobs, 64 * state.active.len());
+        state.last.resize(slots, 0);
+        for entry in entries { state.last[entry.index as usize] = number; }
     }
 
     #[inline]
@@ -550,6 +593,8 @@ impl BufferPool {
 }
 
 pub(crate) struct Pending {
+    /// First, to be gone before the buffers are free again: [`OpenJob::running`].
+    _running: Arc<()>,
     entries: Lease,
     feedback: Lease,
     shadow: Option<Lease>,
@@ -567,7 +612,7 @@ impl Translator {
     fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
         self.kernels.get_or_init(|| {
             let source = format!(
-                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n{}",
+                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n#define RECALLED {RECALLED}u\n{}",
                 shader::SOURCE
             );
             let lib = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None)
@@ -726,6 +771,7 @@ impl Metal {
                 + 8 * u32::from(image_words)
         };
         Ok(Pending {
+            _running: Arc::new(()),
             entries,
             feedback,
             shadow,
@@ -809,10 +855,13 @@ impl Metal {
             .is_some_and(|b| b.buf.length() as u64 >= (u64::from(HEAP_VIEWS) + stride_end) * 4);
         heap.guest
             .stage_entries_compact(job.entries, job.max_index, &table.buf, first, pair_end);
+        let running = Arc::new(());
+        heap.guest.open(OpenJob { running: Arc::downgrade(&running), entries: entries.buffer().clone(), count }, job.entries);
         let flags = 2 * u32::from(job.addresses.is_some())
             + 4 * u32::from(job.strides.is_some())
             + 8 * u32::from(image_words);
         Ok(Pending {
+            _running: running,
             entries,
             feedback,
             shadow: None,
@@ -984,7 +1033,7 @@ impl Pending {
                 let (id, reason) = crate::guest_reject::split(raw);
                 let (index, v) = if self.compact {
                     let e = self.compact_entries()[id as usize];
-                    (e.index, e.v)
+                    (e.index & !RECALLED, e.v)
                 } else {
                     let e = self.entries()[id as usize];
                     (e.index, std::array::from_fn(|i| {
@@ -1024,7 +1073,7 @@ impl Pending {
                 let mut report = self.sink.lock().unwrap();
                 report
                     .rejected_compact
-                    .extend(rejected.iter().map(|&id| (entries[id].index, entries[id].v)));
+                    .extend(rejected.iter().map(|&id| entries[id]).filter(|e| e.index & RECALLED == 0).map(|e| (e.index, e.v)));
                 add_reasons(&mut report, reasons);
             }
             frame_time::count(Metric::GuestFallback, fallback);
@@ -1090,7 +1139,7 @@ impl Drop for Pending {
             if self.compact {
                 report
                     .rejected_compact
-                    .extend(self.compact_entries().iter().map(|e| (e.index, e.v)));
+                    .extend(self.compact_entries().iter().filter(|e| e.index & RECALLED == 0).map(|e| (e.index, e.v)));
             } else {
                 report.rejected.extend(
                     self.entries()

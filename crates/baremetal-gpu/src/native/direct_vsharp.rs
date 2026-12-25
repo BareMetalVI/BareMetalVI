@@ -458,6 +458,15 @@ pub(super) mod tests {
         pub(in super::super) jobs: RefCell<Option<std::collections::VecDeque<Vec<GuestCompactEntry>>>>,
         /// How many have.
         pub(in super::super) ran: Cell<u64>,
+        /// Whether a job leaves alone what the CPU wrote since it was made, as with Metal.
+        pub(in super::super) recalls: Cell<bool>,
+    }
+
+    impl DirectRecording {
+        fn recall(&self, index: usize) {
+            let mut jobs = self.jobs.borrow_mut();
+            for job in jobs.iter_mut().flatten().filter(|_| self.recalls.get()) { job.retain(|e| e.index as usize != index); }
+        }
     }
 
     impl ComputeBackend for DirectRecording {
@@ -516,6 +525,7 @@ pub(super) mod tests {
             h.slots.as_ptr() as u64 + i as u64 * 24
         }
         fn write_buffer(&self, h: &Self::Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
+            self.recall(i);
             let gpu = self.gpu_address(b, p);
             h.entries.borrow_mut().insert(i, (gpu as usize, n));
             if i < h.slots.len() {
@@ -527,6 +537,7 @@ pub(super) mod tests {
             Some([self.gpu_address(b, p), 0, u64::from(n)])
         }
         fn write_buffer_words(&self, h: &Self::Heap, i: usize, _: &RecordedBuffer, w: [u64; 3], n: u32) {
+            self.recall(i);
             h.entries.borrow_mut().insert(i, (w[0] as usize, n));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -550,6 +561,7 @@ pub(super) mod tests {
             true
         }
         fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, _: f32) {
+            self.recall(i);
             h.entries.borrow_mut().insert(i, (*t, 1));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -560,6 +572,7 @@ pub(super) mod tests {
             h.entries.borrow_mut().insert(i, (0, 0));
         }
         fn clear_entry(&self, h: &Self::Heap, i: usize) {
+            self.recall(i);
             h.entries.borrow_mut().remove(&i);
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -641,6 +654,7 @@ pub(super) mod tests {
             Some((heap.slots.as_ptr() as *mut [u64; 3], heap.slots.len()))
         }
         fn clear_guest_active(&self, heap: &Self::Heap, index: usize) {
+            self.recall(index);
             heap.cleared_guest_active.borrow_mut().push(index);
         }
         fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
@@ -650,6 +664,7 @@ pub(super) mod tests {
             heap.slots[index]
         }
         fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &[u64; 3]) {
+            self.recall(index);
             // SAFETY: test owns heap exclusively during single-threaded unit tests.
             unsafe { (heap.slots.as_ptr() as *mut [u64; 3]).add(index).write(*entry) };
         }
