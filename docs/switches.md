@@ -182,7 +182,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_EXPOSURE_REALTIME` | bool | off | only 1 | experimental | Steps the auto-exposure shader by the recent present interval (#627) |
 | `BAREMETAL_GRAPHICS_BUDGET_MS` | int | unset | value | experimental | Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627) |
 | `BAREMETAL_GUESS_GRAPHICS` | bool | off | set | experimental | Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders |
-| `BAREMETAL_HIT_SKIP` | enum | 0 | value | experimental | 1 leaves out the shading of ray hits while rays are off; verify runs it and counts records with groups (exp. 2027-01-25) |
+| `BAREMETAL_HIT_SKIP` | enum | 0 | value | experimental | 1 leaves out the shading of ray hits while rays are off, all (to measure it, wrong picture) also while they are on; verify runs it and counts records with groups (exp. 2027-01-25) |
 | `BAREMETAL_HOLD_LIMIT` | int | unset | value | experimental | Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never |
 | `BAREMETAL_IMAGE_FORMATS` | bool | on | unless 0 | kill switch | 0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge) |
 | `BAREMETAL_LIST_BINDS_LOCAL` | bool | on | unless 0 | kill switch | 0 records binds under the title lock again instead of in the list-local path |

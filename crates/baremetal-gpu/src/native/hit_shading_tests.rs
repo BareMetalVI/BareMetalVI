@@ -61,6 +61,13 @@ fn hit_shading_is_left_out_only_while_no_ray_can_hit() {
 
     // Off: today's behaviour.
     with_mode(PrepMode::Off, || runs(on_hit, record));
+    // `all`, for measuring: left out with rays on or off, also a record with groups; the rest runs.
+    pool.write(256, &[2u32, 1, 1]);
+    hit_shading::TEST_ALL.set(true);
+    assert!(!recorded(on_hit, record) && !recorded(on_asks, groups));
+    runs(on_other, record);
+    hit_shading::TEST_ALL.set(false);
+    runs(on_asks, groups);
     with_mode(PrepMode::On, || {
         if crate::native::shaders::builder_runs() {
             return runs(on_hit, record);
@@ -69,7 +76,6 @@ fn hit_shading_is_left_out_only_while_no_ray_can_hit() {
         assert!(!recorded(on_hit, record));
         runs(on_other, record);
         // One whose record asks for groups runs, and does so from then on.
-        pool.write(256, &[2u32, 1, 1]);
         assert!(!recorded(on_asks, record));
         runs(on_asks, groups);
         runs(on_asks, record);

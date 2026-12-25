@@ -290,7 +290,7 @@ super::switches! {
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HIT_SKIP: Enum = "0", Gpu, Experimental, Value,
-        "1 leaves out the shading of ray hits while rays are off; verify runs it and counts records with groups (exp. 2027-01-25)";
+        "1 leaves out the shading of ray hits while rays are off, all (to measure it, wrong picture) also while they are on; verify runs it and counts records with groups (exp. 2027-01-25)";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
