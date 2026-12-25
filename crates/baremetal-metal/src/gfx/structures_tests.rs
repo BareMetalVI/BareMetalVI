@@ -291,6 +291,18 @@ const TOP: u64 = 0xA000;
 
 #[test]
 fn a_ray_query_finds_the_title_s_triangles_through_the_header() {
+    finds_the_title_s_triangles();
+}
+
+/// `BAREMETAL_ENCODE_THREAD`: its recorder must answer every call a structure encoder gets.
+#[test]
+fn builds_made_on_the_encode_thread_are_found_too() {
+    set_encode_thread(Some(true));
+    finds_the_title_s_triangles();
+    set_encode_thread(None);
+}
+
+fn finds_the_title_s_triangles() {
     let Some(b) = Bench::new() else {
         return crate::msc::skip_or_fail("no GPU builds structures here");
     };
