@@ -264,7 +264,7 @@ impl Metal {
 mod tests {
     use super::super::encode_draws::{
         DRAWS,
-        tests::{Switched, target, triangle},
+        tests::{Reader, Switched, target, triangle},
     };
     use super::super::hold_encode_thread;
     use super::*;
@@ -430,14 +430,14 @@ mod tests {
                 passes: &[Pass::Compute(&pass)],
                 signals: &[(&fence, 1)],
             };
-            let reader = Arc::new(());
+            let reader = Reader::default();
             let held = hold_encode_thread();
-            // SAFETY: `pass` and what it borrows live, unchanged, until after the wait.
-            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader)) }.unwrap();
-            assert_eq!(Arc::strong_count(&reader), 1 + handed_over, "live {live}");
+            // SAFETY: `pass` and what it borrows live, unchanged, until `reader` is gone.
+            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) }.unwrap();
+            assert_eq!(Arc::strong_count(&reader.0), 1 + handed_over, "live {live}");
             drop(held);
             assert!(metal.wait(&fence, 1, 5000), "live {live}");
-            assert_eq!(Arc::strong_count(&reader), 1, "live {live}");
+            assert_eq!(Arc::strong_count(&reader.0), 1, "live {live}");
             // SAFETY: the GPU has finished with the `words` words.
             let got = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), words) };
             assert_eq!(got[0], (1 * 3 + 2) * 3 + 3, "live {live}: not in order");
@@ -481,14 +481,14 @@ mod tests {
                 passes: &passes,
                 signals: &[(&fence, 1)],
             };
-            let reader = Arc::new(());
+            let reader = Reader::default();
             let held = hold_encode_thread();
-            // SAFETY: `passes` and what they borrow live, unchanged, until after the wait.
-            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader)) }.unwrap();
-            assert_eq!(Arc::strong_count(&reader), 1 + handed_over, "live {live}");
+            // SAFETY: `passes` and what they borrow live, unchanged, until `reader` is gone.
+            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) }.unwrap();
+            assert_eq!(Arc::strong_count(&reader.0), 1 + handed_over, "live {live}");
             drop(held);
             assert!(metal.wait(&fence, 1, 5000), "live {live}");
-            assert_eq!(Arc::strong_count(&reader), 1, "live {live}");
+            assert_eq!(Arc::strong_count(&reader.0), 1, "live {live}");
             let mut pixels = [0; 8 * 8 * 4];
             metal.read_texture(&target, 0, 0, &mut pixels, 8 * 4, 0);
             assert_eq!(
