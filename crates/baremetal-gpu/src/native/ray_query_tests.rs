@@ -195,6 +195,23 @@ fn corners() -> Vec<u32> {
     words
 }
 
+/// [`RULED`] whose rule also takes a triangle only where the first lane's is of the same geometry: in
+/// the title's walk of a whole wave in one instance that is a constant, in a query each lane's own.
+fn first_lanes() -> Vec<u32> {
+    const RULE: [u32; 4] = [
+        0x7E2A_051E, // v_readfirstlane_b32 s21, v30
+        0xD4C2_0014, 0x0002_3C15, // v_cmp_eq_u32_e64 s20, s21, v30
+        0x8711_1411, // s_and_b32 s17, s17, s20
+    ];
+    let mut words = RULED.to_vec();
+    // The jumps over the triangle's code and back to the loop's start.
+    *words.iter_mut().find(|w| **w == 0xBF88_0019).unwrap() += RULE.len() as u32;
+    *words.iter_mut().find(|w| **w == 0xBF85_FFC8).unwrap() -= RULE.len() as u32;
+    let after = words.iter().position(|&w| w == 0x8811_1411).unwrap() + 1;
+    words.splice(after..after, RULE);
+    words
+}
+
 const VERTICES: usize = 0x2_0000;
 const OUT: usize = 0x3_0000;
 const BOTTOM: u64 = 0xB000;
@@ -456,14 +473,16 @@ fn a_walk_and_its_ray_query_count_the_same_rays_and_hits() {
     assert_eq!(results, [(want.clone(), count()), (want, count())]);
 }
 
-/// What [`RULED`]'s rays meet of two triangles, all opaque and none: a back face at 5 and a front
-/// face at 8; `None`, nothing.
-fn ruled(bounds: Bounds, hits: [Option<(f32, u32)>; 2]) {
-    let Some((mut t, cs)) = query(RULED, 40, queries(bounds)) else { return };
+/// A back face at z = 5 (counterclockwise from the rays' origin) before a front face at 8.
+const BEHIND: [[f32; 9]; 2] =
+    [[1.4, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0], [5.6, -10.0, 8.0, 1.4, -10.0, 8.0, 3.5, 30.0, 8.0]];
+
+/// What the rays of `words`, [`RULED`] or like it, meet of two triangles, each a geometry of its own,
+/// both opaque and both not: `hit` of 1 or 0 and the ray's number; `None`, nothing.
+fn ruled(words: &[u32], bounds: Bounds, triangles: [[f32; 9]; 2], hit: impl Fn(u32, u32) -> Option<(f32, u32)>) {
+    let Some((mut t, cs)) = query(words, 40, queries(bounds)) else { return };
     let fx = Fixture::new(&t);
-    // Counterclockwise from the rays' origin (a back face) at z = 5, clockwise (a front face) at 8.
-    fx.put(VERTICES, &[1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0]);
-    fx.put(VERTICES + 36, &[5.6f32, -10.0, 8.0, 1.4, -10.0, 8.0, 3.5, 30.0, 8.0]);
+    fx.put(VERTICES, triangles.as_flattened());
     let records = [0u32; 8 * 4];
     let start = records.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
@@ -471,9 +490,7 @@ fn ruled(bounds: Bounds, hits: [Option<(f32, u32)>; 2]) {
     (srv[1], srv[4]) = (11, TOP as u32);
     crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32 * 2);
     let [lo, hi] = halves(VA_A + (OUT - VERTICES) as u64);
-    for (opaque, hit) in [1, 0].into_iter().zip(hits) {
-        let miss = [0x7149_F2CA, 0];
-        let hit = hit.map_or(miss, |(t, kind)| [t.to_bits(), kind]);
+    for opaque in [1, 0] {
         let mut geometries = [[0u32; 14]; 2];
         for (k, g) in geometries.iter_mut().enumerate() {
             (g[1], g[5], g[7], g[12]) = (opaque, 6, 3, 12);
@@ -487,19 +504,27 @@ fn ruled(bounds: Bounds, hits: [Option<(f32, u32)>; 2]) {
         fx.put(OUT, &[0xEEEE_EEEEu32; 64]);
         dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, 1);
         let got = fx.get(OUT, 64);
-        let want: Vec<u32> = (0..32).flat_map(|x| if (2..=5).contains(&x) { hit } else { miss }).collect();
+        let want: Vec<u32> = (0..32).flat_map(|x| hit(opaque, x).map_or([0x7149_F2CA, 0], |(t, kind)| [t.to_bits(), kind])).collect();
         assert_eq!(got, want, "opaque {opaque}, {bounds:?}");
     }
 }
 
 #[test]
 fn a_ruled_walk_asks_its_own_code_of_every_candidate() {
-    ruled(Bounds::default(), [Some((5.0, 0xFF)), Some((8.0, 0xFE))]);
+    ruled(RULED, Bounds::default(), BEHIND, |opaque, x| matches!(x, 2..=5).then_some(if opaque == 1 { (5.0, 0xFF) } else { (8.0, 0xFE) }));
 }
 
 #[test]
 fn a_ray_query_keeps_its_bounds() {
     // With no candidate allowed only what the host commits itself is met; within 6, only the first.
-    ruled(Bounds { reach: None, candidates: 0 }, [Some((5.0, 0xFF)), None]);
-    ruled(Bounds { reach: Some(6.0f32.to_bits()), ..Bounds::default() }, [Some((5.0, 0xFF)), None]);
+    let first = |opaque, x| (opaque == 1 && matches!(x, 2..=5)).then_some((5.0, 0xFF));
+    ruled(RULED, Bounds { reach: None, candidates: 0 }, BEHIND, first);
+    ruled(RULED, Bounds { reach: Some(6.0f32.to_bits()), ..Bounds::default() }, BEHIND, first);
+}
+
+#[test]
+fn a_querys_lanes_read_each_its_own_candidate() {
+    // Side by side: rays 2 to 5 meet the one geometry in the same pass as rays 12 to 15 the other.
+    let right = BEHIND[1].iter().enumerate().map(|(k, x)| if k % 3 == 0 { x + 10.0 } else { *x }).collect::<Vec<_>>();
+    ruled(&first_lanes(), Bounds::default(), [BEHIND[1], right.try_into().unwrap()], |_, x| matches!(x, 2..=5 | 12..=15).then_some((8.0, 0xFE)));
 }
