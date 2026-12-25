@@ -3063,10 +3063,15 @@ fn waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_
             _ => CANARY,
         })
         .collect();
+    runs_right_at_world_scale(w, 1, &want);
+}
+
+/// One group of four waves of `w` (`lds` units of LDS), then 4,096: each must have stored `want`.
+fn runs_right_at_world_scale(w: &[u32], lds: u32, want: &[u32]) {
     for groups in [1u32, 4_096] {
         let Some(mut t) = title() else { return };
         let f = Fixture::new(&t);
-        let cs = translate_io(w, 5, 1 << 15, 256, several_waves());
+        let cs = translate_io(w, 5, lds << 15, 256, several_waves());
         let Pipe::Compute(pso) = t.compute_pipe(&cs, "early exit") else { panic!("not made: {:?}", t.shaders) };
         let [c, d] = halves(VA_A + 0x4_0000);
         let mut l = NativeList::default();
@@ -3077,6 +3082,58 @@ fn waves_that_end_before_a_barrier_leave_the_others_at_it_in_the_paired_form_at_
         assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
         assert_eq!(f.get(DST, 256), want, "{groups} groups");
     }
+}
+
+/// [`EARLY_EXIT_BEFORE_BARRIER`] with three passes of a counted loop behind its barrier, each adding
+/// the wave's lane 35 to every lane, then a second barrier, behind which each thread reads what
+/// thread 99 - t came to. `BAREMETAL_SHADER_OPT` bit 1073741824 puts it in the paired form; the
+/// values are the same without it.
+const EARLY_EXIT_BEFORE_TWO_BARRIERS: [u32; 32] = [
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7D88_00FF,
+    0x0000_0064, // v_cmp_gt_u32 vcc, 100, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    skip_execz(26), // waves 2 and 3: to the end
+    0xD834_0000,
+    0x0000_0001, // ds_write_b32 v1, v0
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+    0x4C06_00FF,
+    0x0000_0063, // v_sub_nc_u32 v3, 99, v0
+    0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+    0xD8D8_0000,
+    0x0200_0003, // ds_read_b32 v2, v3
+    S_WAITCNT_LGKM,
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xD760_0006,
+    0x0001_4702, // loop: v_readlane_b32 s6, v2, 35
+    0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+    0x8007_8107, // s_add_u32 s7, s7, 1
+    0xBF0A_8307, // s_cmp_lt_u32 s7, 3
+    0xBF85_FFFA, // s_cbranch_scc1 loop
+    0xD834_0200,
+    0x0000_0201, // ds_write_b32 v1, v2 offset:512
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+    0xD8D8_0200,
+    0x0200_0003, // ds_read_b32 v2, v3 offset:512
+    S_WAITCNT_LGKM,
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    S_ENDPGM,
+];
+
+#[test]
+fn waves_that_end_before_two_barriers_and_a_loop_leave_the_others_at_them_at_world_scale() {
+    // Before the second barrier thread t has 99 - t, and in wave 0 its lane 35's 64, 128 and 256 more.
+    let want: Vec<u32> = (0..256u32)
+        .map(|t| match t {
+            0..36 => t,
+            36..100 => t + 448,
+            _ => CANARY,
+        })
+        .collect();
+    runs_right_at_world_scale(&EARLY_EXIT_BEFORE_TWO_BARRIERS, 2, &want);
 }
 
 /// The paired form by group count (a measurement): groups of four console waves, more and more of

@@ -7868,6 +7868,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
+                    #[cfg(target_os = "macos")]
+                    if pso.binding.as_ref().is_some_and(|b| b.every_way) {
+                        frame_time::count(Metric::EveryWayDispatches, 1);
+                    }
                     let entry = &slots[k];
                     let prep_idx = entry.prep;
                     let prep = &preps[prep_idx];

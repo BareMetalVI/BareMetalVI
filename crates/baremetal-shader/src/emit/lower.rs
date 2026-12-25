@@ -47,7 +47,7 @@ mod fast_math_tests;
 mod early_depth_tests;
 mod shader_opt;
 mod builder;
-pub(in crate::emit) use shader_opt::lockstep_first;
+pub(in crate::emit) use shader_opt::{every_way, lockstep_first};
 pub use shader_opt::check_same_lanes;
 mod native32;
 #[cfg(test)]
@@ -1774,6 +1774,7 @@ impl<'a> Lower<'a> {
                 // wave per console wave, nothing exchanged between host waves.
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
+                    s.every_way = x.st.every_way;
                     // A dispatch of thread counts divides each dimension by the host group the
                     // DXIL declares: a 2-D or 3-D console group made [lanes / 2, 1, 1] would
                     // launch the wrong threads, so that form is refused.

@@ -515,6 +515,8 @@ metrics! {
     InterpGpu => ("interp_gpu", Ms),
     SameLaneDiffers => ("same_lane_differs", Count),
     SameLaneChecks => ("same_lane_checks", Count),
+    // Dispatches of the programs `BAREMETAL_SHADER_OPT` bit 1073741824 has changed.
+    EveryWayDispatches => ("every_way_dispatches", Count),
 }
 
 impl Metric {
@@ -564,6 +566,7 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
+                    | Self::EveryWayDispatches
             )
     }
 }

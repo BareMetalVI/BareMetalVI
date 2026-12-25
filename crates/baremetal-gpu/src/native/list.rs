@@ -921,6 +921,8 @@ pub struct Binding {
     /// Whether the shader writes to any buffer UAV (root UAV or heap/table raw, structured, or
     /// typed buffer UAV — excluding texture UAVs which Metal hardware bounds-checks natively).
     pub has_buffer_uav: bool,
+    /// Whether `BAREMETAL_SHADER_OPT` bit 1073741824 changed the program (its dispatches are counted).
+    pub every_way: bool,
     /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
     /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
     /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
@@ -958,6 +960,7 @@ impl Default for Binding {
             name: Rc::from(""),
             rect_strip: false,
             has_buffer_uav: false,
+            every_way: false,
             bake_buf_masks: None,
             bake_meta_cache: BakeMetaCell::default(),
         }
@@ -1294,6 +1297,8 @@ impl Binding {
             name: "".into(),
             rect_strip: false,
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
+            every_way: baremetal_shader::Container::parse(&shader.dxil)
+                .is_ok_and(|c| c.part(baremetal_shader::FourCC::PRIV).is_some()),
             bake_buf_masks: info.bake_buf_masks,
             bake_meta_cache: BakeMetaCell::default(),
         }
