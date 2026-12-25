@@ -387,6 +387,8 @@ metrics! {
     MirrorNull => ("mirror_null", Count),
     ViewMade => ("view_made", Count),
     ViewCached => ("view_cached", Count),
+    // Views of a format Metal cannot cast the texture to: left in a heap over an object made anew.
+    ViewRefused => ("view_refused", Count),
     TexbufMade => ("texbuf_made", Count),
     TexbufCached => ("texbuf_cached", Count),
     EntrySame => ("entry_same", Count),
@@ -686,7 +688,7 @@ impl Metric {
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
-                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
+                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld | Self::ViewRefused
                     | Self::LetGo | Self::EncodeLetGo | Self::EncodeLetGoMoved
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
                     | Self::Build
