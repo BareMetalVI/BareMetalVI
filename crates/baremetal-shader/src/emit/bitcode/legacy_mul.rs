@@ -23,7 +23,8 @@
 //!
 //! **Bit 2048, tested** ([`Module::test_legacy_mul`]): the plain product, and 0 where that is a NaN.
 //! It makes no NaN of its own. For numbers and infinities it is the console's value; a zero may be -0
-//! where nothing can tell, and has +0 added where something can ([`Module::signs_read`]). For a factor
+//! where nothing can tell, and has +0 added where something can ([`Module::signs_read`]). That makes
+//! +0 of a negative product too small for a number as well, where the console's is -0. For a factor
 //! that is a NaN already it is 0, the console's a NaN. A product that saturates or goes into another
 //! tested one needs no test. The converter marks every float call `fast`, which promises Metal's
 //! compiler a number: where both factors come from such calls it would fold the test away, so there a

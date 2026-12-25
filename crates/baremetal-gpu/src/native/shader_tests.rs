@@ -229,6 +229,27 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     assert!(checked("compute c", shaders::SECOND_UNCHECKED) && checked("compute c second", 33554432));
     assert!(!checked("compute c second", shaders::SECOND_UNCHECKED));
 
+    // One that reads a buffer too, with bit 8192: the second form checks its reads itself, or leaves them to the host.
+    let load_and_store = [
+        0xBE8A_0304, 0xBE8B_0380, // s_mov_b32 s10, s4; s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0xF408_0405, 0xFA00_0020, 0xBF8C_C07F, // s_load_dwordx4 s[16:19], s[10:11], 0x20; s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xE030_0800, 0x8004_0100, 0xBF8C_3F70, // buffer_load_dword v1, off, s[16:19], 0 offset:2048; s_waitcnt vmcnt(0)
+        0xE010_2000, 0x8003_0100, // buffer_store_format_x v1, v0, s[12:15], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut srv = uav;
+    (srv[4], srv[8]) = (1, 8);
+    let container = crate::pipeline::test_compute_container(&load_and_store, &[uav, srv], 7);
+    let [today, own] = [("compute d", 0), ("compute d second", 8192)].map(|(name, shader_opt)| {
+        let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
+        shaders::compute_binding(name, &baremetal_shader::emit::translate_with(&container, options).unwrap(), 8192)
+    });
+    assert!(today.needs_bounds_check() && today.fixed_reads.is_none() && !own.needs_bounds_check());
+    let reads: Vec<_> = own.fixed_reads.iter().flatten().map(|read| (read.entry, read.bytes)).collect();
+    assert_eq!(reads, [(1, 2052)]);
+
     let Some(mut t) = title() else { return };
     let [a, b, c] = ["compute aaaaaaaa", "compute cccccccc", "compute bbbbbbbb"].map(str::to_owned);
     let made = [a, b.clone(), b + shaders::SECOND, c.clone(), c + shaders::SECOND];

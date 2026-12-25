@@ -919,7 +919,8 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 | 128 | A constant quad permutation in a pixel or mesh program (DPP `quad_perm`, `ds_swizzle_b32` in its quad mode or in a bit-mask mode that stays in the quad) is one quad operation when it is the identity (no read), a broadcast (one `QuadReadLaneAt`) or a swap across X, Y or the diagonal (one `QuadReadAcross*`). Other patterns keep the four `QuadReadLaneAt`s and selects. | notmytempo's `quad_pick` (credit ryriiiigh), carried by the same fork as `VICTORY_QUAD_SWAP=1`. |
 | 512 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. On a 32-lane host the fast path runs the wave as two host waves that meet at group barriers with UAV fences; lockstep, already the translation of such programs when the fast path refuses them, needs fewer for some programs and more for others. On a 21,571-program corpus it is kept for 47 programs: group barriers 2,769 → 1,794, fences 1,571 → 586, branches +1.5%. Where lockstep refuses or has as many barriers or more, the output is as before. | #745 (B3.3). |
 | 1024 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. Guessed shaders and rasterizer-ordered views keep their ordinary path. | Halfwave's early-depth lowering, restricted to the declared order (#757, bulbulogludemir). |
-| 2048 | Inexact, but it makes no NaN. `v_mul_legacy_f32` is the plain product, and 0 where that is a NaN. For numbers and infinities this is the console's result; a zero may be -0 where nothing can tell. Where a factor is a NaN already the console gives a NaN and this gives 0. A product of two float calls' results, neither known to be finite, stays as it was, as Metal's compiler would drop the test there. So do all of a program that asks for a NaN by `v_cmp_class_f32`. Replaces bit 524288, and bit 4194304 replaces it. | #745 |
+| 2048 | Inexact, but it makes no NaN. `v_mul_legacy_f32` is the plain product, and 0 where that is a NaN. For numbers and infinities this is the console's result; a zero may be -0 where nothing can tell, and a negative product too small for a number +0. Where a factor is a NaN already the console gives a NaN and this gives 0. A product of two float calls' results, neither known to be finite, stays as it was, as Metal's compiler would drop the test there. So do all of a program that asks for a NaN by `v_cmp_class_f32`. Replaces bit 524288, and bit 4194304 replaces it. | #745 |
+| 8192 | Only for `BAREMETAL_SHADER_OPT_B`. A compute program that writes a typed buffer checks its reads of raw and structured views itself, so the converter's checks can go. A read at a computed offset gives 0 past the end, as before. Reads at fixed offsets have no check: the host looks before each dispatch whether their views are long enough, and runs the launch form where one is not. Programs that also write other buffers or read title memory stay as they are. In `BAREMETAL_SHADER_OPT` itself the bit only adds checks to the converter's. | #745 |
 | 262144 | A wave64 compute program proven not to need 64-lane waves runs as 32-lane host waves, each a wave of its own, on the per-lane path. The proof refuses a program that reads other lanes or a lane mask as a number, branches on VCC or on a mask-made SCC, writes scalar memory, sends messages, reads the group info, keeps a scalar from a loop lanes leave apart, has a title barrier some thread skips, or passes LDS between lanes of one console wave. A first-lane read must read a value the same in both halves. Elsewhere the output is as before. On a 21,579-program corpus 65 compute programs change, all from console flow taken only for their first-lane reads. | #745 (C3.1) |
 | 524288 | `v_mul_legacy_f32` in fewer operations where the operands are proven not to need all five. A pass over the finished module (`emit/bitcode/legacy_mul.rs`) finds what each float can be. If neither factor can be an infinity or a NaN, one is a nonzero number, or both are one value but for its sign, the product is one multiply-add with +0. If only one factor is known to be finite, it is that and one select. Other products stay as they were. The bits are the same, a NaN's payload aside. On an M5 Pro a chain of the full form takes 2.3 times a plain product, the two short forms 1.0 and 1.2 times. | #745 |
 | 1048576 | A typed load's UNORM or SNORM code of up to 16 bits becomes the nearest float with one product and one multiply-add. Without the bit it takes an integer division and its own rounding, about 20 operations a channel. The result is the same for every code of every width. | WinMac (sahib453/WinMac #75), there for 2, 8, 10 and 16 bits. |
@@ -932,7 +933,7 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 | 268435456 | Checks bit 67108864, and does nothing without it. Every hand-over stays, and where the proof calls the lanes alike each one compares its own value with the first lane's. Two running totals are on the `frame time:` line: `same_lane_differs`, the lanes that held another value (it must stay 0), and `same_lane_checks`, the checks made, one a hand-over and group. | #745 |
 | 1073741824 | A wave64 compute group of several waves also runs in lockstep's paired form where a title barrier the older proofs refuse lies outside a loop and on every way through the program. The only ways left out are those of waves that end early, with no barrier, group-shared write or memory write left to do. Every wave still running then passes each barrier once, and all of them in the same order. In the paired form a host wave is one whole console wave and the group has half as many host threads. Without the bit, an early end together with a counted loop keeps such a program out of it, and each read across the two halves of a wave is a meeting of the whole group. On a corpus of 2,734 compute programs the bit changes 4. In two of them, of 1,024 threads a group, the meetings a group go from 3,738 and 3,864 to 2 and 3. `every_way_dispatches` on the `frame time:` line counts the dispatches of such programs. | #745 |
 
-Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Bit 512 chooses between two existing translations of the same program. Bit 1024 only adds the early-depth flag. Bits 262144, 524288, 1048576, 2097152, 33554432, 67108864 and 1073741824 keep every value. Bit 268435456 only counts.
+Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Bit 512 chooses between two existing translations of the same program. Bit 1024 only adds the early-depth flag. Bits 8192, 262144, 524288, 1048576, 2097152, 33554432, 67108864 and 1073741824 keep every value. Bit 268435456 only counts.
 
 Bits 2048, 4194304, 8388608 and 16777216 do not. They change shading a little, so none is on by default. A program that places a vertex or writes depth keeps every bit: two passes over one surface must agree on its depth. Comparisons, `v_fract_f32` and ray tests are written as before, though a number they read can now differ in its last bits. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
@@ -954,7 +955,11 @@ Unset: one form, as always.
 
 A decimal sum of `BAREMETAL_SHADER_OPT` bits. The second form has them besides the launch value's: it can add a bit, not
 take one away. Only bits the translator also reads from `Options::shader_opt` do anything: 2048, 2097152, 4194304,
-8388608, 16777216 and 33554432.
+8388608, 16777216, 33554432 and 8192.
+
+8192 is made for this switch: the second form of a program that writes a typed buffer goes without the converter's bounds
+checks and has its own. The first form stands in at each dispatch where a buffer is shorter than the second's reads at
+fixed offsets. It too needs `BAREMETAL_COMPUTE_BARRIER_AFTER=1`.
 
 2147483648 is the host's: the second form goes without the bounds checks that `BAREMETAL_TYPED_WRITES_UNCHECKED` leaves
 out. Like that switch it needs `BAREMETAL_COMPUTE_BARRIER_AFTER=1`, or its phases get more barriers.
@@ -973,6 +978,8 @@ Two runs with the same settings differ by up to 0.7 ms of GPU time a frame, so a
 [its page](BAREMETAL_SHADER_OPT_B_PICK.md).
 
 - `second_form` on the `frame time:` line counts the dispatches that ran a second form. It is 0 in the phases without.
+- `second_short` counts those that ran the launch form because of a short buffer (bit 8192). The first one of each program
+  is in the log: `runs its first form where a view is short`, with the table entry, the bytes needed and what was found.
 - The log line `compute programs in two forms` says how many programs have one before the title starts.
 - `BAREMETAL_PASS_TIMING=1` with `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` lists the second form under the program's name and
   ` second`. It ends a pass at every change of program, which costs GPU time itself: compare `gpu_union` in a run without it.
@@ -987,7 +994,8 @@ runs take them from the pipeline archive. A second form takes about 0.4 MB of me
 ## Origin
 
 Added for #745. Tests: `shader_tests::the_second_form_of_a_program_is_found_by_its_first`,
-`mirror_tests::a_dispatch_runs_the_second_form_of_its_program`.
+`mirror_tests::a_dispatch_runs_the_second_form_of_its_program`,
+`mirror_tests::a_second_form_runs_where_its_views_are_long_enough`.
 
 ### BAREMETAL_SHADER_OPT_B_PICK
 

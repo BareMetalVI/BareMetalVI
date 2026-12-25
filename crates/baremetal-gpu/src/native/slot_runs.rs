@@ -13,6 +13,7 @@ use super::guest_descriptors::is_typed_candidate_v;
 use super::quick_run::{TypedPromote, TypedReads};
 use super::*;
 use baremetal_backend::guest_descriptor::{GuestCompactEntry, NULL_VSHARP, VIEW_TAG, slot_check, vsharp_range};
+use baremetal_shader::emit::FixedReads;
 use std::cell::{Ref, RefMut};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -516,6 +517,26 @@ struct Shown {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// The words the chip finds in its entry of the view `read` names, of a dispatch with `heap` bound and these arguments.
+    /// `None` where that is not known: the table is another heap's, or a job of the GPU may still write the entry.
+    pub(in crate::native) fn view_words(&self, heap: Option<&Rc<NativeHeap<B>>>, root: &[Option<Root<B>>], read: &FixedReads) -> Option<[u64; 3]> {
+        let Some(Some(Root::Table(table, first))) = root.get(usize::from(read.slot)) else { return None };
+        // (The program makes the index of a byte offset of 32 bits.)
+        let index = (first + read.entry as usize) & (u32::MAX as usize >> 5);
+        let settled = self.guest_mode == PrepMode::Off || self.slots.on.get() && !table.handed.borrow().unfinished(index);
+        if !settled || index >= table.count || !heap.is_some_and(|h| Rc::ptr_eq(h, table)) { return None; }
+        self.backend.argument_words(&table.heap, index)
+    }
+
+    /// Whether `read` gets from a view with these words what it would get with a range check: they are inside it, or it is
+    /// the null view, whose page of zeros holds them, or none, where a checked read past the end reads the same addresses.
+    pub(in crate::native) fn holds(&self, read: &FixedReads, words: Option<[u64; 3]>) -> bool {
+        words.is_some_and(|[address, _, size]| {
+            let null = || self.null_view().is_ok_and(|n| address == self.backend.gpu_address(&n.buf, n.ptr()));
+            size as u32 >= read.bytes || address == 0 || null()
+        })
+    }
+
     /// Takes the slots the title told of and, with the switch on, every one the commands of `lists` reach.
     pub(super) fn take_slots(&self, lists: &[&NativeList<B>]) {
         for heap in &*self.heaps.borrow() { heap.handed.borrow_mut().follow(&self.backend); }

@@ -245,6 +245,8 @@ metrics! {
     PrepDispatches => ("prep_dispatches", Count),
     // Dispatches that ran a program's second form (`BAREMETAL_SHADER_OPT_B`).
     SecondForm => ("second_form", Count),
+    // Those that ran the first after all, for a view shorter than the second's fixed reads.
+    SecondShort => ("second_short", Count),
     PrepDraw => ("prep_draw", Ms),
     PrepDraws => ("prep_draws", Count),
     PrepOtherCmd => ("prep_other", Ms),
@@ -656,7 +658,7 @@ impl Metric {
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
-                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
