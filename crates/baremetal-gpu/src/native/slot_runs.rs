@@ -6,7 +6,9 @@
 //! about the title page it starts in ([`PageWords`]). It is written whenever it is read, so nothing has to say whether it
 //! is current: kept of it are a bit ([`NativeHeap::pure`]) and its title range, for remaps. With `2` the same goes for a
 //! slot whose view the mirror cache has ([`LightViews`]) and for one without a view, whose entry is cleared. Every other
-//! changed slot goes through the code a table's scan uses.
+//! changed slot goes through the code a table's scan uses. So does a buffer of small strides, for the GPU to translate: with
+//! `2` only if a shader reads a typed buffer there.
+use super::guest_check::GuestCheck;
 use super::guest_descriptors::is_typed_candidate_v;
 use super::quick_run::{TypedPromote, TypedReads};
 use super::*;
@@ -32,7 +34,7 @@ const TIMED: u32 = 7;
 /// The switch, with what is kept between submissions.
 pub(super) struct SlotRuns {
     pub(super) mode: PrepMode,
-    /// Whether slots without a view and those with a cached one are read the short way too.
+    /// Level 2: slots without a view, those with a cached one and buffers of small strides are read the short way too.
     light: bool,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
@@ -293,7 +295,7 @@ struct Scan<'a, B: DescriptorBackend> {
     pure: RefMut<'a, Vec<u64>>,
     views: RefMut<'a, LightViews>,
     handed: Ref<'a, Handed>,
-    /// Whether slots without a view and those with a cached one are read the short way too.
+    /// [`SlotRuns::light`].
     light: bool,
     deps: table_clean::Dependencies,
     found: Found,
@@ -354,12 +356,15 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 self.found.left.push(index);
                 continue;
             }
+            // A command makes a texel buffer of such a view if a shader wants one, and an earlier one may still read it.
+            let texels = is_typed_candidate_v(&tail)
+                && (!self.light || typed & bit != 0 || stamps & bit != 0 && self.stamps.get(&index).is_some_and(|s| s.record == record));
             // Then the entry is left to the next job, as in [`NativeHost::try_write_direct_vsharp`]. A pure one has no job.
-            let behind = pure & bit == 0 && !is_typed_candidate_v(&tail) && self.handed.unfinished(index);
+            let behind = pure & bit == 0 && !texels && self.handed.unfinished(index);
             if behind {
                 let slot = std::array::from_fn(|i| if i < 16 { head[i] } else { tail[i - 16] });
                 self.found.behind += u64::from(!self.guest.holds(index, &slot));
-            } else if self.plain(index, &tail) {
+            } else if !texels && self.plain(index, &tail) {
                 pure |= bit;
                 if (stamps | notes | guest | lit) & bit != 0 { self.forget(index); }
                 continue;
@@ -389,7 +394,6 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// Writes entry `index` if its slot is a plain buffer view that one pool mapping holds.
     #[inline]
     fn plain(&mut self, index: usize, tail: &[u8; 16]) -> bool {
-        if is_typed_candidate_v(tail) { return false; }
         let bits = u128::from_le_bytes(*tail);
         let v = [bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32];
         let (entry, address, stride) = if v == NULL_VSHARP {
@@ -520,7 +524,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let declared = *first..*first + table_check_count(slot, binding, 0);
                     self.slots.declared.borrow_mut().push((Rc::as_ptr(heap).cast(), declared));
                 }
-                if !span.is_empty() { gathered.of(self, heap).2.add(span, typed.table(slot, *first)); }
+                // Without a binding a command makes a texel buffer of each one it can.
+                let typed = if binding.is_none() { TypedPromote::All } else { typed.table(slot, *first) };
+                if !span.is_empty() { gathered.of(self, heap).2.add(span, typed); }
             }
         }
         let Gathered { mut heaps, mut spare, .. } = gathered;
@@ -725,11 +731,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.finish_slots(heap, &light, TypedPromote::Slots(&wanted.typed));
         self.clean_tables.invalidate(heap.start, 0, heap.count);
         self.read_tables(heap, wanted);
+        // What the GPU makes of a buffer that today's scan leaves to it: its kernel's rule, on the CPU.
+        let (table, first) = (self.memory_table(heap).ok(), addr::pair_index(heap.count as u32, 0));
+        // SAFETY: the host wrote all words of the table.
+        let words = table.as_ref().map_or(&[][..], |t| unsafe { std::slice::from_raw_parts(t.ptr().cast::<u32>().cast_const(), t.byte_len() / 4) });
+        let mut check = GuestCheck::new(words, first, first + addr::active_reserved() as u32);
+        let mut translated = |slot: &GuestSlot, ours: &Shown| {
+            let v = std::array::from_fn(|i| u32::from_le_bytes(slot[16 + 4 * i..20 + 4 * i].try_into().expect("4 bytes")));
+            let (addr, size, stride) = vsharp_range(v);
+            let entry = check.check(v, |pair| {
+                // SAFETY: a pair is an entry of the heap, past those of the title.
+                let [gpu, _, size] = unsafe { entries.add(pair as usize).read_volatile() };
+                (gpu, size & 0xffff_ffff)
+            });
+            Shown {
+                entry: entry.ok().map(|(gpu, size)| [gpu, 0, size]),
+                address: ours.address.map(|_| [v[0], v[1], v[2], v[3], 0, 0, 0, 0]),
+                stride: ours.stride.map(|_| [stride, 0]),
+                range: Some((addr, size, None)),
+                image: None, stamp: Some(([0; 12], true)), note: None, guest: false, handed: false,
+            }
+        };
         let mut release = Vec::new();
         // What a view made meanwhile changed, or the title wrote, was not the same to both.
         let same = self.batch_dependencies() == deps;
         for ((mut ours, plain, light), (index, slot)) in ours.into_iter().zip(before) {
             let (index, mut todays) = (*index, shown(*index, slot));
+            let left = slot.as_ref().filter(|_| plain && todays.handed);
+            if let Some(slot) = left { todays = translated(slot, &ours); }
             // Any plain stamp will do: a slot whose writer is not done keeps the one it had.
             if plain { ours.stamp = Some((todays.stamp.unwrap_or_default().0, true)); }
             // Today's scan notes a slot without a view as seen, and first clears what a release or a late job of the GPU
@@ -743,6 +772,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if ours == todays {
                 if noted { heap.pending_mirror.borrow_mut().remove(&index); }
                 if plain || light { heap.mirrored.borrow_mut().remove(&index); }
+                if let Some(range) = ours.range.filter(|_| left.is_some()) {
+                    heap.guest.borrow_mut().deactivate(index);
+                    heap.title_views.borrow_mut().insert(index, range);
+                }
                 if plain { heap.pure.borrow_mut()[index / 64] |= 1 << (index % 64); }
                 if light {
                     heap.images.borrow_mut().of.remove(&index);
@@ -991,7 +1024,7 @@ mod tests {
         let (mut plain, mut light, mut skipped) = (0, 0, 0);
         for seed in 1..=60 {
             let mut random = random(seed);
-            let (mut unsure, mut empty) = ([false; 200], [false; 200]);
+            let (mut unsure, mut empty, mut texels) = ([false; 200], [false; 200], [false; 200]);
             let mut worlds = ["off", "2", "verify", "1"].map(World::new);
             let mut alive = [false; TEXTURES.len()];
             for step in 0..50u32 {
@@ -1032,6 +1065,7 @@ mod tests {
                         12..=16 if alive[few] => texture_view(TEXTURES[few], kind == 16),
                         _ => typed_view(0x7000_0000 + few as u64 * 0x1_8000, 64),
                     };
+                    texels[index] = false;
                     for world in &mut worlds {
                         let copied = world.records[from];
                         let slot = &mut world.records[index];
@@ -1052,6 +1086,7 @@ mod tests {
                 if random(4) == 0 {
                     let (page, id, offset) = (0x7000_0000 + random(4) as usize * 0x1_0000, 1 + random(3) as usize, random(4) as usize * 0x1_0000);
                     let (len, change) = (0x1_0000 * (1 + random(2) as usize), random(8));
+                    texels.fill(false);
                     for world in &worlds {
                         match change {
                             0 => world.host.memory.unmapped(page, len),
@@ -1102,10 +1137,11 @@ mod tests {
                     let skip = undefined || unsure[index] && (!(read && view.is_some()) || shown.iter().all(|s| s.0 == shown[0].0));
                     skipped += u32::from(skip);
                     assert!(same || skip, "seed {seed}, step {step}, slot {index}: {shown:x?}");
-                    // The scan of a table can take back what a table before it needs, so the switch may show more of them.
-                    let typed = tables.iter().any(|t| (t.0..t.0 + t.1.clamp(16, 64)).contains(&index) && t.2.is_some_and(|m| m >> (index - t.0) & 1 != 0));
-                    let lost = typed && worlds[0].promoted(index) && !worlds.iter().all(|w| w.promoted(index));
-                    assert!(!lost || skip, "seed {seed}, step {step}, slot {index} is no texel buffer");
+                    // The scan of a table can take back what a table before it needs, so the switch may show more of them. The GPU
+                    // may still run a command that needs one while the slot is read for others.
+                    texels[index] |= tables.iter().any(|t| (t.0..t.0 + t.1.clamp(16, 64)).contains(&index) && t.2.is_some_and(|m| m >> (index - t.0) & 1 != 0));
+                    let lost = texels[index] && worlds[0].promoted(index) && !worlds.iter().all(|w| w.promoted(index));
+                    assert!(!lost || undefined, "seed {seed}, step {step}, slot {index} is no texel buffer");
                 }
                 plain += (0..200).filter(|&i| worlds[1].heap.is_pure(i)).count();
                 light += worlds[1].heap.light.borrow().bits().iter().map(|word| word.count_ones()).sum::<u32>();
@@ -1117,20 +1153,23 @@ mod tests {
                 assert_eq!(worlds[2].host.slots.differs.get(), 0, "seed {seed}, step {step}: {}", worlds[2].host.slots.last.borrow());
             }
         }
-        assert!(plain > 50_000 && light > 15_000 && skipped < 100_000, "of 600,000 slots {plain} were pure and {light} light, {skipped} were not compared");
+        assert!(plain > 65_000 && light > 15_000 && skipped < 100_000, "of 600,000 slots {plain} were pure and {light} light, {skipped} were not compared");
     }
 
     #[test]
     fn verify_counts_an_entry_that_differs_and_keeps_todays() {
-        let mut world = World::new("verify");
-        write_guest_slot(&mut world.records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
-        write_guest_slot(&mut world.records[1], u32::MAX, 2, cbv_vsharp(0x7001_0400, 256));
-        world.submit(&[(0, 2, None)]);
-        assert_eq!(world.host.slots.differs.get(), 0);
-        world.host.slots.pages.borrow_mut().words[0x7000] += 1 << PAGE;
-        world.submit(&[(0, 2, None)]);
-        assert_eq!(world.host.slots.differs.get(), 1);
-        assert_eq!(world.shown(0).0.0, [0x3000_0400, 0, 256]);
+        // The second is one that today's scan leaves to the GPU.
+        for view in [cbv_vsharp(0x7000_0400, 256), struct_vsharp(0x7000_0400, 32, 8)] {
+            let mut world = World::new("verify");
+            write_guest_slot(&mut world.records[0], u32::MAX, 1, view);
+            write_guest_slot(&mut world.records[1], u32::MAX, 2, cbv_vsharp(0x7001_0400, 256));
+            world.submit(&[(0, 2, None)]);
+            assert!(world.host.slots.differs.get() == 0 && world.heap.is_pure(0));
+            world.host.slots.pages.borrow_mut().words[0x7000] += 1 << PAGE;
+            world.submit(&[(0, 2, None)]);
+            assert_eq!(world.host.slots.differs.get(), 1);
+            assert_eq!(world.shown(0).0.0, [0x3000_0400, 0, 256]);
+        }
     }
 
     #[test]
