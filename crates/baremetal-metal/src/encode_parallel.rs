@@ -828,6 +828,7 @@ pub(crate) fn run_parallel_render_slices(
                     dedup,
                     |_| {},
                     || uses += 1,
+                    || frame_time::count(Metric::Draws, 1),
                 );
                 if let Some(f) = uf {
                     let f = f.into_inner();
@@ -855,6 +856,7 @@ pub(crate) fn run_parallel_render_slices(
             dedup,
             |_| {},
             || uses += 1,
+            || frame_time::count(Metric::Draws, 1),
         );
         if let Some(f) = &last_uf {
             enc.updateFence_afterStages(f, MTLRenderStages::Fragment);

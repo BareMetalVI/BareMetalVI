@@ -85,6 +85,7 @@ impl Metal {
                 encode_dedup(),
                 |_| {},
                 || self.count(|c| c.use_resource += 1),
+                || frame_time::count(Metric::Draws, 1),
             )?;
             if let Some(o) = order {
                 o.update_render(&e);
@@ -1327,6 +1328,7 @@ fn encode_render_worker(
         shared.dedup,
         |_| {},
         || ctx.use_resource_count += 1,
+        || frame_time::count(Metric::Draws, 1),
     )?;
     if let Some(o) = order {
         o.update_render(&e);

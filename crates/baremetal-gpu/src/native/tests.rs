@@ -34,6 +34,8 @@ mod f16_fma_tests;
 mod half_load_tests;
 #[path = "heap_tests.rs"]
 mod heap_tests;
+#[path = "held_tests.rs"]
+mod held_tests;
 #[path = "hit_shading_tests.rs"]
 mod hit_shading_tests;
 #[path = "legacy_fma_tests.rs"]
@@ -630,7 +632,8 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
 fn run(h: &Host, lists: &[&NativeList<Metal>]) {
     let q = h.backend.create_queue().unwrap();
     let f = h.backend.create_fence(0).unwrap();
-    h.execute(&q, lists, &[], &[(&f, 1)]).unwrap();
+    // None to hold: the caller has them until the wait is over, and with it all reading.
+    h.execute_held(&q, lists, Some(&[]), &[], &[(&f, 1)]).unwrap();
     assert!(h.backend.wait(&f, 1, 10_000), "GPU did not finish");
 }
 
