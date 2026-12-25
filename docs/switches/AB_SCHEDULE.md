@@ -39,6 +39,7 @@ schedule stands for their launch value.
 schedule is their launch value, and in a phase with `0` every structure is built in full.
 `BAREMETAL_METAL_RT_REFIT_BUNCH` too; let a phase without it come after one with full builds only,
 since the levels keep the turns they had.
+`BAREMETAL_METAL_RT_HOLD` too: a phase with it builds no structure, and its rays all miss.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
 

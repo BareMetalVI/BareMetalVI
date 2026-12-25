@@ -959,6 +959,34 @@ fn hits_the_same_with_a_full_build_in(updates: u64) {
     assert!((every..=every + 1).contains(&due), "one in {updates}: {c}");
 }
 
+/// `BAREMETAL_METAL_RT_HOLD`.
+#[test]
+fn a_held_frame_builds_nothing_and_its_rays_miss() {
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    b.frame(ALLOW_UPDATE, sheet(&b, 0.0));
+    let before = b.counts();
+    refit::TEST_HOLDS.set(true);
+    let held = b.frame(UPDATE, sheet(&b, 1.0));
+    // One the title does not update is built all the same: it may never come again.
+    b.submit(&[bottom(BOTTOM + 0x100, 0, vec![sheet(&b, 1.0)])]);
+    refit::TEST_HOLDS.set(false);
+    let after = b.counts();
+    assert!(held.iter().all(|h| h.user != 5), "a ray met a held level");
+    assert_eq!(
+        [after.bottoms - before.bottoms, after.tops - before.tops],
+        [1, 0]
+    );
+    let met = b.frame(UPDATE, sheet(&b, 2.0));
+    let fresh = Bench::new().unwrap();
+    assert_same(
+        &met,
+        &fresh.frame(ALLOW_UPDATE, sheet(&fresh, 2.0)),
+        "after",
+    );
+}
+
 /// The completion handler of every command buffer tells the watch, which counts only those of
 /// submissions that trace rays.
 #[test]
@@ -1277,7 +1305,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     const TRIANGLES: u64 = BOTTOM + 0x100;
     refit::BEGUN.store(false, Relaxed);
     refit::OFF.store(false, Relaxed);
-    refit::hold_refits(false, false, false);
+    refit::hold_refits(false, false, false, false);
     let (Some(a), Some(b)) = (Bench::of(1 << 20, 4), Bench::new()) else {
         return crate::msc::skip_or_fail("no GPU builds structures here");
     };
@@ -1394,9 +1422,9 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     step("more than ever", &all, false);
     step("and again", &all, true);
 
-    refit::hold_refits(false, true, false);
+    refit::hold_refits(false, true, false, false);
     step("an A/B phase holds refits back", &all, false);
-    refit::hold_refits(false, false, false);
+    refit::hold_refits(false, false, false, false);
     step("the next lets go, and nothing stands to refit", &all, false);
     step("and again", &all, true);
     refit::ended(0, true);

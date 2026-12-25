@@ -536,6 +536,8 @@ metrics! {
     RtRefits => ("rt_refits", Count),
     RtTops => ("rt_tops", Count),
     RtRefused => ("rt_refused", Count),
+    // Builds left out by `BAREMETAL_METAL_RT_HOLD`.
+    RtHeld => ("rt_held", Count),
     // The longest command buffer on the GPU of the submissions that trace rays.
     RtCbMax => ("rt_cb_max", Ms),
     // Bottom levels built in full while refits are asked about, by reason (`structures_refit.rs`).
@@ -607,6 +609,8 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
+                    | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
+                    | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
             )
     }
 }
