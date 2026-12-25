@@ -13,17 +13,24 @@
 use super::*;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
-/// GPU nanoseconds past which a command buffer that traces rays ends refits for the session (in the
-/// world one takes 1 to 2 ms on average). A test lowers it.
+/// GPU nanoseconds past which a command buffer that traces rays pauses refits (in the world one takes
+/// 1 to 2 ms on average, while it loads one was seen to take 130). A test lowers it.
 pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
+/// Seconds without a slow one that such a pause takes, and how many a session has before the next
+/// takes the rest of it.
+const PAUSE: u64 = 60;
+pub(super) const PAUSES: u32 = 8;
 
-/// Whether this session has made a refit, and whether it makes no more.
+/// Whether this session has made a refit, until which of its seconds it makes none, and its pauses.
 pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
-pub(super) static OFF: AtomicBool = AtomicBool::new(false);
+pub(super) static OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+pub(super) static PAUSED: AtomicU32 = AtomicU32::new(0);
 
-/// Refits of bottom and of top levels, held back by an A/B phase ([`hold_refits`]).
-static HELD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// Refits of bottom and of top levels, the bunching and [`holds`], held back by an A/B phase
+/// ([`hold_refits`]).
+static HELD: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
@@ -34,6 +41,7 @@ const MOST: u32 = 7;
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_ON: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_HOLDS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn on() -> bool {
@@ -55,25 +63,63 @@ pub fn top_refits() -> u32 {
 }
 
 /// Holds refits back from now on, for an A/B phase: every build is a full one, as with the switch
-/// off.
-pub fn hold_refits(bottoms: bool, tops: bool) {
-    HELD[0].store(bottoms, Relaxed);
-    HELD[1].store(tops, Relaxed);
+/// off. `bunch` holds back `BAREMETAL_METAL_RT_REFIT_BUNCH`, `hold` `BAREMETAL_METAL_RT_HOLD`.
+pub fn hold_refits(bottoms: bool, tops: bool, bunch: bool, hold: bool) {
+    for (held, now) in HELD.iter().zip([bottoms, tops, bunch, hold]) {
+        held.store(now, Relaxed);
+    }
+}
+
+/// `BAREMETAL_METAL_RT_REFIT_BUNCH` at launch, and whether the A/B phase lets it be.
+pub(super) fn bunch() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT_BUNCH)
+}
+pub(super) fn may_bunch() -> bool {
+    !HELD[2].load(Relaxed)
+}
+
+/// `BAREMETAL_METAL_RT_HOLD`, for measuring, unless the A/B phase holds it back.
+pub(super) fn holds() -> bool {
+    #[cfg(test)]
+    if TEST_HOLDS.get() {
+        return true;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_HOLD) && !HELD[3].load(Relaxed)
 }
 
 /// Whether levels may be refitted at this time.
 pub(super) fn may(top: bool) -> bool {
-    !OFF.load(Relaxed) && !HELD[usize::from(top)].load(Relaxed)
+    let until = OFF_UNTIL.load(Relaxed);
+    (until == 0 || until <= second()) && !HELD[usize::from(top)].load(Relaxed)
+}
+
+/// Of this session, from the first call on.
+fn second() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 /// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
-/// structures has failed. A refit may be why, so after a slow or failed one there are no more.
+/// structures has failed. A refit may be why: after a slow one they pause, after a failed one there
+/// are no more.
 pub(super) fn ended(nanos: u64, failed: bool) {
-    if (failed || nanos > SLOW.load(Relaxed)) && BEGUN.load(Relaxed) && !OFF.swap(true, Relaxed) {
+    if !(failed || nanos > SLOW.load(Relaxed)) || !BEGUN.load(Relaxed) {
+        return;
+    }
+    let now = second();
+    // One that ends in a pause only makes that longer.
+    let begins = OFF_UNTIL.load(Relaxed) <= now;
+    let paused = PAUSED.fetch_add(u32::from(begins), Relaxed) + u32::from(begins);
+    let for_good = failed || paused > PAUSES;
+    let until = if for_good { u64::MAX } else { now + PAUSE };
+    let was = OFF_UNTIL.fetch_max(until, Relaxed);
+    if begins || (for_good && was != u64::MAX) {
         tracing::warn!(
             failed,
             ms = nanos / 1_000_000,
-            "metal rt refit: off from here on, after a command buffer that was slow or failed"
+            paused,
+            for_good,
+            "metal rt refit: off for a while, or for good, after a command buffer that was slow or failed"
         );
     }
 }
@@ -259,18 +305,24 @@ impl Tree {
         }
     }
 
-    fn due(&self, dest: u64) -> bool {
-        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % (MOST + 1);
+    /// `bunched` is the frame's number when full builds are made in every fourth frame only, a
+    /// quarter of the levels in each: the first of a frame costs the GPU as much as the next
+    /// 60,000 triangles.
+    fn due(&self, dest: u64, bunched: Option<u32>) -> bool {
+        let at = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
+        if let Some(frame) = bunched {
+            return frame % 16 == at % 4 * 4 || self.refits >= 15;
+        }
         // The first round is the shorter by the phase, each later one whole.
         self.refits
             >= if self.fulls == FIRST {
-                MOST - phase
+                MOST - at % (MOST + 1)
             } else {
                 MOST
             }
     }
 
-    fn why_full(&mut self, dest: u64, counts: &mut Counts) -> Option<Why> {
+    fn why_full(&mut self, dest: u64, bunched: Option<u32>, counts: &mut Counts) -> Option<Why> {
         self.hear(counts);
         if !self.reported {
             Some(Why::Format)
@@ -283,7 +335,7 @@ impl Tree {
         } else if self.fulls < FIRST || self.kept_all.is_none() {
             Some(Why::Settling)
         } else {
-            self.due(dest).then_some(Why::Due)
+            self.due(dest, bunched).then_some(Why::Due)
         }
     }
 }
@@ -292,6 +344,7 @@ impl Tree {
 pub(super) fn next(
     job: &Job,
     geometries: &[Geometry],
+    bunched: Option<u32>,
     standing: Option<Tree>,
     counts: &mut Counts,
 ) -> (Tree, bool) {
@@ -324,7 +377,7 @@ pub(super) fn next(
     } else if tree.fulls == 0 {
         Some(Why::New)
     } else {
-        tree.why_full(job.dest, counts)
+        tree.why_full(job.dest, bunched, counts)
     };
     match why {
         None => {

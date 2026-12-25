@@ -13,8 +13,11 @@ Off.
 - `2`: the frame line plus the GPU idle split below.
 - `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
   comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
-  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws` and the GPU
-  wait counts (`Metric::light`), and the GPU idle split below. A field it does not measure is left
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws`, the GPU
+  wait counts and `pipe_offlock` (how long the title's threads, summed, spent on pipelines used for
+  the first time: translating and linking their shaders and waiting for the compile, without the
+  translation of compute shaders; `pipe_offlocks` counts the steps) (`Metric::light`), and the GPU
+  idle split below. A field it does not measure is left
   out of the line, not written as 0. Barrier hazard tracking for compute dispatches still runs. Test:
   `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 
@@ -81,6 +84,8 @@ What the frame's command buffers wait for on the GPU before they start:
 - `value_waits_ahead`: waits for a value put on the GPU more than 8 command buffers ahead of its
   writer (`BAREMETAL_VALUE_EVENTS=2`). `value_ahead_saved`: how much sooner that was than with the
   limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
+- `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
+  `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
 
 ## Baseline counters (#2)
 

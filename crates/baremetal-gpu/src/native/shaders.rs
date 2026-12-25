@@ -108,6 +108,21 @@ fn ray_programs() -> Option<&'static [String]> {
     NAMED.get_or_init(|| RAY_QUERIES.var().ok().filter(|_| METAL_RT.on()).and_then(|v| named_programs(&v))).as_deref()
 }
 
+/// Whether ray programs are given host ray queries at all.
+#[cfg(target_os = "macos")]
+pub(super) fn queries_on() -> bool {
+    ray_programs().is_some()
+}
+
+/// The ray programs that keep the software walk, by hash.
+static WALKING: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the program of `hash`, once translated, keeps the software walk ([`note_ray_queries`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn walks_in_software(hash: &str) -> bool {
+    WALKING.lock().unwrap_or_else(|e| e.into_inner()).contains(hash)
+}
+
 fn named_programs(value: &str) -> Option<Vec<String>> {
     match value.trim() {
         "0" => None,
@@ -396,11 +411,12 @@ fn translate_cached_on_miss(
 }
 
 /// The ray node tests (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`) in a compute
-/// container's code, which it holds packed.
+/// container's code, which it holds packed; also in one the host put together from pieces.
 fn node_tests(container: &[u8]) -> usize {
+    use baremetal_shader::FourCC;
     let programs = baremetal_shader::Container::parse(container)
         .ok()
-        .and_then(|c| baremetal_shader::native_programs(c.part(baremetal_shader::FourCC::DXIL)?.data).ok())
+        .and_then(|c| baremetal_shader::native_programs(c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?.data).ok())
         .unwrap_or_default();
     let list = programs.iter().filter_map(|p| baremetal_shader::gfx10::decode(&p.code).ok()).flatten();
     list.filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))).count()
@@ -436,13 +452,17 @@ fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<us
     }
     let count = if taken { &TAKEN } else { &KEPT };
     count.fetch_add(1, Relaxed);
+    let hash = blake3::hash(container).to_hex();
+    if !taken {
+        WALKING.lock().unwrap_or_else(|e| e.into_inner()).insert(hash[..16].to_owned());
+    }
     let why = match why {
         Some(Err(why)) => why,
         Some(Ok(walks)) => format!("{walks} walks"),
         None => "from the cache".into(),
     };
     let (hardware, software) = (TAKEN.load(Relaxed), KEPT.load(Relaxed));
-    let program = &blake3::hash(container).to_hex()[..8];
+    let program = &hash[..8];
     tracing::info!(program, node_tests, taken, hardware, software, why, "ray queries: a ray program");
 }
 
@@ -484,6 +504,28 @@ pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(
     };
     tracing::warn!("{name} has no second form: {why}");
     None
+}
+
+/// A compute program's second form, and what `BAREMETAL_SHADER_OPT_B_PICK` knows it by.
+pub(super) struct SecondForm<B: GraphicsBackend> {
+    pub(super) pso: Rc<ComputePso<B>>,
+    /// The first 8 digits of the program's hash.
+    pub(super) program: u32,
+    /// Its place among all programs with a second form, sorted by `program`.
+    pub(super) place: usize,
+}
+
+/// The programs with a second form by their place, for the log. `None` where nothing picks among them.
+pub fn second_forms_by_place() -> Option<String> {
+    if !baremetal_core::switches::SHADER_OPT_B_PICK.is_set() {
+        return None;
+    }
+    super::glue::with_title(|t| {
+        let forms = t.host.second_forms.borrow();
+        let mut places: Vec<_> = forms.values().map(|s| (s.place, s.program)).collect();
+        places.sort_unstable();
+        places.iter().map(|(place, program)| format!("{place}:{program:08x}")).collect::<Vec<_>>().join(" ")
+    })
 }
 
 /// Whether a dispatch set up for `first` can run `second`: only their code differs.
@@ -850,8 +892,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].0, &pair[i].1)));
             if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(second))) = (first, second) {
                 self.host.backend.share_pipeline(&second.pso, &pair[1].0);
-                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second.clone());
+                let hash = pair[0].0.trim_start_matches("compute ").get(..8);
+                let program = hash.and_then(|hash| u32::from_str_radix(hash, 16).ok()).unwrap_or(0);
+                let second = SecondForm { pso: second.clone(), program, place: 0 };
+                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second);
             }
+        }
+        let mut forms = self.host.second_forms.borrow_mut();
+        let mut forms: Vec<_> = forms.values_mut().collect();
+        forms.sort_unstable_by_key(|second| second.program);
+        for (place, second) in forms.into_iter().enumerate() {
+            second.place = place;
         }
     }
 

@@ -145,10 +145,16 @@ const UNTESTED: [u128; 14] = [
     0x3169_3f40_34c6_3f82_178d_76df_baff_51a6,
     0xb564_debf_3b49_1bcc_bdd6_1571_742c_e0d7,
 ];
+/// Wrong on their own branches in the game, though the same on a CPU and in the chip test: of 105 programs
+/// switched one by one in a run, this one alone made the whole sea go (it culls the water's patches).
+const WRONG: [u128; 1] = [0xf75f_f301_e597_4f35_feae_745e_605f_2ea4];
 
 pub(super) fn stays_in_step(code: &[u8]) -> bool {
     let code = u128::from_be_bytes(crate::emit::container::md5(code));
-    SLOWER.contains(&code) || TURNS.contains(&code) || UNTESTED.contains(&code)
+    SLOWER.contains(&code)
+        || TURNS.contains(&code)
+        || UNTESTED.contains(&code)
+        || WRONG.contains(&code)
 }
 
 /// Runs `lower` as a lowering in this form: its result, and the places it asked for.
@@ -860,8 +866,9 @@ impl Lower<'_> {
     /// Whether lanes that come to the end of block `b`, if a test of the whole wave stands there, can go
     /// another way by their own bit than their wave does: one lane that has the bit sends all of it,
     /// off or on. One that has not may only go round what it does nothing in. It is off there, as at
-    /// an `s_cbranch_execz`, or the wave's way turns it off first (at the end of a loop, which goes on
-    /// for the lanes that are left). Else the lanes that are on answer alike.
+    /// an `s_cbranch_execz`, or it goes straight to where they meet and the wave's way turns it off
+    /// first (at the end of a loop, which goes on for the lanes that are left). Else the lanes that are
+    /// on answer alike.
     pub(super) fn answered_apart(&self, b: usize) -> bool {
         let (p, st) = (self.x.p, self.x.st);
         let insts = &p.blocks[b].insts;
@@ -903,8 +910,16 @@ impl Lower<'_> {
         };
         let (here, round) = ((st.reach[b], true), (when, !some));
         let on = [here, (exec, true)];
-        let to = if some { *taken } else { *not_taken };
-        if !meet(st, &[here, round, (exec, true)]) || self.turned_off(b, to, &[here, round]) {
+        let (to, own) = if some {
+            (*taken, *not_taken)
+        } else {
+            (*not_taken, *taken)
+        };
+        // (on a way of its own it would do there what its wave goes round)
+        let waits = || postdominators(&successors(p))[b] == own;
+        if !meet(st, &[here, round, (exec, true)])
+            || self.turned_off(b, to, &[here, round]) && waits()
+        {
             return false;
         }
         let same = self.alike_atoms(when, b, &on, 0);

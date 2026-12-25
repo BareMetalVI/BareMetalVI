@@ -421,6 +421,12 @@ metrics! {
     HitSkip => ("hit_skip", Count),
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
+    // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
+    // dispatched; `verify`: draws and dispatches given such a structure, the builder's own and others.
+    BvhSkip => ("bvh_skip", Count),
+    BvhSkipWalks => ("bvh_skip_walks", Count),
+    BvhSkipOwn => ("bvh_skip_own", Count),
+    BvhSkipReaders => ("bvh_skip_readers", Count),
     BarrierCalls => ("barrier_calls", Count),
     BarrierCallsKept => ("barrier_calls_kept", Count),
     BarrierTransitionCalls => ("barrier_transition_calls", Count),
@@ -506,6 +512,15 @@ metrics! {
     ValueEventsOwn => ("value_events_own", Count),
     ValueWaitsAhead => ("value_waits_ahead", Count),
     ValueAheadSaved => ("value_ahead_saved", Ms),
+    // Its `verify` (`native/textures/held_late.rs`): pieces of work looked at again once their value was there, the view
+    // slots read for them, slots of a table that had changed by then, names in constants that had, those of them whose
+    // texture was not in place, and pieces looked at too late to tell.
+    ValueLatePieces => ("value_late_pieces", Count),
+    ValueLateSlots => ("value_late_slots", Count),
+    ValueLateDiffers => ("value_late_differs", Count),
+    ValueLateNamed => ("value_late_named", Count),
+    ValueLateMissed => ("value_late_missed", Count),
+    ValueLateUnjudged => ("value_late_unjudged", Count),
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
@@ -542,6 +557,8 @@ metrics! {
     RtRefits => ("rt_refits", Count),
     RtTops => ("rt_tops", Count),
     RtRefused => ("rt_refused", Count),
+    // Builds left out by `BAREMETAL_METAL_RT_HOLD`.
+    RtHeld => ("rt_held", Count),
     // The longest command buffer on the GPU of the submissions that trace rays.
     RtCbMax => ("rt_cb_max", Ms),
     // Bottom levels built in full while refits are asked about, by reason (`structures_refit.rs`).
@@ -578,9 +595,9 @@ impl Metric {
         )
     }
 
-    /// Measured by the light level: what is timed at most once per lock hold, submission, list or
-    /// command buffer, `SlotTime` of a sample of the commands, and plain counts. `cpu_union` needs
-    /// every metric of [`Self::samples_cpu`].
+    /// Measured by the light level: what is timed at most once per lock hold, submission, list,
+    /// command buffer or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
+    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`].
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -599,11 +616,13 @@ impl Metric {
                     | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
+                    | Self::PipeOfflock | Self::PipeOfflocks
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
@@ -617,6 +636,10 @@ impl Metric {
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
+                    | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
+                    | Self::ValueLateMissed | Self::ValueLateUnjudged
+                    | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
+                    | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
                     | Self::RefreshesLeft | Self::FenceOfflockHits
                     | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
             )
@@ -1228,7 +1251,7 @@ mod tests {
         let kept = [
             LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws,
             SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
-            BakeHeldChangedBufs,
+            BakeHeldChangedBufs, PipeOfflock, PipeOfflocks,
         ];
         let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
         for metric in kept {

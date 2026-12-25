@@ -14,7 +14,7 @@ second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_ENCODE_THREAD`,
-`BAREMETAL_HIT_SKIP`, `BAREMETAL_SHADER_OPT_B`,
+`BAREMETAL_HIT_SKIP`, `BAREMETAL_BVH_SKIP`, `BAREMETAL_SHADER_OPT_B`,
 `BAREMETAL_SYNC_NAMED_THREADS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
 `BAREMETAL_SUBMIT_LEAD`,
@@ -28,15 +28,20 @@ default one.
 scan reads is kept from the start, also while a phase has it off. So must
 `BAREMETAL_FAST_ORDER`: its plain events are made with the queues, and signalled also
 while a phase waits on the shared ones. `BAREMETAL_VALUE_EVENTS` must be set at launch to the
-value to try: in a schedule `1` is that value. The last three must also be set at launch, to
+value to try: in a schedule `1` is that value and `0` the one below it. The last three must also be set at launch, to
 their scale: in a schedule `1` is that scale and `0` the title's own. People and
 vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 `BAREMETAL_SHADER_OPT_B` must be set at launch, to the bits of the second form: `1` is that form.
+`BAREMETAL_SHADER_OPT_B_PICK` gives each phase in turn the programs that run it.
+`BAREMETAL_BVH_SKIP` must be `1` at launch.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
 `BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the
 schedule is their launch value, and in a phase with `0` every structure is built in full.
+`BAREMETAL_METAL_RT_REFIT_BUNCH` too; let a phase without it come after one with full builds only,
+since the levels keep the turns they had.
+`BAREMETAL_METAL_RT_HOLD` too: a phase with it builds no structure, and its rays all miss.
 `BAREMETAL_LIST_TARGETS_LOCAL` is live. `BAREMETAL_FENCE_OFFLOCK` and `BAREMETAL_TWIN_BITS` too, in a run
 started with them on: the list of fences is made at the start, and a descriptor heap gets the form of its
 maps when it is made. A phase with `TWIN_BITS=0` searches the index over those maps, a little dearer (up to

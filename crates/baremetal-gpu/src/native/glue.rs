@@ -5734,9 +5734,14 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
 static BVH_BUILDER_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
-/// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
+/// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]);
+/// or as a walk of structures that it was not left to build ([`super::bvh_skip`]).
 pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
-    if !crate::pipeline::is_builder(pipeline as This) {
+    let builder = crate::pipeline::is_builder(pipeline as This);
+    if super::bvh_skip::waits(pipeline as This, builder) {
+        return true;
+    }
+    if !builder {
         return false;
     }
     if !super::shaders::builder_runs() || builder_held() {

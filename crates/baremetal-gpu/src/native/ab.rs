@@ -7,7 +7,7 @@ use baremetal_metal::frame_time::{self, Phase};
 use baremetal_metal::gfx::structures;
 use baremetal_platform::thread::{self, TitleQos};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,13 +37,16 @@ pub(super) enum Switch {
     ShaderOptB,
     MetalRtRefit,
     MetalRtTopRefit,
+    MetalRtRefitBunch,
+    BvhSkip,
+    MetalRtHold,
     ListTargetsLocal,
     FenceOfflock,
     TwinBits,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 27] = [
+    const ALL: [(Self, switches::Switch); 30] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -68,6 +71,9 @@ impl Switch {
         (Self::ShaderOptB, switches::SHADER_OPT_B),
         (Self::MetalRtRefit, switches::METAL_RT_REFIT),
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
+        (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
+        (Self::BvhSkip, switches::BVH_SKIP),
+        (Self::MetalRtHold, switches::METAL_RT_HOLD),
         (Self::ListTargetsLocal, switches::LIST_TARGETS_LOCAL),
         (Self::FenceOfflock, switches::FENCE_OFFLOCK),
         (Self::TwinBits, switches::TWIN_BITS),
@@ -106,6 +112,68 @@ impl Switch {
 
 // High half selects switches to override. Low half holds their values.
 static OVERRIDES: AtomicU64 = AtomicU64::new(0);
+
+/// The programs whose second form (`BAREMETAL_SHADER_OPT_B`) a phase runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pick {
+    All,
+    /// Those whose place among all of them has this bit set, or clear.
+    Bit(u32, bool),
+    /// The one whose hash starts with these 8 digits, or all others.
+    Program(u32, bool),
+}
+
+impl Pick {
+    fn parse(entry: &str) -> Option<Self> {
+        let (name, alone) = entry.strip_prefix('-').map_or((entry, true), |name| (name, false));
+        if name.len() == 8 {
+            return u32::from_str_radix(name, 16).ok().map(|program| Self::Program(program, alone));
+        }
+        match entry.parse().ok()? {
+            0 => Some(Self::All),
+            n @ 1..=10 => Some(Self::Bit(n - 1, true)),
+            n @ 11..=20 => Some(Self::Bit(n - 11, false)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn takes(self, program: u32, place: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Bit(bit, set) => (place >> bit & 1 != 0) == set,
+            Self::Program(named, alone) => (program == named) == alone,
+        }
+    }
+}
+
+/// The entries of `BAREMETAL_SHADER_OPT_B_PICK`; an unreadable list picks nothing out.
+fn picks() -> &'static [(String, Pick)] {
+    static PICKS: OnceLock<Vec<(String, Pick)>> = OnceLock::new();
+    PICKS.get_or_init(|| {
+        let list = switches::SHADER_OPT_B_PICK.value();
+        let entries = list.split(',').map(str::trim).filter(|entry| !entry.is_empty());
+        entries
+            .map(|entry| Some((entry.to_owned(), Pick::parse(entry)?)))
+            .collect::<Option<_>>()
+            .unwrap_or_else(|| {
+                tracing::warn!("BAREMETAL_SHADER_OPT_B_PICK={list} is not a list of picks: all second forms run");
+                Vec::new()
+            })
+    })
+}
+
+/// The entry of [`picks`] that is due: the phase of the schedule, counted from 0.
+static PICKED: AtomicUsize = AtomicUsize::new(0);
+
+fn picked() -> Option<&'static (String, Pick)> {
+    let picks = picks();
+    picks.get(PICKED.load(Relaxed).checked_rem(picks.len())?)
+}
+
+/// Whose second forms run now, where [`Switch::ShaderOptB`] has them on.
+pub(super) fn pick() -> Pick {
+    picked().map_or(Pick::All, |&(_, pick)| pick)
+}
 
 /// Whether this run may switch.
 pub(super) fn scheduled() -> bool {
@@ -173,8 +241,12 @@ impl Schedule {
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
-                Switch::MetalRtRefit => registered.on(),
+                Switch::MetalRtRefit | Switch::MetalRtRefitBunch | Switch::MetalRtHold => {
+                    registered.on()
+                }
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
+                // Its programs are looked at from the start.
+                Switch::BvhSkip => super::bvh_skip::at_launch(),
                 // The registry of fences is made as the title starts; a heap's maps are made fast or not with the heap.
                 Switch::FenceOfflock => registered.on(),
                 Switch::TwinBits => registered.value() != "0",
@@ -311,7 +383,9 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         let _submit = submit_order.lock().unwrap_or_else(|e| e.into_inner());
         frame_time::report(phase);
         let overrides = schedule.overrides(next);
-        tracing::warn!("ab phase {}: {}", next.number, schedule.label(overrides));
+        PICKED.store(next.number as usize - 1, Relaxed);
+        let pick = picked().map_or(String::new(), |(entry, _)| format!(",BAREMETAL_SHADER_OPT_B_PICK={entry}"));
+        tracing::warn!("ab phase {}: {}{pick}", next.number, schedule.label(overrides));
         next.started = Instant::now();
         OVERRIDES.store(overrides, Relaxed);
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
@@ -319,7 +393,12 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         let held = |switch: Switch| switch.selected(overrides) == Some(false);
-        structures::hold_refits(held(Switch::MetalRtRefit), held(Switch::MetalRtTopRefit));
+        structures::hold_refits(
+            held(Switch::MetalRtRefit),
+            held(Switch::MetalRtTopRefit),
+            held(Switch::MetalRtRefitBunch),
+            held(Switch::MetalRtHold),
+        );
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
@@ -424,6 +503,22 @@ mod tests {
         let [on, off] = [1, 2].map(|number| schedule.overrides(Phase { number, started: Instant::now() }));
         assert!(Switch::resolve(on, Switch::SlotRuns, false) && !Switch::resolve(off, Switch::SlotRuns, true));
         assert!(!Switch::resolve(on, Switch::ArgPlan, false));
+    }
+
+    #[test]
+    fn a_pick_takes_programs_by_place_or_by_name() {
+        let takes = |entry: &str| {
+            let pick = Pick::parse(entry).unwrap();
+            [(0x2f03_a2df, 0), (0x4268_3eeb, 1), (0xcbf9_b65f, 2), (0xe318_72b8, 3)].map(|(program, place)| pick.takes(program, place))
+        };
+        assert_eq!(takes("0"), [true; 4]);
+        assert_eq!((takes("1"), takes("11")), ([false, true, false, true], [true, false, true, false]));
+        assert_eq!((takes("2"), takes("12")), ([false, false, true, true], [true, true, false, false]));
+        assert_eq!((takes("10"), takes("20")), ([false; 4], [true; 4]));
+        assert_eq!((takes("cbf9b65f"), takes("-cbf9b65f")), ([false, false, true, false], [true, true, false, true]));
+        for wrong in ["21", "-1", "cbf9b65", "cbf9b65g", "all"] {
+            assert_eq!(Pick::parse(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

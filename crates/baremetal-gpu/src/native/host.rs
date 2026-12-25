@@ -354,7 +354,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     /// The second form of a compute program (`BAREMETAL_SHADER_OPT_B`), by the address of its first;
     /// the library keeps both.
-    pub(super) second_forms: RefCell<CacheMap<usize, Rc<ComputePso<B>>>>,
+    pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -4753,13 +4753,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return Err(e.into());
                     }
                 };
-                self.backend
-                    .write_buffer(&heap.heap, index, &buf, ptr, size);
                 let typed_info = typed_buffer(&view, &resources);
+                // Every scan writes a direct view again, and an earlier command may still read its entry as a texel buffer.
+                let texels = direct_guest && self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
+                    .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain);
+                let kept = typed_info.is_some_and(|(fmt, writable, _)| {
+                    texels && self.backend.write_typed_buffer(&heap.heap, index, &buf, ptr, size, fmt, writable)
+                });
+                if !kept { self.backend.write_buffer(&heap.heap, index, &buf, ptr, size); }
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
-                match typed_info {
+                match typed_info.filter(|_| !kept) {
                     Some((fmt, writable, is_explicit)) => {
                         heap.typed_pending.borrow_mut().set_with_meta(
                             index,
@@ -7719,6 +7724,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
+                    #[cfg(target_os = "macos")]
+                    self.count_structure_readers(c);
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     let prep_idx = arena.prep.preps.len();
@@ -7939,6 +7946,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
         #[cfg(not(target_os = "macos"))]
         let second_on = false;
+        #[cfg(target_os = "macos")]
+        let pick = super::ab::pick();
         let mut in_second = 0;
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
@@ -7991,6 +8000,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     // Both forms bind what the first does.
                     let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
+                    #[cfg(target_os = "macos")]
+                    let second = second.filter(|s| pick.takes(s.program, s.place));
+                    let second = second.map(|s| &s.pso);
                     in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
                         pipeline: &second.unwrap_or(pso).pso,

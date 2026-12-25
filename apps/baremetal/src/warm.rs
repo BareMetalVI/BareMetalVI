@@ -487,6 +487,9 @@ pub fn before_title() {
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
     );
+    if let Some(places) = shaders::second_forms_by_place() {
+        tracing::info!("second forms by place: {places}");
+    }
 }
 
 /// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new

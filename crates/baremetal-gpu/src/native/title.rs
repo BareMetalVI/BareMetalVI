@@ -307,17 +307,17 @@ pub(super) fn value_events_at_launch() -> u8 {
     static LAUNCH: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LAUNCH.get_or_init(|| match baremetal_core::switches::VALUE_EVENTS.value().trim() {
         "1" => 1,
-        "2" => 2,
+        "2" | "verify" => 2,
         _ => 0,
     })
 }
 
-/// [`value_events_at_launch`], 0 in an A/B phase that turns it off.
+/// [`value_events_at_launch`], one less in an A/B phase that turns it off: `2` is tried against `1`.
 fn value_events() -> u8 {
     let launch = value_events_at_launch();
     #[cfg(target_os = "macos")]
     if !super::ab::Switch::ValueEvents.enabled(launch != 0) {
-        return 0;
+        return launch.saturating_sub(1);
     }
     launch
 }
@@ -759,6 +759,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// What the scan of the submission in progress found, for its lists that will be held.
     #[cfg(target_os = "macos")]
     pub(super) held_first: Option<Rc<super::textures::bake::HeldScan<B>>>,
+    /// With `BAREMETAL_VALUE_EVENTS=verify`: what went to the GPU ahead of a value.
+    #[cfg(target_os = "macos")]
+    pub(super) held_late: Option<Vec<super::textures::bake::held_late::Sent<B>>>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -970,6 +973,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_scanned: Default::default(),
             #[cfg(target_os = "macos")]
             held_first: None,
+            #[cfg(target_os = "macos")]
+            held_late: (baremetal_core::switches::VALUE_EVENTS.value().trim() == "verify").then(Vec::new),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -1472,6 +1477,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         self.timer_pump_handoff.pumped();
         #[cfg(target_os = "macos")]
+        self.look_late();
+        #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
         if !self.held.is_empty() || self.host.holds_fills() {
@@ -1519,6 +1526,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            #[cfg(target_os = "macos")]
+            held_late,
             ..
         } = self;
         let memory = host.memory();
@@ -2036,6 +2045,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                     #[cfg(target_os = "macos")]
+                    if let Some(late) = held_late {
+                        super::textures::bake::held_late::Sent::note(
+                            late, &host.backend, &lower.borrow().value_fences, (&q, number), gpu_waits, &lists,
+                        );
+                    }
+                    #[cfg(target_os = "macos")]
                     if trace_heap {
                         executed.push(lists);
                     }
@@ -2263,6 +2278,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
         }
+        #[cfg(target_os = "macos")]
+        self.look_late();
         if self.held.is_empty() {
             if !self.prepared_held.is_empty() {
                 self.prepared_held.clear();
@@ -3066,7 +3083,9 @@ mod timer_cpu_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod gpu_wait_lowering_tests {
     use super::*;
+    use crate::descriptor::View;
     use crate::native::host::DescriptorBackend;
+    use crate::native::list::View as RootView;
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
     use baremetal_backend::resources::{
@@ -3979,6 +3998,84 @@ mod gpu_wait_lowering_tests {
             assert!(!t.held.holds_work(2), "{setting}: 8 ahead");
             assert!(t.lower.borrow().sent_ahead.is_empty());
         }
+    }
+
+    /// Two lists wait on the GPU, the second only because it is behind the first on its queue. Their tables declare
+    /// slots 0..3 and 2..5, and 8..11 and 10..13, and the word at `va + 1024` names a slot for both. `change` writes to
+    /// slots or that word, `late` only once both lists have run. Returns what `verify` counts.
+    fn looked_at_late(va: usize, late: bool, change: impl Fn(&dyn Fn(u64, View), &dyn Fn(u32))) -> [u64; 6] {
+        let (backing, memory) = test_pool(317, va);
+        let mut t = value_title(memory, 2);
+        t.held_late = Some(Vec::new());
+        let slots = Box::leak(vec![0u64; 32 * 4].into_boxed_slice()).as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, slots, 32).unwrap();
+        let word = backing.0.as_ptr().wrapping_add(1024).cast_mut().cast::<u32>();
+        // SAFETY: a word of the pool, which outlives the title's work.
+        let name = |index: u32| unsafe { word.write_volatile(index) };
+        let put = |slot: u64, view| crate::descriptor::record(slots + 32 * slot, view);
+        name(20);
+        let dispatch = |first: usize| {
+            let binding = Binding { heap: true, views: vec![(0, RootView::Cbv)], table_entries: vec![(1, 3)], ..Binding::default() };
+            let mut l = NativeList::default();
+            l.set_heaps(Some(&heap), None);
+            l.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
+            l.set_compute_root_view(0, va as u64 + 1024);
+            for table in [first, first + 2] {
+                l.set_compute_root_table(1, &heap, table);
+                l.dispatch(1, 1, 1).unwrap();
+            }
+            l
+        };
+        t.submit_synced(1, vec![(writes(va as u64, 1), vec![])]);
+        t.submit_synced(2, vec![(dispatch(0), vec![ge(va as u64, 1)])]);
+        t.submit_synced(2, vec![(dispatch(8), vec![])]);
+        assert!(t.held.is_empty(), "all on the GPU");
+        assert_eq!(t.look_late(), [0; 6], "the value is not there");
+        let mut gpu = Gpu::default();
+        assert_eq!(gpu.ready(&t), [0], "both wait for the writer");
+        if !late {
+            change(&put, &name);
+        }
+        for _ in 0..if late { 3 } else { 1 } {
+            gpu.run(&t, 0);
+        }
+        if late {
+            change(&put, &name);
+        }
+        let counts = t.look_late();
+        assert_eq!(t.look_late(), [0; 6], "each once");
+        counts
+    }
+
+    /// `verify`: a slot that a table declares and that is written between the encoding of a list and the value it waits
+    /// for counts, for the list behind it on the queue too. One that no table declares does not, and one written once
+    /// both have run cannot be told.
+    #[test]
+    fn verify_counts_slots_written_while_their_list_waits_on_the_gpu() {
+        let view = || View::Constant(0x5b00_0800, 256);
+        let of = |late, slot| looked_at_late(0x5b00_0000, late, |put, _| put(slot, view()));
+        // Pieces, slots (5 of each, and the one that a constant of the second names), differs, named, missed, unjudged.
+        assert_eq!(of(false, 1), [2, 11, 1, 0, 0, 0]);
+        assert_eq!(of(false, 12), [2, 11, 1, 0, 0, 0], "the list behind");
+        assert_eq!(of(false, 6), [2, 11, 0, 0, 0, 0], "no table's");
+        assert_eq!(of(true, 1), [2, 11, 0, 0, 0, 1], "after they have run");
+    }
+
+    /// `verify`: a constant that names another slot by the time of the value counts, and again if that slot has a
+    /// texture that its entry does not show: nothing made it, as nothing knew the name.
+    #[test]
+    fn verify_counts_textures_named_while_their_list_waits_on_the_gpu() {
+        let va = 0x5b80_0000;
+        let texture = crate::resource::test_texture_at(va as u64 + 2048, (8, 8), 1, 28, baremetal_formats::texture::Swizzle::LINEAR.0, 0) as usize;
+        let of = |late, shown: bool| {
+            looked_at_late(va, late, |put, name| {
+                put(21, if shown { View::Shader(texture, None) } else { View::Constant(va as u64 + 2048, 256) });
+                name(21);
+            })
+        };
+        assert_eq!(of(false, false), [2, 11, 0, 1, 0, 0], "names are looked at for the second alone");
+        assert_eq!(of(false, true), [2, 11, 0, 1, 1, 0]);
+        assert_eq!(of(true, true), [2, 11, 0, 0, 0, 1], "after they have run");
     }
 
     /// A wait whose value no list on the GPU will write is never put there: it stays held on the

@@ -37,7 +37,7 @@ use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 type State = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -293,6 +293,11 @@ pub(crate) struct Structures {
     /// The submission being put together traces rays.
     rays: bool,
     refit: bool,
+    bunch: bool,
+    /// Frames so far, and the top levels built in this one: the next begins as one is built again,
+    /// or after 32.
+    frame: u32,
+    seen: Vec<u64>,
     /// [`Metal::with_top_refits`].
     tops: u32,
     /// With refits on, or the census, which counts what they would do.
@@ -626,6 +631,9 @@ impl Structures {
             census,
             rays: false,
             refit,
+            bunch: refit::bunch(),
+            frame: 0,
+            seen: Vec::new(),
             tops: metal.top_refits,
             reports,
         })
@@ -673,6 +681,17 @@ impl Structures {
     fn standing(&self, dest: u64) -> Option<&Rc<Built>> {
         let built = self.map.get(&dest);
         built.filter(|b| Rc::strong_count(b) == 1 && b.whole())
+    }
+
+    /// Whether nothing is built for `job` while [`refit::holds`]. The top level at its address goes,
+    /// so that no ray, then or right after, meets one older than the title's instances.
+    fn leaves_out(&mut self, job: &Job) -> bool {
+        if let Level::Top(_) = job.level {
+            self.put(job.dest, None);
+            return true;
+        }
+        let stands = self.map.get(&job.dest).filter(|b| b.whole());
+        job.flags & PERFORM_UPDATE != 0 && stands.inspect(|b| b.used.set(self.calls)).is_some()
     }
 
     /// Builds the structure at `dest`: into the object that stands there if it is large
@@ -1034,6 +1053,11 @@ impl Structures {
         let geometries = match &job.level {
             Level::Top(instances) if instances.is_empty() => return Ok(self.empty.clone()),
             Level::Top(instances) => {
+                if self.seen.contains(&job.dest) || self.seen.len() == 32 {
+                    self.frame = self.frame.wrapping_add(1);
+                    self.seen.clear();
+                }
+                self.seen.push(job.dest);
                 if let Some(census) = &mut self.census {
                     let stands = |b: &Rc<Built>| b.top.is_none() && b.whole();
                     census.top(job.dest, job.flags, instances, |at| {
@@ -1082,8 +1106,9 @@ impl Structures {
         let standing = self.standing(job.dest);
         let mut base = standing.map(|b| b.base.clone());
         let stood = standing.and_then(|b| b.tree.take());
+        let bunched = (self.bunch && refit::may_bunch()).then_some(self.frame);
         let reports = self.reports.as_mut();
-        let mut tree = reports.map(|(_, counts)| refit::next(job, geometries, stood, counts));
+        let mut tree = reports.map(|(_, c)| refit::next(job, geometries, bunched, stood, c));
         let refit = self.refit && tree.as_ref().is_some_and(|(_, refit)| *refit);
         let passes = prepared.decodes.len();
         let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
@@ -1165,8 +1190,12 @@ impl Structures {
             prepared.decoded = self.work(dev, bytes).ok();
         }
         let (mut stage, mut out) = (Stage::default(), 0);
+        let holds = refit::holds();
         for op in ops {
             match op {
+                StructureOp::Build(job) if holds && self.leaves_out(job) => {
+                    frame_time::count(Metric::RtHeld, 1);
+                }
                 StructureOp::End(at) => self.put(*at, None),
                 StructureOp::Copy { dest, source } if dest == source => {}
                 StructureOp::Copy { dest, source } => {

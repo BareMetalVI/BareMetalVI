@@ -5993,7 +5993,8 @@ fn a_dispatch_runs_the_second_form_of_its_program() {
     };
     let at = |pso: &Rc<ComputePso<Recording>>| std::ptr::from_ref(&pso.pso) as usize;
     assert_eq!(ran(), [(at(&first), 8), (at(&single), 2)]);
-    h.second_forms.borrow_mut().insert(Rc::as_ptr(&first) as usize, second.clone());
+    let form = super::super::shaders::SecondForm { pso: second.clone(), program: 0, place: 0 };
+    h.second_forms.borrow_mut().insert(Rc::as_ptr(&first) as usize, form);
     assert_eq!(ran(), [(at(&second), 8), (at(&single), 2)]);
 }
 
