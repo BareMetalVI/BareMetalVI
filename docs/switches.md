@@ -492,6 +492,8 @@ vehicles come and go slowly, so give those two long phases.
 schedule stands for their launch value.
 `BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the
 schedule is their launch value, and in a phase with `0` every structure is built in full.
+`BAREMETAL_LIST_TARGETS_LOCAL` is live. `BAREMETAL_FENCE_OFFLOCK` and `BAREMETAL_PROBES_ASYNC` too, in a
+run started with them on: the list of fences and the probe thread are made at the start.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
 
@@ -1085,6 +1087,10 @@ What the frame's command buffers wait for on the GPU before they start:
 - `lone_signals`, `lone_waits`: command buffers without any list, for a title Signal by itself and
   for the GPU waits before a present; they are part of `executes`. `execute_lone`: the submit
   thread's time in them.
+- `refreshes_left`: due fence refreshes a sync or submit hold left to the next drop of the title
+  lock (`BAREMETAL_LIST_TARGETS_LOCAL=1`). `fence_offlock_hits`: fence polls, waits and signals done
+  without that lock (`BAREMETAL_FENCE_OFFLOCK=1`). `probe_worker`: texture probe reads on the thread
+  of `BAREMETAL_PROBES_ASYNC=1`; `sync_probe` is what the submitting thread still reads.
 - `value_event_early`: memory values whose event was past their number before the list that writes
   them had run, because another queue's later write was done first. A list waiting for one could
   start too early. Counted when a pump sees it, so there may be more. 0 with

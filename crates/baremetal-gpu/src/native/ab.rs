@@ -37,10 +37,13 @@ pub(super) enum Switch {
     ShaderOptB,
     MetalRtRefit,
     MetalRtTopRefit,
+    ListTargetsLocal,
+    FenceOfflock,
+    ProbesAsync,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 24] = [
+    const ALL: [(Self, switches::Switch); 27] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -65,6 +68,9 @@ impl Switch {
         (Self::ShaderOptB, switches::SHADER_OPT_B),
         (Self::MetalRtRefit, switches::METAL_RT_REFIT),
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
+        (Self::ListTargetsLocal, switches::LIST_TARGETS_LOCAL),
+        (Self::FenceOfflock, switches::FENCE_OFFLOCK),
+        (Self::ProbesAsync, switches::PROBES_ASYNC),
     ];
 
     /// The switch whose full name is `name`.
@@ -169,6 +175,8 @@ impl Schedule {
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
                 Switch::MetalRtRefit => registered.on(),
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
+                // The registry of fences and the probe worker are made as the title starts.
+                Switch::FenceOfflock | Switch::ProbesAsync => registered.on(),
                 _ => true,
             };
             if !ready {
@@ -457,11 +465,14 @@ mod tests {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
         assert!(Schedule::parse("HIT_SKIP=1;2s").is_ok());
+        assert!(Schedule::parse("LIST_TARGETS_LOCAL=1;2s").is_ok());
         for (spec, on) in [
             ("FAST_ORDER=0;60s", baremetal_metal::gfx::fast_order_at_launch()),
             ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
+            ("FENCE_OFFLOCK=1;60s", switches::FENCE_OFFLOCK.on()),
+            ("PROBES_ASYNC=1;60s", switches::PROBES_ASYNC.on()),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
         }

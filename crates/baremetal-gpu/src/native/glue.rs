@@ -163,10 +163,14 @@ impl std::ops::DerefMut for TitleGuard {
 }
 
 /// `BAREMETAL_LIST_TARGETS_LOCAL` (#167). Recording targets, clears and `DREW` off `TITLE` is
-/// always on here (`list_local::try_targets`, `defer_drew`); the switch keeps only the skipped
-/// refresh on sync and submit lock drops.
-fn list_targets_local() -> bool {
-    baremetal_core::switch_on!(baremetal_core::switches::LIST_TARGETS_LOCAL)
+/// always on here (`list_local::try_targets`, `defer_drew`); the switch keeps only this: a due
+/// refresh is left to the next lock drop after a sync or submit hold.
+fn leaves_refresh(kind: Metric) -> bool {
+    let launch = baremetal_core::switch_on!(baremetal_core::switches::LIST_TARGETS_LOCAL);
+    let leaves = matches!(kind, Metric::HoldSync | Metric::HoldSubmit)
+        && super::ab::Switch::ListTargetsLocal.enabled(launch);
+    frame_time::count(Metric::RefreshesLeft, u64::from(leaves));
+    leaves
 }
 
 impl Drop for TitleGuard {
@@ -178,9 +182,7 @@ impl Drop for TitleGuard {
         if let Some(guard) = self.guard.as_mut() {
             if !std::thread::panicking()
                 && REFRESH_DUE.load(Ordering::Acquire)
-                // BAREMETAL_LIST_TARGETS_LOCAL (#167): a sync or submit hold leaves the refresh to
-                // the next lock drop.
-                && !(matches!(self.kind, Metric::HoldSync | Metric::HoldSubmit) && list_targets_local())
+                && !leaves_refresh(self.kind)
                 && let Some(t) = guard.as_mut()
             {
                 const MAX_CONSECUTIVE_DEFERS: u32 = 4;
@@ -1512,7 +1514,7 @@ impl ProbeWorker {
                 .name("baremetal probes".into())
                 .spawn(move || {
                     for jobs in jobs_rx {
-                        let timer = Timer::new(Metric::SyncProbe);
+                        let timer = Timer::new(Metric::ProbeWorker);
                         let results = super::textures::read_probes(jobs);
                         drop(timer);
                         if results_tx.send(results).is_err() {
@@ -2090,7 +2092,12 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
                 let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
-                    w.hand_over(snapshot);
+                    // A worker is there only in a run started with the switch on.
+                    if super::ab::Switch::ProbesAsync.enabled(true) {
+                        w.hand_over(snapshot);
+                    } else {
+                        probes = Some(snapshot);
+                    }
                     initial
                 } else {
                     t.dirty_jobs()

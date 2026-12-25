@@ -216,10 +216,14 @@ metrics! {
     DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
+    // Due refreshes a sync or submit hold left to the next lock drop (`BAREMETAL_LIST_TARGETS_LOCAL`).
+    RefreshesLeft => ("refreshes_left", Count),
     Submits => ("submits", Count),
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
+    // The same reads on the worker of `BAREMETAL_PROBES_ASYNC`.
+    ProbeWorker => ("probe_worker", Ms),
     PipeOfflock => ("pipe_offlock", Ms),
     PipeOfflocks => ("pipe_offlocks", Count),
     ProbeReads => ("probe_reads", Count),
@@ -570,7 +574,7 @@ impl Metric {
             self,
             Self::HoldSubmit | Self::HoldSync | Self::HoldTimer | Self::HoldList
                 | Self::HoldMirror | Self::HoldResource | Self::HoldFence
-                | Self::SyncProbe | Self::SyncPrepare | Self::Execute | Self::Backend
+                | Self::SyncProbe | Self::ProbeWorker | Self::SyncPrepare | Self::Execute | Self::Backend
         )
     }
 
@@ -613,6 +617,8 @@ impl Metric {
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
+                    | Self::RefreshesLeft | Self::FenceOfflockHits
+                    | Self::TimerFences | Self::CopyBack | Self::Twin
             )
     }
 }
