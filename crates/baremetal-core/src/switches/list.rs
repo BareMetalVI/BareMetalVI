@@ -444,6 +444,8 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SLOT_COPIES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SLOT_RUNS, the views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25)", requires SLOT_RUNS;
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
         "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
     SLOT_VIEWS: Bool = "off", Gpu, Experimental, OnlyOne,

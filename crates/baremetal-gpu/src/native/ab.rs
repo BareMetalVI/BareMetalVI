@@ -55,10 +55,11 @@ pub(super) enum Switch {
     CheckEarly,
     LightLayers,
     KeepTypedViews,
+    SlotCopies,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 42] = [
+    const ALL: [(Self, switches::Switch); 43] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -101,6 +102,7 @@ impl Switch {
         (Self::CheckEarly, switches::CHECK_EARLY),
         (Self::LightLayers, switches::LIGHT_LAYERS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
+        (Self::SlotCopies, switches::SLOT_COPIES),
     ];
 
     /// The switch whose full name is `name`.
