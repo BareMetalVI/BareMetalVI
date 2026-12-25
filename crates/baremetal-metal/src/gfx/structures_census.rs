@@ -4,6 +4,9 @@
 //! The bytes are the CPU's view as the submission is prepared: what the GPU still writes ahead of
 //! the build is seen one build late. A level that never changes counts as the same all the same; the
 //! count says whether a skip is worth looking for, not which builds could be skipped.
+//!
+//! And of the top levels: which of them programs are given, and how far from the camera what they
+//! name is.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -13,6 +16,47 @@ pub(super) struct Census {
     /// By destination: the hashes of the last build's [`PARTS`].
     last: FastMap<u64, [u64; PARTS.len()]>,
     now: Period,
+    /// By destination, since the last line of the log.
+    tops: BTreeMap<u64, Top>,
+    bottoms: FastMap<u64, Bottom>,
+    /// By top level: the bottom levels its last build named, by instance.
+    places: FastMap<u64, Vec<u64>>,
+}
+
+/// Metres from the camera that the bottom levels are sorted by.
+const NEAR: [f32; 6] = [4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+
+#[derive(Default, Debug)]
+struct Top {
+    builds: u64,
+    flags: u32,
+    instances: u64,
+    /// Of those, the ones a ray can meet.
+    met: u64,
+    /// Builds whose every instance names the bottom level it named in the build before.
+    same_places: u64,
+    /// Dispatches given it.
+    bound: u64,
+}
+
+#[derive(Default)]
+struct Bottom {
+    triangles: u64,
+    geometries: usize,
+    builds: u64,
+    /// From the description and bytes of the build before.
+    unchanged: u64,
+    /// Its first corner, which stands for where it is.
+    corner: [f32; 3],
+    /// How near the camera, which the title's positions are from, an instance that a ray can meet
+    /// came, and the top levels with such an instance.
+    nearest: Option<f32>,
+    tops: Vec<u64>,
+}
+
+/// `p` moved by the 3x4 transform `t`.
+fn moved(t: &[f32; 12], p: [f32; 3]) -> [f32; 3] {
+    [0, 4, 8].map(|r| t[r] * p[0] + t[r + 1] * p[1] + t[r + 2] * p[2] + t[r + 3])
 }
 
 /// What a build is told apart by: seven parts of its description, then the bytes.
@@ -153,6 +197,19 @@ impl Census {
                 }
             }
         }
+        let corner = geometries
+            .iter()
+            .find(|g| g.vertex_format == 6 && g.triangles() > 0)
+            .and_then(|g| {
+                let (_, ptr) = resolve(g.vb, 12)?;
+                // SAFETY: the 12 mapped bytes `resolve` found; any value will do.
+                let p = unsafe { ptr.cast::<[f32; 3]>().read_unaligned() };
+                Some(g.transform.as_ref().map_or(p, |t| moved(t, p)))
+            });
+        let b = self.bottoms.entry(dest).or_default();
+        b.builds += 1;
+        (b.triangles, b.geometries) = (triangles, geometries.len());
+        b.corner = corner.unwrap_or_default();
         let p = &mut self.now;
         p.builds += 1;
         p.geometries += geometries.len() as u64;
@@ -191,7 +248,53 @@ impl Census {
             p.same_bytes += u64::from(b);
             p.same_both += u64::from(d && b);
             p.same_triangles += if d && b { triangles } else { 0 };
+            if let Some(bottom) = self.bottoms.get_mut(&dest) {
+                bottom.unchanged += u64::from(d && b);
+            }
         }
+    }
+
+    /// Ahead of the build of a top level at `at`; `stands` tells which bottom levels do.
+    pub(super) fn top(
+        &mut self,
+        at: u64,
+        flags: u32,
+        instances: &[[u32; 16]],
+        stands: impl Fn(u64) -> bool,
+    ) {
+        let top = self.tops.entry(at).or_default();
+        top.builds += 1;
+        top.flags |= flags;
+        top.instances += instances.len() as u64;
+        let named: Vec<u64> = instances
+            .iter()
+            .map(|d| u64::from(d[14]) | u64::from(d[15]) << 32)
+            .collect();
+        for (d, &bottom) in instances.iter().zip(&named) {
+            let t: [f32; 12] = std::array::from_fn(|k| f32::from_bits(d[k]));
+            if d[12] >> 24 == 0 || !in_bounds(&t) || !invertible(&t) || !stands(bottom) {
+                continue;
+            }
+            top.met += 1;
+            if let Some(b) = self.bottoms.get_mut(&bottom) {
+                let far = moved(&t, b.corner)
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f32>()
+                    .sqrt();
+                b.nearest = Some(b.nearest.map_or(far, |near| near.min(far)));
+                if !b.tops.contains(&at) {
+                    b.tops.push(at);
+                }
+            }
+        }
+        top.same_places += u64::from(self.places.get(&at) == Some(&named));
+        self.places.insert(at, named);
+    }
+
+    /// A dispatch is given the top level at `at`.
+    pub(super) fn bound(&mut self, at: u64) {
+        self.tops.entry(at).or_default().bound += 1;
     }
 
     pub(super) fn left_out(&mut self, transform: &[f32; 12], met: bool) {
@@ -207,6 +310,48 @@ impl Census {
             places = self.last.len(),
             "metal rt census: {:?}",
             std::mem::take(&mut self.now)
+        );
+        let tops = std::mem::take(&mut self.tops);
+        for (at, top) in tops.iter().take(16) {
+            tracing::info!(tops = tops.len(), "metal rt top {at:#x}: {top:?}");
+        }
+        let mut bottoms: Vec<_> = std::mem::take(&mut self.bottoms).into_values().collect();
+        // By distance, then beyond the last and those no ray can meet.
+        let mut near = [[0u64; 4]; NEAR.len() + 2];
+        for b in &bottoms {
+            let at = b.nearest.map_or(NEAR.len() + 1, |d| {
+                NEAR.iter().filter(|&&near| d >= near).count()
+            });
+            let bound = |at| tops.get(at).is_some_and(|t: &Top| t.bound > 0);
+            let all = b.builds * b.triangles;
+            let given = if b.tops.iter().any(bound) { all } else { 0 };
+            let counts = [b.builds, all, b.unchanged * b.triangles, given];
+            for (sum, n) in near[at].iter_mut().zip(counts) {
+                *sum += n;
+            }
+        }
+        tracing::info!(
+            "metal rt near [builds, triangles, unchanged, given to programs], under {NEAR:?} m, beyond, out of reach: {near:?}"
+        );
+        bottoms.sort_by_key(|b| std::cmp::Reverse(b.triangles * b.builds));
+        let largest: Vec<_> = bottoms
+            .iter()
+            .take(16)
+            .map(|b| {
+                let (far, tops) = (b.nearest.unwrap_or(-1.0), b.tops.len());
+                let Bottom {
+                    triangles,
+                    geometries,
+                    builds,
+                    unchanged,
+                    ..
+                } = b;
+                format!("{triangles}/{geometries} x{builds} ={unchanged} {far:.0}m in {tops}")
+            })
+            .collect();
+        tracing::info!(
+            "metal rt largest [triangles/geometries xbuilds =unchanged distance in tops]: {}",
+            largest.join(", ")
         );
     }
 }
@@ -231,6 +376,40 @@ mod tests {
         }
         assert_eq!(census.now.left_out[&("small", false)], 1);
         assert_eq!(census.now.lost, Some(scaled(1.0, 2.0 * FAR)));
+    }
+
+    #[test]
+    fn a_top_level_tells_how_near_its_bottom_levels_come_and_which_keep_their_places() {
+        let mut census = Census::default();
+        let bottom = Bottom {
+            corner: [0.0, 3.0, 0.0],
+            ..Bottom::default()
+        };
+        census.bottoms.insert(7, bottom);
+        let instance = |x: f32, mask: u32, bottom: u32| {
+            let mut d = [0u32; 16];
+            for (k, v) in [(0, 1.0), (5, 1.0), (10, 1.0), (3, x)] {
+                d[k] = v.to_bits();
+            }
+            (d[12], d[14]) = (mask << 24, bottom);
+            d
+        };
+        // Masked out, or of a level that does not stand: neither is met.
+        for x in [40.0, 4.0] {
+            let list = [
+                instance(x, 0xFF, 7),
+                instance(1.0, 0, 7),
+                instance(1.0, 0xFF, 9),
+            ];
+            census.top(1, PREFER_FAST_BUILD, &list, |b| b == 7);
+        }
+        census.top(1, 0, &[instance(9.0, 0xFF, 7)], |_| true);
+        census.bound(1);
+        let b = &census.bottoms[&7];
+        assert_eq!((b.nearest, &b.tops[..]), (Some(5.0), &[1][..]));
+        let t = &census.tops[&1];
+        assert_eq!((t.builds, t.flags, t.instances), (3, PREFER_FAST_BUILD, 7));
+        assert_eq!((t.met, t.same_places, t.bound), (3, 1, 1));
     }
 
     #[test]

@@ -336,7 +336,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
 | `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0: per encoder; heap: heap sets; other: +pool &gt;16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15) |
 | `BAREMETAL_METAL_RT` | bool | off | only 1 | experimental | Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge) |
-| `BAREMETAL_METAL_RT_CENSUS` | bool | off | only 1 | diagnostic | Logs the sizes and formats of the bottom levels built and how many had the inputs of their last build (CPU cost) (needs `BAREMETAL_METAL_RT`) |
+| `BAREMETAL_METAL_RT_CENSUS` | bool | off | only 1 | diagnostic | Logs the sizes, formats and distances of the bottom levels built, how many had the inputs of their last build, and which top levels programs are given (CPU cost) (needs `BAREMETAL_METAL_RT`) |
 | `BAREMETAL_METAL_RT_REFIT` | bool | off | only 1 | experimental | Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge) (needs `BAREMETAL_METAL_RT`) |
 | `BAREMETAL_MSC_DYLIB` | string | /usr/local/lib/libmetalirconverter.dylib | value | stable | Path to the Metal Shader Converter library; unset or empty uses the installed default |
 | `BAREMETAL_MSC_TARGET` | enum | off | value | experimental | 1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15) |

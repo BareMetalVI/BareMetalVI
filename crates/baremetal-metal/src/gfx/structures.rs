@@ -898,6 +898,12 @@ impl Structures {
         let geometries = match &job.level {
             Level::Top(instances) if instances.is_empty() => return Ok(self.empty.clone()),
             Level::Top(instances) => {
+                if let Some(census) = &mut self.census {
+                    let stands = |b: &Rc<Built>| b.top.is_none() && b.whole();
+                    census.top(job.dest, job.flags, instances, |at| {
+                        self.map.get(&at).is_some_and(stands)
+                    });
+                }
                 let (side, named) = self.instances(dev, instances)?;
                 let descriptor = top_descriptor(&side, instances.len(), usage);
                 let object = self.build(dev, prepared, stage, job.dest, true, descriptor, false)?;
@@ -1228,6 +1234,9 @@ impl Metal {
     /// every ray misses, where none is. `None` where the device builds no structure.
     pub(crate) fn top_level_header(&self, title: Option<u64>) -> Option<u64> {
         let mut s = self.structures()?.borrow_mut();
+        if let (Some(census), Some(at)) = (&mut s.census, title) {
+            census.bound(at);
+        }
         let built = title
             .and_then(|at| s.map.get(&at))
             .filter(|b| b.top.is_some() && b.whole())
