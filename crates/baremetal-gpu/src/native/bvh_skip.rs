@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn a_program_that_is_given_a_structure_is_found() {
         const AT: u64 = 0x1_0000;
-        let mut h = NativeHost::new(Recording::default());
+        let h = NativeHost::new(Recording::default());
         let records = [[0u32; 8]; 4];
         let start = records.as_ptr() as u64;
         let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
