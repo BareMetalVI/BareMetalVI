@@ -392,6 +392,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    /// What [`Self::count_again`] counted, for tests.
+    #[cfg(test)]
+    unregistered_again: Cell<u64>,
     quick_buffer_cleanup: mirror_cache::PrepMode,
     quick_run: quick_run::Switch,
     remirror_fast: quick_run::Switch,
@@ -1062,6 +1065,12 @@ impl Nothing {
         }
     }
 
+    /// The view's resource is gone or not registered: counted by the light trace too.
+    #[cfg(target_os = "macos")]
+    fn no_resource(self) -> bool {
+        matches!(self, Nothing::DeadView | Nothing::Unregistered)
+    }
+
     #[cfg(target_os = "macos")]
     fn metric(self) -> Metric {
         match self {
@@ -1119,6 +1128,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             entry_missed: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            #[cfg(test)]
+            unregistered_again: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
             quick_run: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_RUN)),
             remirror_fast: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::REMIRROR_FAST)),
@@ -4477,6 +4488,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Self::forget_entry(heap, index);
                 tables(words);
                 self.count_quick(record, Some(kind), false);
+                self.count_again(kind, heap.pending_mirror.borrow().get(&index).copied(), &record);
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, constant, words } => {
@@ -4579,7 +4591,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
         #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
+        if self.trace_mirrors || nothing.is_some_and(Nothing::no_resource) {
             use mirror_cache::Miss;
             let reason = if !self.cache_mirrors { Miss::Disabled } else if matches!(nothing, Some(Nothing::Foreign | Nothing::Empty)) {
                 Miss::Uncacheable
@@ -4599,6 +4611,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (record, nothing, constant);
+    }
+
+    /// Counts an entry whose view could not be made for want of its resource, if the look before (`noted`) already left the
+    /// entry as it was for the same view.
+    fn count_again(&self, nothing: Nothing, noted: Option<super::list::PendingMirror>, record: &[u8; 12]) {
+        if nothing == Nothing::Unregistered && noted.is_some_and(|(before, ..)| before == *record) {
+            #[cfg(test)]
+            self.unregistered_again.set(self.unregistered_again.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::MissUnregisteredAgain, 1);
+        }
     }
 
     /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
@@ -4701,7 +4724,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 || !matches!(&decoded, Some(Decoded::Buffer { addr, .. }) if *addr != 0)
                 || typed_buffer(&view, &resources).is_some());
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
-        let Some(decoded) = decoded else { return Ok(false); };
+        let Some(decoded) = decoded else {
+            self.count_again(nothing, heap.pending_mirror.borrow().get(&index).copied(), &record);
+            return Ok(false);
+        };
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
@@ -7936,7 +7962,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         self.keep_typed_views();
         #[cfg(target_os = "macos")]
-        if frame_time::enabled() { frame_time::count(Metric::TypedPlain, self.typed_plain(batch_check.traces())); }
+        if frame_time::enabled() { self.count_typed_plain(lists, batch_check.traces()); }
         #[cfg(target_os = "macos")]
         self.name_typed_readers(lists);
         batch_check.report(self, lists, self.submissions.get());
