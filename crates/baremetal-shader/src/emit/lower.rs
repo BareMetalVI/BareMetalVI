@@ -7970,8 +7970,8 @@ impl<'a> Lower<'a> {
             Some((_, base)) => self.s.m.i32(base),
             None => self.vgprs(inst, addr.as_ref().ok_or_else(no_address)?, 1)?[0],
         };
-        // A lane that went round this code may hold any number there: it reads the first word.
-        let a = match guard.filter(|_| name.starts_with("ds_read") && walk::walked_outside(b)) {
+        // A lane outside EXEC may hold any number there: it reads the first word in this form.
+        let a = match guard.filter(|_| name.starts_with("ds_read") && walk::on()) {
             Some(on) if self.s.m.int_value(a).is_none() => {
                 let zero = self.s.m.i32(0);
                 self.s.m.select(self.cur, on, a, zero)

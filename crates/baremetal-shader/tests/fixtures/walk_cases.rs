@@ -308,6 +308,18 @@ pub const PLACE_IN_IT: &[u32] = &[
     0x4A04_0409, // v_add_nc_u32 v2, s9, v2
     0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
 ];
+// The same after a way out: a lane that is out walks on without its EXEC bit in groups of over 64.
+pub const THEN_PAST_A_WAY_OUT: &[u32] = &[
+    0x7E0A_02C1, // v_mov_b32 v5, -1
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+    0xBF88_0009, // s_cbranch_execz out
+    0x3A0A_02FF,
+    0x0000_0080, // v_xor_b32 v5, 0x80, v1
+    0xD8D8_0000,
+    0x0600_0005, // ds_read_b32 v6, v5
+    0x4A04_0506, // v_add_nc_u32 v2, v6, v2
+];
 
 // One thread alone writes, reads and writes a slot of shared memory, and reads itself as the first lane; the group reads the slot after the title's own barrier.
 pub const ONE_THREAD: &[u32] = &[

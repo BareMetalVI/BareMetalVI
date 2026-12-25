@@ -4,7 +4,9 @@
 use super::Options;
 use super::console_tests::{body_native, lower_body_options, lower_native_options};
 use super::lower::Lowered;
-use cases::{CASES, Case, IN_AN_IF, LOADS, PLACE_IN_IT, REFUSED, twice, with_lanes};
+use cases::{
+    CASES, Case, IN_AN_IF, LOADS, PLACE_IN_IT, REFUSED, THEN_PAST_A_WAY_OUT, twice, with_lanes,
+};
 
 mod cases {
     include!(concat!(
@@ -130,19 +132,28 @@ fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
 
 /// (Today's form is not run: it reads at the place itself, which the executor does not have.)
 #[test]
-fn a_lane_that_went_round_a_read_of_shared_memory_reads_inside_it() {
+fn a_lane_outside_a_read_of_shared_memory_reads_inside_it() {
+    const NOT_STORED: u32 = 0xCCCC_CCCC;
+    let past = [PLACE_IN_IT, THEN_PAST_A_WAY_OUT].concat();
     for (k, threads) in [(1, 64), (20, 64), (20, 128), (50, 256), (64, 128)] {
-        let new = translated(&below(PLACE_IN_IT, k), threads, WALK).unwrap();
-        assert!(new.walked, "below {k}, {threads}");
-        for reverse in [false, true] {
-            let run = new
-                .values
-                .as_ref()
-                .unwrap()
-                .run(threads as usize, &INPUT, reverse);
-            let want = |t: u32| if t < k { (t ^ 32) + 40 } else { 0 };
-            let want: Vec<_> = (0..threads).map(want).collect();
-            assert_eq!(run.output, want, "below {k}, {threads}, reverse {reverse}");
+        for (body, way_out) in [(PLACE_IN_IT, false), (&past, true)] {
+            let new = translated(&below(body, k), threads, WALK).unwrap();
+            assert!(new.walked, "below {k}, {threads}");
+            for reverse in [false, true] {
+                let run = new
+                    .values
+                    .as_ref()
+                    .unwrap()
+                    .run(threads as usize, &INPUT, reverse);
+                let read = |t: u32| if t < k { (t ^ 32) + 40 } else { 0 };
+                let want = |t: u32| match (way_out, t < 20) {
+                    (false, _) => read(t),
+                    (true, true) => read(t) + (t ^ 32),
+                    (true, false) => NOT_STORED,
+                };
+                let want: Vec<_> = (0..threads).map(want).collect();
+                assert_eq!(run.output, want, "below {k}, {threads}, reverse {reverse}");
+            }
         }
     }
 }
