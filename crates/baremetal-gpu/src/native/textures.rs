@@ -3462,6 +3462,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Only a title placement reaches here, never a table scan or descriptor copy. A
         // placement at the same address can now reclaim memory covered since the last one.
         self.host.placed_again(key);
+        #[cfg(target_os = "macos")]
+        self.note_placed(key);
         // Placed again while another placement covers it and its copy is still resident: the
         // title uses both views. The pair is exempt before either is cleared.
         if let Some(by) = self.covered.remove(&key)

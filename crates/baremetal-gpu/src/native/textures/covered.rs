@@ -105,7 +105,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Placed texture `key` for a log line: where, what, and how much of it its views show.
     #[cfg(target_os = "macos")]
-    fn placed_line(&self, key: usize) -> String {
+    pub(super) fn placed_line(&self, key: usize) -> String {
         let info = self.textures.get(&key).map(|t| &t.info).or_else(|| self.pending.get(&key)).or_else(|| self.copies_of.get(&key).map(|c| &c.1));
         let Some(i) = info else { return format!("{key:#x}, gone since") };
         let first = self.first_levels.get(&key).copied().unwrap_or(0);
