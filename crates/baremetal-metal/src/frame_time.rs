@@ -533,6 +533,10 @@ metrics! {
     GpuWaitsFenceReached => ("gpu_waits_fence_reached", Count),
     GpuWaitsFenceCbs => ("gpu_waits_fence_cbs", Count),
     GpuWaitRescues => ("gpu_wait_rescues", Count),
+    // Lists the title gave its compute queues (`BAREMETAL_TITLE_ASYNC`), and queue heads that had waited 100 ms or
+    // more for a memory value when they went on.
+    ComputeQueueLists => ("compute_queue_lists", Count),
+    HeldLong => ("held_long", Count),
     // Memory values lists write and wait for (`native/title.rs`, `BAREMETAL_VALUE_EVENTS`): writes
     // whose event was at their number before the writer had run, writes signalled on their queue's
     // own event, waits put on the GPU further ahead of the writer than the limit, and by how long.
@@ -661,7 +665,7 @@ impl Metric {
                     | Self::TypedUnchecked
                     | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
-                    | Self::GpuWaitRescues
+                    | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage

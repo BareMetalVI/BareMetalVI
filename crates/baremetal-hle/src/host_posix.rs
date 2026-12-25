@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
 use baremetal_gpu::clock;
+use baremetal_gpu::native::title_async;
 use baremetal_loader::native::seh::context::Context;
 use baremetal_loader::native::{self, seh, teb};
 use baremetal_platform::mem::{self, Protect};
@@ -794,6 +795,13 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     };
     let got = object.wait(timeout);
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
+    if got && ms == INFINITE && title_async::due(handle as usize) {
+        let idle = object.wait(Some(title_async::LIMIT));
+        title_async::change(idle);
+        if idle && object.give_back() {
+            sync::signalled();
+        }
+    }
     if got {
         WAIT_OBJECT_0
     } else {
@@ -1403,6 +1411,43 @@ mod clock_tests {
             let status = child.status().unwrap();
             assert!(status.success(), "clock rate {rate}: {status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod title_async_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+    /// `BAREMETAL_TITLE_ASYNC=0`: the byte changes only once the frame handed over is recorded as well, and
+    /// the title finds the semaphore as it would without the switch.
+    #[test]
+    fn the_async_byte_changes_while_the_render_thread_waits() {
+        static BYTE: AtomicU8 = AtomicU8::new(1);
+        static RECORDED: AtomicUsize = AtomicUsize::new(0);
+        static MADE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+        let recorded = CreateSemaphoreW(std::ptr::null(), 0, 8, std::ptr::null());
+        RECORDED.store(recorded as usize, Relaxed);
+        let [fence, context] = [0, 1].map(|i| MADE[i].as_ptr() as usize);
+        // SAFETY: statics.
+        unsafe { title_async::hold([BYTE.as_ptr() as usize, RECORDED.as_ptr() as usize, fence, context]) };
+        // The byte and the count left after the title's wait, with `frames` recorded.
+        let hand_over = |frames| {
+            assert_eq!(ReleaseSemaphore(recorded, frames, std::ptr::null_mut()), 1);
+            assert_eq!(WaitForSingleObject(recorded, INFINITE), WAIT_OBJECT_0);
+            let left = std::iter::from_fn(|| (WaitForSingleObject(recorded, 0) == WAIT_OBJECT_0).then_some(()));
+            (BYTE.load(Relaxed), left.count())
+        };
+        for made in &MADE {
+            assert_eq!(hand_over(2), (1, 1), "the title has not made all it needs for a later 1");
+            made.store(1, Relaxed);
+        }
+        assert_eq!(hand_over(1), (1, 0), "the frame is still being recorded");
+        assert_eq!(hand_over(2), (1, 1), "no second try at once");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(hand_over(2), (0, 1));
+        assert_eq!(hand_over(2), (0, 1), "and stays");
+        assert_eq!(CloseHandle(recorded), 1);
     }
 }
 

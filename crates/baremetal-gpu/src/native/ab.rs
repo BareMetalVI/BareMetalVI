@@ -48,10 +48,11 @@ pub(super) enum Switch {
     CoveredNamed,
     RayQueries,
     TypedOnce,
+    TitleAsync,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 35] = [
+    const ALL: [(Self, switches::Switch); 36] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -87,6 +88,7 @@ impl Switch {
         (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
         (Self::TypedOnce, switches::TYPED_ONCE),
+        (Self::TitleAsync, switches::TITLE_ASYNC),
     ];
 
     /// The switch whose full name is `name`.
@@ -269,6 +271,8 @@ impl Schedule {
                 Switch::TwinBits => registered.value() != "0",
                 // The title's own walks are made before it starts.
                 Switch::RayQueries => super::shaders::walks_in_turn(),
+                // 1 is the title's own, and only a run started with 0 has looked for its byte.
+                Switch::TitleAsync => super::title_async::held(),
                 _ => true,
             };
             if !ready {
@@ -575,6 +579,7 @@ mod tests {
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
+            "TITLE_ASYNC=1;60s",
             "SHADER_OPT=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
