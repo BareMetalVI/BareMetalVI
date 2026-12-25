@@ -19,12 +19,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use baremetal_gpu::native::shaders;
+use baremetal_gpu::native::{compute_ahead, shaders};
 use baremetal_shader::HwStage;
 use baremetal_shader::emit::HostShader;
 
-pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
+/// Returns whether [`pipelines`] is to make every compute program's (`BAREMETAL_COMPUTE_AHEAD`).
+pub fn native(jobs: Option<usize>) -> anyhow::Result<bool> {
     let dir = baremetal_core::Config::load()?.cache_subdir("native-shaders")?;
+    let every = compute_ahead::every(&dir).map_err(anyhow::Error::msg)?;
     let Some(cache) = baremetal_gpu::shader_cache::use_native_cache(dir.clone()) else {
         anyhow::bail!("no native shader cache in {}", dir.display());
     };
@@ -53,7 +55,7 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
         pairs.len(),
         started.elapsed().as_secs_f64()
     );
-    Ok(())
+    Ok(every)
 }
 
 /// Links the mesh+pixel pairs earlier runs linked (`shaders::linked_pairs`) into the linked
@@ -433,6 +435,11 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
 /// start with it, and it trips its watchdog after 30 s without a frame, so this cannot wait inside
 /// the title. A warm cache makes it a few seconds of reading. Refusals are counted and shown, never fatal.
 pub fn before_title() {
+    prepare(false);
+}
+
+/// [`before_title`]; with `every`, also the compute pipelines no run bound yet.
+fn prepare(every: bool) {
     if !baremetal_core::switches::PREWARM_FIRST.on() {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
@@ -457,7 +464,11 @@ pub fn before_title() {
     PROGRESS.start(1, files.len(), Some(eta));
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
-    let bound: HashSet<&str> = first.iter().copied().collect();
+    let bound: HashSet<&str> = if every {
+        files.iter().filter_map(|f| f.file_name()?.to_str()).collect()
+    } else {
+        first.iter().copied().collect()
+    };
     let ([cached_ok, translated, refused, damaged, cached_refused], compute, unbound) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
     tracing::info!(
@@ -487,7 +498,7 @@ pub fn before_title() {
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
     );
-    baremetal_gpu::native::compute_ahead::start(unbound);
+    compute_ahead::start(unbound);
     if let Some(places) = shaders::second_forms_by_place() {
         tracing::info!("second forms by place: {places}");
     }
@@ -495,8 +506,18 @@ pub fn before_title() {
 
 /// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new
 /// `BAREMETAL_SHADER_OPT` value or translator, whose first run otherwise compiles for one to three minutes.
-pub fn pipelines() {
-    before_title();
+/// With `every`, of all kept compute programs: then no dispatch at a new place waits for Metal's compiler.
+/// Stopped halfway it loses what was not written yet, a minute's work; the next call goes on from there.
+pub fn pipelines(every: bool) {
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            if let Some((text, _)) = PROGRESS.shown() {
+                eprintln!("{text}");
+            }
+        }
+    });
+    prepare(every);
     while baremetal_gpu::save_pipeline_archives(Duration::from_secs(60)) > 0 {}
 }
 
@@ -585,10 +606,11 @@ fn translate(
             if shown.elapsed() >= Duration::from_secs(10) {
                 shown = Instant::now();
                 let done: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+                let secs = started.elapsed().as_secs_f64();
                 eprintln!(
-                    "{done} of {} containers, {:.0} s",
+                    "{done} of {} containers, {secs:.0} s, about {:.0} s left",
                     files.len(),
-                    started.elapsed().as_secs_f64()
+                    secs * (files.len() - done) as f64 / done.max(1) as f64
                 );
             }
         }

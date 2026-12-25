@@ -4,6 +4,9 @@
 //! (draws can be left out for that time, `BAREMETAL_GRAPHICS_BUDGET_MS`; dispatches never are).
 //! `warm::before_title` prepares the programs runs did bind and hands the others over here.
 //!
+//! Better is to make them all before the title is started: `translate --cache --pipelines` with the
+//! switch set does that ([`every`]), and leaves nothing to do here.
+//!
 //! It gives way to the title: its threads are of the class macOS keeps on the efficiency cores,
 //! and a program is only begun while no compile of a frame is open, a quarter of the cores is idle
 //! and [`KEEP_MEMORY`] and `<GiB>` of the disk are free. The archive is its only record:
@@ -25,15 +28,33 @@ const WORKERS: usize = 2;
 /// pressure level is a warning for the whole of it, so that says nothing here).
 const KEEP_MEMORY: u32 = 10;
 
+/// Bytes of the disk to leave free; `None` with the switch off.
+fn keep() -> Option<u64> {
+    let gib = baremetal_core::switches::COMPUTE_AHEAD.var().ok()?;
+    let gib = gib.trim().parse::<u64>().ok().filter(|&gib| gib > 0)?;
+    Some(gib << 30)
+}
+
+/// Whether `translate --cache --pipelines` is to make every compute program, before it begins to
+/// fill the cache in `dir`; an error if the disk has less free than the switch leaves.
+pub fn every(dir: &Path) -> Result<bool, String> {
+    room(keep(), free_disk(dir))
+}
+
+fn room(keep: Option<u64>, free: Option<u64>) -> Result<bool, String> {
+    match keep.zip(free) {
+        Some((keep, free)) if free < keep => Err(format!(
+            "the disk has {} GiB free and BAREMETAL_COMPUTE_AHEAD asks for {}: nothing was made",
+            free >> 30,
+            keep >> 30
+        )),
+        _ => Ok(keep.is_some()),
+    }
+}
+
 /// Starts the work on the kept compute containers `files`, if the switch is on.
 pub fn start(files: Vec<PathBuf>) {
-    let asked = baremetal_core::switches::COMPUTE_AHEAD
-        .var()
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let Some(keep_gib) = asked.filter(|&gib| gib > 0) else {
-        return;
-    };
+    let Some(keep) = keep() else { return };
     let makers = super::glue::with_title(|t| {
         (0..WORKERS)
             .map(|_| t.host.backend.ahead())
@@ -42,7 +63,7 @@ pub fn start(files: Vec<PathBuf>) {
     let Some(Ok(makers)) = makers else { return };
     tracing::info!(
         open = files.len(),
-        keep_gib,
+        keep_gib = keep >> 30,
         "compute programs to make ahead"
     );
     let _ = std::thread::Builder::new()
@@ -50,7 +71,7 @@ pub fn start(files: Vec<PathBuf>) {
         .spawn(move || {
             let work = Work {
                 files,
-                keep: keep_gib << 30,
+                keep,
                 next: AtomicUsize::new(0),
                 done: Default::default(),
             };
@@ -166,6 +187,14 @@ fn held(
     } else {
         None
     }
+}
+
+#[test]
+fn the_command_makes_every_program_only_when_asked_and_with_room_on_the_disk() {
+    assert_eq!(room(None, Some(0)), Ok(false), "the switch is off");
+    assert_eq!(room(Some(5 << 30), Some(5 << 30)), Ok(true));
+    assert_eq!(room(Some(5 << 30), None), Ok(true), "the disk could not be read");
+    assert!(room(Some(5 << 30), Some((5 << 30) - 1)).is_err_and(|e| e.contains("has 4 GiB free")));
 }
 
 #[test]
