@@ -580,6 +580,12 @@ pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { rect_list: true, ..options() })
 }
 
+/// A vertex shader's container translated to write layers too (`Options::instance_layers`).
+#[cfg(target_os = "macos")]
+pub fn translate_layers(container: &[u8], step: u32, first: u32) -> Result<HostShader, String> {
+    translate_cached(container, Options { instance_layers: Some((step, first)), ..options() })
+}
+
 /// A guessed vertex shader's container translated for rectangle lists or not, writing the
 /// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write;
 /// with `pixel_reads`, exporting what its pixel shader reads (`Options::pixel_reads`).

@@ -359,6 +359,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
     /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
     pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
+    #[cfg(target_os = "macos")]
+    pub(super) light_layers: RefCell<super::light_layers::Layers<B::RenderPipeline>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -1087,6 +1089,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             backend,
             second_forms: RefCell::default(),
             own_walks: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            light_layers: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
@@ -7987,6 +7991,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_SHADER_OPT_B`: one form for the whole submission.
         let second_forms = self.second_forms.borrow();
         #[cfg(target_os = "macos")]
+        let light_layers = self.light_layers.borrow();
+        #[cfg(target_os = "macos")]
         let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
         #[cfg(not(target_os = "macos"))]
         let second_on = false;
@@ -8411,6 +8417,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             indirect: entry.indirect(prep.indirect.as_ref()),
                             count: entry.count(prep.count.as_ref()),
                         });
+                    }
+                    #[cfg(target_os = "macos")]
+                    if color.is_empty() && depth.is_none() {
+                        light_layers.spread(&mut draws);
                     }
                     Pass::Render(RenderPass {
                         color: color_targets,
