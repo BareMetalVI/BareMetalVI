@@ -4001,21 +4001,30 @@ mod gpu_wait_lowering_tests {
     }
 
     /// Two lists wait on the GPU, the second only because it is behind the first on its queue. Their tables declare
-    /// slots 0..3 and 2..5, and 8..11 and 10..13, and the word at `va + 1024` names a slot for both. `change` writes to
-    /// slots or that word, `late` only once both lists have run. Returns what `verify` counts.
-    fn looked_at_late(va: usize, late: bool, change: impl Fn(&dyn Fn(u64, View), &dyn Fn(u32))) -> [u64; 6] {
+    /// slots 0..3 and 2..5, and 8..11 and 10..13, and the word at `va + 1024` names a slot for both. The second's first
+    /// table has the constants at `va + 768`, whose word at 16 the program takes for an index, and past its end those at
+    /// `va + 512`. `change` writes to slots or words, `late` only once both lists have run. Returns what `verify` counts.
+    fn looked_at_late(va: usize, late: bool, change: impl Fn(&dyn Fn(u64, View), &dyn Fn(usize, u32))) -> [u64; 6] {
         let (backing, memory) = test_pool(317, va);
         let mut t = value_title(memory, 2);
         t.held_late = Some(Vec::new());
         let slots = Box::leak(vec![0u64; 32 * 4].into_boxed_slice()).as_ptr() as u64;
         let heap = t.host.heap(HeapKind::Resource, slots, 32).unwrap();
-        let word = backing.0.as_ptr().wrapping_add(1024).cast_mut().cast::<u32>();
+        let word = |at: usize| backing.0.as_ptr().wrapping_add(at).cast_mut().cast::<u32>();
         // SAFETY: a word of the pool, which outlives the title's work.
-        let name = |index: u32| unsafe { word.write_volatile(index) };
+        let name = |at: usize, index: u32| unsafe { word(at).write_volatile(index) };
         let put = |slot: u64, view| crate::descriptor::record(slots + 32 * slot, view);
-        name(20);
+        name(1024, 20);
+        put(9, View::Constant(va as u64 + 768, 256));
+        put(13, View::Constant(va as u64 + 512, 256));
         let dispatch = |first: usize| {
-            let binding = Binding { heap: true, views: vec![(0, RootView::Cbv)], table_entries: vec![(1, 3)], ..Binding::default() };
+            let binding = Binding {
+                heap: true,
+                views: vec![(0, RootView::Cbv)],
+                table_entries: vec![(1, 3)],
+                index_words: Some(vec![(1, 1, Some(16))]),
+                ..Binding::default()
+            };
             let mut l = NativeList::default();
             l.set_heaps(Some(&heap), None);
             l.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
@@ -4062,20 +4071,25 @@ mod gpu_wait_lowering_tests {
     }
 
     /// `verify`: a constant that names another slot by the time of the value counts, and again if that slot has a
-    /// texture that its entry does not show: nothing made it, as nothing knew the name.
+    /// texture that its entry does not show: nothing made it, as nothing knew the name. But only if the program takes a
+    /// view there: to the scan any number in a buffer is a name.
     #[test]
     fn verify_counts_textures_named_while_their_list_waits_on_the_gpu() {
         let va = 0x5b80_0000;
         let texture = crate::resource::test_texture_at(va as u64 + 2048, (8, 8), 1, 28, baremetal_formats::texture::Swizzle::LINEAR.0, 0) as usize;
-        let of = |late, shown: bool| {
+        let of = |late, shown: bool, at| {
             looked_at_late(va, late, |put, name| {
                 put(21, if shown { View::Shader(texture, None) } else { View::Constant(va as u64 + 2048, 256) });
-                name(21);
+                name(at, 21);
             })
         };
-        assert_eq!(of(false, false), [2, 11, 0, 1, 0, 0], "names are looked at for the second alone");
-        assert_eq!(of(false, true), [2, 11, 0, 1, 1, 0]);
-        assert_eq!(of(true, true), [2, 11, 0, 0, 0, 1], "after they have run");
+        assert_eq!(of(false, false, 1024), [2, 11, 0, 1, 0, 0], "names are looked at for the second alone");
+        assert_eq!(of(false, true, 1024), [2, 11, 0, 1, 1, 0]);
+        assert_eq!(of(true, true, 1024), [2, 11, 0, 0, 0, 1], "after they have run");
+        assert_eq!(of(false, true, 768 + 16), [2, 12, 0, 1, 1, 0], "the program's index");
+        assert_eq!(of(false, true, 768 + 20), [2, 12, 0, 1, 0, 0], "a number beside it");
+        assert_eq!(of(true, true, 768 + 20), [2, 12, 0, 0, 0, 0], "that number after they have run");
+        assert_eq!(of(false, true, 512 + 16), [2, 12, 0, 1, 0, 0], "constants of no entry the program has");
     }
 
     /// A wait whose value no list on the GPU will write is never put there: it stays held on the

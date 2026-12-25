@@ -1358,10 +1358,10 @@ Limits: the host must number the queue's command buffers itself (it does whereve
 A command buffer that goes to the GPU behind a value was encoded before the work it waits for has run, and so were those behind it on its queue. The view slots they use are read right after that, and again once the values are there: every slot their tables declare, and for one command buffer in four those that the words in its constants name. `value_late_pieces` and `value_late_slots` say how much was compared.
 
 - `value_late_differs`: slots a table declares that hold something else by then. The list went with the old view: a fault, unless its shader does not use the slot.
-- `value_late_named`: slots that only the later words name, or named ones whose view has changed. Most words are no index, so these alone say little. `value_late_missed`: those of them with a texture that the slot's entry did not show even then. A list that uses such a name read nothing there.
+- `value_late_named`: slots that only the later words name, or named ones whose view has changed. Most words are no index, so these alone say little. `value_late_missed`: those of them with a texture that the slot's entry did not show even then, if a program of the list may take a view at that word. The list read nothing there: a fault.
 - `value_late_unjudged`: command buffers whose values came before the first look, or with a difference found only once they had run, when the title may use their slots for something else.
 
-The first 16 differences are logged with both contents, and as many found only after the command buffer had run (`running=false`); for a name, `word` says which buffer it came from and how far into it. Not seen: a write between the encoding and the first look, at the end of the same pump, and what the awaited work writes into the title's copy of a texture.
+The first 16 differences are logged with both contents, and as many found only after the command buffer had run (`running=false`). For a name, `words` says where it stands: the buffer, the offset, the table entry and the program. If no program takes a view there it is a number like any other: logged with `read=false`, not a fault. Not seen: a write between the encoding and the first look, at the end of the same pump, and what the awaited work writes into the title's copy of a texture.
 
 ## Counters
 
