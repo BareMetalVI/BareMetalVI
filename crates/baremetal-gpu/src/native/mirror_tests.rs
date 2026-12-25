@@ -4121,7 +4121,7 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
 
 /// A resource heap of 32 entries over `slots`, each a constant buffer view of its own in a mapped
 /// pool (#15).
-fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
+pub(super) fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
     h.memory().mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
     views_in(h, slots)
 }
