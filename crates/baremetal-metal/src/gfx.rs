@@ -15,7 +15,7 @@ pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
 pub(crate) mod fast_order;
-pub use fast_order::{fast_order_at_launch, set_fast_order};
+pub use fast_order::{fast_order_at_launch, set_fast_order, set_queue_fence};
 mod compute_barriers;
 pub(crate) use compute_barriers::reads_dispatch_ranges;
 pub use compute_barriers::track_compute_hazards;
@@ -34,8 +34,8 @@ pub(crate) mod guest;
 mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
-mod rec;
-pub use rec::{encode_draws::set_encode_draws, hold_encode_thread, set_encode_thread};
+pub(crate) mod rec;
+pub use rec::{encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, hold_encode_thread, set_encode_thread};
 pub mod structures;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
@@ -212,12 +212,33 @@ impl<'a> Order<'a> {
     fn new(dev: &'a ProtocolObject<dyn MTLDevice>, fence_on_barrier: bool) -> Self {
         Self {
             dev,
-            single: (!fence_on_barrier).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
+            single: (!fence_on_barrier).then(|| Self::make_fence(dev).map(|f| (f, Cell::new(false)))).flatten(),
             fence_pool: None,
             pool_cursor: Cell::new(0),
             prev_wave: RefCell::new(Vec::new()),
             curr_wave: RefCell::new(Vec::new()),
         }
+    }
+
+    fn make_fence(dev: &ProtocolObject<dyn MTLDevice>) -> Option<MtlFence> {
+        frame_time::count(Metric::OrderFences, 1);
+        dev.newFence()
+    }
+
+    /// For the next command buffer of an ordered queue. It starts once the one before it has ended,
+    /// so with `BAREMETAL_QUEUE_FENCE` all of them use one of the queue's `fences`, as the pieces of
+    /// a submission do.
+    fn on_queue(
+        dev: &'a ProtocolObject<dyn MTLDevice>,
+        fence_on_barrier: bool,
+        fences: &'a RefCell<Vec<MtlFence>>,
+    ) -> Self {
+        let shared = !fence_on_barrier && fast_order::queue_fence();
+        let mut order = Self::new(dev, fence_on_barrier || shared).with_fence_pool(fences);
+        if shared {
+            order.single = order.next_fence().map(|f| (f, Cell::new(false)));
+        }
+        order
     }
 
     fn with_fence_pool(mut self, fence_pool: &'a RefCell<Vec<MtlFence>>) -> Self {
@@ -246,7 +267,7 @@ impl<'a> Order<'a> {
 
     fn next_fence(&self) -> Option<MtlFence> {
         let Some(pool) = self.fence_pool else {
-            return self.dev.newFence();
+            return Self::make_fence(self.dev);
         };
         let idx = self.pool_cursor.get();
         let mut pool = pool.borrow_mut();
@@ -254,7 +275,7 @@ impl<'a> Order<'a> {
             self.pool_cursor.set(idx + 1);
             return Some(f.clone());
         }
-        let f = self.dev.newFence()?;
+        let f = Self::make_fence(self.dev)?;
         pool.push(f.clone());
         self.pool_cursor.set(idx + 1);
         Some(f)
@@ -1332,9 +1353,9 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
     }
 }
 
-/// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
-/// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
-/// the rest); a depth view of a colour texture is not one of them.
+/// Whether a texture of `from` may be viewed as `to`: uncompressed colour formats of one texel
+/// size, or a block format and its sRGB or signed twin. Never wider than what Metal casts (it
+/// asserts on the rest); a depth or stencil view of a colour texture is not one of them.
 fn castable(from: Format, to: Format) -> bool {
     use Format::*;
     let twin = |f| match f {
@@ -1344,10 +1365,7 @@ fn castable(from: Format, to: Format) -> bool {
         Bc6hSigned => Bc6h,
         f => f,
     };
-    if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
-        return false;
-    }
-    if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
+    if from.block().0 == 1 { from.color_castable(to) } else { twin(from) == twin(to) }
 }
 
 fn tex_type(d: TexDim) -> MTLTextureType {
@@ -2885,6 +2903,7 @@ impl ResourceBackend for Metal {
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
         if format != source && !stencil && !castable(t.format, v.format) {
+            frame_time::count(Metric::ViewRefused, 1);
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
@@ -3344,7 +3363,7 @@ impl GraphicsBackend for Metal {
         let _pool = SubmitPool::push();
         self.submitting_structures(queue);
         let mut guest = self.guest.pending.take();
-        self.let_go_of_done();
+        let done = self.done_for_encode_thread();
         self.log_gate_stats();
         if self.trace_fails {
             report_in_flight();
@@ -3383,6 +3402,7 @@ impl GraphicsBackend for Metal {
         };
         let _submitting = SubmittingGuard::enter();
         let mut cb = recorded(self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?);
+        rec::encode_let_go::hand_over(&cb, done);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
         if self.trace_fails {
@@ -3407,7 +3427,7 @@ impl GraphicsBackend for Metal {
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4));
+        let order = ordered.then(|| Order::on_queue(&self.dev, fence_on_barrier, &queue.4));
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {
@@ -4690,20 +4710,19 @@ impl Metal {
     /// Lets go of what [`Self::keep_until_done`] and dropped heaps kept once the work made before
     /// them has finished.
     pub(crate) fn let_go_of_done(&self) {
-        if self.kept_until_done.borrow().is_empty() {
-            return;
-        }
+        let _time = Timer::new(Metric::LetGo);
+        drop(self.take_done());
+    }
+
+    /// What [`Self::let_go_of_done`] lets go of, for the caller to drop: not under the borrow.
+    fn take_done(&self) -> Vec<KeptEntry> {
+        let mut kept = self.kept_until_done.borrow_mut();
         let mut done = Vec::new();
-        {
-            let mut kept = self.kept_until_done.borrow_mut();
-            // Marks only grow: the oldest goes first.
-            while kept.front().is_some_and(|entry| work_done(entry.mark)) {
-                if let Some(entry) = kept.pop_front() {
-                    done.push(entry);
-                }
-            }
+        // Marks only grow: the oldest goes first.
+        while kept.front().is_some_and(|entry| work_done(entry.mark)) {
+            done.extend(kept.pop_front());
         }
-        drop(done);
+        done
     }
 }
 

@@ -8,7 +8,7 @@
 // would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -166,7 +166,7 @@ trait Source: Send {
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
+            lock(&FAR).get(&vk).copied().unwrap_or(1.0)
         } else {
             0.0
         }
@@ -715,12 +715,19 @@ fn key_named(key: &str) -> Option<u8> {
     })
 }
 
-/// `<key>[:<seconds>]`: a scripted key and how long it is held, 0.2 s if it does not say
-/// (the hold time is ported from WinMac (sahib453/WinMac), `crates/winmac-hle/src/modules/gameinput.rs`).
-fn key_held(entry: &str) -> Option<(u8, Duration)> {
-    let (key, held) = entry.split_once(':').unwrap_or((entry, "0.2"));
-    Some((key_named(key)?, Duration::try_from_secs_f64(held.trim().parse().ok()?).ok()?))
+/// `<key>[:<seconds>[:<share>]]`: a scripted key, how long it is held, 0.2 s if it does not say
+/// (the hold time is ported from WinMac (sahib453/WinMac), `crates/winmac-hle/src/modules/gameinput.rs`),
+/// and how far it moves its stick or trigger of the stand-in pad, all the way if it does not say.
+fn key_held(entry: &str) -> Option<(u8, Duration, f32)> {
+    let mut parts = entry.split(':').map(str::trim);
+    let vk = key_named(parts.next()?)?;
+    let held = parts.next().unwrap_or("0.2").parse().ok()?;
+    let share = parts.next().unwrap_or("1").parse().ok().filter(|share| (0.0..=1.0).contains(share))?;
+    Some((vk, Duration::try_from_secs_f64(held).ok()?, share))
 }
+
+/// The share each key of `BAREMETAL_KEYS_FILE` said last.
+static FAR: Mutex<BTreeMap<u8, f32>> = Mutex::new(BTreeMap::new());
 
 /// When the title last asked for a reading, which it does once a frame.
 static READ: Mutex<Option<Instant>> = Mutex::new(None);
@@ -744,7 +751,7 @@ impl Script {
         for entry in list.split(',') {
             let Some((at, key)) = entry.split_once(':') else { continue };
             let Some(at) = at.trim().parse().ok().and_then(|at| Duration::try_from_secs_f64(at).ok()) else { continue };
-            let Some((vk, held)) = key_held(key) else { continue };
+            let Some((vk, held, _)) = key_held(key) else { continue };
             script.keys.push((at, vk, held));
             if key.contains(':') {
                 let (from, to) = script.drive.unwrap_or((at, at));
@@ -783,8 +790,8 @@ impl Script {
 /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
 /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
 /// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
-/// appended to that file while the game runs (`<key>[:<held>]`) is held from
-/// when the host reads it ([`LiveKeys`]).
+/// appended to that file while the game runs (`<key>[:<held>[:<share>]]`) is held from
+/// when the host reads it ([`LiveKeys`]), and moves its stick or trigger by that share.
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<Mutex<Script>> =
         LazyLock::new(|| Mutex::new(Script::new(&baremetal_core::switches::KEYS.var().unwrap_or_default(), Instant::now())));
@@ -854,8 +861,9 @@ impl LiveKeys {
         self.read += end as u64 + 1;
         for line in text[..end].lines() {
             match key_held(line) {
-                Some((vk, held)) => {
+                Some((vk, held, share)) => {
                     tracing::info!(key = line.trim(), "live key (BAREMETAL_KEYS_FILE)");
+                    lock(&FAR).insert(vk, share);
                     self.pressed.push((now + held, vk));
                 }
                 None if !line.trim().is_empty() => tracing::warn!(line, "BAREMETAL_KEYS_FILE: not a key name"),
@@ -1838,6 +1846,13 @@ mod tests {
         let t5 = t4 + Duration::from_millis(5000);
         assert_eq!(live.held(t5 + Duration::from_millis(900), Some(t5 + Duration::from_millis(850))), [b'W']);
         assert!(live.held(t5 + Duration::from_millis(920), Some(t5 + Duration::from_millis(850))).is_empty());
+        // Half way, until the next line for the key says how far.
+        f.write_all(b"K:1:0.5\n").unwrap();
+        let t6 = t5 + Duration::from_millis(2000);
+        assert_eq!(fallback(&held(live.held(t6, Some(t6)))).right_y, -0.5);
+        f.write_all(b"K:1\n").unwrap();
+        let t7 = t6 + Duration::from_millis(100);
+        assert_eq!(fallback(&held(live.held(t7, Some(t7)))).right_y, -1.0);
         assert_eq!(key_named(" q "), Some(b'Q'));
         assert_eq!(key_named("Escape"), None);
     }

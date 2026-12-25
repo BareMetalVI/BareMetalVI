@@ -5761,6 +5761,13 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
         for threads in [1, 2, 4, 6] {
             assert!(noted(threads) == alone, "round {round}, {threads} threads: other notes");
         }
+        // Once they have waited (`BAREMETAL_HELD_ARRIVE`), their commands are read where they are.
+        let waited: Vec<_> = lists.into_iter().map(Rc::new).collect();
+        for threads in [1, 4] {
+            let mut scan = HeapDrawScan::new_fast(t.host.memory(), true);
+            list_split::scan_waited(&t, &waited, &mut scan, threads);
+            assert!(scan.found_sorted_by_work() == one, "round {round}, {threads} threads: other indices for lists that waited");
+        }
     }
     assert!(kinds.iter().all(|&n| n > 40), "every kind of view was scanned: {kinds:?}");
 }

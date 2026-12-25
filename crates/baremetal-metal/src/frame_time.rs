@@ -226,6 +226,8 @@ metrics! {
     SyncProbe => ("sync_probe", Ms),
     PipeOfflock => ("pipe_offlock", Ms),
     PipeOfflocks => ("pipe_offlocks", Count),
+    // Compute pipelines compiled in the background before a dispatch asked for them.
+    ComputeAhead => ("compute_ahead", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -318,12 +320,14 @@ metrics! {
     SlotOvertaken => ("slot_overtaken", Count),
     SlotOldImage => ("slot_old_image", Count),
     // `BAREMETAL_TYPED_ONCE`: buffers that shaders read as typed, written as such in the read of a submission's slots, and
-    // left to their commands; commands with such shaders that found none left to do; entries kept as they are as a command
-    // looked at its tables again; `verify`: entries compared, and those that differ.
+    // left to their commands; commands with such shaders that found none left to do; of the texel buffers that a command had
+    // left to the GPU again although another reads them, those made again and, also with the switch off, those that are plain
+    // buffers for this submission; `verify`: entries compared, and those that differ.
     TypedOnce => ("typed_once", Count),
     TypedLeft => ("typed_left", Count),
     TypedSkipped => ("typed_skipped", Count),
     TypedKept => ("typed_kept", Count),
+    TypedLost => ("typed_lost", Count),
     TypedCompared => ("typed_compared", Count),
     TypedDiffers => ("typed_differs", Count),
     ToldTake => ("told_take", Ms),
@@ -383,6 +387,8 @@ metrics! {
     MirrorNull => ("mirror_null", Count),
     ViewMade => ("view_made", Count),
     ViewCached => ("view_cached", Count),
+    // Views of a format Metal cannot cast the texture to: left in a heap over an object made anew.
+    ViewRefused => ("view_refused", Count),
     TexbufMade => ("texbuf_made", Count),
     TexbufCached => ("texbuf_cached", Count),
     EntrySame => ("entry_same", Count),
@@ -431,10 +437,13 @@ metrics! {
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
     // Placed copies given up because a newer placement covers them. `BAREMETAL_COVERED_LEVELS`:
-    // placements that covered less than their mip chain. `BAREMETAL_COVERED_NAMED`: copies made again
-    // because a dispatch's or a draw's table names them, their KiB, and those left away for room.
+    // placements that covered less than their mip chain, and of them those that showed a finer level
+    // than the texture's view before. `BAREMETAL_COVERED_NAMED`: copies made again because a dispatch's
+    // or a draw's table names them, and their KiB. `covered_no_room`: views believed at once and copies
+    // left away for want of room.
     CoveredGone => ("covered_gone", Count),
     CoveredLevels => ("covered_levels", Count),
+    CoveredUnsure => ("covered_unsure", Count),
     CoveredDispatch => ("covered_dispatch", Count),
     CoveredDraw => ("covered_draw", Count),
     CoveredKib => ("covered_kib", Count),
@@ -442,6 +451,14 @@ metrics! {
     // `BAREMETAL_COVERED_UNDER_WAY`: covered copies kept for work the GPU had not finished; `verify`:
     // copies given up under such work.
     CoveredUnderWay => ("covered_under_way", Count),
+    // `BAREMETAL_TEXTURE_AT_USE`: small linear textures compared with memory at `ExecuteCommandLists`, their
+    // KiB, and those found changed; `verify`: old copies that a submission's tables name, and textures
+    // written after the submission that reads them.
+    TextureAtUse => ("texture_at_use", Count),
+    TextureAtUseKib => ("texture_at_use_kib", Count),
+    TextureRenewed => ("texture_renewed", Count),
+    TextureOldRead => ("texture_old_read", Count),
+    TextureWrittenLate => ("texture_written_late", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -511,11 +528,17 @@ metrics! {
     Commit => ("commit", Ms),
     EncodeReplay => ("encode_replay", Ms),
     EncodeReplays => ("encode_replays", Count),
+    // Freeing what finished command buffers held: this thread's time, and the encode thread's
+    // (`BAREMETAL_ENCODE_LET_GO`) with the objects it was given.
+    LetGo => ("let_go", Ms),
+    EncodeLetGo => ("encode_let_go", Ms),
+    EncodeLetGoMoved => ("encode_let_go_moved", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
+    EncodeDrawsLists => ("encode_draws_lists", Ms),
     EncodeDrawsChecked => ("encode_draws_checked", Count),
     EncodeDrawsDiffers => ("encode_draws_differs", Count),
     EncRenderParallel => ("enc_render_parallel", Count),
@@ -527,12 +550,18 @@ metrics! {
     // those already reached (no wait), and the command buffers with one or more not reached. Then
     // the empty command buffers that raised plain events.
     GpuWaitsOrder => ("gpu_waits_order", Count),
+    // Fences made to order the encoders of a command buffer (`BAREMETAL_QUEUE_FENCE` keeps them).
+    OrderFences => ("order_fences", Count),
     GpuWaitsOrderFast => ("gpu_waits_order_fast", Count),
     GpuWaitsFence => ("gpu_waits_fence", Count),
     GpuWaitsFenceSameQueue => ("gpu_waits_fence_same_queue", Count),
     GpuWaitsFenceReached => ("gpu_waits_fence_reached", Count),
     GpuWaitsFenceCbs => ("gpu_waits_fence_cbs", Count),
     GpuWaitRescues => ("gpu_wait_rescues", Count),
+    // Lists the title gave its compute queues (`BAREMETAL_TITLE_ASYNC`), and queue heads that had waited 100 ms or
+    // more for a memory value when they went on.
+    ComputeQueueLists => ("compute_queue_lists", Count),
+    HeldLong => ("held_long", Count),
     // Memory values lists write and wait for (`native/title.rs`, `BAREMETAL_VALUE_EVENTS`): writes
     // whose event was at their number before the writer had run, writes signalled on their queue's
     // own event, waits put on the GPU further ahead of the writer than the limit, and by how long.
@@ -549,6 +578,17 @@ metrics! {
     ValueLateNamed => ("value_late_named", Count),
     ValueLateMissed => ("value_late_missed", Count),
     ValueLateUnjudged => ("value_late_unjudged", Count),
+    // `BAREMETAL_HELD_ARRIVE`: looks of submissions at lists that wait which were left out, looks at lists whose waits
+    // hold, the lists in them, their time, and the longest that a list which could go was kept by them (microseconds).
+    // `verify`: view slots in which such a look differs from a scan right before the lists go, and lists that a second
+    // pump left although their waits held.
+    HeldArriveSaved => ("held_arrive_saved", Count),
+    HeldArriveLooks => ("held_arrive_looks", Count),
+    HeldArriveLists => ("held_arrive_lists", Count),
+    HeldArrive => ("held_arrive", Ms),
+    HeldArriveWaitUs => ("held_arrive_wait_us", Count),
+    HeldArriveDiffers => ("held_arrive_differs", Count),
+    HeldArriveMissed => ("held_arrive_missed", Count),
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
@@ -644,34 +684,40 @@ impl Metric {
                     | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
-                    | Self::PipeOfflock | Self::PipeOfflocks
+                    | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
-                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
-                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
+                    | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld | Self::ViewRefused
+                    | Self::LetGo | Self::EncodeLetGo | Self::EncodeLetGoMoved
+                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
+                    | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
-                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
+                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
+                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureOldRead
+                    | Self::TextureWrittenLate
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
                     | Self::TypedUnchecked
-                    | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
+                    | Self::OrderFences | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
-                    | Self::GpuWaitRescues
+                    | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
-                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedCompared
-                    | Self::TypedDiffers
+                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
+                    | Self::TypedCompared | Self::TypedDiffers
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
                     | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
+                    | Self::HeldArriveSaved | Self::HeldArriveLooks | Self::HeldArriveLists | Self::HeldArrive
+                    | Self::HeldArriveWaitUs | Self::HeldArriveDiffers | Self::HeldArriveMissed
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
                     | Self::RefreshesLeft | Self::FenceOfflockHits
@@ -838,6 +884,9 @@ impl Drop for Timer {
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
             if let Some(count) = self.count {
                 TOTAL.add(count, 1);
+            }
+            if matches!(self.metric, Metric::PipeOfflock) && took >= Duration::from_millis(20) {
+                tracing::info!(ms = took.as_millis() as u64, "a new pipeline held one of the title's threads");
             }
         }
     }

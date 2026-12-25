@@ -165,47 +165,36 @@ impl Module {
         })
     }
 
-    /// Whether some loop has two ways out that bring one block different values, or that go to different
-    /// blocks. On an M5 Pro (macOS 27.2) a lane can come out as if by the other way (#745): of
-    /// `for i < n { if past(i) { v = 0; break } v = x } v = 1`, a lane that ended the loop had `x` after it,
-    /// not 1, unless it left on its first pass.
-    pub(crate) fn loop_ends_apart(&self) -> bool {
-        let plan = self.plan();
-        let next = |b: usize| successors(self.term(b)).iter().map(|&q| plan.to(q)).collect::<Vec<_>>();
+    /// A way to a join brings what its own branch has chosen, not the choice: of
+    /// `for i < n { if past(i) { v = 0; break } v = x } v = 1` the lanes that end the loop bring 1, not
+    /// `i < n ? x : 1`. Of the latter Metal's compiler (M5 Pro, macOS 27.2) makes a program whose lanes can
+    /// come out with the `x` of a pass they never ran, unless they left on their first one (#745).
+    pub(crate) fn settle_joins(&mut self) {
         let mut from = vec![Vec::new(); self.blocks.len()];
-        for &b in &plan.layout {
-            next(b).iter().for_each(|&q| from[q].push(b));
+        for b in 0..self.blocks.len() {
+            successors(self.term(b)).iter().for_each(|&q| from[q].push(b));
         }
-        plan.layout.iter().any(|&head| {
-            let mut work: Vec<usize> =
-                from[head].iter().copied().filter(|&b| plan.pos[b] >= plan.pos[head]).collect();
-            let mut inside = vec![false; self.blocks.len()];
-            inside[head] = true;
-            let looped = !work.is_empty();
-            while let Some(b) = work.pop() {
-                if !std::mem::replace(&mut inside[b], true) {
-                    work.extend(&from[b]);
+        for q in 0..self.blocks.len() {
+            for i in self.blocks[q].phis.clone() {
+                let Op::Phi(mut all) = self.insts[i as usize].op.clone() else { continue };
+                for (v, p) in &mut all {
+                    // The last branch before the join (`q` only comes up in a loop nothing enters).
+                    let (mut b, mut to) = (*p, q);
+                    while let (Some(Term::Br(_)), &[up], true) = (self.term(b), &from[b][..], b != q) {
+                        (b, to) = (up, b);
+                    }
+                    let Some(Term::CondBr(c, yes, no)) = self.term(b) else { continue };
+                    while let V::Inst(s) = *v
+                        && let Op::Select(on, x, y) = self.insts[s as usize].op
+                        && on == c
+                        && yes != no
+                    {
+                        *v = if to == yes { x } else { y };
+                    }
                 }
+                self.insts[i as usize].op = Op::Phi(all);
             }
-            // Where each way out comes to, past blocks that do nothing, and what it brings there.
-            let mut ways = plan.layout.iter().filter(|&&b| looped && inside[b]).flat_map(|&b| {
-                next(b).into_iter().filter(|&q| !inside[q]).map(move |q| (b, q))
-            }).map(|(mut b, mut q)| loop {
-                let phis: Vec<u32> =
-                    self.blocks[q].phis.iter().copied().filter(|&i| plan.live[i as usize]).collect();
-                let idle = phis.is_empty() && !self.blocks[q].body.iter().any(|&i| plan.live[i as usize]);
-                if let (true, Some(Term::Br(on))) = (idle, self.term(q)) {
-                    (b, q) = (q, plan.to(on));
-                    continue;
-                }
-                let brings: Vec<V> = phis.iter().filter_map(|&i| {
-                    let Op::Phi(all) = &self.insts[i as usize].op else { return None };
-                    all.iter().find(|&&(_, p)| plan.edge(self, p, q) && plan.src(p) == b).map(|e| e.0)
-                }).collect();
-                break (q, brings);
-            });
-            ways.next().is_some_and(|first| ways.any(|way| way != first))
-        })
+        }
     }
 
     /// The values every thread of a group has alike where the group is together, `met` the blocks

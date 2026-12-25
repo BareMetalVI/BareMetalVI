@@ -101,8 +101,12 @@ mod timer_wake;
 pub use textures::{note_texture_copy, note_texture_write};
 pub mod title;
 #[cfg(target_os = "macos")]
+pub mod title_async;
+#[cfg(target_os = "macos")]
 pub mod title_scales;
 pub(crate) mod twin;
+#[cfg(target_os = "macos")]
+pub mod compute_ahead;
 #[cfg(target_os = "macos")]
 pub(crate) mod uav_clear;
 #[cfg(target_os = "macos")]

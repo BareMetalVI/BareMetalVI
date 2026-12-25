@@ -56,7 +56,8 @@ impl ReusableVec {
         self.elem_align = 0;
     }
 
-    pub(super) fn capacity(&self) -> usize {
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
         self.cap
     }
 
@@ -116,8 +117,10 @@ impl Drop for ReusableVec {
     }
 }
 
-/// Snapshot of slab and pool capacities before a submission, used to detect any steady-state growth.
-pub(super) struct ArenaCaps {
+/// Slab and pool capacities, which steady-state submissions must leave as they are.
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::native) struct ArenaCaps {
     prep_bufs: usize,
     prep_vertex: usize,
     prep_blit: usize,
@@ -429,8 +432,6 @@ impl<B: GraphicsBackend> PrepArena<B> {
 pub(super) struct SubmitArena<B: GraphicsBackend> {
     pub(super) prep: PrepArena<B>,
     pub(super) pass: PassSlabs,
-    /// Cumulative slab capacity growth + pool miss count (for steady-state zero-alloc tests).
-    slab_allocs: u64,
 }
 
 impl<B: GraphicsBackend> Default for SubmitArena<B> {
@@ -438,7 +439,6 @@ impl<B: GraphicsBackend> Default for SubmitArena<B> {
         Self {
             prep: PrepArena::default(),
             pass: PassSlabs::default(),
-            slab_allocs: 0,
         }
     }
 }
@@ -448,10 +448,7 @@ impl<B: GraphicsBackend> SubmitArena<B> {
         self.prep.clear(&mut self.pass);
     }
 
-    pub(super) fn slab_allocs(&self) -> u64 {
-        self.slab_allocs
-    }
-
+    #[cfg(test)]
     pub(super) fn snapshot_caps(&self) -> ArenaCaps {
         let pool_cap = |p: &[ReusableVec]| p.iter().map(ReusableVec::capacity).sum();
         ArenaCaps {
@@ -483,40 +480,6 @@ impl<B: GraphicsBackend> SubmitArena<B> {
             color_vec_pool_cap: pool_cap(&self.pass.color_vec_pool),
             blit_vec_pool_cap: pool_cap(&self.pass.blit_vec_pool),
         }
-    }
-
-    pub(super) fn record_growth(&mut self, before: &ArenaCaps) {
-        let grew = |now: usize, prev: usize| u64::from(now > prev);
-        let pool_cap = |p: &[ReusableVec]| p.iter().map(ReusableVec::capacity).sum();
-        let root_pool_cap: usize = self.pass.root_pool.iter().map(|r| r.0.capacity()).sum();
-        let root_views_pool_cap: usize = self.pass.root_views_pool.iter().map(Vec::capacity).sum();
-        self.slab_allocs += grew(self.prep.prep_bufs.capacity(), before.prep_bufs)
-            + grew(self.prep.prep_vertex.capacity(), before.prep_vertex)
-            + grew(self.prep.prep_blit.capacity(), before.prep_blit)
-            + grew(self.prep.preps.capacity(), before.preps)
-            + grew(self.prep.prep_roots.capacity(), before.prep_roots)
-            + grew(self.prep.prep_ps_roots.capacity(), before.prep_ps_roots)
-            + grew(self.prep.prep_uses.capacity(), before.prep_uses)
-            + grew(self.prep.slots.capacity(), before.slots)
-            + grew(self.prep.heap_ranges.capacity(), before.heap_ranges)
-            + grew(self.prep.cut.capacity(), before.cut)
-            + grew(self.prep.cmd_barriers.capacity(), before.cmd_barriers)
-            + grew(self.prep.groups.capacity(), before.groups)
-            + grew(self.prep.copy_passes.capacity(), before.copy_passes)
-            + grew(self.prep.compute_spans.capacity(), before.compute_spans)
-            + grew(self.pass.cmds.capacity(), before.cmds)
-            + grew(self.pass.dropped.capacity(), before.dropped)
-            + grew(self.pass.buffers.capacity(), before.buffers)
-            + grew(self.pass.dispatches.capacity(), before.dispatches)
-            + grew(self.pass.passes.capacity(), before.passes)
-            + grew(self.pass.gpu_waits.capacity(), before.gpu_waits)
-            + grew(root_pool_cap, before.root_pool_cap)
-            + grew(root_views_pool_cap, before.root_views_pool_cap)
-            + grew(pool_cap(&self.pass.buf_ref_pool), before.buf_ref_pool_cap)
-            + grew(pool_cap(&self.pass.vertex_ref_pool), before.vertex_ref_pool_cap)
-            + grew(pool_cap(&self.pass.draw_vec_pool), before.draw_vec_pool_cap)
-            + grew(pool_cap(&self.pass.color_vec_pool), before.color_vec_pool_cap)
-            + grew(pool_cap(&self.pass.blit_vec_pool), before.blit_vec_pool_cap);
     }
 }
 
@@ -564,7 +527,6 @@ mod tests {
     fn submit_arena_steady_state_repeated_cycles_perform_zero_new_slab_allocations() {
         let mut arena = SubmitArena::<Recording>::default();
         let run_cycle = |arena: &mut SubmitArena<Recording>| {
-            let before = arena.snapshot_caps();
             let mut cmds: Vec<&u32> = arena.pass.cmds.take_as();
             let items = [1u32, 2, 3, 4];
             for item in &items {
@@ -590,22 +552,21 @@ mod tests {
             arena.pass.recycle_blits::<Recording>(blits);
             arena.pass.cmds.put_from(cmds);
             arena.clear();
-            arena.record_growth(&before);
         };
 
         // Cold cycle warms slabs and pools.
         run_cycle(&mut arena);
-        let after_warm = arena.slab_allocs();
-        assert!(after_warm > 0, "warm-up cycle must allocate initial slabs");
+        let after_warm = arena.snapshot_caps();
+        assert_ne!(after_warm, ArenaCaps::default(), "warm-up cycle must allocate initial slabs");
 
         // Steady-state repeated cycles must perform zero new slab allocations or pool misses.
         for _ in 0..16 {
             run_cycle(&mut arena);
+            assert_eq!(
+                arena.snapshot_caps(),
+                after_warm,
+                "steady-state arena reuse must incur zero new slab allocations"
+            );
         }
-        assert_eq!(
-            arena.slab_allocs(),
-            after_warm,
-            "steady-state arena reuse must incur zero new slab allocations"
-        );
     }
 }

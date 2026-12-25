@@ -27,6 +27,8 @@ use std::time::Duration;
 
 #[path = "encode_draws.rs"]
 pub(super) mod encode_draws;
+#[path = "encode_let_go.rs"]
+pub(crate) mod encode_let_go;
 
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
@@ -87,6 +89,8 @@ struct Player<'a> {
     on: Encoder,
     bytes: &'a [u8],
     refused: u64,
+    /// Freed with the player: after the command buffer's commit.
+    freed: Option<encode_let_go::Moved>,
 }
 
 impl Player<'_> {
@@ -169,6 +173,7 @@ impl Calls {
             on,
             bytes: &bytes,
             refused: 0,
+            freed: None,
         };
         self.take_all(Some(&mut own));
         player.on = own.on;
@@ -914,6 +919,7 @@ impl Job {
             on: Encoder::None,
             bytes: &bytes,
             refused: 0,
+            freed: None,
         };
         self.calls.take_all(Some(&mut player));
         player.end();

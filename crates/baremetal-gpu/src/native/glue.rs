@@ -805,21 +805,22 @@ fn apply_realize_fast(
                 }
                 return;
             }
-            if !t.reread_placed
+            let again = t.shows_again(key, first);
+            if again
+                && !t.reread_placed
                 && !t.host.is_covered(key)
                 && !t.covered.contains_key(&key)
                 && scratch.placed_done.contains(&(address, view))
                 && t.placed.get(&address).is_some_and(|&(k, _)| k == key)
             {
-                t.shows_from(key, first);
                 return;
             }
-            if let Some(&Some(size)) = scratch.known_placed.get(&view)
+            if again
+                && let Some(&Some(size)) = scratch.known_placed.get(&view)
                 && t.host.knows(key)
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.shows_from(key, first);
                 t.texture_placed(address, key, pool.id, size);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
@@ -1138,6 +1139,7 @@ fn with_title_untraced<R>(
                 );
                 let mut title = Title::new(metal, pools().clone());
                 title.set_texture_budget(budget);
+                title.held_split = Some(super::textures::bake::list_split::scan_released);
                 fence_access::install(&mut title);
                 super::list_local::reset_all();
                 *guard = Some(Shared(title, TitleDeferScratch::default()));
@@ -1952,6 +1954,7 @@ static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
+    super::textures::at_use::submitting();
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
@@ -2188,6 +2191,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 }
             }
         }
+        t.log_old_copies(lists);
         // Resolve list-local render targets and clears first so newly created targets are
         // realized before `gpu_written` marks them GPU-owned.
         let segments = {
@@ -5679,32 +5683,26 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
-    // A queued Metal compile owns a copy of its DXIL (#8). Bound the queue and release each
-    // batch's original translations as soon as its pipelines are ready.
-    const BATCH_SIZE: usize = 64;
+    // A queued Metal compile owns a copy of its DXIL (#8), so only so many are open. The next one
+    // starts as one ends: waiting for the slowest of each 64 (up to 39 s) left most threads idle.
+    const OPEN: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
-    let (mut made, mut failed, mut completed) = (0, 0, 0);
-    let mut shaders = shaders.into_iter().peekable();
-    'batches: loop {
-        let mut batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
-        // A second form stays with its first.
-        batch.extend(shaders.next_if(|(name, _)| name.ends_with(super::shaders::SECOND)));
-        if batch.is_empty() {
+    let (mut made, mut failed) = (0, 0);
+    let mut waiting = shaders.iter();
+    let mut open = Vec::new();
+    loop {
+        open.extend(waiting.by_ref().take(OPEN - open.len()));
+        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut open))) else { break };
+        (open, made, failed) = (still, made + m, failed + f);
+        done.store(shaders.len() - waiting.len() - open.len(), Ordering::Relaxed);
+        if !open.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else if waiting.len() == 0 {
             break;
         }
-        let mut left: Vec<_> = batch.iter().collect();
-        while !left.is_empty() {
-            let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break 'batches };
-            (left, made, failed) = (still, made + m, failed + f);
-            done.store(completed + batch.len() - left.len(), Ordering::Relaxed);
-            if !left.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-        completed += batch.len();
-        with_title(|t| t.pair_second_forms(&batch));
     }
+    with_title(|t| t.pair_second_forms(&shaders));
     if super::shaders::second_bits() != 0 {
         let programs = with_title(|t| t.host.second_forms.borrow().len());
         tracing::info!(programs, bits = super::shaders::second_bits(), "compute programs in two forms (BAREMETAL_SHADER_OPT_B)");

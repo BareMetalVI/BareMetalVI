@@ -152,7 +152,7 @@ unsafe fn find(
 }
 
 /// The image offset of the number `site` uses.
-fn number(site: &Site) -> usize {
+pub(crate) fn number(site: &Site) -> usize {
     let displacement = site.bytes.last_chunk().expect("a displacement");
     let next = site.at + site.bytes.len();
     next.wrapping_add_signed(i32::from_le_bytes(*displacement) as isize)

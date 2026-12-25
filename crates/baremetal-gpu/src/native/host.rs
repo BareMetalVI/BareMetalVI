@@ -2183,14 +2183,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.mark = self.backend.work_mark();
                     front.flushed = true;
                 }
-                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                if pool_may_go(front.mark, |m| self.backend.work_done(m)) && self.backend.reclaimed() {
                     held.pop_front()
                 } else {
                     None
                 }
             };
             let Some(batch) = gone else { break };
-            self.backend.reclaim_completed();
             drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
@@ -4933,6 +4932,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// Those that [`Self::take_gpu_written`] would take.
+    #[cfg(target_os = "macos")]
+    pub(super) fn gpu_written_now(&self) -> Vec<usize> {
+        self.gpu_written.borrow().iter().copied().collect()
+    }
+
     /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn note_written_key_for_test(&self, key: usize) {
@@ -5242,8 +5247,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
-            #[cfg(target_os = "macos")]
-            self.keep_texels(h, gap_at..gap_end);
             self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
@@ -7554,8 +7557,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(test)]
-    pub(super) fn submit_arena_slab_allocs(&self) -> u64 {
-        self.submit_arena.borrow().slab_allocs()
+    pub(super) fn submit_arena_caps(&self) -> arena::ArenaCaps {
+        self.submit_arena.borrow().snapshot_caps()
     }
 
     #[cfg(target_os = "macos")]
@@ -7670,7 +7673,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let arena = restore.arena.as_mut().expect("taken above");
         self.held.borrow_mut().let_go(arena);
-        let caps_before = arena.snapshot_caps();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
@@ -7900,6 +7902,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(prep);
         batch_check.report(self.submissions.get());
         self.translate_guests();
+        #[cfg(target_os = "macos")]
+        self.name_typed_readers(lists);
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
@@ -8531,7 +8535,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.held.borrow_mut().keep(held, &mut arena.prep);
         }
         arena.clear();
-        arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())
     }
 
