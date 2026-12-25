@@ -55,6 +55,8 @@ pub(crate) mod life;
 mod memory_trace;
 #[cfg(target_os = "macos")]
 pub(super) mod names;
+#[cfg(target_os = "macos")]
+pub(super) mod under_way;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 512;
@@ -3664,6 +3666,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             }
             let info = t.info.clone();
+            #[cfg(target_os = "macos")]
+            if self.stays_for_work(k) {
+                continue;
+            }
             if clear {
                 OVERLAP_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 OVERLAP_TRACE[3].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
