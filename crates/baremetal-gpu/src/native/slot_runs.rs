@@ -976,6 +976,12 @@ mod tests {
         /// Whether entry `index` is a texel buffer, which `write_typed_buffer` marks with a texture of 1.
         fn promoted(&self, index: usize) -> bool { self.host.backend.argument_words(&self.heap.heap, index).unwrap()[1] == 1 }
 
+        /// Whether slot `index` holds a direct view that the GPU does not translate.
+        fn by_cpu(&self, index: usize) -> bool {
+            let guest = self.heap.guest.borrow();
+            guest.word(index / 64) >> (index % 64) & 1 != 0 && !guest.claims(index) && !guest.promoted(index)
+        }
+
         fn is_typed(&self, index: usize) -> bool {
             let mut tail = [0; 16];
             for (bytes, dword) in tail.chunks_exact_mut(4).zip(&self.records[index][4..]) { bytes.copy_from_slice(&dword.to_le_bytes()); }
@@ -1160,6 +1166,23 @@ mod tests {
             }
         }
         assert!(plain > 65_000 && light > 15_000 && skipped < 100_000, "of 600,000 slots {plain} were pure and {light} light, {skipped} were not compared");
+    }
+
+    #[test]
+    fn the_cpu_keeps_the_texel_buffer_of_a_direct_view_that_it_writes_again() {
+        let mut world = World::new((Off, false));
+        // The GPU of these tests refuses every such view. From then on the CPU writes the entry at each scan.
+        for index in [0, 100] { write_guest_slot(&mut world.records[index], u32::MAX, 1, struct_vsharp(0x7000_0400, 32, 8)); }
+        world.submit(&[(0, 1, None)]);
+        world.submit(&[(0, 1, Some(1)), (0, 1, None), (100, 1, Some(1))]);
+        assert!(world.by_cpu(0) && world.promoted(0), "the GPU has yet to run the command that reads it as typed");
+        // Slot 100 is refused only now: a texel buffer is not handed to the GPU until a mapping changes.
+        world.host.memory.mapped(0x7003_0000, 0x1_0000, &pool(2), 0);
+        world.submit(&[(100, 1, None)]);
+        assert!(world.by_cpu(100) && world.promoted(100));
+        write_guest_slot(&mut world.records[0], u32::MAX, 2, struct_vsharp(0x7000_0400, 64, 8));
+        world.submit(&[(0, 1, None)]);
+        assert!(!world.promoted(0), "a new view");
     }
 
     #[test]

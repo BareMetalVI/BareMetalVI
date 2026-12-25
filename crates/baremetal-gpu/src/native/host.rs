@@ -4726,13 +4726,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return Err(e.into());
                     }
                 };
-                self.backend
-                    .write_buffer(&heap.heap, index, &buf, ptr, size);
                 let typed_info = typed_buffer(&view, &resources);
+                // Every scan writes a direct view again, and an earlier command may still read its entry as a texel buffer.
+                let texels = direct_guest && self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
+                    .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain);
+                let kept = typed_info.is_some_and(|(fmt, writable, _)| {
+                    texels && self.backend.write_typed_buffer(&heap.heap, index, &buf, ptr, size, fmt, writable)
+                });
+                if !kept { self.backend.write_buffer(&heap.heap, index, &buf, ptr, size); }
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
-                match typed_info {
+                match typed_info.filter(|_| !kept) {
                     Some((fmt, writable, is_explicit)) => {
                         heap.typed_pending.borrow_mut().set_with_meta(
                             index,
