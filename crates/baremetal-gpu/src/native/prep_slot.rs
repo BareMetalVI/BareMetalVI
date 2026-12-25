@@ -271,7 +271,7 @@ mod tests {
                     Pass::Compute(dispatches) => {
                         for d in *dispatches {
                             self.dispatches.borrow_mut().push(RecordedDispatch {
-                                root: d.root.0.clone(),
+                                root: d.root.to_vec(),
                                 indirect: d.indirect.map(|(b, p)| (*b, p as usize)),
                                 count: d.count.map(|(b, p, i)| (*b, p as usize, i)),
                                 barrier_before: d.barrier_before,

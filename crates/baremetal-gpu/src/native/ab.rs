@@ -50,10 +50,11 @@ pub(super) enum Switch {
     TypedOnce,
     QueueFence,
     EncodeLetGo,
+    EncodeDispatches,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 37] = [
+    const ALL: [(Self, switches::Switch); 38] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -91,6 +92,7 @@ impl Switch {
         (Self::TypedOnce, switches::TYPED_ONCE),
         (Self::QueueFence, switches::QUEUE_FENCE),
         (Self::EncodeLetGo, switches::ENCODE_LET_GO),
+        (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
     ];
 
     /// The switch whose full name is `name`.
@@ -415,6 +417,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
+        baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
         baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));

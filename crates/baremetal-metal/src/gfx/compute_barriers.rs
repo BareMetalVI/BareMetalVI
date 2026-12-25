@@ -58,6 +58,7 @@ pub(super) enum Mode {
     Verify,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ComputeBarriers {
     enabled: bool,
     scope: MTLBarrierScope,

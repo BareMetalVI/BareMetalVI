@@ -10,7 +10,7 @@ use std::mem::{ManuallyDrop, align_of, size_of};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use baremetal_backend::backend::{BarrierBefore, Dispatch, HeapRange, RootArgs};
+use baremetal_backend::backend::{BarrierBefore, HeapRange, RootArgs};
 use baremetal_backend::resources::{BlitOp, ColorTarget, GraphicsBackend, Pass};
 
 use super::{Group, Prep, PrepSlot};
@@ -140,28 +140,25 @@ pub(in crate::native) struct ArenaCaps {
     draws: usize,
     streams: usize,
     dispatches: usize,
+    root_views: usize,
+    root_view_spans: usize,
     passes: usize,
     gpu_waits: usize,
     root_pool_cap: usize,
-    root_views_pool_cap: usize,
-    buf_ref_pool_cap: usize,
     color_vec_pool_cap: usize,
     blit_vec_pool_cap: usize,
 }
 
-/// Reusable lifetime-scoped slabs and sub-vector pools for `Pass`/`Dispatch`/`Draw` building.
+/// Reusable lifetime-scoped slabs and sub-vector pools for `Pass` building.
 /// Separated from [`PrepArena`] so Rust permits simultaneous `&PrepArena` and `&mut PassSlabs`
 /// borrows during pass construction.
 #[derive(Default)]
 pub(super) struct PassSlabs {
     pub(super) cmds: ReusableVec,
     pub(super) dropped: ReusableVec,
-    pub(super) dispatches: ReusableVec,
     pub(super) passes: ReusableVec,
     pub(super) gpu_waits: ReusableVec,
     root_pool: Vec<RootArgs>,
-    root_views_pool: Vec<Vec<(usize, bool)>>,
-    buf_ref_pool: Vec<ReusableVec>,
     color_vec_pool: Vec<ReusableVec>,
     blit_vec_pool: Vec<ReusableVec>,
 }
@@ -182,38 +179,6 @@ impl PassSlabs {
         r.0.clear();
         if r.0.capacity() > 0 && self.root_pool.len() < MAX_POOL_VECS {
             self.root_pool.push(r);
-        }
-    }
-
-    pub(super) fn take_root_views(&mut self) -> Vec<(usize, bool)> {
-        if let Some(mut v) = self.root_views_pool.pop() {
-            v.clear();
-            v
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn recycle_root_views(&mut self, mut v: Vec<(usize, bool)>) {
-        v.clear();
-        if v.capacity() > 0 && self.root_views_pool.len() < MAX_POOL_VECS {
-            self.root_views_pool.push(v);
-        }
-    }
-
-    pub(super) fn take_buf_refs<'a, B: GraphicsBackend>(&mut self) -> Vec<&'a B::Buffer> {
-        if let Some(mut slot) = self.buf_ref_pool.pop() {
-            slot.take_as()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn recycle_buf_refs<B: GraphicsBackend>(&mut self, v: Vec<&B::Buffer>) {
-        if v.capacity() > 0 && self.buf_ref_pool.len() < MAX_POOL_VECS {
-            let mut slot = ReusableVec::default();
-            slot.put_from(v);
-            self.buf_ref_pool.push(slot);
         }
     }
 
@@ -249,14 +214,6 @@ impl PassSlabs {
         }
     }
 
-    pub(super) fn recycle_dispatch<B: GraphicsBackend>(&mut self, dispatch: Dispatch<'_, B>) {
-        self.recycle_root(dispatch.root);
-        self.recycle_buf_refs::<B>(dispatch.resources);
-        if let Some(views) = dispatch.root_heap_views {
-            self.recycle_root_views(views);
-        }
-    }
-
     pub(super) fn recycle_pass<B: GraphicsBackend>(&mut self, pass: Pass<'_, B>) {
         match pass {
             Pass::Render(render) => {
@@ -276,16 +233,6 @@ impl PassSlabs {
             self.recycle_pass(pass);
         }
         self.passes.put_from(passes);
-    }
-
-    pub(super) fn recycle_dispatches<B: GraphicsBackend>(
-        &mut self,
-        mut dispatches: Vec<Dispatch<'_, B>>,
-    ) {
-        for dispatch in dispatches.drain(..) {
-            self.recycle_dispatch(dispatch);
-        }
-        self.dispatches.put_from(dispatches);
     }
 }
 
@@ -307,8 +254,13 @@ pub(super) struct PrepArena<B: GraphicsBackend> {
     pub(super) groups: Vec<Group>,
     pub(super) copy_passes: Vec<(usize, usize)>,
     pub(super) compute_spans: Vec<(usize, usize)>,
-    /// The submission's draws, and the buffers and vertex streams they name: borrowed from the
-    /// slabs above and dropped without being read.
+    /// The heap slots the dispatches' root views are bound at, and by command where a dispatch's own
+    /// are, if all are known. Only for the hazards between them.
+    pub(super) root_views: Vec<(usize, bool)>,
+    pub(super) root_view_spans: Vec<Option<(usize, usize)>>,
+    /// The submission's dispatches and draws, and the buffers and vertex streams they name: borrowed
+    /// from the slabs above and dropped without being read.
+    pub(super) dispatches: ReusableVec,
     pub(super) draws: ReusableVec,
     pub(super) buffers: ReusableVec,
     pub(super) streams: ReusableVec,
@@ -331,6 +283,9 @@ impl<B: GraphicsBackend> Default for PrepArena<B> {
             groups: Vec::new(),
             copy_passes: Vec::new(),
             compute_spans: Vec::new(),
+            root_views: Vec::new(),
+            root_view_spans: Vec::new(),
+            dispatches: ReusableVec::default(),
             draws: ReusableVec::default(),
             buffers: ReusableVec::default(),
             streams: ReusableVec::default(),
@@ -388,6 +343,8 @@ impl<B: GraphicsBackend> PrepArena<B> {
         self.groups.clear();
         self.copy_passes.clear();
         self.compute_spans.clear();
+        self.root_views.clear();
+        self.root_view_spans.clear();
     }
 }
 
@@ -433,12 +390,12 @@ impl<B: GraphicsBackend> SubmitArena<B> {
             buffers: self.prep.buffers.capacity(),
             draws: self.prep.draws.capacity(),
             streams: self.prep.streams.capacity(),
-            dispatches: self.pass.dispatches.capacity(),
+            dispatches: self.prep.dispatches.capacity(),
+            root_views: self.prep.root_views.capacity(),
+            root_view_spans: self.prep.root_view_spans.capacity(),
             passes: self.pass.passes.capacity(),
             gpu_waits: self.pass.gpu_waits.capacity(),
             root_pool_cap: self.pass.root_pool.iter().map(|r| r.0.capacity()).sum(),
-            root_views_pool_cap: self.pass.root_views_pool.iter().map(Vec::capacity).sum(),
-            buf_ref_pool_cap: pool_cap(&self.pass.buf_ref_pool),
             color_vec_pool_cap: pool_cap(&self.pass.color_vec_pool),
             blit_vec_pool_cap: pool_cap(&self.pass.blit_vec_pool),
         }
@@ -527,9 +484,7 @@ mod tests {
                     fragment: false,
                     pool_pairs: false,
                 });
-                let mut views = arena.pass.take_root_views();
-                views.push((*item as usize, false));
-                arena.pass.recycle_root_views(views);
+                arena.prep.root_views.push((*item as usize, false));
             }
             let mut blits = arena.pass.take_blits::<Recording>();
             blits.reserve(2);

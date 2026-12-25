@@ -160,14 +160,15 @@ impl BarrierBefore {
 /// and the group counts and sizes.
 pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     pub pipeline: &'a B::Pipeline,
-    pub root: RootArgs,
+    /// The argument block ([`RootArgs`]).
+    pub root: &'a [u8],
     /// Every title buffer the shader reaches through `root` (heap-referenced resources are made
     /// resident by the heaps themselves).
-    pub resources: Vec<&'a B::Buffer>,
+    pub resources: &'a [&'a B::Buffer],
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
     /// Bound root-view heap slots and their write flags, when every pool-pair index is known.
-    pub root_heap_views: Option<Vec<(usize, bool)>>,
+    pub root_heap_views: Option<&'a [(usize, bool)]>,
     pub groups: [usize; 3],
     pub threads_per_group: [usize; 3],
     /// `ExecuteIndirect`: the group counts are read on the GPU from this title address (three

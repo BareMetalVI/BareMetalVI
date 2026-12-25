@@ -89,18 +89,22 @@ What the frame's command buffers wait for on the GPU before they start:
 - `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
   `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
 
-## Draws on the encode thread (#1023)
+## Draws and dispatches on the encode thread (#1023)
 
 - `encode_draws`: that thread's time turning draws into Metal's calls (`BAREMETAL_ENCODE_DRAWS`), part of
   `encode_replay`. `encode_draws_moved`: how many draws.
-- `encode_draws_back`: the submit thread's time taking the draws back afterwards, part of `execute`.
+- `encode_dispatches`: the same of dispatches and of the gates of indirect draws
+  (`BAREMETAL_ENCODE_DISPATCHES`). `encode_dispatches_moved`: how many, a gated record counted as one.
+- `encode_draws_back`: the submit thread's time taking both back afterwards, part of `execute`.
   `encode_draws_lists`: its time dropping their lists, which `execute`'s caller does without the switch.
-- `build`: the submit thread's time making passes and draws of the prepared commands, part of `execute`.
+- `build`: the submit thread's time making passes, draws and dispatches of the prepared commands, part of
+  `execute`.
 - `let_go`: the submit thread's time freeing the textures, views and buffers that finished command
   buffers held. `encode_let_go`: the encode thread's (`BAREMETAL_ENCODE_LET_GO`), part of
   `encode_replay`. `encode_let_go_moved`: how many objects it was given.
 - `encode_draws_checked`: with `BAREMETAL_ENCODE_DRAWS=verify`, the draws whose calls both threads made
   and compared. `encode_draws_differs`: the render passes among them whose calls differed; a fault.
+  `encode_dispatches_checked`, `encode_dispatches_differs`: the same of `BAREMETAL_ENCODE_DISPATCHES`.
 
 ## Baseline counters (#2)
 

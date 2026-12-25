@@ -7941,6 +7941,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             groups,
             copy_passes,
             compute_spans,
+            root_views,
+            root_view_spans,
+            dispatches: dispatch_slab,
             draws: draw_slab,
             buffers: buffer_slab,
             streams: stream_slab,
@@ -7986,8 +7989,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (start, end, pixel_end) = root_spans[prep];
             (&root_bytes[start..end], pixel_end.map(|pixel_end| &root_bytes[end..pixel_end]))
         };
+        if track_hazards {
+            for (cmd, slot) in cmds.iter().zip(slots.iter()) {
+                let binding = match cmd {
+                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
+                    _ => None,
+                };
+                let start = root_views.len();
+                let known = binding.is_some_and(|b| {
+                    b.heap_access.bound_root_pairs_into(blocks(slot.prep).0, root_views)
+                });
+                root_view_spans.push(known.then_some((start, root_views.len())));
+            }
+        }
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
-        let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
+        let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
         compute_spans.reserve(groups.len());
         for g in groups.iter() {
             let start = dispatches.len();
@@ -8008,24 +8024,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     let entry = &slots[k];
                     let prep = &preps[entry.prep];
-                    let mut root = pass_slabs.take_root();
-                    root.0.extend_from_slice(blocks(entry.prep).0);
-                    let root_heap_views = pso.binding.as_ref().filter(|_| track_hazards).and_then(|b| {
-                        let mut v = pass_slabs.take_root_views();
-                        if b.heap_access.bound_root_pairs_into(&root, &mut v) {
-                            Some(v)
-                        } else {
-                            pass_slabs.recycle_root_views(v);
-                            None
-                        }
-                    });
-                    let resources = if prep.bufs.0 == prep.bufs.1 {
-                        Vec::new()
-                    } else {
-                        let mut r = pass_slabs.take_buf_refs::<B>();
-                        r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                        r
-                    };
+                    let views = root_view_spans.get(k).copied().flatten();
                     // Both forms bind what the first does.
                     let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
                     #[cfg(target_os = "macos")]
@@ -8034,8 +8033,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
                         pipeline: &second.unwrap_or(pso).pso,
-                        root,
-                        resources,
+                        root: blocks(entry.prep).0,
+                        resources: &buffers[prep.bufs.0..prep.bufs.1],
                         heaps: match &prep.heap {
                             Some(m) => Heaps {
                                 resource: Some(&m.heap),
@@ -8058,7 +8057,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             untracked_resources: prep.untracked_resources,
                             root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
                         },
-                        root_heap_views,
+                        root_heap_views: views.map(|(start, end)| &root_views[start..end]),
                         groups: *g_cnt,
                         threads_per_group: pso.threads,
                         indirect: entry.indirect(prep.indirect.as_ref()),
@@ -8385,14 +8384,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let held = owned.map(|_| held::Held::default());
         let reader = held.as_ref().map(|held| &held.reader);
-        // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
+        // SAFETY: `held` keeps the draws, the dispatches and all they borrow until nobody else has the
+        // reader. But for the second forms: the libraries keep a program's pipelines for good.
         let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
         let held = held.zip(owned).and_then(|(held, lists)| held.with(lists));
-        // Recycle `Pass`, `Dispatch` and `gpu_waits` back into the arena immediately
+        // Recycle `Pass` and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
-        pass_slabs.recycle_dispatches(dispatches);
         // Only their lengths are forgotten: what `held` keeps stays readable.
+        dispatch_slab.put_from(dispatches);
         draw_slab.put_from(draws);
         buffer_slab.put_from(buffers);
         stream_slab.put_from(streams);

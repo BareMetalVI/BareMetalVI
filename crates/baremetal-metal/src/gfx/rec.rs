@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
+#[path = "encode_dispatches.rs"]
+pub(super) mod encode_dispatches;
 #[path = "encode_draws.rs"]
 pub(super) mod encode_draws;
 #[path = "encode_let_go.rs"]
@@ -190,7 +192,7 @@ struct Ivars {
     cb: Retained<CommandBuffer>,
     calls: RefCell<Calls>,
     mode: Mode,
-    /// Of the calls to a render encoder: which and with what, for [`noted`] only.
+    /// Of the calls to a render or compute encoder: which and with what, for [`noted`] only.
     notes: Option<RefCell<Vec<u64>>>,
 }
 
@@ -353,31 +355,34 @@ define_class!(
         #[unsafe(method(setComputePipelineState:))]
         fn compute_pipeline(&self, state: &ProtocolObject<dyn MTLComputePipelineState>) {
             let state = state.retain();
-            self.compute(move |e, _| e.setComputePipelineState(&state));
+            self.compute([at(&*state)], move |e, _| e.setComputePipelineState(&state));
         }
         #[unsafe(method(setBytes:length:atIndex:))]
         fn compute_bytes(&self, bytes: NonNull<c_void>, len: usize, index: usize) {
             let at = self.bytes(bytes, len);
             // SAFETY (here and below): the caller's arguments, kept alive by the recording.
-            self.compute(move |e, all| unsafe {
+            self.compute([len as u64, index as u64], move |e, all| unsafe {
                 e.setBytes_length_atIndex(pointer(all, at), len, index)
             });
         }
         #[unsafe(method(setBuffer:offset:atIndex:))]
         fn compute_buffer(&self, buf: Option<&Buf>, offset: usize, index: usize) {
             let buf = buf.map(Message::retain);
-            self.compute(move |e, _| unsafe {
-                e.setBuffer_offset_atIndex(buf.as_deref(), offset, index)
-            });
+            self.compute(
+                [buf.as_deref().map_or(0, at), offset as u64, index as u64],
+                move |e, _| unsafe { e.setBuffer_offset_atIndex(buf.as_deref(), offset, index) },
+            );
         }
         #[unsafe(method(useResource:usage:))]
         fn compute_use(&self, resource: &Resource, usage: MTLResourceUsage) {
             let resource = resource.retain();
-            self.compute(move |e, _| e.useResource_usage(&resource, usage));
+            self.compute([at(&*resource), usage.0 as u64], move |e, _| {
+                e.useResource_usage(&resource, usage)
+            });
         }
         #[unsafe(method(memoryBarrierWithScope:))]
         fn compute_barrier(&self, scope: MTLBarrierScope) {
-            self.compute(move |e, _| e.memoryBarrierWithScope(scope));
+            self.compute([scope.0 as u64], move |e, _| e.memoryBarrierWithScope(scope));
         }
         #[unsafe(method(memoryBarrierWithResources:count:))]
         fn compute_barrier_of(&self, resources: NonNull<NonNull<Resource>>, count: usize) {
@@ -385,7 +390,8 @@ define_class!(
             let held: Vec<Retained<Resource>> = (0..count)
                 .map(|i| unsafe { resources.add(i).read().as_ref() }.retain())
                 .collect();
-            self.compute(move |e, _| {
+            self.note(held.iter().map(|r| at(&**r)));
+            self.compute([], move |e, _| {
                 let mut list: Vec<NonNull<Resource>> =
                     held.iter().map(|r| NonNull::from(&**r)).collect();
                 if let Some(first) = NonNull::new(list.as_mut_ptr()) {
@@ -395,16 +401,21 @@ define_class!(
         }
         #[unsafe(method(dispatchThreads:threadsPerThreadgroup:))]
         fn dispatch_threads(&self, threads: MTLSize, group: MTLSize) {
-            self.compute(move |e, _| e.dispatchThreads_threadsPerThreadgroup(threads, group));
+            self.compute(size(threads).into_iter().chain(size(group)), move |e, _| {
+                e.dispatchThreads_threadsPerThreadgroup(threads, group)
+            });
         }
         #[unsafe(method(dispatchThreadgroups:threadsPerThreadgroup:))]
         fn dispatch_groups(&self, groups: MTLSize, group: MTLSize) {
-            self.compute(move |e, _| e.dispatchThreadgroups_threadsPerThreadgroup(groups, group));
+            self.compute(size(groups).into_iter().chain(size(group)), move |e, _| {
+                e.dispatchThreadgroups_threadsPerThreadgroup(groups, group)
+            });
         }
         #[unsafe(method(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:))]
         fn dispatch_indirect(&self, buf: &Buf, offset: usize, group: MTLSize) {
             let buf = buf.retain();
-            self.compute(move |e, _| unsafe {
+            let note = [at(&*buf), offset as u64].into_iter().chain(size(group));
+            self.compute(note, move |e, _| unsafe {
                 e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                     &buf, offset, group,
                 )
@@ -778,17 +789,22 @@ impl Recorder {
 
     /// `with`: what the caller's selector was called with.
     #[track_caller]
-    fn render(
-        &self,
-        with: impl IntoIterator<Item = u64>,
-        call: impl FnOnce(&RenderEncoder, &[u8]),
-    ) {
+    fn note(&self, with: impl IntoIterator<Item = u64>) {
         if let Some(notes) = &self.ivars().notes {
             let mut notes = notes.borrow_mut();
             // Its line here names the selector.
             notes.push(std::panic::Location::caller().line().into());
             notes.extend(with);
         }
+    }
+
+    #[track_caller]
+    fn render(
+        &self,
+        with: impl IntoIterator<Item = u64>,
+        call: impl FnOnce(&RenderEncoder, &[u8]),
+    ) {
+        self.note(with);
         self.push(move |p| {
             if let Encoder::Render(e) = &p.on {
                 call(e, p.bytes)
@@ -796,7 +812,13 @@ impl Recorder {
         });
     }
 
-    fn compute(&self, call: impl FnOnce(&ComputeEncoder, &[u8])) {
+    #[track_caller]
+    fn compute(
+        &self,
+        with: impl IntoIterator<Item = u64>,
+        call: impl FnOnce(&ComputeEncoder, &[u8]),
+    ) {
+        self.note(with);
         self.push(move |p| {
             if let Encoder::Compute(e) = &p.on {
                 call(e, p.bytes)
@@ -852,11 +874,12 @@ fn recorder(
     unsafe { msg_send![super(this), init] }
 }
 
-/// The calls `make` makes on a render encoder, which are not made yet, and what each was made with.
-fn noted(cb: &CommandBuffer, make: impl FnOnce(&RenderEncoder)) -> (Calls, Vec<u64>) {
+/// The calls `make` makes on an encoder (`E`: a render or a compute one), which are not made yet, and
+/// what each was made with.
+fn noted<E>(cb: &CommandBuffer, make: impl FnOnce(&E)) -> (Calls, Vec<u64>) {
     let this = recorder(cb.retain(), Mode::Off, Some(RefCell::default()));
     // SAFETY: a type only used to send the selectors above.
-    make(unsafe { &*Retained::as_ptr(&this).cast::<RenderEncoder>() });
+    make(unsafe { &*Retained::as_ptr(&this).cast::<E>() });
     let Ivars { calls, notes, .. } = this.ivars();
     (
         calls.take(),

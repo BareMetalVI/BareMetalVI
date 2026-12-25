@@ -646,6 +646,8 @@ super::switches! {
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
+    ENCODE_DISPATCHES: Enum = "off", Metal, Experimental, Value,
+        "1: with ENCODE_THREAD, that thread turns dispatches and gates into Metal calls too; verify: compares them (#1023, expires 2027-01-08)";
     ENCODE_DRAWS: Enum = "off", Metal, Experimental, Value,
         "1: with ENCODE_THREAD, that thread turns draws into Metal calls too; verify: compares them (#1023, expires 2027-01-08)";
     ENCODE_LET_GO: Bool = "off", Metal, Experimental, OnlyOne,
