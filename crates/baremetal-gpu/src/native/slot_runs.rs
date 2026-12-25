@@ -1033,13 +1033,7 @@ mod tests {
                 for (key, alive) in TEXTURES.into_iter().zip(&mut alive) {
                     match random(if *alive { 30 } else { 3 }) {
                         0 if *alive => {
-                            for world in &worlds {
-                                // shortcut: the note of an image can outlive it, and the release then clears the buffer view that
-                                // is there now, with the switch off too; goes once `release_resource` looks at the stamp.
-                                let past: Vec<_> = (0..200).filter(|&i| world.heap.shows_at(i) == Some(key) && world.shown(i).0.0[1] == 0).collect();
-                                world.host.cleanup_overwritten_views(&world.heap, &past);
-                                world.host.release_resource(key);
-                            }
+                            for world in &worlds { world.host.release_resource(key); }
                             crate::descriptor::forget(key);
                             *alive = false;
                         }
