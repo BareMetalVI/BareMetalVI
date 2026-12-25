@@ -179,6 +179,7 @@ mod tests {
         const WORDS: usize = SMALL / 4;
         let mut memory = vec![7u32; 3 * WORDS];
         let mut f = CoveredCopies::new();
+        watch(|w| w.rewritten.clear()); // other tests fill it when the switch is on
         let pool = PoolInfo { id: 2, base: memory.as_ptr() as usize, len: 3 * SMALL, memory_entry: None };
         f.title.host.memory.mapped(pool.base, pool.len, &pool, 0);
         let layout = Layout::new(&Desc {
