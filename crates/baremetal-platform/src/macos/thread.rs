@@ -288,8 +288,9 @@ mod tests {
 
     #[test]
     fn self_counts_grow_with_the_work_of_the_thread_that_asks() {
-        let Some(before) = self_counts() else { return };
+        // The clock starts before the first count and stops after the second.
         let started = std::time::Instant::now();
+        let Some(before) = self_counts() else { return };
         while started.elapsed() < Duration::from_millis(5) {
             std::hint::spin_loop();
         }

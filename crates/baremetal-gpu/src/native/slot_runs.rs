@@ -10,14 +10,18 @@
 //! `2` only if a shader reads a typed buffer there.
 use super::guest_check::GuestCheck;
 use super::guest_descriptors::is_typed_candidate_v;
+use super::light_views::Long;
 use super::quick_run::{TypedPromote, TypedReads};
 use super::*;
 use baremetal_backend::guest_descriptor::{GuestCompactEntry, NULL_VSHARP, VIEW_TAG, slot_check, vsharp_range};
+use baremetal_shader::emit::FixedReads;
 use std::cell::{Ref, RefMut};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+#[path = "slot_copies.rs"]
+mod slot_copies;
 #[path = "typed_once.rs"]
 mod typed_once;
 pub(super) use typed_once::TypedOnce;
@@ -40,6 +44,9 @@ pub(super) struct SlotRuns {
     pub(super) mode: PrepMode,
     /// `BAREMETAL_SLOT_VIEWS`: slots without a view, those with a cached one and buffers of small strides too.
     light: bool,
+    /// `BAREMETAL_SLOT_COPIES`, and the slots of its reads: the next one uses their memory.
+    pub(super) copies: bool,
+    copied: RefCell<Wanted>,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
     pages: RefCell<PageWords>,
@@ -61,7 +68,8 @@ type SlotBytes = Vec<(usize, Option<GuestSlot>)>;
 impl SlotRuns {
     pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
-            mode, light, on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
+            mode, light, copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
+            on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
             #[cfg(test)]
             last: RefCell::default(),
@@ -279,6 +287,9 @@ impl<B: DescriptorBackend> Gathered<B> {
 struct Found {
     /// Slots that are no plain buffer and may have changed, in order.
     left: Vec<usize>,
+    /// Those of them stamped for the same view, and of the others why they are not light.
+    same: u64,
+    long: [u64; 4],
     /// Slots left to the GPU's translation whose stamp or note must go.
     stale: Vec<usize>,
     release: Vec<usize>,
@@ -297,11 +308,12 @@ struct Found {
     old_images: u64,
 }
 
-/// Whether an entry is a texel buffer, as far as it shows that of the view `tail`.
+/// Whether an entry is a texel buffer, as far as it shows that of the view `tail`. The GPU sees a pool at a multiple of its
+/// own 16 KiB pages, not of the title's 64 KiB.
 #[inline]
 fn shows_texels([gpu, texture, size]: [u64; 3], tail: &[u8; 16]) -> bool {
     let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
-    texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0xffff == 0
+    texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0x3fff == 0
 }
 
 /// One heap while its wanted slots are read.
@@ -370,6 +382,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                     if view && self.light && !same && self.cached(index, &record, typed & bit != 0, (stamps | notes | guest) & bit != 0) {
                         pure &= !bit;
                     } else {
+                        self.found.same += u64::from(same);
                         self.found.left.push(index);
                     }
                 }
@@ -458,7 +471,13 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// else is still kept of the entry.
     #[inline]
     fn cached(&mut self, index: usize, record: &[u8; 12], typed: bool, noted: bool) -> bool {
-        let Some(id) = self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.entries) else { return false };
+        let id = match self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.entries) {
+            Ok(id) => id,
+            Err(why) => {
+                self.found.long[why as usize] += 1;
+                return false;
+            }
+        };
         if noted { self.forget(index); }
         let view = self.views.view(id);
         let (entry, address, strides, title) = (view.entry, view.address, view.strides, view.title);
@@ -521,6 +540,26 @@ struct Shown {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// The words the chip finds in its entry of the view `read` names, of a dispatch with `heap` bound and these arguments.
+    /// `None` where that is not known: the table is another heap's, or a job of the GPU may still write the entry.
+    pub(in crate::native) fn view_words(&self, heap: Option<&Rc<NativeHeap<B>>>, root: &[Option<Root<B>>], read: &FixedReads) -> Option<[u64; 3]> {
+        let Some(Some(Root::Table(table, first))) = root.get(usize::from(read.slot)) else { return None };
+        // (The program makes the index of a byte offset of 32 bits.)
+        let index = (first + read.entry as usize) & (u32::MAX as usize >> 5);
+        let settled = self.guest_mode == PrepMode::Off || self.slots.on.get() && !table.handed.borrow().unfinished(index);
+        if !settled || index >= table.count || !heap.is_some_and(|h| Rc::ptr_eq(h, table)) { return None; }
+        self.backend.argument_words(&table.heap, index)
+    }
+
+    /// Whether `read` gets from a view with these words what it would get with a range check: they are inside it, or it is
+    /// the null view, whose page of zeros holds them, or none, where a checked read past the end reads the same addresses.
+    pub(in crate::native) fn holds(&self, read: &FixedReads, words: Option<[u64; 3]>) -> bool {
+        words.is_some_and(|[address, _, size]| {
+            let null = || self.null_view().is_ok_and(|n| address == self.backend.gpu_address(&n.buf, n.ptr()));
+            size as u32 >= read.bytes || address == 0 || null()
+        })
+    }
+
     /// Takes the slots the title told of and, with the switch on, every one the commands of `lists` reach.
     pub(super) fn take_slots(&self, lists: &[&NativeList<B>]) {
         for heap in &*self.heaps.borrow() { heap.handed.borrow_mut().follow(&self.backend); }
@@ -648,6 +687,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Metric::SlotRuns, runs),
             (Metric::SlotReads, wanted.list.iter().map(|w| u64::from(w.1.count_ones())).sum()),
             (Metric::SlotViews, found.left.len() as u64),
+            (Metric::SlotSame, found.same),
+            (Metric::SlotUncached, found.long[Long::Uncached as usize]),
+            (Metric::SlotMore, found.long[Long::More as usize]),
+            (Metric::SlotUntexelled, found.long[Long::Untexelled as usize]),
             (Metric::SlotStrided, found.strided),
             (Metric::TypedOnce, found.typed),
             (Metric::TypedLeft, found.typed_left),
@@ -955,7 +998,7 @@ mod tests {
     }
 
     /// Resources of the title, with a version as `Rc` for each time one is registered.
-    const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
+    pub(super) const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
 
     impl World {
         /// With the two switches as given.
@@ -1047,7 +1090,7 @@ mod tests {
 
         /// Entry `index` with its rows of the two tables and whether the GPU translates it, and its title range. Not the
         /// range's signature, which a retry left from an older view can add to an entry that stays the same.
-        fn shown(&self, index: usize) -> (([u64; 3], [u32; 8], u32, bool), Option<(u64, u64)>) {
+        pub(super) fn shown(&self, index: usize) -> (([u64; 3], [u32; 8], u32, bool), Option<(u64, u64)>) {
             let (a, s) = (self.heap.addresses.borrow(), self.heap.strides.borrow());
             // SAFETY: `setup_direct_host` made both tables with a row for each entry.
             let (address, stride) = unsafe {
@@ -1068,7 +1111,7 @@ mod tests {
         }
     }
 
-    fn texture_view(key: usize, writes: bool) -> View {
+    pub(super) fn texture_view(key: usize, writes: bool) -> View {
         if writes { View::Unordered(key, 0, None) } else { View::Shader(key, None) }
     }
 

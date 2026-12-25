@@ -444,6 +444,8 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SLOT_COPIES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SLOT_RUNS, views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25)", requires SLOT_RUNS;
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
         "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
     SLOT_VIEWS: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -639,7 +641,7 @@ super::switches! {
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
-        "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
+        "1 checks indirect records of a wave or draw pass beside the wave before, if final; verify compares (expires 2027-01-25)";
     COMPUTE_BARRIER_AFTER: List = "off", Metal, Experimental, Value,
         "Own compute barriers only after listed programs, no range analysis: 1 or hashes (#526, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
@@ -664,6 +666,8 @@ super::switches! {
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
+    ENCODE_DISPATCHES: Enum = "off", Metal, Experimental, Value,
+        "1: ENCODE_THREAD makes the calls of dispatches and gates too; verify: compares them (#1023, expires 2027-01-08)";
     ENCODE_DRAWS: Enum = "off", Metal, Experimental, Value,
         "1: with ENCODE_THREAD, that thread turns draws into Metal calls too; verify: compares them (#1023, expires 2027-01-08)";
     ENCODE_LET_GO: Bool = "off", Metal, Experimental, OnlyOne,

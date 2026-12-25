@@ -3,6 +3,47 @@
 //! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
 //! the container hash that D3D12 checks.
 
+use crate::dxbc::{Container, FourCC, u32_at};
+
+/// The reads a program makes at fixed offsets of one buffer view, with no range check
+/// (`bitcode/own_checks.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedReads {
+    /// The root parameter of the descriptor table the view is in, and its entry there.
+    pub slot: u8,
+    pub entry: u32,
+    /// The bytes the view must have.
+    pub bytes: u32,
+}
+
+/// What the translator tells the host of a program beside its code ([`FourCC::PRIV`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct Notes {
+    /// `BAREMETAL_SHADER_OPT` bit 1073741824 has changed it (its dispatches are counted).
+    pub every_way: bool,
+    /// It checks its buffer reads itself, all but these.
+    pub own_checks: Option<Vec<FixedReads>>,
+}
+
+impl Notes {
+    /// Those of a container, none where it has none.
+    pub fn of(container: &[u8]) -> Notes {
+        let Ok(container) = Container::parse(container) else { return Notes::default() };
+        let Some(part) = container.part(FourCC::PRIV) else { return Notes::default() };
+        let word = |n: usize| u32_at(part.data, 4 * n).unwrap_or(0);
+        let fixed = |n| FixedReads { slot: word(n) as u8, entry: word(n + 1), bytes: word(n + 2) };
+        let own_checks = (word(0) & 2 != 0).then(|| (1..part.data.len() / 4).step_by(3).map(fixed).collect());
+        Notes { every_way: word(0) & 1 != 0, own_checks }
+    }
+
+    /// The part's data: a dword of flags, then three dwords for each view.
+    pub(crate) fn data(&self) -> Option<Vec<u8>> {
+        let flags = u32::from(self.every_way) | u32::from(self.own_checks.is_some()) << 1;
+        let fixed = self.own_checks.iter().flatten().flat_map(|r| [u32::from(r.slot), r.entry, r.bytes]);
+        (flags != 0).then(|| std::iter::once(flags).chain(fixed).flat_map(u32::to_le_bytes).collect())
+    }
+}
+
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigElement {
@@ -459,6 +500,24 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_come_back_from_the_container() {
+        let fixed = |slot, entry, bytes| FixedReads { slot, entry, bytes };
+        let two = vec![fixed(5, 70_000, 16_384), fixed(0, 3, 4)];
+        for (every_way, own_checks, bytes) in [
+            (false, None, None),
+            (true, None, Some(4)),
+            (false, Some(Vec::new()), Some(4)),
+            (true, Some(two), Some(28)),
+        ] {
+            let notes = Notes { every_way, own_checks };
+            let data = notes.data();
+            assert_eq!(data.as_ref().map(Vec::len), bytes);
+            let parts: Vec<_> = data.iter().map(|data| (b"PRIV", &data[..])).collect();
+            assert_eq!(Notes::of(&build(&parts)), notes);
+        }
+    }
 
     #[test]
     fn md5_core_matches_the_standard() {

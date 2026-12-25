@@ -270,6 +270,8 @@ metrics! {
     // Pipelines that shade solid objects, at the title's first draw with them: there, or made for it.
     SolidAhead => ("solid_ahead", Count),
     SolidLate => ("solid_late", Count),
+    // Render pipelines given what Metal had compiled for one that differs only in what a draw sets.
+    PipeShared => ("pipe_shared", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -296,6 +298,8 @@ metrics! {
     PrepDispatches => ("prep_dispatches", Count),
     // Dispatches that ran a program's second form (`BAREMETAL_SHADER_OPT_B`).
     SecondForm => ("second_form", Count),
+    // Those that ran the first after all, for a view shorter than the second's fixed reads.
+    SecondShort => ("second_short", Count),
     // `BAREMETAL_LIGHT_LAYERS`: passes drawn with a layer a light, and the lights in them.
     LightLayersPasses => ("light_layers_passes", Count),
     LightLayers => ("light_layers", Count),
@@ -349,9 +353,18 @@ metrics! {
     // `BAREMETAL_SLOT_RUNS`: the submit thread's time reading descriptor slots, with the switch on and off.
     SlotTime => ("slot_time", Ms),
     SlotRuns => ("slot_runs", Count),
+    // `BAREMETAL_SLOT_COPIES`: slots the title copied a view to, read before the submission.
+    SlotCopies => ("slot_copies", Count),
     SlotReads => ("slot_reads", Count),
     // Slots a table's scan still finished: image, typed and other views.
     SlotViews => ("slot_views", Count),
+    // Of those: stamped for the same view already; and of the views that could have gone `BAREMETAL_SLOT_VIEWS`' short way,
+    // those the mirror cache did not have, those with more than an entry (a span, a twin), and those whose texel buffer a
+    // command had yet to make.
+    SlotSame => ("slot_same", Count),
+    SlotUncached => ("slot_uncached", Count),
+    SlotMore => ("slot_more", Count),
+    SlotUntexelled => ("slot_untexelled", Count),
     // Buffer slots left to the GPU's translation.
     SlotStrided => ("slot_strided", Count),
     SlotRanges => ("slot_ranges", Count),
@@ -390,6 +403,12 @@ metrics! {
     TypedViewKept => ("typed_view_kept", Count),
     TypedViewLost => ("typed_view_lost", Count),
     TypedViewPast => ("typed_view_past", Count),
+    // Slots that a shader of the submission says it reads, as typed, and that show no texels once it is ready to run, though
+    // their view could: by what the slots are then, not by what the counts above were told; and such slots that none says it
+    // reads, past the end of a table or in one bound for another pipeline, which the title may write meanwhile. The entries
+    // themselves are asked only by `verify` and with `BAREMETAL_TRACE_LATE_CAUSE=1`.
+    TypedPlain => ("typed_plain", Count),
+    TypedBeyond => ("typed_beyond", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -419,6 +438,7 @@ metrics! {
     MissDeadView => ("miss_dead_view", Count),
     DeadViewUsed => ("dead_view_used", Count),
     MissUnregistered => ("miss_unregistered", Count),
+    MissUnregisteredAgain => ("miss_unregistered_again", Count),
     MirrorQuick => ("mirror_quick", Count),
     QuickBufferCleanupCompared => ("quick_buffer_cleanup_compared", Count),
     QuickBufferCleanupMismatch => ("quick_buffer_cleanup_mismatch", Count),
@@ -512,11 +532,12 @@ metrics! {
     // copies given up under such work.
     CoveredUnderWay => ("covered_under_way", Count),
     // `BAREMETAL_TEXTURE_AT_USE`: small linear textures compared with memory at `ExecuteCommandLists`, their
-    // KiB, and those found changed; `verify`: old copies that a submission's tables name, and textures
-    // written after the submission that reads them.
+    // KiB, those found changed, and those that a full list lost; `verify`: old copies that a submission's
+    // tables name, and textures written after the submission that reads them.
     TextureAtUse => ("texture_at_use", Count),
     TextureAtUseKib => ("texture_at_use_kib", Count),
     TextureRenewed => ("texture_renewed", Count),
+    TextureAtUseOut => ("texture_at_use_out", Count),
     TextureOldRead => ("texture_old_read", Count),
     TextureWrittenLate => ("texture_written_late", Count),
     // `BAREMETAL_SHOWN_LEVELS`: textures made without the levels no view shows and the KiB of title
@@ -593,9 +614,10 @@ metrics! {
     EncBlit => ("enc_blit", Ms),
     EncGate => ("enc_gate", Ms),
     Gates => ("gates", Count),
-    // `BAREMETAL_CHECK_EARLY`: waves whose indirect records were checked beside the wave before. `verify`: records it
-    // compared, and those that changed in between.
+    // `BAREMETAL_CHECK_EARLY`: waves, and draw passes, whose indirect records were checked beside the wave before.
+    // `verify`: records it compared, and those that changed in between.
     CheckEarly => ("check_early", Count),
+    CheckEarlyPasses => ("check_early_passes", Count),
     CheckEarlyCompared => ("check_early_compared", Count),
     CheckEarlyDiffers => ("check_early_differs", Count),
     Commit => ("commit", Ms),
@@ -608,6 +630,10 @@ metrics! {
     EncodeLetGoMoved => ("encode_let_go_moved", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDispatches => ("encode_dispatches", Ms),
+    EncodeDispatchesMoved => ("encode_dispatches_moved", Count),
+    EncodeDispatchesChecked => ("encode_dispatches_checked", Count),
+    EncodeDispatchesDiffers => ("encode_dispatches_differs", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
@@ -763,6 +789,7 @@ impl Metric {
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
                     | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
+                    | Self::PipeShared
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
@@ -771,12 +798,14 @@ impl Metric {
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
                     | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
-                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::EncodeDispatches | Self::EncodeDispatchesMoved
+                    | Self::EncodeDispatchesChecked | Self::EncodeDispatchesDiffers
+                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
                     | Self::LightLayersPasses | Self::LightLayers
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
-                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureOldRead
-                    | Self::TextureWrittenLate
+                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureAtUseOut
+                    | Self::TextureOldRead | Self::TextureWrittenLate
                     | Self::ShownLevels | Self::ShownKib | Self::ShownGrown | Self::ShownUnseen | Self::ShownLate
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
@@ -786,16 +815,18 @@ impl Metric {
                     | Self::OrderFences | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
-                    | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
+                    | Self::SlotTime | Self::SlotRuns | Self::SlotCopies | Self::SlotReads | Self::SlotViews | Self::SlotStrided
+                    | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
                     | Self::TypedCompared | Self::TypedDiffers
-                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast
+                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain | Self::TypedBeyond
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
-                    | Self::CheckEarly | Self::CheckEarlyCompared | Self::CheckEarlyDiffers
+                    | Self::MissDeadView | Self::MissUnregistered | Self::MissUnregisteredAgain
+                    | Self::CheckEarly | Self::CheckEarlyPasses | Self::CheckEarlyCompared | Self::CheckEarlyDiffers
                     | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
                     | Self::HeldArriveSaved | Self::HeldArriveLooks | Self::HeldArriveLists | Self::HeldArrive

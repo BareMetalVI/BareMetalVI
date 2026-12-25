@@ -62,7 +62,7 @@ enum CapturedPass {
     Render {
         color: Vec<(usize, Option<[u64; 4]>)>,
         depth: Option<usize>,
-        barrier_before: bool,
+        barrier_before: BarrierBefore,
         draws: Vec<CapturedDraw>,
     },
     Blit(Vec<CapturedBlit>),
@@ -472,7 +472,7 @@ impl GraphicsBackend for Recording {
                                 .iter()
                                 .map(|d| CapturedDispatch {
                                     pipeline: std::ptr::from_ref(d.pipeline) as usize,
-                                    root: d.root.0.clone(),
+                                    root: d.root.to_vec(),
                                     resources_len: d.resources.len(),
                                     groups: d.groups,
                                     threads_per_group: d.threads_per_group,
@@ -3776,6 +3776,11 @@ fn clean_tables_retry_mapping_failures_pending_resources_and_span_refresh() {
     assert!(!h.mirror(start + 32).unwrap());
     h.remirror_tables(&roots, None);
     assert!(heap.pending_mirror.borrow().contains_key(&1));
+    // Counted only from the second look that finds the same view without its resource.
+    let again = h.unregistered_again.get();
+    h.register_texture(key + 1, &Rc::new(98));
+    h.remirror_tables(&roots, None);
+    assert_eq!((again, h.unregistered_again.get()), (0, 1));
     h.register_texture(key, &Rc::new(99));
     assert!(!table_clean_now(&h, &heap, 0, 16));
     h.remirror_tables(&roots, None);
@@ -6048,9 +6053,40 @@ fn a_dispatch_runs_the_second_form_of_its_program() {
     };
     let at = |pso: &Rc<ComputePso<Recording>>| std::ptr::from_ref(&pso.pso) as usize;
     assert_eq!(ran(), [(at(&first), 8), (at(&single), 2)]);
-    let form = super::super::shaders::SecondForm { pso: second.clone(), program: 0, place: 0 };
+    let form = super::super::shaders::SecondForm { pso: second.clone(), program: 0, place: 0, told: Default::default() };
     h.second_forms.borrow_mut().insert(Rc::as_ptr(&first) as usize, form);
     assert_eq!(ran(), [(at(&second), 8), (at(&single), 2)]);
+}
+
+/// A second form that leaves the length of some views to the host ([`Binding::fixed_reads`]) runs where the chip's entry
+/// of each has the bytes, or reads as zeros either way; elsewhere, and where that is not known, the first runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_second_form_runs_where_its_views_are_long_enough() {
+    let mut h = NativeHost::new(Recording::default());
+    h.guest_mode = PrepMode::On;
+    h.slots.on.set(true);
+    let [heap, other] = [0x1000_0000, 0x2000_0000].map(|start| h.heap(HeapKind::Resource, start, 64).unwrap());
+    let need = |entry, bytes| baremetal_shader::emit::FixedReads { slot: 1, entry, bytes };
+    let binding = Binding { fixed_reads: Some(vec![need(2, 256), need(7, 16)]), ..Binding::default() };
+    let pso = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) });
+    let form = super::super::shaders::SecondForm { pso, program: 0, place: 0, told: Default::default() };
+    let root = |heap: &Rc<NativeHeap<Recording>>, first| [None, Some(Root::Table(heap.clone(), first))];
+    let fits = |bound, root: &[_]| form.fits(&h, bound, root);
+    let null = h.null_view().unwrap().ptr() as usize;
+    let write = |index, entry| heap.heap.borrow_mut().insert(index, entry);
+    write(17, (0x5000, 16));
+    for (entry, runs) in [((0x4000, 256), true), ((0x4000, 255), false), ((0x4000, 0), false), ((null, 0), true), ((0, 0), true)] {
+        write(12, entry);
+        assert_eq!(fits(Some(&heap), &root(&heap, 10)), runs, "{entry:x?}");
+    }
+    assert!(form.told.get());
+    assert!(!fits(Some(&heap), &root(&heap, 60)), "past the heap");
+    assert!(!fits(Some(&other), &root(&heap, 10)) && !fits(None, &root(&heap, 10)), "not the heap the chip reads");
+    assert!(!fits(Some(&heap), &[None, Some(Root::View(0))]) && !fits(Some(&heap), &[]), "no table");
+    let job = [baremetal_backend::guest_descriptor::GuestCompactEntry { index: 12, v: [0; 4] }];
+    heap.handed.borrow_mut().add(heap.count, &job);
+    assert!(!fits(Some(&heap), &root(&heap, 10)), "the GPU may still write the entry");
 }
 
 #[test]
@@ -6832,6 +6868,14 @@ fn materialize_typed_buffers_respects_per_slot_masks_and_fallback() {
     h.materialize_typed_buffers(&roots, Some(&binding_fallback), Some(&heap));
     assert!(heap.typed_pending.borrow().is_empty(), "fallback must promote all remaining slots");
     assert_eq!(h.typed_views(), 13);
+}
+
+#[test]
+fn any_bit_looks_from_an_entry_on_and_into_the_next_word() {
+    let words = [1 << 5, 1 << 1]; // Bits 5 and 65.
+    let any = |at, mask| super::super::list::any_bit(&words, at, mask);
+    assert!(any(5, 1) && any(0, 1 << 5) && any(65, 1) && any(62, 1 << 3) && any(2, 1 << 63));
+    assert!(!any(62, !(1 << 3)) && !any(6, 1) && !any(1, 1 << 63) && !any(0, !(1 << 5)) && !any(128, u64::MAX));
 }
 
 #[test]

@@ -13,6 +13,7 @@ mod rect;
 mod synchronized;
 mod exchanges;
 mod legacy_mul;
+mod own_checks;
 mod same_lanes;
 mod reuse;
 #[cfg(test)]

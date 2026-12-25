@@ -1,7 +1,8 @@
-//! Test-only integer DXIL executor. Runs the emitted graph, not a second copy of
-//! the scheduling algorithm. Host waves rendezvous at wave calls; the complete
+//! Test-only DXIL executor, of integers and a few float operations. Runs the emitted graph, not a
+//! second copy of the scheduling algorithm. Host waves rendezvous at wave calls; the complete
 //! group must rendezvous at the same barrier instruction. Unknown ops fail.
-//! Resource handles are opaque; fixtures use one raw input/output buffer.
+//! Resource handles are opaque; fixtures use one raw input/output buffer, or buffer views of the
+//! heap ([`TestProgram::views`]).
 use super::*;
 
 type Data = Vec<u64>;
@@ -13,6 +14,11 @@ pub(crate) struct TestProgram {
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     lds: Option<u64>,
+    /// By heap index, where a buffer view starts in the input, in dwords, and how many bytes it has.
+    /// Without any, every handle shows the input from its start.
+    pub views: Vec<(usize, u32)>,
+    /// Whether reads through those are range checked, as the converter does it: by their first dword.
+    pub checked: bool,
 }
 
 pub(crate) struct Execution {
@@ -39,6 +45,21 @@ struct Lane {
     values: Vec<Option<Data>>,
 }
 
+/// A 32-bit float as the GPU reads and writes it: a denormal is a zero.
+fn flushed(bits: u64) -> f32 {
+    let x = f32::from_bits(bits as u32);
+    if x.is_subnormal() { 0f32.copysign(x) } else { x }
+}
+
+/// The dword of byte `offset` in structure `index`.
+fn at_element(index: u64, stride: u64, offset: u64) -> usize {
+    (index as u32).wrapping_mul(stride as u32 / 4).wrapping_add(offset as u32 / 4) as usize
+}
+
+fn result(x: f32) -> Data {
+    vec![u64::from(flushed(u64::from(x.to_bits())).to_bits())]
+}
+
 impl Module {
     pub(crate) fn test_program(&self) -> TestProgram {
         let live = self.live();
@@ -58,6 +79,8 @@ impl Module {
                 .iter()
                 .position(|g| g.name == "lds")
                 .map(|g| g as u64),
+            views: Vec::new(),
+            checked: false,
         }
     }
 }
@@ -133,13 +156,22 @@ impl TestProgram {
         None
     }
 
-    fn signed(&self, v: V, x: u64) -> i64 {
+    /// The view of the heap an annotated handle is of.
+    fn view(&self, handle: &[u64]) -> Option<(usize, u32)> {
+        self.views.get((handle[0] as usize).checked_sub(2)?).copied()
+    }
+
+    fn ty(&self, v: V) -> &TypeDef {
         let ty = match v {
             V::Inst(i) => self.insts[i as usize].ty,
             V::Const(i) => self.consts[i as usize].0,
-            _ => panic!("non-integer operand {v:?}"),
+            _ => panic!("neither an integer nor a float: {v:?}"),
         };
-        let TypeDef::Int(bits) = self.types[ty.0 as usize] else {
+        &self.types[ty.0 as usize]
+    }
+
+    fn signed(&self, v: V, x: u64) -> i64 {
+        let &TypeDef::Int(bits) = self.ty(v) else {
             panic!("non-integer operand {v:?}");
         };
         ((x << (64 - bits)) as i64) >> (64 - bits)
@@ -281,6 +313,24 @@ impl TestProgram {
                     out.steps[id] += 1;
                     let n = |v| g(v)[0];
                     let mut value = match &inst.op {
+                        Op::Bin(op, a, b) if *self.ty(*a) == TypeDef::Float => {
+                            let (a, b) = (flushed(n(*a)), flushed(n(*b)));
+                            result(match op {
+                                Bin::Add => a + b,
+                                Bin::Sub => a - b,
+                                Bin::Mul => a * b,
+                                Bin::SDiv => a / b,
+                                _ => panic!("float operation {op:?}"),
+                            })
+                        }
+                        Op::Cmp(p, a, b) if *self.ty(*a) == TypeDef::Float => {
+                            let (a, b) = (flushed(n(*a)), flushed(n(*b)));
+                            vec![u64::from(match *p {
+                                pred::OEQ => a == b,
+                                pred::OGE => a >= b,
+                                _ => panic!("float comparison {p}"),
+                            })]
+                        }
                         Op::Bin(op, a, b) => {
                             let (sa, sb) = (self.signed(*a, n(*a)), self.signed(*b, n(*b)));
                             let (a, b) = (n(*a), n(*b));
@@ -401,8 +451,14 @@ impl TestProgram {
                                 "dx.op.createHandleFromBinding" => {
                                     vec![u64::from(g(args[1])[2] != 0)]
                                 }
-                                "dx.op.createHandleFromHeap" | "dx.op.createHandle" => vec![1],
-                                "dx.op.annotateHandle" => g(args[1]),
+                                "dx.op.createHandle" => vec![1],
+                                // (The two handles before are the user data and the one buffer.)
+                                "dx.op.createHandleFromHeap" => vec![2 + a[1]],
+                                "dx.op.annotateHandle" => [vec![a[1]], g(args[2])].concat(),
+                                "dx.op.getDimensions" => {
+                                    let bytes = self.view(&g(args[1])).expect("a view of the heap").1;
+                                    vec![u64::from(bytes) / g(args[1])[2].max(1), 0, 0, 0]
+                                }
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
                                     assert!(at < threads * per_thread, "output address {at}");
@@ -411,7 +467,16 @@ impl TestProgram {
                                     vec![0]
                                 }
                                 "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" => {
-                                    let at = a[2] as usize / 4;
+                                    let handle = g(args[1]);
+                                    let mut at = a[2] as usize / 4;
+                                    if let Some((start, bytes)) = self.view(&handle) {
+                                        if handle[1] == 12 {
+                                            at = at_element(a[2], handle[2], a[3]);
+                                        }
+                                        // (Past every input: zeros.)
+                                        let inside = !self.checked || at < bytes as usize / 4;
+                                        at = if inside { start + at } else { usize::MAX / 2 };
+                                    }
                                     out.reads.push(at);
                                     (0..4)
                                         .map(|k| memory.get(&(at + k)).copied().unwrap_or(0) as u64)
@@ -463,6 +528,17 @@ impl TestProgram {
                                         a[4] as u32,
                                     );
                                     vec![0]
+                                }
+                                // (of a NaN: 0)
+                                "dx.op.unary.f32" if a[0] == 7 => {
+                                    let x = flushed(a[1]);
+                                    result(if x > 0.0 { x.min(1.0) } else { 0.0 })
+                                }
+                                "dx.op.unary.f32" if a[0] == 25 => result(flushed(a[1]).sqrt().recip()),
+                                "dx.op.binary.f32" if a[0] == 35 => result(flushed(a[1]).max(flushed(a[2]))),
+                                "dx.op.binary.f32" if a[0] == 36 => result(flushed(a[1]).min(flushed(a[2]))),
+                                "dx.op.tertiary.f32" if a[0] == 46 => {
+                                    result(flushed(a[1]).mul_add(flushed(a[2]), flushed(a[3])))
                                 }
                                 "dx.op.unaryBits.i32" => {
                                     let x = a[1] as u32;

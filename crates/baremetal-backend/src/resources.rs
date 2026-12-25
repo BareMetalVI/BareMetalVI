@@ -1,7 +1,7 @@
 //! Descriptor heaps, textures, samplers and render passes: the second slice of the seam (`backend`
 //! has queues, fences and compute). Platform neutral, no Metal types.
 
-use crate::backend::{ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
+use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
 
 /// Which descriptor heap type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -914,8 +914,9 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
     pub draws: &'a [Draw<'a, B>],
-    /// True when the title recorded a barrier or pipeline sync before this pass.
-    pub barrier_before: bool,
+    /// The barrier or pipeline sync the title recorded before this pass. One between its draws orders
+    /// nothing here, but counts in `makes_arguments`.
+    pub barrier_before: BarrierBefore,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.
@@ -1145,11 +1146,11 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
-    /// [`Self::submit_passes`], after which the backend may go on reading the render passes' draws
-    /// on another thread, as long as it holds a clone of `reader`; without one it may not.
+    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws and
+    /// dispatches on another thread, as long as it holds a clone of `reader`; without one it may not.
     ///
     /// # Safety
-    /// Until then the draws, and all they borrow, stay where and as they are.
+    /// Until then the draws and dispatches, and all they borrow, stay where and as they are.
     unsafe fn submit_passes_kept(
         &self,
         queue: &Self::Queue,

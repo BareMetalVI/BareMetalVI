@@ -392,6 +392,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    /// What [`Self::count_again`] counted, for tests.
+    #[cfg(test)]
+    unregistered_again: Cell<u64>,
     quick_buffer_cleanup: mirror_cache::PrepMode,
     quick_run: quick_run::Switch,
     remirror_fast: quick_run::Switch,
@@ -1062,6 +1065,12 @@ impl Nothing {
         }
     }
 
+    /// The view's resource is gone or not registered: counted by the light trace too.
+    #[cfg(target_os = "macos")]
+    fn no_resource(self) -> bool {
+        matches!(self, Nothing::DeadView | Nothing::Unregistered)
+    }
+
     #[cfg(target_os = "macos")]
     fn metric(self) -> Metric {
         match self {
@@ -1119,6 +1128,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             entry_missed: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            #[cfg(test)]
+            unregistered_again: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
             quick_run: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_RUN)),
             remirror_fast: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::REMIRROR_FAST)),
@@ -3663,6 +3674,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             while run_end < ops.len() && Rc::ptr_eq(heap, &ops[run_end].0) {
                 run_end += 1;
             }
+            if self.read_copies(heap, &ops[run_start..run_end]) {
+                run_start = run_end;
+                continue;
+            }
             let guest_heap = self.guest_heap(heap);
             let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
             if let Some(guest_state) = guest_state.as_deref_mut() {
@@ -4473,6 +4488,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Self::forget_entry(heap, index);
                 tables(words);
                 self.count_quick(record, Some(kind), false);
+                self.count_again(kind, heap.pending_mirror.borrow().get(&index).copied(), &record);
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, constant, words } => {
@@ -4575,7 +4591,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
         #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
+        if self.trace_mirrors || nothing.is_some_and(Nothing::no_resource) {
             use mirror_cache::Miss;
             let reason = if !self.cache_mirrors { Miss::Disabled } else if matches!(nothing, Some(Nothing::Foreign | Nothing::Empty)) {
                 Miss::Uncacheable
@@ -4595,6 +4611,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (record, nothing, constant);
+    }
+
+    /// Counts an entry whose view could not be made for want of its resource, if the look before (`noted`) already left the
+    /// entry as it was for the same view.
+    fn count_again(&self, nothing: Nothing, noted: Option<super::list::PendingMirror>, record: &[u8; 12]) {
+        if nothing == Nothing::Unregistered && noted.is_some_and(|(before, ..)| before == *record) {
+            #[cfg(test)]
+            self.unregistered_again.set(self.unregistered_again.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::MissUnregisteredAgain, 1);
+        }
     }
 
     /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
@@ -4697,7 +4724,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 || !matches!(&decoded, Some(Decoded::Buffer { addr, .. }) if *addr != 0)
                 || typed_buffer(&view, &resources).is_some());
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
-        let Some(decoded) = decoded else { return Ok(false); };
+        let Some(decoded) = decoded else {
+            self.count_again(nothing, heap.pending_mirror.borrow().get(&index).copied(), &record);
+            return Ok(false);
+        };
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
@@ -5503,21 +5533,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_typed {
             return;
         }
-        let masks = binding.and_then(|b| match &b.ps {
-            Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
-            None => b.typed_buf_masks,
-        });
+        // What the shaders read as typed of the table at root `slot`, both stages together. `None`: any of it.
+        let typed_reads = |slot: usize| {
+            let of = |b: &Binding| Some(b.typed_buf_masks.as_ref()?.get(slot).copied().unwrap_or(0));
+            let b = binding?;
+            Some(of(b)? | b.ps.as_deref().map_or(Some(0), of)?)
+        };
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates() || self.typed_once.verifies();
+        let direct_typed_candidates = |h: &NativeHeap<B>, at: usize, mask| h.guest.borrow().has_typed_candidates(at, mask) || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
-        let direct_typed_candidates = |_: &NativeHeap<B>| false;
+        let direct_typed_candidates = |_: &NativeHeap<B>, _: usize, _: Option<u64>| false;
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
         });
         if !super::descriptors::tracing_formats()
-            && !root.iter().any(|r| {
-                matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource
-                    && (!h.typed_pending.borrow().is_empty() || direct_typed_candidates(h)))
+            && !root.iter().enumerate().any(|(slot, r)| {
+                let Some(Root::Table(h, at)) = r else { return false };
+                let mask = typed_reads(slot);
+                h.kind == HeapKind::Resource
+                    && mask != Some(0)
+                    && (h.typed_pending.borrow().waits(*at, mask) || direct_typed_candidates(h, *at, mask))
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
@@ -5604,13 +5639,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let slot_mask = match masks {
-                Some(m) => match m.get(slot).copied() {
-                    Some(sm) if sm != 0 => Some(sm),
-                    _ => continue,
-                },
-                None => None,
-            };
+            let slot_mask = typed_reads(slot);
+            if slot_mask == Some(0) {
+                continue;
+            }
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
             if super::descriptors::tracing_formats() {
@@ -7926,12 +7958,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         drop(prep);
-        batch_check.report(self.submissions.get());
         self.translate_guests();
         #[cfg(target_os = "macos")]
         self.keep_typed_views();
         #[cfg(target_os = "macos")]
+        if frame_time::enabled() { self.count_typed_plain(lists, batch_check.traces()); }
+        #[cfg(target_os = "macos")]
         self.name_typed_readers(lists);
+        batch_check.report(self, lists, self.submissions.get());
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
@@ -7986,6 +8020,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             groups,
             copy_passes,
             compute_spans,
+            root_views,
+            root_view_spans,
+            dispatches: dispatch_slab,
             draws: draw_slab,
             buffers: buffer_slab,
             streams: stream_slab,
@@ -8033,8 +8070,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (start, end, pixel_end) = root_spans[prep];
             (&root_bytes[start..end], pixel_end.map(|pixel_end| &root_bytes[end..pixel_end]))
         };
+        if track_hazards {
+            for (cmd, slot) in cmds.iter().zip(slots.iter()) {
+                let binding = match cmd {
+                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
+                    _ => None,
+                };
+                let start = root_views.len();
+                let known = binding.is_some_and(|b| {
+                    b.heap_access.bound_root_pairs_into(blocks(slot.prep).0, root_views)
+                });
+                root_view_spans.push(known.then_some((start, root_views.len())));
+            }
+        }
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
-        let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
+        let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
         compute_spans.reserve(groups.len());
         for g in groups.iter() {
             let start = dispatches.len();
@@ -8042,6 +8092,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for k in *a..*b {
                     let Cmd::Dispatch {
                         pso,
+                        #[cfg(target_os = "macos")]
+                        root: title_root,
                         heaps: h,
                         groups: g_cnt,
                         ..
@@ -8055,34 +8107,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     let entry = &slots[k];
                     let prep = &preps[entry.prep];
-                    let mut root = pass_slabs.take_root();
-                    root.0.extend_from_slice(blocks(entry.prep).0);
-                    let root_heap_views = pso.binding.as_ref().filter(|_| track_hazards).and_then(|b| {
-                        let mut v = pass_slabs.take_root_views();
-                        if b.heap_access.bound_root_pairs_into(&root, &mut v) {
-                            Some(v)
-                        } else {
-                            pass_slabs.recycle_root_views(v);
-                            None
-                        }
-                    });
-                    let resources = if prep.bufs.0 == prep.bufs.1 {
-                        Vec::new()
-                    } else {
-                        let mut r = pass_slabs.take_buf_refs::<B>();
-                        r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                        r
-                    };
+                    let views = root_view_spans.get(k).copied().flatten();
                     // Both forms bind what the first does.
                     let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
                     #[cfg(target_os = "macos")]
-                    let second = second.filter(|s| pick.takes(s.program, s.place));
+                    let second = second.filter(|s| {
+                        pick.takes(s.program, s.place) && s.fits(self, prep.heap.as_ref().or(h.0.as_ref()), title_root)
+                    });
                     let second = second.map(|s| &s.pso);
                     in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
                         pipeline: &second.unwrap_or(pso).pso,
-                        root,
-                        resources,
+                        root: blocks(entry.prep).0,
+                        resources: &buffers[prep.bufs.0..prep.bufs.1],
                         heaps: match &prep.heap {
                             Some(m) => Heaps {
                                 resource: Some(&m.heap),
@@ -8105,7 +8142,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             untracked_resources: prep.untracked_resources,
                             root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
                         },
-                        root_heap_views,
+                        root_heap_views: views.map(|(start, end)| &root_views[start..end]),
                         groups: *g_cnt,
                         threads_per_group: pso.threads,
                         indirect: entry.indirect(prep.indirect.as_ref()),
@@ -8377,7 +8414,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 clear_stencil: *s,
                             }),
                             draws: &[],
-                            barrier_before: cmd_barriers[*k].is_set(),
+                            barrier_before: cmd_barriers[*k],
                         })
                     }
                     _ => unreachable!(),
@@ -8414,7 +8451,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             clear_stencil: None,
                         }),
                         draws,
-                        barrier_before: cmd_barriers[*a].is_set(),
+                        barrier_before: if cmd_barriers[*a..*b].iter().any(|b| b.makes_arguments()) {
+                            cmd_barriers[*a].and(BarrierBefore::Arguments)
+                        } else {
+                            cmd_barriers[*a]
+                        },
                     })
                 }
             });
@@ -8436,14 +8477,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let held = owned.map(|_| held::Held::default());
         let reader = held.as_ref().map(|held| &held.reader);
-        // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
+        // SAFETY: `held` keeps the draws, the dispatches and all they borrow until nobody else has the
+        // reader. But for the second forms: the libraries keep a program's pipelines for good.
         let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
         let held = held.zip(owned).and_then(|(held, lists)| held.with(lists));
-        // Recycle `Pass`, `Dispatch` and `gpu_waits` back into the arena immediately
+        // Recycle `Pass` and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
-        pass_slabs.recycle_dispatches(dispatches);
         // Only their lengths are forgotten: what `held` keeps stays readable.
+        dispatch_slab.put_from(dispatches);
         draw_slab.put_from(draws);
         buffer_slab.put_from(buffers);
         stream_slab.put_from(streams);

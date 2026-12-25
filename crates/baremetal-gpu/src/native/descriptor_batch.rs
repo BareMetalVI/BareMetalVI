@@ -169,9 +169,15 @@ impl Check {
         (self.compared, self.differences)
     }
 
-    pub(super) fn report(self, submission: u64) {
+    /// Whether this is a run with [`late_cause`], which can afford a longer look.
+    #[cfg(target_os = "macos")]
+    pub(super) fn traces(&self) -> bool { self.late.is_some() }
+
+    pub(super) fn report<B: DescriptorBackend>(self, host: &NativeHost<B>, lists: &[&NativeList<B>], submission: u64) {
         #[cfg(target_os = "macos")]
-        if let Some(late) = self.late { late.report(submission); }
+        if let Some(late) = self.late { late.report(host, lists, submission); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (host, lists);
         if self.dependencies.is_some() {
             tracing::info!(
                 submission,

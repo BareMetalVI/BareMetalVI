@@ -111,10 +111,21 @@ impl PendingTyped {
         self.typed_count == 0
     }
 
+    /// Whether one of the entries `mask` names from `at` on waits, or without a mask any at all.
+    pub(super) fn waits(&self, at: usize, mask: Option<u64>) -> bool {
+        !self.is_empty() && mask.is_none_or(|mask| any_bit(&self.typed, at, mask))
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         self.typed
             .get(index >> 6)
             .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
+    }
+
+    /// Which of the 64 entries from `64 * word` on are pending.
+    #[cfg(target_os = "macos")]
+    pub(super) fn word(&self, word: usize) -> u64 {
+        self.typed.get(word).copied().unwrap_or(0)
     }
 
     pub fn count(&self) -> usize {
@@ -220,6 +231,13 @@ impl PendingTyped {
             }
         }
     }
+}
+
+/// Whether `words` has one of the bits of `mask`, whose lowest stands for bit `at`.
+pub(super) fn any_bit(words: &[u64], at: usize, mask: u64) -> bool {
+    let bits = u128::from(mask) << (at % 64);
+    let word = |i: usize| words.get(at / 64 + i).copied().unwrap_or(0);
+    word(0) & bits as u64 != 0 || word(1) & (bits >> 64) as u64 != 0
 }
 
 /// Immutable, thread-safe metadata for a [`NativeHeap`] shared via `Arc` across worker threads.
@@ -354,7 +372,7 @@ pub struct TitleViews {
     moved: Vec<usize>,
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
-    small: std::collections::BTreeMap<u64, Vec<usize>>,
+    small: baremetal_core::fast_hash::HashMap<u64, Vec<usize>>,
     /// The other non-null entries grouped by their cached page-rounded `[lo, hi)` wrap range
     /// (typically a few dozen distinct ranges even when thousands of ring-heap slots copy them),
     /// so `near_overlapping` skips non-overlapping ranges in O(1) without touching their slots.
@@ -498,8 +516,6 @@ impl TitleViews {
         #[cfg(target_os = "macos")]
         frame_time::count(Metric::FollowFiled, moved.len() as u64);
         if !self.rebuild {
-            moved.sort_unstable();
-            moved.dedup();
             for &index in &moved {
                 if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
             }
@@ -581,7 +597,8 @@ impl TitleViews {
             // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
             let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
             let hi = (b as u64).saturating_add(Self::PAGE);
-            for (&mib, list) in self.small.range_mut(lo >> 20..=hi >> 20) {
+            let mibs = lo >> 20..=hi >> 20;
+            let mut look = |mib: u64, list: &mut Vec<usize>| {
                 let before = list.len();
                 list.retain(|&i| match entries.get(&i) {
                     Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
@@ -591,6 +608,11 @@ impl TitleViews {
                     _ => false,
                 });
                 dropped += before - list.len();
+            };
+            if mibs.end() - mibs.start() < self.small.len() as u64 {
+                mibs.for_each(|mib| if let Some(list) = self.small.get_mut(&mib) { look(mib, list) });
+            } else {
+                self.small.iter_mut().filter(|(mib, _)| mibs.contains(mib)).for_each(|(&mib, list)| look(mib, list));
             }
         }
         self.held -= dropped;
@@ -969,6 +991,9 @@ pub struct Binding {
     pub typed_unchecked: bool,
     /// Whether `BAREMETAL_SHADER_OPT` bit 1073741824 changed the program (its dispatches are counted).
     pub every_way: bool,
+    /// The buffer reads nothing checks where the converter does not, of a program that checks its others itself
+    /// (`BAREMETAL_SHADER_OPT` bit 8192).
+    pub fixed_reads: Option<Vec<baremetal_shader::emit::FixedReads>>,
     /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
     /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
     /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
@@ -1012,6 +1037,7 @@ impl Default for Binding {
             has_typed_buffer_uav: false,
             typed_unchecked: false,
             every_way: false,
+            fixed_reads: None,
             bake_buf_masks: None,
             index_words: None,
             bake_meta_cache: BakeMetaCell::default(),
@@ -1245,25 +1271,22 @@ impl Default for StageHeapAccess {
 }
 
 impl StageHeapAccess {
-    pub(super) fn bound_root_pairs_into(
-        &self,
-        root: &RootArgs,
-        out: &mut Vec<(usize, bool)>,
-    ) -> bool {
-        out.clear();
+    /// Adds the slots to `out`; false, and nothing added, when one is not known.
+    pub(super) fn bound_root_pairs_into(&self, root: &[u8], out: &mut Vec<(usize, bool)>) -> bool {
+        let before = out.len();
         for &elem in &self.bounded {
             match elem {
                 StageHeapElem::RootPair { dword, writes } => {
                     let at = dword as usize * 4;
-                    let Some(bytes) = root.0.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
-                        out.clear();
+                    let Some(bytes) = root.get(at..at + 4).and_then(|s| s.try_into().ok()) else {
+                        out.truncate(before);
                         return false;
                     };
                     let index = u32::from_le_bytes(bytes);
                     out.push((index as usize, writes));
                 }
                 StageHeapElem::Pairs { .. } => {
-                    out.clear();
+                    out.truncate(before);
                     return false;
                 }
                 _ => {}
@@ -1274,7 +1297,7 @@ impl StageHeapAccess {
 
     pub(super) fn bound_root_pairs(&self, root: &RootArgs) -> Option<Vec<(usize, bool)>> {
         let mut views = Vec::new();
-        self.bound_root_pairs_into(root, &mut views).then_some(views)
+        self.bound_root_pairs_into(&root.0, &mut views).then_some(views)
     }
 }
 
@@ -1311,6 +1334,7 @@ impl Binding {
         };
         let typed_buffers = info.typed_buffers;
         let typed_buf_masks = info.typed_buf_masks;
+        let notes = baremetal_shader::emit::Notes::of(&shader.dxil);
         Binding {
             dwords: shader.user_data_dwords() as usize,
             user_data: shader.user_data.clone(),
@@ -1362,8 +1386,8 @@ impl Binding {
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
             has_typed_buffer_uav: info.has_typed_buffer_uav,
             typed_unchecked: baremetal_core::switches::TYPED_WRITES_UNCHECKED.on(),
-            every_way: baremetal_shader::Container::parse(&shader.dxil)
-                .is_ok_and(|c| c.part(baremetal_shader::FourCC::PRIV).is_some()),
+            every_way: notes.every_way,
+            fixed_reads: notes.own_checks,
             bake_buf_masks: info.bake_buf_masks,
             index_words: info.index_words,
             bake_meta_cache: BakeMetaCell::default(),

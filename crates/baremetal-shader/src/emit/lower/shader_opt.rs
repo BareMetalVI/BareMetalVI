@@ -1,5 +1,5 @@
 //! `BAREMETAL_SHADER_OPT`: translator speed-ups, off by default (an experiment and a translation
-//! switch, so part of the shader cache key), exact but for the three loose ones. A bitmask, decimal
+//! switch, so part of the shader cache key), exact but for the four loose ones. A bitmask, decimal
 //! or `0x` hex:
 //!
 //! - **64, wide loads** (64bitMango `759c4d6b`, carried by the Halfwave fork line,
@@ -21,6 +21,13 @@
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //! - **1024, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **2048, tested legacy multiply** (#745): `v_mul_legacy_f32` as the plain product, and 0 where
+//!   that is a NaN: another value than the console's only where a factor is a NaN already
+//!   (`bitcode/legacy_mul.rs`). With bit 4194304 that one's form is taken, with bit 524288 this one's.
+//! - **8192, own range checks** (#745): a compute program that writes a typed buffer checks its
+//!   buffer reads itself, but for those at fixed offsets, whose views the host looks at before each
+//!   dispatch (`bitcode/own_checks.rs`). For `BAREMETAL_SHADER_OPT_B`: a second form is converted
+//!   without the converter's checks, a first form would have both.
 //! - **131072, one wave votes** (#745): with bit 33554432, a compute group of exactly one console wave
 //!   that bit alone refuses votes on each branch its lanes cannot take apart, and all of them go the
 //!   way of the wave there (`walk::one_wave`, `apart.rs`). Before, such a program ran in step.
@@ -61,10 +68,10 @@
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 131072, 262144, 524288, 1048576,
-//! 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 4194304, 8388608 and 16777216 do
-//! not: they change shading a little, and leave alone the programs that place a vertex or write depth. Other bits
-//! mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 8192, 131072, 262144, 524288,
+//! 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 2048,
+//! 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the
+//! programs that place a vertex or write depth. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -81,6 +88,10 @@ pub(super) const LOCKSTEP_FIRST: u32 = 512;
 pub(super) const NATIVE_WAVE32: u32 = 262144;
 /// The bit of the shorter legacy multiplies (`bitcode/legacy_mul.rs`).
 pub(super) const LEGACY_MUL: u32 = 524288;
+/// The bit of the legacy multiplies with a test for a NaN (`bitcode/legacy_mul.rs`).
+pub(super) const TESTED_LEGACY_MUL: u32 = 2048;
+/// The bit of the range checks a program makes itself (`bitcode/own_checks.rs`).
+pub(super) const OWN_CHECKS: u32 = 8192;
 /// The bit of the shorter normalized formats (`Lower::split_norm`).
 pub(super) const SHORT_NORMS: u32 = 1048576;
 /// The bit of the branches each lane decides alone (`lone_skip.rs`).

@@ -402,10 +402,13 @@ impl GuestHeap {
         GuestClaim::Cpu
     }
 
+    /// Whether a command could make a typed buffer of one of the slots `mask` names from `at` on, or without a mask of any
+    /// at all.
     #[cfg(target_os = "macos")]
     #[inline]
-    pub(super) fn has_typed_candidates(&self) -> bool {
+    pub(super) fn has_typed_candidates(&self, at: usize, mask: Option<u64>) -> bool {
         self.typed_candidates_count != 0
+            && mask.is_none_or(|mask| super::super::list::any_bit(&self.typed_candidates.0, at, mask))
     }
 
     /// Calls `f` for each of the `wanted` of the 64 slots from `64 * word` on that a command could make a typed buffer of.

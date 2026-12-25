@@ -8,7 +8,8 @@
 //! The title describes all its pipelines when it starts, long before it draws with them. [`note`]
 //! keeps the descriptions of this kind, as the title gave them, in a file beside the kept
 //! containers. `translate --cache --pipelines` compiles them with no title running, and a start
-//! reads them from the archive ([`prepare`]) into the library the title's draws look in.
+//! reads them from the archive ([`prepare`]) into the library the title's draws look in, while the
+//! title loads.
 //! `solid_ahead=` on the frame line counts those a first draw found there, `solid_late=` those made
 //! for it.
 
@@ -118,14 +119,12 @@ pub fn pairs() -> Vec<(PathBuf, Option<PathBuf>)> {
 /// after `limit`: a start does not compile for minutes what the command was not run for.
 pub fn prepare(list: Vec<Solid>, limit: Duration, done: &AtomicUsize) -> PreparedCompute {
     let started = Instant::now();
-    let items = list.into_iter().map(|solid| (solid, None)).collect();
-    glue::in_rounds(items, done, |t, open| {
-        if started.elapsed() > limit {
-            (Vec::new(), 0, 0)
-        } else {
-            round(t, open)
-        }
-    })
+    // The programs are read here: a round holds the lock that the title's threads need.
+    let items = list.into_iter().map(|solid| {
+        let linked = (started.elapsed() <= limit).then(|| solid.linked());
+        (solid, linked.flatten())
+    });
+    glue::in_rounds(items, done, round)
 }
 
 type Open = (Solid, Option<Linked>);
@@ -138,9 +137,7 @@ fn round(t: &mut MetalTitle, open: Vec<Open>) -> (Vec<Open>, usize, usize) {
     t.compile_wait = Duration::ZERO;
     let (mut still, mut made, mut failed) = (Vec::new(), 0, 0);
     for (solid, linked) in open {
-        let Some(linked) = linked.or_else(|| solid.linked()) else {
-            continue;
-        };
+        let Some(linked) = linked else { continue };
         let put_off = t.shaders.put_off;
         let pipe = glue::linked_pipe(t, &linked, &solid.state, &solid.mesh);
         if t.shaders.put_off != put_off {
@@ -173,18 +170,20 @@ mod tests {
     use super::*;
 
     /// A creation stream: `mesh` (or, as stage 1, a vertex program) and `pixel`, six targets, and a
-    /// depth tested GREATER_EQUAL and written.
-    fn stream(stage: u64, mesh: &[u8], pixel: &[u8]) -> Vec<u8> {
+    /// depth tested GREATER_EQUAL and written. `unused`: what lay in the bytes behind the masks.
+    fn stream(stage: u64, mesh: &[u8], pixel: &[u8], unused: u32) -> Vec<u8> {
         let mut stream = Vec::new();
         for (kind, code) in [(stage, mesh), (2, pixel)] {
             for word in [kind, code.as_ptr() as u64, code.len() as u64] {
                 stream.extend(word.to_le_bytes());
             }
         }
-        let depth = [11, 1, 1, 7, 0, 0xffff, 1, 1, 1, 8, 1, 1, 1, 8];
-        let formats = [15, 28, 28, 28, 28, 28, 28, 0, 0, 6];
-        for word in depth.iter().chain(&formats).chain(&[16, 40, 14, 3]) {
-            stream.extend(u32::to_le_bytes(*word));
+        let target = [0, 0, 2, 1, 1, 2, 1, 1, 0, 0xf | unused << 8];
+        let blend = [&[8, 0, 1], &target.repeat(8)[..], &[0]].concat();
+        let depth = [11, 1, 1, 7, 0, 0xffff | unused << 16, 1, 1, 1, 8, 1, 1, 1, 8];
+        let formats = [15, 28, 28, 28, 28, 28, 28, 0, 0, 6, 16, 40, 14, 3];
+        for word in [&blend[..], &depth, &formats].concat() {
+            stream.extend(u32::to_le_bytes(word));
         }
         stream
     }
@@ -201,7 +200,7 @@ mod tests {
     #[test]
     fn a_pipeline_is_kept_as_the_title_described_it() {
         let (mesh, pixel) = (b"solid mesh".to_vec(), b"solid pixel".to_vec());
-        let first = stream(24, &mesh, &pixel);
+        let first = stream(24, &mesh, &pixel, 0);
         let (shaders, state) = created(&first);
         let kept = line(&first, &shaders, &state).expect("it shades solid objects");
         let read = parse(&kept).expect("a whole line");
@@ -210,12 +209,12 @@ mod tests {
         assert_eq!(read.state, state);
 
         let (mesh, pixel) = (mesh.clone(), pixel.clone());
-        let again = stream(24, &mesh, &pixel);
+        let again = stream(24, &mesh, &pixel, 0x1a5a);
         assert_ne!(again, first, "its programs lie elsewhere in the next run");
         assert_eq!(line(&again, &shaders, &state).as_ref(), Some(&kept));
 
         assert!(parse(&kept[..kept.len() - 200]).is_none(), "cut short");
-        let vertex = stream(1, &mesh, &pixel);
+        let vertex = stream(1, &mesh, &pixel, 0);
         let (shaders, state) = created(&vertex);
         assert_eq!(line(&vertex, &shaders, &state), None);
     }
@@ -227,7 +226,7 @@ mod tests {
             return;
         };
         let (mesh, pixel) = baremetal_shader::native::synthetic::grid_pair(6, false, 64);
-        let (shaders, state) = created(&stream(24, &mesh, &pixel));
+        let (shaders, state) = created(&stream(24, &mesh, &pixel, 0));
         let solid = Solid {
             mesh: shaders[0].hash.clone(),
             pixel: None,

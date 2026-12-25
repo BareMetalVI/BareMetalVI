@@ -15,40 +15,61 @@
 
 use super::super::*;
 use super::{Buf, CommandBuffer, Encoder, Player, RenderEncoder, noted, recorder_of};
+use baremetal_core::switches::{self, Switch};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Off,
     On,
     /// On, and each pass's calls are compared with those the submitting thread would have made.
     Verify,
 }
 
-/// An A/B phase's choice: 0 the launch's, 1 off, 2 on. A test's: 3 verify.
-static LIVE: AtomicU8 = AtomicU8::new(0);
-
-pub fn set_encode_draws(on: Option<bool>) {
-    LIVE.store(on.map_or(0, |on| 1 + u8::from(on)), Relaxed);
+/// A switch with these modes that an A/B phase can turn.
+pub(super) struct Live {
+    switch: Switch,
+    launch: OnceLock<Mode>,
+    /// A phase's choice: 0 the launch's, 1 off, 2 on. A test's: 3 verify.
+    pub(super) choice: AtomicU8,
 }
 
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    let launch =
-        *MODE.get_or_init(
-            || match baremetal_core::switches::ENCODE_DRAWS.value().as_str() {
+impl Live {
+    pub(super) const fn of(switch: Switch) -> Self {
+        Self {
+            switch,
+            launch: OnceLock::new(),
+            choice: AtomicU8::new(0),
+        }
+    }
+
+    pub(super) fn set(&self, on: Option<bool>) {
+        self.choice
+            .store(on.map_or(0, |on| 1 + u8::from(on)), Relaxed);
+    }
+
+    pub(super) fn mode(&self) -> Mode {
+        let launch = *self
+            .launch
+            .get_or_init(|| match self.switch.value().as_str() {
                 "1" => Mode::On,
                 "verify" => Mode::Verify,
                 _ => Mode::Off,
-            },
-        );
-    match (LIVE.load(Relaxed), launch) {
-        (0, _) | (2, Mode::Verify) => launch,
-        (1, _) => Mode::Off,
-        (2, _) => Mode::On,
-        _ => Mode::Verify,
+            });
+        match (self.choice.load(Relaxed), launch) {
+            (0, _) | (2, Mode::Verify) => launch,
+            (1, _) => Mode::Off,
+            (2, _) => Mode::On,
+            _ => Mode::Verify,
+        }
     }
+}
+
+pub(super) static DRAWS: Live = Live::of(switches::ENCODE_DRAWS);
+
+pub fn set_encode_draws(on: Option<bool>) {
+    DRAWS.set(on);
 }
 
 /// The draws of one render pass, on their way to the encode thread.
@@ -104,7 +125,8 @@ impl Moved {
                 let mut drawn = 0;
                 let (calls, made) = noted(player.cb, |e| drawn = self.encode(e));
                 calls.play(player);
-                compare(&expected, &made, self.draws.len());
+                let to = [Metric::EncodeDrawsChecked, Metric::EncodeDrawsDiffers];
+                compare(&expected, &made, self.draws.len(), "draws", to);
                 drawn
             }
         };
@@ -113,13 +135,19 @@ impl Moved {
     }
 }
 
-/// Counts a pass of `draws` draws as checked, and as different if the two threads' calls are.
-fn compare(expected: &[u64], made: &[u64], draws: usize) {
-    frame_time::count(Metric::EncodeDrawsChecked, draws as u64);
+/// Counts a pass of `n` draws or dispatches as checked, and as different if the two threads' calls are.
+pub(super) fn compare(
+    expected: &[u64],
+    made: &[u64],
+    n: usize,
+    what: &str,
+    [checked, differs]: [Metric; 2],
+) {
+    frame_time::count(checked, n as u64);
     if expected == made {
         return;
     }
-    frame_time::count(Metric::EncodeDrawsDiffers, 1);
+    frame_time::count(differs, 1);
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Relaxed) >= 20 {
         return;
@@ -131,7 +159,7 @@ fn compare(expected: &[u64], made: &[u64], draws: usize) {
         .count();
     let from = |notes: &[u64]| format!("{:x?}", &notes[same..notes.len().min(same + 8)]);
     tracing::warn!(
-        "BAREMETAL_ENCODE_DRAWS=verify: a pass of {draws} draws is encoded differently from word {same} of {}: expected {}, made {}",
+        "verify: a pass of {n} {what} is encoded differently from word {same} of {}: expected {}, made {}",
         expected.len(),
         from(expected),
         from(made),
@@ -167,7 +195,7 @@ impl Metal {
         set_on_queue: bool,
         mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     ) -> bool {
-        let mode = mode();
+        let mode = DRAWS.mode();
         let (Some(reader), Some(recorder)) = (reader, recorder_of(cb)) else {
             return false;
         };
@@ -200,30 +228,47 @@ impl Metal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::encode_dispatches::DISPATCHES;
     use super::super::{hold_encode_thread, set_encode_thread};
     use super::*;
     use crate::gfx::render_target_tests::green_pipeline;
 
-    /// The encode thread on, with `LIVE` as given, until dropped.
-    struct Switched;
+    /// The encode thread on, with a switch as given, until dropped.
+    pub(in crate::gfx::rec) struct Switched(&'static Live);
 
     impl Switched {
-        fn to(live: u8) -> Self {
+        pub(in crate::gfx::rec) fn to(switch: &'static Live, live: u8) -> Self {
             set_encode_thread(Some(true));
-            LIVE.store(live, Relaxed);
-            Self
+            switch.choice.store(live, Relaxed);
+            Self(switch)
         }
     }
 
     impl Drop for Switched {
         fn drop(&mut self) {
             set_encode_thread(None);
-            set_encode_draws(None);
+            self.0.set(None);
         }
     }
 
-    fn triangle<'a>(pipeline: &'a RenderPipeline, buf: &'a Buffer) -> Draw<'a, Metal> {
+    /// The reader of a submission. Its end waits, as the real caller's does: what the encode thread
+    /// still reads must not go when a check fails.
+    #[derive(Default)]
+    pub(in crate::gfx::rec) struct Reader(pub(in crate::gfx::rec) Arc<()>);
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            while Arc::strong_count(&self.0) > 1 {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    pub(in crate::gfx::rec) fn triangle<'a>(
+        pipeline: &'a RenderPipeline,
+        buf: &'a Buffer,
+    ) -> Draw<'a, Metal> {
         Draw {
             pipeline,
             topology: Topology::Triangles,
@@ -256,7 +301,7 @@ mod tests {
         wide: true,
     };
 
-    fn target(metal: &Metal) -> Texture {
+    pub(in crate::gfx::rec) fn target(metal: &Metal) -> Texture {
         let desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
         metal
             .create_texture(&TextureDesc {
@@ -291,7 +336,10 @@ mod tests {
                 dedup: true,
                 _reader: Arc::new(()),
             };
-            noted(&cb, |e| assert_eq!(moved.encode(e), draws.len() as u64)).1
+            noted(&cb, |e: &RenderEncoder| {
+                assert_eq!(moved.encode(e), draws.len() as u64)
+            })
+            .1
         };
         let mut last = notes(&draws);
         let mut changed = |draws: &[Draw<'_, Metal>], what: &str| {
@@ -321,8 +369,11 @@ mod tests {
         changed(&draws, "the order");
         draws.pop();
         changed(&draws, "a draw");
-        let culled = noted(&cb, |e| e.setCullMode(MTLCullMode(1))).1;
-        let clipped = noted(&cb, |e| e.setDepthClipMode(MTLDepthClipMode(1))).1;
+        let culled = noted(&cb, |e: &RenderEncoder| e.setCullMode(MTLCullMode(1))).1;
+        let clipped = noted(&cb, |e: &RenderEncoder| {
+            e.setDepthClipMode(MTLDepthClipMode(1))
+        })
+        .1;
         assert_ne!(culled, clipped, "the notes do not say which call it was");
     }
 
@@ -335,7 +386,7 @@ mod tests {
         let green = green_pipeline(&metal, false, None);
         let (buf, _) = metal.host_buffer(256).unwrap();
         for (live, handed_over) in [(1, 0), (2, 1), (3, 1)] {
-            let _switched = Switched::to(live);
+            let _switched = Switched::to(&DRAWS, live);
             let target = target(&metal);
             let mut left = triangle(&green, &buf);
             left.state.scissor = Some([0, 0, 4, 8]);
@@ -346,7 +397,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &[left],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),
@@ -357,14 +408,14 @@ mod tests {
                 passes: &passes,
                 signals: &[(&fence, 1)],
             };
-            let reader = Arc::new(());
+            let reader = Reader::default();
             let held = hold_encode_thread();
-            // SAFETY: `passes` and what they borrow live, unchanged, until after the wait.
-            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader)) }.unwrap();
-            assert_eq!(Arc::strong_count(&reader), 1 + handed_over, "live {live}");
+            // SAFETY: `passes` and what they borrow live, unchanged, until `reader` is gone.
+            unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) }.unwrap();
+            assert_eq!(Arc::strong_count(&reader.0), 1 + handed_over, "live {live}");
             drop(held);
             assert!(metal.wait(&fence, 1, 5000), "live {live}");
-            assert_eq!(Arc::strong_count(&reader), 1, "live {live}");
+            assert_eq!(Arc::strong_count(&reader.0), 1, "live {live}");
             let mut pixels = [0; 8 * 8 * 4];
             metal.read_texture(&target, 0, 0, &mut pixels, 8 * 4, 0);
             for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -378,11 +429,11 @@ mod tests {
         }
     }
 
-    /// What the loop refuses a pass for is still the caller's error, not a pass without draws.
+    /// What the loop refuses a pass for is still the caller's error, not a pass without draws. The
+    /// gates of its indirect draws may be on their way to the encode thread by then.
     #[test]
     fn a_pass_the_loop_refuses_stays_with_the_submitting_thread() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let _switched = Switched::to(2);
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
         let (buf, at) = metal.host_buffer(256).unwrap();
@@ -392,9 +443,9 @@ mod tests {
         (no_indices.call, no_indices.indirect) = (INDEXED, Some((&buf, at.cast_const())));
         let mut rectangles = triangle(&green, &buf);
         (rectangles.call, rectangles.topology) = (INDEXED, Topology::Rectangles);
-        for (draw, error) in [
-            (no_indices, "without an index buffer"),
-            (rectangles, "non-indexed draw"),
+        for (draw, gates, error) in [
+            (no_indices, 1, "without an index buffer"),
+            (rectangles, 0, "non-indexed draw"),
         ] {
             let passes = [Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -403,19 +454,26 @@ mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             })];
             let work = PassSubmission {
                 waits: &[],
                 passes: &passes,
                 signals: &[],
             };
-            let reader = Arc::new(());
-            // SAFETY: nothing may read `passes` afterwards, as the count shows.
-            let refused = unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader)) };
-            assert_eq!(Arc::strong_count(&reader), 1);
-            let said = refused.unwrap_err().to_string();
-            assert!(said.contains(error), "{said}");
+            for (live, handed_over) in [(1, 0), (2, gates)] {
+                let _draws = Switched::to(&DRAWS, 2);
+                let _dispatches = Switched::to(&DISPATCHES, live);
+                let reader = Reader::default();
+                let held = hold_encode_thread();
+                // SAFETY: `passes` and what they borrow live, unchanged, until `reader` is gone.
+                let refused = unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) };
+                let read = Arc::strong_count(&reader.0) - 1;
+                assert_eq!(read, handed_over, "live {live}: {error}");
+                drop(held);
+                let said = refused.unwrap_err().to_string();
+                assert!(said.contains(error), "{said}");
+            }
         }
     }
 }

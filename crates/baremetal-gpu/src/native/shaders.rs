@@ -555,6 +555,30 @@ pub(super) struct SecondForm<B: GraphicsBackend> {
     pub(super) program: u32,
     /// Its place among all programs with a second form, sorted by `program`.
     pub(super) place: usize,
+    /// Whether [`Self::fits`] has told of it.
+    pub(super) told: std::cell::Cell<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl<B: super::host::DescriptorBackend> SecondForm<B> {
+    /// Whether a dispatch with these arguments can run it: the views of its [`Binding::fixed_reads`] are long enough. Where
+    /// one is not the first form runs, which is counted, and logged once.
+    pub(super) fn fits(
+        &self,
+        host: &super::host::NativeHost<B>,
+        heap: Option<&Rc<super::list::NativeHeap<B>>>,
+        root: &[Option<super::list::Root<B>>],
+    ) -> bool {
+        let reads = self.pso.binding.iter().flat_map(|b| b.fixed_reads.iter().flatten());
+        let Some((read, found)) = reads.map(|r| (r, host.view_words(heap, root, r))).find(|(r, w)| !host.holds(r, *w)) else {
+            return true;
+        };
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::SecondShort, 1);
+        if !self.told.replace(true) {
+            tracing::info!("compute {:08x} runs its first form where a view is short: {read:?}, {found:x?}", self.program);
+        }
+        false
+    }
 }
 
 /// The programs with a second form by their place, for the log. `None` where nothing picks among them.
@@ -816,7 +840,8 @@ fn compute_key(name: &str, shader: &HostShader) -> [u8; 32] {
 /// What the host binds compute program `name` by; `bits` are the [`second_bits`].
 pub(super) fn compute_binding(name: &str, shader: &HostShader, bits: u32) -> Binding {
     let mut binding = Binding { name: name.into(), ..Binding::of(shader) };
-    binding.typed_unchecked |= name.ends_with(SECOND) && bits & SECOND_UNCHECKED != 0;
+    // (A program with fixed reads makes its other checks itself, and `SecondForm::fits` looks at those.)
+    binding.typed_unchecked |= name.ends_with(SECOND) && (bits & SECOND_UNCHECKED != 0 || binding.fixed_reads.is_some());
     binding
 }
 
@@ -949,7 +974,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 let hash = pair[0].0.trim_start_matches("compute ").get(..8);
                 let program = hash.and_then(|hash| u32::from_str_radix(hash, 16).ok()).unwrap_or(0);
-                let second = SecondForm { pso: second.clone(), program, place: 0 };
+                let second = SecondForm { pso: second.clone(), program, place: 0, told: Default::default() };
                 self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second);
             }
         }

@@ -583,7 +583,7 @@ mod tests {
                 clear_stencil: None,
             }),
             draws: &[],
-            barrier_before: false,
+            barrier_before: crate::backend::BarrierBefore::None,
         });
         let raise = AmbientPass {
             stage: AmbientStage::Raise,
