@@ -20,6 +20,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::{HostShader, MeshFit, Options, SamplerRetryHints, emit_fast, retry_dead_lanes_with};
@@ -322,12 +323,28 @@ fn software(c: &Container, native: &NativeProgram, p: &crate::ir::Program, count
     super::emit_kept(c, native, p, &st, &io, &res, options, None, MeshFit::default()).ok()
 }
 
+/// The candidates' code reads per lane what the title reads of a wave's one instance
+/// (`Candidates::own`), as a waterfall loop's accesses do.
+fn read_own(p: &crate::ir::Program, queries: &[Query], res: &mut resource::Resources) {
+    let own: BTreeSet<usize> = queries.iter().filter_map(|q| q.candidates.as_ref()).flat_map(|c| c.own.iter().copied()).collect();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate().filter(|(_, inst)| own.contains(&inst.machine.offset)) {
+            if inst.name() == "v_readfirstlane_b32" {
+                res.waterfall.reads.extend(inst.writes.iter().map(|w| w.1));
+            } else if res.scalar.iter().any(|(site, a)| *site == (b, i) && a.dynamic.is_some()) {
+                res.waterfall.loads.push((b, i));
+            }
+        }
+    }
+}
+
 fn traced(c: &Container, native: &NativeProgram, p: &crate::ir::Program, counts: Vec<(Count, u32)>, options: Options) -> Result<(HostShader, usize), String> {
     let (p, queries) = take_all(p)?;
     let walks = queries.len();
     let st = structure::structure(&p).map_err(|e| format!("not structured: {e}"))?;
-    let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory)
+    let mut res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), options.zero_copy_memory)
         .map_err(|e| format!("not tracked: {e}"))?;
+    read_own(&p, &queries, &mut res);
     let io = io::raise(&p, native).map_err(|e| format!("io: {e}"))?;
     let address_at = |offset: usize| {
         let site = p.blocks.iter().enumerate().find_map(|(b, block)| {
@@ -582,10 +599,32 @@ mod tests {
         words
     }
 
+    /// [`RULED`] whose rule reads a texture chosen by the first lane's triangle, as the title does
+    /// where a whole wave is in one instance: its texel must be the lane's own triangle word.
+    fn first_lanes() -> Vec<u32> {
+        const RULE: [u32; 11] = [
+            0x7E2A_051E, // v_readfirstlane_b32 s21, v30
+            0x8F15_8515, // s_lshl_b32 s21, s21, 5
+            0xF40C_0A00, 0x2A00_0000, // s_load_dwordx8 s[40:47], s[0:1], s21
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF000_1108, 0x000A_241E, // image_load v36, v[30:31], s[40:47] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD4C2_0014, 0x0002_3D24, // v_cmp_eq_u32_e64 s20, v36, v30
+            0x8711_1411, // s_and_b32 s17, s17, s20
+        ];
+        let mut words = RULED.to_vec();
+        // The jumps over the triangle's code and back to the loop's start.
+        *words.iter_mut().find(|w| **w == 0xBF88_0019).unwrap() += RULE.len() as u32;
+        *words.iter_mut().find(|w| **w == 0xBF85_FFC8).unwrap() -= RULE.len() as u32;
+        let after = words.iter().position(|&w| w == 0x8811_1411).unwrap() + 1;
+        words.splice(after..after, RULE);
+        words
+    }
+
     /// The instance mask's `v_cmp_ne_u32_e32 vcc_lo, 0, v24`.
     const MASK: u32 = 0x7D8A_3080;
 
-    fn translated(words: &[u32], ray_queries: bool) -> HostShader {
+    fn native(words: &[u32]) -> NativeProgram {
         let param = |root, sgprs, user_data, slot| RootParam {
             root,
             table_offset_dwords: 0,
@@ -594,7 +633,7 @@ mod tests {
             user_data,
             slot,
         };
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 40,
@@ -603,7 +642,11 @@ mod tests {
             used: vec![],
             io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [32, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
+        }
+    }
+
+    fn translated(words: &[u32], ray_queries: bool) -> HostShader {
+        let native = native(words);
         let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -644,5 +687,24 @@ mod tests {
         let kept = translated(&words, true);
         assert!(last().unwrap().unwrap_err().contains("instance mask"));
         assert_eq!(kept.dxil, translated(&words, false).dxil);
+    }
+
+    /// What the title reads once for a wave in one instance, a query's lanes read each for itself.
+    #[test]
+    fn a_candidates_code_reads_each_lanes_own_descriptor() {
+        let native = native(&first_lanes());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let (p, queries) = take_all(&p).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let mut res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        assert_eq!(res.waterfall, resource::Waterfall::default());
+        read_own(&p, &queries, &mut res);
+        assert_eq!((res.waterfall.reads.len(), res.waterfall.loads.len()), (1, 1));
+
+        // Of the form itself: no operation across the lanes is left.
+        const WAVE_OPS: u8 = 0x40;
+        let across = |s: &HostShader| Container::parse(&s.dxil).unwrap().part(crate::FourCC::SFI0).unwrap().data[1] & WAVE_OPS != 0;
+        assert_eq!([false, true].map(|queries| across(&translated(&first_lanes(), queries))), [true, false]);
+        assert_eq!(last(), Some(Ok(1)));
     }
 }

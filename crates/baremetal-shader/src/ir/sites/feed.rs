@@ -112,6 +112,10 @@ pub struct Candidates {
     pub more: Vec<Reg>,
     /// The loads inside the loop of the candidate's fields, by code offset.
     pub fields: Vec<(usize, Field)>,
+    /// The first-lane reads and scalar loads of the triangle code, by code offset. A walk of two
+    /// node tests has its whole wave in one instance, so the title reads that instance's data once
+    /// a wave; the lanes of a query have candidates of different instances and read each its own.
+    pub own: Vec<usize>,
 }
 
 /// The register the stepping instruction leaves the pass's kind in for the
@@ -1146,6 +1150,12 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     blocks[number[join]].exit = Exit::Jump(number[latch]);
     blocks[number[latch]].exit = Exit::Branch { taken: number[back], not_taken: x_block };
     blocks[x_block].exit = Exit::Jump(to(place)?);
+    let own = region
+        .iter()
+        .flat_map(|&b| &p.blocks[b].insts)
+        .filter(|i| i.name() == "v_readfirstlane_b32" || i.name().starts_with("s_load_dword"))
+        .map(|i| i.machine.offset)
+        .collect();
     let program = rebuilt(blocks, p);
     let query = Query {
         at: test_inst.machine.offset,
@@ -1178,6 +1188,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             state_kept,
             more,
             fields: candidate,
+            own,
         }),
         flags: None,
     };
