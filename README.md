@@ -8,7 +8,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
+<img alt="Overall progress about 75 percent" src="https://img.shields.io/badge/progress-~75%25-orange">
 <a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
@@ -18,11 +18,11 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 > [!NOTE]
 > **Development is open to everyone again (2026-12-10).** The code freeze is over: `main` now carries the core team's stable build, and pull requests are welcome. Every pull request goes to `beta` first. Read [How we work](#how-we-work) before you start. The one open issue is the roadmap, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023), and its top priority is the CPU bottleneck.
 >
-> **Work has restarted (2026-12-24)** after a pause that began on 2026-12-12. We are working on two things: CPU time on the submit thread, and GPU time for ray tracing. See [What we are working on now](#what-we-are-working-on-now).
+> **Work has restarted (2026-12-24)** after a pause that began on 2026-12-12. Our development build now runs the world at about 24 to 26 fps with hardware ray tracing on, measured on an M5 Pro. It is not in `main` or `beta` yet. The goal is 30 fps with the console's picture. See [What we are working on now](#what-we-are-working-on-now).
 
 ## Where we are
 
-The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory. That is the state of `main`. Our development build is ahead of it in speed and light; the next section shows how far.
 
 Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -30,20 +30,26 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### What we are working on now
 
-None of this is in `main` or `beta` yet. All of it is off by default, and it still needs a picture check. The numbers are medians from a few headless runs on an M5 Pro (native arm64, Series X). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
+None of this is in `main` or `beta` yet, and all of it is off by default. The numbers are medians from our own test runs on 25 December on an M5 Pro (native arm64, Series X, hardware ray tracing on, 1280x720 scaled up to 1080p). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
 
 | Work | So far |
 | --- | --- |
-| Encoding on a second thread, plus a new frame pacing mode | About 71 to 58 ms per frame indoors, and about 95 to 85 ms in busy outdoor scenes. With lighter timing code in the run: 55 ms indoors (18 fps) and 75 ms outdoors (13 fps) |
-| Cheaper software ray traversal | About 10 ms less GPU time per frame with ray tracing on |
-| Hardware ray tracing through Metal | Runs without GPU errors in first tests. We are still checking that rays hit the right things, so there is no speed figure |
-| Translating resource table slots, now the biggest CPU cost | About 24 ms per frame outdoors on one thread. Slots almost never change after a draw is recorded (about 1 in 130,000), so we have started moving this work to the recording threads. No result yet |
+| Frame time in the world | About 38 ms indoors (26 fps) and 41 ms in busy outdoor scenes (24 fps). At noon on the same day it was 51 and 61 ms (20 and 16 fps). The goal is 33 ms (30 fps) |
+| Driving | Median 43.6 ms (23 fps) over a three-minute drive. The longest pause was 0.16 s; that morning there were pauses of up to 1.8 s |
+| Hardware ray tracing through Metal | On in all of these runs. It gives rooms and shade their bounced light |
+| Frame generation with the title's own depth and motion | 22 to 24 real fps become 45 to 48 shown fps, with about 30 ms more delay. The title itself does not run faster. Not judged at driving speed yet |
+| What limits the frame | The GPU. The submit thread, the limit until now, needs 25 ms indoors and 32 ms outdoors |
 
-Known problem: a rare crash at start-up (2 of 45 launches in one night). We have not found the cause yet.
+Known problems in the development build:
+
+- A GPU hang, about once in five minutes of play. Most pass in under half a second, some end the run. So far it came only while ray tracing structures are updated in place instead of built anew. Without that a frame takes 0.5 to 1.5 ms longer. We are working on it now.
+- On one stretch of road the light in the shade turns too dark.
+- Far trees are missing, and after a few starts some near plants too.
+- A rare crash at start-up (2 of 45 launches in one night). We have not found the cause yet.
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 8 December 2026.
+The percentages are our own estimates, not measurements. Last update: 25 December 2026. From this update on they describe our development build, which is not in `main` yet. Picture, lighting and frame rate went up; the other rows did not change. `main` is still where it was on 8 December: about 65% overall and about 12 fps.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -53,12 +59,12 @@ The percentages are our own estimates, not measurements. We update them when som
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
 | Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#102). Translating does not prove a shader is correct |
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame; pipeline builds can starve the frame |
-| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry, objects black in some runs, missing bodies and hair, some draws dropped |
-| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#102), and bounced light needs the structure builder, which crashes during loading |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain and 16 GB Macs run out of GPU memory |
-| Frame rate in the world | `███░░░░░░░` | 30% | About 12 fps (82.5 ms per frame) in the house scene on an M5 Max with the reference command, up from about 121 ms before #180. The submit thread is still the frame's critical path (#86). See [Speed](#speed) below |
+| Picture correctness in the world | `████████░░` | 80% | Far trees are missing, and after a few starts some near plants. The older faults (exploded geometry, missing bodies) did not show in our latest runs, but those cover only one house, one street and one drive |
+| Lighting | `████████░░` | 80% | Ray-traced light works indoors and outdoors. On one stretch of road the shade turns too dark |
+| Stability in the world | `██████░░░░` | 60% | A GPU hang about once in five minutes of play, rare crashes, and 16 GB Macs run out of GPU memory |
+| Frame rate in the world | `███████░░░` | 75% | About 24 to 26 fps with hardware ray tracing on an M5 Pro; the goal is 30 fps. The GPU is the limit now. `main` is at about 12 fps (82.5 ms per frame in the house scene on an M5 Max with the reference command). See [Speed](#speed) below |
 | Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed. Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs. Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down |
-| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+| **Overall, toward a playable first hour** | `████████░░` | **~75%** | |
 
 ### Speed
 
