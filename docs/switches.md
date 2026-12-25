@@ -444,7 +444,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 
 Set `BAREMETAL_AB_SCHEDULE='PLAIN_READS=0;60s'` to trace an A/B session.
 Phase A uses the listed values. Phase B inverts them. Phases alternate at
-successful presents until exit. Use whole seconds greater than 5. Separate
+successful presents until exit. Use whole seconds greater than 1. Separate
 assignments with commas. The `BAREMETAL_` prefix is optional in each assignment.
 
 For more than two phases, separate their sets with `/`. They take turns as listed,
@@ -488,7 +488,9 @@ recording, and timer handoffs, respectively.
 
 Run `tools/macos/run-summary.sh <log>` for wall time, median frame time, p5 FPS,
 and median CPU terms by phase. The report excludes the first five seconds of
-each phase. CPU terms can overlap. GPU completions count when callbacks run.
+each phase (`ab_settled=0`), so all of a phase of 5 s or less: for those, count the
+time and the frames since the `ab phase` line. CPU terms can overlap. GPU completions
+count when callbacks run.
 
 ### BAREMETAL_AMBIENT
 
