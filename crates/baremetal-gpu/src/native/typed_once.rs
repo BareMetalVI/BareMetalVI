@@ -375,8 +375,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Once a submission is ready to run: how many of the slots that its commands read as typed show no texels, though their
-    /// view could. It asks the entries themselves, so it also finds one that the counts of the two above know nothing of.
-    pub(in crate::native) fn typed_plain(&self) -> u64 {
+    /// view could. It goes by what the slots are now, so it also finds one that the counts of the two above know nothing of.
+    /// `verify` asks the entries themselves as well, and so does the caller if it is to `look`.
+    pub(in crate::native) fn typed_plain(&self, look: bool) -> u64 {
         if !self.slots.on.get() {
             return 0;
         }
@@ -388,34 +389,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Some((_, wanted)) = gathered.iter().find(of_heap) else {
                 continue;
             };
-            let Some((entries, _)) = self.direct_pool_slots(heap) else {
-                continue;
-            };
+            let entries = self
+                .direct_pool_slots(heap)
+                .filter(|_| look || self.typed_once.verifies());
             let (guest, pending) = (heap.guest.borrow(), heap.typed_pending.borrow());
-            let candidate =
-                |slot: [u8; 32]| is_typed_candidate_v(slot[16..].try_into().expect("16 bytes"));
             for &(word, _) in &wanted.list {
-                let (word, mut bits) = (word as usize, wanted.typed[word as usize]);
+                let (word, typed) = (word as usize, wanted.typed[word as usize]);
+                let mut plain = typed & pending.word(word);
                 // What the GPU writes is plain, whatever the entry shows now.
-                guest.typed_candidates_in(word, bits, |index, _| {
-                    if guest.claims(index) {
-                        bits &= !(1 << (index % 64));
-                        found.push((heap.start, index));
-                    }
+                guest.typed_candidates_in(word, typed, |index, _| {
+                    plain |= u64::from(guest.claims(index)) << (index % 64);
                 });
-                while bits != 0 {
-                    let index = word * 64 + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
+                let mut rest = typed & !plain;
+                while let (true, Some((entries, _))) = (rest != 0, entries) {
+                    let index = word * 64 + rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
                     // SAFETY: an entry of this coherent heap storage.
                     let [_, texture, size] = unsafe { entries.add(index).read_volatile() };
-                    let could = || {
-                        let slot = || self.read_direct_guest_slot(heap, index);
-                        pending.contains(index)
-                            || heap.is_pure(index) && slot().is_some_and(candidate)
-                    };
-                    if texture == 0 && size != 0 && could() {
-                        found.push((heap.start, index));
+                    if texture == 0
+                        && size != 0
+                        && heap.is_pure(index)
+                        && self
+                            .read_direct_guest_slot(heap, index)
+                            .is_some_and(|slot| {
+                                is_typed_candidate_v(slot[16..].try_into().expect("16 bytes"))
+                            })
+                    {
+                        plain |= 1 << (index % 64);
                     }
+                }
+                while plain != 0 {
+                    found.push((heap.start, word * 64 + plain.trailing_zeros() as usize));
+                    plain &= plain - 1;
                 }
             }
         }
@@ -804,7 +809,7 @@ mod tests {
                         break;
                     }
                     let mark = submit(&world, &[(0, 9, Some(0x1ff)), (0, 9, None)]);
-                    counted += world.host.typed_plain();
+                    counted += world.host.typed_plain(true);
                     finish(&world, mark);
                     plain += (0..9)
                         .filter(|&index| texture_at(&world, index) == 0)
