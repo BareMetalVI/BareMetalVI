@@ -37,6 +37,8 @@ pub(super) struct CleanTables {
     active: Cell<bool>,
     /// Every table of the submission's commands is clean under these.
     pub covered: Cell<Option<Dependencies>>,
+    /// The entries written since, which ended that (`BAREMETAL_TRACE_LATE_CAUSE`).
+    pub uncovered: Cell<Option<(u64, usize, usize)>>,
     entries: RefCell<HashMap<Heap, Clean>>,
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
@@ -241,7 +243,9 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
-        self.covered.set(None);
+        if self.covered.take().is_some() {
+            self.uncovered.set(Some((heap, first, end)));
+        }
         for (&(addr, _), clean) in self.entries.borrow_mut().iter_mut() {
             if addr == heap {
                 Self::cut(clean, first, end);

@@ -55,6 +55,9 @@
 //! - **67108864, lanes alike** (#745): a mesh program's `v_readfirstlane_b32` reads the lane's own
 //!   value, without the group-shared exchange and its two group barriers, where every lane is
 //!   proven to hold the same one (`bitcode/same_lanes.rs`).
+//! - **134217728, settled joins** (#745): a value a branch chooses for itself is brought to the join
+//!   behind it as the one chosen, in every program (`Module::settle_joins`). The form of bit 33554432
+//!   does so without the bit, because Metal's compiler gets some of its loops wrong otherwise.
 //! - **268435456, lanes alike checked**: with 67108864, keeps the exchanges and counts the lanes
 //!   that hold another value all the same (`Lower::check_first_lane`).
 //! - **1073741824, barriers on every way** (#745): a wave64 compute group of several waves also
@@ -66,9 +69,9 @@
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
 //! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 4096, 8192, 262144, 524288,
-//! 1048576, 2097152, 33554432, 67108864 and 1073741824 keep every value. Bits 2048, 4194304,
-//! 8388608 and 16777216 do not: they change shading a little, and leave alone the programs that
-//! place a vertex or write depth. Other bits mean nothing yet.
+//! 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 2048,
+//! 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the programs
+//! that place a vertex or write depth. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -103,6 +106,8 @@ pub(super) const LOOSE_MINMAX: u32 = 16777216;
 pub(super) const REAL_BRANCHES: u32 = 33554432;
 /// The bit of the first-lane reads all lanes agree on (`bitcode/same_lanes.rs`).
 pub(super) const SAME_LANES: u32 = 67108864;
+/// The bit of the joins that take what a branch has chosen (`Module::settle_joins`).
+pub(super) const SETTLED_JOINS: u32 = 134217728;
 /// The bit of the barriers on every way (`lockstep.rs`).
 const EVERY_WAY: u32 = 1073741824;
 

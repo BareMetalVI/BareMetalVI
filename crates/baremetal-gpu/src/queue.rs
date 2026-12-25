@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "macos")]
 use baremetal_core::wait_trace;
+#[cfg(target_os = "macos")]
+use baremetal_metal::frame_time::{self, Metric};
 
 use crate::clock;
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -148,6 +150,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // The list type of async compute.
+        if queue(this).kind == 2 {
+            frame_time::count(Metric::ComputeQueueLists, u64::from(count));
+        }
         let _trace = wait_trace::call("execute", this);
         for &list in lists {
             drop(wait_trace::call("executed_list", list));

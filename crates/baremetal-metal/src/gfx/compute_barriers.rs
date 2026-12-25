@@ -58,6 +58,7 @@ pub(super) enum Mode {
     Verify,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ComputeBarriers {
     enabled: bool,
     scope: MTLBarrierScope,
@@ -78,13 +79,13 @@ impl ComputeBarriers {
 
     pub(super) fn boundary(recorded: BarrierBefore, before: bool, enabled: bool) -> BarrierBefore {
         if !before {
-            return BarrierBefore::None;
+            return recorded.left_out();
         }
         if enabled {
             let metric = match recorded {
-                BarrierBefore::None => Metric::ComputeBarriersSynthetic,
-                BarrierBefore::TitleBuffers | BarrierBefore::Title => Metric::ComputeBarriersTitle,
+                BarrierBefore::None | BarrierBefore::Arguments => Metric::ComputeBarriersSynthetic,
                 BarrierBefore::Required => Metric::ComputeBarriersList,
+                _ => Metric::ComputeBarriersTitle,
             };
             frame_time::count(metric, 1);
         }
@@ -151,7 +152,7 @@ pub(super) fn order_before_pass(
         ),
         // Consecutive render passes already order draws to the same target.
         Pass::Render(_) if *wave_has_render => (true, None),
-        Pass::Render(rp) => (rp.barrier_before, Some(Metric::RenderBarrierPassBoundaries)),
+        Pass::Render(rp) => (rp.barrier_before.is_set(), Some(Metric::RenderBarrierPassBoundaries)),
         Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::Structures(_) => {
             (true, None)
         },

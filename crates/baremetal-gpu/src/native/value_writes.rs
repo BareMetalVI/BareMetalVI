@@ -92,6 +92,8 @@ pub(super) fn partition_value_writes<B: GraphicsBackend>(
     if total == 0 {
         return (Vec::new(), Vec::new());
     }
+    #[cfg(target_os = "macos")]
+    let _time = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::PrepValueWrites);
     let mut per_list: Vec<Vec<Cmd<B>>> = Vec::new();
     let mut trailing_entries: Vec<(u64, u8, u64)> = Vec::with_capacity(total.min(16));
     for (li, list) in lists.iter().enumerate() {

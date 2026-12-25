@@ -89,17 +89,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let running = progress.zip(s.number).is_some_and(|((_, done), number)| done < number);
             pieces += 1;
             slots += (declared.len() + names.len()) as u64;
-            let fault = |at: u64, then: Option<Slot>, now: Slot, read: bool, words: Option<String>| {
+            let mut fault = |nth: u64, at: u64, then: Option<Slot>, now: Slot, read: bool, words: Option<String>| {
                 static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-                if LOGGED[usize::from(running) * 2 + usize::from(read)].fetch_add(1, Relaxed) < 16 {
-                    tracing::warn!(running, read, words, "BAREMETAL_VALUE_EVENTS=verify: view slot {at:#x} was {then:02x?} when its list went, {now:02x?} when the value came");
+                // At most 3 of one command buffer: textures that move change dozens of slots at once.
+                if nth < 3 && LOGGED[usize::from(running) * 2 + usize::from(read)].fetch_add(1, Relaxed) < 32 {
+                    let by = read.then(|| self.used_by(&mut scan, &s.lists, at));
+                    tracing::warn!(running, read, words, by, "BAREMETAL_VALUE_EVENTS=verify: view slot {at:#x} was {then:02x?} when its list went, {now:02x?} when the value came");
                 }
                 u64::from(read)
             };
             let mut found = [0; 3];
             for (&(at, then), &(_, now)) in first.declared.iter().zip(&declared) {
                 if then != now {
-                    found[0] += fault(at, Some(then), now, true, None);
+                    found[0] += fault(found[0], at, Some(then), now, true, None);
                 }
             }
             for (&at, &now) in names.iter().filter(|(at, now)| first.named.get(at) != Some(now)) {
@@ -107,7 +109,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if self.lacks_texture(at)
                     && let Some((read, words)) = noted.as_ref().and_then(|noted| self.read_by(&s.lists, noted, at))
                 {
-                    found[2] += fault(at, first.named.get(&at).copied(), now, read, Some(words));
+                    found[2] += fault(found[2], at, first.named.get(&at).copied(), now, read, Some(words));
                 }
             }
             if running {
@@ -158,7 +160,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Where slot `index` of `heap` is and what is in it, zeros if it cannot be read.
-    fn slot(&self, heap: &NativeHeap<B>, index: usize) -> (u64, Slot) {
+    pub(super) fn slot(&self, heap: &NativeHeap<B>, index: usize) -> (u64, Slot) {
         let slot = self.host.read_guest_slot(heap, index, self.host.records_readable_heap(heap));
         (heap.start + index as u64 * 32, slot.unwrap_or_default())
     }
@@ -169,6 +171,37 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.host.entry_texture(&heap, index).is_some_and(|(key, _)| {
             self.host.shows_at(&heap, index) != Some(key) || self.host.entry_mirror_status(&heap, index, Some(key)).1 != "mir=ok"
         })
+    }
+
+    /// The programs of `lists` that use the slot at `at`, for the log: at which entry of which table, or by a word that
+    /// a scan of their command alone takes for its index.
+    fn used_by(&self, scan: &mut HeapDrawScan<B>, lists: &[Rc<NativeList<B>>], at: u64) -> String {
+        let mut by = Vec::new();
+        let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+        for (root, binding) in self.host.table_commands(&refs) {
+            for (slot, r) in root.iter().enumerate() {
+                if let Some(Root::Table(heap, first)) = r && heap.kind == HeapKind::Resource {
+                    let declared = *first..first + table_check_count(slot, binding, 0);
+                    if let Some(entry) = declared.clone().find(|&i| heap.start + i as u64 * 32 == at) {
+                        let program = binding.map_or("no program", |b| &b.name);
+                        by.push(format!("entry {} of table {slot} of {program}", entry - declared.start));
+                    }
+                }
+            }
+        }
+        for cmd in lists.iter().flat_map(|l| &l.cmds) {
+            scan.clear_reuse_keep_caches();
+            scan.note_reads();
+            let Some(program) = scan.visit_cmd(self, cmd) else { continue };
+            let named = scan.noted().expect("noted from the start").found;
+            if named.iter().any(|(heap, slots, ..)| slots.iter().any(|&i| heap.start + i as u64 * 32 == at)) {
+                by.push(format!("a word of {}", program.name));
+            }
+        }
+        by.sort_unstable();
+        by.dedup();
+        by.truncate(4);
+        by.join("; ")
     }
 
     /// Whether a program of `lists` may take a view at a word that is the index of the slot at `at`, and for the log
@@ -212,5 +245,50 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         found.dedup();
         found.truncate(4);
         Some((read, found.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::{Binding, ComputePso, View as RootView};
+    use crate::native::memory::{PoolInfo, PoolObserver};
+
+    #[test]
+    fn the_log_names_the_programs_that_use_a_slot() {
+        let leak = |words: usize| Box::leak(vec![0u32; words].into_boxed_slice()).as_mut_ptr();
+        let memory = std::sync::Arc::new(PoolTable::default());
+        let t = Title::new(Recording::default(), memory.clone());
+        let (pool, va) = (leak(0x4000), 0x4_0000_0000);
+        let info = PoolInfo { id: 1, base: pool as usize, len: 0x1_0000, memory_entry: None };
+        memory.pool_created(&info);
+        memory.mapped(va, 0x1_0000, &info, 0);
+        let heap = t.host.heap(HeapKind::Resource, leak(32 * 8) as u64, 32).unwrap();
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        for (name, index, table) in [("one", 5, 8), ("two", 6, 9)] {
+            let binding = Binding {
+                name: name.into(),
+                heap: true,
+                views: vec![(0, RootView::Cbv)],
+                table_entries: vec![(1, 3)],
+                ..Binding::default()
+            };
+            let at = 0x1000 * index;
+            // SAFETY: a word of the leaked pool.
+            unsafe { pool.add(at / 4).write_volatile(index as u32) };
+            list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
+            list.set_compute_root_view(0, va as u64 + at as u64);
+            list.set_compute_root_table(1, &heap, table);
+            list.dispatch(1, 1, 1).unwrap();
+        }
+        let (lists, mut scan) = ([Rc::new(list)], HeapDrawScan::new_fast(memory, true));
+        let mut by = |slot: u64| t.used_by(&mut scan, &lists, heap.start + 32 * slot);
+        assert_eq!(by(5), "a word of one");
+        assert_eq!(by(6), "a word of two");
+        assert_eq!(by(8), "entry 0 of table 1 of one");
+        assert_eq!(by(10), "entry 1 of table 1 of two; entry 2 of table 1 of one");
+        assert_eq!(by(20), "");
     }
 }

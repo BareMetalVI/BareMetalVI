@@ -172,6 +172,16 @@ pub(in crate::native) struct GuestHeap {
 }
 
 impl GuestHeap {
+    /// Who writes entry `index`, for `BAREMETAL_TRACE_LATE_CAUSE`.
+    pub(super) fn written_by(&self, index: usize) -> &'static str {
+        match () {
+            () if self.promoted_bits.contains(index) => "texels",
+            () if self.guest_dirty.contains(index) => "gpu, now",
+            () if self.active.contains(index) => "gpu",
+            () => "cpu",
+        }
+    }
+
     #[inline]
     pub(super) fn mark_dirty(&mut self, index: usize) {
         if self.guest_dirty.set(index) {
@@ -392,10 +402,24 @@ impl GuestHeap {
         GuestClaim::Cpu
     }
 
+    /// Whether a command could make a typed buffer of one of the slots `mask` names from `at` on, or without a mask of any
+    /// at all.
     #[cfg(target_os = "macos")]
     #[inline]
-    pub(super) fn has_typed_candidates(&self) -> bool {
+    pub(super) fn has_typed_candidates(&self, at: usize, mask: Option<u64>) -> bool {
         self.typed_candidates_count != 0
+            && mask.is_none_or(|mask| super::super::list::any_bit(&self.typed_candidates.0, at, mask))
+    }
+
+    /// Calls `f` for each of the `wanted` of the 64 slots from `64 * word` on that a command could make a typed buffer of.
+    #[cfg(target_os = "macos")]
+    pub(super) fn typed_candidates_in(&self, word: usize, wanted: u64, mut f: impl FnMut(usize, &Slot)) {
+        let mut bits = wanted & self.typed_candidates.0.get(word).copied().unwrap_or(0);
+        while bits != 0 {
+            let index = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            f(index, &self.last[index]);
+        }
     }
 
     #[inline]
@@ -820,6 +844,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.guest_mode == PrepMode::Off {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _time = Timer::new(Metric::TranslateGuests);
         let heaps = self.heaps.borrow().clone();
         let generation = self.memory.generation();
         for heap in heaps {
@@ -1007,6 +1033,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.mirror_guest_fallback_compact(heap, feedback.rejected_compact, readable());
         }
 
+        #[cfg(target_os = "macos")]
+        self.keep_texels(heap);
         let mut guest = heap.guest.borrow_mut();
         if let Some(seen) = guest.generation.replace(generation)
             && seen != generation
@@ -1017,8 +1045,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Snapshot bound/dirty slots into an immutable per-submission staging slice before
             // submitting to the backend so the GPU never reads live ring-heap memory.
             let (mut compact, max_index) = guest.take_compact_snapshot();
-            #[cfg(target_os = "macos")]
-            self.typed_once.verify_given(heap.start, &compact);
             #[cfg(target_os = "macos")]
             let slots = compact.len() as u64;
             #[cfg(target_os = "macos")]

@@ -3,10 +3,10 @@
 //! stops at a group barrier some thread does not come to.
 use super::Options;
 use super::console_tests::{body_native, lower_body_options, lower_native_options};
-use super::lower::Lowered;
+use super::lower::{Lowered, SHADER_OPT_BITS};
 use cases::{
-    CASES, Case, IN_AN_IF, LOADS, PLACE_IN_IT, REFUSED, REFUSED_BEFORE, THEN_ACROSS, THEN_ADDED_TO,
-    THEN_PAST_A_WAY_OUT, WAVE_SUM, twice, with_lanes,
+    CASES, Case, IN_AN_IF, LEFT_TWO_WAYS, LOADS, PLACE_IN_IT, REFUSED, REFUSED_BEFORE, THEN_ACROSS,
+    THEN_ADDED_TO, THEN_PAST_A_WAY_OUT, WAVE_SUM, twice, with_lanes,
 };
 
 mod cases {
@@ -182,4 +182,21 @@ fn what_a_lane_would_miss_of_its_wave_keeps_todays_form() {
         let body = body.leak();
         assert_eq!(everywhere(&Case { body, ..*case }), (0, 0), "{}", case.name);
     }
+}
+
+/// `Module::settle_joins`: with bit 134217728 in the per-lane form of today, and always in this one.
+#[test]
+fn a_way_out_of_a_loop_brings_what_its_branch_chose() {
+    const SETTLED: u32 = 134217728;
+    // Its own bits alone: with this one in `BAREMETAL_SHADER_OPT` both forms are the settled one.
+    SHADER_OPT_BITS.set(Some(0));
+    let alone = &LEFT_TWO_WAYS[..LEFT_TWO_WAYS.len() - THEN_ACROSS.len()];
+    let [old, new] = [0, SETTLED].map(|bits| translated(alone, 64, bits).unwrap());
+    let stored = |l: &Lowered| l.values.as_ref().unwrap().run(64, &INPUT, false).output;
+    assert_eq!(stored(&old), stored(&new));
+    // (the choices themselves are gone)
+    assert!(new.dxil.len() < old.dxil.len());
+    let own = [WALK, WALK | SETTLED].map(|bits| translated(LEFT_TWO_WAYS, 128, bits).unwrap());
+    assert!(own[0].walked && own[0].dxil == own[1].dxil);
+    SHADER_OPT_BITS.set(None);
 }

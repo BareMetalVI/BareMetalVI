@@ -10,6 +10,7 @@
 //! `2` only if a shader reads a typed buffer there.
 use super::guest_check::GuestCheck;
 use super::guest_descriptors::is_typed_candidate_v;
+use super::light_views::Long;
 use super::quick_run::{TypedPromote, TypedReads};
 use super::*;
 use baremetal_backend::guest_descriptor::{GuestCompactEntry, NULL_VSHARP, VIEW_TAG, slot_check, vsharp_range};
@@ -19,6 +20,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+#[path = "slot_copies.rs"]
+mod slot_copies;
 #[path = "typed_once.rs"]
 mod typed_once;
 pub(super) use typed_once::TypedOnce;
@@ -41,11 +44,14 @@ pub(super) struct SlotRuns {
     pub(super) mode: PrepMode,
     /// `BAREMETAL_SLOT_VIEWS`: slots without a view, those with a cached one and buffers of small strides too.
     light: bool,
+    /// `BAREMETAL_SLOT_COPIES`, and the slots of its reads: the next one uses their memory.
+    pub(super) copies: bool,
+    copied: RefCell<Wanted>,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
     pages: RefCell<PageWords>,
-    /// For their memory.
-    spare: RefCell<Vec<Wanted>>,
+    /// The slots of this submission's tables, by heap. The next one uses their memory.
+    wanted: RefCell<Vec<(*const (), Wanted)>>,
     commands: Cell<u32>,
     pub(super) differs: Cell<u64>,
     #[cfg(test)]
@@ -62,7 +68,8 @@ type SlotBytes = Vec<(usize, Option<GuestSlot>)>;
 impl SlotRuns {
     pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
-            mode, light, on: Cell::new(false), pages: RefCell::default(), spare: RefCell::default(), commands: Cell::new(0),
+            mode, light, copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
+            on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
             #[cfg(test)]
             last: RefCell::default(),
@@ -280,6 +287,9 @@ impl<B: DescriptorBackend> Gathered<B> {
 struct Found {
     /// Slots that are no plain buffer and may have changed, in order.
     left: Vec<usize>,
+    /// Those of them stamped for the same view, and of the others why they are not light.
+    same: u64,
+    long: [u64; 4],
     /// Slots left to the GPU's translation whose stamp or note must go.
     stale: Vec<usize>,
     release: Vec<usize>,
@@ -296,6 +306,14 @@ struct Found {
     overtaken: u64,
     /// Entries of something else that still counted as showing an image.
     old_images: u64,
+}
+
+/// Whether an entry is a texel buffer, as far as it shows that of the view `tail`. The GPU sees a pool at a multiple of its
+/// own 16 KiB pages, not of the title's 64 KiB.
+#[inline]
+fn shows_texels([gpu, texture, size]: [u64; 3], tail: &[u8; 16]) -> bool {
+    let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
+    texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0x3fff == 0
 }
 
 /// One heap while its wanted slots are read.
@@ -364,6 +382,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                     if view && self.light && !same && self.cached(index, &record, typed & bit != 0, (stamps | notes | guest) & bit != 0) {
                         pure &= !bit;
                     } else {
+                        self.found.same += u64::from(same);
                         self.found.left.push(index);
                     }
                 }
@@ -419,10 +438,8 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// Whether entry `index` is a texel buffer, as far as it shows that of the view `tail`. Its stamp can be gone since.
     #[inline]
     fn texels(&self, index: usize, tail: &[u8; 16]) -> bool {
-        let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
         // SAFETY: as in [`Self::write`].
-        let [gpu, texture, size] = unsafe { self.entries.add(index).read() };
-        texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0xffff == 0
+        shows_texels(unsafe { self.entries.add(index).read() }, tail)
     }
 
     /// Writes entry `index` if its slot is a plain buffer view that one pool mapping holds.
@@ -454,7 +471,13 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// else is still kept of the entry.
     #[inline]
     fn cached(&mut self, index: usize, record: &[u8; 12], typed: bool, noted: bool) -> bool {
-        let Some(id) = self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.entries) else { return false };
+        let id = match self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.entries) {
+            Ok(id) => id,
+            Err(why) => {
+                self.found.long[why as usize] += 1;
+                return false;
+            }
+        };
         if noted { self.forget(index); }
         let view = self.views.view(id);
         let (entry, address, strides, title) = (view.entry, view.address, view.strides, view.title);
@@ -563,7 +586,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn read_slots(&self, lists: &[&NativeList<B>]) {
         let _prep = Timer::new(Metric::Prep);
         let _time = Timer::new(Metric::SlotTime);
-        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare: self.slots.spare.take() };
+        let mut spare: Vec<_> = self.slots.wanted.take().into_iter().map(|w| w.1).collect();
+        spare.iter_mut().for_each(Wanted::clear);
+        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare };
         self.slots.declared.borrow_mut().clear();
         self.claim_queued_guest_views_unless(|heap, slots| {
             let (_, reads, wanted) = gathered.of(self, heap);
@@ -584,7 +609,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !span.is_empty() { gathered.of(self, heap).2.add(span, typed); }
             }
         }
-        let Gathered { mut heaps, mut spare, .. } = gathered;
+        let Gathered { mut heaps, spare, .. } = gathered;
         heaps.iter_mut().for_each(|h| h.2.sort());
         // A view made here can make an earlier slot stale: then all are looked at again.
         for _ in 0..3 {
@@ -599,11 +624,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 break;
             }
         }
-        spare.extend(heaps.into_iter().map(|mut h| {
-            h.2.clear();
-            h.2
-        }));
-        self.slots.spare.replace(spare);
+        let spare = spare.into_iter().map(|wanted| (std::ptr::null(), wanted));
+        self.slots.wanted.replace(heaps.into_iter().map(|h| (Rc::as_ptr(&h.0).cast(), h.2)).chain(spare).collect());
     }
 
     /// Today's scan over the wanted slots, each run as one table. Whether all are clean now.
@@ -665,6 +687,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Metric::SlotRuns, runs),
             (Metric::SlotReads, wanted.list.iter().map(|w| u64::from(w.1.count_ones())).sum()),
             (Metric::SlotViews, found.left.len() as u64),
+            (Metric::SlotSame, found.same),
+            (Metric::SlotUncached, found.long[Long::Uncached as usize]),
+            (Metric::SlotMore, found.long[Long::More as usize]),
+            (Metric::SlotUntexelled, found.long[Long::Untexelled as usize]),
             (Metric::SlotStrided, found.strided),
             (Metric::TypedOnce, found.typed),
             (Metric::TypedLeft, found.typed_left),
@@ -972,7 +998,7 @@ mod tests {
     }
 
     /// Resources of the title, with a version as `Rc` for each time one is registered.
-    const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
+    pub(super) const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
 
     impl World {
         /// With the two switches as given.
@@ -984,7 +1010,7 @@ mod tests {
             Self { records, host, heap }
         }
 
-        fn record(&self, index: usize, view: &View) { crate::descriptor::record(self.heap.start + index as u64 * 32, view.clone()); }
+        pub(super) fn record(&self, index: usize, view: &View) { crate::descriptor::record(self.heap.start + index as u64 * 32, view.clone()); }
 
         /// Whether slot `index` names a view that is no direct record's, and one of a typed buffer.
         fn named_view(&self, index: usize) -> Option<bool> {
@@ -994,7 +1020,7 @@ mod tests {
         }
 
         /// A dispatch over each of `tables`: its first slot, its slots and those read as typed buffers.
-        fn list(&self, tables: &[(usize, usize, Option<u64>)]) -> NativeList<DirectRecording> {
+        pub(super) fn list(&self, tables: &[(usize, usize, Option<u64>)]) -> NativeList<DirectRecording> {
             let mut list = NativeList::default();
             for &(at, slots, typed) in tables {
                 let binding = Binding {
@@ -1064,7 +1090,7 @@ mod tests {
 
         /// Entry `index` with its rows of the two tables and whether the GPU translates it, and its title range. Not the
         /// range's signature, which a retry left from an older view can add to an entry that stays the same.
-        fn shown(&self, index: usize) -> (([u64; 3], [u32; 8], u32, bool), Option<(u64, u64)>) {
+        pub(super) fn shown(&self, index: usize) -> (([u64; 3], [u32; 8], u32, bool), Option<(u64, u64)>) {
             let (a, s) = (self.heap.addresses.borrow(), self.heap.strides.borrow());
             // SAFETY: `setup_direct_host` made both tables with a row for each entry.
             let (address, stride) = unsafe {
@@ -1085,12 +1111,12 @@ mod tests {
         }
     }
 
-    fn texture_view(key: usize, writes: bool) -> View {
+    pub(super) fn texture_view(key: usize, writes: bool) -> View {
         if writes { View::Unordered(key, 0, None) } else { View::Shader(key, None) }
     }
 
     /// A buffer of four floats an element.
-    fn typed_view(at: u64, elements: u32) -> View {
+    pub(super) fn typed_view(at: u64, elements: u32) -> View {
         let (mut res, mut desc) = ([0; 14], [0; 16]);
         res[0] = 1;
         (desc[0], desc[1], desc[6], desc[10], desc[11]) = (2, 1, elements, at as u32, (at >> 32) as u32);

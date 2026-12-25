@@ -17,8 +17,7 @@
 
 use crate::frame_time::{self, Metric, Timer};
 use crate::gfx::{
-    BufferRing, Encoding, GATE_RING_ALIGN, GATE_STRIDE, GateRecord, SubmitPool,
-    encode_render_draws_slice, size,
+    Encoding, GATE_STRIDE, GateRecord, SubmitPool, encode_render_draws_slice, size,
 };
 use crate::metal::{Buffer, Metal};
 use crate::resources::Draw;
@@ -27,7 +26,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDepthStencilState, MTLDevice, MTLFence,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDepthStencilState, MTLFence,
     MTLRenderCommandEncoder, MTLRenderStages, MTLResourceOptions, MTLResourceUsage, MTLSharedEvent,
 };
 use std::ops::Range;
@@ -134,6 +133,9 @@ pub(crate) fn plan_draw_slices(draw_count: usize, max_workers: usize) -> Vec<Ran
     }
     slices
 }
+
+/// Up to here the gates' table goes inline, as `setBytes` takes at most 4 KiB.
+pub(crate) const INLINE_TABLE: usize = 4096;
 
 /// Per-worker encoding scratch and Metal resource pools (owned exclusively by one worker at a time).
 pub(crate) struct EncodeContext {
@@ -599,16 +601,16 @@ pub(crate) fn attach_error_signal_handler(
     unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
 }
 
-/// Encodes a batch of indirect draw/dispatch gate records into `e` using the provided scratch and
-/// ring buffer (shared by serial and parallel encode paths).
+/// Encodes a batch of indirect draw/dispatch gate records into `e` using the provided scratch and,
+/// for a table longer than [`INLINE_TABLE`], the buffer `place` gives (shared by serial and parallel
+/// encode paths).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gates_core(
-    dev: &ProtocolObject<dyn MTLDevice>,
     gates_pso: &ProtocolObject<dyn MTLComputePipelineState>,
     gate_stats: Option<&ProtocolObject<dyn MTLBuffer>>,
     table: &mut Vec<u8>,
     used: &mut HashSet<usize>,
-    gate_table_ring: &mut BufferRing,
+    place: impl FnOnce(usize) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String>,
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     records: &[GateRecord<'_>],
     set_on_queue: bool,
@@ -648,8 +650,8 @@ pub(crate) fn encode_gates_core(
             table.extend(word.to_le_bytes());
         }
     }
-    let table_buf = if table.len() > 4096 {
-        let (buf, off) = gate_table_ring.alloc(dev, table.len(), GATE_RING_ALIGN)?;
+    let table_buf = if table.len() > INLINE_TABLE {
+        let (buf, off) = place(table.len())?;
         // SAFETY: `off + table.len() <= buf.length()` in a shared ring slab exclusive until completion.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -969,7 +971,7 @@ mod tests {
 
     #[test]
     fn parallel_multi_cb_encoding_matches_serial_ordering_and_outputs() {
-        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps};
         use crate::metal::{Metal, Pipeline};
         use crate::resources::{BlitOp, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
         use objc2_foundation::NSString;
@@ -1039,8 +1041,8 @@ mod tests {
             }
             Dispatch {
                 pipeline: &pso,
-                root: RootArgs(root),
-                resources: vec![&buf_a, &buf_b],
+                root: root.leak(),
+                resources: vec![&buf_a, &buf_b].leak(),
                 heaps: Heaps {
                     resource: Some(&heap),
                     sampler: None,
@@ -1144,7 +1146,7 @@ mod tests {
 
     #[test]
     fn parallel_render_encoder_matches_serial_pixels_across_300_draws() {
-        use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs};
+        use crate::backend::{BarrierBefore, ComputeBackend, HeapAccess, Heaps};
         use crate::gfx::RenderPipeline;
         use crate::metal::Metal;
         use crate::resources::{
@@ -1259,13 +1261,13 @@ mod tests {
                 }
                 draws.push(Draw {
                     pipeline: &pipeline,
-                    root: RootArgs(root),
+                    root: root.leak(),
                     fragment_root: None,
                     object_root: None,
-                    resources: Vec::new(),
+                    resources: &[],
                     heaps: Heaps { resource: None, sampler: None },
                     heap_access: HeapAccess::default(),
-                    vertex_buffers: Vec::new(),
+                    vertex_buffers: &[],
                     index_buffer: None,
                     topology: Topology::Triangles,
                     state: DrawState {
@@ -1295,6 +1297,7 @@ mod tests {
 
         // 1. Parallel path: single render pass with 300 draws (>= 256) -> MTLParallelRenderCommandEncoder,
         //    followed by a blit readback pass verifying fence update ordering after parallel render.
+        let all_par = make_draws();
         let passes_par = [
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1302,8 +1305,8 @@ mod tests {
                     clear: Some([0.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: make_draws(),
-                barrier_before: false,
+                draws: &all_par,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_par,
@@ -1331,8 +1334,8 @@ mod tests {
 
         // 2. Serial reference: split the same 300 draws into two 150-draw serial passes (< 256 each)
         //    so each uses a standard single MTLRenderCommandEncoder with identical draw order.
-        let mut all_ser = make_draws();
-        let second_half = all_ser.split_off(150);
+        let all_ser = make_draws();
+        let (first_half, second_half) = all_ser.split_at(150);
         let passes_ser = [
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1340,8 +1343,8 @@ mod tests {
                     clear: Some([0.0, 0.0, 0.0, 1.0]),
                 }],
                 depth: None,
-                draws: all_ser,
-                barrier_before: false,
+                draws: first_half,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1350,7 +1353,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: second_half,
-                barrier_before: false,
+                barrier_before: BarrierBefore::None,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_ser,
@@ -1549,7 +1552,7 @@ mod tests {
 
     #[test]
     fn guest_parallel_eligibility_and_chunk_zero_ordering() {
-        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, HeapRange, Heaps};
         use crate::metal::{Metal, Pipeline};
         use crate::resources::{BlitOp, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
         use baremetal_backend::guest_descriptor::{
@@ -1649,8 +1652,8 @@ mod tests {
         ];
         let mk_dispatch = || Dispatch {
             pipeline: &pso,
-            root: RootArgs((N as u32).to_le_bytes().to_vec()),
-            resources: vec![&buf_a, &buf_b],
+            root: (N as u32).to_le_bytes().to_vec().leak(),
+            resources: vec![&buf_a, &buf_b].leak(),
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: None,

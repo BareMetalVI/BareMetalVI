@@ -1557,6 +1557,41 @@ pub mod synthetic {
         )
     }
 
+    /// A described vertex and pixel program for instances drawn over one another without a target.
+    /// The vertex program draws the triangle of [`memory_pair`] and hands on its instance's number;
+    /// the pixel program adds 1 to the dword at `a + at + 4 * (instance % 8)`, `a` being the 64-bit
+    /// address in its root constants and `at` below 2048: the pixels each instance reached.
+    pub fn instance_count_pair(at: u32) -> (Vec<u8>, Vec<u8>) {
+        let vertex_code = [
+            0x7D84_0082, // v_cmp_eq_u32 vcc, 2, v0
+            0xD501_0001, 0x01A9_FEF3, 0x4040_0000, // v_cndmask_b32 v1, -1.0, 3.0, vcc
+            0x7D84_0081, // v_cmp_eq_u32 vcc, 1, v0
+            0xD501_0002, 0x01A9_FEF3, 0x4040_0000, // v_cndmask_b32 v2, -1.0, 3.0, vcc
+            0x7E08_0D03, // v_cvt_f32_u32 v4, v3 (the instance)
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E0C_02F2, // v_mov_b32 v6, 1.0
+            0xF800_020F, 4 | 5 << 8 | 5 << 16 | 6 << 24, // exp param0 v4, v5, v5, v6
+            0xF800_08CF, 1 | 2 << 8 | 5 << 16 | 6 << 24, // exp pos0 v1, v2, v5, v6 done
+            S_ENDPGM,
+        ];
+        let pixel_code = [
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            0x0604_04F0, // v_add_f32 v2, 0.5, v2
+            0x7E04_0F02, // v_cvt_u32_f32 v2, v2
+            0x3604_0487, // v_and_b32 v2, 7, v2
+            0x3404_0482, // v_lshlrev_b32 v2, 2, v2
+            0x7E06_0281, // v_mov_b32 v3, 1
+            0xDCC8_8000 | at, 2 | 3 << 8, // global_atomic_add v2, v3, s[0:1] offset:at
+            0xF800_1890, 0, // exp null, off, off, off, off done vm
+            S_ENDPGM,
+        ];
+        (
+            vertex(&vertex_code, &[], 1, &row_elements(1, false, true)),
+            pixel_with(&pixel_code, 2, 1, &row_elements(1, false, false)),
+        )
+    }
+
     /// A vertex program of two stage-in attributes, for rectangle lists: the position is
     /// `POSITION.xy` (z 0.5, w 1), and parameter 0 is `TEXCOORD.xy`, then 1.0 for console vertex
     /// IDs of 3 and up (the rectangles after the first of a draw) and 0.0 below, then 1.0.

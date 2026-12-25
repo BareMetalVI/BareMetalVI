@@ -40,6 +40,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(target_os = "macos")]
+#[path = "held_arrive.rs"]
+pub(in crate::native) mod held_arrive;
+#[cfg(target_os = "macos")]
 #[path = "held_first.rs"]
 pub(in crate::native) mod held_first;
 #[cfg(target_os = "macos")]
@@ -3156,28 +3159,35 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
-            match cmd {
-                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
-                    self.visit_draw(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
-                        *indirect,
-                    );
-                }
-                Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
-                    let Some(b) = &pso.binding else { continue };
-                    self.visit_dispatch(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
-                        *indirect,
-                    );
-                }
-                _ => {}
+            self.visit_cmd(title, cmd);
+        }
+    }
+
+    /// Looks at one command. Returns its program if it is a draw or dispatch with a view heap.
+    fn visit_cmd<'a>(&mut self, title: &Title<B>, cmd: &'a Cmd<B>) -> Option<&'a Binding> {
+        match cmd {
+            Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
+                self.visit_draw(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
+                    *indirect,
+                );
+                Some(b)
             }
+            Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
+                let b = pso.binding.as_ref()?;
+                self.visit_dispatch(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
+                    *indirect,
+                );
+                Some(b)
+            }
+            _ => None,
         }
     }
 
@@ -3577,6 +3587,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// they name do change between submissions. `=verify` also rescans and counts
     /// (`bake_skip_missed`) the indices the cached ones lack.
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        #[cfg(target_os = "macos")]
+        if self.leave_held() {
+            return;
+        }
         self.scan_held_in(scan, held_once(), rescan_age(), HeldHashMode::from_switch());
     }
 

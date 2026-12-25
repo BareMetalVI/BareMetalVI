@@ -35,13 +35,15 @@ pub(super) struct Capture {
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
-    render_barriers: RefCell<Vec<bool>>,
+    render_barriers: RefCell<Vec<BarrierBefore>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
     pub(super) buffer_writes: RefCell<Vec<(usize, usize, usize, u32)>>,
     // When set, `submit_passes` fails with it: (whether the command buffer committed, the pass
     // indices dropped from it).
     pub(super) refuse: std::cell::RefCell<Option<(bool, Vec<usize>)>>,
+    // The last submission's, which counts as being read until it is taken out.
+    reader: RefCell<Option<std::sync::Arc<()>>>,
 }
 
 pub(super) enum CapturedDescriptor {
@@ -89,7 +91,7 @@ impl GraphicsBackend for Capture {
                 }
                 Pass::Render(render) => {
                     self.render_barriers.borrow_mut().push(render.barrier_before);
-                    for draw in &render.draws {
+                    for draw in render.draws {
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
                                 .iter()
@@ -102,6 +104,16 @@ impl GraphicsBackend for Capture {
             }
         }
         Ok(())
+    }
+
+    unsafe fn submit_passes_kept(
+        &self,
+        queue: &(),
+        work: &PassSubmission<'_, Self>,
+        reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
+        *self.reader.borrow_mut() = reader.cloned();
+        self.submit_passes(queue, work)
     }
 
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
@@ -236,6 +248,23 @@ fn a_submission_that_never_committed_pays_its_value_writes_on_the_cpu() {
     assert_eq!(&mem[0x200..0x204], &[0x5A; 4], "the lost submission's second fill was not paid");
 }
 
+/// The backend can refuse a pass whose gates the encode thread has yet to make
+/// (`BAREMETAL_ENCODE_DISPATCHES`).
+#[test]
+fn a_refused_submission_is_held_while_it_is_read() {
+    let host = NativeHost::new(Capture::default());
+    *host.backend.refuse.borrow_mut() = Some((true, vec![0]));
+    let list = Rc::new(NativeList::default());
+    let owned = std::slice::from_ref(&list);
+    host.execute_held(&(), &[&*list], Some(owned), &[], &[]).unwrap_err();
+    let reader = host.backend.reader.take();
+    assert!(reader.is_some());
+    assert_eq!((host.held(), Rc::strong_count(&list)), (1, 2), "let go of too early");
+    drop(reader);
+    host.execute(&(), &[&NativeList::default()], &[], &[]).unwrap_err();
+    assert_eq!((host.held(), Rc::strong_count(&list)), (0, 1), "still held");
+}
+
 #[test]
 fn a_committed_failure_leaves_the_fills_to_the_backend() {
     let backend = Capture::default();
@@ -356,7 +385,7 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
 #[test]
 fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect() {
     use super::list::ComputePso;
-    use BarrierBefore::{None as NoBarrier, Required, Title};
+    use BarrierBefore::{Arguments, None as NoBarrier, Plain, Required, Title};
     let host = NativeHost::new(Capture::default());
     let mem = vec![0u8; 0x4000].into_boxed_slice();
     let alias = aliased_pool(&host, &mem);
@@ -399,7 +428,20 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),
-        vec![true],
+        vec![Title],
         "barrier before a dropped draw carries onto the next kept render pass"
     );
+
+    // One between two draws of a pass orders nothing there, but may make an indirect argument.
+    for (inside, told) in [(Plain, NoBarrier), (Title, Arguments)] {
+        let host = NativeHost::new(Capture::default());
+        let mut list = NativeList::default();
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.barrier_of(inside);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        host.execute(&(), &[&list], &[], &[]).unwrap();
+        assert_eq!(*host.backend.render_barriers.borrow(), vec![told]);
+    }
 }

@@ -412,16 +412,20 @@ fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> Stri
     format!("{options:?};fit={fit}")
 }
 
-/// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
-/// whether it links (`false` for a refusal, which is cached as well).
+/// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and the
+/// linked programs (`None` for a refusal, which is cached as well). What the cache does not hold is
+/// linked into it if `make`.
 #[cfg(target_os = "macos")]
-pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
+pub(crate) fn link_cached(mesh: &[u8], pixel: Option<&[u8]>, make: bool) -> (bool, Option<Linked>) {
     let options = linked_options(pixel);
     let fit = crate::native::shaders::mesh_fit();
     let settings = linked_settings(&options, fit);
     let cached = crate::linked_cache::present(mesh, pixel, &settings);
+    if !cached && !make {
+        return (false, None);
+    }
     let made = crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options));
-    (cached, made.is_ok())
+    (cached, made.ok().map(Linked::from_fitted))
 }
 
 #[cfg(target_os = "macos")]
@@ -658,6 +662,13 @@ impl Shader {
     /// cost ~110 MB of host memory).
     pub(crate) fn translate_targets(&self, integer: u8) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
         crate::native::shaders::translate_targets(&self.container_again()?, integer).map(Arc::new)
+    }
+
+    /// A vertex shader's translation that writes layers too (`Options::instance_layers`); not kept
+    /// here, as [`Self::translate_targets`].
+    #[cfg(target_os = "macos")]
+    pub(crate) fn translate_layers(&self, step: u32, first: u32) -> Result<baremetal_shader::emit::HostShader, String> {
+        crate::native::shaders::translate_layers(&self.container_again()?, step, first)
     }
 
     /// Whether [`Self::translate_targets`] would find its translation on disk.
@@ -1418,6 +1429,8 @@ pub(crate) extern "system" fn create_stream(
     }
     #[allow(unused_variables)]
     let (shaders, graphics) = read_stream(stream, copy);
+    #[cfg(target_os = "macos")]
+    crate::native::solid_ahead::note(stream, &shaders, &graphics);
     hand_out(
         shaders,
         #[cfg(target_os = "macos")]
@@ -1495,6 +1508,35 @@ fn read_stream(
         at += size;
     }
     (shaders, graphics)
+}
+
+/// The subobjects of `stream` that hold graphics state and no pointer, again a stream: what
+/// [`state_of`] can read in another process.
+#[cfg(target_os = "macos")]
+pub(crate) fn plain_state(stream: &[u8]) -> Vec<u8> {
+    let (mut plain, mut at) = (Vec::new(), 0);
+    while let Some(kind) = stream.get(at..at + 4) {
+        let kind = u32::from_le_bytes(kind.try_into().expect("4 bytes"));
+        let Some(whole) = subobject(kind).and_then(|(size, _)| stream.get(at..at + size)) else { break };
+        if matches!(kind, 8 | 10 | 11 | 14..=17 | 21) {
+            let data = plain.len() + 4;
+            plain.extend_from_slice(whole);
+            // The unused bytes behind the 8-bit masks hold what lay there, in each run something else.
+            match kind {
+                8 => (0..8).for_each(|target| plain[data + 45 + target * 40..][..3].fill(0)),
+                11 | 21 => plain[data + 18..][..2].fill(0),
+                _ => {}
+            }
+        }
+        at += whole.len();
+    }
+    plain
+}
+
+/// The graphics state a stream describes. Its pointers must be valid ([`plain_state`] has none).
+#[cfg(target_os = "macos")]
+pub(crate) fn state_of(stream: &[u8]) -> Graphics {
+    read_stream(stream, |_, _| None).1
 }
 
 /// A described stream for native draw-path tests, with the same creation and shader ownership
