@@ -529,7 +529,11 @@ impl TestProgram {
                                     );
                                     vec![0]
                                 }
-                                "dx.op.unary.f32" if a[0] == 7 => result(flushed(a[1]).max(0.0).min(1.0)),
+                                // (of a NaN: 0)
+                                "dx.op.unary.f32" if a[0] == 7 => {
+                                    let x = flushed(a[1]);
+                                    result(if x > 0.0 { x.min(1.0) } else { 0.0 })
+                                }
                                 "dx.op.unary.f32" if a[0] == 25 => result(flushed(a[1]).sqrt().recip()),
                                 "dx.op.binary.f32" if a[0] == 35 => result(flushed(a[1]).max(flushed(a[2]))),
                                 "dx.op.binary.f32" if a[0] == 36 => result(flushed(a[1]).min(flushed(a[2]))),
