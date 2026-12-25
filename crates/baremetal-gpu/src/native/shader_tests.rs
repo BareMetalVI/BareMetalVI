@@ -205,6 +205,7 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
 /// only code may tell the two forms apart.
 #[test]
 fn the_second_form_of_a_program_is_found_by_its_first() {
+    if super::ran_without_shader_opt("shader_tests::the_second_form_of_a_program_is_found_by_its_first") { return; }
     let first = host_shader(HwStage::Cs, read("tests/affine.dxil"));
     let with = |dxil| HostShader { dxil: read(dxil), ..first.clone() };
     let second = with("tests/fixtures/heap_rw.dxil");
