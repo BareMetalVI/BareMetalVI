@@ -72,6 +72,8 @@ mod texture_tests;
 mod tile_wave_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "value_event_tests.rs"]
+mod value_event_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;
 

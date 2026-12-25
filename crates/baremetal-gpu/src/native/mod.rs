@@ -67,6 +67,7 @@ mod metalfx;
 pub mod prep_error;
 #[cfg(target_os = "macos")]
 mod root_words;
+mod hold_trace;
 pub mod host;
 pub(super) mod interval_index;
 #[cfg(target_os = "macos")]

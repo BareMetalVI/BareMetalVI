@@ -272,22 +272,69 @@ const MAX_GPU_WAIT_AHEAD: u64 = 8;
 /// Global across-all-queues CB cap below Apple AGX's ~64-CB scheduling saturation cliff.
 const MAX_GLOBAL_GPU_WAIT_FLIGHTS: u64 = 48;
 
-/// Returns whether a producer signal committed at `commit_seq` is within the safe GPU-wait budget.
+/// How many command buffers of `queue` the GPU has still to finish, up to the one committed as
+/// `commit_seq`. `None`: the backend does not number them.
+#[inline]
+fn producer_ahead<B: baremetal_backend::backend::ComputeBackend>(
+    backend: &B,
+    queue: &B::Queue,
+    commit_seq: Option<u64>,
+) -> Option<u64> {
+    let (_, completed) = backend.queue_commit_progress(queue)?;
+    Some(commit_seq?.saturating_sub(completed))
+}
+
+/// Returns whether a producer signal committed at `commit_seq` is within the safe GPU-wait budget,
+/// at most `max_ahead` command buffers ahead.
 #[inline]
 fn producer_within_wait_budget<B: baremetal_backend::backend::ComputeBackend>(
     backend: &B,
     queue: &B::Queue,
     commit_seq: Option<u64>,
+    max_ahead: u64,
 ) -> bool {
     if backend.global_in_flight() >= MAX_GLOBAL_GPU_WAIT_FLIGHTS {
         return false;
     }
-    if let Some(sig_cseq) = commit_seq
-        && let Some((_, completed)) = backend.queue_commit_progress(queue)
-    {
-        return sig_cseq.saturating_sub(completed) <= MAX_GPU_WAIT_AHEAD;
+    match producer_ahead(backend, queue, commit_seq) {
+        Some(ahead) => ahead <= max_ahead,
+        None => backend.queue_in_flight(queue) <= MAX_GPU_WAIT_IN_FLIGHT,
     }
-    backend.queue_in_flight(queue) <= MAX_GPU_WAIT_IN_FLIGHT
+}
+
+/// `BAREMETAL_VALUE_EVENTS` as the run was started with it.
+pub(super) fn value_events_at_launch() -> u8 {
+    static LAUNCH: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LAUNCH.get_or_init(|| match baremetal_core::switches::VALUE_EVENTS.value().trim() {
+        "1" => 1,
+        "2" => 2,
+        _ => 0,
+    })
+}
+
+/// [`value_events_at_launch`], 0 in an A/B phase that turns it off.
+fn value_events() -> u8 {
+    let launch = value_events_at_launch();
+    #[cfg(target_os = "macos")]
+    if !super::ab::Switch::ValueEvents.enabled(launch != 0) {
+        return 0;
+    }
+    launch
+}
+
+/// `key`'s event in `events`, made at its first use, and the next value to signal on it.
+fn next_event<B: baremetal_backend::backend::ComputeBackend>(
+    backend: &B,
+    events: &mut HashMap<usize, (Rc<B::Fence>, u64)>,
+    key: usize,
+) -> Option<(Rc<B::Fence>, u64)> {
+    use std::collections::hash_map::Entry;
+    let (event, value) = match events.entry(key) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert((Rc::new(backend.create_fence(0).ok()?), 0)),
+    };
+    *value += 1;
+    Some((event.clone(), *value))
 }
 
 /// A queue `Signal` already committed to the backend, eligible for bounded GPU wait lowering
@@ -334,9 +381,13 @@ struct GpuWaitLowering<B: PresentBackend + super::host::DescriptorBackend> {
     committed_signals: HashMap<usize, CommittedSignal<B>>,
     /// In-flight committed trailing `Write32/64BitValueBottomOfPipeX` entries.
     committed_value_writes: Vec<CommittedValueWrite<B>>,
-    /// Host-only fence + monotonic sequence for committed bottom-of-pipe value writes (never
-    /// added to `Title::fences`, so never surfaced via `completed()`).
-    value_fence: Option<(Rc<B::Fence>, u64)>,
+    /// Host-only fences + monotonic sequences for committed bottom-of-pipe value writes (never
+    /// added to `Title::fences`, so never surfaced via `completed()`): one for all queues under 0,
+    /// or one per title queue ([`value_events`]).
+    value_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
+    /// Value waits put on the GPU further ahead of their producer than [`MAX_GPU_WAIT_AHEAD`]: the
+    /// producer's queue, its number there, when. Until it is within the limit, for the frame line.
+    sent_ahead: Vec<(Rc<B::Queue>, Option<u64>, std::time::Instant)>,
     /// Per-queue FIFO mirror of `Title::held`.
     queue_items: HashMap<usize, VecDeque<QueueItem>>,
     /// Per-wait-token `(consumer_queue, target_value)`.
@@ -356,7 +407,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Default for GpuWaitLowe
         Self {
             committed_signals: Default::default(),
             committed_value_writes: Vec::new(),
-            value_fence: None,
+            value_fences: Default::default(),
+            sent_ahead: Vec::new(),
             queue_items: Default::default(),
             wait_meta: Default::default(),
             segment_waits: Default::default(),
@@ -364,6 +416,37 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Default for GpuWaitLowe
             held_write_ranges: Default::default(),
             held_value_writes: Default::default(),
         }
+    }
+}
+
+impl<B: PresentBackend + super::host::DescriptorBackend> GpuWaitLowering<B> {
+    /// Drops the committed value writes whose event has reached their number. On the event all
+    /// queues share, a later write that another queue finished first takes it there before the
+    /// producer has run: counted (`value_event_early`).
+    fn drop_reached(&mut self, backend: &B) {
+        self.committed_value_writes.retain(|w| {
+            let reached = backend.completed(&w.fence) >= w.fence_value;
+            #[cfg(target_os = "macos")]
+            if reached
+                && producer_ahead(backend, &w.producer_queue, w.producer_commit_seq).is_some_and(|n| n > 0)
+            {
+                baremetal_metal::frame_time::count(Metric::ValueEventEarly, 1);
+            }
+            !reached
+        });
+    }
+
+    /// Counts the time by which a wait went to the GPU before [`MAX_GPU_WAIT_AHEAD`] would have
+    /// let it (`value_ahead_saved`; a pump sees the end late, so up to a pump's interval more).
+    #[cfg(target_os = "macos")]
+    fn count_sent_ahead(&mut self, backend: &B) {
+        self.sent_ahead.retain(|(queue, seq, sent)| {
+            let still = producer_ahead(backend, queue, *seq).is_some_and(|n| n > MAX_GPU_WAIT_AHEAD);
+            if !still {
+                baremetal_metal::frame_time::count(Metric::ValueAheadSaved, sent.elapsed().as_nanos() as u64);
+            }
+            still
+        });
     }
 }
 
@@ -797,6 +880,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
     /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
+    /// [`value_events`]; a test puts its own here.
+    pub(super) value_events: fn() -> u8,
     pub stats: Stats,
 }
 
@@ -938,6 +1023,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             unmade: Unmade::default(),
             ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
+            value_events,
             held: Held::new(),
             prepared_held: Default::default(),
             #[cfg(target_os = "macos")]
@@ -948,7 +1034,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    fn queue(&mut self, key: usize) -> Result<Rc<B::Queue>, String> {
+    pub(super) fn queue(&mut self, key: usize) -> Result<Rc<B::Queue>, String> {
         if let Some(q) = self.queues.get(&key) {
             return Ok(q.clone());
         }
@@ -1039,6 +1125,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The title released queue `key`; held work stays held (the title does not do it).
     pub fn forget_queue(&mut self, key: usize) {
         self.queues.remove(&key);
+        // A queue made at the same address is not ordered behind this one, so not on its event.
+        self.lower.get_mut().value_fences.remove(&key);
         self.back.forget_queue(key);
     }
 
@@ -1390,6 +1478,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             (self.handles.pause)();
         }
         self.host.pay_held_fills();
+        #[cfg(target_os = "macos")]
+        self.lower.get_mut().count_sent_ahead(&self.host.backend);
         if self.held.is_empty() {
             if !self.prepared_held.is_empty() {
                 self.prepared_held.clear();
@@ -1407,6 +1497,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .is_none_or(|at| std::time::Instant::now() >= at);
             self.make_unmade(create);
         }
+        let value_events = (self.value_events)();
+        let max_ahead = if value_events == 2 { u64::MAX } else { MAX_GPU_WAIT_AHEAD };
         let Title {
             host,
             handles,
@@ -1480,8 +1572,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         {
             let mut l = lower.borrow_mut();
             l.committed_signals.retain(|_, s| s.fence.strong_count() > 0);
-            l.committed_value_writes
-                .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
+            l.drop_reached(&host.backend);
         }
         let pump_read_with = |l: &GpuWaitLowering<B>, address: u64, bytes: u8| -> Option<u64> {
             let actual = read(address, bytes);
@@ -1558,6 +1649,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                             &host.backend,
                             &c.producer_queue,
                             c.producer_commit_seq,
+                            max_ahead,
                         )
                     {
                         best = Some(c);
@@ -1580,6 +1672,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         &host.backend,
                         &c.producer_queue,
                         c.producer_commit_seq,
+                        max_ahead,
                     )
                 {
                     return actual;
@@ -1708,6 +1801,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                                 &host.backend,
                                                 &sig.producer_queue,
                                                 sig.producer_commit_seq,
+                                                MAX_GPU_WAIT_AHEAD,
                                             )
                                     })
                                 }
@@ -1807,20 +1901,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let track_epochs = *cold_heap_evict && budget.limit > 0;
             let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
             let ours = back.next(host, queue);
-            let epoch_sig = if track_epochs {
-                let entry = match queue_fences.entry(queue) {
-                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        host.backend.create_fence(0).ok().map(|f| e.insert((Rc::new(f), 0)))
-                    }
-                };
-                entry.map(|(f, v)| {
-                    *v += 1;
-                    (f.clone(), *v)
-                })
-            } else {
-                None
-            };
+            let epoch_sig = track_epochs.then(|| next_event(&host.backend, queue_fences, queue)).flatten();
             let trailing_writes = if error_safe {
                 extract_trailing_value_writes(&refs)
             } else {
@@ -1832,20 +1913,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .iter()
                 .map(|&(address, bytes, _, _)| read_title(&memory, address, bytes))
                 .collect();
-            let value_sig = if !trailing_writes.is_empty() {
-                let mut l = lower.borrow_mut();
-                if l.value_fence.is_none()
-                    && let Ok(f) = host.backend.create_fence(0)
-                {
-                    l.value_fence = Some((Rc::new(f), 0));
-                }
-                l.value_fence.as_mut().map(|(f, seq)| {
-                    *seq += 1;
-                    (f.clone(), *seq)
-                })
-            } else {
-                None
-            };
+            // Numbers on one event are only in order when one queue runs what signals them.
+            let event_key = if value_events == 0 { 0 } else { queue };
+            let value_sig = (!trailing_writes.is_empty())
+                .then(|| next_event(&host.backend, &mut lower.borrow_mut().value_fences, event_key))
+                .flatten();
+            #[cfg(target_os = "macos")]
+            if value_sig.is_some() && event_key != 0 {
+                baremetal_metal::frame_time::count(Metric::ValueEventsOwn, 1);
+            }
             let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
@@ -1853,13 +1929,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &value_sig {
                 signals.push((&**f, *v));
             }
+            let began = super::hold_trace::began();
             match host.execute(&q, &refs, &wait_refs, &signals) {
                 Ok(()) => {
+                    let number = host.backend.queue_commit_progress(&q).map(|(c, _)| c);
+                    super::hold_trace::submitted(began, queue, number, &lists);
                     back.submitted(host, textures, ours);
                     if error_safe {
                         let mut l = lower.borrow_mut();
-                        l.committed_value_writes
-                            .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
+                        l.drop_reached(&host.backend);
                         // Any Fill/Copy in this piece overlapping an earlier in-flight value write
                         // marks that earlier write ambiguous, EXCEPT when this piece is a clean
                         // strictly-monotonic same-queue `WriteValue` to the exact same slot.
@@ -1888,8 +1966,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                             }
                         }
                         if let Some((vf, seq)) = value_sig {
-                            let producer_commit_seq =
-                                host.backend.queue_commit_progress(&q).map(|(c, _)| c);
                             for ((address, bytes, value, write_ambig), observed_at_commit) in
                                 trailing_writes.into_iter().zip(pre_commit_observed)
                             {
@@ -1924,7 +2000,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                     observed_at_commit,
                                     producer_queue_id: queue,
                                     producer_queue: q.clone(),
-                                    producer_commit_seq,
+                                    producer_commit_seq: number,
                                     fence: vf.clone(),
                                     fence_value: seq,
                                     ambiguous: write_ambig || overlaps_existing,
@@ -1971,7 +2047,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if let Some((f, v)) = &epoch_sig {
                         host.backend.signal(f, *v);
                     }
-                    if let Some((f, v)) = &value_sig {
+                    // Nothing waits for this number; on the queue's own event it would only pass
+                    // those of its command buffers still in flight.
+                    if let Some((f, v)) = &value_sig
+                        && event_key == 0
+                    {
                         host.backend.signal(f, *v);
                     }
                 }
@@ -1982,7 +2062,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let mut per_seg_waits: Vec<(Rc<NativeList<B>>, Vec<(Rc<B::Fence>, u64)>)> =
                 Vec::with_capacity(lists.len());
             {
-                let mut l = lower.borrow_mut();
+                let l = &mut *lower.borrow_mut();
                 cur_waits = l.pending_gpu_waits.remove(&queue).unwrap_or_default();
                 for seg in lists {
                     let ptr = Rc::as_ptr(&seg) as usize;
@@ -2000,16 +2080,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         && error_safe
                     {
                         for w in waits {
-                            if w.holds(&read) == Some(false)
-                                && let Some(cw) = l.committed_value_writes.iter().find(|cw| {
-                                    !cw.ambiguous
-                                        && cw.address == w.address
-                                        && cw.bytes == w.bytes
-                                        && host.backend.completed(&cw.fence) < cw.fence_value
-                                        && w.holds(&|_, _| Some(cw.value)) == Some(true)
-                                })
-                            {
+                            let in_memory = w.holds(&read) != Some(false);
+                            let writer = l.committed_value_writes.iter().find(|cw| {
+                                !in_memory
+                                    && !cw.ambiguous
+                                    && cw.address == w.address
+                                    && cw.bytes == w.bytes
+                                    && host.backend.completed(&cw.fence) < cw.fence_value
+                                    && w.holds(&|_, _| Some(cw.value)) == Some(true)
+                            });
+                            super::hold_trace::let_go(ptr, w, in_memory, writer.is_some());
+                            if let Some(cw) = writer {
                                 seg_gpu_waits.push((cw.fence.clone(), cw.fence_value));
+                                #[cfg(target_os = "macos")]
+                                if producer_ahead(&host.backend, &cw.producer_queue, cw.producer_commit_seq)
+                                    .is_some_and(|n| n > MAX_GPU_WAIT_AHEAD)
+                                {
+                                    baremetal_metal::frame_time::count(Metric::ValueWaitsAhead, 1);
+                                    let sent = std::time::Instant::now();
+                                    l.sent_ahead.push((cw.producer_queue.clone(), cw.producer_commit_seq, sent));
+                                }
                             }
                         }
                     }
@@ -2045,6 +2135,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
                     #[cfg(target_os = "macos")]
                     let _lone = Timer::counted(Metric::ExecuteLone, Metric::LoneSignals);
+                    let began = super::hold_trace::began();
                     if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
                         if !gpu_waits.is_empty() {
                             lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
@@ -2052,6 +2143,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
                         return false;
                     }
+                    let producer_commit_seq = host.backend.queue_commit_progress(q).map(|(c, _)| c);
+                    super::hold_trace::submitted::<B>(began, *q_key, producer_commit_seq, &[]);
                     let mut l = lower.borrow_mut();
                     let ptr = Rc::as_ptr(f) as usize;
                     let weak = Rc::downgrade(f);
@@ -2067,8 +2160,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                         l.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
                     } else {
-                        let producer_commit_seq =
-                            host.backend.queue_commit_progress(q).map(|(c, _)| c);
                         l.committed_signals.insert(
                             ptr,
                             CommittedSignal {
@@ -2125,16 +2216,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         });
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
-        for (_, kind, held_for) in &done.released {
+        for (queue, kind, held_for) in &done.released {
             use baremetal_metal::frame_time::{Wait, waited};
             let kind = match kind {
-                HoldKind::Value(_) => Wait::HeldValue,
+                HoldKind::Value(_) => {
+                    super::hold_trace::released(*queue, *held_for);
+                    Wait::HeldValue
+                }
                 HoldKind::Fence { .. } => Wait::HeldFence,
                 HoldKind::Action { .. } => Wait::HeldAction,
             };
             waited(kind, *held_for);
         }
-        if env_set!("BAREMETAL_TRACE_HOLD") {
+        if env_set!("BAREMETAL_TRACE_HOLD") && !super::hold_trace::on() {
             // Value and fence waits each time; a signal or present only once it has been held a
             // second: a present waits for a drawable most frames, and those lines would bury the
             // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).
@@ -2163,8 +2257,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             l.queue_items.retain(|_, items| !items.is_empty());
             l.committed_signals.retain(|_, s| s.fence.strong_count() > 0);
-            l.committed_value_writes
-                .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
+            l.drop_reached(&host.backend);
         }
         #[cfg(target_os = "macos")]
         if !executed.is_empty() {
@@ -2988,6 +3081,8 @@ mod gpu_wait_lowering_tests {
         waits: Vec<(usize, u64)>,
         signals: Vec<(usize, u64)>,
         passes: usize,
+        /// Where each fill writes, how many bytes, of what.
+        fills: Vec<(usize, usize, u8)>,
     }
 
     #[derive(Default)]
@@ -2999,6 +3094,13 @@ mod gpu_wait_lowering_tests {
         in_flight: RefCell<HashMap<usize, u64>>,
         progress: RefCell<HashMap<usize, (u64, u64)>>,
         submits: RefCell<Vec<RecordedSubmit>>,
+        /// The values of all fences, by id - 1.
+        fences: RefCell<Vec<Rc<Cell<u64>>>>,
+        /// Whether submissions are numbered as they are made (else `set_progress` says).
+        numbered: Cell<bool>,
+        /// Whether submissions are refused.
+        refuses: Cell<bool>,
+        global_in_flight: Cell<u64>,
     }
 
     impl EventWaitBackend {
@@ -3034,7 +3136,7 @@ mod gpu_wait_lowering_tests {
 
     impl ComputeBackend for EventWaitBackend {
         type Queue = usize;
-        type Fence = (usize, Cell<u64>);
+        type Fence = (usize, Rc<Cell<u64>>);
         type Buffer = ();
         type Pipeline = ();
         type Heap = ();
@@ -3044,13 +3146,15 @@ mod gpu_wait_lowering_tests {
             self.next_queue.set(id);
             Ok(id)
         }
-        fn create_fence(&self, initial: u64) -> Result<(usize, Cell<u64>), String> {
+        fn create_fence(&self, initial: u64) -> Result<(usize, Rc<Cell<u64>>), String> {
             if self.refuse_fences.get() {
                 return Err("no fence for test".into());
             }
             let id = self.next_fence.get() + 1;
             self.next_fence.set(id);
-            Ok((id, Cell::new(initial)))
+            let value = Rc::new(Cell::new(initial));
+            self.fences.borrow_mut().push(value.clone());
+            Ok((id, value))
         }
         fn wrap_title_memory(&self, _: *mut u8, _: usize) -> Result<(), String> {
             Ok(())
@@ -3071,13 +3175,13 @@ mod gpu_wait_lowering_tests {
         fn submit(&self, _: &usize, _: &Submission<'_, Self>) -> Result<(), String> {
             unreachable!()
         }
-        fn signal(&self, f: &(usize, Cell<u64>), v: u64) {
+        fn signal(&self, f: &(usize, Rc<Cell<u64>>), v: u64) {
             f.1.set(v);
         }
-        fn completed(&self, f: &(usize, Cell<u64>)) -> u64 {
+        fn completed(&self, f: &(usize, Rc<Cell<u64>>)) -> u64 {
             f.1.get()
         }
-        fn wait(&self, f: &(usize, Cell<u64>), v: u64, _: u64) -> bool {
+        fn wait(&self, f: &(usize, Rc<Cell<u64>>), v: u64, _: u64) -> bool {
             f.1.get() >= v
         }
         fn queue_in_flight(&self, q: &usize) -> u64 {
@@ -3085,6 +3189,9 @@ mod gpu_wait_lowering_tests {
         }
         fn queue_commit_progress(&self, q: &usize) -> Option<(u64, u64)> {
             self.progress.borrow().get(q).copied()
+        }
+        fn global_in_flight(&self) -> u64 {
+            self.global_in_flight.get()
         }
         fn supports_error_safe_event_wait(&self) -> bool {
             self.error_safe.get()
@@ -3113,7 +3220,22 @@ mod gpu_wait_lowering_tests {
         type RenderPipeline = ();
         fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> { Ok(()) }
         fn submit_passes(&self, q: &usize, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+            if self.refuses.get() {
+                return Err(SubmitFailure::uncommitted("refused"));
+            }
+            let fills = work.passes.iter().filter_map(|p| match p {
+                baremetal_backend::resources::Pass::Blit(ops) => Some(ops),
+                _ => None,
+            });
+            let fills = fills.flatten().filter_map(|op| match op {
+                baremetal_backend::resources::BlitOp::Fill { dst, len, value } => Some((dst.1 as usize, *len, *value)),
+                _ => None,
+            });
+            if self.numbered.get() {
+                self.progress.borrow_mut().entry(*q).or_default().0 += 1;
+            }
             self.submits.borrow_mut().push(RecordedSubmit {
+                fills: fills.collect(),
                 queue: *q,
                 waits: work.waits.iter().map(|(f, v)| (f.0, *v)).collect(),
                 signals: work.signals.iter().map(|(f, v)| (f.0, *v)).collect(),
@@ -3413,7 +3535,7 @@ mod gpu_wait_lowering_tests {
             p_done.write_value(flag_done, 1, 4);
             t.submit_synced(1, vec![(p_done, vec![])]);
             let _ = t.host.backend.take_submits();
-            if let Some((vf, seq)) = t.lower.borrow().value_fence.clone() {
+            if let Some((vf, seq)) = t.lower.borrow().value_fences.get(&0).cloned() {
                 t.host.backend.signal(&vf, seq);
             }
             let wait_done = Wait { address: flag_done, bytes: 4, comparison: 3, reference: 1, mask: u32::MAX as u64 };
@@ -3686,7 +3808,7 @@ mod gpu_wait_lowering_tests {
         // 4. Even after frame 1 completes on GPU (advancing memory 7067 -> 7068), consumer on q3
         // waiting on `sem_a >= 7069` still lowers cleanly to `seq2`!
         unsafe { (&*((base + 0x100) as *const AtomicU64)).store(7068, Ordering::Release) };
-        if let Some((f, _)) = t.lower.borrow().value_fence.clone() {
+        if let Some((f, _)) = t.lower.borrow().value_fences.get(&0).cloned() {
             t.host.backend.signal(&f, seq1);
         }
         let w_a_69 = Wait { address: sem_a, bytes: 8, comparison: 7, reference: 7069, mask: u64::MAX };
@@ -3696,5 +3818,459 @@ mod gpu_wait_lowering_tests {
         assert_eq!(c3.len(), 1);
         assert_eq!(c3[0].queue, q3);
         assert_eq!(c3[0].waits, vec![(vf, seq2)]);
+    }
+
+    const WAIT_GE: u32 = 7;
+
+    fn ge(address: u64, value: u64) -> Wait {
+        Wait { address, bytes: 8, comparison: WAIT_GE, reference: value, mask: u64::MAX }
+    }
+
+    fn writes(address: u64, value: u64) -> NativeList<EventWaitBackend> {
+        let mut l = NativeList::default();
+        l.write_value(address, value, 8);
+        l
+    }
+
+    /// `BAREMETAL_VALUE_EVENTS` in a test.
+    const SETTINGS: [fn() -> u8; 3] = [|| 0, || 1, || 2];
+
+    fn value_title(memory: Arc<PoolTable>, setting: usize) -> Title<EventWaitBackend> {
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+        t.value_events = SETTINGS[setting];
+        t.host.backend.numbered.set(true);
+        t
+    }
+
+    /// The GPU of [`EventWaitBackend`]: each queue's submissions run in order, one at a time, each
+    /// once its events are at their values. It writes memory at the end, then raises its events.
+    #[derive(Default)]
+    struct Gpu {
+        left: Vec<RecordedSubmit>,
+        /// The highest value of each event that a submission so far signals.
+        signalled: HashMap<usize, u64>,
+        waits: usize,
+    }
+
+    impl Gpu {
+        /// Takes what was submitted. Every wait must be for something an earlier submission
+        /// signals: then what was submitted never needs more from the title to finish, whatever
+        /// two queues wait for.
+        fn take(&mut self, t: &Title<EventWaitBackend>) {
+            for s in t.host.backend.take_submits() {
+                for (event, value) in &s.waits {
+                    let signalled = self.signalled.get(event).copied().unwrap_or(0);
+                    assert!(signalled >= *value, "waits for {value} on event {event}, only {signalled} was submitted");
+                }
+                self.waits += s.waits.len();
+                for &(event, value) in &s.signals {
+                    let signalled = self.signalled.entry(event).or_default();
+                    *signalled = value.max(*signalled);
+                }
+                self.left.push(s);
+            }
+        }
+
+        /// The submissions that may run now.
+        fn ready(&mut self, t: &Title<EventWaitBackend>) -> Vec<usize> {
+            self.take(t);
+            let fences = t.host.backend.fences.borrow();
+            let mut seen = Vec::new();
+            (0..self.left.len())
+                .filter(|&i| {
+                    let s = &self.left[i];
+                    let first = !seen.contains(&s.queue);
+                    seen.push(s.queue);
+                    first && s.waits.iter().all(|&(f, v)| fences[f - 1].get() >= v)
+                })
+                .collect()
+        }
+
+        fn run(&mut self, t: &Title<EventWaitBackend>, i: usize) {
+            let s = self.left.remove(i);
+            for &(at, len, value) in &s.fills {
+                // SAFETY: the test's own pool.
+                unsafe { std::ptr::write_bytes(at as *mut u8, value, len) };
+            }
+            for &(f, v) in &s.signals {
+                let fence = &t.host.backend.fences.borrow()[f - 1];
+                fence.set(fence.get().max(v));
+            }
+            t.host.backend.progress.borrow_mut().get_mut(&s.queue).expect("numbered").1 += 1;
+        }
+    }
+
+    /// Two queues each write a value, and the one that submitted second is done first. With one
+    /// event for all queues its number passes the other's: a list that waits for the slow queue
+    /// goes on before that has run, and the next one finds nothing to wait on (#23).
+    #[test]
+    fn a_faster_queues_value_does_not_stand_for_a_slower_ones() {
+        let va = 0x5800_0000;
+        for setting in 0..3 {
+            let (_backing, memory) = test_pool(309, va);
+            let mut t = value_title(memory, setting);
+            let (slow, fast) = (va as u64, va as u64 + 8);
+            t.submit_synced(1, vec![(writes(slow, 1), vec![])]);
+            t.submit_synced(2, vec![(writes(fast, 1), vec![])]);
+            t.submit_synced(3, vec![(fill_list(va as u64 + 64, 1), vec![ge(slow, 1), ge(fast, 1)])]);
+            t.submit_synced(4, vec![(fill_list(va as u64 + 72, 1), vec![ge(slow, 1)])]);
+            assert!(t.held.is_empty(), "{setting}: all go to the GPU");
+            let mut gpu = Gpu::default();
+            assert_eq!(gpu.ready(&t), [0, 1], "{setting}: both wait for a writer");
+            let waits: Vec<usize> = gpu.left.iter().map(|s| s.waits.len()).collect();
+            gpu.run(&t, 1);
+            // The submissions left: the slow writer, the list that waits for both, the other.
+            if setting == 0 {
+                assert_eq!(waits, [0, 0, 1, 1], "two waits on one event are one");
+                assert_eq!(gpu.ready(&t), [0, 1, 2], "both lists run beside the writer they wait for");
+            } else {
+                assert_eq!(waits, [0, 0, 2, 1], "{setting}");
+                assert_eq!(gpu.ready(&t), [0], "{setting}: only the slow writer may run");
+            }
+            // A list that comes now, with the slow writer still running.
+            t.submit_synced(5, vec![(fill_list(va as u64 + 80, 1), vec![ge(slow, 1)])]);
+            assert_eq!(t.held.holds_work(5), setting == 0, "{setting}: its writer is known until it has run");
+        }
+    }
+
+    /// A refused submission raises nothing on its queue's event: the ones before it are still in
+    /// flight, and lists wait for them.
+    #[test]
+    fn a_refused_submission_does_not_pass_the_ones_before_it() {
+        let va = 0x5880_0000;
+        for setting in 0..3 {
+            let (_backing, memory) = test_pool(316, va);
+            let mut t = value_title(memory, setting);
+            t.submit_synced(1, vec![(writes(va as u64, 1), vec![])]);
+            t.host.backend.refuses.set(true);
+            t.submit_synced(1, vec![(writes(va as u64 + 8, 1), vec![])]);
+            t.host.backend.refuses.set(false);
+            t.submit_synced(2, vec![(fill_list(va as u64 + 64, 1), vec![ge(va as u64, 1)])]);
+            assert_eq!(t.held.holds_work(2), setting == 0, "{setting}: its writer is still known");
+            assert_eq!(Gpu::default().ready(&t), [0], "{setting}: it waits for the writer");
+        }
+    }
+
+    /// The limit on how far ahead a writer may be goes with 2, the one on all queues together
+    /// stays.
+    #[test]
+    fn only_setting_2_sends_a_wait_far_ahead_of_its_writer() {
+        let va = 0x5900_0000;
+        for setting in 0..3 {
+            let (_backing, memory) = test_pool(310, va);
+            let mut t = value_title(memory, setting);
+            for _ in 0..MAX_GPU_WAIT_AHEAD {
+                t.submit_synced(1, vec![(fill_list(va as u64 + 64, 1), vec![])]);
+            }
+            t.submit_synced(1, vec![(writes(va as u64, 1), vec![])]);
+            t.host.backend.global_in_flight.set(MAX_GLOBAL_GPU_WAIT_FLIGHTS);
+            t.submit_synced(2, vec![(fill_list(va as u64 + 72, 1), vec![ge(va as u64, 1)])]);
+            assert!(t.held.holds_work(2), "{setting}: too many command buffers in flight");
+            t.host.backend.global_in_flight.set(MAX_GLOBAL_GPU_WAIT_FLIGHTS - 1);
+            t.pump();
+            assert_eq!(t.held.holds_work(2), setting != 2, "{setting}: 9 ahead");
+            assert_eq!(t.lower.borrow().sent_ahead.len(), usize::from(setting == 2));
+            // One done: 8 ahead, and the time gained ends.
+            let mut gpu = Gpu::default();
+            assert_eq!(gpu.ready(&t), [0]);
+            gpu.run(&t, 0);
+            t.pump();
+            assert!(!t.held.holds_work(2), "{setting}: 8 ahead");
+            assert!(t.lower.borrow().sent_ahead.is_empty());
+        }
+    }
+
+    /// A wait whose value no list on the GPU will write is never put there: it stays held on the
+    /// CPU as ever, and goes on once memory has the value.
+    #[test]
+    fn a_value_that_never_comes_leaves_the_gpu_free() {
+        let va = 0x5a00_0000;
+        for setting in 0..3 {
+            let (backing, memory) = test_pool(311, va);
+            let mut t = value_title(memory, setting);
+            let word = |i: u64| va as u64 + 8 * i;
+            // Queue 2: nobody writes word 0. Queue 3: word 1 only gets to 4. Queue 4: the writer of
+            // word 2 is held itself, behind word 0.
+            t.submit_synced(1, vec![(writes(word(1), 4), vec![])]);
+            t.submit_synced(2, vec![(writes(word(2), 1), vec![ge(word(0), 1)])]);
+            t.submit_synced(3, vec![(fill_list(word(10), 1), vec![ge(word(1), 5)])]);
+            t.submit_synced(4, vec![(fill_list(word(11), 1), vec![ge(word(2), 1)])]);
+            let mut gpu = Gpu::default();
+            for _ in 0..3 {
+                t.pump();
+            }
+            assert_eq!(gpu.ready(&t), [0]);
+            assert_eq!(gpu.left.len(), 1, "{setting}: only the write went to the GPU");
+            gpu.run(&t, 0);
+            t.pump();
+            assert!(gpu.ready(&t).is_empty() && gpu.left.is_empty(), "{setting}: the GPU has nothing to wait for");
+            assert!([2, 3, 4].iter().all(|&q| t.held.holds_work(q)), "{setting}");
+            // The title's CPU writes word 0 after all: both queues go, in the writers' order.
+            // SAFETY: the test's own pool.
+            unsafe { std::ptr::write_volatile(backing.0.as_ptr() as *mut u64, 1) };
+            t.pump();
+            assert_eq!(gpu.ready(&t), [0], "{setting}: queue 4 behind queue 2");
+            gpu.run(&t, 0);
+            assert_eq!(gpu.ready(&t), [0]);
+            gpu.run(&t, 0);
+            assert!(t.held.holds_work(3) && gpu.left.is_empty(), "{setting}: word 1 is still at 4");
+        }
+    }
+
+    /// Two queues whose first lists wait for what the other's writes: the title's own knot. Neither
+    /// writer is on the GPU, so neither wait is put there, and other queues go on.
+    #[test]
+    fn two_queues_that_wait_for_each_other_stay_on_the_cpu() {
+        let va = 0x5b00_0000;
+        for setting in 0..3 {
+            let (backing, memory) = test_pool(312, va);
+            let mut t = value_title(memory, setting);
+            let (a, b) = (va as u64, va as u64 + 8);
+            t.submit_synced(1, vec![(writes(a, 1), vec![ge(b, 1)])]);
+            t.submit_synced(2, vec![(writes(b, 1), vec![ge(a, 1)])]);
+            t.pump();
+            assert!(t.host.backend.take_submits().is_empty(), "{setting}: nothing to get stuck on the GPU");
+            assert!(t.held.holds_work(1) && t.held.holds_work(2));
+            t.submit_synced(3, vec![(fill_list(va as u64 + 64, 1), vec![])]);
+            let mut gpu = Gpu::default();
+            assert_eq!(gpu.ready(&t), [0], "{setting}: a third queue runs");
+            gpu.run(&t, 0);
+            // Untied from outside, both run, one behind the other.
+            // SAFETY: the test's own pool.
+            unsafe { std::ptr::write_volatile(backing.0.as_ptr() as *mut u64, 1) };
+            t.pump();
+            for _ in 0..2 {
+                assert_eq!(gpu.ready(&t), [0], "{setting}");
+                gpu.run(&t, 0);
+            }
+            assert!(t.held.is_empty());
+        }
+    }
+
+    /// A word written twice: on one queue each wait goes behind the write that first meets it; from
+    /// two queues, or compared with `==`, no write stands for the value and the wait is held.
+    #[test]
+    fn a_value_written_twice_is_waited_for_at_the_write_that_meets_it() {
+        let va = 0x5c00_0000;
+        for setting in 0..3 {
+            let (_backing, memory) = test_pool(313, va);
+            let mut t = value_title(memory, setting);
+            let word = |i: u64| va as u64 + 8 * i;
+            t.submit_synced(1, vec![(writes(word(0), 1), vec![])]);
+            t.submit_synced(1, vec![(writes(word(0), 2), vec![])]);
+            t.submit_synced(2, vec![(fill_list(word(10), 1), vec![ge(word(0), 1)])]);
+            t.submit_synced(3, vec![(fill_list(word(11), 1), vec![ge(word(0), 2)])]);
+            let subs = t.host.backend.take_submits();
+            assert_eq!(subs.len(), 4, "{setting}");
+            assert_eq!([&subs[2].waits, &subs[3].waits], [&subs[0].signals, &subs[1].signals], "{setting}");
+            let equal = Wait { comparison: 3, ..ge(word(0), 1) };
+            t.submit_synced(4, vec![(fill_list(word(12), 1), vec![equal])]);
+            assert!(t.held.holds_work(4), "{setting}: the word may be past 1 when the list runs");
+            t.submit_synced(1, vec![(writes(word(1), 1), vec![])]);
+            t.submit_synced(2, vec![(writes(word(1), 2), vec![])]);
+            t.submit_synced(5, vec![(fill_list(word(13), 1), vec![ge(word(1), 2)])]);
+            assert!(t.held.holds_work(5), "{setting}: queue 1 may write last");
+        }
+    }
+
+    /// A queue the title made at a released one's address is another queue to the GPU: its work is
+    /// not behind the old one's, so its numbers are not on the old event.
+    #[test]
+    fn a_queue_made_again_raises_a_new_event() {
+        let va = 0x5d00_0000;
+        let (_backing, memory) = test_pool(314, va);
+        let mut t = value_title(memory, 1);
+        t.submit_synced(1, vec![(writes(va as u64, 1), vec![])]);
+        t.forget_queue(1);
+        t.submit_synced(1, vec![(writes(va as u64 + 8, 1), vec![])]);
+        let subs = t.host.backend.take_submits();
+        assert_ne!(subs[0].queue, subs[1].queue);
+        assert_ne!(subs[0].signals[0].0, subs[1].signals[0].0, "one event a backend queue");
+        // The old queue's write still has its own.
+        t.submit_synced(2, vec![(fill_list(va as u64 + 64, 1), vec![ge(va as u64, 1)])]);
+        assert_eq!(t.host.backend.take_submits()[0].waits, subs[0].signals);
+    }
+
+    /// A small generator for the test below (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+
+    /// What one random program did.
+    #[derive(Default)]
+    struct Played {
+        /// Lists that started before a value they waited for was written.
+        too_early: usize,
+        /// Whether that left a queue held for good (1).
+        stuck: usize,
+        /// Waits on the GPU, and those far ahead of their writer (each time one was seen).
+        gpu_waits: usize,
+        far_ahead: usize,
+    }
+
+    /// Plays a random title program: lists on 4 queues that write words of memory, wait for words
+    /// others write and for fences, submitted in any order across queues (a list may come before
+    /// the ones it waits for), against a GPU that takes any time over each. The program itself has
+    /// an order without a knot, so all of it must run: it panics when the GPU is stuck, and when a
+    /// queue is held for good though every list started in time.
+    fn play(seed: u64, setting: impl Fn(&mut Random) -> usize) -> Played {
+        const LISTS: usize = 120;
+        const QUEUES: usize = 4;
+        const WORDS: usize = 2 * QUEUES;
+        /// Where each list leaves a mark.
+        const MARKS: usize = 1024;
+        let va = 0x5e00_0000usize;
+        let (backing, memory) = test_pool(315, va);
+        let base = backing.0.as_ptr() as usize;
+        let word = |w: usize| (va + 8 * w) as u64;
+        let mut random = Random(seed * 2 + 1);
+        let mut t = value_title(memory, setting(&mut random));
+        // Whether each word has one queue that writes it, as in the captured frames.
+        let one_writer = random.below(2) == 0;
+
+        // The program, in an order that satisfies every wait.
+        enum Step {
+            /// The list's number and what it writes: a word, its value.
+            List(usize, (usize, u64)),
+            Signal(u64),
+            /// For a value of another queue's fence.
+            Wait(usize, u64),
+        }
+        let (mut values, mut writers, mut fences) = ([0u64; WORDS], [0; WORDS], [0u64; QUEUES]);
+        let mut program: Vec<VecDeque<Step>> = (0..QUEUES).map(|_| VecDeque::new()).collect();
+        // The words and values each list waits for.
+        let mut waits_of: Vec<Vec<(usize, u64)>> = Vec::new();
+        for list in 0..LISTS {
+            let queue = random.below(QUEUES);
+            if random.below(8) == 0 {
+                fences[queue] += 1;
+                program[queue].push_back(Step::Signal(fences[queue]));
+            }
+            let other = random.below(QUEUES);
+            if random.below(8) == 0 && other != queue && fences[other] > 0 {
+                program[queue].push_back(Step::Wait(other, fences[other]));
+            }
+            let w = if one_writer { queue + QUEUES * random.below(2) } else { random.below(WORDS) };
+            let mut waits = Vec::new();
+            if writers[w] != queue && values[w] > 0 {
+                waits.push((w, values[w])); // the title keeps a word's writes in order
+            }
+            for _ in 0..random.below(3) {
+                let u = random.below(WORDS);
+                if values[u] > 0 {
+                    waits.push((u, values[u]));
+                }
+            }
+            values[w] += 1;
+            writers[w] = queue;
+            waits_of.push(waits);
+            program[queue].push_back(Step::List(list, (w, values[w])));
+        }
+
+        let mut played = Played::default();
+        let too_early = Cell::new(0);
+        let mut gpu = Gpu::default();
+        // Runs one submission of those that may run; `false` if there is none.
+        let gpu_turn = |t: &Title<EventWaitBackend>, gpu: &mut Gpu, random: &mut Random| {
+            let ready = gpu.ready(t);
+            if ready.is_empty() {
+                return false;
+            }
+            let i = ready[random.below(ready.len())];
+            for list in gpu.left[i].fills.iter().filter_map(|f| f.0.checked_sub(base + MARKS)) {
+                for &(w, v) in &waits_of[list] {
+                    // SAFETY: the test's own pool.
+                    let now = unsafe { std::ptr::read_volatile((base + 8 * w) as *const u64) };
+                    too_early.set(too_early.get() + usize::from(now < v));
+                }
+            }
+            gpu.run(t, i);
+            true
+        };
+        // How often the GPU gets its turn: from much slower than the title to faster.
+        let slow = 2 + random.below(12);
+        loop {
+            let left: Vec<usize> = (0..QUEUES).filter(|&q| !program[q].is_empty()).collect();
+            if !left.is_empty() && random.below(slow) != 0 {
+                t.value_events = SETTINGS[setting(&mut random)];
+                let q = left[random.below(left.len())];
+                match program[q].pop_front().expect("not empty") {
+                    Step::List(list, (w, value)) => {
+                        let mut l = writes(word(w), value);
+                        l.fill((va + MARKS + list) as u64, 1, 1);
+                        let waits = waits_of[list].iter().map(|&(w, v)| ge(word(w), v)).collect();
+                        t.submit_synced(q + 1, vec![(l, waits)]);
+                    }
+                    Step::Signal(value) => t.signal_queue(q + 1, 100 + q, 0, value),
+                    Step::Wait(other, value) => t.wait_queue(q + 1, 100 + other, 0, value),
+                }
+                gpu.take(&t);
+                played.far_ahead += t.lower.borrow().sent_ahead.len();
+                continue;
+            }
+            // Now and then the submit thread stands in a stop (too many command buffers in flight):
+            // no more comes from it until the GPU is through with what it has.
+            let ran = gpu_turn(&t, &mut gpu, &mut random);
+            if random.below(16) == 0 {
+                while gpu_turn(&t, &mut gpu, &mut random) {}
+                assert!(gpu.left.is_empty(), "seed {seed}: stuck in a stop");
+            }
+            t.pump();
+            if !ran && gpu.ready(&t).is_empty() {
+                assert!(gpu.left.is_empty(), "seed {seed}: the GPU is stuck");
+                if left.is_empty() {
+                    let stuck = !t.held.is_empty();
+                    // A list that ran too early may write its value before an older one of the
+                    // same word: the word goes back, and who waits for the newer waits for good.
+                    assert!(!stuck || too_early.get() > 0, "seed {seed}: held for good");
+                    assert!(stuck || backing.0[MARKS..MARKS + LISTS].iter().all(|&m| m == 1), "seed {seed}: a list is lost");
+                    return Played {
+                        too_early: too_early.get(),
+                        stuck: usize::from(stuck),
+                        gpu_waits: gpu.waits,
+                        ..played
+                    };
+                }
+            }
+        }
+    }
+
+    /// Random programs run to their end with an event a queue, and no list ever starts before what
+    /// it waited for was written, also when the setting changes on the way. With one event for all
+    /// both go wrong (#23).
+    #[test]
+    fn random_programs_keep_their_order_and_never_get_stuck() {
+        const PROGRAMS: u64 = 400;
+        let all = |setting: fn(&mut Random) -> usize| {
+            (0..PROGRAMS).map(|seed| play(seed, setting)).fold(Played::default(), |a, b| Played {
+                too_early: a.too_early + b.too_early,
+                stuck: a.stuck + b.stuck,
+                far_ahead: a.far_ahead + b.far_ahead,
+                gpu_waits: a.gpu_waits + b.gpu_waits,
+            })
+        };
+        let shared = all(|_| 0);
+        assert!(shared.too_early > 0 && shared.stuck > 0, "the test cannot see what one event for all queues does");
+        assert_eq!(shared.far_ahead, 0);
+        let own = all(|_| 1);
+        assert_eq!((own.too_early, own.far_ahead), (0, 0));
+        assert!(own.gpu_waits > 0);
+        let unlimited = all(|_| 2);
+        assert_eq!(unlimited.too_early, 0);
+        assert!(unlimited.far_ahead > 0, "no wait was far ahead of its writer");
+        assert_eq!(all(|r| 1 + r.below(2)).too_early, 0, "1 and 2 in turn");
+        all(|r| r.below(3)); // as in an A/B run: that the GPU never gets stuck
+        eprintln!(
+            "{PROGRAMS} programs, one event for all queues: {} lists too early at {} GPU waits, {} programs held for good; an event a queue: none at {}, without the limit none at {}",
+            shared.too_early, shared.gpu_waits, shared.stuck, own.gpu_waits, unlimited.gpu_waits
+        );
     }
 }

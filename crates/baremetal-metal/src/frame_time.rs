@@ -481,6 +481,13 @@ metrics! {
     GpuWaitsFenceReached => ("gpu_waits_fence_reached", Count),
     GpuWaitsFenceCbs => ("gpu_waits_fence_cbs", Count),
     GpuWaitRescues => ("gpu_wait_rescues", Count),
+    // Memory values lists write and wait for (`native/title.rs`, `BAREMETAL_VALUE_EVENTS`): writes
+    // whose event was at their number before the writer had run, writes signalled on their queue's
+    // own event, waits put on the GPU further ahead of the writer than the limit, and by how long.
+    ValueEventEarly => ("value_event_early", Count),
+    ValueEventsOwn => ("value_events_own", Count),
+    ValueWaitsAhead => ("value_waits_ahead", Count),
+    ValueAheadSaved => ("value_ahead_saved", Ms),
     CbsDone => ("cbs_done", Count),
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
@@ -555,6 +562,8 @@ impl Metric {
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken
+                    | Self::ValueEventEarly | Self::ValueEventsOwn
+                    | Self::ValueWaitsAhead | Self::ValueAheadSaved
             )
     }
 }
@@ -757,6 +766,17 @@ pub fn idle_enabled() -> bool {
     })
 }
 
+/// `BAREMETAL_TRACE_HOLD=2`: the idle trace also logs each command buffer's times.
+pub fn hold_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_HOLD.var().is_ok_and(|v| v.trim() == "2"))
+}
+
+/// The clock of a command buffer's GPU times.
+pub fn host_seconds() -> f64 {
+    objc2_quartz_core::CACurrentMediaTime()
+}
+
 /// Command buffers completed this frame: `[commit, GPU start, GPU end, kernel start]` in host seconds.
 static CBS: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
@@ -819,6 +839,14 @@ fn idle_split(cbs: &mut [[f64; 4]]) -> [f64; 5] {
 fn idle_report() -> String {
     let mut cbs = std::mem::take(&mut *CBS.lock().unwrap_or_else(|e| e.into_inner()));
     let [busy, starved, sched, lat, encode] = idle_split(&mut cbs);
+    if hold_trace() {
+        // Commit in seconds, then in us: from there to the GPU's start, that to its end, commit to kernel.
+        let us = |s: f64| (s * 1e6).round();
+        let of = |[c, start, end, kernel]: &[f64; 4]| {
+            format!(" {c:.6},{},{},{}", us(start - c), us(end - start), us(kernel - c))
+        };
+        tracing::info!("hold buffers:{}", cbs.iter().map(of).collect::<String>());
+    }
     let w: Vec<f64> = WAITS.iter().map(|w| w.swap(0, Relaxed) as f64 / 1e6).collect();
     let max = IN_FLIGHT_MAX.swap(IN_FLIGHT.load(Relaxed), Relaxed);
     format!(

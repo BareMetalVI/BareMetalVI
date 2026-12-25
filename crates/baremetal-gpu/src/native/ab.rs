@@ -31,10 +31,11 @@ pub(super) enum Switch {
     HitSkip,
     SubmitLead,
     TitleQos,
+    ValueEvents,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 19] = [
+    const ALL: [(Self, switches::Switch); 20] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -54,6 +55,7 @@ impl Switch {
         (Self::HitSkip, switches::HIT_SKIP),
         (Self::SubmitLead, switches::SUBMIT_LEAD),
         (Self::TitleQos, switches::TITLE_QOS),
+        (Self::ValueEvents, switches::VALUE_EVENTS),
     ];
 
     /// The switch whose full name is `name`.
@@ -151,6 +153,8 @@ impl Schedule {
                 Switch::DrawDistance | Switch::CrowdDensity | Switch::TrafficDensity => {
                     super::title_scales::holds_for(registered.name)
                 }
+                // 1 is the value of the launch.
+                Switch::ValueEvents => super::title::value_events_at_launch() != 0,
                 _ => true,
             };
             if !ready {
@@ -426,6 +430,7 @@ mod tests {
             "TRAFFIC_DENSITY=1;60s",
             "SUBMIT_LEAD=1;60s",
             "TITLE_QOS=1;60s",
+            "VALUE_EVENTS=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
