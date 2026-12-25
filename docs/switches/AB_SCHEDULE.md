@@ -35,6 +35,8 @@ vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SHADER_OPT_B` must be set at launch, to the bits of the second form: `1` is that form.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
+`BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the
+schedule is their launch value, and in a phase with `0` every structure is built in full.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
 

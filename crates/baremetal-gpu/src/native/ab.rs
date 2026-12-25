@@ -4,6 +4,7 @@ use super::textures::bake::list_split;
 use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
+use baremetal_metal::gfx::structures;
 use baremetal_platform::thread::{self, TitleQos};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -34,10 +35,12 @@ pub(super) enum Switch {
     ValueEvents,
     SlotViews,
     ShaderOptB,
+    MetalRtRefit,
+    MetalRtTopRefit,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 22] = [
+    const ALL: [(Self, switches::Switch); 24] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -60,6 +63,8 @@ impl Switch {
         (Self::ValueEvents, switches::VALUE_EVENTS),
         (Self::SlotViews, switches::SLOT_VIEWS),
         (Self::ShaderOptB, switches::SHADER_OPT_B),
+        (Self::MetalRtRefit, switches::METAL_RT_REFIT),
+        (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
     ];
 
     /// The switch whose full name is `name`.
@@ -161,6 +166,9 @@ impl Schedule {
                 Switch::ValueEvents => super::title::value_events_at_launch() != 0,
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
+                // 1 is the value of the launch, which the decode passes and the ray programs are made for.
+                Switch::MetalRtRefit => registered.on(),
+                Switch::MetalRtTopRefit => structures::top_refits() != 0,
                 _ => true,
             };
             if !ready {
@@ -301,6 +309,8 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
+        let held = |switch: Switch| switch.selected(overrides) == Some(false);
+        structures::hold_refits(held(Switch::MetalRtRefit), held(Switch::MetalRtTopRefit));
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
