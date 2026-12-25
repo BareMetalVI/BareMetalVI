@@ -33,6 +33,8 @@ vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
+`BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
+is what `submit` gives in a run without a window, but not in the app in front.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

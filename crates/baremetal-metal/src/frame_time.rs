@@ -196,6 +196,9 @@ metrics! {
     HoldListCopyRegion => ("hold_list_copy_region", Ms),
     SubmitQueueDepth => ("submit_queue_depth", Count),
     SubmitBusy => ("submit_busy", Ms),
+    // The kernel's priority of the thread that writes the line, the submit thread when there is
+    // one (`BAREMETAL_TITLE_QOS`).
+    SubmitPriority => ("submit_priority", Count),
     PaceFrame => ("pace_frame", Ms),
     PaceFrameWaits => ("pace_frame_waits", Count),
     PaceSubmit => ("pace_submit", Ms),
@@ -527,7 +530,7 @@ impl Metric {
                 self,
                 Self::LockHeld | Self::LockWait | Self::LockTakes | Self::LockMaxHold
                     | Self::HoldOther | Self::DrainDeferred | Self::DrainRetired
-                    | Self::SubmitBusy | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
+                    | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::SubmitLeadResets | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
@@ -948,6 +951,7 @@ pub fn report(phase: Option<Phase>) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
+    TOTAL.max(Metric::SubmitPriority, baremetal_platform::thread::current_priority() as u64);
     let snapshot = TOTAL.snapshot();
     crate::pass_timing::frame_ended(snapshot.values[Metric::Draws as usize]);
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));

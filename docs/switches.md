@@ -30,7 +30,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GAME_DIR` | string | unset | value | stable | Folder of the user's dump of the title |
 | `BAREMETAL_LOG` | string | default level | value | stable | Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
-| `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Interactive QoS: frame = main, present threads; all or 1 = also workers; submit = submit thread (#50, until 2026-12-16) |
+| `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Interactive QoS: frame = main, present threads; all or 1 = also workers; submit = submit thread; fixed = submit and encode threads at priority 45, without a window too (#50, until 2027-01-08) |
 | `BAREMETAL_TRACE_WAITS` | string | unset | value | diagnostic | File for every wait, wake-up and timed step of each thread, in 16 of every 64 frames (expires 2027-01-25) (needs `BAREMETAL_TRACE_FRAME_TIME`) |
 
 ## Command-line front end (`apps/baremetal`) (21)
@@ -476,6 +476,8 @@ vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
+`BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
+is what `submit` gives in a run without a window, but not in the app in front.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
 `DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are

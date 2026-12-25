@@ -290,6 +290,7 @@ fn title_qos_modes_parse_and_scope_promotion() {
     assert_eq!(TitleQos::from_env_value(Some("1")), TitleQos::All);
     assert_eq!(TitleQos::from_env_value(Some("submit")), TitleQos::Submit);
     assert_eq!(TitleQos::from_env_value(Some(" SUBMIT ")), TitleQos::Submit);
+    assert_eq!(TitleQos::from_env_value(Some("fixed")), TitleQos::Fixed);
 
     #[cfg(target_os = "macos")]
     {
@@ -332,7 +333,7 @@ fn title_qos_modes_parse_and_scope_promotion() {
 #[test]
 fn only_title_qos_submit_promotes_the_submit_thread() {
     use thread::TitleQos;
-    for mode in [TitleQos::Off, TitleQos::Frame, TitleQos::All, TitleQos::Submit] {
+    for mode in [TitleQos::Off, TitleQos::Frame, TitleQos::All, TitleQos::Submit, TitleQos::Fixed] {
         let promoted = std::thread::spawn(move || {
             let promoted = thread::apply_submit_thread_qos_for(mode);
             #[cfg(target_os = "macos")]
@@ -358,6 +359,25 @@ fn only_title_qos_submit_promotes_the_submit_thread() {
         .join();
         assert_ne!(class, thread::QOS_CLASS_USER_INTERACTIVE);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn title_qos_fixed_moves_a_thread_to_the_priority_the_kernel_reports_and_back() {
+    use thread::{TitleQos, keep_priority_for};
+    std::thread::spawn(|| {
+        for mode in [TitleQos::Off, TitleQos::Frame, TitleQos::All, TitleQos::Submit] {
+            assert_eq!(keep_priority_for(mode, true), None, "{mode:?}");
+        }
+        assert_eq!(keep_priority_for(TitleQos::Fixed, false), None, "nothing to take back");
+        let fixed = keep_priority_for(TitleQos::Fixed, true).unwrap();
+        assert!((42..=45).contains(&fixed), "45, or 42 at the highest niceness: {fixed}");
+        assert_eq!(keep_priority_for(TitleQos::Fixed, true), None, "once");
+        assert_eq!(keep_priority_for(TitleQos::Fixed, false), Some(31));
+        assert_eq!(keep_priority_for(TitleQos::Fixed, true), Some(fixed), "and again");
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]
