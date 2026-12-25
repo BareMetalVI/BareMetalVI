@@ -29,7 +29,7 @@ const WORKERS: usize = 2;
 const KEEP_MEMORY: u32 = 10;
 
 /// Bytes of the disk to leave free; `None` with the switch off.
-fn keep() -> Option<u64> {
+pub(super) fn keep() -> Option<u64> {
     let gib = baremetal_core::switches::COMPUTE_AHEAD.var().ok()?;
     let gib = gib.trim().parse::<u64>().ok().filter(|&gib| gib > 0)?;
     Some(gib << 30)

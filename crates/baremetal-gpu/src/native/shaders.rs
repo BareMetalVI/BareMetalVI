@@ -376,7 +376,8 @@ pub fn linked_pairs() -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
 /// was made (a refusal is cached too, and is `false`).
 #[cfg(target_os = "macos")]
 pub fn link(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
-    crate::pipeline::link_into_cache(mesh, pixel)
+    let (cached, linked) = crate::pipeline::link_cached(mesh, pixel, true);
+    (cached, linked.is_some())
 }
 
 /// The container in one of [`kept`]'s files; `None` if it is damaged.
@@ -734,6 +735,8 @@ pub struct ShaderStats {
     /// Mesh pipelines made of a program drawn in several passes to fit Metal's mesh output
     /// limit (`baremetal_shader::emit::MeshSplit`).
     pub mesh_split: u64,
+    /// While `solid_ahead` makes pipelines: not the title's own work.
+    pub(crate) quiet: bool,
 }
 
 impl ShaderStats {
@@ -1015,6 +1018,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = *h.finalize().as_bytes();
         if let Some(p) = self.libraries.render.get(&key) {
             self.shaders.cached += 1;
+            self.count_solid(graphics, true);
             return p.clone();
         }
         let put_off = self.shaders.put_off;
@@ -1025,14 +1029,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         if self.shaders.put_off == put_off {
             self.libraries.render.insert(key, made.clone());
+            self.count_solid(graphics, false);
         }
         made
+    }
+
+    /// Counts a pipeline that shades solid objects at the title's first draw with it: `ready`
+    /// (`solid_ahead`, or another of the title's objects had it), or made for that draw.
+    fn count_solid(&self, graphics: &Graphics, ready: bool) {
+        #[cfg(target_os = "macos")]
+        if !self.shaders.quiet && graphics.solid_shading() {
+            use baremetal_metal::frame_time::{Metric, count};
+            count(if ready { Metric::SolidAhead } else { Metric::SolidLate }, 1);
+        }
     }
 
     /// A pipeline Metal is still compiling: no pipeline this time, and the caller caches nothing.
     fn put_off(&mut self) -> Pipe<B> {
         self.shaders.put_off += 1;
-        if self.shaders.put_off.is_power_of_two() {
+        if self.shaders.put_off.is_power_of_two() && !self.shaders.quiet {
             tracing::info!(put_off = self.shaders.put_off, "pipelines put off for their compiles so far");
         }
         Pipe::Refused(why::PUT_OFF_COMPILE)
@@ -1176,7 +1191,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let screen = !mesh && !rect_strip && g.inputs().is_empty() && attributes.is_empty()
                 && desc.depth_test.is_none() && desc.stencil.is_none()
                 && matches!(g.topology_type, UNDEFINED | TRIANGLE);
-            crate::prewarm::graphics_compile_wait(screen, wait)
+            crate::prewarm::graphics_compile_wait(screen || g.solid_shading(), wait)
         };
         match self.host.backend.create_render_pipeline_within(&desc, wait) {
             #[cfg(target_os = "macos")]

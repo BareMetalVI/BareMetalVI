@@ -226,8 +226,11 @@ metrics! {
     SyncProbe => ("sync_probe", Ms),
     PipeOfflock => ("pipe_offlock", Ms),
     PipeOfflocks => ("pipe_offlocks", Count),
-    // Compute pipelines compiled in the background before a dispatch asked for them.
+    // Compute pipelines made ahead that the title's dispatches took.
     ComputeAhead => ("compute_ahead", Count),
+    // Pipelines that shade solid objects, at the title's first draw with them: there, or made for it.
+    SolidAhead => ("solid_ahead", Count),
+    SolidLate => ("solid_late", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -649,7 +652,7 @@ impl Metric {
                     | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
-                    | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead
+                    | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
