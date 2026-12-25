@@ -22,6 +22,7 @@ pub(super) enum Switch {
     ArgPlan,
     BarrierAfter,
     FastOrder,
+    FoldClears,
     DrawDistance,
     CrowdDensity,
     TrafficDensity,
@@ -60,7 +61,7 @@ pub(super) enum Switch {
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 44] = [
+    const ALL: [(Self, switches::Switch); 45] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -70,6 +71,7 @@ impl Switch {
         (Self::ArgPlan, switches::ARG_PLAN),
         (Self::BarrierAfter, switches::COMPUTE_BARRIER_AFTER),
         (Self::FastOrder, switches::FAST_ORDER),
+        (Self::FoldClears, switches::RENDER_FOLD_CLEARS),
         (Self::DrawDistance, switches::DRAW_DISTANCE),
         (Self::CrowdDensity, switches::CROWD_DENSITY),
         (Self::TrafficDensity, switches::TRAFFIC_DENSITY),
@@ -507,10 +509,10 @@ mod tests {
             Some(true)
         );
         assert_eq!(Switch::EncodeThread.selected(schedule.overrides(b)), None);
-        let last = Schedule::parse("COMPUTE_BARRIER_AFTER=1;60s").unwrap();
+        let last = Schedule::parse("RENDER_FOLD_CLEARS=1;60s").unwrap();
         for (phase, on) in [(a, true), (b, false)] {
-            assert_eq!(Switch::BarrierAfter.selected(last.overrides(phase)), Some(on));
-            assert_eq!(Switch::ArgPlan.selected(last.overrides(phase)), None);
+            assert_eq!(Switch::FoldClears.selected(last.overrides(phase)), Some(on));
+            assert_eq!(Switch::BarrierAfter.selected(last.overrides(phase)), None);
         }
         for phase in [a, b, a2, b2] {
             for launch in [false, true] {

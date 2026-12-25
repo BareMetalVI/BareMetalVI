@@ -193,6 +193,12 @@ impl ResourceBackend for Capture {
     fn create_texture(&self, desc: &TextureDesc) -> Result<TextureDesc, String> {
         Ok(*desc)
     }
+    fn texture_id(&self, t: &TextureDesc) -> Option<usize> {
+        Some(std::ptr::from_ref(t) as usize)
+    }
+    fn clearable_attachment(&self, target: &TextureDesc, attachments: &[&TextureDesc]) -> Option<usize> {
+        attachments.iter().position(|t| std::ptr::eq(*t, target))
+    }
     fn create_texture_view(&self, tex: &TextureDesc, view: &ViewDesc) -> Result<TextureDesc, String> {
         self.views.borrow_mut().push(*view);
         Ok(TextureDesc {
@@ -444,4 +450,46 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
         host.execute(&(), &[&list], &[], &[]).unwrap();
         assert_eq!(*host.backend.render_barriers.borrow(), vec![told]);
     }
+}
+
+/// A clear that the next pass does has no pass to tell its barrier: what comes next tells it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_barrier_in_front_of_a_folded_clear_is_told_by_what_comes_next() {
+    use super::command_verify::PrepMode;
+    use super::host::fold_clears::FORCED;
+    use super::list::{Binding, ComputePso, StageHeapAccess};
+    use BarrierBefore::{None as NoBarrier, Plain, TitleBuffers};
+    // Programs that read no texture.
+    let heap_access = StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() };
+    let binding = || Binding { heap_access: heap_access.clone(), ..Binding::default() };
+    let [first, second] = [0; 2].map(|_| Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1)));
+    let pso = Rc::new(ComputePso { pso: (), threads: [64, 1, 1], binding: Some(binding()) });
+    let told = |mode, compute: bool| {
+        let host = NativeHost::new(Capture::default());
+        let mut list = NativeList::default();
+        list.barrier_of(TitleBuffers);
+        list.clear_render_target(&first, [0.0; 4]);
+        list.clear_render_target(&second, [0.0; 4]);
+        list.barrier_of(Plain);
+        if compute {
+            list.set_compute_pipeline(&pso);
+            list.dispatch(1, 1, 1).unwrap();
+        }
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(binding())));
+        list.set_render_targets(&[first.clone(), second.clone()], None);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        FORCED.set(Some(mode));
+        host.execute(&(), &[&list], &[], &[]).unwrap();
+        FORCED.set(None);
+        (host.backend.compute_barriers.take(), host.backend.render_barriers.take())
+    };
+    let both = Plain.and(TitleBuffers);
+    assert!(both.makes_arguments());
+    for mode in [PrepMode::Off, PrepMode::Verify] {
+        assert_eq!(told(mode, false), (vec![], vec![TitleBuffers, NoBarrier, Plain]));
+    }
+    assert_eq!(told(PrepMode::On, false), (vec![], vec![both]));
+    assert_eq!(told(PrepMode::On, true), (vec![vec![both]], vec![NoBarrier]));
 }

@@ -1240,6 +1240,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     ps: ps_binding.map(Rc::new),
                     rect_strip,
                     split_mesh: !more.is_empty(),
+                    writes: super::host::fold_clears::writes(&desc, &targets),
                     ..vs_binding
                 })))
             }

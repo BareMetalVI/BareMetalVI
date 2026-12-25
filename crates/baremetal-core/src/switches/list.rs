@@ -418,6 +418,8 @@ super::switches! {
         "0: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs under the title and list locks again (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
+    RENDER_FOLD_CLEARS: Enum = "0", Gpu, Experimental, Value,
+        "1: a clear is done by the pass that draws next; verify writes a wrong value first (#526, expires 14 days after merge)";
     RESOURCE_REGISTRY: Enum = "1", Gpu, Experimental, Value,
         "1 checks live resources in a sharded registry instead of safe_read; verify compares (#1, expires 2026-12-17)";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,

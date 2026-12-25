@@ -510,6 +510,10 @@ metrics! {
     PassesRender => ("passes_render", Count),
     PassesBlit => ("passes_blit", Count),
     PassesClear => ("passes_clear", Count),
+    // Clears that the pass drawing next did as it loaded its target, and the compute encoders
+    // that check indirect records ahead of a render pass (#526).
+    ClearsFolded => ("clears_folded", Count),
+    GateEncoders => ("gate_encoders", Count),
     Dispatches => ("dispatches", Count),
     // `BAREMETAL_HIT_SKIP`: hit-shading dispatches left out; `verify`: records checked on the GPU,
     // and those that asked for groups.
@@ -766,7 +770,8 @@ impl Metric {
 
     /// Measured by the light level: what is timed at most once per lock hold, submission, list,
     /// command buffer or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
-    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`]. [`Self::step`] has the rest.
+    /// counts, those of passes too. `cpu_union` needs every metric of [`Self::samples_cpu`]. [`Self::step`] has
+    /// the rest.
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -837,6 +842,8 @@ impl Metric {
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
                     | Self::RefreshesLeft | Self::FenceOfflockHits
                     | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
+                    | Self::PassesCompute | Self::PassesRender | Self::PassesBlit | Self::PassesClear
+                    | Self::ClearsFolded | Self::GateEncoders
             )
     }
 
@@ -1049,6 +1056,10 @@ impl Timer {
         let steps = if on && metric.step() { STEPS.load(Relaxed) } else { 0 };
         let started = on.then(Instant::now);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
+        // The light level counts passes and does not time them.
+        if let Some(count) = count.filter(|&count| !on && wants(level, count)) {
+            TOTAL.add(count, 1);
+        }
         Self { started, metric, count, steps, _cpu: cpu, _used: used }
     }
 
@@ -1546,9 +1557,9 @@ mod tests {
         let kept = [
             LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws,
             SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
-            BakeHeldChangedBufs, PipeOfflock, PipeOfflocks,
+            BakeHeldChangedBufs, PipeOfflock, PipeOfflocks, PassesRender, ClearsFolded,
         ];
-        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
+        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, EncRender, ListLocal];
         for metric in kept {
             assert!(wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);
         }

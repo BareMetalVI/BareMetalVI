@@ -3112,6 +3112,25 @@ impl ResourceBackend for Metal {
         view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
     }
 
+    fn texture_id(&self, t: &Texture) -> Option<usize> {
+        (t.root_ptr != 0).then_some(t.root_ptr)
+    }
+
+    fn entry_texture_id(&self, heap: &Heap, index: usize) -> Option<usize> {
+        match &heap.dense {
+            Some(dense) => dense.borrow().get(index).map(|(id, ..)| id),
+            None => heap.refs.borrow().get(&index).map(|r| Retained::as_ptr(&r.0).cast::<()>() as usize),
+        }
+    }
+
+    fn clearable_attachment(&self, target: &Texture, attachments: &[&Texture]) -> Option<usize> {
+        let shape = |t: &Texture| (t.meta.width, t.meta.height, t.meta.sample_count, t.target_layers);
+        attachments
+            .iter()
+            .position(|t| std::ptr::eq(&*t.tex, &*target.tex))
+            .filter(|_| attachments.iter().all(|t| shape(t) == shape(target)))
+    }
+
     fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
         let mut view = self.create_texture_view(t, v)?;
         if view.meta.ty != MTLTextureType::Type2DArray || view.meta.slices != v.slices.1 {
