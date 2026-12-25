@@ -227,10 +227,15 @@ impl RayCount {
     }
 }
 
-/// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units.
+/// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units; and whether
+/// top levels keep their instances' seats (`BAREMETAL_METAL_RT_TOP_REFIT`).
 fn ray_bounds() -> baremetal_shader::emit::queries::Bounds {
     let reach = baremetal_core::switches::RAY_QUERY_REACH.var().ok().and_then(|v| v.trim().parse::<f32>().ok());
-    baremetal_shader::emit::queries::Bounds { reach: reach.filter(|r| *r > 0.0).map(f32::to_bits), ..Default::default() }
+    baremetal_shader::emit::queries::Bounds {
+        reach: reach.filter(|r| *r > 0.0).map(f32::to_bits),
+        seated: baremetal_metal::gfx::structures::top_refits() > 0,
+        ..Default::default()
+    }
 }
 
 /// `BAREMETAL_BVH_BRANCH`: how the ray node tests are written (`Options::bvh_branch`); 0 while the
@@ -473,6 +478,10 @@ pub(super) fn second_bits() -> u32 {
     *BITS.get_or_init(|| baremetal_core::switches::SHADER_OPT_B.value().trim().parse().unwrap_or(0))
 }
 
+/// The one of [`second_bits`] that is the host's and not the translator's: the second form goes
+/// without the bounds checks `BAREMETAL_TYPED_WRITES_UNCHECKED` leaves out.
+pub(super) const SECOND_UNCHECKED: u32 = 1 << 31;
+
 /// What a second form's name ends in, for the pass timing to tell it from the first.
 pub(super) const SECOND: &str = " second";
 
@@ -480,19 +489,43 @@ pub(super) const SECOND: &str = " second";
 /// [`second_bits`] besides the bits of `first`. `None` where they change nothing, and where they
 /// change what the program binds, which stays the first form's ([`binds_alike`]).
 pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(String, HostShader)> {
-    let shader_opt = second_bits();
-    if shader_opt == 0 {
+    let bits = second_bits();
+    if bits == 0 {
         return None;
     }
-    let second = translate_cached(container, Options { shader_opt, ..options() });
+    let named = format!("{name}{SECOND}");
+    let checked = |name| compute_binding(name, first, bits).needs_bounds_check();
+    let second = translate_cached(container, Options { shader_opt: bits & !SECOND_UNCHECKED, ..options() });
     let why = match second {
-        Ok(second) if second.dxil == first.dxil => return None,
-        Ok(second) if binds_alike(first, &second) => return Some((format!("{name}{SECOND}"), second)),
+        Ok(second) if second.dxil == first.dxil && (bits & SECOND_UNCHECKED == 0 || checked(name) == checked(&named)) => return None,
+        Ok(second) if binds_alike(first, &second) => return Some((named, second)),
         Ok(_) => "it binds other arguments".into(),
         Err(e) => e,
     };
     tracing::warn!("{name} has no second form: {why}");
     None
+}
+
+/// A compute program's second form, and what `BAREMETAL_SHADER_OPT_B_PICK` knows it by.
+pub(super) struct SecondForm<B: GraphicsBackend> {
+    pub(super) pso: Rc<ComputePso<B>>,
+    /// The first 8 digits of the program's hash.
+    pub(super) program: u32,
+    /// Its place among all programs with a second form, sorted by `program`.
+    pub(super) place: usize,
+}
+
+/// The programs with a second form by their place, for the log. `None` where nothing picks among them.
+pub fn second_forms_by_place() -> Option<String> {
+    if !baremetal_core::switches::SHADER_OPT_B_PICK.is_set() {
+        return None;
+    }
+    super::glue::with_title(|t| {
+        let forms = t.host.second_forms.borrow();
+        let mut places: Vec<_> = forms.values().map(|s| (s.place, s.program)).collect();
+        places.sort_unstable();
+        places.iter().map(|(place, program)| format!("{place}:{program:08x}")).collect::<Vec<_>>().join(" ")
+    })
 }
 
 /// Whether a dispatch set up for `first` can run `second`: only their code differs.
@@ -702,8 +735,9 @@ impl ShaderStats {
 /// data, root views, `memory`, `view_addresses`, `view_marks`, static samplers, table entries and
 /// `heap`; the other fields (`samplers`, `memory_writes`, `heap_writes`, `splits`) are hashed too,
 /// so the key covers the whole translation. Every field is named, so a new one must be placed
-/// here. The pipeline's name is left out: it is for diagnostics.
-fn compute_key(shader: &HostShader) -> [u8; 32] {
+/// here. The pipeline's `name` is for diagnostics; only whether it is a [`SECOND`] form counts,
+/// which may differ from the first by its bounds checks alone.
+fn compute_key(name: &str, shader: &HostShader) -> [u8; 32] {
     let HostShader {
         stage,
         dxil,
@@ -725,8 +759,15 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
     } = shader;
     let mut h = blake3::Hasher::new();
     h.update(dxil);
-    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?} {}", name.ends_with(SECOND)).as_bytes());
     *h.finalize().as_bytes()
+}
+
+/// What the host binds compute program `name` by; `bits` are the [`second_bits`].
+pub(super) fn compute_binding(name: &str, shader: &HostShader, bits: u32) -> Binding {
+    let mut binding = Binding { name: name.into(), ..Binding::of(shader) };
+    binding.typed_unchecked |= name.ends_with(SECOND) && bits & SECOND_UNCHECKED != 0;
+    binding
 }
 
 /// The pipelines made, by the content of their DXIL (and, for compute, their binding; for
@@ -755,7 +796,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused(why::UNSUPPORTED);
         }
-        let key = compute_key(shader);
+        let key = compute_key(name, shader);
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
             if let Pipe::Compute(c) = p {
@@ -782,7 +823,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
-        let binding = Binding { name: name.into(), ..Binding::of(shader) };
+        let binding = compute_binding(name, shader, second_bits());
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
             #[cfg(target_os = "macos")]
@@ -817,11 +858,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let left = shaders
             .into_iter()
             .filter(|(name, shader)| {
-                let key = compute_key(shader);
+                let key = compute_key(name, shader);
                 let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
                 };
-                let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
+                let binding = compute_binding(name, shader, second_bits());
                 match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
                     Ok(None) => true,
                     Ok(Some(pso)) => {
@@ -848,11 +889,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// right after the first; both are in the library.
     pub fn pair_second_forms(&self, made: &[(String, HostShader)]) {
         for pair in made.windows(2).filter(|pair| pair[1].0.ends_with(SECOND)) {
-            let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].1)));
+            let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].0, &pair[i].1)));
             if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(second))) = (first, second) {
                 self.host.backend.share_pipeline(&second.pso, &pair[1].0);
-                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second.clone());
+                let hash = pair[0].0.trim_start_matches("compute ").get(..8);
+                let program = hash.and_then(|hash| u32::from_str_radix(hash, 16).ok()).unwrap_or(0);
+                let second = SecondForm { pso: second.clone(), program, place: 0 };
+                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second);
             }
+        }
+        let mut forms = self.host.second_forms.borrow_mut();
+        let mut forms: Vec<_> = forms.values_mut().collect();
+        forms.sort_unstable_by_key(|second| second.program);
+        for (place, second) in forms.into_iter().enumerate() {
+            second.place = place;
         }
     }
 

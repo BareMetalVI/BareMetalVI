@@ -43,6 +43,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "held_first.rs"]
 pub(in crate::native) mod held_first;
 #[cfg(target_os = "macos")]
+#[path = "held_late.rs"]
+pub(in crate::native) mod held_late;
+#[cfg(target_os = "macos")]
 #[path = "named_offlock.rs"]
 pub(in crate::native) mod named_offlock;
 #[cfg(target_os = "macos")]
@@ -2828,10 +2831,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 continue;
                                             }
                                             if is_direct_guest(&rec) {
+                                                // SAFETY: `readable` covers the 32-byte slot.
+                                                let slot = unsafe { load_slot(handle, true) };
                                                 if let Some(read) = &mut read {
-                                                    read.unfinished += u64::from(guest_buffer_readable(&rec[4..12]));
+                                                    read.slot(e, &slot);
                                                 }
-                                                if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(true)) {
+                                                if let Some((addr, size, is_cbv)) = direct_slot_buf(&slot) {
                                                     if is_cbv {
                                                         cached_push(e - at, CachedViewBuf::Constant(addr, size));
                                                     } else if (size as usize) <= SBUF_BYTES {
@@ -3723,7 +3728,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             scanned += 1;
             if let Some(old) = cache.get(&key).filter(|e| e.2.deps.first.is_some()).map(|e| e.2.clone()) {
-                ft::count(Metric::BakeHeldUnfinished, old.unfinished());
                 // Lists that share a scan are scanned again together and share that one.
                 let lists = held_first::sharing(waiting, &cache, &old);
                 let mut new = self.scan_together(&mut sub, &lists);
@@ -4426,7 +4430,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let dense = self.ensure_dense.entry(heap.start).or_default();
             dense.ensure_count(heap.count);
             let resource_versions = self.host.resource_versions_borrow();
-            let (mut non_vvie, mut neg_hits) = (0u64, 0u64);
+            let (mut non_vvie, mut neg_hits, mut refreshed) = (0u64, 0u64, 0u64);
             for &index in indices {
                 if index >= heap.count {
                     continue;
@@ -4478,6 +4482,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         {
                             true
                         } else {
+                            refreshed += u64::from(*rv_epoch == rv_epoch_now);
                             let ok = images_cur.get(index) == Some(key)
                                 && (*rv_epoch == rv_epoch_now
                                     || resource_versions.get(key).copied().unwrap_or(0) == *version)
@@ -4516,6 +4521,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             ft::count(Metric::EnsureFastNonVvie, non_vvie);
             ft::count(Metric::EnsureFastNegHits, neg_hits);
+            // No texture has changed since, only some entry of the heap: what a version for every few entries could save.
+            ft::count(Metric::EnsureFastRefreshed, refreshed);
             ft::count(Metric::EnsureFastHits, non_vvie + neg_hits + found.memo_hits as u64);
         }
 

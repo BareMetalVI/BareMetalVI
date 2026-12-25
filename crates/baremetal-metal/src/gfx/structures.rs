@@ -6,10 +6,10 @@
 //! [`Metal::encode_structures`] encodes what it made. A top level is given to a shader as the Metal
 //! Shader Converter's header ([`Metal::structure_header`]).
 //!
-//! Every build is a full one, the title's updates too: a Metal refit keeps the first build's
-//! hierarchy, and once triangles have moved a ray may visit most of them. On an M5 Pro the rays of
-//! `tests::what_builds_cost` took 340 times as long after a refit of moved triangles as after a
-//! build, and WinMac's pull request 274 reports GPU hangs with refits that full builds did not have.
+//! Every build is a full one, the title's updates too, unless `BAREMETAL_METAL_RT_REFIT` is on
+//! (`structures_refit.rs`): a Metal refit keeps the first build's hierarchy, which rays pay for once
+//! triangles have moved apart, and WinMac's pull request 274 reports GPU hangs with refits that full
+//! builds did not have.
 //!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs and
 //! tools/macos/metal-bridge.sh.
@@ -18,10 +18,17 @@
 mod census;
 #[path = "structures_kernels.rs"]
 mod kernels;
+#[path = "structures_refit.rs"]
+mod refit;
+#[path = "structures_seats.rs"]
+mod seats;
+pub use refit::{hold_refits, top_refits};
+use seats::{Seated, Seats};
 
 use super::*;
 use baremetal_backend::structures::{
-    ALLOW_UPDATE, Geometry, Job, Level, PREFER_FAST_BUILD, QUANTISED_HEADER, Refusal, StructureOp,
+    ALLOW_UPDATE, Geometry, Job, Level, PERFORM_UPDATE, PREFER_FAST_BUILD, QUANTISED_HEADER,
+    Refusal, StructureOp,
 };
 use baremetal_shader::emit::queries::{
     NO_PLACE, NO_PLACES, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACES_AT, Place,
@@ -30,7 +37,7 @@ use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 type State = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -199,14 +206,19 @@ struct Built {
     places: Vec<Place>,
     /// The call that last built or named it.
     used: Cell<u64>,
-    /// Its call's [`Prepared::lost`].
+    /// Its call's [`Prepared::lost`], and that of the full build a refit stands on.
     lost: Arc<AtomicBool>,
+    base: Arc<AtomicBool>,
+    /// A bottom level's, while refits are asked about.
+    tree: RefCell<Option<refit::Tree>>,
+    /// A top level's that can be refitted, with its job's flags.
+    seats: RefCell<Option<(u32, Seats)>>,
 }
 
 impl Built {
     /// Whether the GPU may read it: a trace through a structure that was never built can hang it.
     fn whole(&self) -> bool {
-        !self.lost.load(Relaxed)
+        !self.lost.load(Relaxed) && !self.base.load(Relaxed)
     }
 }
 
@@ -223,6 +235,9 @@ enum Left {
 struct Counts {
     bottoms: u64,
     tops: u64,
+    top_refits: u64,
+    /// Top levels with more instances than [`seats::packed`] can number.
+    past_index: u64,
     in_place: u64,
     copies: u64,
     copies_of_none: u64,
@@ -236,6 +251,18 @@ struct Counts {
     /// Structure views bound: to a top level, to the empty one.
     bound: u64,
     bound_empty: u64,
+}
+
+/// Command buffers numbered below this may trace rays.
+static RAYS_BELOW: AtomicU64 = AtomicU64::new(0);
+
+/// From the completion handlers: command buffer `serial` has ended.
+pub(super) fn ended(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if serial < RAYS_BELOW.load(Relaxed) {
+        let nanos = ((done.GPUEndTime() - done.GPUStartTime()) * 1e9) as u64;
+        frame_time::maximum(Metric::RtCbMax, nanos);
+        refit::ended(nanos, crate::encode_parallel::cb_failed(done));
+    }
 }
 
 pub(crate) struct Structures {
@@ -263,6 +290,18 @@ pub(crate) struct Structures {
     counts: Counts,
     said: std::time::Instant,
     census: Option<census::Census>,
+    /// The submission being put together traces rays.
+    rays: bool,
+    refit: bool,
+    bunch: bool,
+    /// Frames so far, and the top levels built in this one: the next begins as one is built again,
+    /// or after 32.
+    frame: u32,
+    seen: Vec<u64>,
+    /// [`Metal::with_top_refits`].
+    tops: u32,
+    /// With refits on, or the census, which counts what they would do.
+    reports: Option<(Arc<refit::Spare>, refit::Counts)>,
 }
 
 struct Decode {
@@ -278,6 +317,7 @@ struct Build {
     object: Rc<Object>,
     descriptor: Retained<MTLAccelerationStructureDescriptor>,
     scratch_at: usize,
+    refit: bool,
 }
 
 /// The GPU work of one call.
@@ -291,13 +331,19 @@ struct Prepared {
     /// Set once these builds are known not to have run: dropped before they were encoded, or in a
     /// command buffer the GPU failed.
     lost: Arc<AtomicBool>,
+    /// [`Seats::built`] of the top levels built in full.
+    built: Vec<Arc<AtomicBool>>,
     encoded: Cell<bool>,
+    /// The buffer its decodes report to, and where it goes once they have run.
+    told: Option<(RawBuffer, Arc<refit::Spare>)>,
+    report: refit::Report,
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
         if !self.encoded.get() {
             self.lost.store(true, Relaxed);
+            let _ = self.report.set(Box::default());
         }
     }
 }
@@ -349,6 +395,11 @@ fn write<T: Copy>(buffer: &RawBuffer, at: usize, value: T) {
 
 fn in_bounds(transform: &[f32; 12]) -> bool {
     transform.iter().all(|v| v.is_finite() && v.abs() <= FAR)
+}
+
+/// The transform of an instance the title describes.
+fn transform(d: &[u32; 16]) -> [f32; 12] {
+    std::array::from_fn(|k| f32::from_bits(d[k]))
 }
 
 /// The linear part of a 3x4 transform.
@@ -430,12 +481,17 @@ fn write_header(side: &RawBuffer, top: &Object, instances: usize) {
     write(side, COUNT_AT, instances as u32);
 }
 
-fn kernels(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Vec<State>, String> {
+fn kernels(dev: &ProtocolObject<dyn MTLDevice>, report: bool) -> Result<Vec<State>, String> {
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
     options.setFastMathEnabled(false);
+    let source = if report {
+        format!("#define REPORT 1\n{}", kernels::SOURCE)
+    } else {
+        kernels::SOURCE.into()
+    };
     let library = dev
-        .newLibraryWithSource_options_error(&NSString::from_str(kernels::SOURCE), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
         .map_err(|e| e.localizedDescription().to_string())?;
     KERNELS
         .iter()
@@ -547,13 +603,18 @@ impl Structures {
             places: Vec::new(),
             used: Cell::new(0),
             lost: Arc::default(),
+            base: Arc::default(),
+            tree: RefCell::default(),
+            seats: RefCell::default(),
         });
+        let (census, refit) = (census::Census::new(), refit::on());
+        let reports = (refit || census.is_some()).then(Default::default);
         Ok(Structures {
             map: FastMap::default(),
             stand_in,
             zeros,
             empty,
-            kernels: kernels(dev)?,
+            kernels: kernels(dev, reports.is_some())?,
             set,
             changed: false,
             queues: Vec::new(),
@@ -567,7 +628,14 @@ impl Structures {
             calls: 0,
             counts: Counts::default(),
             said: std::time::Instant::now(),
-            census: census::Census::new(),
+            census,
+            rays: false,
+            refit,
+            bunch: refit::bunch(),
+            frame: 0,
+            seen: Vec::new(),
+            tops: metal.top_refits,
+            reports,
         })
     }
 
@@ -609,6 +677,23 @@ impl Structures {
         self.leaving.extend(old.map(Left::Built));
     }
 
+    /// The whole structure at `dest`, if it is that address's alone: what a refit starts from.
+    fn standing(&self, dest: u64) -> Option<&Rc<Built>> {
+        let built = self.map.get(&dest);
+        built.filter(|b| Rc::strong_count(b) == 1 && b.whole())
+    }
+
+    /// Whether nothing is built for `job` while [`refit::holds`]. The top level at its address goes,
+    /// so that no ray, then or right after, meets one older than the title's instances.
+    fn leaves_out(&mut self, job: &Job) -> bool {
+        if let Level::Top(_) = job.level {
+            self.put(job.dest, None);
+            return true;
+        }
+        let stands = self.map.get(&job.dest).filter(|b| b.whole());
+        job.flags & PERFORM_UPDATE != 0 && stands.inspect(|b| b.used.set(self.calls)).is_some()
+    }
+
     /// Builds the structure at `dest`: into the object that stands there if it is large
     /// enough and no copy shares it, as the title builds over its own memory.
     #[allow(clippy::too_many_arguments)]
@@ -620,6 +705,7 @@ impl Structures {
         dest: u64,
         top: bool,
         descriptor: Retained<MTLAccelerationStructureDescriptor>,
+        refit: bool,
     ) -> Result<Rc<Object>, Refusal> {
         let sizes = dev.accelerationStructureSizesWithDescriptor(&descriptor);
         let need = sizes.accelerationStructureSize as u64;
@@ -636,6 +722,16 @@ impl Structures {
             })
             .map(|b| b.object.clone())
             .filter(|o| (need..=2 * need).contains(&o.bytes));
+        // Nothing large enough stands: what would be a refit builds a new one.
+        let refit = refit && standing.is_some();
+        let metric = if top {
+            Metric::RtTopRefits
+        } else {
+            Metric::RtRefits
+        };
+        frame_time::count(metric, u64::from(refit));
+        self.counts.top_refits += u64::from(top && refit);
+        refit::BEGUN.fetch_or(refit, Relaxed);
         let object = match standing {
             Some(object) => {
                 self.counts.in_place += 1;
@@ -657,7 +753,12 @@ impl Structures {
                 })
             }
         };
-        let scratch = sizes.buildScratchBufferSize.next_multiple_of(256);
+        let scratch = if refit {
+            sizes.refitScratchBufferSize
+        } else {
+            sizes.buildScratchBufferSize
+        }
+        .next_multiple_of(256);
         // One encoder's builds run in any order: a top level waits for the bottom levels, a
         // second build of an address for the first, and scratch is not shared.
         if prepared.stages.is_empty()
@@ -677,6 +778,7 @@ impl Structures {
             object: object.clone(),
             descriptor,
             scratch_at: stage.scratch,
+            refit,
         });
         stage.dests.push(dest);
         stage.scratch += scratch;
@@ -725,6 +827,7 @@ impl Structures {
                           align: usize,
                           count: u32,
                           arg: u32,
+                          most: u32,
                           bytes: usize| {
             if !from.is_multiple_of(align) {
                 return Err(Refusal::Alignment);
@@ -739,7 +842,7 @@ impl Structures {
                 source,
                 at,
                 out: to,
-                args: [count, arg, bias as u32, limit, g.vertices],
+                args: [count, arg, bias as u32, limit, most],
             });
             *out += bytes;
             Ok(to)
@@ -762,6 +865,7 @@ impl Structures {
                     4,
                     g.vertices,
                     g.stride as u32,
+                    0x7FC0_0000, // NaN
                     position_bytes,
                 )?,
                 float3,
@@ -793,6 +897,7 @@ impl Structures {
                 align,
                 triangles as u32,
                 u32::from(g.swap),
+                g.vertices,
                 index_bytes,
             )?;
             d.setIndexBuffer(prepared.decoded.as_deref());
@@ -820,23 +925,25 @@ impl Structures {
     }
 
     /// The side buffer of a top level of `instances`, all but its header, and the bottom levels
-    /// it names.
+    /// it names. With `BAREMETAL_METAL_RT_TOP_REFIT` also their seats, and whether the level that
+    /// `stood` there can be refitted for them.
     fn instances(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         instances: &[[u32; 16]],
-    ) -> Result<(RawBuffer, Vec<Rc<Object>>), Refusal> {
-        let count = instances.len();
-        let records = records_at(count);
+        stood: Option<Seats>,
+    ) -> Result<(RawBuffer, Vec<Rc<Object>>, Option<(Seats, bool)>), Refusal> {
         let stand_in = self.stand_in.id();
-        // The bottom levels with where in `places` their geometries start, and each instance's.
+        let names = |d: &[u32; 16]| u64::from(d[14]) | u64::from(d[15]) << 32;
+        // The bottom levels with where in `places` their geometries start; each instance's, and
+        // whether a ray can meet it.
         let mut bottoms: Vec<(u64, Rc<Object>, u32)> = Vec::new();
         let mut places: Vec<Place> = Vec::new();
         let mut named: FastMap<u64, Option<usize>> = FastMap::default();
-        let of: Vec<Option<usize>> = instances
+        let of: Vec<(Option<usize>, bool)> = instances
             .iter()
             .map(|d| {
-                let at = u64::from(d[14]) | u64::from(d[15]) << 32;
+                let at = names(d);
                 let bottom = *named.entry(at).or_insert_with(|| {
                     let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
                     built.used.set(self.calls);
@@ -846,9 +953,34 @@ impl Structures {
                     Some(bottoms.len() - 1)
                 });
                 self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
-                bottom
+                let transform = transform(d);
+                let good = in_bounds(&transform) && invertible(&transform);
+                self.counts.bad_transforms += u64::from(!good);
+                let meant = bottom.is_some() && d[12] >> 24 != 0;
+                if let (false, Some(census)) = (good, &mut self.census) {
+                    census.left_out(&transform, meant);
+                }
+                (bottom, meant && good)
             })
             .collect();
+        let may = self.tops > 0 && refit::may(true);
+        frame_time::count(Metric::RtTopFullOff, u64::from(self.tops > 0 && !may));
+        self.counts.past_index += u64::from(self.tops > 0 && instances.len() > 1 << 16);
+        let seated = may.then(|| {
+            let seat = |(d, &(_, met)): (&[u32; 16], &(_, bool))| Seated {
+                bottom: names(d),
+                at: [3, 7, 11].map(|k| f32::from_bits(d[k])),
+                seat: if met { 0 } else { seats::NONE },
+            };
+            let list = instances.iter().zip(&of).map(seat).collect();
+            let (seats, why) = Seats::next(stood, list, self.tops);
+            why.inspect(|why| frame_time::count(why.metric(), 1));
+            (seats, why.is_none())
+        });
+        let count = seated
+            .as_ref()
+            .map_or(instances.len(), |(s, _)| s.now.len());
+        let records = records_at(count);
         let places_at =
             (records + count * size_of::<Record>()).next_multiple_of(size_of::<Place>());
         let starts_at = places_at + size_of_val(&places[..]);
@@ -862,34 +994,46 @@ impl Structures {
         for (i, place) in places.iter().enumerate() {
             write(&side, places_at + i * size_of::<Place>(), *place);
         }
-        for (i, (d, bottom)) in instances.iter().zip(&of).enumerate() {
+        // What stands at `at` in the level, and in the tables beside it.
+        let put = |at: usize, record: Record, contribution: u32, start: u32| {
+            write(&side, records + at * size_of::<Record>(), record);
+            write(&side, CONTRIBUTIONS_AT + 4 * at, contribution);
+            write(&side, starts_at + 4 * at, start);
+        };
+        for (i, (d, &(bottom, met))) in instances.iter().zip(&of).enumerate() {
+            let at = match &seated {
+                Some((s, _)) if s.list[i].seat == seats::NONE => continue,
+                Some((s, _)) => s.list[i].seat as usize,
+                None => i,
+            };
             let bottom = bottom.map(|k| &bottoms[k]);
-            write(&side, starts_at + 4 * i, bottom.map_or(NO_PLACES, |b| b.2));
-            let transform: [f32; 12] = std::array::from_fn(|k| f32::from_bits(d[k]));
-            let near = in_bounds(&transform);
-            let good = near && invertible(&transform);
-            self.counts.bad_transforms += u64::from(!good);
-            if let (false, Some(census)) = (good, &mut self.census) {
-                census.left_out(&transform, bottom.is_some() && d[12] >> 24 != 0);
-            }
+            let transform = transform(d);
+            let (user, contribution) = match (d[12] & 0xFF_FFFF, d[13] & 0xFF_FFFF) {
+                (user, contribution) if self.tops > 0 => seats::packed(i, user, contribution),
+                plain => plain,
+            };
             let record = match bottom {
-                Some(&(id, ..)) if good && d[12] >> 24 != 0 => Record {
+                Some(&(id, ..)) if met => Record {
                     transform: transform.map(f32::to_bits),
                     // D3D12's instance flags are Metal's options, bit for bit.
                     options: d[13] >> 24 & 0xF,
                     mask: d[12] >> 24,
                     table: 0,
-                    user: d[12] & 0xFF_FFFF,
+                    user,
                     bottom: id,
                 },
-                _ if near => idle(stand_in, [3, 7, 11].map(|k| transform[k])),
+                _ if in_bounds(&transform) => idle(stand_in, [3, 7, 11].map(|k| transform[k])),
                 _ => idle(stand_in, [0.0; 3]),
             };
-            write(&side, records + i * size_of::<Record>(), record);
-            write(&side, CONTRIBUTIONS_AT + 4 * i, d[13] & 0xFF_FFFF);
+            put(at, record, contribution, bottom.map_or(NO_PLACES, |b| b.2));
+        }
+        if let Some((s, _)) = &seated {
+            for &f in &s.free {
+                put(f as usize, idle(stand_in, s.now[f as usize]), 0, NO_PLACES);
+            }
         }
         self.counts.instances += instances.len() as u64;
-        Ok((side, bottoms.into_iter().map(|b| b.1).collect()))
+        Ok((side, bottoms.into_iter().map(|b| b.1).collect(), seated))
     }
 
     fn job(
@@ -909,27 +1053,64 @@ impl Structures {
         let geometries = match &job.level {
             Level::Top(instances) if instances.is_empty() => return Ok(self.empty.clone()),
             Level::Top(instances) => {
-                let (side, named) = self.instances(dev, instances)?;
-                let descriptor = top_descriptor(&side, instances.len(), usage);
-                let object = self.build(dev, prepared, stage, job.dest, true, descriptor)?;
-                write_header(&side, &object, instances.len());
+                if self.seen.contains(&job.dest) || self.seen.len() == 32 {
+                    self.frame = self.frame.wrapping_add(1);
+                    self.seen.clear();
+                }
+                self.seen.push(job.dest);
+                if let Some(census) = &mut self.census {
+                    let stands = |b: &Rc<Built>| b.top.is_none() && b.whole();
+                    census.top(job.dest, job.flags, instances, |at| {
+                        self.map.get(&at).is_some_and(stands)
+                    });
+                }
+                let stood = self.standing(job.dest);
+                let base = stood.map(|b| b.base.clone());
+                let stood = stood.and_then(|b| b.seats.take());
+                let stood = stood.filter(|(flags, _)| *flags == job.flags).map(|s| s.1);
+                let (side, named, seated) = self.instances(dev, instances, stood)?;
+                let (seats, refit) = seated.unzip();
+                let refit = refit == Some(true);
+                let count = seats.as_ref().map_or(instances.len(), |s| s.now.len());
+                if let Some(seats) = &seats {
+                    usage |= MTLAccelerationStructureUsage::Refit;
+                    let built = (!refit).then(|| seats.built.clone());
+                    prepared.built.extend(built);
+                }
+                let descriptor = top_descriptor(&side, count, usage);
+                let object = self.build(dev, prepared, stage, job.dest, true, descriptor, refit)?;
+                write_header(&side, &object, count);
                 return Ok(Rc::new(Built {
                     object,
                     top: Some((side, named)),
+                    seats: RefCell::new(seats.map(|s| (job.flags, s))),
                     places: Vec::new(),
                     used,
+                    base: base.filter(|_| refit).unwrap_or_else(|| lost.clone()),
                     lost,
+                    tree: RefCell::default(),
                 }));
             }
             Level::Bottom(geometries) => geometries,
         };
         if let Some(census) = &mut self.census {
-            census.note(job.dest, job.flags, geometries, resolve);
+            census.note(job, geometries, resolve);
         }
         // One the title updates, or builds where one stands, is built again and again.
         if job.flags & ALLOW_UPDATE != 0 || self.map.contains_key(&job.dest) {
             usage |= MTLAccelerationStructureUsage::PreferFastBuild;
         }
+        if self.refit && refit::may(false) && job.flags & ALLOW_UPDATE != 0 {
+            usage |= MTLAccelerationStructureUsage::Refit;
+        }
+        let standing = self.standing(job.dest);
+        let mut base = standing.map(|b| b.base.clone());
+        let stood = standing.and_then(|b| b.tree.take());
+        let bunched = (self.bunch && refit::may_bunch()).then_some(self.frame);
+        let reports = self.reports.as_mut();
+        let mut tree = reports.map(|(_, c)| refit::next(job, geometries, bunched, stood, c));
+        let refit = self.refit && tree.as_ref().is_some_and(|(_, refit)| *refit);
+        let passes = prepared.decodes.len();
         let moved = geometries.iter().filter(|g| g.transform.is_some()).count();
         let transforms = if moved > 0 {
             Some(self.side(dev, moved * 48)?)
@@ -950,12 +1131,24 @@ impl Structures {
             descriptors.push(d);
             any |= some;
         }
+        if refit {
+            // A refit takes no corner out: a bad one goes to the mesh's origin until the full
+            // build its report asks for.
+            for d in &mut prepared.decodes[passes..] {
+                if matches!(d.kernel, Kernel::Quantised | Kernel::Float3) {
+                    d.args[4] = 0;
+                }
+            }
+        }
         let object = if any {
             let descriptor = bottom_descriptor(&descriptors, usage);
-            self.build(dev, prepared, stage, job.dest, false, descriptor)?
+            self.build(dev, prepared, stage, job.dest, false, descriptor, refit)?
         } else {
             self.stand_in.clone()
         };
+        if let Some((tree, refit)) = &mut tree {
+            tree.wait_for(&prepared.report, passes..prepared.decodes.len(), *refit);
+        }
         let places = geometries.iter().map(|g| {
             let place = place(g);
             self.counts.placeless += u64::from(place.is_none() && g.triangles() > 0);
@@ -966,7 +1159,10 @@ impl Structures {
             top: None,
             places: places.collect(),
             used,
+            base: base.take_if(|_| refit).unwrap_or_else(|| lost.clone()),
             lost,
+            tree: RefCell::new(tree.map(|(tree, _)| tree)),
+            seats: RefCell::default(),
         }))
     }
 
@@ -994,8 +1190,12 @@ impl Structures {
             prepared.decoded = self.work(dev, bytes).ok();
         }
         let (mut stage, mut out) = (Stage::default(), 0);
+        let holds = refit::holds();
         for op in ops {
             match op {
+                StructureOp::Build(job) if holds && self.leaves_out(job) => {
+                    frame_time::count(Metric::RtHeld, 1);
+                }
                 StructureOp::End(at) => self.put(*at, None),
                 StructureOp::Copy { dest, source } if dest == source => {}
                 StructureOp::Copy { dest, source } => {
@@ -1029,6 +1229,12 @@ impl Structures {
                     self.put(job.dest, built.ok());
                 }
             }
+        }
+        if let Some((spare, _)) = &self.reports
+            && !prepared.decodes.is_empty()
+        {
+            let told = spare.take(dev, prepared.decodes.len());
+            prepared.told = told.ok().map(|b| (b, spare.clone()));
         }
         if !prepared.stages.is_empty() {
             prepared.scratch = self.work(dev, stage.most.max(1)).ok();
@@ -1065,6 +1271,13 @@ impl Structures {
     /// until they have finished, what the GPU has finished with is reused or freed, and the
     /// queue sees the residency set as it is now.
     fn submitting(&mut self, queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>) {
+        // Its headers were asked for ahead of it, and its command buffers are numbered from here on.
+        let below = if std::mem::take(&mut self.rays) {
+            u64::MAX
+        } else {
+            RAYS_BELOW.load(Relaxed).min(SERIAL.load(Relaxed))
+        };
+        RAYS_BELOW.store(below, Relaxed);
         let left = std::mem::replace(&mut self.left, std::mem::take(&mut self.leaving));
         if !left.is_empty() {
             self.kept.push_back((work_mark(), left));
@@ -1140,6 +1353,9 @@ impl Structures {
             "metal rt: {:?}",
             self.counts
         );
+        if let Some((_, counts)) = &self.reports {
+            tracing::info!(on = self.refit, "metal rt refit: {counts}");
+        }
         if let Some(census) = &mut self.census {
             census.say();
         }
@@ -1212,6 +1428,9 @@ impl Metal {
     /// every ray misses, where none is. `None` where the device builds no structure.
     pub(crate) fn top_level_header(&self, title: Option<u64>) -> Option<u64> {
         let mut s = self.structures()?.borrow_mut();
+        if let (Some(census), Some(at)) = (&mut s.census, title) {
+            census.bound(at);
+        }
         let built = title
             .and_then(|at| s.map.get(&at))
             .filter(|b| b.top.is_some() && b.whole())
@@ -1221,6 +1440,7 @@ impl Metal {
         } else {
             &mut s.counts.bound_empty
         } += 1;
+        s.rays = true;
         let built = built.unwrap_or_else(|| s.empty.clone());
         built.used.set(s.calls);
         built.top.as_ref().map(|(side, _)| side.gpuAddress())
@@ -1263,7 +1483,10 @@ impl Metal {
             );
             order.wait_compute(&e);
             let s = structures.borrow();
-            for d in &p.decodes {
+            if s.reports.is_some() != p.told.is_some() {
+                return Err("no buffer for the decodes' report".into());
+            }
+            for (i, d) in p.decodes.iter().enumerate() {
                 e.setComputePipelineState(&s.kernels[d.kernel as usize]);
                 let count = d.args[0] as usize;
                 let threads = if matches!(d.kernel, Kernel::PackedIndices | Kernel::Indices16) {
@@ -1281,6 +1504,9 @@ impl Metal {
                         size_of_val(&d.args),
                         2,
                     );
+                    if let Some((told, _)) = &p.told {
+                        e.setBuffer_offset_atIndex(Some(told), 8 * i, 3);
+                    }
                 }
                 let size = |width| MTLSize {
                     width,
@@ -1298,11 +1524,10 @@ impl Metal {
                 .scratch
                 .as_ref()
                 .ok_or("no scratch buffer for structure builds")?;
-            let timed = self
-                .samples
-                .borrow_mut()
-                .as_mut()
-                .and_then(|s| s.structures(builds.len()));
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                let refits = builds.iter().any(|b| b.refit);
+                s.structures(if refits { "refits" } else { "builds" }, builds.len())
+            });
             let e = Encoding(
                 match &timed {
                     Some(d) => Some(cb.accelerationStructureCommandEncoderWithDescriptor(d)),
@@ -1312,6 +1537,16 @@ impl Metal {
             );
             order.wait_structures(&e);
             for b in builds {
+                if b.refit {
+                    // SAFETY: an earlier build of the same shape, allowing refits, stands there; it
+                    // is refitted in place, and the scratch is sized for it.
+                    unsafe {
+                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &b.object.accel, &b.descriptor, None, Some(scratch), b.scratch_at,
+                        );
+                    }
+                    continue;
+                }
                 e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
                     &b.object.accel,
                     &b.descriptor,
@@ -1326,11 +1561,23 @@ impl Metal {
         let lost = p.lost.clone();
         rec::on_refusal(cb, move || lost.store(true, Relaxed));
         let lost = p.lost.clone();
+        let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
+        let built = p.built.clone();
         let landed =
             block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // SAFETY: Metal passes the command buffer that ended.
                 if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
                     lost.store(true, Relaxed);
+                    refit::ended(0, true);
+                }
+                // One that ended well may still be without a build the encode thread was refused.
+                if lost.load(Relaxed) {
+                    let _ = report.set(Box::default());
+                    return;
+                }
+                built.iter().for_each(|b| b.store(true, Relaxed));
+                if let Some((told, spare)) = &told {
+                    spare.land(told, passes, &report);
                 }
             });
         // SAFETY: the block is retained by Metal until it has run.

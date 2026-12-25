@@ -590,13 +590,14 @@ impl Lower<'_> {
     /// per lane. Nothing made in a loop the lanes leave at different passes is uniform after it.
     pub(super) fn wave_uniform(&self, reg: crate::ir::Reg, v: crate::ir::Value) -> bool {
         let mut seen = std::collections::HashSet::new();
-        self.uniform_in(reg, v, &mut seen, 0)
+        self.uniform_in(reg, v, self.cur_ir, &mut seen, 0)
     }
 
     fn uniform_in(
         &self,
         reg: crate::ir::Reg,
         v: crate::ir::Value,
+        at: usize,
         seen: &mut std::collections::HashSet<crate::ir::Value>,
         depth: u32,
     ) -> bool {
@@ -605,19 +606,19 @@ impl Lower<'_> {
         if depth > 48 {
             return false;
         }
+        // Made in a loop the lanes leave at different passes, read after it (in block `at`): each
+        // lane holds what its own last pass made there (a scalar too, per lane on the host).
+        if let Some(&b) = self.def_block.get(&v)
+            && self.lane_loops().iter().any(|body| body.contains(&b) && !body.contains(&at))
+        {
+            return false;
+        }
         if !seen.insert(v) {
             // Only phis close a cycle, and each of their other arguments is checked.
             return true;
         }
         if self.section_uniform(v) {
             return true;
-        }
-        // Made in a loop the lanes leave at different passes, read after it: each lane holds
-        // what its own last pass made there (a scalar too, per lane on the host).
-        if let Some(&b) = self.def_block.get(&v)
-            && self.lane_loops().iter().any(|body| body.contains(&b) && !body.contains(&self.cur_ir))
-        {
-            return false;
         }
         let mask = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1 || c == VCC || c == VCC + 1);
         if mask(reg) {
@@ -644,32 +645,24 @@ impl Lower<'_> {
                 return false;
             };
             if matches!(phi.reg, Reg::S(_)) && self.uniform_join(b, |_| true) {
-                return args.iter().all(|&x| self.uniform_in(phi.reg, x, seen, depth + 1));
+                return args.iter().all(|&x| self.uniform_in(phi.reg, x, b, seen, depth + 1));
             }
-            return args.iter().all(|&x| x == first) && self.uniform_in(phi.reg, first, seen, depth + 1);
+            return args.iter().all(|&x| x == first) && self.uniform_in(phi.reg, first, b, seen, depth + 1);
         };
         let name = inst.name();
+        let at = self.def_block[&v];
         // `vector`: a VALU instruction, which reads a lane mask per lane (a lane's own bit), so a
         // mask operand is not uniform there. Its EXEC is not an operand: it wrote every host
-        // thread (below). Its read of its destination's old value is one only for instructions
-        // that use it ([`Self::reads_own_dst`]): unguarded, no lane keeps that value.
-        let dst = match &inst.fields {
-            Fields::Valu(f) => match f.dst {
-                Some(Operand::Vector { reg, dwords }) => Some((reg, dwords.max(1))),
-                _ => None,
-            },
-            _ => None,
-        };
-        let own = Self::reads_own_dst(inst);
-        let old = |r: Reg| {
-            !own && matches!((r, dst), (Reg::V(x), Some((d, n))) if x >= d && x < d.saturating_add(n))
-        };
+        // thread (below). Its read of its destination's old value is one only where it takes that
+        // as a source ([`Self::sources`]): unguarded, no lane keeps that value.
         let reads_ok = |l: &Self, seen: &mut std::collections::HashSet<crate::ir::Value>, vector: bool| {
+            let sources = if vector { Self::sources(inst, l.x.native.wave64) } else { None };
             inst.reads.iter().all(|&(r, x)| {
-                if vector && (matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || old(r)) {
+                let kept = |v: u8| sources.as_ref().is_some_and(|s| !s.contains(&v));
+                if vector && (matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || matches!(r, Reg::V(v) if kept(v))) {
                     return true;
                 }
-                !(vector && mask(r)) && l.uniform_in(r, x, seen, depth + 1)
+                !(vector && mask(r)) && l.uniform_in(r, x, at, seen, depth + 1)
             })
         };
         match &inst.fields {
@@ -681,7 +674,12 @@ impl Lower<'_> {
             Fields::Valu(f) => {
                 if f.dpp.is_some()
                     || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_permlane")
                     || name.starts_with("v_cmp")
+                    // A lane mask in any register, a number too, is read a lane its own bit.
+                    || name.starts_with("v_cndmask")
+                    || name.contains("_ci_")
+                    || name.starts_with("v_div_fmas")
                     || name.starts_with("v_readlane")
                     || name.starts_with("v_writelane")
                     || name.starts_with("v_interp")
@@ -703,11 +701,21 @@ impl Lower<'_> {
         }
     }
 
+    /// The VGPRs whose value `inst` uses in the lanes it runs for: its operands, its destination's
+    /// own register among them (`v = 7 + v`), and what it writes where it uses the old value.
+    pub(super) fn sources(inst: &crate::ir::Inst, wave64: bool) -> Option<Vec<u8>> {
+        let mut all = crate::ir::operand_vgprs(inst, wave64)?;
+        if Self::reads_own_dst(inst) {
+            all.extend(inst.writes.iter().filter_map(|w| if let crate::ir::Reg::V(v) = w.0 { Some(v) } else { None }));
+        }
+        Some(all)
+    }
+
     /// Whether VALU instruction `inst` uses its destination's old value as a source, beyond the
     /// lanes outside EXEC keeping it: accumulators, a swap, a lane write, a 16-bit result that
     /// keeps the other half, an SDWA or `op_sel` destination. Conservative: 16-bit and packed
     /// instructions all count.
-    fn reads_own_dst(inst: &crate::ir::Inst) -> bool {
+    pub(super) fn reads_own_dst(inst: &crate::ir::Inst) -> bool {
         use crate::gfx10::Fields;
         let Fields::Valu(f) = &inst.fields else { return true };
         let n = inst.name();

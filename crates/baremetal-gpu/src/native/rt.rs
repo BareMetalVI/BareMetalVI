@@ -12,7 +12,9 @@ use super::host::{DescriptorBackend, NativeHost};
 use super::list::{Cmd, Root};
 use crate::object::This;
 use baremetal_backend::resources::HeapKind;
-use baremetal_backend::structures::{Geometry, Job, Level, QUANTISED_HEADER, Refusal, StructureOp};
+use baremetal_backend::structures::{
+    Geometry, Job, Level, PERFORM_UPDATE, QUANTISED_HEADER, Refusal, StructureOp,
+};
 use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::gfx::structures as metal;
 use baremetal_shader::RootType;
@@ -161,7 +163,12 @@ fn job(dest: u64, inputs: u64) -> Result<Job, Refusal> {
                 .collect::<Result<_, _>>()?,
         )
     };
-    Ok(Job { dest, flags, level })
+    Ok(Job {
+        dest,
+        flags,
+        source: None,
+        level,
+    })
 }
 
 /// The builds of `count` descriptions `step` bytes apart: a destination, then the inputs.
@@ -172,7 +179,14 @@ pub(super) fn builds(count: u32, descs: u64, step: u64) -> Vec<StructureOp> {
             continue;
         };
         ops.push(match job(dest, at + 8) {
-            Ok(job) => StructureOp::Build(job),
+            Ok(mut job) => {
+                if step == BUILD_DESC && job.flags & PERFORM_UPDATE != 0 {
+                    job.source = read::<2>(at + 0x20)
+                        .map(|d| quad(&d, 0))
+                        .filter(|&s| s != 0);
+                }
+                StructureOp::Build(job)
+            }
             Err(why) => {
                 metal::refused(why);
                 StructureOp::End(dest)
@@ -515,6 +529,9 @@ mod tests {
             _ => panic!("{op:?}"),
         };
         assert_eq!((dest(&ops[0]), dest(&ops[1])), (0xA00, 0xB00));
+        for op in &ops[..2] {
+            assert!(matches!(op, StructureOp::Build(j) if j.source == Some(0xA00)));
+        }
         assert_eq!(ops[2], StructureOp::End(0xC00));
         let StructureOp::Build(Job {
             dest: 0xD00,

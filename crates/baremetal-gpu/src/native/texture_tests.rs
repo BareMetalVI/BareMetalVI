@@ -662,21 +662,23 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
+    // No probe deadline: with other tests' hot textures it cuts the rounds short in a slow build, and
+    // then only the scanner, if it is quick enough, finds the write below.
     with_title(|t| {
         assert!(t.realize(key));
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 1);
     });
     pool.write(0, &vec![0xABu8; info.size]);
     with_title(|t| {
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 2);
     });
     // Write in page 3, which the 8 sampled pages skip.
     pool.write(3 * 4096 + 100, &[7u8; 16]);
     with_title(|t| {
         let found = (1..=2 * crate::native::textures::WHOLE_EVERY).any(|_| {
-            t.sync_dirty();
+            t.sync_dirty_without_probe_deadline();
             t.uploads_of(key) == 3
         });
         assert!(found, "missed-sample write uploaded");
@@ -686,7 +688,7 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     with_title(|t| {
         let reads = (0..64)
             .filter(|_| {
-                let jobs = t.sync_jobs();
+                let jobs = t.sync_jobs_within(None);
                 let read = jobs.iter().any(|j| j.key == key);
                 t.sync(jobs);
                 read
@@ -5710,7 +5712,8 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
                     }
                     let table = (&heaps[rng.below(3)], rng.below(VIEWS - 10));
                     let constants = [0; 4].map(|_| rng.below(ENTRIES + 9) as u32);
-                    let view = pool.va(16 * rng.below(len / 16));
+                    // A constant buffer is read 4096 bytes long: behind the pool lies what others write.
+                    let view = pool.va(16 * rng.below((len - 4096) / 16));
                     let slot = rng.below(9);
                     match (rng.one_in(3), slot) {
                         (_, 8) => {}
@@ -5815,11 +5818,13 @@ fn a_scan_beside_the_title_writing_the_same_views_is_not_kept() {
         assert!(holds && whole.len() == 2 * SLOTS);
         let tail = (at + 5 * 32 + 16) as *mut [u32; 4];
         // SAFETY: the second half of a slot in `memory`, which nothing else uses now.
-        let late = unsafe { tail.replace([0; 4]) };
-        let torn = notes();
+        let view = unsafe { tail.replace([1; 4]) };
+        let kept = notes();
+        let (reads, holds) = kept.notes(&t);
+        assert!(holds && reads.len() + 1 == whole.len(), "split {split}: other data stays there");
         // SAFETY: as above.
-        unsafe { tail.write(late) };
-        assert!(!torn.notes(&t).1, "split {split}: the late half does not show");
+        unsafe { tail.write(view) };
+        assert!(!kept.notes(&t).1, "split {split}: the view is back");
         let alone = Instant::now();
         notes();
         let alone = alone.elapsed();

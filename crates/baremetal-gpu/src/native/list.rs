@@ -605,13 +605,45 @@ impl std::ops::Deref for TitleViews {
     fn deref(&self) -> &Entries<TitleView> { &self.entries }
 }
 
+/// Adds entry `index`, which shows `key` from now on, to the list of those that do or did (`of` says which still do).
+#[inline]
+fn list_entry<K: Copy + Eq + std::hash::Hash>(
+    lists: &mut baremetal_core::fast_hash::HashMap<K, Vec<usize>>,
+    of: &Entries<K>,
+    key: K,
+    index: usize,
+) {
+    let list = lists.entry(key).or_default();
+    if list.len() == list.capacity() { trim_list(list, of, &key); }
+    list.push(index);
+}
+
+/// Before a list grows, the entries that show something else by now go, and the doubles: the title goes round in its heap
+/// for as long as it runs, and else only the release of its texture would cut a list.
+#[cold]
+fn trim_list<K: Eq>(list: &mut Vec<usize>, of: &Entries<K>, key: &K) {
+    list.retain(|i| of.get(i) == Some(key));
+    list.sort_unstable();
+    list.dedup();
+    // Room for as many again, so that an entry added costs the same however long the list is.
+    list.reserve(list.len() + 1);
+}
+
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
     pub(super) of: Entries<usize>,
-    pub(super) entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+}
+
+impl Shown {
+    /// Entry `index` now shows title texture `key`.
+    #[inline]
+    pub(super) fn show(&mut self, index: usize, key: usize) {
+        if self.of.insert(index, key) != Some(key) { list_entry(&mut self.entries, &self.of, key, index); }
+    }
 }
 
 /// [`NativeHeap::images`]: read only once the entries asked about are settled, as a light one is not in it.
@@ -668,7 +700,7 @@ impl SpannedEntries {
             self.dec_count(old_key);
         }
         *self.counts.entry(span.0).or_insert(0) += 1;
-        self.by_ref.entry(span).or_default().push(index);
+        list_entry(&mut self.by_ref, &self.of, span, index);
         old
     }
 
@@ -738,15 +770,11 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
-        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
+        let mut images = self.images.borrow_mut();
         match resource {
-            Some(r) => {
-                if of.insert(index, r) != Some(r) {
-                    entries.entry(r).or_default().push(index);
-                }
-            }
+            Some(r) => images.show(index, r),
             None => {
-                of.remove(&index);
+                images.of.remove(&index);
             }
         }
     }
@@ -819,8 +847,9 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         let mut own = self.own_buffers.borrow_mut();
         match resource {
             Some(r) => {
-                if own.of.insert(index, r) != Some(r) {
-                    own.entries.entry(r).or_default().push(index);
+                let OwnShown { of, entries } = &mut *own;
+                if of.insert(index, r) != Some(r) {
+                    list_entry(entries, of, r, index);
                 }
                 drop(own);
                 self.mark_slot_has_view(index);
@@ -837,6 +866,13 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn shows_own_at(&self, index: usize) -> bool {
         self.own_buffers.borrow().of.contains_key(&index)
+    }
+
+    /// How many entries the lists by texture (those of released ones too), own buffer and span hold ([`list_entry`]).
+    pub(super) fn listed(&self) -> usize {
+        let (images, own, spanned) = (self.images.0.borrow(), self.own_buffers.borrow(), self.spanned.borrow());
+        let lists = images.entries.values().chain(images.gone.values()).chain(own.entries.values());
+        lists.chain(spanned.by_ref.values()).map(Vec::len).sum()
     }
 
     /// The entries that show host-memory buffer `resource`, which they stop showing.
@@ -924,9 +960,15 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
-    /// Whether the shader writes to any buffer UAV (root UAV or heap/table raw, structured, or
-    /// typed buffer UAV — excluding texture UAVs which Metal hardware bounds-checks natively).
+    /// Whether the shader writes to any raw or structured buffer UAV (root UAV or heap/table) —
+    /// excluding texture UAVs which Metal hardware bounds-checks natively.
     pub has_buffer_uav: bool,
+    /// Whether it writes to a typed buffer UAV, which Metal hardware bounds-checks too.
+    pub has_typed_buffer_uav: bool,
+    /// Whether typed writes alone ask for no bounds checks (`BAREMETAL_TYPED_WRITES_UNCHECKED`).
+    pub typed_unchecked: bool,
+    /// Whether `BAREMETAL_SHADER_OPT` bit 1073741824 changed the program (its dispatches are counted).
+    pub every_way: bool,
     /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
     /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
     /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
@@ -964,6 +1006,9 @@ impl Default for Binding {
             name: Rc::from(""),
             rect_strip: false,
             has_buffer_uav: false,
+            has_typed_buffer_uav: false,
+            typed_unchecked: false,
+            every_way: false,
             bake_buf_masks: None,
             bake_meta_cache: BakeMetaCell::default(),
         }
@@ -1300,6 +1345,10 @@ impl Binding {
             name: "".into(),
             rect_strip: false,
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
+            has_typed_buffer_uav: info.has_typed_buffer_uav,
+            typed_unchecked: baremetal_core::switches::TYPED_WRITES_UNCHECKED.on(),
+            every_way: baremetal_shader::Container::parse(&shader.dxil)
+                .is_ok_and(|c| c.part(baremetal_shader::FourCC::PRIV).is_some()),
             bake_buf_masks: info.bake_buf_masks,
             bake_meta_cache: BakeMetaCell::default(),
         }
@@ -1351,9 +1400,14 @@ impl Binding {
                 space: MEMORY_SPACE,
             });
         }
+        let bounds_checked = self.needs_bounds_check();
+        if self.has_typed_buffer_uav && !bounds_checked {
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::TypedUnchecked, 1);
+        }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,
-            bounds_checked: self.needs_bounds_check(),
+            bounds_checked,
             static_samplers: self.static_samplers.clone(),
         })
     }
@@ -1365,6 +1419,8 @@ impl Binding {
     /// - Shaders binding the title page table (`memory`), where unmapped 64 KiB pages are size-0 views.
     /// - Shaders using `atomic_locks` (`VIEW_WRITES`) or writing to any buffer UAV (`has_buffer_uav`),
     ///   so stores through a null (size-0) buffer UAV are dropped rather than writing the shared null page.
+    /// - Shaders whose only buffer UAVs are typed, unless `typed_unchecked`: the converter leaves a
+    ///   typed access to the texture unit with its checks and without.
     /// - The two irradiance-cache compute shaders (`24da8a76ee9d2bda` and `655606bde02cfb00`)
     ///   that intentionally index past the end of the probe list with a sentinel and rely on
     ///   D3D12 returning zeros.
@@ -1376,6 +1432,7 @@ impl Binding {
         self.memory
             || self.atomic_locks
             || self.has_buffer_uav
+            || self.has_typed_buffer_uav && !self.typed_unchecked
             || self.name.contains("24da8a76ee9d2bda")
             || self.name.contains("655606bde02cfb00")
     }
@@ -1399,6 +1456,7 @@ struct DxilInfo {
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
     has_buffer_uav: bool,
+    has_typed_buffer_uav: bool,
     bake_buf_masks: Option<[u64; 16]>,
 }
 
@@ -1427,6 +1485,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
             has_buffer_uav: true,
+            has_typed_buffer_uav: true,
             bake_buf_masks: None,
         })
 }
@@ -1547,6 +1606,7 @@ fn scan_dxil_info(
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut has_buffer_uav = false;
+    let mut has_typed_buffer_uav = false;
     let mut typed_buf_masks = [0u64; 16];
     let mut typed_buf_unbounded = false;
     let mut bake_buf_masks = [0u64; 16];
@@ -1928,7 +1988,9 @@ fn scan_dxil_info(
                                                 let props = props_raw(p_val);
                                                 let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
                                                 let kind = props.map(|p| p & 0xff);
-                                                if is_uav && !matches!(kind, Some(1..=9 | 14)) {
+                                                if is_uav && kind == Some(10) {
+                                                    has_typed_buffer_uav = true;
+                                                } else if is_uav && !matches!(kind, Some(1..=9 | 14)) {
                                                     has_buffer_uav = true;
                                                 }
                                                 let may_be_typed_kind = kind.is_none() || kind == Some(10);
@@ -2456,6 +2518,7 @@ fn scan_dxil_info(
         },
         texture_indices,
         has_buffer_uav: has_buffer_uav || !complete,
+        has_typed_buffer_uav,
         bake_buf_masks: (!bake_buf_unbounded && complete).then_some(bake_buf_masks),
     })
 }
@@ -4333,6 +4396,12 @@ mod title_view_cost {
 
         let with_buf_uav = Binding { dwords: 8, has_buffer_uav: true, ..Binding::default() };
         assert!(with_buf_uav.layout().unwrap().bounds_checked);
+
+        let typed = Binding { dwords: 8, has_typed_buffer_uav: true, ..Binding::default() };
+        assert!(typed.layout().unwrap().bounds_checked);
+        assert!(!Binding { typed_unchecked: true, ..typed.clone() }.layout().unwrap().bounds_checked);
+        let both = Binding { has_buffer_uav: true, typed_unchecked: true, ..typed };
+        assert!(both.layout().unwrap().bounds_checked, "a raw write keeps them");
 
         let with_locks = Binding { dwords: 8, atomic_locks: true, ..Binding::default() };
         assert!(with_locks.layout().unwrap().bounds_checked);

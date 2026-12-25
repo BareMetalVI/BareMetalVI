@@ -3,17 +3,19 @@
 //! field of the `frame targets` and `targets dumped of this frame` log lines does, so a dump can
 //! be asked for by frame number instead of by seconds (`BAREMETAL_DUMP_TARGETS`).
 //!
-//! The dump runs on the submit thread after that present's work went to the GPU: an internal
-//! host-only fence signal queued behind it on the presenting queue says when the GPU has finished,
-//! and only then is the captured host texture read, so the image is the finished frame. The wait
-//! holds back only the listed frames. Only the first plane of a present is saved (the title's own
-//! picture, not an overlay plane).
+//! The dump runs on the submit thread: an internal host-only fence signal queued behind that
+//! present's work says when the GPU has finished, and only then is the captured host texture read,
+//! so the image is the finished frame. It is read at the next present, before the title's work
+//! after that one can draw over it: by then the GPU has mostly finished (waiting for it at the
+//! present itself made each listed frame 17 ms longer), so a run's last present is not saved. Only
+//! the first plane of a present is saved (the title's own picture, not an overlay plane).
 //!
 //! Off, it costs one read of a value made once per run; the switch is read once.
 
 use super::glue::with_title;
 use baremetal_backend::resources::{Format, ResourceBackend};
 use baremetal_metal::gfx::Texture;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -66,6 +68,13 @@ fn asked() -> Option<&'static Asked> {
 /// being run. One `Job::Present` runs per title present, in order, so this follows `PRESENTS`.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
+/// A listed present's picture, not read yet: its number, width, height, format and texture.
+type Pending = (u64, usize, usize, Format, Rc<Texture>);
+
+thread_local! {
+    static PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
+}
+
 /// How long a dump waits for the GPU to finish its frame before it reads what is there.
 const GPU_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -105,9 +114,12 @@ enum Prepared {
 }
 
 /// A present of title textures `keys` on title queue `queue` was handed to the title
-/// (`glue::present_now`). Dumps it if its frame is listed.
+/// (`glue::present_now`). Dumps it at the next one if its frame is listed.
 pub(crate) fn presented(queue: usize, keys: &[usize]) {
     let Some(asked) = asked() else { return };
+    if let Some(pending) = PENDING.take() {
+        save(&asked.dir, pending);
+    }
     let frame = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
     if !asked.frames.contains(&frame) {
         return;
@@ -152,15 +164,16 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
     }) else {
         return;
     };
-    let (w, h, format, tex) = match prepared {
-        Prepared::Dump { w, h, format, tex } => (w, h, format, tex),
+    match prepared {
+        Prepared::Dump { w, h, format, tex } => {
+            PENDING.set(Some((frame, w, h, format, tex)));
+        }
         Prepared::NotFound => {
             tracing::info!(
                 present = frame,
                 key = format!("{key:#x}"),
                 "presented frame not dumped (texture not found)"
             );
-            return;
         }
         Prepared::UnsupportedFormat { w, h, format } => {
             tracing::info!(
@@ -170,7 +183,6 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
                 format = ?format,
                 "presented frame not dumped (unsupported format)"
             );
-            return;
         }
         Prepared::SizeMismatch {
             w,
@@ -188,7 +200,6 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
                 format = ?format,
                 "presented frame not dumped (host texture size mismatch)"
             );
-            return;
         }
         Prepared::SignalFailed(error) => {
             tracing::warn!(
@@ -196,9 +207,11 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
                 %error,
                 "presented frame not dumped (failed to queue GPU signal)"
             );
-            return;
         }
-    };
+    }
+}
+
+fn save(dir: &str, (frame, w, h, format, tex): Pending) {
     let start = std::time::Instant::now();
     let finished = loop {
         // The lock is let go between polls: other threads keep the held queues moving.
@@ -224,7 +237,7 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
     };
     let px = ppm(w, h, format, &raw);
     let name = format!("present_{frame}.ppm");
-    if write(&asked.dir, &name, &px) {
+    if write(dir, &name, &px) {
         tracing::info!(
             present = frame,
             file = name,

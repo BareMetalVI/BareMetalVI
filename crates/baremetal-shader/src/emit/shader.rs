@@ -182,6 +182,9 @@ pub(crate) struct Shader {
     /// The thread-group size the host runs, where it is not [`Self::threads`] (the console's):
     /// lockstep's paired form runs two console lanes a thread, so half as many threads.
     pub host_threads: Option<[u32; 3]>,
+    /// In the paired form only by bit 1073741824 of `BAREMETAL_SHADER_OPT`: the container says so
+    /// ([`FourCC::PRIV`](crate::FourCC::PRIV)).
+    pub every_way: bool,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
@@ -256,6 +259,7 @@ impl Shader {
             nonuniform_handles: 0,
             threads: None,
             host_threads: None,
+            every_way: false,
             wave_size: None,
             lds_dwords: 0,
             lds: None,
@@ -1129,6 +1133,9 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        if self.every_way {
+            parts.push((b"PRIV", &[1, 0, 0, 0]));
+        }
         container::build(&parts)
     }
 

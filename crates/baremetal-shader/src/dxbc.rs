@@ -29,6 +29,9 @@ impl FourCC {
     pub const PSG1: FourCC = FourCC(*b"PSG1");
     pub const SFI0: FourCC = FourCC(*b"SFI0");
     pub const HASH: FourCC = FourCC(*b"HASH");
+    /// Private data. The translator puts it in programs `BAREMETAL_SHADER_OPT` bit 1073741824 has
+    /// changed, for the host to count their dispatches (`every_way_dispatches`).
+    pub const PRIV: FourCC = FourCC(*b"PRIV");
     pub const ILDB: FourCC = FourCC(*b"ILDB");
     pub const ILDN: FourCC = FourCC(*b"ILDN");
 }

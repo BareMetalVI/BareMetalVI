@@ -628,7 +628,6 @@ impl Heap {
     fn commit_set_mode(&self, metal: &Metal, eager: bool) -> bool {
         let mut published = false;
         if let Some(set) = &self.set {
-            let Some(_changes) = RESIDENCY.changes() else { return false };
             let counts = self.alloc_counts.borrow();
             let mut in_set = self.in_set.borrow_mut();
             let mut retired = self.retired.borrow_mut();
@@ -667,13 +666,15 @@ impl Heap {
             }
             let adds = to_add.len() as u64;
             let removes = to_remove.len() as u64;
+            // A command buffer not committed yet may still use what goes, through this set.
+            while !to_remove.is_empty() && !rec::drain(std::time::Duration::from_secs(1)) {
+                tracing::warn!("a heap's residency set waits for the encode thread, which is over a second behind");
+            }
+            // Taken only now: a stop waits for this gate without a limit (#357).
+            let Some(_changes) = RESIDENCY.changes() else { return false };
             if let Some(ptr) = NonNull::new(to_add.as_mut_ptr()) {
                 // SAFETY: `to_add` holds live `MTLAllocation` pointers retained by `dense`/legacy maps.
                 unsafe { set.addAllocations_count(ptr, to_add.len()) };
-            }
-            if !to_remove.is_empty() {
-                // A command buffer not committed yet may still use them through this set.
-                rec::drain(std::time::Duration::from_secs(1));
             }
             if let Some(ptr) = NonNull::new(to_remove.as_mut_ptr()) {
                 // SAFETY: `to_remove` holds live retired `MTLAllocation` pointers still owned until `finish_commit`.
@@ -5001,8 +5002,9 @@ fn commits_traced() -> bool {
     *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_COMMITS"))
 }
 
-/// The completion line of [`commits_traced`].
+/// The completion line of [`commits_traced`], and the watch over structure refits.
 fn trace_done(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
+    structures::ended(serial, done);
     if commits_traced() {
         tracing::info!(
             "cb done #{serial} t={:.3} gpu_ms={:.1} failed={}",

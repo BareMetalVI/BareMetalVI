@@ -50,6 +50,8 @@ pub struct Metal {
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
+    /// [`Metal::with_top_refits`].
+    pub(crate) top_refits: u32,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -712,6 +714,7 @@ impl Metal {
             msc,
             residency_sets,
             pool_sets,
+            top_refits: crate::gfx::structures::top_refits(),
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
@@ -835,6 +838,12 @@ impl Metal {
     pub fn with_residency_sets(mut self, on: bool) -> Metal {
         self.residency_sets = on && sets_supported(&self.dev);
         self.pool_sets = self.residency_sets;
+        self
+    }
+
+    /// `BAREMETAL_METAL_RT_TOP_REFIT`, which ray programs must be translated for (`Bounds::seated`).
+    pub fn with_top_refits(mut self, most: u32) -> Metal {
+        self.top_refits = most;
         self
     }
 

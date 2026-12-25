@@ -195,6 +195,34 @@ fn corners() -> Vec<u32> {
     words
 }
 
+/// [`corners`]'s walk with the node of the instance kept too: a lane that hit stores the instance's
+/// index, ID and contribution to `s[2:3] + 48n`.
+fn numbers() -> Vec<u32> {
+    let mut words = corners();
+    words.truncate(words.len() - CORNERS.len());
+    // After v20's: v_mov_b32_e32 v29, 0; v_cndmask_b32_e32 v29, v29, v11, vcc_lo
+    for (after, word) in [(0x7E28_0280, 0x7E3A_0280), (0x0228_290B, 0x023A_171D)] {
+        let at = words.iter().position(|&w| w == after).unwrap();
+        words.insert(at + 1, word);
+    }
+    // The loop is a word longer.
+    *words.iter_mut().find(|w| **w == 0xBF89_FFE0).unwrap() -= 1;
+    words.extend([
+        0x7DAA_2880, // v_cmpx_ne_u32_e32 0, v20
+        0x2C2C_3A83, // v_lshrrev_b32_e32 v22, 3, v29
+        0x7E2E_0280, // v_mov_b32_e32 v23, 0
+        0xD6FF_0016, 0x0002_2C86, // v_lshlrev_b64 v[22:23], 6, v[22:23]
+        0x1638_00B0, // v_mul_u32_u24_e32 v28, 48, v0
+        0xDC30_8070, 0x1F7D_0016, // global_load_dword v31, v[22:23], off offset:112
+        0xDC30_8030, 0x207D_0016, // global_load_dword v32, v[22:23], off offset:48
+        0xDC30_8034, 0x217D_0016, // global_load_dword v33, v[22:23], off offset:52
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xDC7C_8000, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3]
+        0xBF81_0000, // s_endpgm
+    ]);
+    words
+}
+
 /// [`RULED`] whose rule also takes a triangle only where the first lane's is of the same geometry: in
 /// the title's walk of a whole wave in one instance that is a constant, in a query each lane's own.
 fn first_lanes() -> Vec<u32> {
@@ -242,7 +270,8 @@ fn queries(bounds: Bounds) -> Options {
 
 /// A device that builds structures, and the walk translated with `options`.
 fn query(words: &[u32], vgprs: u16, options: Options) -> Option<(Title<Metal>, HostShader)> {
-    let t = title_with(|metal| metal.with_residency_sets(true))?;
+    let refits = if options.ray_queries.is_some_and(|b| b.seated) { 12 } else { 0 };
+    let t = title_with(|metal| metal.with_residency_sets(true).with_top_refits(refits))?;
     if t.host.backend.structure_header(None).is_none() {
         baremetal_metal::msc::skip_or_fail("no GPU builds structures here");
         return None;
@@ -385,7 +414,7 @@ fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
     let mut instances = [instance([0.0; 3], 1, 0xFF), instance([0.0; 3], 2, 0xFF), instance([12.0, 0.0, 0.0], 3, 0xFF)];
     // The first names a bottom level nobody built.
     (instances[0][14], instances[2][14]) = (0xDEAD_0000, other as u32);
-    let build = |dest, level| StructureOp::Build(Job { dest, flags: 0, level });
+    let build = |dest, level| StructureOp::Build(Job { dest, flags: 0, source: None, level });
     let ops = vec![
         build(BOTTOM, Level::Bottom(first)),
         build(other, Level::Bottom(second)),
@@ -417,6 +446,56 @@ fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
             }
         }
         assert_eq!(got, want, "lane {lane}");
+    }
+}
+
+/// A hit's instance has the title's index, ID and contribution, also in a structure whose instances
+/// keep their seats (`BAREMETAL_METAL_RT_TOP_REFIT`) while the title gives them in another order.
+#[test]
+fn a_ray_query_gives_the_title_s_numbers_of_the_instance_it_hit() {
+    for seated in [false, true] {
+        let bounds = Bounds { seated, ..Bounds::default() };
+        let Some((mut t, cs)) = query(&numbers(), 40, queries(bounds)) else { return };
+        let fx = Fixture::new(&t);
+        // Met by lanes 2 to 5; instance k, of seven among 300 that no ray can meet, by the four 4k on.
+        fx.put(VERTICES, &[1.4f32, -10.0, 5.0, 5.6, -10.0, 5.0, 3.5, 30.0, 5.0]);
+        let mut geometry = [0u32; 14];
+        (geometry[1], geometry[5], geometry[7], geometry[12]) = (1, 6, 3, 12);
+        [geometry[10], geometry[11]] = halves(VA_A);
+        let mut instances = vec![instance([0.0; 3], 99, 0); 300];
+        for k in 0..7 {
+            let d = &mut instances[40 * k + 17];
+            *d = instance([4.0 * k as f32, 0.0, 0.0], 0xAB_CD00 + k as u32, 0xFF);
+            d[13] = 0x92_3400 + k as u32;
+        }
+        let records = [0u32; 8 * 4];
+        let start = records.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+        let mut srv = [0u32; 10];
+        (srv[1], srv[4]) = (11, TOP as u32);
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32 * 2);
+        let [lo, hi] = halves(VA_A + (OUT - VERTICES) as u64);
+        for turn in 0..3 {
+            let descs = [build(BOTTOM, 1, &geometry, 1), build(TOP, 0, instances.as_flattened(), 300)];
+            let mut list = NativeList::default();
+            list.cmds.push(Cmd::Structures(Rc::new(rt::builds(2, descs.as_ptr() as u64, 80))));
+            super::run(&t.host, &[&list]);
+            const NONE: u32 = 0xEEEE_EEEE;
+            fx.put(OUT, &[NONE; 12 * 32]);
+            dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, 1);
+            let got = fx.get(OUT, 12 * 32);
+            for (lane, got) in got.chunks_exact(12).enumerate() {
+                let want = if (2..30).contains(&lane) {
+                    let k = (lane - 2) / 4;
+                    let at = if turn % 2 == 0 { 40 * k + 17 } else { 299 - (40 * k + 17) };
+                    [at as u32, 0xAB_CD00 + k as u32, 0x92_3400 + k as u32]
+                } else {
+                    [NONE; 3]
+                };
+                assert_eq!(got[..3], want, "lane {lane}, turn {turn}, seated {seated}");
+            }
+            instances.reverse();
+        }
     }
 }
 
@@ -520,7 +599,7 @@ fn a_ruled_walk_asks_its_own_code_of_every_candidate() {
 fn a_ray_query_keeps_its_bounds() {
     // With no candidate allowed only what the host commits itself is met; within 6, only the first.
     let first = |opaque, x| (opaque == 1 && matches!(x, 2..=5)).then_some((5.0, 0xFF));
-    ruled(RULED, Bounds { reach: None, candidates: 0 }, BEHIND, first);
+    ruled(RULED, Bounds { candidates: 0, ..Bounds::default() }, BEHIND, first);
     ruled(RULED, Bounds { reach: Some(6.0f32.to_bits()), ..Bounds::default() }, BEHIND, first);
 }
 

@@ -407,6 +407,28 @@ define_class!(
                 }
             });
         }
+        #[unsafe(method(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:))]
+        fn refit_structure(
+            &self,
+            source: &Structure,
+            desc: &MTLAccelerationStructureDescriptor,
+            destination: Option<&Structure>,
+            scratch: Option<&Buf>,
+            offset: usize,
+        ) {
+            let (source, desc) = (source.retain(), desc.retain());
+            let destination = destination.map(Message::retain);
+            let scratch = scratch.map(Message::retain);
+            self.push(move |p| {
+                if let Encoder::Structures(e) = &p.on {
+                    unsafe {
+                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &source, &desc, destination.as_deref(), scratch.as_deref(), offset,
+                        )
+                    }
+                }
+            });
+        }
     }
 
     /// The blit encoder.
@@ -901,6 +923,45 @@ mod tests {
     #[test]
     fn a_recording_replayed_on_the_encode_thread_keeps_the_order() {
         fills_land_in_order(Mode::Thread);
+    }
+
+    /// What leaves a heap's residency set stays in it until the encode thread has caught up, however long that takes, and
+    /// a stop can go ahead meanwhile (#357).
+    #[test]
+    fn a_residency_set_waits_for_the_encode_thread_and_lets_a_stop_through() {
+        use super::super::*;
+        const BEHIND: Duration = Duration::from_millis(1500);
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+        let Some(set) = &heap.set else { return };
+        let texture = m
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+            .unwrap();
+        m.write_texture(&heap, 0, &texture, 0.0);
+        heap.commit_set(&m);
+        m.clear_entry(&heap, 0);
+        assert_eq!(set.allocationCount(), 2);
+        *PENDING.0.lock().unwrap() += 1;
+        let started = std::time::Instant::now();
+        let stop = std::thread::spawn(|| {
+            std::thread::sleep(BEHIND);
+            // Other tests hold the gate too, but not for long.
+            let through = (0..1000).any(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                RESIDENCY.0.try_write().is_ok()
+            });
+            *PENDING.0.lock().unwrap() -= 1;
+            PENDING.1.notify_all();
+            through
+        });
+        heap.commit_set_eager(&m);
+        assert!(
+            started.elapsed() >= BEHIND,
+            "it gave up after {:?}",
+            started.elapsed()
+        );
+        assert!(stop.join().unwrap(), "the wait keeps the gate from a stop");
+        assert_eq!(set.allocationCount(), 1);
     }
 
     #[test]

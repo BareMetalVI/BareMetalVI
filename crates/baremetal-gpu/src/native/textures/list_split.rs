@@ -525,11 +525,12 @@ impl Scratch {
                     let size = size.min(u64::from(u32::MAX)) as u32;
                     self.decoded.push((k, guest_buffer(addr, size, cbv)));
                 } else if is_direct_guest(&record) {
+                    // SAFETY: as above.
+                    let slot = unsafe { load_slot(handle(k), true) };
                     if let Some(read) = &mut read {
-                        read.unfinished += u64::from(guest_buffer_readable(&record[4..12]));
+                        read.slot(first + k, &slot);
                     }
-                    let view = direct(s, heap, first + k, true);
-                    self.decoded.extend(view.map(|view| (k, view)));
+                    self.decoded.extend(direct_in(&slot).map(|view| (k, view)));
                 } else if let Some(view) = self.views.get(&record) {
                     self.decoded.push((k, view));
                 } else {

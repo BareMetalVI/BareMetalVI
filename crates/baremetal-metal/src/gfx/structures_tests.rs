@@ -66,7 +66,13 @@ impl Bench {
 
     /// With `bytes` of title memory.
     fn with(bytes: usize) -> Option<Bench> {
+        Bench::of(bytes, 0)
+    }
+
+    /// The same, its top levels refitted at most `tops` times in a row.
+    fn of(bytes: usize, tops: u32) -> Option<Bench> {
         let metal = Metal::new().ok()?.with_residency_sets(true);
+        let metal = metal.with_top_refits(tops);
         if !metal.dev.supportsRaytracing() || !metal.pool_sets {
             return None;
         }
@@ -133,18 +139,22 @@ impl Bench {
         run(&cb)
     }
 
-    fn submit(&self, ops: &[StructureOp]) {
-        let made = self.prepare(ops);
+    /// Submits `made`, to run once `waits` are at their values.
+    fn send(&self, made: Rc<dyn Any>, waits: &[(&Fence, u64)]) {
         self.serial.set(self.serial.get() + 1);
         let passes = [Pass::Structures(made)];
         let work = PassSubmission {
-            waits: &[],
+            waits,
             passes: &passes,
             signals: &[(&self.fence, self.serial.get())],
         };
         self.metal
             .submit_passes(&self.queue, &work)
             .expect("the builds are encoded");
+    }
+
+    fn submit(&self, ops: &[StructureOp]) {
+        self.send(self.prepare(ops), &[]);
         assert!(
             self.metal.wait(&self.fence, self.serial.get(), 10_000),
             "the builds finish"
@@ -156,6 +166,21 @@ impl Bench {
         }
     }
 
+    /// Waits until what the GPU says about the builds so far has arrived.
+    fn hear(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let told = |b: &Rc<Built>| {
+            let (tree, seats) = (b.tree.borrow(), b.seats.borrow());
+            let built = |(_, s): &(u32, Seats)| s.built.load(Relaxed) || !b.whole();
+            tree.as_ref().is_none_or(refit::Tree::told) && seats.as_ref().is_none_or(built)
+        };
+        let s = self.metal.structures().unwrap().borrow();
+        while !s.map.values().all(told) {
+            assert!(std::time::Instant::now() < until, "the reports land");
+            std::thread::yield_now();
+        }
+    }
+
     /// What rays from `at` (x, y) hit in the top level at `title`.
     fn trace(&self, title: Option<u64>, at: &[[f32; 2]]) -> Vec<Hit> {
         self.traced(title, at).0
@@ -163,6 +188,18 @@ impl Bench {
 
     /// The hits, and the GPU milliseconds they took.
     fn traced(&self, title: Option<u64>, at: &[[f32; 2]]) -> (Vec<Hit>, f64) {
+        let (cb, out) = self.shoot(title, at);
+        let ms = end(&cb);
+        (hits(&out, at.len()), ms)
+    }
+
+    /// The same without the wait, in the order of the queue's submissions: its command buffer, and
+    /// where the hits go.
+    fn shoot(
+        &self,
+        title: Option<u64>,
+        at: &[[f32; 2]],
+    ) -> (Retained<ProtocolObject<dyn MTLCommandBuffer>>, RawBuffer) {
         let header = self.metal.structure_header(title).unwrap();
         let s = self.metal.structures().unwrap().borrow();
         let built = title
@@ -186,6 +223,8 @@ impl Bench {
             .newBufferWithLength_options(at.len() * size_of::<Hit>(), shared)
             .unwrap();
         let cb = self.queue.0.commandBuffer().unwrap();
+        let order = &self.queue.3;
+        fast_order::wait(&cb, &self.queue.2, order.get());
         let e = Encoding(cb.computeCommandEncoder().unwrap());
         e.setComputePipelineState(&self.trace);
         // SAFETY: the buffers the kernel declares, large enough for its threads.
@@ -201,12 +240,10 @@ impl Bench {
         };
         e.dispatchThreads_threadsPerThreadgroup(size(at.len()), size(32));
         e.end();
-        let ms = run(&cb);
-        // SAFETY: the kernel wrote a `Hit` a ray.
-        let hits = (0..at.len())
-            .map(|i| unsafe { out.contents().as_ptr().cast::<Hit>().add(i).read() })
-            .collect();
-        (hits, ms)
+        order.set(order.get() + 1);
+        fast_order::signal(&cb, &self.queue.2, order.get());
+        cb.commit();
+        (cb, out)
     }
 
     fn counts(&self) -> Counts {
@@ -217,6 +254,20 @@ impl Bench {
 /// Runs `cb` to its end: its GPU milliseconds.
 fn run(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> f64 {
     cb.commit();
+    end(cb)
+}
+
+/// What `n` rays of an ended command buffer wrote.
+fn hits(out: &RawBuffer, n: usize) -> Vec<Hit> {
+    assert!(n * size_of::<Hit>() <= out.length());
+    // SAFETY: inside the buffer, where the kernel wrote a `Hit` a ray.
+    (0..n)
+        .map(|i| unsafe { out.contents().as_ptr().cast::<Hit>().add(i).read() })
+        .collect()
+}
+
+/// Waits for the end of a committed command buffer.
+fn end(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> f64 {
     cb.waitUntilCompleted();
     assert!(cb.error().is_none(), "{:?}", cb.error());
     (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
@@ -252,6 +303,7 @@ fn bottom(dest: u64, flags: u32, geometries: Vec<Geometry>) -> StructureOp {
     StructureOp::Build(Job {
         dest,
         flags,
+        source: (flags & PERFORM_UPDATE != 0).then_some(dest),
         level: Level::Bottom(geometries),
     })
 }
@@ -273,6 +325,7 @@ fn top(dest: u64, instances: Vec<[u32; 16]>) -> StructureOp {
     StructureOp::Build(Job {
         dest,
         flags: 0,
+        source: None,
         level: Level::Top(instances),
     })
 }
@@ -726,4 +779,730 @@ fn what_merging_calls_saves() {
             );
         }
     }
+}
+
+/// The 8 * 8 * 2 triangles of [`sheet`].
+fn sheet_indices() -> Vec<[u32; 6]> {
+    (0..64)
+        .map(|i| i + i / 8)
+        .map(|v| [v, v + 1, v + 9, v + 1, v + 10, v + 9])
+        .collect()
+}
+
+/// A sheet of 8 * 8 * 2 triangles in 32-bit indices at 0, and its corners at 0x1000 as they stand
+/// at `time`.
+fn sheet(b: &Bench, time: f32) -> Geometry {
+    sheet_at(b, time, 0x1000)
+}
+
+/// The same with its corners at `at`.
+fn sheet_at(b: &Bench, time: f32, at: usize) -> Geometry {
+    let ib = sheet_indices();
+    let corners: Vec<[f32; 3]> = (0..81)
+        .map(|i| [(i % 9) as f32, (i / 9) as f32])
+        .map(|[x, y]| [x + time * 0.1 * y, y, (x + time).sin() * 2.0 + y * 0.3])
+        .collect();
+    let (ib, vb) = (b.put(0, &ib), b.put(at, &corners));
+    geometry([42, 6], 384, 81, ib, vb, 12, 384 * 4)
+}
+
+const UPDATE: u32 = ALLOW_UPDATE | PERFORM_UPDATE;
+
+impl Bench {
+    /// With `BAREMETAL_METAL_RT_REFIT` on.
+    fn refitting() -> Option<Bench> {
+        Bench::refitting_too(0)
+    }
+
+    /// And with top levels refitted at most `tops` times in a row.
+    fn refitting_too(tops: u32) -> Option<Bench> {
+        refit::BEGUN.store(false, Relaxed);
+        refit::OFF_UNTIL.store(0, Relaxed);
+        refit::TEST_ON.set(true);
+        let b = Bench::of(1 << 20, tops);
+        // They count full builds, so without the environment's `BAREMETAL_METAL_RT_REFIT_BUNCH`.
+        let b = b.inspect(|b| b.metal.structures().unwrap().borrow_mut().bunch = false);
+        refit::TEST_ON.set(false);
+        b
+    }
+
+    /// Builds or updates the level of `g`, waits for its report, and traces it from a grid of rays.
+    fn frame(&self, flags: u32, g: Geometry) -> Vec<Hit> {
+        let instances = vec![instance([0.0; 3], 5, 0xFF, 0, BOTTOM)];
+        self.submit(&[bottom(BOTTOM, flags, vec![g]), top(TOP, instances)]);
+        self.hear();
+        self.trace(Some(TOP), &grid())
+    }
+
+    fn refits(&self) -> refit::Counts {
+        let s = self.metal.structures().unwrap().borrow();
+        s.reports.as_ref().unwrap().1
+    }
+}
+
+fn grid() -> Vec<[f32; 2]> {
+    (0..400)
+        .map(|i| [(i % 20) as f32 * 0.43 + 0.03, (i / 20) as f32 * 0.41 + 0.07])
+        .collect()
+}
+
+/// The distances agree to a float's last bits and the rest exactly.
+fn assert_same(a: &[Hit], b: &[Hit], what: &str) {
+    assert!(a.iter().any(|h| h.user == 5), "{what}: the rays meet it");
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        let near = Hit {
+            distance: b.distance,
+            ..*a
+        };
+        assert!(
+            near == *b && (a.distance - b.distance).abs() < 1e-3,
+            "{what}, ray {i}: {a:?} {b:?}"
+        );
+    }
+}
+
+/// The rules alone, without a GPU: each report has landed by the next update.
+#[test]
+fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
+    refit::OFF_UNTIL.store(0, Relaxed);
+    let (mut counts, mut tree) = (refit::Counts::default(), None);
+    let bunched = Cell::new(None);
+    // Whether an update is a refit: of indices at `ib` that add up to `sum`, a corner bad or not.
+    let mut refits = |ib: u64, sum: u32, bad: u32| {
+        let g = vec![geometry([42, 6], 3, 3, ib, 0, 12, 12)];
+        let level = Level::Bottom(g.clone());
+        let (dest, source, flags) = (BOTTOM, Some(BOTTOM), UPDATE);
+        let job = Job {
+            dest,
+            flags,
+            source,
+            level,
+        };
+        let (mut t, refit) = refit::next(&job, &g, bunched.get(), tree.take(), &mut counts);
+        let report = refit::Report::default();
+        t.wait_for(&report, 0..2, refit);
+        report.set(Box::new([[sum, 0], [0, bad]])).unwrap();
+        tree = Some(t);
+        refit
+    };
+    let went: Vec<bool> = (0..100).map(|_| refits(0, 7, 0)).collect();
+    assert_eq!(went[..4], [false; 4]);
+    let full_in = |w: &[bool]| w.iter().filter(|r| !**r).count();
+    // The first round is shorter, by the address.
+    assert!(
+        (4..11).any(|i| went[i..].chunks_exact(8).all(|w| full_in(w) == 1 && !w[0])),
+        "{went:?}"
+    );
+    while refits(0, 7, 0) {}
+    assert_eq!(
+        [refits(0, 7, 1), refits(0, 7, 0), refits(0, 7, 0)],
+        [true, false, true],
+        "bad"
+    );
+    assert_eq!(
+        [refits(64, 7, 0), refits(64, 7, 0)],
+        [false; 2],
+        "another address"
+    );
+    while !refits(64, 7, 0) {}
+    assert_eq!(
+        [refits(64, 8, 0), refits(64, 8, 0), refits(64, 8, 0)],
+        [true, false, true],
+        "sum"
+    );
+    let full: Vec<u32> = (0..96)
+        .filter(|&frame| {
+            bunched.set(Some(frame));
+            !refits(64, 8, 0)
+        })
+        .collect();
+    assert_eq!((full.len(), full[0] % 4), (6, 0), "bunched: {full:?}");
+    assert!(full.windows(2).all(|w| w[1] == w[0] + 16), "{full:?}");
+    // One whose turn never comes.
+    bunched.set(Some(1));
+    let went: Vec<bool> = (0..64).map(|_| refits(64, 8, 0)).collect();
+    assert!(went.windows(16).all(|w| full_in(w) == 1), "{went:?}");
+    bunched.set(None);
+    refit::OFF_UNTIL.store(u64::MAX, Relaxed);
+    assert!((0..20).all(|_| !refits(64, 8, 0)), "off");
+    refit::OFF_UNTIL.store(0, Relaxed);
+}
+
+#[test]
+fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
+    hits_the_same_with_a_full_build_in(8);
+}
+
+/// `BAREMETAL_METAL_RT_REFIT_BUNCH`.
+#[test]
+fn bunched_refits_hit_what_full_builds_do() {
+    hits_the_same_with_a_full_build_in(16);
+}
+
+fn hits_the_same_with_a_full_build_in(updates: u64) {
+    let (Some(a), Some(b)) = (Bench::refitting(), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    a.metal.structures().unwrap().borrow_mut().bunch = updates == 16;
+    a.frame(ALLOW_UPDATE, sheet(&a, 0.0));
+    for t in 1..=340 {
+        let time = t as f32 * 0.05;
+        let met = a.frame(UPDATE, sheet(&a, time));
+        if t % 20 == 0 {
+            let full = b.frame(UPDATE, sheet(&b, time));
+            assert_same(&met, &full, &format!("update {t}"));
+        }
+    }
+    let c = a.refits();
+    let (settling, due) = (c.full(refit::Why::Settling), c.full(refit::Why::Due));
+    assert_eq!((settling, c.refits + due), (3, 337), "{c}");
+    let every = 337 / updates;
+    assert!((every..=every + 1).contains(&due), "one in {updates}: {c}");
+}
+
+/// `BAREMETAL_METAL_RT_HOLD`.
+#[test]
+fn a_held_frame_builds_nothing_and_its_rays_miss() {
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    b.frame(ALLOW_UPDATE, sheet(&b, 0.0));
+    let before = b.counts();
+    refit::TEST_HOLDS.set(true);
+    let held = b.frame(UPDATE, sheet(&b, 1.0));
+    // One the title does not update is built all the same: it may never come again.
+    b.submit(&[bottom(BOTTOM + 0x100, 0, vec![sheet(&b, 1.0)])]);
+    refit::TEST_HOLDS.set(false);
+    let after = b.counts();
+    assert!(held.iter().all(|h| h.user != 5), "a ray met a held level");
+    assert_eq!(
+        [after.bottoms - before.bottoms, after.tops - before.tops],
+        [1, 0]
+    );
+    let met = b.frame(UPDATE, sheet(&b, 2.0));
+    let fresh = Bench::new().unwrap();
+    assert_same(
+        &met,
+        &fresh.frame(ALLOW_UPDATE, sheet(&fresh, 2.0)),
+        "after",
+    );
+}
+
+/// The completion handler of every command buffer tells the watch, which counts only those of
+/// submissions that trace rays.
+#[test]
+fn a_slow_or_failed_command_buffer_ends_refits() {
+    let Some(b) = Bench::refitting() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let submit = || b.submit(&[bottom(BOTTOM, UPDATE, vec![sheet(&b, 1.0)])]);
+    let off = || b.refits().full(refit::Why::Off);
+    b.frame(ALLOW_UPDATE, sheet(&b, 1.0));
+    refit::ended(u64::MAX, true);
+    (0..8).for_each(|_| drop(b.frame(UPDATE, sheet(&b, 1.0))));
+    assert!(b.refits().refits > 0 && off() == 0, "{}", b.refits());
+    // The last frame's trace has asked for a header: this one may trace, those after it do not.
+    submit();
+    refit::SLOW.store(0, Relaxed);
+    (0..3).for_each(|_| submit());
+    assert_eq!(off(), 0, "slow, but without rays");
+    b.metal.structure_header(Some(TOP));
+    submit();
+    refit::SLOW.store(100_000_000, Relaxed);
+    (0..3).for_each(|_| submit());
+    assert_eq!(off(), 3, "one with rays was slow");
+    let pause_ends = || refit::OFF_UNTIL.swap(0, Relaxed);
+    assert_ne!(pause_ends(), u64::MAX, "a pause");
+    submit();
+    assert_eq!(off(), 3);
+    refit::ended(0, true);
+    submit();
+    assert_eq!((off(), pause_ends()), (4, u64::MAX), "one failed");
+}
+
+/// No GPU: `BEGUN` and the rest are this process's, and tests run one at a time.
+#[test]
+fn refits_pause_after_a_slow_command_buffer_a_few_times_a_session() {
+    refit::BEGUN.store(true, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
+    refit::PAUSED.store(0, Relaxed);
+    let slow = || refit::ended(u64::MAX, false);
+    refit::ended(1, false);
+    assert!(refit::may(true) && refit::may(false), "a quick one");
+    for n in 1..=refit::PAUSES {
+        slow();
+        assert!(!refit::may(true) && !refit::may(false));
+        slow();
+        assert_eq!(refit::PAUSED.load(Relaxed), n, "one in a pause begins none");
+        assert_ne!(refit::OFF_UNTIL.swap(0, Relaxed), u64::MAX);
+        assert!(refit::may(true) && refit::may(false), "the pause is over");
+    }
+    slow();
+    assert_eq!(
+        refit::OFF_UNTIL.swap(0, Relaxed),
+        u64::MAX,
+        "once too often"
+    );
+    refit::PAUSED.store(0, Relaxed);
+}
+
+/// `BAREMETAL_ENCODE_THREAD`: a call its recorder does not answer ends the process. What is
+/// refitted is the same as without it, round after round.
+fn is_refitted_alike_on_the_encode_thread(rounds: u32) {
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let time = |t: usize| t as f32 * 0.05;
+    let full: Vec<_> = (0..13)
+        .map(|t| b.frame(UPDATE, sheet(&b, time(t))))
+        .collect();
+    let mut without = None;
+    for round in 0..=rounds {
+        set_encode_thread(Some(round > 0));
+        let a = Bench::refitting().expect("as the one above");
+        for (t, full) in full.iter().enumerate() {
+            let flags = if t == 0 { ALLOW_UPDATE } else { UPDATE };
+            let met = a.frame(flags, sheet(&a, time(t)));
+            assert_same(&met, full, &format!("round {round}, update {t}"));
+        }
+        set_encode_thread(None);
+        let c = a.refits();
+        assert!(c.refits > 0 && c.full(refit::Why::Due) > 0, "{c}");
+        let c = c.to_string();
+        assert_eq!(c, *without.get_or_insert(c.clone()), "round {round}");
+    }
+}
+
+#[test]
+fn a_refit_made_on_the_encode_thread_hits_the_same() {
+    is_refitted_alike_on_the_encode_thread(1);
+}
+
+#[test]
+#[ignore = "the one above, two hundred times"]
+fn refits_made_on_the_encode_thread_always_hit_the_same() {
+    is_refitted_alike_on_the_encode_thread(200);
+}
+
+/// As in the game, which prepares a frame while the GPU is behind with those before it: here it is
+/// held back by more frames than a level has full builds first. Nothing is refitted before a build
+/// of it is known to have finished, and the rays of each frame hit what they hit in full builds.
+#[test]
+fn refits_made_ahead_of_the_gpu_hit_the_same() {
+    const BEHIND: usize = 6;
+    let (Some(a), Some(b)) = (Bench::refitting_too(4), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    // The wait for the gate is no slow command buffer.
+    refit::SLOW.store(u64::MAX, Relaxed);
+    let gate = a.metal.create_fence(0).unwrap();
+    let ops = |b: &Bench, t: usize| {
+        let g = sheet_at(b, t as f32 * 0.05, 0x1000 + 0x400 * (t % 8));
+        // Side by side, none at another's depth. The camera moves, and the title gives them in
+        // another order each frame.
+        let mut all: Vec<_> = (0..40u32)
+            .map(|i| {
+                let [x, y] = [i % 8, i / 8].map(|k| k as f32 * 1.1);
+                let at = [x + 0.0037 - t as f32 * 0.01, y + 0.0021, i as f32];
+                let mut d = instance(at, i + 1, 0xFF, 3 * i, BOTTOM);
+                for k in [0, 5, 10] {
+                    d[k] = 0.125f32.to_bits();
+                }
+                d
+            })
+            .collect();
+        all.rotate_left(t * 7 % 40);
+        let flags = if t == 0 { ALLOW_UPDATE } else { UPDATE };
+        [bottom(BOTTOM, flags, vec![g]), top(TOP, all)]
+    };
+    // First, since a submission that is waited for waits for all there are.
+    let full: Vec<_> = (0..200)
+        .map(|t| {
+            b.submit(&ops(&b, t));
+            b.trace(Some(TOP), &grid())
+        })
+        .collect();
+    let mut behind = VecDeque::new();
+    set_encode_thread(Some(true));
+    for t in 0..200 + BEHIND {
+        if t >= BEHIND {
+            let ended = t - BEHIND;
+            a.metal.signal(&gate, ended as u64 + 1);
+            let (cb, out): (Retained<ProtocolObject<dyn MTLCommandBuffer>>, RawBuffer) =
+                behind.pop_front().expect("frames in flight");
+            end(&cb);
+            let full = &full[ended];
+            assert!(full.iter().filter(|h| h.distance > 0.0).count() > 100);
+            for (i, (met, full)) in hits(&out, 400).iter().map(numbered).zip(full).enumerate() {
+                // On an edge that two triangles share, either may be the one.
+                let near = Hit {
+                    distance: full.distance,
+                    primitive: full.primitive,
+                    ..met
+                };
+                assert!(
+                    near == *full && (met.distance - full.distance).abs() < 1e-3,
+                    "frame {ended}, ray {i}: {met:?} {full:?}"
+                );
+            }
+        }
+        if t < 200 {
+            a.send(a.prepare(&ops(&a, t)), &[(&gate, t as u64 + 1)]);
+            behind.push_back(a.shoot(Some(TOP), &grid()));
+        }
+        if t < BEHIND {
+            let made = [a.refits().refits, a.counts().top_refits];
+            assert_eq!(made, [0; 2], "frame {t}: nothing has been built yet");
+        }
+    }
+    set_encode_thread(None);
+    refit::SLOW.store(100_000_000, Relaxed);
+    let (bottoms, tops) = (a.refits(), a.counts().top_refits);
+    println!("{bottoms}, {tops} of 200 top levels refitted");
+    assert!(bottoms.refits > 150 && tops > 140, "{bottoms} {tops}");
+
+    // The encode thread was refused an encoder: the command buffer ends well, but built nothing.
+    let mut made = ops(&a, 0);
+    if let StructureOp::Build(job) = &mut made[1] {
+        job.dest += 0x100;
+    }
+    let made = a.prepare(&made);
+    let p = made.downcast_ref::<Prepared>().unwrap();
+    p.lost.store(true, Relaxed);
+    let (built, report) = (p.built[0].clone(), p.report.clone());
+    a.send(made, &[]);
+    end(&a.shoot(None, &grid()).0);
+    a.hear();
+    assert_eq!(report.get().map(|words| words.len()), Some(0));
+    assert!(!built.load(Relaxed));
+}
+
+#[test]
+fn what_a_refit_cannot_follow_is_built_in_full() {
+    use refit::Why;
+    let (Some(a), Some(b)) = (Bench::refitting(), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    // One frame on both, and the refits and full builds for `why` it took.
+    let frame = |flags, make: &dyn Fn(&Bench) -> Geometry, why, what: &str| {
+        let before = a.refits();
+        let met = a.frame(flags, make(&a));
+        let after = a.refits();
+        (
+            assert_same(&met, &b.frame(flags, make(&b)), what),
+            [
+                after.refits - before.refits,
+                after.full(why) - before.full(why),
+            ],
+        )
+            .1
+    };
+    let plain = |b: &Bench| sheet(b, 1.0);
+    // To the start of a round: what comes next is refitted, if a refit can follow it.
+    let settle = || {
+        let due = a.refits().full(Why::Due);
+        for _ in 0..20 {
+            a.frame(UPDATE, plain(&a));
+            if a.refits().full(Why::Due) > due {
+                break;
+            }
+        }
+        assert_eq!(frame(UPDATE, &plain, Why::Due, "settled"), [1, 0]);
+    };
+    a.frame(ALLOW_UPDATE, plain(&a));
+    settle();
+
+    // Other index bytes at the same address: seen by the pass of the update that has them.
+    let turned = |b: &Bench| {
+        let g = plain(b);
+        let ib: Vec<[u32; 6]> = (0..64)
+            .rev()
+            .map(|i| i + i / 8)
+            .map(|v| [v, v + 1, v + 10, v, v + 10, v + 9])
+            .collect();
+        b.put(0, &ib);
+        g
+    };
+    a.frame(UPDATE, turned(&a));
+    assert_eq!(frame(UPDATE, &turned, Why::Indices, "indices"), [0, 1]);
+    assert_eq!(frame(UPDATE, &turned, Why::Indices, "after"), [1, 0]);
+    a.frame(UPDATE, plain(&a));
+    settle();
+
+    // The same indices at another address: seen by the update itself.
+    let elsewhere = |b: &Bench| Geometry {
+        ib: b.put(0x4000, &sheet_indices()),
+        ..plain(b)
+    };
+    assert_eq!(frame(UPDATE, &elsewhere, Why::Shape, "address"), [0, 1]);
+    settle();
+
+    let fewer = |b: &Bench| Geometry {
+        indices: 300,
+        ..plain(b)
+    };
+    assert_eq!(frame(UPDATE, &fewer, Why::Shape, "count"), [0, 1]);
+    settle();
+
+    // The last build had to be made to allow it.
+    assert_eq!(frame(0, &plain, Why::NotAsked, "a build"), [0, 1]);
+    assert_eq!(frame(UPDATE, &plain, Why::New, "not allowed"), [0, 1]);
+    settle();
+
+    // An update of another structure.
+    let from = |source| {
+        let level = Level::Bottom(vec![plain(&a)]);
+        StructureOp::Build(Job {
+            dest: BOTTOM,
+            flags: UPDATE,
+            source,
+            level,
+        })
+    };
+    a.submit(&[from(Some(BOTTOM + 1)), from(None)]);
+    assert_eq!(a.refits().full(Why::Source), 2);
+    settle();
+
+    // A submission that was dropped.
+    let update = || a.prepare(&[bottom(BOTTOM, UPDATE, vec![plain(&a)])]);
+    let made = update();
+    let builds = &made.downcast_ref::<Prepared>().unwrap().stages[0];
+    assert!(
+        builds.len() == 1 && builds[0].refit,
+        "Metal is told to refit"
+    );
+    drop(made);
+    assert_eq!(frame(UPDATE, &plain, Why::New, "dropped"), [0, 1]);
+    settle();
+    // One dropped once another update was made over it.
+    let made = update();
+    a.submit(&[bottom(BOTTOM, UPDATE, vec![plain(&a)])]);
+    drop(made);
+    assert_eq!(frame(UPDATE, &plain, Why::Lost, "lost"), [0, 1]);
+    settle();
+
+    // Vertices that no pass reads.
+    let raw = |b: &Bench| {
+        let half = [[0u16, 0, 0, 0], [0x4400, 0, 0, 0], [0, 0x4400, 0, 0]];
+        let ib = b.put(0x800, &[0u32, 1, 2]);
+        geometry([42, 10], 3, 3, ib, b.put(0x3000, &half), 8, 12)
+    };
+    a.frame(UPDATE, raw(&a));
+    assert_eq!(frame(UPDATE, &raw, Why::Format, "raw"), [0, 1]);
+
+    // A corner missing from the first builds would stay missing: full builds until one has it.
+    let torn = |b: &Bench| {
+        let g = plain(b);
+        b.put(0x1000 + 40 * 12, &[f32::NAN; 3]);
+        g
+    };
+    a.frame(UPDATE, torn(&a));
+    for _ in 0..6 {
+        assert_eq!(frame(UPDATE, &torn, Why::Due, "torn"), [0, 0]);
+    }
+    assert_eq!(frame(UPDATE, &torn, Why::Dropped, "torn"), [0, 1]);
+    assert_eq!(frame(UPDATE, &plain, Why::Dropped, "mended"), [0, 1]);
+    assert_eq!(frame(UPDATE, &plain, Why::Due, "whole"), [1, 0]);
+    // One that goes bad in a refit is at the mesh's origin there, and the next build is full.
+    let met = a.frame(UPDATE, torn(&a));
+    let g = plain(&b);
+    b.put(0x1000 + 40 * 12, &[0.0f32; 3]);
+    assert_same(&met, &b.frame(UPDATE, g), "at the origin");
+    assert_eq!(frame(UPDATE, &plain, Why::Dropped, "healed"), [0, 1]);
+    assert_eq!(frame(UPDATE, &plain, Why::Due, "whole again"), [1, 0]);
+}
+
+/// `hit` with the title's numbers, as a ray program reads them (`Bounds::seated`).
+fn numbered(hit: &Hit) -> Hit {
+    Hit {
+        instance: (hit.user >> 16 & 0xFF00) | hit.contribution >> 24,
+        user: hit.user & 0xFF_FFFF,
+        contribution: hit.contribution & 0xFF_FFFF,
+        ..*hit
+    }
+}
+
+/// `BAREMETAL_METAL_RT_TOP_REFIT`: while instances keep their seats a top level is refitted, over
+/// bottom levels built again under it, and rays hit what they hit in one built for the same
+/// instances: after all moved a little, after a few went, came or were given another place, bottom
+/// level, ID or mask. The steps are those of WinMac's test (sahib453/WinMac, GPL-3.0-or-later),
+/// crates/winmac-gpu/src/metal/tests.rs.
+#[test]
+fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
+    const SQUARES: u64 = BOTTOM;
+    const TRIANGLES: u64 = BOTTOM + 0x100;
+    refit::BEGUN.store(false, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
+    refit::hold_refits(false, false, false, false);
+    let (Some(a), Some(b)) = (Bench::of(1 << 20, 4), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let rays: Vec<_> = (0..64 * 56)
+        .map(|i| [(i % 64) as f32, (i / 64) as f32])
+        .map(|[x, y]| [x * 0.2631 + 0.013, y * 0.2573 + 0.017])
+        .collect();
+    let level = |b: &Bench, dest: u64, corners: &[[f32; 3]]| {
+        let (n, vb) = (
+            corners.len() as u32,
+            b.put((dest - BOTTOM) as usize, corners),
+        );
+        bottom(dest, 0, vec![geometry([0, 6], 0, n, 0, vb, 12, 0)])
+    };
+    let mut turn = 0;
+    let mut step = |what: &str, instances: &[[u32; 16]], refit: bool| {
+        turn += 1;
+        let s = 0.7 + turn as f32 * 0.01;
+        let before = a.counts().top_refits;
+        let [met, full] = [&a, &b].map(|b| {
+            let square = [
+                [0.0; 3],
+                [s, 0.0, 0.0],
+                [0.0, s, 0.0],
+                [s, 0.0, 0.0],
+                [s, s, 0.0],
+                [0.0, s, 0.0],
+            ];
+            b.submit(&[
+                level(b, SQUARES, &square),
+                level(b, TRIANGLES, &square[..3]),
+                top(TOP, instances.to_vec()),
+            ]);
+            b.hear();
+            b.trace(Some(TOP), &rays)
+        });
+        assert_eq!(
+            a.counts().top_refits - before,
+            u64::from(refit),
+            "{what}: a refit or not"
+        );
+        // By their places 846 rays meet one in the step with the fewest.
+        assert!(
+            full.iter().filter(|h| h.distance > 0.0).count() > 500,
+            "{what}: hits"
+        );
+        for (i, (a, b)) in met.iter().map(numbered).zip(&full).enumerate() {
+            let near = Hit {
+                distance: b.distance,
+                ..a
+            };
+            let same = near == *b && (a.distance - b.distance).abs() < 1e-4;
+            assert!(same, "{what}, ray {i}: {a:?} {b:?}");
+        }
+    };
+    let at = |d: &mut [u32; 16], by: [f32; 3]| {
+        for (k, by) in by.into_iter().enumerate() {
+            d[4 * k + 3] = (f32::from_bits(d[4 * k + 3]) + by).to_bits();
+        }
+    };
+    // No two at one depth, so that the closest is never a matter of order.
+    let one = |i: u32, [x, y, z]: [f32; 3], bottom| {
+        instance([x, y, z + i as f32 * 1e-3], i + 1, 0xFF, 3 * i, bottom)
+    };
+    let mut all: Vec<_> = (0..200u32)
+        .map(|i| (i, [(i % 16) as f32, (i / 16) as f32, (i % 7) as f32]))
+        .map(|(i, at)| one(i, at, if i % 3 == 0 { TRIANGLES } else { SQUARES }))
+        .collect();
+    // One of all zeros, as the title has some: what comes to it later is hit all the same.
+    let zeros = instance([0.0; 3], 61, 0xFF, 7, SQUARES);
+    let real = std::mem::replace(&mut all[60], zeros);
+    all[60][..12].fill(0);
+    step("the first build", &all, false);
+    all[60] = real;
+    for (i, d) in all.iter_mut().enumerate() {
+        at(d, [0.1 * (i % 5) as f32, 0.0, 0.0]);
+    }
+    step("all moved a little", &all, true);
+    all.truncate(199);
+    step("one went", &all, true);
+    for d in &mut all {
+        at(d, [0.7, 0.9, 1.5]);
+    }
+    all.reverse();
+    all.swap(3, 150);
+    step("the camera moved, and another order", &all, true);
+    all.push(one(500, [2.3, 13.5, 3.0], SQUARES));
+    all[20] = one(700, [9.5, 13.2, 9.0], TRIANGLES);
+    all[40][12] &= 0x00FF_FFFF;
+    all[41][12] = 900 | 0xFF << 24;
+    step(
+        "one came, one elsewhere, one masked out, one with another ID",
+        &all,
+        true,
+    );
+    step("due after four refits", &all, false);
+    for d in all.iter_mut().take(40) {
+        at(d, [0.0, 9.0, 0.0]);
+    }
+    step("forty moved nine metres", &all, false);
+    all.extend((0..90).map(|i| {
+        one(
+            1000 + i,
+            [(i % 16) as f32 + 0.2, (i / 16) as f32 + 0.4, 20.0],
+            SQUARES,
+        )
+    }));
+    step("more than there is room for", &all, false);
+    let many = all.clone();
+    all.truncate(150);
+    step("half of them went", &all, false);
+    all.extend_from_slice(&many[150..]);
+    all.extend((0..60).map(|i| one(2000 + i, [(i % 16) as f32 + 0.3, 12.0, 30.0], TRIANGLES)));
+    step("more than ever", &all, false);
+    step("and again", &all, true);
+
+    refit::hold_refits(false, true, false, false);
+    step("an A/B phase holds refits back", &all, false);
+    refit::hold_refits(false, false, false, false);
+    step("the next lets go, and nothing stands to refit", &all, false);
+    step("and again", &all, true);
+    refit::ended(0, true);
+    step("after a command buffer that failed", &all, false);
+    refit::OFF_UNTIL.store(0, Relaxed);
+}
+
+/// Prints what refits cost this thread, against a hash of the index bytes on it.
+#[test]
+#[ignore = "a measurement"]
+fn what_refits_cost_the_cpu() {
+    let (Some(a), Some(b)) = (Bench::refitting(), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    for (name, b) in [("full builds", &b), ("refits", &a)] {
+        let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
+        for t in 0..60 {
+            let g = sheet(b, t as f32 * 0.05);
+            let ops: Vec<_> = (0..40)
+                .map(|k| bottom(0x20_0000 + 0x100 * k, UPDATE, vec![g]))
+                .collect();
+            let from = std::time::Instant::now();
+            let made = b.prepare(&ops);
+            cpu.push(from.elapsed().as_secs_f64() * 1e3);
+            b.metal.submitting_structures(&b.queue);
+            let cb = b.queue.0.commandBuffer().unwrap();
+            let order = Order::new(&b.metal.dev, false);
+            b.metal
+                .encode_structures(&cb, &*made, Some(&order))
+                .unwrap();
+            gpu.push(run(&cb));
+        }
+        let median = |ms: &mut [f64]| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        };
+        println!(
+            "{name}: forty levels prepared in {:.3} ms, {:.3} ms on the GPU",
+            median(&mut cpu[10..]),
+            median(&mut gpu[10..])
+        );
+    }
+    println!("{}", a.refits());
+    let indices = vec![0x1234_5678_9ABCu64; (5 << 20) / 4 / 8];
+    let from = std::time::Instant::now();
+    let hash = indices.iter().fold(0u64, |hash, word| {
+        (hash ^ word)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29)
+    });
+    let ms = from.elapsed().as_secs_f64() * 1e3;
+    println!("1.25 MB of indices hashed in {ms:.3} ms ({hash:x})");
 }

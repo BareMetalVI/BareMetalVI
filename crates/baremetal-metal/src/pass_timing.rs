@@ -424,9 +424,10 @@ impl Samples {
         Some(self.compute_at(a, MTLDispatchType::Concurrent))
     }
 
-    /// A pass descriptor that samples the next pass, of `builds` ray-tracing structures.
-    pub(crate) fn structures(&mut self, builds: usize) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
-        let key = |_: &Programs| key("structures", "builds", builds, &[]);
+    /// A pass descriptor that samples the next pass, of `builds` ray-tracing structures; `what` says
+    /// whether some of them are refits.
+    pub(crate) fn structures(&mut self, what: &str, builds: usize) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
+        let key = |_: &Programs| key("structures", what, builds, &[]);
         let a = self.next(key, Class::Structures, Facts::jobs(builds), Vec::new())?;
         let (buf, a) = self.at(a);
         let d = MTLAccelerationStructurePassDescriptor::accelerationStructurePassDescriptor();
