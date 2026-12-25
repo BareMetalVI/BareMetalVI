@@ -5,6 +5,7 @@
 use super::*;
 use crate::native::ab;
 use crate::native::host::{NativeHost, read_volatile_16};
+use baremetal_backend::guest_descriptor::valid_slot;
 use std::sync::OnceLock;
 
 /// The mode for the next submission. It needs the cache of `BAREMETAL_BAKE_HELD_ONCE`, and the
@@ -28,6 +29,9 @@ pub(in crate::native) fn mode() -> FastMode {
 pub(super) struct Read {
     sets: Vec<(u32, u64)>,
     sum: u64,
+    /// How many of them the title was writing just then: what they name is not known, so this
+    /// never holds.
+    pub(super) unfinished: u64,
 }
 
 pub(in crate::native) struct Entries<B: PresentBackend + DescriptorBackend> {
@@ -62,7 +66,7 @@ fn sum<B: PresentBackend + DescriptorBackend>(
         bits &= bits - 1;
         let handle = (heap.start + at as u64 * step) as *const u8;
         let head = if readable {
-            // SAFETY: the heap's whole range is readable, and `note` keeps `at` inside it.
+            // SAFETY: the heap's whole range is readable, and `at`, which a scan read, inside it.
             unsafe { read_volatile_16(handle) }
         } else {
             let mut head = [0; 16];
@@ -75,40 +79,31 @@ fn sum<B: PresentBackend + DescriptorBackend>(
 }
 
 impl Read {
-    /// Files the entries `bits` of `set` with the `sum` of their hashes.
-    pub(super) fn add(&mut self, set: usize, bits: u64, sum: u64) {
-        self.sum = self.sum.wrapping_add(sum);
+    /// Files entry `at` by the `head` that the scan goes by, never by another load of it. The title
+    /// may empty a table just then and write the same views again: a note from before that would
+    /// still hold afterwards, without the buffers that the scan did not see.
+    #[inline]
+    pub(super) fn entry(&mut self, at: usize, head: [u8; 16]) {
+        self.sum = self.sum.wrapping_add(entry_hash(at, head));
+        let (set, bit) = ((at >> 6) as u32, 1 << (at & 63));
         match self.sets.last_mut() {
-            Some((last, had)) if *last as usize == set && *had & bits == 0 => *had |= bits,
-            _ => self.sets.push((set as u32, bits)),
+            Some((last, had)) if *last == set && *had & bit == 0 => *had |= bit,
+            _ => self.sets.push((set, bit)),
         }
     }
 
-    /// Notes what the entries `at..end` of `heap` hold, without those that `only` (a bit each, for
-    /// up to 64) leaves out. `readable` as for [`sum`].
-    pub(super) fn note<B: PresentBackend + DescriptorBackend>(
-        &mut self,
-        heap: &NativeHeap<B>,
-        readable: bool,
-        at: usize,
-        end: usize,
-        only: Option<u64>,
-    ) {
-        let (mut from, end) = (at, end.min(heap.count));
-        while from < end {
-            let set = from >> 6;
-            let to = end.min((set + 1) << 6);
-            let all = u64::MAX >> (64 - (to - from));
-            let bits = (all & only.map_or(u64::MAX, |m| m >> (from - at))) << (from & 63);
-            self.add(set, bits, sum(heap, readable, set, bits));
-            from = to;
-        }
+    /// [`Self::entry`] of a whole slot, which tells whether it is an unfinished one.
+    pub(super) fn slot(&mut self, at: usize, slot: &[u8; 32]) {
+        self.entry(at, slot[..16].try_into().expect("16 bytes"));
+        let direct = is_direct_guest(slot[..12].try_into().expect("12 bytes"));
+        self.unfinished += u64::from(direct && !valid_slot(slot));
     }
 
     /// Adds what another thread read of the same heap.
     pub(super) fn append(&mut self, mut other: Self) {
         self.sum = self.sum.wrapping_add(other.sum);
         self.sets.append(&mut other.sets);
+        self.unfinished += other.unfinished;
     }
 }
 
@@ -143,7 +138,14 @@ pub(super) fn entry_at<B: PresentBackend + DescriptorBackend>(
 impl<B: PresentBackend + DescriptorBackend> Entries<B> {
     /// Whether all of them still hold the same.
     pub(super) fn unchanged(&self, host: &NativeHost<B>) -> bool {
-        let Read { sets, sum: was } = &self.read;
+        let Read {
+            sets,
+            sum: was,
+            unfinished,
+        } = &self.read;
+        if *unfinished != 0 {
+            return false;
+        }
         let count = sets.iter().map(|r| u64::from(r.1.count_ones()));
         ft::count(Metric::HeldRevalRecordCount, count.sum());
         let readable = host.records_readable_heap(&self.heap);
@@ -243,6 +245,12 @@ impl<B: PresentBackend + DescriptorBackend> HeldScan<B> {
     pub(in crate::native) fn notes(&self, title: &Title<B>) -> (HashSet<(u64, usize)>, bool) {
         let same = title.held_unchanged_for_tests(&self.bufs, &self.deps);
         (self.reads(), same)
+    }
+
+    /// How many entries its scan came upon that the title was writing ([`Read::unfinished`]).
+    pub(super) fn unfinished(&self) -> u64 {
+        let entries = self.deps.first.iter().flatten();
+        entries.map(|e| e.read.unfinished).sum()
     }
 
     /// All that its notes cover, by address and length: table entries, index words, buffers.
