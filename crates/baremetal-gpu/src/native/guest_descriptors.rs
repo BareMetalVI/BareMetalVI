@@ -240,7 +240,7 @@ impl GuestHeap {
     }
 
     #[cfg(target_os = "macos")]
-    fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64) {
+    pub(super) fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64) {
         self.sync_promoted_memory(memory);
         self.promoted_memory = memory;
         self.deactivate(index);
@@ -1018,6 +1018,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // submitting to the backend so the GPU never reads live ring-heap memory.
             let (mut compact, max_index) = guest.take_compact_snapshot();
             #[cfg(target_os = "macos")]
+            self.typed_once.verify_given(heap.start, &compact);
+            #[cfg(target_os = "macos")]
             let slots = compact.len() as u64;
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::GuestSlots, slots);
@@ -1564,6 +1566,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             frame_time::count(Metric::SlotOvertaken, u64::from(heap.handed.borrow().unfinished(index)));
             // The GPU no longer reads the title's record there, so the entry is good for this memory only.
             self.clean_tables.untell(heap.start, index, index + 1);
+            if !writable { self.learn_window(heap, index, (addr, size, stride)); }
         }
     }
 }

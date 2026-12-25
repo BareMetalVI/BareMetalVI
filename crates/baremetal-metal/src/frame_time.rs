@@ -317,6 +317,15 @@ metrics! {
     SlotBehind => ("slot_behind", Count),
     SlotOvertaken => ("slot_overtaken", Count),
     SlotOldImage => ("slot_old_image", Count),
+    // `BAREMETAL_TYPED_ONCE`: buffers that shaders read as typed, written as such in the read of a submission's slots, and
+    // left to their commands; commands with such shaders that found none left to do; entries kept as they are as a command
+    // looked at its tables again; `verify`: entries compared, and those that differ.
+    TypedOnce => ("typed_once", Count),
+    TypedLeft => ("typed_left", Count),
+    TypedSkipped => ("typed_skipped", Count),
+    TypedKept => ("typed_kept", Count),
+    TypedCompared => ("typed_compared", Count),
+    TypedDiffers => ("typed_differs", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -649,6 +658,8 @@ impl Metric {
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
+                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedCompared
+                    | Self::TypedDiffers
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches

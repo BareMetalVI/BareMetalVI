@@ -403,6 +403,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     direct_stamps: RefCell<Vec<(usize, MirrorStamp)>>,
     #[cfg(target_os = "macos")]
     slots: slot_runs::SlotRuns,
+    #[cfg(target_os = "macos")]
+    typed_once: slot_runs::TypedOnce<B::Descriptor>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -453,7 +455,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     released: RefCell<Vec<usize>>,
     /// Released pools whose buffers and memory are kept until the work submitted before the host
     /// heard of the release has finished ([`Self::let_go_of_pools`]).
-    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
+    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer, B::Descriptor>>>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
@@ -595,12 +597,14 @@ const SPAN_GRACE: u64 = 64;
 /// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
 /// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
 /// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
-/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
-struct HeldPools<Buf> {
+/// the buffers (pool buffers and invalidated title aliases) kept alive, the textures over them that
+/// `BAREMETAL_TYPED_ONCE` kept, and the released pool ids.
+struct HeldPools<Buf, D> {
     release_gen: u64,
     mark: Option<u64>,
     flushed: bool,
     buffers: Vec<Rc<Buf>>,
+    textures: Vec<D>,
     ids: Vec<usize>,
 }
 
@@ -1125,6 +1129,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_stamps: RefCell::default(),
             #[cfg(target_os = "macos")]
             slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS), baremetal_core::switches::SLOT_VIEWS.on()),
+            #[cfg(target_os = "macos")]
+            typed_once: slot_runs::TypedOnce::new(PrepMode::read(&baremetal_core::switches::TYPED_ONCE)),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -2128,6 +2134,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mark: self.backend.work_mark(),
             flushed: false,
             buffers: kept,
+            #[cfg(target_os = "macos")]
+            textures: self.typed_once.release(&gone),
+            #[cfg(not(target_os = "macos"))]
+            textures: Vec::new(),
             ids: gone.clone(),
         });
         self.released.borrow_mut().extend(gone);
@@ -2172,7 +2182,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let Some(batch) = gone else { break };
             self.backend.reclaim_completed();
-            drop(batch.buffers);
+            drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
             }
@@ -5223,6 +5233,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
+            #[cfg(target_os = "macos")]
+            self.keep_texels(h, gap_at..gap_end);
             self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
@@ -5448,7 +5460,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None => b.typed_buf_masks,
         });
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates();
+        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates() || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
         let direct_typed_candidates = |_: &NativeHeap<B>| false;
         let heap_typed = binding.is_some_and(|b| {
@@ -5461,6 +5473,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
+            #[cfg(target_os = "macos")]
+            self.typed_once.count_skipped();
             return;
         }
         let memory = self.memory.generation();
@@ -5567,7 +5581,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             #[cfg(target_os = "macos")]
-            self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            {
+                self.verify_typed_once(h, *at..end, slot_mask, (memory, epoch));
+                self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            }
         }
         if heap_typed
             && let Some(h) = heap

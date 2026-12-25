@@ -598,6 +598,8 @@ super::switches! {
         "1 asks the heap for a table's depth twins, not a sorted index; verify: as TWIN_FAST=verify (expires 2027-01-25)", requires TWIN_FAST;
     TWIN_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17)";
+    TYPED_ONCE: Enum = "off", Gpu, Experimental, Value,
+        "With SLOT_RUNS, 1 writes a buffer that shaders read as typed once a submission; verify compares (expires 2027-01-25)", requires SLOT_RUNS;
     TYPED_WRITES_UNCHECKED: Bool = "off", Gpu, Experimental, Number,
         "No converter bounds checks where the only buffer writes are typed (#745, expires 14 days after merge)";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
