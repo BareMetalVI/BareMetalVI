@@ -417,6 +417,29 @@ impl Samples {
         Some(d)
     }
 
+    /// As [`Self::compute`] for our own dispatches that decode what structure builds read.
+    pub(crate) fn decodes(&mut self, jobs: usize) -> Option<Retained<MTLComputePassDescriptor>> {
+        let key = |_: &Programs| key("structures", "decodes", jobs, &[]);
+        let a = self.next(key, Class::Structures, Facts::jobs(jobs), Vec::new())?;
+        Some(self.compute_at(a, MTLDispatchType::Concurrent))
+    }
+
+    /// A pass descriptor that samples the next pass, of `builds` ray-tracing structures.
+    pub(crate) fn structures(&mut self, builds: usize) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
+        let key = |_: &Programs| key("structures", "builds", builds, &[]);
+        let a = self.next(key, Class::Structures, Facts::jobs(builds), Vec::new())?;
+        let (buf, a) = self.at(a);
+        let d = MTLAccelerationStructurePassDescriptor::accelerationStructurePassDescriptor();
+        // SAFETY: as for `compute`.
+        unsafe {
+            let s = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            s.setSampleBuffer(Some(buf));
+            s.setStartOfEncoderSampleIndex(a);
+            s.setEndOfEncoderSampleIndex(a + 1);
+        }
+        Some(d)
+    }
+
     /// Samples the next pass, a render pass described by `d` whose draws run `programs`: from the
     /// start of its vertex stage to the end of its fragment stage, and for the summary where the
     /// two part.

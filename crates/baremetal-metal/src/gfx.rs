@@ -36,6 +36,7 @@ pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
 mod rec;
 pub use rec::set_encode_thread;
+pub mod structures;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,
@@ -3308,9 +3309,22 @@ impl GraphicsBackend for Metal {
         }
     }
 
+    fn prepare_structures(
+        &self,
+        ops: &[baremetal_backend::structures::StructureOp],
+        resolve: &mut structures::Resolve<'_>,
+    ) -> Option<Rc<dyn std::any::Any>> {
+        self.prepare_structure_ops(ops, resolve)
+    }
+
+    fn structure_header(&self, title: Option<u64>) -> Option<u64> {
+        self.top_level_header(title)
+    }
+
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        self.submitting_structures(queue);
         let mut guest = self.guest.pending.take();
         self.let_go_of_done();
         self.log_gate_stats();
@@ -3458,6 +3472,7 @@ impl GraphicsBackend for Metal {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
+                Pass::Structures(prepared) => self.encode_structures(&cb, &**prepared, order),
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
@@ -3484,7 +3499,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
+            if !matches!(pass, Pass::Render(_) | Pass::Compute(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {

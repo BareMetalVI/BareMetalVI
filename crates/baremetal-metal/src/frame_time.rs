@@ -527,6 +527,14 @@ metrics! {
     InterpGpu => ("interp_gpu", Ms),
     SameLaneDiffers => ("same_lane_differs", Count),
     SameLaneChecks => ("same_lane_checks", Count),
+    RtCalls => ("rt_calls", Count),
+    RtJoined => ("rt_joined", Count),
+    RtRead => ("rt_read", Ms),
+    RtPrep => ("rt_prep", Ms),
+    RtEncode => ("rt_encode", Ms),
+    RtBottoms => ("rt_bottoms", Count),
+    RtTops => ("rt_tops", Count),
+    RtRefused => ("rt_refused", Count),
 }
 
 impl Metric {
