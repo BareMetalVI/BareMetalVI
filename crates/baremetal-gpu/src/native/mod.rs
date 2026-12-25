@@ -53,6 +53,8 @@ pub(crate) mod ambient;
 #[cfg(target_os = "macos")]
 pub(crate) mod bvh_copy_trace;
 #[cfg(target_os = "macos")]
+pub mod bvh_skip;
+#[cfg(target_os = "macos")]
 mod dispatch_how;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;

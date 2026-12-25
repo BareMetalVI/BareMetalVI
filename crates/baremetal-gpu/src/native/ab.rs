@@ -38,10 +38,11 @@ pub(super) enum Switch {
     MetalRtRefit,
     MetalRtTopRefit,
     MetalRtRefitBunch,
+    BvhSkip,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 25] = [
+    const ALL: [(Self, switches::Switch); 26] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -67,6 +68,7 @@ impl Switch {
         (Self::MetalRtRefit, switches::METAL_RT_REFIT),
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
+        (Self::BvhSkip, switches::BVH_SKIP),
     ];
 
     /// The switch whose full name is `name`.
@@ -171,6 +173,8 @@ impl Schedule {
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
                 Switch::MetalRtRefit | Switch::MetalRtRefitBunch => registered.on(),
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
+                // Its programs are looked at from the start.
+                Switch::BvhSkip => super::bvh_skip::at_launch(),
                 _ => true,
             };
             if !ready {

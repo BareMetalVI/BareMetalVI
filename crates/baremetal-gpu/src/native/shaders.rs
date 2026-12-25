@@ -108,6 +108,21 @@ fn ray_programs() -> Option<&'static [String]> {
     NAMED.get_or_init(|| RAY_QUERIES.var().ok().filter(|_| METAL_RT.on()).and_then(|v| named_programs(&v))).as_deref()
 }
 
+/// Whether ray programs are given host ray queries at all.
+#[cfg(target_os = "macos")]
+pub(super) fn queries_on() -> bool {
+    ray_programs().is_some()
+}
+
+/// The ray programs that keep the software walk, by hash.
+static WALKING: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the program of `hash`, once translated, keeps the software walk ([`note_ray_queries`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn walks_in_software(hash: &str) -> bool {
+    WALKING.lock().unwrap_or_else(|e| e.into_inner()).contains(hash)
+}
+
 fn named_programs(value: &str) -> Option<Vec<String>> {
     match value.trim() {
         "0" => None,
@@ -396,11 +411,12 @@ fn translate_cached_on_miss(
 }
 
 /// The ray node tests (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`) in a compute
-/// container's code, which it holds packed.
+/// container's code, which it holds packed; also in one the host put together from pieces.
 fn node_tests(container: &[u8]) -> usize {
+    use baremetal_shader::FourCC;
     let programs = baremetal_shader::Container::parse(container)
         .ok()
-        .and_then(|c| baremetal_shader::native_programs(c.part(baremetal_shader::FourCC::DXIL)?.data).ok())
+        .and_then(|c| baremetal_shader::native_programs(c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?.data).ok())
         .unwrap_or_default();
     let list = programs.iter().filter_map(|p| baremetal_shader::gfx10::decode(&p.code).ok()).flatten();
     list.filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))).count()
@@ -436,13 +452,17 @@ fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<us
     }
     let count = if taken { &TAKEN } else { &KEPT };
     count.fetch_add(1, Relaxed);
+    let hash = blake3::hash(container).to_hex();
+    if !taken {
+        WALKING.lock().unwrap_or_else(|e| e.into_inner()).insert(hash[..16].to_owned());
+    }
     let why = match why {
         Some(Err(why)) => why,
         Some(Ok(walks)) => format!("{walks} walks"),
         None => "from the cache".into(),
     };
     let (hardware, software) = (TAKEN.load(Relaxed), KEPT.load(Relaxed));
-    let program = &blake3::hash(container).to_hex()[..8];
+    let program = &hash[..8];
     tracing::info!(program, node_tests, taken, hardware, software, why, "ray queries: a ray program");
 }
 

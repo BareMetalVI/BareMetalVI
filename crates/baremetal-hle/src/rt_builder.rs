@@ -1,6 +1,7 @@
 //! `BAREMETAL_METAL_RT`: the title's calls into its ray-tracing structure builder DLL go to the
 //! DLL as before, and are then read by the GPU host (`baremetal_gpu::native::rt`), which builds
-//! Metal's own structures from the same descriptions.
+//! Metal's own structures from the same descriptions. `BAREMETAL_BVH_SKIP` keeps the builds of
+//! every frame from the DLL (`baremetal_gpu::native::bvh_skip`).
 //!
 //! The DLL is lifted with the title, so an import of it is bound straight to the lifted function's
 //! address: [`observed`] gives the import slot a function of ours instead.
@@ -8,7 +9,7 @@
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/bvh.rs.
 
 use crate::title::arm64::call_win64;
-use baremetal_gpu::native::rt;
+use baremetal_gpu::native::{bvh_skip, rt};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const DLL: &str = "XboxBvhBuilder";
@@ -50,7 +51,11 @@ fn own(at: usize, args: &[u64]) -> u64 {
 
 extern "system" fn build(this: u64, list: u64, count: u32, descs: u64) {
     let after = rt::last_call(list);
-    own(0, &[this, list, u64::from(count), descs]);
+    match bvh_skip::kept(count, descs) {
+        None => own(0, &[this, list, u64::from(count), descs]),
+        Some(kept) if kept.is_empty() => 0,
+        Some(kept) => own(0, &[this, list, kept.len() as u64, kept.as_ptr() as u64]),
+    };
     rt::built(list, after, count, descs);
 }
 
