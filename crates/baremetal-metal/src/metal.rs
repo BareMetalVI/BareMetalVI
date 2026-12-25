@@ -1301,6 +1301,11 @@ impl ComputeBackend for Metal {
         self.let_go_of_done();
     }
 
+    fn reclaimed(&self) -> bool {
+        self.let_go_of_done();
+        crate::gfx::rec::encode_let_go::settled()
+    }
+
     fn traces_fills(&self) -> bool {
         self.gate_stats.is_some()
     }

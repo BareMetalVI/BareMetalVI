@@ -270,6 +270,12 @@ pub trait ComputeBackend {
     /// Lets go of backend objects retained for command buffers that have since finished, so their
     /// deallocators can run even when no new submission is made.
     fn reclaim_completed(&self) {}
+    /// [`Self::reclaim_completed`], for a caller about to unmap memory they wrap: whether none of
+    /// them is left on another thread either.
+    fn reclaimed(&self) -> bool {
+        self.reclaim_completed();
+        true
+    }
     /// Whether [`Self::note_fill`] keeps what it is told (`BAREMETAL_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false

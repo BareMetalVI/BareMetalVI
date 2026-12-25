@@ -2183,14 +2183,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.mark = self.backend.work_mark();
                     front.flushed = true;
                 }
-                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                if pool_may_go(front.mark, |m| self.backend.work_done(m)) && self.backend.reclaimed() {
                     held.pop_front()
                 } else {
                     None
                 }
             };
             let Some(batch) = gone else { break };
-            self.backend.reclaim_completed();
             drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
@@ -7554,8 +7553,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(test)]
-    pub(super) fn submit_arena_slab_allocs(&self) -> u64 {
-        self.submit_arena.borrow().slab_allocs()
+    pub(super) fn submit_arena_caps(&self) -> arena::ArenaCaps {
+        self.submit_arena.borrow().snapshot_caps()
     }
 
     #[cfg(target_os = "macos")]
@@ -7670,7 +7669,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let arena = restore.arena.as_mut().expect("taken above");
         self.held.borrow_mut().let_go(arena);
-        let caps_before = arena.snapshot_caps();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
@@ -8531,7 +8529,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.held.borrow_mut().keep(held, &mut arena.prep);
         }
         arena.clear();
-        arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())
     }
 
