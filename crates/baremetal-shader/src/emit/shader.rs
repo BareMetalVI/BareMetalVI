@@ -145,6 +145,8 @@ pub(crate) struct Shader {
     pub short_legacy_mul: bool,
     /// The same, taking memory and inputs for finite and a zero's sign for unimportant.
     pub loose_legacy_mul: bool,
+    /// The plain products, with a test for a NaN instead of the tests for a zero.
+    pub tested_legacy_mul: bool,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -242,6 +244,7 @@ impl Shader {
             sampler_choices: Vec::new(),
             short_legacy_mul: false,
             loose_legacy_mul: false,
+            tested_legacy_mul: false,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             structures: Vec::new(),
@@ -682,7 +685,9 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        if self.short_legacy_mul || self.loose_legacy_mul {
+        if self.tested_legacy_mul && !self.loose_legacy_mul {
+            self.m.test_legacy_mul();
+        } else if self.short_legacy_mul || self.loose_legacy_mul {
             self.m.shorten_legacy_mul(self.loose_legacy_mul);
         }
         // The instruction graph is final. Adding metadata below can still retain globals.

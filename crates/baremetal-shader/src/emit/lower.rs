@@ -450,6 +450,7 @@ fn lower_program_with(
         lower.loose_math = loose(shader_opt::LOOSE_MATH);
         lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
         lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
+        lower.s.tested_legacy_mul = loose(shader_opt::TESTED_LEGACY_MUL);
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
@@ -15374,6 +15375,14 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                // The tested legacy multiply gives 0 for a NaN: not where a test tells the two apart.
+                let classes = match &inst.fields {
+                    Fields::Valu(v) => Self::const_u32(&v.src[1]),
+                    _ => None,
+                };
+                if classes.is_none_or(|k| (k & 3 != 0) != (k & 0x60 != 0)) {
+                    self.s.tested_legacy_mul = false;
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)

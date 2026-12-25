@@ -20,7 +20,17 @@
 //! infinity or NaN for it: [`Module::loose_range`] takes memory, inputs and what is worked out of
 //! finite values for finite. Beside a quotient, an inverse root or a logarithm of what may be zero
 //! the other factor keeps its test, so `0 * rsq(0)` stays 0 (WinMac's plain product gave NaN).
+//!
+//! **Bit 2048, tested** ([`Module::test_legacy_mul`]): the plain product, and 0 where that is a NaN.
+//! It makes no NaN of its own. For numbers and infinities it is the console's value; a zero may be -0
+//! where nothing can tell, and has +0 added where something can ([`Module::signs_read`]). For a factor
+//! that is a NaN already it is 0, the console's a NaN. A product that saturates or goes into another
+//! tested one needs no test. The converter marks every float call `fast`, which promises Metal's
+//! compiler a number: where both factors come from such calls it would fold the test away, so there a
+//! factor known to be finite is tested for a zero instead, and without one the product stays as it
+//! was. So do all of a program that asks for a NaN by name (`Lower::compare`).
 use super::*;
+use crate::structure::Set;
 
 /// What a float can be: `lo..=hi` (zeros of either sign alike, a denormal as its zero), or a NaN.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,7 +112,7 @@ impl Range {
 }
 
 impl Module {
-    fn inst_op(&self, v: V) -> Option<&Op> {
+    pub(super) fn inst_op(&self, v: V) -> Option<&Op> {
         match v {
             V::Inst(i) => Some(&self.insts[i as usize].op),
             _ => None,
@@ -140,7 +150,7 @@ impl Module {
     }
 
     /// The `dx.op` of `v`: function, opcode, operands.
-    fn dx_op(&self, v: V) -> Option<(&str, i64, &[V])> {
+    pub(super) fn dx_op(&self, v: V) -> Option<(&str, i64, &[V])> {
         let Op::Call(f, args) = self.inst_op(self.uncast(v))? else { return None };
         Some((self.funcs[*f as usize].name.strip_prefix("dx.op.")?, self.int_value(*args.first()?)?, &args[1..]))
     }
@@ -169,8 +179,8 @@ impl Module {
         let &Op::Select(z, zero, m) = self.inst_op(v)? else { return None };
         let &Op::Bin(Bin::Or, az, bz) = self.inst_op(z)? else { return None };
         let &Op::Bin(Bin::Mul, a, b) = self.inst_op(m)? else { return None };
-        let tests = |t: V, x: V| matches!(self.inst_op(t), Some(&Op::Cmp(pred::OEQ, y, k)) if y == x && self.const_bits(k) == Some(0));
-        (self.is_float(m) && self.const_bits(zero) == Some(0) && tests(az, a) && tests(bz, b)).then_some((a, b, m))
+        (self.is_float(m) && self.const_bits(zero) == Some(0) && self.is_zero_test(az, a) && self.is_zero_test(bz, b))
+            .then_some((a, b, m))
     }
 
     /// `(maximum, a, b)` where `v` is `Lower::max_min_flushed`'s: the host's, but of two zeros a
@@ -387,8 +397,7 @@ impl Module {
             for i in body {
                 if let Some((x, y, product)) = self.legacy_product(V::Inst(i)) {
                     let (rx, ry) = (self.range_of(x, &known), self.range_of(y, &known));
-                    let safe = |p: Range, q: Range| p.finite() && (p.nonzero() || q.finite());
-                    let alone = safe(rx, ry) || safe(ry, rx) || self.unsigned(x) == self.unsigned(y);
+                    let alone = self.makes_no_nan(x, y, &known);
                     let denormal = |v| self.const_bits(v).is_some_and(|k| f32::from_bits(k).is_subnormal());
                     if (loose || !denormal(x) && !denormal(y)) && (alone || rx.finite() || ry.finite()) {
                         let zero = self.f32(0);
@@ -414,6 +423,159 @@ impl Module {
                     }
                 }
                 self.blocks[b].body.push(i);
+            }
+        }
+        done
+    }
+
+    /// Whether `x * y` is never a NaN but for one that is a factor already.
+    fn makes_no_nan(&self, x: V, y: V, known: &[Range]) -> bool {
+        let safe = |p: Range, q: Range| p.finite() && (p.nonzero() || q.finite());
+        let (rx, ry) = (self.range_of(x, known), self.range_of(y, known));
+        safe(rx, ry) || safe(ry, rx) || self.unsigned(x) == self.unsigned(y)
+    }
+
+    /// Whether `t` is `x == 0`.
+    fn is_zero_test(&self, t: V, x: V) -> bool {
+        matches!(self.inst_op(t), Some(&Op::Cmp(pred::OEQ, y, k)) if y == x && self.const_bits(k) == Some(0))
+    }
+
+    /// The values whose zero can be told from the one of the other sign: what the program writes out,
+    /// divides by, takes the inverse root of or reads as an integer, and what hands its sign on to those.
+    fn signs_read(&self, known: &[Range]) -> Set<V> {
+        let real = |v: V| matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float | TypeDef::Half);
+        let live = self.live();
+        let mut work = Vec::new();
+        for (j, inst) in self.insts.iter().enumerate().filter(|x| live[x.0]) {
+            let v = V::Inst(j as u32);
+            match &inst.op {
+                &Op::Bin(Bin::SDiv, _, d) if real(v) => work.push(d),
+                // (Not the operations on the sign alone.)
+                &Op::Bin(_, a, b) if !real(v) && self.unsigned(v) == v => work.extend([a, b]),
+                &Op::Cmp(_, a, b) if !real(a) => work.extend([a, b]),
+                &Op::Cast(c, x) if c != Cast::Bitcast && !real(x) => work.push(x),
+                &Op::Store(_, x) | &Op::AtomicRmw(_, _, x) | &Op::CmpXchg(_, _, x) => work.push(x),
+                Op::Call(f, args) => {
+                    let all = match self.funcs[*f as usize].attr {
+                        Some(Attr::ReadNone) => !real(v) || matches!(self.dx_op(v), Some(("unary.f32", 25, _))),
+                        Some(Attr::ReadOnly) => false,
+                        _ => true,
+                    };
+                    work.extend(args.iter().filter(|&&x| all || !real(x)));
+                }
+                _ => {}
+            }
+        }
+        let mut seen = Set::default();
+        while let Some(v) = work.pop() {
+            let v = self.uncast(v);
+            if !seen.insert(v) || self.legacy_product(v).is_some() {
+                continue;
+            }
+            match self.inst_op(v) {
+                Some(Op::Phi(from)) => work.extend(from.iter().map(|x| x.0)),
+                Some(&Op::Select(_, a, b)) => work.extend([a, b]),
+                Some(&Op::Cast(_, x)) if real(v) => work.push(x),
+                Some(&Op::Bin(Bin::SDiv, a, _)) if real(v) => work.push(a),
+                // A sum with what is never a zero hides the other one's.
+                Some(&Op::Bin(op, a, b)) if real(v) => {
+                    if op == Bin::Mul || ![a, b].iter().any(|&x| self.range_of(x, known).nonzero()) {
+                        work.extend([a, b]);
+                    }
+                }
+                Some(Op::Bin(Bin::Xor, ..)) => work.extend(self.masked(v, Bin::Xor).map(|x| x.0)),
+                // Not a size, a cosine, an exponential, a fraction or a logarithm.
+                Some(Op::Call(f, args)) if self.funcs[*f as usize].attr == Some(Attr::ReadNone) => {
+                    if !matches!(self.dx_op(v), Some(("unary.f32", 6 | 12 | 21..=23, _))) && real(v) {
+                        work.extend(&args[1..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// Bit 2048 (the notes above). How many products go without a test, have one, and stay.
+    pub(crate) fn test_legacy_mul(&mut self) -> [u32; 3] {
+        let known = self.float_ranges();
+        let signs = self.signs_read(&known);
+        // What the converter tells Metal's compiler is a finite number, true or not.
+        let mut promised: Vec<bool> = Vec::with_capacity(self.insts.len());
+        for i in 0..self.insts.len() as u32 {
+            let of = |v: V| match self.unsigned(v) {
+                V::Inst(j) if j < i => promised[j as usize],
+                _ => true,
+            };
+            promised.push(match &self.insts[i as usize].op {
+                Op::Call(..) => !matches!(self.dx_op(V::Inst(i)), Some(("loadInput.f32", ..))),
+                Op::Cast(Cast::Bitcast, x) => of(*x),
+                Op::Cast(..) => true,
+                Op::Select(_, x, y) => of(*x) && of(*y),
+                Op::Phi(from) => from.iter().all(|x| of(x.0)),
+                _ => false,
+            });
+        }
+        let mut done = [0; 3];
+        // The results with a test: each one's plain product, the value tested, and its readers.
+        let mut own: Map<u32, (V, V, Vec<u32>)> = Map::default();
+        for b in 0..self.blocks.len() {
+            for i in std::mem::take(&mut self.blocks[b].body) {
+                if let Some((x, y, m)) = self.legacy_product(V::Inst(i)) {
+                    // (An instruction this pass has made is a sum.)
+                    let sure = |v: V| match self.unsigned(v) {
+                        V::Inst(j) => promised.get(j as usize) == Some(&true),
+                        _ => true,
+                    };
+                    let folded = sure(x) && sure(y);
+                    let finite = [x, y].into_iter().find(|&v| self.range_of(v, &known).finite());
+                    let alone = self.makes_no_nan(x, y, &known);
+                    if folded && !alone && finite.is_none() {
+                        done[2] += 1;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
+                    let zero = self.f32(0);
+                    self.loosen(m);
+                    let mut r = m;
+                    if signs.contains(&V::Inst(i)) {
+                        r = self.bin(b, Bin::Add, m, zero);
+                        self.loosen(r);
+                    }
+                    done[usize::from(!alone)] += 1;
+                    self.insts[i as usize].op = match finite {
+                        _ if alone => Op::Cast(Cast::Bitcast, r),
+                        Some(f) if folded => Op::Select(self.cmp(b, pred::OEQ, f, zero), zero, r),
+                        _ => {
+                            own.insert(i, (m, r, Vec::new()));
+                            let least = self.f32(f32::NEG_INFINITY.to_bits());
+                            Op::Select(self.cmp(b, pred::OGE, r, least), r, zero)
+                        }
+                    };
+                }
+                self.blocks[b].body.push(i);
+            }
+        }
+        let live = self.live();
+        for j in (0..self.insts.len()).filter(|&j| live[j] && !matches!(self.insts[j].op, Op::Cast(Cast::Bitcast, _))) {
+            for_each_operand(&self.insts[j].op, |v| {
+                if let V::Inst(i) = self.uncast(v)
+                    && let Some((.., readers)) = own.get_mut(&i)
+                {
+                    readers.push(j as u32);
+                }
+            });
+        }
+        // One test for a chain of products, the last one's: a NaN goes through the others.
+        let tested: Set<V> = own.values().map(|x| x.0).collect();
+        for (&i, (m, r, readers)) in &own {
+            let next = |&j: &u32| tested.contains(&V::Inst(j));
+            let saturates = |&j: &u32| matches!(self.dx_op(V::Inst(j)), Some(("unary.f32", 7, _)));
+            if readers.iter().all(|j| next(j) || saturates(j)) {
+                done[0] += 1;
+                done[1] -= 1;
+                let v = if readers.iter().all(next) { *m } else { *r };
+                self.insts[i as usize].op = Op::Cast(Cast::Bitcast, v);
             }
         }
         done
@@ -505,5 +667,91 @@ mod tests {
             (unary(m, b, EXP, l), q)
         };
         assert_eq!(count(false, power), [1, 0, 0]);
+    }
+
+    /// Zeros, denormals, infinities and NaN through every kind of reader the pass tells apart: the
+    /// console's bits, wherever the console has a number.
+    #[test]
+    fn a_tested_product_is_the_consoles_wherever_that_is_a_number() {
+        const VALUES: [f32; 12] = [
+            0.0, -0.0, 1e-40, -1e-40, 1e-30, -1.0, 1.5, 3e38, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+        ];
+        let mut m = Module::default();
+        let (i32t, f32t, void, b) = (m.int(32), m.float(), m.void(), m.new_block());
+        let ty = m.func_ty(f32t, vec![i32t; 5]);
+        let load = m.function("dx.op.loadInput.f32", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t, f32t]);
+        let store = m.function("dx.op.storeOutput.f32", ty, None, false);
+        let [p, q, r] = [0, 1, 2].map(|k| {
+            let args = [4, 0, 0, k, 0].map(|x| m.i32(x));
+            m.call(b, load, args.to_vec())
+        });
+        let (zero, half, one) = (m.f32(0), m.f32(0.5f32.to_bits()), m.f32(1f32.to_bits()));
+        let unary = |m: &mut Module, code: u32, x: V| {
+            let ty = m.func_ty(f32t, vec![i32t, f32t]);
+            let (f, code) = (m.function("dx.op.unary.f32", ty, Some(Attr::ReadNone), false), m.i32(code));
+            m.call(b, f, vec![code, x])
+        };
+        // `Lower::legacy_mul`.
+        let product = |m: &mut Module, x: V, y: V| {
+            let (xz, yz) = (m.cmp(b, pred::OEQ, x, zero), m.cmp(b, pred::OEQ, y, zero));
+            let (either, xy) = (m.bin(b, Bin::Or, xz, yz), m.bin(b, Bin::Mul, x, y));
+            m.select(b, either, zero, xy)
+        };
+        const SATURATE: u32 = 7;
+        const RSQ: u32 = 25;
+        // What is made of `p * q`, and how many products of it lose their tests, get one and stay.
+        type Make<'a> = &'a dyn Fn(&mut Module, V) -> V;
+        let forms: [([u32; 3], Make); 9] = [
+            ([0, 1, 0], &|_, pq| pq),
+            ([0, 1, 0], &|m, pq| m.bin(b, Bin::Add, pq, one)),
+            ([1, 0, 0], &|m, pq| unary(m, SATURATE, pq)),
+            ([1, 1, 0], &|m, pq| product(m, pq, r)),
+            ([1, 1, 0], &|m, pq| {
+                let near = product(m, r, half);
+                m.bin(b, Bin::Add, pq, near)
+            }),
+            ([0, 1, 0], &|m, pq| m.bin(b, Bin::SDiv, one, pq)),
+            ([0, 2, 0], &|m, pq| {
+                let qr = product(m, q, r);
+                let sum = m.bin(b, Bin::Add, pq, qr);
+                unary(m, RSQ, sum)
+            }),
+            // Two factors from calls: the one a saturation gives is finite.
+            ([0, 2, 0], &|m, pq| {
+                let (x, y) = (unary(m, RSQ, pq), unary(m, SATURATE, r));
+                product(m, x, y)
+            }),
+            ([0, 1, 1], &|m, pq| {
+                let (x, y) = (unary(m, RSQ, pq), unary(m, RSQ, r));
+                product(m, x, y)
+            }),
+        ];
+        let mut want = [0; 3];
+        for (n, (made, form)) in forms.iter().enumerate() {
+            let pq = product(&mut m, p, q);
+            let v = form(&mut m, pq);
+            let [code, n, zero] = [5, n as u32, 0].map(|x| m.i32(x));
+            m.call(b, store, vec![code, n, zero, zero, v]);
+            want = [0, 1, 2].map(|k| want[k] + made[k]);
+        }
+        m.terminate(b, Term::Ret);
+        let before = m.test_program();
+        assert_eq!(m.test_legacy_mul(), want);
+        let after = m.test_program();
+        let inputs: Vec<[f32; 3]> = VALUES.iter()
+            .flat_map(|&p| VALUES.iter().flat_map(move |&q| VALUES.iter().map(move |&r| [p, q, r]))).collect();
+        let words: Vec<u32> = inputs.iter()
+            .flat_map(|x| (0..16).map(|k| x.get(k).map_or(0, |x| x.to_bits()))).collect();
+        let [before, after] = [before, after].map(|t| t.run(inputs.len(), &words, false).vertices);
+        assert_eq!(before.len(), forms.len() * inputs.len());
+        for ((n, col, lane), &want) in &before {
+            let (w, g) = (f32::from_bits(want), f32::from_bits(after[&(*n, *col, *lane)]));
+            let x @ [p, q, r] = inputs[*lane];
+            // The executor rounds a product before it adds the zero, Metal's compiler fuses the two:
+            // only here does one too small for a number lose its minus.
+            let small = w == 0.0 && g == 0.0 && p * q != 0.0 && r != 0.0;
+            assert!(w.is_nan() || w.to_bits() == g.to_bits() || small, "form {n} of {x:?}: {g}, not {w}");
+        }
     }
 }

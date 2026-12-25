@@ -1,5 +1,5 @@
-//! Test-only integer DXIL executor. Runs the emitted graph, not a second copy of
-//! the scheduling algorithm. Host waves rendezvous at wave calls; the complete
+//! Test-only DXIL executor, of integers and a few float operations. Runs the emitted graph, not a
+//! second copy of the scheduling algorithm. Host waves rendezvous at wave calls; the complete
 //! group must rendezvous at the same barrier instruction. Unknown ops fail.
 //! Resource handles are opaque; fixtures use one raw input/output buffer.
 use super::*;
@@ -37,6 +37,16 @@ struct Lane {
     at: usize,
     done: bool,
     values: Vec<Option<Data>>,
+}
+
+/// A 32-bit float as the GPU reads and writes it: a denormal is a zero.
+fn flushed(bits: u64) -> f32 {
+    let x = f32::from_bits(bits as u32);
+    if x.is_subnormal() { 0f32.copysign(x) } else { x }
+}
+
+fn result(x: f32) -> Data {
+    vec![u64::from(flushed(u64::from(x.to_bits())).to_bits())]
 }
 
 impl Module {
@@ -133,13 +143,17 @@ impl TestProgram {
         None
     }
 
-    fn signed(&self, v: V, x: u64) -> i64 {
+    fn ty(&self, v: V) -> &TypeDef {
         let ty = match v {
             V::Inst(i) => self.insts[i as usize].ty,
             V::Const(i) => self.consts[i as usize].0,
-            _ => panic!("non-integer operand {v:?}"),
+            _ => panic!("neither an integer nor a float: {v:?}"),
         };
-        let TypeDef::Int(bits) = self.types[ty.0 as usize] else {
+        &self.types[ty.0 as usize]
+    }
+
+    fn signed(&self, v: V, x: u64) -> i64 {
+        let &TypeDef::Int(bits) = self.ty(v) else {
             panic!("non-integer operand {v:?}");
         };
         ((x << (64 - bits)) as i64) >> (64 - bits)
@@ -281,6 +295,24 @@ impl TestProgram {
                     out.steps[id] += 1;
                     let n = |v| g(v)[0];
                     let mut value = match &inst.op {
+                        Op::Bin(op, a, b) if *self.ty(*a) == TypeDef::Float => {
+                            let (a, b) = (flushed(n(*a)), flushed(n(*b)));
+                            result(match op {
+                                Bin::Add => a + b,
+                                Bin::Sub => a - b,
+                                Bin::Mul => a * b,
+                                Bin::SDiv => a / b,
+                                _ => panic!("float operation {op:?}"),
+                            })
+                        }
+                        Op::Cmp(p, a, b) if *self.ty(*a) == TypeDef::Float => {
+                            let (a, b) = (flushed(n(*a)), flushed(n(*b)));
+                            vec![u64::from(match *p {
+                                pred::OEQ => a == b,
+                                pred::OGE => a >= b,
+                                _ => panic!("float comparison {p}"),
+                            })]
+                        }
                         Op::Bin(op, a, b) => {
                             let (sa, sb) = (self.signed(*a, n(*a)), self.signed(*b, n(*b)));
                             let (a, b) = (n(*a), n(*b));
@@ -463,6 +495,13 @@ impl TestProgram {
                                         a[4] as u32,
                                     );
                                     vec![0]
+                                }
+                                "dx.op.unary.f32" if a[0] == 7 => result(flushed(a[1]).max(0.0).min(1.0)),
+                                "dx.op.unary.f32" if a[0] == 25 => result(flushed(a[1]).sqrt().recip()),
+                                "dx.op.binary.f32" if a[0] == 35 => result(flushed(a[1]).max(flushed(a[2]))),
+                                "dx.op.binary.f32" if a[0] == 36 => result(flushed(a[1]).min(flushed(a[2]))),
+                                "dx.op.tertiary.f32" if a[0] == 46 => {
+                                    result(flushed(a[1]).mul_add(flushed(a[2]), flushed(a[3])))
                                 }
                                 "dx.op.unaryBits.i32" => {
                                     let x = a[1] as u32;
