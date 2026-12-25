@@ -401,9 +401,12 @@ metrics! {
     TypedViewKept => ("typed_view_kept", Count),
     TypedViewLost => ("typed_view_lost", Count),
     TypedViewPast => ("typed_view_past", Count),
-    // Slots that a command of the submission reads as typed and that show no texels once it is ready to run, though their view
-    // could: by what the slots are then, not by what the counts above were told.
+    // Slots that a shader of the submission says it reads, as typed, and that show no texels once it is ready to run, though
+    // their view could: by what the slots are then, not by what the counts above were told; and such slots past the end of
+    // the tables, which the title may write meanwhile. The entries themselves are asked only by `verify` and with
+    // `BAREMETAL_TRACE_LATE_CAUSE=1`.
     TypedPlain => ("typed_plain", Count),
+    TypedBeyond => ("typed_beyond", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -816,7 +819,7 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
                     | Self::TypedCompared | Self::TypedDiffers
-                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain
+                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain | Self::TypedBeyond
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
