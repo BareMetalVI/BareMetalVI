@@ -326,6 +326,8 @@ struct Prepared {
     /// Set once these builds are known not to have run: dropped before they were encoded, or in a
     /// command buffer the GPU failed.
     lost: Arc<AtomicBool>,
+    /// [`Seats::built`] of the top levels built in full.
+    built: Vec<Arc<AtomicBool>>,
     encoded: Cell<bool>,
     /// The buffer its decodes report to, and where it goes once they have run.
     told: Option<(RawBuffer, Arc<refit::Spare>)>,
@@ -1046,8 +1048,10 @@ impl Structures {
                 let (seats, refit) = seated.unzip();
                 let refit = refit == Some(true);
                 let count = seats.as_ref().map_or(instances.len(), |s| s.now.len());
-                if seats.is_some() {
+                if let Some(seats) = &seats {
                     usage |= MTLAccelerationStructureUsage::Refit;
+                    let built = (!refit).then(|| seats.built.clone());
+                    prepared.built.extend(built);
                 }
                 let descriptor = top_descriptor(&side, count, usage);
                 let object = self.build(dev, prepared, stage, job.dest, true, descriptor, refit)?;
@@ -1529,14 +1533,21 @@ impl Metal {
         rec::on_refusal(cb, move || lost.store(true, Relaxed));
         let lost = p.lost.clone();
         let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
+        let built = p.built.clone();
         let landed =
             block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // SAFETY: Metal passes the command buffer that ended.
                 if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
                     lost.store(true, Relaxed);
-                    let _ = report.set(Box::default());
                     refit::ended(0, true);
-                } else if let Some((told, spare)) = &told {
+                }
+                // One that ended well may still be without a build the encode thread was refused.
+                if lost.load(Relaxed) {
+                    let _ = report.set(Box::default());
+                    return;
+                }
+                built.iter().for_each(|b| b.store(true, Relaxed));
+                if let Some((told, spare)) = &told {
                     spare.land(told, passes, &report);
                 }
             });

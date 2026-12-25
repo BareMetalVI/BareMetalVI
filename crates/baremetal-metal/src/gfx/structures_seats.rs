@@ -12,6 +12,8 @@
 
 use super::Metric;
 use baremetal_core::fast_hash::FxHashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The seat of an instance that no ray can meet. A builder leaves out what it cannot build, and a
 /// refit does not bring its seat back for what comes to it.
@@ -29,7 +31,7 @@ pub(super) struct Seated {
 /// Why a top level is built in full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Why {
-    /// Nothing whole stands there that is its alone.
+    /// Nothing whole stands there that is its alone and known to have been built.
     New,
     /// It needs more room than that has, or far less.
     Room,
@@ -57,6 +59,9 @@ pub(super) struct Seats {
     pub(super) free: Vec<u32>,
     /// Refits in a row.
     refits: u32,
+    /// Set once the GPU has finished a full build with this room. A build still on its way there
+    /// may be refused or fail, and a refit must not read what was never built.
+    pub(super) built: Arc<AtomicBool>,
 }
 
 fn apart(a: &[f32; 3], b: &[f32; 3]) -> f32 {
@@ -127,17 +132,18 @@ impl Seats {
         let stands = then.as_ref().map(|t| t.now.len());
         let fits = stands.filter(|s| (n..=fresh + fresh / 8 + 64).contains(s));
         let room = fits.unwrap_or(fresh);
-        let why = match then {
-            None => Why::New,
-            Some(_) if fits.is_none() => Why::Room,
-            Some(t) if t.refits >= most + (room as u32 >> 9) % 4 => Why::Due,
+        let (why, built) = match then {
+            None => (Why::New, Arc::default()),
+            Some(_) if fits.is_none() => (Why::Room, Arc::default()),
+            Some(t) if !t.built.load(Relaxed) => (Why::New, t.built),
+            Some(t) if t.refits >= most + (room as u32 >> 9) % 4 => (Why::Due, t.built),
             Some(mut t) => {
                 if t.keep(&mut list) {
                     t.list = list;
                     t.refits += 1;
                     return (t, None);
                 }
-                Why::Others
+                (Why::Others, t.built)
             }
         };
         let mut now: Vec<[f32; 3]> = Vec::with_capacity(room);
@@ -159,6 +165,7 @@ impl Seats {
             now,
             free,
             refits: 0,
+            built,
         };
         (seats, Some(why))
     }
@@ -285,8 +292,11 @@ mod tests {
     fn instances_keep_their_seats_while_the_camera_moves_and_the_order_changes() {
         let mut list = scene();
         (list[7].seat, list[300].seat) = (NONE, NONE);
-        let (mut p, why) = Seats::next(None, list.clone(), 12);
+        let (p, why) = Seats::next(None, list.clone(), 12);
         assert_eq!((why, p.now.len()), (Some(Why::New), 448));
+        let (mut p, why) = Seats::next(Some(p), list.clone(), 12);
+        assert_eq!(why, Some(Why::New), "the first build may still fail");
+        p.built.store(true, Relaxed);
         check(&p);
         let seat_of = |p: &Seats, i: usize| p.list[i].seat;
         let at_first: Vec<u32> = (0..420).map(|i| seat_of(&p, i)).collect();
@@ -349,6 +359,7 @@ mod tests {
         let why;
         (p, why) = Seats::next(Some(p), more, 12);
         assert_eq!((why, p.now.len()), (Some(Why::Room), 896));
+        assert!(!p.built.load(Relaxed), "not with this room");
         assert_eq!(
             Seats::next(Some(p), list[..9].to_vec(), 12).1,
             Some(Why::Room)
