@@ -560,6 +560,8 @@ metrics! {
     RtTopFullRoom => ("rt_top_full_room", Count),
     RtTopFullOthers => ("rt_top_full_others", Count),
     RtTopFullDue => ("rt_top_full_due", Count),
+    // Dispatches of the programs `BAREMETAL_SHADER_OPT` bit 1073741824 has changed.
+    EveryWayDispatches => ("every_way_dispatches", Count),
 }
 
 impl Metric {
@@ -610,6 +612,7 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
+                    | Self::EveryWayDispatches
             )
     }
 }

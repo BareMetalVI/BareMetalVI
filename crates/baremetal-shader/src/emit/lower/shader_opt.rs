@@ -47,12 +47,17 @@
 //!   proven to hold the same one (`bitcode/same_lanes.rs`).
 //! - **268435456, lanes alike checked**: with 67108864, keeps the exchanges and counts the lanes
 //!   that hold another value all the same (`Lower::check_first_lane`).
+//! - **1073741824, barriers on every way** (#745): a wave64 compute group of several waves also
+//!   takes lockstep's paired form, one host wave a console wave, where a title barrier lies outside
+//!   a loop and on every way through the program but those of waves that end early with nothing left
+//!   to do (`lockstep.rs`, `on_every_way`). Before, the early end and a counted loop kept such a
+//!   program out, and each read across the halves of a wave was a meeting of the whole group.
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
 //! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 262144, 524288, 1048576,
-//! 2097152, 33554432 and 67108864 keep every value. Bits 4194304, 8388608 and 16777216 do not: they change
-//! shading a little, and leave alone the programs that place a vertex or write depth. Other bits
+//! 2097152, 33554432, 67108864 and 1073741824 keep every value. Bits 4194304, 8388608 and 16777216 do
+//! not: they change shading a little, and leave alone the programs that place a vertex or write depth. Other bits
 //! mean nothing yet.
 
 use super::{Lower, Tail};
@@ -83,6 +88,13 @@ pub(super) const LOOSE_MINMAX: u32 = 16777216;
 pub(super) const REAL_BRANCHES: u32 = 33554432;
 /// The bit of the first-lane reads all lanes agree on (`bitcode/same_lanes.rs`).
 pub(super) const SAME_LANES: u32 = 67108864;
+/// The bit of the barriers on every way (`lockstep.rs`).
+const EVERY_WAY: u32 = 1073741824;
+
+/// Whether lockstep's paired form takes the barriers bit 1073741824 proves.
+pub(in crate::emit) fn every_way() -> bool {
+    on(EVERY_WAY)
+}
 
 /// Whether a mesh program counts the lanes that hold another value than the first one where bit
 /// 67108864 has proven them alike (bit 268435456, only together with it).
