@@ -78,24 +78,30 @@ impl Switch {
         Self::ALL.iter().find(|(_, registered)| registered.name == name).map(|&(switch, _)| switch)
     }
 
-    fn bit(self) -> u32 {
-        1 << self as u8
+    /// Its word of [`Overrides`], and its bit there.
+    fn place(self) -> (usize, u64) {
+        (self as usize / 32, 1 << (self as usize % 32))
     }
 
     #[inline]
     pub(super) fn enabled(self, launch: bool) -> bool {
-        Self::resolve(OVERRIDES.load(Relaxed), self, launch)
+        let (word, bit) = self.place();
+        Self::in_word(OVERRIDES[word].load(Relaxed), bit, launch)
     }
 
     /// Its value in `overrides`, when they select it.
-    fn selected(self, overrides: u64) -> Option<bool> {
+    fn selected(self, overrides: Overrides) -> Option<bool> {
         let [off, on] = [false, true].map(|launch| Self::resolve(overrides, self, launch));
         (off == on).then_some(on)
     }
 
+    fn resolve(overrides: Overrides, switch: Self, launch: bool) -> bool {
+        let (word, bit) = switch.place();
+        Self::in_word(overrides[word], bit, launch)
+    }
+
     #[inline]
-    fn resolve(overrides: u64, switch: Self, launch: bool) -> bool {
-        let bit = u64::from(switch.bit());
+    fn in_word(overrides: u64, bit: u64, launch: bool) -> bool {
         if overrides & (bit << 32) != 0 {
             overrides & bit != 0
         } else {
@@ -104,8 +110,9 @@ impl Switch {
     }
 }
 
-// High half selects switches to override. Low half holds their values.
-static OVERRIDES: AtomicU64 = AtomicU64::new(0);
+// 32 switches a word. High half selects switches to override. Low half holds their values.
+type Overrides = [u64; 2];
+static OVERRIDES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The programs whose second form (`BAREMETAL_SHADER_OPT_B`) a phase runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,7 +184,7 @@ pub(super) fn scheduled() -> bool {
 
 struct Schedule {
     /// The overrides of each phase in turn.
-    sets: Vec<u64>,
+    sets: Vec<Overrides>,
     interval: Duration,
 }
 
@@ -193,7 +200,7 @@ impl Schedule {
         let mut sets = sets.split('/').map(Self::parse_set).collect::<Result<Vec<_>, _>>()?;
         if let [a] = sets[..] {
             // One set: against all its values the other way round.
-            sets.push(a ^ a >> 32);
+            sets.push(a.map(|word| word ^ word >> 32));
         }
         Ok(Self {
             sets,
@@ -201,8 +208,8 @@ impl Schedule {
         })
     }
 
-    fn parse_set(set: &str) -> Result<u64, String> {
-        let (mut mask, mut values) = (0, 0);
+    fn parse_set(set: &str) -> Result<Overrides, String> {
+        let mut overrides = Overrides::default();
         for assignment in set.split(',') {
             let (name, value) = assignment
                 .split_once('=')
@@ -246,18 +253,18 @@ impl Schedule {
             if !ready {
                 return Err(format!("{name} must also be on at launch"));
             }
-            let bit = switch.bit();
-            if mask & bit != 0 {
+            let (word, bit) = switch.place();
+            if overrides[word] & (bit << 32) != 0 {
                 return Err(format!("{name} appears twice"));
             }
-            mask |= bit;
+            overrides[word] |= bit << 32;
             match value.trim() {
                 "0" => {}
-                "1" => values |= bit,
+                "1" => overrides[word] |= bit,
                 _ => return Err(format!("expected 0 or 1 for {name}")),
             }
         }
-        Ok(u64::from(mask) << 32 | u64::from(values))
+        Ok(overrides)
     }
 
     fn next(&self, phase: Option<Phase>, now: Instant) -> Option<Phase> {
@@ -272,11 +279,11 @@ impl Schedule {
         })
     }
 
-    fn overrides(&self, phase: Phase) -> u64 {
+    fn overrides(&self, phase: Phase) -> Overrides {
         self.sets[(phase.number as usize - 1) % self.sets.len()]
     }
 
-    fn label(&self, overrides: u64) -> String {
+    fn label(&self, overrides: Overrides) -> String {
         Switch::ALL
             .iter()
             .filter_map(|&(switch, entry)| {
@@ -378,7 +385,9 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         let pick = picked().map_or(String::new(), |(entry, _)| format!(",BAREMETAL_SHADER_OPT_B_PICK={entry}"));
         tracing::warn!("ab phase {}: {}{pick}", next.number, schedule.label(overrides));
         next.started = Instant::now();
-        OVERRIDES.store(overrides, Relaxed);
+        for (word, set) in OVERRIDES.iter().zip(overrides) {
+            word.store(set, Relaxed);
+        }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
@@ -464,7 +473,7 @@ mod tests {
                     Switch::resolve(bits, Switch::TextureHelpers, launch),
                     launch
                 );
-                assert_eq!(Switch::resolve(0, Switch::PlainReads, launch), launch);
+                assert_eq!(Switch::resolve(Overrides::default(), Switch::PlainReads, launch), launch);
             }
         }
     }
@@ -472,9 +481,14 @@ mod tests {
     #[test]
     fn each_switch_is_overridden_alone() {
         for (i, (switch, _)) in Switch::ALL.iter().enumerate() {
-            let bit = u64::from(switch.bit());
+            let (word, bit) = switch.place();
+            let set = |value| {
+                let mut set = Overrides::default();
+                set[word] = bit << 32 | value;
+                set
+            };
             let schedule = Schedule {
-                sets: vec![bit << 32 | bit, bit << 32],
+                sets: vec![set(bit), set(0)],
                 interval: Duration::from_secs(60),
             };
             for (j, (other, _)) in Switch::ALL.iter().enumerate() {
