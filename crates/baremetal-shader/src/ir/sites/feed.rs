@@ -162,7 +162,7 @@ fn saves_exec(inst: &Inst) -> Option<u8> {
 }
 
 /// `s_andn2 exec, s<y>, exec`: y.
-fn flips_exec(inst: &Inst) -> Option<u8> {
+pub(super) fn flips_exec(inst: &Inst) -> Option<u8> {
     let Fields::Sop { dst, src, .. } = &inst.fields else { return None };
     (matches!(inst.name(), "s_andn2_b32" | "s_andn2_b64")
         && scalar(dst.as_ref()) == Some(EXEC)

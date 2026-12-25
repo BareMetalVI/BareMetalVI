@@ -2183,6 +2183,15 @@ impl<'a> Lower<'a> {
                 }
                 return self.query_field(inst, &queries, field, false, pointer, b, i);
             }
+            // The root pointer, loaded per lane: 1, as for the scalar load of it (`smem`).
+            if plan.roots.contains(&at)
+                && let Some(Operand::Vector { reg, .. }) = *dst
+            {
+                let guard = self.guard(b, i)?;
+                let one = self.s.m.i32(1);
+                self.write(inst, Reg::V(reg), one, guard);
+                return Ok(());
+            }
         }
         let rest = &name["global_load_".len()..];
         let (n, sub) = match rest {
