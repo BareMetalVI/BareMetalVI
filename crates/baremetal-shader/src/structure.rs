@@ -1412,7 +1412,8 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let mut w = self.branch(last);
+                let voted = self.host_branches.get(&b).copied();
+                let mut w = self.branch(last, voted.is_some());
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if self.discard_def(last).is_some_and(|d| self.kills.contains(&d)) {
@@ -1422,7 +1423,7 @@ impl<'a> Lanes<'a> {
                         w = Bool::TRUE;
                     }
                 }
-                if let Some(&any) = self.host_branches.get(&b) {
+                if let Some(any) = voted {
                     self.host_conditions.insert(b, (w, any));
                     w = self.b.atom(Atom::HostBranch(b), self.index[b]);
                 }
@@ -3255,8 +3256,9 @@ impl<'a> Lanes<'a> {
         false
     }
 
-    /// The per-lane condition under which a block's closing branch is taken.
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    /// The per-lane condition under which a block's closing branch is taken; what the lane adds to it
+    /// where the host's lanes vote on it (`voted`): VCCZ is of the lanes outside EXEC too.
+    fn branch(&mut self, inst: &Inst, voted: bool) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => {
@@ -3278,7 +3280,7 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
+                let any = if voted { vcc } else { self.b.and(vcc, exec) };
                 if n.ends_with("nz") {
                     any
                 } else {

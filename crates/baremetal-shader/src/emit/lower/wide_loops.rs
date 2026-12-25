@@ -65,7 +65,7 @@ impl Lower<'_> {
         };
         self.s.flags |= flags::WAVE_OPS;
         let vote = self.s.op(at, name, Attr::NoUnwind, self.s.t.i1, op, &[bit]);
-        if walk::on() { self.group_skip(b, at, vote) } else { Ok(vote) }
+        if walk::on() { self.group_skip(b, at, vote, any) } else { Ok(vote) }
     }
 }
 

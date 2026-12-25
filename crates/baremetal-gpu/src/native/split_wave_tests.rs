@@ -5228,31 +5228,40 @@ fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
 
 /// The programs `lower/walk.rs` in `baremetal_shader` is tested with on the CPU (#745), in groups of more
 /// than one console wave, each in a loop too where it can be, and stored by lane: name, threads, passes,
-/// and its code in step and with lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432). The
-/// smallest come first. The bit leaves two lanes a thread alone, which these programs run as in one
+/// and its code in step and with lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432). Those
+/// this bit refuses come in a group of one console wave, which votes on more branches (131072). The
+/// smallest come first. The first bit leaves two lanes a thread alone, which these programs run as in one
 /// wave (`emit/lockstep.rs`), and in more by default (`paired_waves`, switched off here).
 fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [baremetal_shader::emit::HostShader; 2])> {
     #[allow(dead_code)] // the programs that load through a table or are refused are for the CPU
     mod cases {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
     }
+    let own = cases::CASES.iter().map(|c| (c, c.body.to_vec(), 33554432));
+    let across = |c: &'static cases::Case| (c, [c.body, cases::THEN_ACROSS].concat());
+    // (none here has the table that a scalar load of theirs reads)
+    let refused = cases::REFUSED.iter().filter(|c| c.name != "its own place");
+    let voted = refused.map(|c| (c, c.body.to_vec())).chain(cases::REFUSED_BEFORE.iter().map(across));
     let mut programs = Vec::new();
-    for case in cases::CASES {
-        let once = cases::with_lanes(case.body, 0x7D88_0004); // v_cmp_gt_u32 vcc, s4, v0
+    for (case, body, bits) in own.chain(voted.map(|(c, body)| (c, body, 33554432 + 131072))) {
+        let once = cases::with_lanes(&body, 0x7D88_0004); // v_cmp_gt_u32 vcc, s4, v0
         let looped = case.looped.then(|| cases::twice(&once));
         for (n, body) in [Some(once), looped].into_iter().flatten().enumerate() {
             let mut words = body;
             words.extend([0xBF80_0000, V_LSHLREV_V1_2_V0]); // s_nop 0
             words.extend(GLOBAL_STORE_V2_AT_V1);
             words.push(S_ENDPGM);
-            programs.extend(case.sizes.iter().filter(|&&t| t > 64).map(|&threads| (threads, n + 1, words.clone(), case.name)));
+            let sizes = case.sizes.iter().filter(|&&t| (t > 64) == (bits == 33554432));
+            programs.extend(sizes.map(|&threads| (threads, n + 1, words.clone(), case.name, bits)));
         }
     }
-    programs.sort_by_key(|(threads, passes, words, _)| (*passes, *threads, words.len()));
-    let forms = |(threads, passes, words, name): (u32, usize, Vec<u32>, &'static str)| {
-        let [step, own] = [0, 33554432].map(|shader_opt| {
+    programs.sort_by_key(|(threads, passes, words, ..)| (*passes, *threads, words.len()));
+    let forms = |(threads, passes, words, name, bits): (u32, usize, Vec<u32>, &'static str, u32)| {
+        // (a group of one wave takes these forms only without the title's memory beside its own)
+        let lds = if threads > 64 { 2 << 15 } else { 0 };
+        let [step, own] = [0, bits].map(|shader_opt| {
             let options = baremetal_shader::emit::Options { shader_opt, paired_waves: false, ..shaders::options() };
-            translate_io(&words, 5, 2 << 15, threads, options)
+            translate_io(&words, 5, lds, threads, options)
         });
         (name, threads, passes, [step, own])
     };
@@ -5263,9 +5272,10 @@ fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [
 #[test]
 fn programs_for_lanes_on_their_own_branches_take_that_form() {
     if super::ran_without_shader_opt("split_wave_tests::programs_for_lanes_on_their_own_branches_take_that_form") { return; }
-    for (name, threads, passes, [step, own]) in programs_of_lanes_on_their_own_branches() {
-        assert_ne!(step.dxil, own.dxil, "{name}, {threads} threads, passes {passes}");
-    }
+    let mut same = programs_of_lanes_on_their_own_branches();
+    same.retain(|(.., [step, own])| step.dxil == own.dxil);
+    let same: Vec<_> = same.into_iter().map(|(name, threads, passes, _)| (name, threads, passes)).collect();
+    assert_eq!(same, []);
 }
 
 /// Lanes on their own branches store what they store in step, one group a dispatch, with the lanes

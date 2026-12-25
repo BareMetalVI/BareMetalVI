@@ -418,7 +418,7 @@ fn a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow() {
         assert_eq!((l.exchanges, l.barriers), (true, if own { 2 } else { 6 }));
     }
     // The same with LDS written and read behind the branch: the barriers go outside it, where
-    // both halves arrive.
+    // both halves arrive. (Bit 131072 of `BAREMETAL_SHADER_OPT` lets the group vote on it.)
     let mut lds = FIRST.to_vec();
     lds[2] = 0xBF84_0006; // s_cbranch_scc0 6
     lds.extend([
@@ -431,8 +431,8 @@ fn a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow() {
         S_ENDPGM,
     ]);
     let l = lowered(&lds, 64, true, true).unwrap();
-    assert!(l.console_flow && l.exchanges);
-    assert_eq!(l.barriers, 6);
+    assert!(l.exchanges);
+    assert!(l.walked || l.console_flow && l.barriers == 6);
 }
 
 #[test]

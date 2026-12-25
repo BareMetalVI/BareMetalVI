@@ -31,6 +31,9 @@
 //!   buffer reads itself, but for those at fixed offsets, whose views the host looks at before each
 //!   dispatch (`bitcode/own_checks.rs`). For `BAREMETAL_SHADER_OPT_B`: a second form is converted
 //!   without the converter's checks, a first form would have both.
+//! - **131072, one wave votes** (#745): with bit 33554432, a compute group of exactly one console wave
+//!   that bit alone refuses votes on each branch its lanes cannot take apart, and all of them go the
+//!   way of the wave there (`walk::one_wave`, `apart.rs`). Before, such a program ran in step.
 //! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
 //!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
 //! - **524288, shorter legacy multiply** (#745): `v_mul_legacy_f32` as one multiply-add with +0, or
@@ -68,10 +71,10 @@
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 4096, 8192, 262144, 524288,
-//! 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits 2048,
-//! 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the programs
-//! that place a vertex or write depth. Other bits mean nothing yet.
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 4096, 8192, 131072, 262144,
+//! 524288, 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits
+//! 2048, 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the
+//! programs that place a vertex or write depth. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -108,6 +111,8 @@ pub(super) const REAL_BRANCHES: u32 = 33554432;
 pub(super) const SAME_LANES: u32 = 67108864;
 /// The bit of the joins that take what a branch has chosen (`Module::settle_joins`).
 pub(super) const SETTLED_JOINS: u32 = 134217728;
+/// The bit of the votes of a group that is one console wave (`walk::one_wave`), with [`REAL_BRANCHES`].
+pub(super) const ONE_WAVE: u32 = 131072;
 /// The bit of the barriers on every way (`lockstep.rs`).
 const EVERY_WAY: u32 = 1073741824;
 

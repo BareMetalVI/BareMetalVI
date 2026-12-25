@@ -96,7 +96,7 @@ pub const CASES: &[Case] = &[
 
 // What a wave with no lane in the `if` would do wrong there: change a scalar it reads later, loop
 // without end, read memory at a place it made up. And what a lane in it would: take the register of
-// one that went round it.
+// one that went round it, wait for it at the title's own barrier.
 pub const REFUSED: &[Case] = &[
     Case {
         name: "the lanes around",
@@ -119,6 +119,18 @@ pub const REFUSED: &[Case] = &[
     Case {
         name: "its own place",
         body: ITS_OWN_PLACE,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a loop its wave leaves",
+        body: LEFT_BY_THE_WAVE,
+        sizes: SIZES,
+        looped: true,
+    },
+    Case {
+        name: "a barrier in an if",
+        body: BARRIER_IN_AN_IF,
         sizes: SIZES,
         looped: true,
     },
@@ -699,6 +711,42 @@ pub const WAY_ROUND: &[u32] = &[
     0x8AFE_7E0C, // s_andn2_b64 exec, s[12:13], exec
     0x7E04_0289, // v_mov_b32 v2, 9
     0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+];
+
+// In an `if`, a read of lane 40 in a loop that goes on until some lane says so, which one outside the
+// `if` never does.
+pub const LEFT_BY_THE_WAVE: &[u32] = &[
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0008, // s_cbranch_execz join
+    0xBE90_0380, // s_mov_b32 s16, 0
+    0x8010_8110, // s_add_u32 s16, s16, 1
+    0xD760_0009, // v_readlane_b32 s9, v0, 40
+    0x0001_5100,
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x7E06_0210, // v_mov_b32 v3, s16
+    0x7D82_0683, // v_cmp_lt_u32 vcc, 3, v3
+    0xBF86_FFF9, // s_cbranch_vccz loop
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+];
+
+// In an `if`, the title's own barrier, which the lanes that are off come to with their wave; then `THEN_ACROSS`.
+pub const BARRIER_IN_AN_IF: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0002, // s_cbranch_execz join
+    0xBF8A_0000, // s_barrier
+    0x7E04_0287, // v_mov_b32 v2, 7
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+    0xBF88_0003, // s_cbranch_execz join
+    0xD760_0009,
+    0x0001_5100, // v_readlane_b32 s9, v0, 40
+    0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+    0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
 ];
 
 // After `WAVE_SUM`, an instruction that adds to the register its whole-wave code leaves.

@@ -142,7 +142,7 @@ pub(crate) fn refusal(x: &Parts) -> Option<Why> {
     {
         rpo[b] = n;
     }
-    for body in super::lane_loops(p, x.st, &rpo) {
+    for body in super::lane_loops(p, x.st, &rpo, false) {
         if super::scalar_read_after(p, x.st, &body) {
             return Some("a scalar made in a loop lanes leave at different passes, read after it");
         }
