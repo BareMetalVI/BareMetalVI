@@ -1514,7 +1514,7 @@ impl ProbeWorker {
                 .name("baremetal probes".into())
                 .spawn(move || {
                     for jobs in jobs_rx {
-                        let timer = Timer::new(Metric::ProbeWorker);
+                        let timer = Timer::new(Metric::SyncProbe);
                         let results = super::textures::read_probes(jobs);
                         drop(timer);
                         if results_tx.send(results).is_err() {
@@ -2092,12 +2092,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
                 let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
-                    // A worker is there only in a run started with the switch on.
-                    if super::ab::Switch::ProbesAsync.enabled(true) {
-                        w.hand_over(snapshot);
-                    } else {
-                        probes = Some(snapshot);
-                    }
+                    w.hand_over(snapshot);
                     initial
                 } else {
                     t.dirty_jobs()

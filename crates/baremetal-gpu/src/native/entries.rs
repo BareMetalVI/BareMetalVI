@@ -267,6 +267,24 @@ impl<T> Entries<T> {
     }
 }
 
+/// The set bits of `range`, lowest first: 64 clear ones cost one word.
+pub(super) fn set_bits(bits: &[u64], range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+    let (mut at, end) = (range.start, range.end.min(64 * bits.len()));
+    std::iter::from_fn(move || {
+        while at < end {
+            let left = bits[at / 64] >> (at % 64);
+            if left == 0 {
+                at = (at / 64 + 1) * 64;
+                continue;
+            }
+            let found = at + left.trailing_zeros() as usize;
+            at = found + 1;
+            return (found < end).then_some(found);
+        }
+        None
+    })
+}
+
 /// See [`Entries::cursor`].
 pub struct Cursor<'a, T> {
     entries: &'a Entries<T>,
@@ -389,8 +407,9 @@ mod tests {
             if n % 997 == 0 {
                 assert!(dense.iter().eq(sparse.iter()));
                 assert!(dense.values().eq(sparse.values()));
-                for range in [4000..4200, 4095..4097, 4096..4096, N - 20..N + 2, N..N + 9] {
+                for range in [4000..4200, 4095..4097, 4096..4096, 4097..4100, 0..N, N - 20..N + 2, N..N + 9] {
                     let (mut fast, mut old, mut reference) = (Vec::new(), Vec::new(), Vec::new());
+                    assert!(set_bits(&dense.slot_bits, range.clone()).eq(sparse.sparse.range(range.clone()).map(|(&i, _)| i).filter(|&i| i < N)));
                     dense.for_each_in(range.clone(), |i, v| fast.push((i, *v)));
                     dense.walk(range.clone(), false, |i, v| old.push((i, *v)));
                     sparse.for_each_in(range, |i, v| reference.push((i, *v)));

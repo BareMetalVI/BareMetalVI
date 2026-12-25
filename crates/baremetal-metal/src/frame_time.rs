@@ -183,6 +183,8 @@ metrics! {
     ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
     TwinFastMismatch => ("twin_fast_mismatch", Count),
+    // Commands whose twins `BAREMETAL_TWIN_BITS` looked up; `twin` is the time.
+    TwinBits => ("twin_bits", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
@@ -222,8 +224,6 @@ metrics! {
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
-    // The same reads on the worker of `BAREMETAL_PROBES_ASYNC`.
-    ProbeWorker => ("probe_worker", Ms),
     PipeOfflock => ("pipe_offlock", Ms),
     PipeOfflocks => ("pipe_offlocks", Count),
     ProbeReads => ("probe_reads", Count),
@@ -574,7 +574,7 @@ impl Metric {
             self,
             Self::HoldSubmit | Self::HoldSync | Self::HoldTimer | Self::HoldList
                 | Self::HoldMirror | Self::HoldResource | Self::HoldFence
-                | Self::SyncProbe | Self::ProbeWorker | Self::SyncPrepare | Self::Execute | Self::Backend
+                | Self::SyncProbe | Self::SyncPrepare | Self::Execute | Self::Backend
         )
     }
 
@@ -618,7 +618,7 @@ impl Metric {
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
                     | Self::RefreshesLeft | Self::FenceOfflockHits
-                    | Self::TimerFences | Self::CopyBack | Self::Twin
+                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
             )
     }
 }

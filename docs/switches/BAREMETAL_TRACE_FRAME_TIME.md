@@ -68,8 +68,10 @@ What the frame's command buffers wait for on the GPU before they start:
   thread's time in them.
 - `refreshes_left`: due fence refreshes a sync or submit hold left to the next drop of the title
   lock (`BAREMETAL_LIST_TARGETS_LOCAL=1`). `fence_offlock_hits`: fence polls, waits and signals done
-  without that lock (`BAREMETAL_FENCE_OFFLOCK=1`). `probe_worker`: texture probe reads on the thread
-  of `BAREMETAL_PROBES_ASYNC=1`; `sync_probe` is what the submitting thread still reads.
+  without that lock (`BAREMETAL_FENCE_OFFLOCK=1`).
+- `twin`: the look before each command for depth textures and their writable twins, as part of
+  `execute`. `twin_bits`: commands it did the way of `BAREMETAL_TWIN_BITS=1`; `twin_fast_hits`: the
+  other way. `twin_fast_mismatch`: submissions in which `verify` found another answer than the old scan.
 - `value_event_early`: memory values whose event was past their number before the list that writes
   them had run, because another queue's later write was done first. A list waiting for one could
   start too early. Counted when a pump sees it, so there may be more. 0 with

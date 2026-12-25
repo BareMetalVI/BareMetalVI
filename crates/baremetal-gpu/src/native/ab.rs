@@ -39,7 +39,7 @@ pub(super) enum Switch {
     MetalRtTopRefit,
     ListTargetsLocal,
     FenceOfflock,
-    ProbesAsync,
+    TwinBits,
 }
 
 impl Switch {
@@ -70,7 +70,7 @@ impl Switch {
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::ListTargetsLocal, switches::LIST_TARGETS_LOCAL),
         (Self::FenceOfflock, switches::FENCE_OFFLOCK),
-        (Self::ProbesAsync, switches::PROBES_ASYNC),
+        (Self::TwinBits, switches::TWIN_BITS),
     ];
 
     /// The switch whose full name is `name`.
@@ -175,8 +175,9 @@ impl Schedule {
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
                 Switch::MetalRtRefit => registered.on(),
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
-                // The registry of fences and the probe worker are made as the title starts.
-                Switch::FenceOfflock | Switch::ProbesAsync => registered.on(),
+                // The registry of fences is made as the title starts; a heap's maps are made fast or not with the heap.
+                Switch::FenceOfflock => registered.on(),
+                Switch::TwinBits => registered.value() != "0",
                 _ => true,
             };
             if !ready {
@@ -472,7 +473,7 @@ mod tests {
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
             ("FENCE_OFFLOCK=1;60s", switches::FENCE_OFFLOCK.on()),
-            ("PROBES_ASYNC=1;60s", switches::PROBES_ASYNC.on()),
+            ("TWIN_BITS=1;60s", switches::TWIN_BITS.value() != "0"),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
         }
