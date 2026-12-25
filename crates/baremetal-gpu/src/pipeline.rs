@@ -660,6 +660,13 @@ impl Shader {
         crate::native::shaders::translate_targets(&self.container_again()?, integer).map(Arc::new)
     }
 
+    /// A vertex shader's translation that writes layers too (`Options::instance_layers`); not kept
+    /// here, as [`Self::translate_targets`].
+    #[cfg(target_os = "macos")]
+    pub(crate) fn translate_layers(&self, step: u32, first: u32) -> Result<baremetal_shader::emit::HostShader, String> {
+        crate::native::shaders::translate_layers(&self.container_again()?, step, first)
+    }
+
     /// Whether [`Self::translate_targets`] would find its translation on disk.
     pub(crate) fn targets_cached(&self, integer: u8) -> bool {
         self.container_again().is_ok_and(|c| crate::native::shaders::targets_cached(&c, integer))

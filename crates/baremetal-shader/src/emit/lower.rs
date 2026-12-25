@@ -460,6 +460,9 @@ fn lower_program_with(
         lower.s.short_legacy_mul = options.short_legacy_mul || shader_opt::on(shader_opt::LEGACY_MUL);
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.bvh_branch = options.bvh_branch;
+        if let Some((step, first)) = options.instance_layers {
+            lower.add_layer(step, first).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+        }
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -952,6 +955,9 @@ struct Lower<'a> {
     shadow_occlusion: bool,
     /// [`Options::bvh_branch`](super::Options).
     bvh_branch: u8,
+    /// The output of [`Options::instance_layers`](super::Options), written with the position, and
+    /// its two numbers.
+    layer: Option<(usize, u32, u32)>,
     /// Each ray query's handle, by the code offset of the instruction that stands for it
     /// (`queries`).
     query_handles: Vec<(usize, V)>,
@@ -2023,6 +2029,7 @@ impl<'a> Lower<'a> {
             native32: false,
             shadow_occlusion: false,
             bvh_branch: 0,
+            layer: None,
             query_handles: Vec::new(),
             frame_seconds_at: None,
             native_f16: false,
@@ -19212,6 +19219,21 @@ impl<'a> Lower<'a> {
         self.cur = join;
     }
 
+    /// Declares the output of [`Options::instance_layers`](super::Options).
+    fn add_layer(&mut self, step: u32, first: u32) -> Result<(), Why> {
+        if self.guessed || self.x.rect_list || self.x.native.stage != HwStage::Vs || self.s.outputs.iter().any(|o| o.kind == 4) {
+            return Err("a layer an instance for another program than a described vertex program without one");
+        }
+        let row = self.s.outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
+        self.layer = Some((self.s.outputs.len(), step, first));
+        self.s.flags |= super::shader::flags::LAYER_EVERY_STAGE;
+        self.s.outputs.push(SigElement {
+            name: "SV_RenderTargetArrayIndex".into(), index: 0, kind: 4, comp: 5, interp: 1,
+            row: Some(row), col: 0, cols: 1, usage: 0, half: false,
+        });
+        Ok(())
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -19639,6 +19661,16 @@ impl<'a> Lower<'a> {
                 continue;
             }
             ready.push((id, col, suffix, x));
+        }
+        if let (Some((id, step, first)), Target::Position(0)) = (self.layer, e.target) {
+            let Val::I32(instance) = self.input(Input::InstanceId) else {
+                return Err("a layer without an instance number");
+            };
+            let (step, first) = (self.s.m.i32(step), self.s.m.i32(first));
+            let layer = self.s.m.bin(self.cur, Bin::Mul, instance, step);
+            let layer = self.s.m.bin(self.cur, Bin::Add, layer, first);
+            self.s.outputs[id].usage = 1;
+            ready.push((id, 0, ".i32", layer));
         }
         if self.rect_pass.is_some() {
             self.record_rect_export(ready, guard);

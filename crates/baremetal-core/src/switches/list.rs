@@ -310,6 +310,8 @@ super::switches! {
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
+    LIGHT_LAYERS: Bool = "off", Gpu, Experimental, Number,
+        "Each light of a light volume pass is drawn into a layer of its own, so that the GPU overlaps them (expires 2027-01-25)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,

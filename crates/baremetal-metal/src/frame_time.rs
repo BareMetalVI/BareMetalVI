@@ -245,6 +245,9 @@ metrics! {
     PrepDispatches => ("prep_dispatches", Count),
     // Dispatches that ran a program's second form (`BAREMETAL_SHADER_OPT_B`).
     SecondForm => ("second_form", Count),
+    // `BAREMETAL_LIGHT_LAYERS`: passes drawn with a layer a light, and the lights in them.
+    LightLayersPasses => ("light_layers_passes", Count),
+    LightLayers => ("light_layers", Count),
     PrepDraw => ("prep_draw", Ms),
     PrepDraws => ("prep_draws", Count),
     PrepOtherCmd => ("prep_other", Ms),
@@ -702,6 +705,7 @@ impl Metric {
                     | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::LightLayersPasses | Self::LightLayers
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureOldRead

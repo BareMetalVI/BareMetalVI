@@ -1115,6 +1115,15 @@ pub(super) fn prepare_render_pass_desc(
     desc.setRenderTargetHeight(rt_size.1);
     if targetless {
         desc.setDefaultRasterSampleCount(targetless_samples(dev));
+        let layers = rp.draws.iter().map(|d| match d.call {
+            DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. } => {
+                (d.pipeline.raster.layer_step * instance_count) as usize
+            }
+            _ => 0,
+        });
+        if let Some(layers) = layers.max().filter(|&layers| layers > 1) {
+            desc.setRenderTargetArrayLength(layers);
+        }
     }
     for (i, c) in rp.color.iter().enumerate() {
         // SAFETY: colour attachment index below 8.

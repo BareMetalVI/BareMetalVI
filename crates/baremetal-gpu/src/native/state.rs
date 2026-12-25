@@ -124,6 +124,8 @@ pub struct Graphics {
     guess: Option<Guess>,
     /// A rectangle strip drawn as instances of one rectangle ([`Graphics::one_rect`]).
     one_rect: bool,
+    /// [`Raster::layer_step`], for a vertex program made to write layers (`light_layers`).
+    pub layer_step: u32,
 }
 
 /// What a draw gives a guessed pipeline that the description does not.
@@ -159,6 +161,7 @@ impl Default for Graphics {
             bound: None,
             guess: None,
             one_rect: false,
+            layer_step: 0,
         }
     }
 }
@@ -620,6 +623,7 @@ impl Graphics {
             wireframe: self.fill == 2,
             depth_clip: self.depth_clip,
             depth_bias: (self.bias.0 as f32, self.bias.2, self.bias.1),
+            layer_step: self.layer_step,
         }
     }
 }

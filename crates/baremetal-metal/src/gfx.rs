@@ -3865,7 +3865,8 @@ impl RenderPipeline {
 /// its draws run in. The title draws such passes with conservative rasterization (light volumes
 /// into a grid of screen tiles, 32 pixels a tile: a tile a volume touches anywhere takes the
 /// light), which Metal does not have. Four sample positions a pixel stand in for it: the pixel
-/// shader runs once for a pixel any of them covers.
+/// shader runs for a pixel any of them covers. As it writes memory it runs once for each that is
+/// covered (measured on an M5 Pro), which these shaders do not notice: they set bits and widen bounds.
 // shortcut: a primitive that crosses a pixel between all four sample positions is missed, where
 // conservative rasterization shades it; expand the primitives in a geometry step if a title's
 // lights are seen to drop out at the edges of their volumes.
@@ -4432,6 +4433,10 @@ impl crate::metal::Compiler {
         }
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
+        }
+        if d.raster.layer_step > 0 {
+            // SAFETY: a class Metal knows; layered pipelines are drawn with triangles only.
+            unsafe { pd.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
         }
         let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {

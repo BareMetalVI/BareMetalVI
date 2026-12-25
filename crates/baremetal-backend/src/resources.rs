@@ -736,6 +736,9 @@ pub struct Raster {
     pub depth_clip: bool,
     /// Constant bias in depth units, slope scale, clamp; 0 0 0 is none.
     pub depth_bias: (f32, f32, f32),
+    /// Not 0: the vertex program was given layers to write (`emit::Options::instance_layers`), all
+    /// below this many times the draw's instances. A pass without targets gets that many.
+    pub layer_step: u32,
 }
 
 impl Default for Raster {
@@ -745,6 +748,7 @@ impl Default for Raster {
             wireframe: false,
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
+            layer_step: 0,
         }
     }
 }
