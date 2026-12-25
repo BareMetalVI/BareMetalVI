@@ -285,7 +285,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// threads map pages at any time, also between two looks of one scan. Else they are lost to this submission, as ever.
     pub(in crate::native) fn keep_texels(&self, heap: &NativeHeap<B>) {
         let once = &self.typed_once;
-        if !self.slots.on.get() || !heap.guest.borrow().has_typed_candidates() {
+        if !self.slots.on.get() || !heap.guest.borrow().has_typed_candidates(0, None) {
             return;
         }
         let gathered = self.slots.wanted.borrow();
