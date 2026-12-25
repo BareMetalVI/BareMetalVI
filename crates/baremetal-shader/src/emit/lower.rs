@@ -40,6 +40,7 @@ mod paired;
 mod rect;
 mod early_depth;
 mod fast_math;
+mod walk;
 #[cfg(test)]
 mod fast_math_tests;
 #[cfg(test)]
@@ -89,6 +90,8 @@ pub(crate) struct Lowered {
     pub synchronized: bool,
     #[cfg(test)]
     pub lone_skips: usize,
+    /// Lanes follow their own branches where they ran in step ([`walk`]).
+    pub walked: bool,
     /// First-lane reads of a mesh program all lanes agree on, and the others (`bitcode/same_lanes.rs`).
     #[cfg(test)]
     pub same_lanes: [usize; 2],
@@ -329,11 +332,32 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // console flow, and why (for `baremetal translate` of single containers).
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let trace = *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some());
+    // Every lane on its own branches, where the per-lane form as it stands is refused or not exact.
+    let walked = || {
+        let on = options.shader_opt & shader_opt::REAL_BRANCHES != 0 || shader_opt::on(shader_opt::REAL_BRANCHES);
+        if parts.native.stage != HwStage::Cs || !on || walk::stays_in_step(&parts.native.code) {
+            return None;
+        }
+        let made = walk::exact(parts, guessed, keep, options);
+        if matches!(made, Err(walk::TOO_LARGE)) {
+            super::REAL_BRANCHES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if trace {
+            eprintln!("real branches: {}", made.as_ref().map_or_else(|why| format!("refused: {why}"), |_| "translated".into()));
+        }
+        made.ok()
+    };
     // A successful per-lane translation can still skip scalar lane accesses
     // in the other half. Select console flow before lowering those programs.
     let mut why = "preferred (a named lane access outside whole-wave sections)";
     if !eligible || !console::preferred(parts) {
         match wide_loops::lower_host(parts, guessed, keep, options) {
+            // (What none of the forms below takes runs with two lanes a thread, `lockstep.rs`: no
+            // exchanges at all, and less work than this form.)
+            Err(ShaderError::Unsupported { what: what @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
+                if (eligible && console::retry_reason(what)
+                    || predicate::eligible(parts) && predicate::enabled(parts, options))
+                    && let Some(lowered) = walked() => return Ok(lowered),
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
             Err(original @ ShaderError::Unsupported { what: reason @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
@@ -364,6 +388,8 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                 return result;
             }
         }
+    } else if let Some(lowered) = walked() {
+        return Ok(lowered);
     }
     let st = crate::structure::structure_console(parts.p)?;
     let mut parts = parts.clone();
@@ -910,6 +936,8 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// The blocks of the title's own group barriers.
+    title_barriers: Vec<usize>,
     /// The multi-wave schedule reached by the split-LDS retry uses LDS-only fences.
     split_lds_schedule: bool,
     /// [`Options::barrier_fence`](super::Options).
@@ -981,6 +1009,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// The group's votes on skips, by the block they end ([`Lower::group_skip`]).
+    votes: Map<usize, V>,
+    /// Where loops are stopped at [`LOOP_LIMIT`] on a way out they have ([`Lower::pass_exits`]).
+    pass_exits: Map<usize, (usize, usize)>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
@@ -1727,7 +1759,7 @@ impl<'a> Lower<'a> {
                         }
                         u
                     };
-                    if let Some(b) = split_wave_barriers_in(p, &uniform) {
+                    if let Some(b) = walk::lds_barriers(x, &uniform).unwrap_or_else(|| split_wave_barriers_in(p, &uniform)) {
                         split_barriers = b;
                         synced = true;
                     }
@@ -1768,6 +1800,7 @@ impl<'a> Lower<'a> {
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st, &cs)) {
                         *o |= at_barrier;
                     }
+                    walk::add_together(&mut once);
                     s.xchg_dwords = if synchronized && predicate::shares(x) {
                         // Eight independent scalar exchanges share two fences;
                         // each needs only one slot per host half.
@@ -1941,6 +1974,7 @@ impl<'a> Lower<'a> {
             split_slot: None,
             no_barrier,
             split_barriers,
+            title_barriers: Vec::new(),
             split_lds_schedule: false,
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
@@ -1990,6 +2024,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            votes: Map::default(),
+            pass_exits: Map::default(),
             round16: round16(p),
             mode16: Some(0),
             split_inputs: Map::default(),
@@ -2956,6 +2992,15 @@ impl<'a> Lower<'a> {
             self.lower_blocks(&order, self.s.entry)?;
             self.each_lane(|l| l.fill_phis())?;
             self.check_lone_skips()?;
+            if walk::taken() {
+                // As in the synchronized form (`lower_synchronized`).
+                let halves = self.s.threads.map_or(0, |t| t.iter().product::<u32>()).div_ceil(64) * 2;
+                self.s.m.batch_exchanges(halves, 8);
+                self.s.m.elide_exchange_releases();
+                if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
+                    return Err(unsupported(0, "a group barrier some threads could go round"));
+                }
+            }
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;
@@ -3020,6 +3065,7 @@ impl<'a> Lower<'a> {
             synchronized: self.synchronized,
             #[cfg(test)]
             lone_skips: self.lone.len(),
+            walked: walk::taken(),
             #[cfg(test)]
             same_lanes,
             #[cfg(test)]
@@ -3106,6 +3152,7 @@ impl<'a> Lower<'a> {
             .concat(),
             #[cfg(test)]
             values: (self.console_cf
+                || self.x.native.stage == HwStage::Cs
                 || self.paired
                 || self.lds_first_init
                 || !self.wave_joins.is_empty()
@@ -3145,6 +3192,8 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.pass_exits = self.pass_exits();
+        let most = walk::most(p);
         self.cur = entry_block;
         self.each_lane(|l| {
             l.inputs()?;
@@ -3158,6 +3207,9 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in order {
+            if most.is_some_and(|most| self.s.m.size().0 > most.0 || self.s.m.size().1 > most.1) {
+                return Err(unsupported(0, walk::TOO_LARGE));
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let (mut region_head, mut region_on) = (self.cur, self.schedule_on[b]);
@@ -3225,6 +3277,8 @@ impl<'a> Lower<'a> {
                     self.predicate_inst(b, i)
                 } else if self.paired {
                     self.paired_inst(b, i)
+                } else if walk::reads_apart(b, &p.blocks[b].insts[i]) {
+                    self.guarded_inst(b, i)
                 } else {
                     self.inst(b, i)
                 };
@@ -6216,6 +6270,7 @@ impl<'a> Lower<'a> {
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
+            Atom::HostBranch(b) if self.votes.contains_key(&b) => Ok(self.votes[&b]),
             Atom::HostBranch(b) if b == self.cur_ir => self.host_loop_branch(b, at),
             Atom::HostBranch(_) => Err("a host-wave loop condition read outside its branch"),
             // Its high dword is not its low dword's own (`structure::pair_high`, #236).
@@ -7917,6 +7972,14 @@ impl<'a> Lower<'a> {
             Some((_, base)) => self.s.m.i32(base),
             None => self.vgprs(inst, addr.as_ref().ok_or_else(no_address)?, 1)?[0],
         };
+        // A lane outside EXEC may hold any number there: it reads the first word in this form.
+        let a = match guard.filter(|_| name.starts_with("ds_read") && walk::on()) {
+            Some(on) if self.s.m.int_value(a).is_none() => {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(self.cur, on, a, zero)
+            }
+            _ => a,
+        };
         // Dword accesses use the dword containing the byte address. Byte and
         // half accesses select the byte within that dword.
         let width = |n: &str| match n.rsplit('_').next() {
@@ -8275,6 +8338,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.title_barriers.push(self.cur);
                 self.group_barrier(self.writes_uavs);
                 Ok(())
             }
@@ -19610,6 +19674,10 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.pass_exits.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
+                self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -19676,6 +19744,7 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                let cond = self.limited_exit(b, cond, taken);
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (mut t, mut f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -23143,18 +23212,45 @@ fn cycle_blocks(p: &Program) -> Vec<bool> {
 /// the entry reaches has no such path to break, so every block qualifies.
 fn entry_postdominators(p: &Program) -> Vec<bool> {
     let n = p.blocks.len();
+    let idom = postdominators(&successors(p));
+    let mut out = vec![false; n];
+    if idom[0] == usize::MAX {
+        // No end is reachable from the entry: nothing is on every entry-to-end path.
+        out.fill(true);
+        return out;
+    }
+    // The blocks on the entry's way up the post-dominator tree are the ones every path to an
+    // end goes through.
+    let mut v = 0;
+    while v != n && v != usize::MAX {
+        out[v] = true;
+        v = idom[v];
+    }
+    out
+}
+
+fn successors(p: &Program) -> Vec<Vec<usize>> {
+    p.blocks.iter().map(|b| b.exit.successors()).collect()
+}
+
+/// Each block's immediate post-dominator, from the blocks each goes on to: the block count stands
+/// for the end of the program, `usize::MAX` for a block no end is reached from.
+pub(crate) fn postdominators(succs: &[Vec<usize>]) -> Vec<usize> {
+    let n = succs.len();
+    let mut preds = vec![Vec::new(); n];
+    for (b, to) in succs.iter().enumerate() {
+        to.iter().for_each(|&q| preds[q].push(b));
+    }
     // Post-dominators are dominators of the reversed graph, so it gets one virtual block every
     // end flows to, `root`, and is walked from that block over `Block::preds`.
     let root = n;
-    let ends: Vec<usize> = (0..n)
-        .filter(|&b| p.blocks[b].exit.successors().is_empty())
-        .collect();
+    let ends: Vec<usize> = (0..n).filter(|&b| succs[b].is_empty()).collect();
     let mut seen = vec![false; n + 1];
     seen[root] = true;
     let mut post = Vec::with_capacity(n + 1);
     let mut stack = vec![(root, 0usize)];
     while let Some(&(v, i)) = stack.last() {
-        let kids: &[usize] = if v == root { &ends } else { &p.blocks[v].preds };
+        let kids: &[usize] = if v == root { &ends } else { &preds[v] };
         if i < kids.len() {
             let child = kids[i];
             stack.last_mut().expect("a block on the stack").1 += 1;
@@ -23192,12 +23288,9 @@ fn entry_postdominators(p: &Program) -> Vec<bool> {
     while changed {
         changed = false;
         for &v in &order[1..] {
-            let mut preds = p.blocks[v].exit.successors();
-            if preds.is_empty() {
-                preds.push(root);
-            }
+            let next: &[usize] = if succs[v].is_empty() { &[root] } else { &succs[v] };
             let mut new = usize::MAX;
-            for &q in &preds {
+            for &q in next {
                 if idom[q] == usize::MAX {
                     continue;
                 }
@@ -23217,20 +23310,7 @@ fn entry_postdominators(p: &Program) -> Vec<bool> {
             }
         }
     }
-    let mut out = vec![false; n];
-    if index[0] == usize::MAX {
-        // No end is reachable from the entry: nothing is on every entry-to-end path.
-        out.fill(true);
-        return out;
-    }
-    // The blocks on the entry's way up the post-dominator tree are the ones every path to an
-    // end goes through.
-    let mut v = 0;
-    while v != root && v != usize::MAX {
-        out[v] = true;
-        v = idom[v];
-    }
-    out
+    idom
 }
 
 /// [`once_blocks`] as the per-block walks had it, to check the passes above against.
@@ -23642,6 +23722,15 @@ fn commutative_lds_atomic(name: &str) -> Option<u8> {
 }
 
 fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_by(p, uniform, &|_, _| None).ok()
+}
+
+/// [`split_wave_barriers_in`] where some accesses are known to be one lane's: `lane` names it, the
+/// same name the same lane at any time, and a lane's accesses keep their order without a barrier.
+/// `Err`: the blocks not every lane runs that need one.
+fn split_wave_barriers_by(
+    p: &Program, uniform: &[bool], lane: &dyn Fn(usize, usize) -> Option<u32>,
+) -> Result<Set<(usize, usize)>, Vec<usize>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Clean,
@@ -23657,22 +23746,31 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
         (State::Commutative(x), State::Commutative(y)) if x == y => State::Commutative(x),
         _ => State::Dirty,
     };
+    // The accesses since the last barrier, and the lane that made them all, if one did.
+    type Open = (State, Option<u32>);
+    let both = |a: Open, b: Open| match (a.0, b.0) {
+        (State::Clean, _) => b,
+        (_, State::Clean) => a,
+        _ => (join(a.0, b.0), a.1.filter(|_| a.1 == b.1)),
+    };
+    const NONE: Open = (State::Clean, None);
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut state_out = vec![State::Clean; n];
+    let mut state_out = vec![NONE; n];
     loop {
         let mut at = Set::default();
+        let mut apart = Vec::new();
         let mut changed = false;
         for &b in &order {
             let mut state = p.blocks[b]
                 .preds
                 .iter()
-                .fold(State::Clean, |acc, &q| join(acc, state_out[q]));
+                .fold(NONE, |acc, &q| both(acc, state_out[q]));
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 let name = inst.name();
                 if name == "s_barrier" {
-                    state = State::Clean;
+                    state = NONE;
                 }
                 if !matches!(inst.fields, Fields::Ds { .. })
                     || name.starts_with("ds_swizzle")
@@ -23680,46 +23778,38 @@ fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, u
                 {
                     continue;
                 }
-                if let Some(op) = commutative_lds_atomic(name) {
-                    if state != State::Clean && state != State::Commutative(op) {
-                        if !uniform[b] {
-                            return None;
-                        }
-                        at.insert((b, i));
-                    }
-                    state = State::Commutative(op);
-                    continue;
-                }
                 // A write after any access since the last barrier: the other half's earlier read
                 // or write of the slot may not have run yet (write after read, write after write,
                 // #254). A read conflicts only with a write.
-                let conflict = if name.starts_with("ds_write") {
-                    state != State::Clean
+                let (access, conflict) = if let Some(op) = commutative_lds_atomic(name) {
+                    let access = State::Commutative(op);
+                    (access, state.0 != State::Clean && state.0 != access)
                 } else if name.starts_with("ds_read") {
-                    !matches!(state, State::Clean | State::Read)
+                    (State::Read, !matches!(state.0, State::Clean | State::Read))
                 } else {
-                    state != State::Clean
+                    (State::Dirty, state.0 != State::Clean)
                 };
-                if conflict {
-                    if !uniform[b] {
-                        return None;
+                let access = (access, lane(b, i));
+                if conflict && (access.1.is_none() || access.1 != state.1) {
+                    if uniform[b] {
+                        at.insert((b, i));
+                    } else {
+                        apart.push(b);
                     }
-                    at.insert((b, i));
+                    state = NONE;
                 }
-                state = if name.starts_with("ds_read") {
-                    State::Read
-                } else {
-                    State::Dirty
-                };
+                state = both(state, access);
             }
-            if state != State::Clean && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
+            if state.0 != State::Clean && uniform[b] && succ(b).iter().any(|&s| !uniform[s]) {
                 at.insert((b, p.blocks[b].insts.len()));
-                state = State::Clean;
+                state = NONE;
             }
+            // (joined to what was found before, so it only grows and the walk ends)
+            state = both(state, state_out[b]);
             changed |= std::mem::replace(&mut state_out[b], state) != state;
         }
         if !changed {
-            return Some(at);
+            return if apart.is_empty() { Ok(at) } else { Err(apart) };
         }
     }
 }

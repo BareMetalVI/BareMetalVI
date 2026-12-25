@@ -252,7 +252,7 @@ pub fn build_bounded(
             };
         }
         let m0 = m0_max.get(&machine.offset).copied();
-        if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, m0)? {
+        if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, m0, true)? {
             let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
@@ -807,8 +807,16 @@ const DROPPED: &[&str] = &[
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
+/// The VGPRs `inst` names as operands: what it reads, without the old values its writes keep in
+/// lanes outside EXEC.
+pub(crate) fn operand_vgprs(inst: &Inst, wave64: bool) -> Option<Vec<u8>> {
+    let lanes = 1 + u8::from(wave64);
+    let (reads, _) = effects(&inst.machine, &inst.fields, inst.name(), lanes, 256, None, false).ok()??;
+    Some(reads.into_iter().filter_map(|r| if let Reg::V(v) = r { Some(v) } else { None }).collect())
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
-/// the IR drops it.
+/// the IR drops it. `keeps`: with the old values of the VGPRs it writes.
 fn effects(
     inst: &Instruction,
     fields: &Fields,
@@ -816,6 +824,7 @@ fn effects(
     lanes: u8,
     vgprs: u16,
     m0_max: Option<u8>,
+    keeps: bool,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -1079,7 +1088,7 @@ fn effects(
     if vector {
         r.extend(mask(EXEC));
         // Lanes disabled in EXEC keep the old value.
-        r.extend(w.iter().filter(|w| matches!(w, Reg::V(_))));
+        r.extend(w.iter().filter(|w| keeps && matches!(w, Reg::V(_))));
     }
     let mut seen: RegSet = [0; REGS.div_ceil(64)];
     r.retain(|&reg| {

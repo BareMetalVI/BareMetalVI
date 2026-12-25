@@ -286,6 +286,15 @@ impl Bools {
         self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
     }
 
+    /// Like [`Self::meet`], out of a `budget` of splits that many searches share: yes once it is spent.
+    pub fn meet_within(&self, all: &[(Bool, bool)], budget: &mut usize) -> bool {
+        let most = (*budget).min(MAX_MEET);
+        let mut left = most;
+        let met = self.meet_in(all.to_vec(), &mut left, &mut HashSet::new());
+        *budget -= most - left;
+        met
+    }
+
     /// `refuted`: conditions no lane meets, so a split reaching them again
     /// stops at once (diagrams sharing most atoms reach the same ones often).
     fn meet_in(

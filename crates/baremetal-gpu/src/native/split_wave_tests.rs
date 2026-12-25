@@ -5168,3 +5168,66 @@ fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
         }
     }
 }
+
+/// The programs `lower/walk.rs` in `baremetal_shader` is tested with on the CPU (#745), each in a loop too
+/// where it can be, and stored by lane: name, threads, passes, and its code in step and with
+/// lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432), where that is another. The smallest come
+/// first. Two lanes a thread (`paired_waves`), which such small programs run as by default and which
+/// the bit leaves alone, are switched off.
+fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [baremetal_shader::emit::HostShader; 2])> {
+    #[allow(dead_code)] // the programs that load through a table or are refused are for the CPU
+    mod cases {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
+    }
+    let mut programs = Vec::new();
+    for case in cases::CASES {
+        let once = cases::with_lanes(case.body, 0x7D88_0004); // v_cmp_gt_u32 vcc, s4, v0
+        let looped = case.looped.then(|| cases::twice(&once));
+        for (n, body) in [Some(once), looped].into_iter().flatten().enumerate() {
+            let mut words = body;
+            words.extend([0xBF80_0000, V_LSHLREV_V1_2_V0]); // s_nop 0
+            words.extend(GLOBAL_STORE_V2_AT_V1);
+            words.push(S_ENDPGM);
+            programs.extend(case.sizes.iter().map(|&threads| (threads, n + 1, words.clone(), case.name)));
+        }
+    }
+    programs.sort_by_key(|(threads, passes, words, _)| (*passes, *threads, words.len()));
+    let forms = |(threads, passes, words, name): (u32, usize, Vec<u32>, &'static str)| {
+        let [step, own] = [0, 33554432].map(|shader_opt| {
+            let options = baremetal_shader::emit::Options { shader_opt, paired_waves: false, ..shaders::options() };
+            translate_io(&words, 5, 2 << 15, threads, options)
+        });
+        (step.dxil != own.dxil).then_some((name, threads, passes, [step, own]))
+    };
+    programs.into_iter().filter_map(forms).collect()
+}
+
+/// Without a GPU too: the next test has programs to run.
+#[test]
+fn programs_for_lanes_on_their_own_branches_take_that_form() {
+    let programs = programs_of_lanes_on_their_own_branches();
+    let names: Vec<_> = programs.iter().map(|(name, threads, passes, _)| (name, threads, passes)).collect();
+    assert!(names.len() > 50, "{}: {names:?}", names.len());
+}
+
+/// Lanes on their own branches store what they store in step, one group a dispatch, with the lanes
+/// below `s4` in their `if`. Each program is named before it starts, so that one that hangs is known.
+#[test]
+fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for (name, threads, passes, [step, own]) in programs_of_lanes_on_their_own_branches() {
+        for lanes in [0u32, 1, 20, 32, 50, 64, 100, 256] {
+            let program = format!("{name}, {threads} threads, lanes below {lanes}, passes {passes}");
+            let [a, b] = [(&step, "in step"), (&own, "on their own branches")].map(|(cs, form)| {
+                eprintln!("{program}, {form}");
+                f.put(DST, &[CANARY; 256]);
+                dispatch(&mut t, cs, &[0, 0, c, d, lanes], false);
+                assert_eq!(t.shaders.refusals(), 0, "{program}: {:?}", t.shaders.refused);
+                f.get(DST, 256)
+            });
+            assert_eq!(b, a, "{program}");
+        }
+    }
+}

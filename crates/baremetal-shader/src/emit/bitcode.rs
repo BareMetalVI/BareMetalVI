@@ -402,6 +402,11 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// How many blocks and instructions there are, those later passes drop among them.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.blocks.len(), self.insts.len())
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -712,26 +717,29 @@ impl Module {
                 owner[i as usize] = (b, k);
             }
         }
-        let mut dom = vec![vec![true; n]; n];
-        loop {
-            let mut changed = false;
-            for &b in &plan.layout {
-                let mut d = if let Some(&p) = predecessors[b].first() {
-                    dom[p].clone()
-                } else { vec![false; n] };
-                for &p in predecessors[b].iter().skip(1) {
-                    for k in 0..n { d[k] &= dom[p][k]; }
-                }
-                d[b] = true;
-                changed |= d != dom[b];
-                dom[b] = d;
+        // Dominators, as the post-dominators of the graph turned round (the entry is its one end), and
+        // each block's span in a walk of their tree: a block dominates those whose span its own holds.
+        // (A row of all blocks for each took over 600 MB in a program of 25,000.)
+        let above = super::lower::postdominators(&predecessors);
+        let mut below = vec![Vec::new(); n + 1];
+        (0..n).filter(|&b| above[b] <= n).for_each(|b| below[above[b]].push(b));
+        let mut span = vec![(0, 0); n + 1];
+        let (mut clock, mut stack) = (0, vec![(n, false)]);
+        while let Some((b, left)) = stack.pop() {
+            clock += 1;
+            if left {
+                span[b].1 = clock;
+            } else {
+                span[b].0 = clock;
+                stack.push((b, true));
+                stack.extend(below[b].iter().map(|&c| (c, false)));
             }
-            if !changed { break; }
         }
+        let dominates = |a: usize, b: usize| span[a].0 <= span[b].0 && span[b].1 <= span[a].1;
         let available = |v: V, b: usize, k: usize| match v {
             V::Inst(i) => {
                 let (from, at) = owner[i as usize];
-                from < n && dom[b][from] && (from != b || at < k)
+                from < n && dominates(from, b) && (from != b || at < k)
             }
             _ => true,
         };

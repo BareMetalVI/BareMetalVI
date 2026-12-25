@@ -289,6 +289,8 @@ mod console_tests;
 #[cfg(test)]
 mod lone_skip_tests;
 #[cfg(test)]
+mod walk_tests;
+#[cfg(test)]
 mod same_lane_tests;
 #[cfg(test)]
 mod synchronized_tests;
@@ -636,7 +638,8 @@ pub struct Options {
     /// `BAREMETAL_SHADER_OPT` bit 2097152.
     pub lone_skips: bool,
     /// Bits of `BAREMETAL_SHADER_OPT` this translation has whatever the variable says
-    /// (`lower/shader_opt.rs`): the inexact maths, 4194304, 8388608 and 16777216.
+    /// (`lower/shader_opt.rs`): the inexact maths, 4194304, 8388608 and 16777216, and the real
+    /// branches, 33554432.
     pub shader_opt: u32,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
@@ -1342,6 +1345,10 @@ fn emit_kept(
     emit_retried(&mut lockstep_cache, c, native, p, st, io, res, options, keep, fit)
 }
 
+/// The programs this process translated with lanes on their own branches (`lower/walk.rs`), and how
+/// often that form was too large for one, which then keeps the form in step.
+pub static REAL_BRANCHES: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
 thread_local! {
     /// The group barriers (`dx.op.barrier` calls) written in the last program [`emit_fast`] made on
     /// this thread; read through [`counting_barriers`].
@@ -1767,6 +1774,9 @@ fn emit_fast(
         l => l?,
     };
     MADE_BARRIERS.set(Some(l.barriers));
+    if l.walked {
+        REAL_BRANCHES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,
