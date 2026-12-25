@@ -50,9 +50,7 @@ impl Late {
     pub(super) fn look<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>) -> Vec<Entry> {
         self.commands += 1;
         self.moved(host);
-        if self.commands <= SHORT {
-            self.programs.push(name(binding));
-        }
+        self.programs.push(name(binding));
         let mut entries = Vec::new();
         each_entry(host, root, binding, |_, _, _, entry| entries.push(entry));
         entries
@@ -66,8 +64,9 @@ impl Late {
             self.changes += 1;
             let list = if shows(&was) && !shows(&now) { &mut self.lost } else { &mut self.changed };
             if list.len() < SHOWN {
+                let after = self.programs.iter().rev().nth(1).unwrap_or(&self.before);
                 let view = host.address_words(host.entry_view_of(heap, index).as_ref());
-                list.push(format!("#{} table {slot} entry {index} view {view:x?}: {was:x?} -> {now:x?}", self.commands));
+                list.push(format!("#{} behind {after}: table {slot} entry {index} view {view:x?}: {was:x?} -> {now:x?}", self.commands));
             }
         });
     }
@@ -170,9 +169,9 @@ mod tests {
         check.sync_tables(&host, &root, None);
         let late = check.late.take().unwrap();
         assert_eq!((late.commands, late.changes, late.moved.len()), (1, 2, 1), "{:?} {:?}", late.moved, late.changed);
-        assert!(late.lost.len() == 1 && late.lost[0].starts_with("#1 table 0 entry 5 "), "{:?}", late.lost);
+        assert!(late.lost.len() == 1 && late.lost[0].starts_with("#1 behind none: table 0 entry 5 "), "{:?}", late.lost);
         assert!(late.moved[0].starts_with("#1: mapping: title 0x90000000+4096 "), "{:?}", late.moved);
-        assert!(late.changed[0].starts_with("#1 table 0 entry 2 "), "{:?}", late.changed);
+        assert!(late.changed[0].starts_with("#1 behind none: table 0 entry 2 "), "{:?}", late.changed);
         forget(key);
     }
 }
