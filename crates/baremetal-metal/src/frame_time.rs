@@ -417,6 +417,15 @@ metrics! {
     HitSkip => ("hit_skip", Count),
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
+    // Placed copies given up because a newer placement covers them. `BAREMETAL_COVERED_LEVELS`:
+    // placements that covered less than their mip chain. `BAREMETAL_COVERED_NAMED`: copies made again
+    // because a dispatch's or a draw's table names them, their KiB, and those left away for room.
+    CoveredGone => ("covered_gone", Count),
+    CoveredLevels => ("covered_levels", Count),
+    CoveredDispatch => ("covered_dispatch", Count),
+    CoveredDraw => ("covered_draw", Count),
+    CoveredKib => ("covered_kib", Count),
+    CoveredNoRoom => ("covered_no_room", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own and others.
     BvhSkip => ("bvh_skip", Count),
@@ -615,6 +624,8 @@ impl Metric {
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
+                    | Self::CoveredKib | Self::CoveredNoRoom
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled

@@ -230,6 +230,10 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
+        "A placed texture view covers only the memory of the levels it shows, not of the texture's whole mip chain";
+    COVERED_NAMED: Bool = "off", Gpu, Experimental, Number,
+        "Makes a covered texture copy again before a submission whose tables name it";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,

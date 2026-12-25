@@ -1647,10 +1647,14 @@ pub(super) fn native_segments(l: &MetalList, visit: impl FnMut(&super::list::Nat
     l.done.iter().map(|(segment, _)| segment).chain([&l.list]).for_each(visit);
 }
 
-/// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
-pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
-    let mut tables = Vec::new();
-    let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
+/// Visits the resource tables bound in `lists` and any held segments, without cloning/merging `NativeList`
+/// segments: whether a dispatch binds it, its heap, root slot and entries, and what the shader takes.
+fn each_table<V>(t: &MetalTitle, lists: &glue::Lists, mut visit: V)
+where
+    V: FnMut(bool, &Rc<NativeHeap<Metal>>, usize, Range<usize>, Option<&Binding>),
+{
+    let push_heap_table = |visit: &mut V,
+                           dispatch: bool,
                            h: &Rc<NativeHeap<Metal>>,
                            slot: usize,
                            at: usize,
@@ -1658,51 +1662,82 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
         if h.kind == baremetal_backend::resources::HeapKind::Resource {
             let span = super::host::NativeHost::table_span(h, slot, at, binding);
             if !span.is_empty() {
-                tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
+                visit(dispatch, h, slot, span, binding);
             }
         }
     };
-    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>, list: &super::list::NativeList<Metal>| {
+    let push_list_cmds = |visit: &mut V, list: &super::list::NativeList<Metal>| {
         for cmd in &list.cmds {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+            let (dispatch, root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (true, root, pso.binding.as_ref()),
+                Cmd::Draw { root, binding, .. } => (false, root, binding.as_deref()),
                 _ => continue,
             };
             for (slot, r) in root.iter().enumerate() {
                 if let Some(Root::Table(h, at)) = r {
-                    push_heap_table(tables, h, slot, *at, binding);
+                    push_heap_table(visit, dispatch, h, slot, *at, binding);
                 }
             }
         }
     };
     lists.each(|l| {
         for (seg_list, _) in &l.done {
-            push_list_cmds(&mut tables, seg_list);
+            push_list_cmds(&mut visit, seg_list);
         }
-        push_list_cmds(&mut tables, &l.list);
+        push_list_cmds(&mut visit, &l.list);
         for (_, _, fcmd) in &l.fast.cmds {
-            let (roots, binding) = match fcmd {
+            let (dispatch, roots, binding) = match fcmd {
                 FastCmd::Draw { pipe, roots, .. } => {
-                    (*roots, l.fast.render_pipes[*pipe as usize].1.as_ref().map(|b| &**b.get(t)))
+                    (false, *roots, l.fast.render_pipes[*pipe as usize].1.as_ref().map(|b| &**b.get(t)))
                 }
                 FastCmd::Dispatch { pso, roots, .. } => {
-                    (*roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
+                    (true, *roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
                 }
                 _ => continue,
             };
             for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
                 if let FastRootEntry::Table(th_slot, at) = entry {
                     let h = l.fast.heaps[th_slot as usize].get(t);
-                    push_heap_table(&mut tables, h, slot, at, binding);
+                    push_heap_table(&mut visit, dispatch, h, slot, at, binding);
                 }
             }
         }
     });
     for list in t.held.segments() {
-        push_list_cmds(&mut tables, list);
+        push_list_cmds(&mut visit, list);
     }
+}
+
+/// Scans `lists` and any held segments for texture names.
+pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
+    let mut tables = Vec::new();
+    each_table(t, lists, |_, h, _, span, _| {
+        tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
+    });
     t.host.resources_named_from_tables(tables)
+}
+
+/// Those placed textures of `keys` that a shader of `lists` or of a held segment takes from a table:
+/// whether a dispatch does, and its program, root slot and entry. Only entries the shader declares
+/// count: what follows a table in the heap is another one, maybe of long ago.
+pub(super) fn namers(t: &MetalTitle, lists: &glue::Lists, keys: &baremetal_core::fast_hash::HashSet<usize>) -> HashMap<usize, (bool, String)> {
+    let views = crate::descriptor::view_records();
+    let mut seen = baremetal_core::fast_hash::HashSet::default();
+    let mut found: HashMap<usize, (bool, String)> = HashMap::default();
+    each_table(t, lists, |dispatch, h, slot, span, binding| {
+        let declared = super::host::table_declared_count(slot, binding).unwrap_or(span.len());
+        if !seen.insert((h.start, span.start, declared, dispatch)) {
+            return;
+        }
+        for (entry, index) in span.enumerate().take(declared) {
+            let Ok(crate::descriptor::View::Placed(_, res, d)) = views.get(t.host.entry_record(h, index)) else { continue };
+            let key = super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, res);
+            if keys.contains(&key) && found.get(&key).is_none_or(|f| dispatch && !f.0) {
+                found.insert(key, (dispatch, format!("{} {slot}.{entry}", binding.map_or("no name", |b| &b.name))));
+            }
+        }
+    });
+    found
 }
 
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning

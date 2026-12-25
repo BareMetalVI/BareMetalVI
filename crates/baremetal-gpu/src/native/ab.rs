@@ -39,10 +39,12 @@ pub(super) enum Switch {
     MetalRtTopRefit,
     MetalRtRefitBunch,
     BvhSkip,
+    CoveredLevels,
+    CoveredNamed,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 26] = [
+    const ALL: [(Self, switches::Switch); 28] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -69,6 +71,8 @@ impl Switch {
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
         (Self::BvhSkip, switches::BVH_SKIP),
+        (Self::CoveredLevels, switches::COVERED_LEVELS),
+        (Self::CoveredNamed, switches::COVERED_NAMED),
     ];
 
     /// The switch whose full name is `name`.
