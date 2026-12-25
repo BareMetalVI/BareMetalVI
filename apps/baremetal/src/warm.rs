@@ -11,20 +11,24 @@
 //! The plain translation is made (`native::shaders::translate`, what a run's prewarm asks for),
 //! and `--cache` also links the mesh+pixel pairs earlier runs drew ([`link`]). The translations a
 //! run asks for by how a shader is drawn (rectangle lists, extra parameters, thread counts) and
-//! the render pipelines, which need a run's state, are still the run's.
+//! the render pipelines, which need a run's state, are still the run's; but for the pipelines
+//! whose state a run notes (`solid_ahead`).
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use baremetal_gpu::native::shaders;
+use baremetal_gpu::native::{compute_ahead, shaders, solid_ahead};
 use baremetal_shader::HwStage;
 use baremetal_shader::emit::HostShader;
 
-pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
+/// Returns whether [`pipelines`] is to make every compute program's (`BAREMETAL_COMPUTE_AHEAD`).
+pub fn native(jobs: Option<usize>) -> anyhow::Result<bool> {
     let dir = baremetal_core::Config::load()?.cache_subdir("native-shaders")?;
+    let every = compute_ahead::every(&dir).map_err(anyhow::Error::msg)?;
     let Some(cache) = baremetal_gpu::shader_cache::use_native_cache(dir.clone()) else {
         anyhow::bail!("no native shader cache in {}", dir.display());
     };
@@ -36,7 +40,7 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     );
     let threads = jobs.unwrap_or_else(cores);
     let started = Instant::now();
-    let ([cached_ok, translated, refused, damaged, cached_refused], _) =
+    let ([cached_ok, translated, refused, damaged, cached_refused], ..) =
         translate(&files, threads, true, &Progress::new(), None, &[]);
     let cached = cached_ok + cached_refused;
     println!("cache        {}", cache.display());
@@ -53,7 +57,15 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
         pairs.len(),
         started.elapsed().as_secs_f64()
     );
-    Ok(())
+    let noted = solid_ahead::list();
+    let started = Instant::now();
+    let [cached, translated, refused, damaged] = each(&noted, threads, "noted pipelines", solid_ahead::Solid::translate);
+    println!(
+        "noted pipelines {} in {:.1} s: programs of {cached} already cached, of {translated} translated, {refused} refused, {damaged} damaged",
+        noted.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(every)
 }
 
 /// Links the mesh+pixel pairs earlier runs linked (`shaders::linked_pairs`) into the linked
@@ -62,31 +74,61 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
 /// mesh draws until those are made. Returns how many were cached already, linked now, refused
 /// now, and missing or damaged (a container a run kept is gone or cut short).
 fn link(pairs: &[(PathBuf, Option<PathBuf>)], threads: usize) -> [usize; 4] {
+    each(pairs, threads, "mesh pairs", |(mesh, pixel)| {
+        let mesh = shaders::read_kept(mesh)?;
+        let pixel = match pixel {
+            Some(pixel) => Some(shaders::read_kept(pixel)?),
+            None => None,
+        };
+        Some(shaders::link(&mesh, pixel.as_deref()))
+    })
+}
+
+/// Calls `make` for each of `items` on `threads` workers: it returns whether the result was cached
+/// already and whether it is one (`false`: refused), `None` without the container. Counted as
+/// [`link`] says.
+fn each<T: Sync>(
+    items: &[T],
+    threads: usize,
+    what: &str,
+    make: impl Fn(&T) -> Option<(bool, bool)> + Sync,
+) -> [usize; 4] {
     let counts = [const { AtomicUsize::new(0) }; 4];
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, pairs.len().max(1)) {
-            s.spawn(|| {
-                while let Some((mesh, pixel)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mesh = shaders::read_kept(mesh);
-                    let pixel = pixel.as_deref().map(shaders::read_kept);
-                    let read = match (mesh, pixel) {
-                        (Some(mesh), None) => Some(shaders::link(&mesh, None)),
-                        (Some(mesh), Some(Some(pixel))) => Some(shaders::link(&mesh, Some(&pixel))),
-                        _ => None,
-                    };
-                    let k = match read {
-                        Some((true, _)) => 0,
-                        Some((false, true)) => 1,
-                        Some((false, false)) => 2,
-                        None => 3,
-                    };
-                    counts[k].fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }
+        let work = || {
+            while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let k = match make(item) {
+                    Some((true, _)) => 0,
+                    Some((false, true)) => 1,
+                    Some((false, false)) => 2,
+                    None => 3,
+                };
+                counts[k].fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let workers = 0..threads.clamp(1, items.len().max(1));
+        report(&workers.map(|_| s.spawn(work)).collect::<Vec<_>>(), &counts, items.len(), what);
     });
     counts.map(AtomicUsize::into_inner)
+}
+
+/// Waits for `workers`, with a line every 10 s: a cold cache takes minutes.
+fn report(workers: &[ScopedJoinHandle<'_, ()>], counts: &[AtomicUsize], total: usize, what: &str) {
+    let started = Instant::now();
+    let mut shown = started;
+    while !workers.iter().all(|w| w.is_finished()) {
+        std::thread::sleep(Duration::from_millis(100));
+        if shown.elapsed() >= Duration::from_secs(10) {
+            shown = Instant::now();
+            let done: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+            let secs = started.elapsed().as_secs_f64();
+            eprintln!(
+                "{done} of {total} {what}, {secs:.0} s, about {:.0} s left",
+                secs * (total - done) as f64 / done.max(1) as f64
+            );
+        }
+    }
 }
 
 fn cores() -> usize {
@@ -268,7 +310,8 @@ impl TranslationEta {
 }
 
 /// Where the prewarm before the title is, for the window: the step (0 none, 1 translating, 2
-/// compiling compute pipelines), how many of how many are done, how many were refused, since when.
+/// compiling compute pipelines, 3 those of solid objects), how many of how many are done, how many
+/// were refused, since when.
 pub struct Progress {
     step: AtomicUsize,
     total: AtomicUsize,
@@ -282,6 +325,8 @@ pub struct Progress {
 
 const SAMPLE: Duration = Duration::from_secs(5);
 const WINDOW: Duration = Duration::from_secs(30);
+/// From here on every compute pipeline that is left is being compiled already.
+const LAST: usize = 10;
 
 pub static PROGRESS: Progress = Progress::new();
 
@@ -342,13 +387,11 @@ impl Progress {
             marks.pop_front();
         }
         let recent = marks.front().map(|m| (done.saturating_sub(m.1), now - m.0));
-        progress_text(
-            step,
-            done,
-            total,
-            refused,
-            compute_eta(done, total, elapsed, recent),
-        )
+        // The last ones are the slow ones: one took over a minute, with "about 1 s left".
+        let last = done > 0 && (1..=LAST).contains(&remaining);
+        let left = (!last).then(|| compute_eta(done, total, elapsed, recent)).flatten();
+        progress_text(step, done, total, refused, left)
+            .map(|(text, bar)| (if last { text + ", finishing the last ones" } else { text }, bar))
     }
 }
 
@@ -376,6 +419,7 @@ fn progress_text(
     let what = match step {
         1 => "Preparing shaders",
         2 => "Compiling compute pipelines",
+        3 => "Preparing pipelines of solid objects",
         _ => return None,
     };
     let done = done.min(total);
@@ -433,6 +477,11 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
 /// start with it, and it trips its watchdog after 30 s without a frame, so this cannot wait inside
 /// the title. A warm cache makes it a few seconds of reading. Refusals are counted and shown, never fatal.
 pub fn before_title() {
+    prepare(false);
+}
+
+/// [`before_title`]; with `every`, also the compute pipelines no run bound yet.
+fn prepare(every: bool) {
     if !baremetal_core::switches::PREWARM_FIRST.on() {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
@@ -457,8 +506,12 @@ pub fn before_title() {
     PROGRESS.start(1, files.len(), Some(eta));
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
-    let bound: HashSet<&str> = first.iter().copied().collect();
-    let ([cached_ok, translated, refused, damaged, cached_refused], compute) =
+    let bound: HashSet<&str> = if every {
+        files.iter().filter_map(|f| f.file_name()?.to_str()).collect()
+    } else {
+        first.iter().copied().collect()
+    };
+    let ([cached_ok, translated, refused, damaged, cached_refused], compute, unbound) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
     tracing::info!(
         containers = files.len(),
@@ -474,6 +527,10 @@ pub fn before_title() {
     let shaders = compute.len();
     PROGRESS.start(2, shaders, None);
     let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
+    let secs = compiling.elapsed().as_secs();
+    if every {
+        solid(true);
+    }
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
         shaders,
@@ -483,15 +540,68 @@ pub fn before_title() {
         conversions_miss = p.conversions_miss,
         archive_hit = p.archive_hit,
         archive_miss = p.archive_miss,
-        secs = compiling.elapsed().as_secs(),
+        secs,
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
     );
+    compute_ahead::start(unbound);
+    if !every {
+        std::thread::spawn(|| solid(false));
+    }
+    if let Some(places) = shaders::second_forms_by_place() {
+        tracing::info!("second forms by place: {places}");
+    }
+}
+
+/// The pipelines that `solid_ahead` keeps: with `every` all are compiled. A start
+/// reads them while the title loads: that takes 10 to 30 s, and the first world more.
+fn solid(every: bool) {
+    let list = solid_ahead::list();
+    if list.is_empty() {
+        return;
+    }
+    let (began, pipelines) = (Instant::now(), list.len());
+    let unseen = AtomicUsize::new(0);
+    let (limit, done) = if every {
+        PROGRESS.start(3, pipelines, None);
+        (Duration::MAX, &PROGRESS.done)
+    } else {
+        (Duration::from_secs(60), &unseen)
+    };
+    let p = solid_ahead::prepare(list, limit, done);
+    tracing::info!(
+        pipelines,
+        made = p.made,
+        failed = p.failed,
+        conversions_miss = p.conversions_miss,
+        archive_hit = p.archive_hit,
+        archive_miss = p.archive_miss,
+        secs = began.elapsed().as_secs(),
+        "pipelines of solid objects made ahead"
+    );
+}
+
+/// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new
+/// `BAREMETAL_SHADER_OPT` value or translator, whose first run otherwise compiles for one to three minutes.
+/// With `every`, of all kept compute programs: then no dispatch at a new place waits for Metal's compiler.
+/// Stopped halfway it loses what was not written yet, a minute's work; the next call goes on from there.
+pub fn pipelines(every: bool) {
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            if let Some((text, _)) = PROGRESS.shown() {
+                eprintln!("{text}");
+            }
+        }
+    });
+    prepare(every);
+    while baremetal_gpu::save_pipeline_archives(Duration::from_secs(60)) > 0 {}
 }
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
 /// Returns cached, newly translated, newly refused, damaged and cached refusals. When given the
-/// first binds, reads cache entries and retains translations only for compute shaders a run bound.
+/// first binds, reads cache entries, retains translations only for compute shaders a run bound and
+/// returns the files of the other compute shaders.
 /// The translation-only command counts all cache hits together without reading the entries.
 fn translate(
     files: &[PathBuf],
@@ -500,11 +610,10 @@ fn translate(
     progress: &Progress,
     first_binds: Option<&HashSet<&str>>,
     jobs: &[TranslationJob],
-) -> ([usize; 5], Vec<(String, HostShader)>) {
+) -> ([usize; 5], Vec<(String, HostShader)>, Vec<PathBuf>) {
     let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
-    let kept = Mutex::new(Vec::new());
-    let started = Instant::now();
+    let (kept, unbound) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))
             .map(|_| {
@@ -530,9 +639,13 @@ fn translate(
                                                 && let Some(name) = file.file_name().and_then(|n| n.to_str())
                                                 && first_binds.is_some_and(|bound| bound.contains(name))
                                             {
-                                                kept.lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .push((format!("compute {name}"), h));
+                                                let name = format!("compute {name}");
+                                                let second = shaders::second_form(&container, &name, &h);
+                                                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                                                kept.push((name, h));
+                                                kept.extend(second);
+                                            } else if h.stage == HwStage::Cs && first_binds.is_some() {
+                                                unbound.lock().unwrap_or_else(|e| e.into_inner()).push(file.clone());
                                             }
                                             usize::from(!cached)
                                         }
@@ -562,24 +675,14 @@ fn translate(
                 })
             })
             .collect();
-        // A line every 10 s: a cold cache takes minutes.
-        let mut shown = Instant::now();
-        while log && !workers.iter().all(|w| w.is_finished()) {
-            std::thread::sleep(Duration::from_millis(100));
-            if shown.elapsed() >= Duration::from_secs(10) {
-                shown = Instant::now();
-                let done: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-                eprintln!(
-                    "{done} of {} containers, {:.0} s",
-                    files.len(),
-                    started.elapsed().as_secs_f64()
-                );
-            }
+        if log {
+            report(&workers, &counts, files.len(), "containers");
         }
     });
     (
         counts.map(AtomicUsize::into_inner),
         kept.into_inner().unwrap_or_else(|e| e.into_inner()),
+        unbound.into_inner().unwrap_or_else(|e| e.into_inner()),
     )
 }
 
@@ -625,9 +728,9 @@ mod tests {
         let no_first_binds = HashSet::new();
         let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| false);
         progress.start(1, files.len(), Some(eta));
-        let (counts, compute) = translate(&files, 2, false, &progress, Some(&no_first_binds), &jobs);
+        let (counts, compute, unbound) = translate(&files, 2, false, &progress, Some(&no_first_binds), &jobs);
         assert_eq!(counts, [0, 1, 1, 1, 0]);
-        assert!(compute.is_empty(), "a pixel shader");
+        assert!(compute.is_empty() && unbound.is_empty(), "a pixel shader");
         assert_eq!(
             progress.done.load(Ordering::Relaxed),
             3,
@@ -727,13 +830,14 @@ mod tests {
         let hash = blake3::hash(&cs).to_hex();
         let name = &hash[..16];
         let files = [dir.join("containers").join(name)];
-        let (counts, compute) = translate(&files, 1, false, &progress, Some(&no_first_binds), &[]);
+        let (counts, compute, unbound) = translate(&files, 1, false, &progress, Some(&no_first_binds), &[]);
         assert_eq!(counts, [0, 1, 0, 0, 0], "unbound compute still warms the cache");
         assert!(compute.is_empty(), "no DXIL retained for an unbound compute shader");
+        assert_eq!(unbound, files, "it is left for the background");
         let first_binds = HashSet::from([name]);
-        let (counts, compute) = translate(&files, 1, false, &progress, Some(&first_binds), &[]);
+        let (counts, compute, unbound) = translate(&files, 1, false, &progress, Some(&first_binds), &[]);
         assert_eq!(counts, [1, 0, 0, 0, 0]);
-        assert_eq!(compute.len(), 1);
+        assert_eq!((compute.len(), unbound.len()), (1, 0));
         assert_eq!(compute[0].0, format!("compute {name}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -932,5 +1036,7 @@ mod tests {
         );
         p.start(2, 2, None);
         assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 0 / 2");
+        p.done.store(1, Ordering::Relaxed);
+        assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 1 / 2, finishing the last ones");
     }
 }

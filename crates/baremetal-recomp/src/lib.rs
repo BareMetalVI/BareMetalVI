@@ -483,8 +483,7 @@ pub fn lift_image_split(
         .iter()
         .flat_map(|(f, _)| landing_pads(img, f).into_iter().map(move |p| (base + f.begin as u64, p)))
         .collect();
-    let table = lift::table_unit(base, &all, &pads) + &image_id_of(img)?.c_definition();
-    write_if_changed(&dir.join("table.c"), table)?;
+    let mut table = lift::table_unit(base, &all, &pads) + &image_id_of(img)?.c_definition();
     // Units are `per_unit` functions, further cut so no unit holds more than UNIT_BYTES of x86 code
     // (a few giant functions would otherwise make one unit take far longer than the rest).
     let (old, new): (Vec<_>, Vec<_>) = funcs.iter().cloned().partition(|(f, _)| extra.is_empty() || plain.contains(&f.begin));
@@ -507,6 +506,7 @@ pub fn lift_image_split(
     }
     let threads = worker_count();
     let (next, lifted, stubbed) = (AtomicUsize::new(0), AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
+    let told = AtomicUsize::new(0);
     std::thread::scope(|sc| -> Result<()> {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
@@ -538,6 +538,8 @@ pub fn lift_image_split(
                             .collect();
                         let u = lift::lift_part(&ctx, &fins);
                         lifted.fetch_add(u.lifted.len(), Relaxed);
+                        // The definition of the mark itself is one more match in a unit that has any.
+                        told.fetch_add(u.c.matches(lift::TOLD_MARK).count().saturating_sub(1), Relaxed);
                         stubbed.lock().unwrap().extend(u.failed.iter().map(|(va, e)| ((va - base) as u32, e.clone())));
                         write_if_changed(&dir.join(format!("{name}.c")), u.c)?;
                     }
@@ -549,6 +551,12 @@ pub fn lift_image_split(
         }
         Ok(())
     })?;
+    let told = told.into_inner();
+    if told > 0 {
+        eprintln!("{told} descriptor stores tell the host the slot they wrote");
+        table += &lift::told_definition(told);
+    }
+    write_if_changed(&dir.join("table.c"), table)?;
     // A unit of an earlier lift that this one did not write (fewer units now) would define its functions twice.
     let names: HashSet<String> = chunks.iter().map(|(n, _)| format!("{n}.c")).collect();
     for e in std::fs::read_dir(dir)? {

@@ -8,7 +8,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
+<img alt="Overall progress about 75 percent" src="https://img.shields.io/badge/progress-~75%25-orange">
 <a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
@@ -18,11 +18,11 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 > [!NOTE]
 > **Development is open to everyone again (2026-12-10).** The code freeze is over: `main` now carries the core team's stable build, and pull requests are welcome. Every pull request goes to `beta` first. Read [How we work](#how-we-work) before you start. The one open issue is the roadmap, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023), and its top priority is the CPU bottleneck.
 >
-> **Work has restarted (2026-12-24)** after a pause that began on 2026-12-12. We are working on two things: CPU time on the submit thread, and GPU time for ray tracing. See [What we are working on now](#what-we-are-working-on-now).
+> **Work has restarted (2026-12-24)** after a pause that began on 2026-12-12. Hardware ray tracing is in `main` since 2026-12-25. It is off by default; with one option the world runs at about 23 to 25 fps on an M5 Pro. The goal is 30 fps with the console's picture. [Try it](#try-the-new-version), and see [What we are working on now](#what-we-are-working-on-now).
 
 ## Where we are
 
-The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory. That describes a plain start. With [`--hardware-rays`](#try-the-new-version) speed and light are further along; the next section shows how far.
 
 Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -30,20 +30,29 @@ Credit: the lead for the probe tracer and the structure builder came from bulbul
 
 ### What we are working on now
 
-None of this is in `main` or `beta` yet. All of it is off by default, and it still needs a picture check. The numbers are medians from a few headless runs on an M5 Pro (native arm64, Series X). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
+This is in `main` since 25 December. Ray tracing and nearly everything else here is off by default; a few repairs always act, two of them in the shader translation. `tools/macos/run-native.sh --hardware-rays` switches on what we tested together (see [Try the new version](#try-the-new-version)). The numbers are from our own test runs that day on an M5 Pro with 48 GB (native arm64, headless, Series X, hardware ray tracing on, 1280x720 scaled up to 1080p). They come from other scenes than the table in [Speed](#speed), so do not compare the two.
 
 | Work | So far |
 | --- | --- |
-| Encoding on a second thread, plus a new frame pacing mode | About 71 to 58 ms per frame indoors, and about 95 to 85 ms in busy outdoor scenes. With lighter timing code in the run: 55 ms indoors (18 fps) and 75 ms outdoors (13 fps) |
-| Cheaper software ray traversal | About 10 ms less GPU time per frame with ray tracing on |
-| Hardware ray tracing through Metal | Runs without GPU errors in first tests. We are still checking that rays hit the right things, so there is no speed figure |
-| Translating resource table slots, now the biggest CPU cost | About 24 ms per frame outdoors on one thread. Slots almost never change after a draw is recorded (about 1 in 130,000), so we have started moving this work to the recording threads. No result yet |
+| Frame rate in the world | About 23 to 25 fps, more indoors than on a busy street. At noon on the same day it was 16 to 20 fps. The goal is 30 fps |
+| Driving | The longest pause in a three-minute drive was 0.16 s, with all shaders made before; that morning there were pauses of up to 1.8 s |
+| Hardware ray tracing through Metal | On in all of these runs. It gives rooms and shade their bounced light |
+| Frame generation with the title's own depth and motion | Not in `main` yet. 22 to 24 real fps become 45 to 48 shown fps, with about 30 ms more delay. The title itself does not run faster. Not judged at driving speed yet |
+| What limits the frame | The GPU. The submit thread, the limit until now, needs 25 to 30 ms indoors and 32 to 36 ms outdoors |
 
-Known problem: a rare crash at start-up (2 of 45 launches in one night). We have not found the cause yet.
+Known problems with the option on:
+
+- After driving into another district the light in the shade often turns nearly black and stays so. We have not found the cause yet.
+- Updating the ray tracing structure of a moving object in place can make the GPU hang. Most hangs pass in under half a second, some end the run. The option keeps these updates off, which costs 0.5 to 1.5 ms a frame. With them off we saw no hang in 26,700 frames in the world, about 20 minutes in 19 runs, but no run was longer than 4 minutes there.
+- Far trees are missing, and in about 1 of 60 starts some near plants too.
+- At the first start the picture can stand still for some minutes after the world appears, while the shaders are made.
+- With Series S, which Automatic picks for base chips and below 32 GB, a man's shirt had wrong colours.
+- A rare crash at start-up (2 of 45 launches in one night). We have not found the cause yet.
+- All of it was tested on one Mac, an M5 Pro with 48 GB.
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 8 December 2026.
+The percentages are our own estimates, not measurements. Last update: 25 December 2026. They describe `main` with `--hardware-rays`. For a plain start our last figures are from 8 December: about 65% overall and about 12 fps.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -53,12 +62,12 @@ The percentages are our own estimates, not measurements. We update them when som
 | Audio | `████████░░` | 80% | Reverb and convolution effects are silent |
 | Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#102). Translating does not prove a shader is correct |
 | Loading into the world | `███████░░░` | 70% | Minutes to the first world frame; pipeline builds can starve the frame |
-| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry, objects black in some runs, missing bodies and hair, some draws dropped |
-| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#102), and bounced light needs the structure builder, which crashes during loading |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain and 16 GB Macs run out of GPU memory |
-| Frame rate in the world | `███░░░░░░░` | 30% | About 12 fps (82.5 ms per frame) in the house scene on an M5 Max with the reference command, up from about 121 ms before #180. The submit thread is still the frame's critical path (#86). See [Speed](#speed) below |
+| Picture correctness in the world | `████████░░` | 80% | Far trees are missing, and in about 1 of 60 starts some near plants. The older faults (exploded geometry, missing bodies) did not show in our latest runs, but those cover only one house, one street and one drive |
+| Lighting | `████████░░` | 80% | Ray-traced light works indoors and outdoors. After driving into another district the shade often turns nearly black |
+| Stability in the world | `██████░░░░` | 60% | No GPU hang in about 20 minutes in the world with the option's settings, but no run was longer than 4 minutes there. Rare crashes remain, and 16 GB Macs run out of GPU memory |
+| Frame rate in the world | `███████░░░` | 75% | About 23 to 25 fps with hardware ray tracing on an M5 Pro; the goal is 30 fps. The GPU is the limit now. A plain start was at about 12 fps on 8 December (82.5 ms per frame in the house scene on an M5 Max with the reference command). See [Speed](#speed) below |
 | Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed. Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs. Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down |
-| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+| **Overall, toward a playable first hour** | `████████░░` | **~75%** | |
 
 ### Speed
 
@@ -69,7 +78,7 @@ Measured on an M5 Max, native arm64, headless, with the reference command from s
 | `main` before #180 | about 121 ms | about 8 |
 | #180 with `BAREMETAL_GUEST_DESCRIPTORS=0` | about 101 ms | about 10 |
 | #180 with `BAREMETAL_GD_DIRECT=0` | about 94 ms | about 11 |
-| **`main` now (defaults)** | **82.5 ms** (p95 about 106 to 113 ms) | **about 12** |
+| **`main` on 8 December (defaults)** | **82.5 ms** (p95 about 106 to 113 ms) | **about 12** |
 
 #180 landed the CPU roadmap work from #148 (see [docs/cpu-perf-roadmap.md](docs/cpu-perf-roadmap.md)) and a fixed lock-free direct path for guest descriptors. `BAREMETAL_GUEST_DESCRIPTORS=1` and `BAREMETAL_GD_DIRECT` are on by default; `=0` turns each off.
 
@@ -101,13 +110,13 @@ Measured on an M5 Max, native arm64, headless, with the reference command from s
 
 The work is planned in the roadmap issue, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023). The top of the list:
 
-1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles; character hair and missing bodies; objects textured in one run and black in the next.
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles; character hair and missing bodies; objects textured in one run and black in the next. Far trees are missing, and in about 1 of 60 starts some near plants too.
 2. **Frame rate** in the world (#86).
-3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#102); bounced light needs the ray-tracing structure builder, which crashes during loading when on.
-4. **Crashes, freezes and GPU time-outs** in the world.
+3. **Light:** direct light indoors is partly dropped because its shaders are still refused (#102), and bounced light comes only with `--hardware-rays`. With that option the shade often turns nearly black after driving into another district.
+4. **Crashes, freezes and GPU time-outs** in the world. Updating the ray tracing structures of moving objects in place can make the GPU hang, so `--hardware-rays` keeps that off.
 5. **Dropped work:** some world draws have no pipeline.
 6. **Slow loading:** minutes to the first world frame.
-7. **16 GB Macs** run out of GPU memory in the world.
+7. **16 GB Macs** run out of GPU memory in the world and cannot use `--hardware-rays`.
 8. **Input prompts:** the on-screen controls still show controller buttons.
 
 ## How it is built
@@ -178,7 +187,52 @@ tools/macos/run-summary.sh
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
 
+### Try the new version
+
+`--hardware-rays` starts the title with ray tracing on the graphics chip and with everything we tested together with it. It is off by default.
+
+**Who can:** a Mac with an M3 or newer and at least 32 GB of memory. With 24 to 31 GB it starts with a warning: untested, please tell us. M1, M2 and Macs with less memory cannot use it. There the option stops with a message; use the plain start from step 2. So far it has run on one Mac only, an M5 Pro with 48 GB and macOS 27.
+
+First get what is on [the list above](#get-it-running). Then, from a fresh clone:
+
+```bash
+git clone https://github.com/BareMetalVI/BareMetalVI.git
+cd BareMetalVI
+tools/macos/native-setup.sh
+tools/macos/run-native.sh --hardware-rays "/path/to/your/title/folder"
+```
+
+In a checkout you already have:
+
+```bash
+git switch main && git pull
+tools/macos/native-setup.sh
+tools/macos/run-native.sh --hardware-rays "/path/to/your/title/folder"
+```
+
+The script remembers the folder: next time `tools/macos/run-native.sh --hardware-rays` is enough.
+
+**The first time is long:**
+
+1. The build takes a few minutes.
+2. The title's code is translated: about 40 minutes, once. If you have run the command from step 3 before, that work is there already and is used again.
+3. The shaders are made. At the first start the picture can stand still for some minutes after the world appears. Close other programs and leave it running; the next starts do not have this. Shorter stops still come in places where you have not been: 23 in one of our drives, 12.9 s together. To make the shaders beforehand, play until you see the world, quit, and run `tools/macos/run-native.sh --hardware-rays --prepare`; that took 53 minutes and about 5 GB on a busy M5 Pro, and you can stop it and go on later.
+
+**What to expect:** about 23 to 25 fps on an M5 Pro, measured without a window, at 1280x720 scaled up to 1080p. A smaller chip gives less. The problems we know are listed under [What we are working on now](#what-we-are-working-on-now).
+
+To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 tools/macos/run-native.sh --hardware-rays` runs without the rays.
+
+**Tell us how it went.** After you quit, run:
+
+```bash
+tools/macos/tester-report.sh
+```
+
+It copies the newest log, takes your user and computer name out, packs the copy into `~/baremetal-reports` and prints the text for the [Tester report](https://github.com/BareMetalVI/BareMetalVI/issues/new?template=tester-report.yml) form. It uploads nothing: you paste the text and attach the file. The log holds the option's settings and no files of the title. Please add the fps from the window's title bar, in the house and on the street, and what looked wrong.
+
 ### The launcher app
+
+The launcher gets a new `main` only when you press **Fetch and build** in **Settings → Builds**, and it cannot start `--hardware-rays` yet. For that use the command from [Try the new version](#try-the-new-version).
 
 **Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
 
@@ -246,3 +300,5 @@ The full rules for merging, evidence, switches, docs and agents, and the command
 Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
 
 This project grew out of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend and the shader translator's split-wave work were built here, by the maintainer and by everyone who sent pull requests, sweeps, traces and test runs while the project was public.
+
+Much of the hardware ray tracing and part of the shader work comes from [WinMac](https://github.com/sahib453/WinMac) (GPL-3.0-or-later) by sahib453 and contributors: some of it is ported code, some only the method, and the files say which. Making the Metal calls on a thread of their own follows [itar3's fork](https://github.com/itar3/BareMetalVI) of this project.

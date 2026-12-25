@@ -254,15 +254,25 @@ impl Lower<'_> {
         if self.x.p.thread_counts {
             self.launched();
         }
+        // Where lanes skip alone, no ballot cuts the chain of edges any more, and Metal's compiler
+        // took minutes over it (#745): a block every path from its dominator meets at runs where
+        // that one did.
+        let mut ons: Map<usize, V> = Map::default();
+        let idom = if self.lone.is_empty() { Vec::new() } else { crate::ir::idoms(&self.x.p.blocks, order, &self.rpo) };
         for (n, &b) in order.iter().enumerate() {
             self.cur_ir = b;
             self.cur = self.block[b].expect("reachable");
-            let mut on = self.s.m.bool(b == 0);
-            for &q in &self.x.p.blocks[b].preds {
-                if let Some(&edge) = self.predication.as_ref().unwrap().edges.get(&(q, b)) {
-                    on = self.s.m.bin(self.cur, Bin::Or, on, edge);
+            let met = idom.get(b).filter(|&&d| d != b && self.meets(d, b)).map(|d| ons[d]);
+            let on = met.unwrap_or_else(|| {
+                let mut on = self.s.m.bool(b == 0);
+                for &q in &self.x.p.blocks[b].preds {
+                    if let Some(&edge) = self.predication.as_ref().unwrap().edges.get(&(q, b)) {
+                        on = self.s.m.bin(self.cur, Bin::Or, on, edge);
+                    }
                 }
-            }
+                on
+            });
+            ons.insert(b, on);
             self.predication.as_mut().unwrap().on = Some(on);
             self.mode16 = self.round16[b];
             for i in 0..self.x.p.blocks[b].insts.len() {
@@ -303,6 +313,18 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Whether every path from block `d` of this acyclic program comes to block `b`.
+    fn meets(&self, d: usize, b: usize) -> bool {
+        let (mut seen, mut work) = (Set::default(), vec![d]);
+        while let Some(q) = work.pop() {
+            if q == b || !seen.insert(q) { continue; }
+            let next = self.x.p.blocks[q].exit.successors();
+            if next.is_empty() { return false; }
+            work.extend(next);
+        }
+        true
+    }
+
     /// Do not speculate a resource access from a wave's skipped arm. Resource operands
     /// can be valid only on that arm. Keep exchanges outside this guard: the final CFG
     /// check refuses any access whose operand lowering needs an exchange inside it.
@@ -321,32 +343,7 @@ impl Lower<'_> {
         if self.synchronized && lds_memory(inst) {
             // Both halves finish the previous LDS access before either starts
             // this one. All operand exchanges precede the lane/resource guard.
-            let guard = self
-                .guard(b, i)
-                .map_err(|w| unsupported(inst.machine.offset, w))?;
-            let mut old = Vec::new();
-            for &(reg, v) in &inst.writes {
-                let value = inst
-                    .read(reg)
-                    .and_then(|v| self.i32_of(v).ok())
-                    .unwrap_or_else(|| self.s.m.i32(0));
-                old.push((v, value));
-            }
-            let at = self.begin_guarded(guard);
-            self.inst(b, i)?;
-            let mut outputs = Vec::new();
-            let mut values = Vec::new();
-            for (v, outside) in old {
-                if let Some(Val::I32(x)) = self.vals.get(&v).copied() {
-                    outputs.push(v);
-                    values.push((x, outside));
-                }
-            }
-            for (v, x) in outputs.into_iter().zip(self.end_guarded(at, &values)) {
-                self.vals.insert(v, Val::I32(x));
-            }
-            self.floats.clear();
-            return Ok(());
+            return self.guarded_inst(b, i);
         }
         if !matches!(
             inst.fields,
@@ -384,6 +381,37 @@ impl Lower<'_> {
         }
         // A cast of an earlier register made while forming an address/coordinate belongs
         // to this guard; a later instruction must form its own cast outside it.
+        self.floats.clear();
+        Ok(())
+    }
+
+    /// An instruction behind a real branch on its guard: the other lanes keep the registers it writes.
+    pub(super) fn guarded_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let inst = &self.x.p.blocks[b].insts[i];
+        let guard = self
+            .guard(b, i)
+            .map_err(|w| unsupported(inst.machine.offset, w))?;
+        let mut old = Vec::new();
+        for &(reg, v) in &inst.writes {
+            let value = inst
+                .read(reg)
+                .and_then(|v| self.i32_of(v).ok())
+                .unwrap_or_else(|| self.s.m.i32(0));
+            old.push((v, value));
+        }
+        let at = self.begin_guarded(guard);
+        self.inst(b, i)?;
+        let mut outputs = Vec::new();
+        let mut values = Vec::new();
+        for (v, outside) in old {
+            if let Some(Val::I32(x)) = self.vals.get(&v).copied() {
+                outputs.push(v);
+                values.push((x, outside));
+            }
+        }
+        for (v, x) in outputs.into_iter().zip(self.end_guarded(at, &values)) {
+            self.vals.insert(v, Val::I32(x));
+        }
         self.floats.clear();
         Ok(())
     }

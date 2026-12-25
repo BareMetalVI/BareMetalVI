@@ -1,8 +1,11 @@
 //! pthread implementation of `thread` (through `std::thread`, which wraps
 //! them and takes the stack size).
 
+use std::ffi::{c_char, c_void};
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -10,12 +13,20 @@ unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
     fn pthread_get_qos_class_np(thread: usize, qos: *mut u32, relative_priority: *mut i32) -> i32;
+    // `struct sched_param` in `<pthread/sched.h>`: the priority and 4 bytes of its own.
+    fn pthread_setschedparam(thread: usize, policy: i32, param: *const [i32; 2]) -> i32;
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut [i32; 28], size: i32) -> i32;
+    fn getpriority(which: i32, who: u32) -> i32;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
 }
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
 pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 /// `QOS_CLASS_DEFAULT` in `<sys/qos.h>`.
 pub const QOS_CLASS_DEFAULT: u32 = 0x15;
+/// `QOS_CLASS_UTILITY` in `<sys/qos.h>`.
+pub const QOS_CLASS_UTILITY: u32 = 0x11;
 
 /// A thread started by [`spawn`].
 #[derive(Debug)]
@@ -120,6 +131,99 @@ pub fn lower_priority() {
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
 }
 
+/// Runs the calling thread in the utility class, which keeps it on the efficiency cores: for work
+/// no frame will wait for, unlike [`lower_priority`].
+pub fn background() {
+    // SAFETY: libSystem's documented call, for the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+}
+
+/// The priority the kernel schedules the calling thread by, whatever was asked for.
+pub fn current_priority() -> i32 {
+    const PROC_PIDTHREADID64INFO: i32 = 15;
+    // `struct proc_threadinfo` in `<sys/proc_info.h>`: 112 bytes, `pth_priority` at 40.
+    let (mut info, mut id) = ([0; 28], 0);
+    // SAFETY: libproc's documented call for this process, with a buffer of the size it is told.
+    unsafe {
+        pthread_threadid_np(0, &mut id);
+        proc_pidinfo(std::process::id() as i32, PROC_PIDTHREADID64INFO, id, &mut info, 112);
+    }
+    info[10]
+}
+
+/// What the calling thread has used so far on the fastest cores, then on the others: instructions,
+/// cycles, user and system time in nanoseconds. `None` where the system does not say.
+pub fn self_counts() -> Option<[[u64; 4]; 2]> {
+    type Counts = [[u64; 4]; 2];
+    type Call = unsafe extern "C" fn(kind: u32, counts: *mut Counts, size: usize) -> i32;
+    const TIME_CPI_PER_PERF_LEVEL: u32 = 4;
+    static CALL: OnceLock<Option<(Call, [u32; 2])>> = OnceLock::new();
+    let (call, [numer, denom]) = (*CALL.get_or_init(|| {
+        let mut timebase = [0; 2];
+        // By name: libsystem_kernel exports it without a public header, so a macOS may lack it.
+        // SAFETY: a lookup in the libraries already loaded, and a documented call.
+        let call = unsafe {
+            mach_timebase_info(&mut timebase);
+            dlsym(-2isize as *mut c_void, c"thread_selfcounts".as_ptr())
+        };
+        // SAFETY: the symbol has this shape (`thread_selfcounts` in Apple's open xnu source).
+        (!call.is_null()).then(|| (unsafe { std::mem::transmute::<*mut c_void, Call>(call) }, timebase))
+    }))?;
+    let mut counts = Counts::default();
+    // SAFETY: it fills at most the size it is told, for the calling thread.
+    if unsafe { call(TIME_CPI_PER_PERF_LEVEL, &mut counts, size_of::<Counts>()) } != 0 {
+        return None;
+    }
+    for ticks in counts.iter_mut().flat_map(|c| &mut c[2..]) {
+        *ticks = *ticks * u64::from(numer) / u64::from(denom);
+    }
+    Some(counts)
+}
+
+/// Of `BAREMETAL_TITLE_QOS=fixed`: above the title's threads, below what the system's own
+/// interface needs (macOS gives the interactive class 47 in the app in front).
+const FIXED_PRIORITY: i32 = 45;
+/// Where macOS starts a thread, and keeps one of any class in an app without a window.
+const DEFAULT_PRIORITY: i32 = 31;
+static FIXED: AtomicBool = AtomicBool::new(true);
+
+/// Turns the priority of `BAREMETAL_TITLE_QOS=fixed` off and on inside a run.
+pub fn set_fixed_priority(on: bool) {
+    FIXED.store(on, Ordering::Relaxed);
+}
+
+/// Keeps the calling host thread at the priority of `BAREMETAL_TITLE_QOS=fixed` (#50) and says in
+/// the log what the kernel made of it. For the start of each of its jobs: a run can switch it.
+pub fn keep_fixed_priority() {
+    let on = FIXED.load(Ordering::Relaxed);
+    if let Some(got) = keep_priority_for(super::TitleQos::configured(), on) {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or_default();
+        eprintln!("baremetal: thread {name:?} has priority {got} (BAREMETAL_TITLE_QOS=fixed, #50)");
+    }
+}
+
+/// Moves the calling thread between the fixed priority and the default one as `on` says; the
+/// kernel's priority after a move. The first move takes the thread out of its QoS class for good.
+pub fn keep_priority_for(mode: super::TitleQos, on: bool) -> Option<i32> {
+    thread_local! {
+        static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if mode != super::TitleQos::Fixed || ON.replace(on) == on {
+        return None;
+    }
+    // `SCHED_RR` keeps its priority under load, `SCHED_OTHER` sinks as every other thread does.
+    let (policy, priority) = if on { (2, FIXED_PRIORITY) } else { (1, DEFAULT_PRIORITY) };
+    // SAFETY: libSystem's documented calls, for this process and the calling thread only.
+    unsafe {
+        // The kernel takes the niceness off, which the title's threads do not feel: they are in a
+        // QoS class. Asked for 63 or more it gives 63, so niceness 18 to 20 ends up to 3 lower.
+        let asked = (priority + getpriority(0, 0)).min(62);
+        pthread_setschedparam(pthread_self(), policy, &[asked, 0]);
+    }
+    Some(current_priority())
+}
+
 /// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).
 pub fn apply_frame_thread_qos_for(mode: super::TitleQos) {
     if matches!(mode, super::TitleQos::Frame | super::TitleQos::All) {
@@ -152,9 +256,49 @@ pub fn promote_worker_thread() {
     apply_worker_thread_qos_for(super::TitleQos::configured());
 }
 
+/// Applies `mode` to the host's "baremetal submit" thread: only `submit` promotes it (#50).
+pub fn apply_submit_thread_qos_for(mode: super::TitleQos) -> bool {
+    let promote = mode == super::TitleQos::Submit;
+    if promote {
+        set_user_interactive();
+    }
+    promote
+}
+
+/// Promotes the calling submit thread once when `BAREMETAL_TITLE_QOS=submit` (#50), and says so
+/// in the log with the class the thread reads back; keeps its priority with `fixed`.
+pub fn promote_submit_thread() {
+    keep_fixed_priority();
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    DONE.with(|done| {
+        if !done.replace(true) && apply_submit_thread_qos_for(super::TitleQos::configured()) {
+            eprintln!(
+                "baremetal: submit thread QoS {:#x} (BAREMETAL_TITLE_QOS=submit, #50)",
+                current_qos_class()
+            );
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_counts_grow_with_the_work_of_the_thread_that_asks() {
+        // The clock starts before the first count and stops after the second.
+        let started = std::time::Instant::now();
+        let Some(before) = self_counts() else { return };
+        while started.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
+        let after = self_counts().expect("it answered before");
+        let grown = |i: usize| after.iter().map(|c| c[i]).sum::<u64>() - before.iter().map(|c| c[i]).sum::<u64>();
+        assert!(grown(0) > 0 && grown(1) > 0);
+        assert!(grown(2) + grown(3) <= started.elapsed().as_nanos() as u64);
+    }
 
     #[test]
     fn current_id_caches_distinct_nonzero_thread_ids() {

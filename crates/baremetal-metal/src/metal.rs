@@ -50,6 +50,8 @@ pub struct Metal {
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
+    /// [`Metal::with_top_refits`].
+    pub(crate) top_refits: u32,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -59,8 +61,12 @@ pub struct Metal {
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
     /// by their DXIL and layout.
     compiling: Compiling<Result<ComputeState, String>>,
+    /// Compute pipelines [`Ahead`] has made and nothing has asked for yet.
+    made_ahead: MadeAhead,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
-    pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
+    pub(crate) compiling_render: Compiling<Result<crate::gfx::Compiled, String>>,
+    /// With `BAREMETAL_COMPUTE_AHEAD`, what they made, for pipelines that differ only in what a draw sets.
+    pub(crate) compiled_render: std::cell::RefCell<std::collections::HashMap<[u8; 32], crate::gfx::Compiled>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
     pub(crate) trace_fails: bool,
     /// Whether traced command buffers are also made with encoder execution status: not with
@@ -81,11 +87,17 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
+    /// `BAREMETAL_METAL_RT`'s structures, made at the title's first build; `None` inside: not here.
+    pub(crate) structures: std::cell::OnceCell<Option<std::cell::RefCell<crate::gfx::structures::Structures>>>,
     /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// Pipeline state pointers of the programs of `BAREMETAL_COMPUTE_BARRIER_AFTER`.
+    pub(crate) barrier_after: std::cell::RefCell<Vec<usize>>,
+    /// `BAREMETAL_CHECK_EARLY=verify`: what waits to be compared.
+    pub(crate) checked_twice: std::cell::RefCell<std::collections::VecDeque<crate::gfx::check_early::Copies>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
@@ -174,6 +186,8 @@ fn frame_overlap_splits_only_long_submissions_once() {
 }
 
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+/// By [`compile_key`].
+type MadeAhead = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], crate::archive::Sendable<ComputeState>>>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
     std::cell::RefCell<std::collections::HashMap<[u8; 32], (std::sync::mpsc::Receiver<crate::archive::Sendable<T>>, std::sync::Arc<CompileDone>)>>;
@@ -302,7 +316,8 @@ pub struct Queue(
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
-    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU (what
+    /// command buffers wait on may be its plain twin: `gfx/fast_order.rs`).
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -333,6 +348,8 @@ pub struct FenceEvents(
     /// True while epoch 0 on `self.0` (`offset == 0`) is the only active epoch: lets
     /// `completed()` and satisfied `encode_wait()` read `self.0.signaledValue()` lock-free.
     AtomicBool,
+    /// The queue whose command buffer was the last made to signal it, 0 before any: for a counter.
+    pub(crate) std::sync::atomic::AtomicUsize,
 );
 
 struct FenceEpoch {
@@ -416,6 +433,7 @@ impl FenceEvents {
                 carry_waiters: Vec::new(),
             }),
             AtomicBool::new(true),
+            Default::default(),
         )
     }
 
@@ -593,6 +611,26 @@ fn physical_memory() -> u64 {
     if read == 0 { bytes } else { 0 }
 }
 
+/// Percent of the Mac's memory macOS counts as free, as `memory_pressure -Q` prints it.
+pub fn free_memory() -> Option<u32> {
+    let (mut percent, mut len) = (0u32, size_of::<u32>());
+    // SAFETY: the value is a 32-bit integer, written into `percent`.
+    let read = unsafe {
+        libc::sysctlbyname(c"kern.memorystatus_level".as_ptr(), (&raw mut percent).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    (read == 0).then_some(percent)
+}
+
+/// Bytes free on the disk that holds `path`, as `df` counts them.
+pub fn free_disk(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: a path that ends in a zero byte, and room for the answer, read only if it came.
+    let info = unsafe { (libc::statvfs(path.as_ptr(), info.as_mut_ptr()) == 0).then(|| info.assume_init()) }?;
+    Some(u64::from(info.f_bavail) * info.f_frsize)
+}
+
 /// `(the heaps' residency sets, the pool's set on the queues)` for `BAREMETAL_METAL_RESIDENCY_SETS`
 /// (`asked`) on a Mac with `memory` bytes.
 ///
@@ -704,11 +742,14 @@ impl Metal {
             msc,
             residency_sets,
             pool_sets,
+            top_refits: crate::gfx::structures::top_refits(),
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
+            made_ahead: Default::default(),
             compiling_render: Default::default(),
+            compiled_render: Default::default(),
             trace_fails,
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
             passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER
@@ -719,9 +760,12 @@ impl Metal {
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: std::cell::RefCell::new(ambient),
+            structures: Default::default(),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
+            barrier_after: Default::default(),
+            checked_twice: Default::default(),
             pass_timing,
             samples: Default::default(),
             trace_enc: Default::default(),
@@ -789,16 +833,20 @@ impl Metal {
         Ok(Compiler { dev: self.dev.clone(), msc: self.msc.clone()?, archive: self.archive().cloned() })
     }
 
+    pub fn ahead(&self) -> Result<Ahead, String> {
+        Ok(Ahead(self.compiler()?, self.made_ahead.clone()))
+    }
+
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
     }
 
-    /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`); off if the GPU
-    /// cannot sample timestamps at stage boundaries.
+    /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`), as the summary of
+    /// one frame in `every` if given; off if the GPU cannot sample timestamps at stage boundaries.
     #[cfg(test)]
-    pub(crate) fn with_pass_timing(mut self) -> Metal {
-        self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
+    pub(crate) fn with_pass_timing(mut self, every: Option<u64>) -> Metal {
+        self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev, every);
         self
     }
 
@@ -825,6 +873,12 @@ impl Metal {
     pub fn with_residency_sets(mut self, on: bool) -> Metal {
         self.residency_sets = on && sets_supported(&self.dev);
         self.pool_sets = self.residency_sets;
+        self
+    }
+
+    /// `BAREMETAL_METAL_RT_TOP_REFIT`, which ray programs must be translated for (`Bounds::seated`).
+    pub fn with_top_refits(mut self, most: u32) -> Metal {
+        self.top_refits = most;
         self
     }
 
@@ -860,26 +914,56 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Pipelines waiting for a `pipeline-compile` thread. The one asked for last goes first: it is
-/// the one a frame may be waiting for, behind those earlier frames put off.
-static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// Pipelines waiting for a `pipeline-compile` thread: those a frame waits for, and those whose
+/// draws are left out until they are there ([`graphics_budget`]). The one asked for last goes first:
+/// it is the one a frame may be waiting for, behind those earlier frames put off.
+static JOBS: (std::sync::Mutex<[Vec<Job>; 2]>, std::sync::Condvar) = (std::sync::Mutex::new([Vec::new(), Vec::new()]), std::sync::Condvar::new());
+
+/// The next of `jobs`: one a frame waits for, or, for a thread that takes `all`, one it does not.
+fn next_job<T>([awaited, left_out]: &mut [Vec<T>; 2], all: bool) -> Option<T> {
+    awaited.pop().or_else(|| if all { left_out.pop() } else { None })
+}
+
+/// `BAREMETAL_GRAPHICS_BUDGET_MS`: how long a frame waits for new pipelines of its draws.
+pub fn graphics_budget() -> Option<std::time::Duration> {
+    static BUDGET: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse().ok().map(std::time::Duration::from_millis)
+    })
+}
+
+/// One more reference for each job given to [`compile_later`] and not done yet.
+static OPEN: std::sync::LazyLock<std::sync::Arc<()>> = std::sync::LazyLock::new(Default::default);
+
+/// Compiles that frames asked for and that wait or run, once the title runs.
+pub fn compiles_open() -> usize {
+    std::sync::Arc::strong_count(&OPEN) - 1
+}
 
 /// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
 /// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
 /// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
 /// per core at the default priority took every core from the title's threads while a cold world
 /// came into view, and the frame stopped until the backlog was gone (#605).
-fn compile_later(job: Job) {
+/// With [`graphics_budget`] the pool may be full of pipelines nobody waits for, so one thread more
+/// takes only those that a frame does wait for (`awaited`).
+fn compile_later(job: Job, awaited: bool) {
+    let open = OPEN.clone();
+    let job: Job = Box::new(move || {
+        let _open = open;
+        job();
+    });
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for _ in 0..baremetal_platform::thread::pool_size(cores) {
-            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+        let pool = baremetal_platform::thread::pool_size(cores);
+        for n in 0..pool + usize::from(graphics_budget().is_some()) {
+            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(move || {
                 baremetal_platform::thread::lower_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
-                        match jobs.pop() {
+                        match next_job(&mut jobs, n < pool) {
                             Some(job) => break job,
                             None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -890,8 +974,8 @@ fn compile_later(job: Job) {
             });
         }
     });
-    JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
-    JOBS.1.notify_one();
+    JOBS.0.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!awaited)].push(job);
+    JOBS.1.notify_all(); // the one thread woken could be the one that does not take it
 }
 
 /// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
@@ -1026,10 +1110,14 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             let (tx, rx) = std::sync::mpsc::channel();
             let done = std::sync::Arc::new(CompileDone::default());
             let finish = Finish(done.clone());
-            compile_later(Box::new(move || {
-                let _finish = finish;
-                let _ = tx.send(crate::archive::Sendable(job()));
-            }));
+            let awaited = graphics_budget().is_none_or(|budget| wait > budget);
+            compile_later(
+                Box::new(move || {
+                    let _finish = finish;
+                    let _ = tx.send(crate::archive::Sendable(job()));
+                }),
+                awaited,
+            );
             if capture_render_wait(wait, &done) {
                 compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
@@ -1144,6 +1232,20 @@ impl Compiler {
     }
 }
 
+/// Makes compute pipelines on the calling thread, for the archive and the frame that will ask for
+/// them (`BAREMETAL_COMPUTE_AHEAD`): one read from the archive only then holds it for 20 ms and more.
+pub struct Ahead(Compiler, MadeAhead);
+
+impl Ahead {
+    /// Whether the pipeline had to be compiled (`false`: the archive had it).
+    pub fn make(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<bool, String> {
+        let before = crate::archive::COMPILES.get();
+        let state = objc2::rc::autoreleasepool(|_| self.0.compute(dxil, layout))?;
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(compile_key(dxil, layout), crate::archive::Sendable(state));
+        Ok(crate::archive::COMPILES.get() != before)
+    }
+}
+
 /// The Metal device and creation settings shared with the title's handle registry.
 pub struct SyncDevice<D = Dev> {
     dev: D,
@@ -1173,6 +1275,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             .ok_or("newCommandQueue failed")?;
         queue_made();
         let order = crate::gfx::track_event(self.dev.borrow().newSharedEvent().ok_or("newSharedEvent failed")?);
+        let order = crate::gfx::fast_order::pair(self.dev.borrow(), order);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.ordered;
@@ -1230,6 +1333,11 @@ impl ComputeBackend for Metal {
 
     fn reclaim_completed(&self) {
         self.let_go_of_done();
+    }
+
+    fn reclaimed(&self) -> bool {
+        self.let_go_of_done();
+        crate::gfx::rec::encode_let_go::settled()
     }
 
     fn traces_fills(&self) -> bool {
@@ -1453,9 +1561,19 @@ impl ComputeBackend for Metal {
         b.gpu_address_at(title)
     }
 
+    fn share_pipeline(&self, p: &Pipeline, name: &str) {
+        self.note_barrier_after(p, name);
+    }
+
+    fn reads_dispatch_ranges(&self) -> bool {
+        crate::gfx::reads_dispatch_ranges(self)
+    }
+
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        self.note_barrier_after(p, name);
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() || crate::gfx::own_barriers::tracing_pairs() || crate::gfx::check_early::verifies() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
+            crate::pass_timing::name(key, name);
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
     }
@@ -1480,10 +1598,17 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, compute_offlock(), || {
-            let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref()))
-        })?;
+        let key = compile_key(dxil, layout);
+        let ahead = self.made_ahead.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let made = if let Some(state) = ahead {
+            crate::frame_time::count(crate::frame_time::Metric::ComputeAhead, 1);
+            Some(Ok(state.0))
+        } else {
+            within(&self.compiling, key, wait, compute_offlock(), || {
+                let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
+                Ok(move || compiler.compute(&dxil, layout.as_ref()))
+            })?
+        };
         made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 
@@ -1658,7 +1783,7 @@ mod tests {
                 std::thread::current().name().map(str::to_owned),
                 baremetal_platform::thread::current_qos(),
             ));
-        }));
+        }), true);
         let (name, qos) = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a compile thread ran the job");
@@ -1730,8 +1855,8 @@ mod tests {
             root: RootArgs::default()
                 .constants(&[mul, add])
                 .address(mem.gpu(m, src))
-                .address(mem.gpu(m, dst)),
-            resources: vec![&mem.buf],
+                .address(mem.gpu(m, dst)).0.leak(),
+            resources: vec![&mem.buf].leak(),
             heaps: Default::default(),
             heap_access: Default::default(),
             root_heap_views: None,
@@ -1921,6 +2046,18 @@ mod tests {
         let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
         assert!(m.create_compute_pipeline_within(other, None, std::time::Duration::MAX).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
+        // One made ahead is there at once, one time.
+        m.ahead().unwrap().make(AFFINE, None).unwrap();
+        assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_some());
+        assert!(m.made_ahead.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_a_frame_waits_for_goes_before_those_of_draws_left_out() {
+        let mut jobs = [vec![1, 2], vec![3, 4]];
+        assert_eq!(next_job(&mut jobs, false), Some(2));
+        assert_eq!([next_job(&mut jobs, true), next_job(&mut jobs, false)], [Some(1), None]);
+        assert_eq!(next_job(&mut jobs, true), Some(4));
     }
 
     /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new

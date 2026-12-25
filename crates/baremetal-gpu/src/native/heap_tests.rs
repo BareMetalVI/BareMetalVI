@@ -159,6 +159,71 @@ fn an_extra_parameter_beside_a_half_of_its_index_links_with_its_own_values() {
     );
 }
 
+/// Lanes that leave a loop by two ways (#745), each pixel a lane of its own: `LEFT_TWO_WAYS` of the shader
+/// crate's fixtures, whose first way brings 0, and the same with the pass and the lane's number there. Its
+/// second way brings what its own branch chose, so once as it is and once settled (`BAREMETAL_SHADER_OPT`
+/// bit 134217728).
+#[test]
+fn a_loop_left_two_ways_gives_every_pixel_its_own_value() {
+    #[allow(dead_code)] // the compute programs
+    mod cases {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
+    }
+    let mut vs = COVER.to_vec();
+    let at = vs.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
+    vs.splice(
+        at..at,
+        [
+            0x060E_04F2, 0x0610_06F2, // v_add_f32 v7, 1.0, v2; v_add_f32 v8, 1.0, v3
+            0x100E_0EF6, 0x1010_10F6, // v_mul_f32 v7, 4.0, v7; v_mul_f32 v8, 4.0, v8
+            0xF800_020F, 0x0604_0807, // exp param0 v7, v8, v4, v6
+        ],
+    );
+    let vs = translate(HwStage::Vs, &vs);
+    let body = &cases::LEFT_TWO_WAYS[..cases::LEFT_TWO_WAYS.len() - cases::THEN_ACROSS.len()];
+    let program = |zero: bool, shader_opt: u32| {
+        // v0 = x + 8 * y
+        let mut words = vec![
+            0xC808_0000, 0xC809_0001, 0xC80C_0100, 0xC80D_0101, // v_interp_p1/p2_f32 v2, attr0.x; v3, attr0.y
+            0x7E04_0F02, 0x7E06_0F03, 0xD746_0000, 0x0409_0703, // v_cvt_u32_f32 v2; v3; v_lshl_add_u32 v0, v3, 3, v2
+        ];
+        // (without `v_mov_b32 v2, 0` the first way keeps the pass and the lane's number)
+        words.extend(body.iter().map(|&w| if w == 0x7E04_0280 && !zero { 0xBF80_0000 } else { w }));
+        words.extend([
+            0x7E04_0D02, 0x7E06_0D00, // v_cvt_f32_u32 v2, v2; v3, v0
+            0x1004_04FF, 0x3B80_8081, 0x1006_06FF, 0x3B80_8081, // v_mul_f32 v2, 1/255, v2; v3, 1/255, v3
+            0x7E08_02F2, 0xF800_180F, 0x0403_0302, 0xBF81_0000, // v_mov_b32 v4, 1.0; exp mrt0 v2, v3, v3, v4; s_endpgm
+        ]);
+        let mut meta = [0; 0x10];
+        meta[12] = 0x40;
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(HwStage::Ps, &code, &meta).unwrap();
+        let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
+        baremetal_shader::emit::translate_with(&c, options).unwrap()
+    };
+    let programs = [true, false].map(|zero| (zero, [0, 134217728].map(|bits| program(zero, bits))));
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let mut wrong = Vec::new();
+    for (zero, forms) in &programs {
+        for (ps, form) in forms.iter().zip(["as it is", "settled"]) {
+            eprintln!("first way brings 0: {zero}, {form}");
+            let pixels = draw(&mut t, &heap, &vs, ps, |l| l.draw_instanced(3, 1, 0, 0).unwrap());
+            let mut lanes: Vec<_> = pixels.iter().map(|p| p[1]).collect();
+            lanes.sort_unstable();
+            assert!(lanes.iter().copied().eq(0..64), "{lanes:?}");
+            for &[got, lane, ..] in &pixels {
+                let (passes, own) = (lane & 7, lane >> 3);
+                let want = if own >= passes { 1 } else if *zero { 0 } else { own + lane };
+                if got != want {
+                    wrong.push(format!("first way brings 0: {zero}, {form}: lane {lane} got {got}, not {want}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A pixel shader that loads the image descriptor at heap entry 1 (byte 0x20 from the heap base in
 /// s2, high half 0) and writes its texel (0, 0).
 const PS_HEAP: &[u32] = &[
@@ -226,10 +291,10 @@ fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
     );
 }
 
-/// The texture indices found in a pixel shader whose table 1 entry 7 (in `s[12:15]`) and table 2
-/// entry 20 (in `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a heap
-/// index in entry 20 that it then samples through.
-fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
+/// The binding of a pixel shader whose table 1 entry 7 (in `s[12:15]`) and table 2 entry 20 (in
+/// `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a word in entry 20.
+/// `index` makes it the heap index that the shader then samples through.
+fn indexing_through(offset: &[u32], index: &[u32]) -> crate::native::list::Binding {
     let mut code = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xBE87_0380, // s_mov_b32 s7, 0
@@ -241,15 +306,19 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
     code.extend_from_slice(&[
         0xF420_0548, 0x2A00_0000, // s_buffer_load_dword s21, s[16:19], s21
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ]);
+    code.extend_from_slice(index);
+    code.extend_from_slice(&[
         0x8F15_8515, // s_lshl_b32 s21, s21, 5
         0xBE83_0380, // s_mov_b32 s3, 0
         0xF40C_0101, 0x2A00_0000, // s_load_dwordx8 s[4:11], s[2:3], s21
     ]);
     code.extend_from_slice(&PS_HEAP[3..]);
-    use baremetal_shader::native::{NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use baremetal_shader::native::{NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource};
     let param = |root, user_data, slot| RootParam {
         root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
     };
+    let input = PsInput { usage: Usage::Generic, row: 0, mask: 1, attr: 0, flat: true, fp16: false, pack2: false, row2: 0 };
     let used = |table_offset_dwords, user_data, slot| UsedResource {
         kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 4,
         user_data, slot,
@@ -264,7 +333,7 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
             param(RootType::Table, 6, 2),
         ],
         used: vec![used(56, 4, 1), used(160, 6, 2)],
-        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        io: StageIo::Ps { inputs: vec![input], input_addr: 0, db_shader_control: 0, patches: vec![] },
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     use baremetal_shader::{Container, emit, io, ir, resource, structure};
@@ -277,7 +346,39 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
     let resources = resource::track(&ir, &program.layout, program.stage, Some(&structured)).unwrap();
     let raised = io::raise(&ir, &program).unwrap();
     let ps = emit::emit_with(&container, &program, &ir, &structured, &raised, &resources, shaders::options()).unwrap();
-    crate::native::list::Binding::of(&ps).texture_indices
+    crate::native::list::Binding::of(&ps)
+}
+
+/// The texture indices [`indexing_through`] finds with no more to an index than its word.
+fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
+    indexing_through(offset, &[]).texture_indices
+}
+
+/// The words a program takes as heap indices are found through what it computes with them. A word
+/// that only says where the index is, is none.
+#[test]
+fn the_words_that_become_heap_indices_are_found() {
+    let taken = |offset: &[u32], index: &[u32]| {
+        let b = indexing_through(offset, index);
+        [(1, 7, 28), (1, 7, 32), (2, 20, 8), (2, 20, 12)].map(|(slot, entry, at)| b.takes_index(slot, entry, at))
+    };
+    let words = [
+        0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+        0xF420_0586, 0xFA00_0020, // s_buffer_load_dword s22, s[12:15], 32
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    let with = |last: &[u32]| [&words[..], last].concat();
+    let fixed = with(&[0xBE95_0388]); // s_mov_b32 s21, 8
+    let loaded = with(&[0x8015_8814]); // s_add_u32 s21, s20, 8
+    assert_eq!(taken(&fixed, &[]), [false, false, true, false]);
+    assert_eq!(taken(&loaded, &[]), [false, false, true, true], "at an offset only the program knows");
+    let mixed = [0x8915_1615]; // s_xor_b32 s21, s21, s22
+    assert_eq!(taken(&fixed, &mixed), [false, true, true, false]);
+    let handed = [
+        0xC83E_0002, // v_interp_mov_f32 v15, p0, attr0.x
+        0x7E2A_050F, // v_readfirstlane_b32 s21, v15
+    ];
+    assert_eq!(taken(&fixed, &handed), [true; 4], "whatever the stage before took it from");
 }
 
 /// A texture index read from a raw table SRV at an offset that is a dword of another raw table
@@ -1398,6 +1499,8 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     assert!(fmt.typed_buffers, "bufferLoad/bufferStore marks TypedBuffer use");
     assert!(!raw.typed_buffers, "rawBufferLoad/rawBufferStore does not mark TypedBuffer use");
     assert!(!img.typed_buffers, "Texture2D getDimensions does not mark TypedBuffer use");
+    let writes = |b: &Binding| (b.has_buffer_uav, b.has_typed_buffer_uav);
+    assert_eq!([&fmt, &raw].map(writes), [(true, true), (true, false)], "typed writes are told apart");
     assert!(raw.buffer_only);
     assert!(!fmt.buffer_only, "typed buffers can use Metal texture views");
     assert!(!img.buffer_only, "a texture read keeps full scope");

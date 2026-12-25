@@ -46,7 +46,7 @@ pub(super) fn with_body_parts<R>(
 
 /// `body` between [`lower_body`]'s prologue and epilogue, as a wave64 compute program of
 /// `threads` with `lds_bytes` of LDS.
-fn body_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
+pub(super) fn body_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
     let mut words = vec![
         0xBE82_0300,
         0xBE83_0380,
@@ -97,7 +97,7 @@ pub(super) fn lower_native_program(
     lower_native_options(native, p, super::Options::default())
 }
 
-fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
+pub(super) fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super::Options) -> Result<Lowered, ShaderError> {
     lower_structured(native, p, &structure::structure(p)?, options)
 }
 
@@ -190,6 +190,52 @@ fn first_lane_reads_are_the_console_waves() {
     assert!(l.exchanges);
 }
 
+/// Values that differ from lane to lane though every source an instruction names, or all but its own
+/// register, is alike: the first lane's is the console wave's, in both halves of it, in the per-lane
+/// form a group of two waves takes, in the form in step and with real branches (#745).
+#[test]
+fn a_first_lane_read_of_what_lanes_hold_apart_is_the_first_lane_on() {
+    const IN_PLACE: &[u32] = &[
+        0x4A04_0087, // v_add_nc_u32 v2, 7, v0
+        0x4A04_0487, // v_add_nc_u32 v2, 7, v2
+    ];
+    const SELECTED: &[u32] = &[
+        0x7D88_00A0, // v_cmp_gt_u32 vcc, 32, v0
+        0x878C_7E6A, // s_and_b64 s[12:13], vcc, exec
+        0xD501_0002,
+        0x0031_0481, // v_cndmask_b32 v2, 1, 2, s[12:13]
+    ];
+    const BY_NUMBER: &[u32] = &[
+        0xBE8C_0481, // s_mov_b64 s[12:13], 1
+        0xD501_0002,
+        0x0031_0481, // v_cndmask_b32 v2, 1, 2, s[12:13]
+    ];
+    type Held = fn(u32) -> u32;
+    let cases: [(&[u32], Held); 3] =
+        [(IN_PLACE, |t| t + 14), (SELECTED, |t| 1 + u32::from(t < 32)), (BY_NUMBER, |t| 1 + u32::from(t % 64 == 0))];
+    for (n, (body, held)) in cases.into_iter().enumerate() {
+        for (threads, on, shader_opt) in [(128, 0, 0), (128, 37, 0), (64, 37, 0), (64, 0, 33554432), (64, 37, 33554432)] {
+            let body = [
+                body,
+                &[
+                    0x7D86_0080 + on, // v_cmp_le_u32 vcc, on, v0
+                    0xBE8A_246A,      // s_and_saveexec_b64 s[10:11], vcc
+                    0x7E12_0502,      // v_readfirstlane_b32 s9, v2
+                    0x88FE_0A7E,      // s_or_b64 exec, exec, s[10:11]
+                    0x7E04_0209,      // v_mov_b32 v2, s9
+                ],
+            ]
+            .concat();
+            let l = lower_body_options(&body, threads, 1024, super::Options { shader_opt, ..Default::default() }).unwrap();
+            let want: Vec<u32> = (0..threads).map(|t| held(if t < 64 { on } else { t & !63 })).collect();
+            for reverse in [false, true] {
+                let got = l.values.as_ref().unwrap().run(threads as usize, &[0; 32], reverse).output;
+                assert_eq!(got, want, "case {n}, {threads} threads, from lane {on} on, bits {shader_opt}");
+            }
+        }
+    }
+}
+
 #[test]
 fn lane_writes_reach_lanes_outside_the_branch() {
     let body = [
@@ -245,9 +291,12 @@ fn saveexec_scc_tests_new_exec_not_saved_exec() {
         0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
         0x7E04_0209, // v_mov_b32 v2, s9
     ];
-    let l = lower_body(&body, 64, false).unwrap();
-    assert_eq!(l.wave_size, Some(32));
-    assert!(l.exchanges);
+    for _ in lower::in_both_forms([()]) {
+        let l = lower_body(&body, 64, false).unwrap();
+        assert_eq!(l.wave_size, Some(32));
+        assert!(l.exchanges);
+        assert_eq!(l.values.unwrap().run(64, &[], false).output, [42; 64]);
+    }
 }
 
 #[test]
@@ -300,9 +349,12 @@ fn several_console_waves_if_convert_acyclic_divergent_flow() {
         0x7E04_0209, // v2 = s9
         0x88FE_0A7E, // restore EXEC
     ];
-    assert!(lower_body(&body, 64, false).unwrap().console_flow);
-    let l = lower_body(&body, 128, false).unwrap();
-    assert!(l.predicated && l.uniform_barriers);
+    for (own, threads) in lower::in_both_forms([64, 128]) {
+        let l = lower_body(&body, threads, false).unwrap();
+        let form = (l.walked, l.console_flow, l.predicated);
+        assert_eq!(form, (own, !own, !own && threads == 128));
+        assert!(l.uniform_barriers || !l.predicated);
+    }
 }
 
 #[test]
@@ -317,7 +369,6 @@ fn title_memory_with_lds_does_not_enter_console_flow() {
         0x7E04_0209,
         0x88FE_0A7E,
     ];
-    assert!(lower_body(&branch, 64, true).unwrap().console_flow);
     let mut body = vec![
         0xBE8C_03FF,
         0x0000_1000, // s12 = an arbitrary address
@@ -327,14 +378,18 @@ fn title_memory_with_lds_does_not_enter_console_flow() {
     ];
     body.extend(branch);
     body.push(0x4A04_040E); // consume the title-memory load
-    let err = lower_body(&body, 64, true)
-        .err()
-        .expect("conservative #439 exclusion");
-    assert!(
-        err.to_string()
-            .contains("cross-lane operation between host waves"),
-        "{err}"
-    );
+    for (own, ()) in lower::in_both_forms([()]) {
+        let l = lower_body(&branch, 64, true).unwrap();
+        assert_eq!((l.console_flow, l.walked), (!own, own));
+        let err = lower_body(&body, 64, true)
+            .err()
+            .expect("conservative #439 exclusion");
+        assert!(
+            err.to_string()
+                .contains("cross-lane operation between host waves"),
+            "{err}"
+        );
+    }
 }
 
 #[test]

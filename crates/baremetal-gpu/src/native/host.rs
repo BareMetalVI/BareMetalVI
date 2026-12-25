@@ -314,14 +314,31 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "arena.rs"]
 mod arena;
+#[path = "held.rs"]
+mod held;
+#[path = "arg_plan.rs"]
+pub(super) mod arg_plan;
+#[path = "fold_clears.rs"]
+pub(super) mod fold_clears;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "quick_run.rs"]
 mod quick_run;
+#[cfg(target_os = "macos")]
+#[path = "slot_runs.rs"]
+mod slot_runs;
+#[cfg(target_os = "macos")]
+pub(super) use slot_runs::Handed;
+#[path = "light_views.rs"]
+mod light_views;
+pub(super) use light_views::{LightViews, NotLight};
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[cfg(target_os = "macos")]
+#[path = "told_scan.rs"]
+mod told_scan;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
@@ -339,6 +356,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
+    /// The second form of a compute program (`BAREMETAL_SHADER_OPT_B`), by the address of its first;
+    /// the library keeps both.
+    pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
+    /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
+    pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
+    #[cfg(target_os = "macos")]
+    pub(super) light_layers: RefCell<super::light_layers::Layers<B::RenderPipeline>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -370,6 +394,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    /// What [`Self::count_again`] counted, for tests.
+    #[cfg(test)]
+    unregistered_again: Cell<u64>,
     quick_buffer_cleanup: mirror_cache::PrepMode,
     quick_run: quick_run::Switch,
     remirror_fast: quick_run::Switch,
@@ -381,6 +408,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
     direct_pool_mru: RefCell<direct_vsharp::DirectPoolMru>,
+    /// The stamps a table scan collects, empty between scans: kept so that no table grows its own.
+    direct_stamps: RefCell<Vec<(usize, MirrorStamp)>>,
+    #[cfg(target_os = "macos")]
+    slots: slot_runs::SlotRuns,
+    #[cfg(target_os = "macos")]
+    typed_once: slot_runs::TypedOnce<B::Descriptor>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -395,13 +428,20 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     submit_arena: RefCell<arena::SubmitArena<B>>,
+    held: RefCell<held::HeldSubmissions<B>>,
+    /// What `prep` made of the submission's `Cmd::Structures`, for its passes.
+    #[cfg(target_os = "macos")]
+    structures: RefCell<std::collections::VecDeque<Option<Rc<dyn std::any::Any>>>>,
     twin_fast: super::command_verify::PrepMode,
+    twin_bits: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
     release_generation: Cell<u64>,
     /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and the pair slots are as they were.
     args_memo: RefCell<ArgsMemo<B>>,
     args_memo_on: bool,
+    arg_plan: super::command_verify::PrepMode,
+    small_cuts: super::command_verify::PrepMode,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
@@ -425,7 +465,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     released: RefCell<Vec<usize>>,
     /// Released pools whose buffers and memory are kept until the work submitted before the host
     /// heard of the release has finished ([`Self::let_go_of_pools`]).
-    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
+    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer, B::Descriptor>>>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
@@ -500,6 +540,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<CacheSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Placed textures that entries name since the last [`Self::take_finer`] and that have no host
+    /// texture or lack a level: with the finest level named (`textures/shown.rs`).
+    finer: RefCell<Vec<(usize, u32)>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<CacheSet<usize>>,
@@ -567,12 +610,14 @@ const SPAN_GRACE: u64 = 64;
 /// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
 /// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
 /// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
-/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
-struct HeldPools<Buf> {
+/// the buffers (pool buffers and invalidated title aliases) kept alive, the textures over them that
+/// `BAREMETAL_TYPED_ONCE` kept, and the released pool ids.
+struct HeldPools<Buf, D> {
     release_gen: u64,
     mark: Option<u64>,
     flushed: bool,
     buffers: Vec<Rc<Buf>>,
+    textures: Vec<D>,
     ids: Vec<usize>,
 }
 
@@ -839,10 +884,24 @@ enum Group {
     Ambient(usize),
     #[cfg(target_os = "macos")]
     Upscale(usize),
+    #[cfg(target_os = "macos")]
+    Structures(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+}
+
+impl Group {
+    /// Its first command, and the one past its last.
+    fn span(&self) -> (usize, usize) {
+        match *self {
+            #[cfg(target_os = "macos")]
+            Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) => (a, a + 1),
+            Group::Clear(a) => (a, a + 1),
+            Group::Compute(a, b) | Group::Blit(a, b) | Group::Render(a, b) => (a, b),
+        }
+    }
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -1020,6 +1079,12 @@ impl Nothing {
         }
     }
 
+    /// The view's resource is gone or not registered: counted by the light trace too.
+    #[cfg(target_os = "macos")]
+    fn no_resource(self) -> bool {
+        matches!(self, Nothing::DeadView | Nothing::Unregistered)
+    }
+
     #[cfg(target_os = "macos")]
     fn metric(self) -> Metric {
         match self {
@@ -1048,6 +1113,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pairs_limit = if pool_chunks.enabled() { addr::CHUNKED_PAIRS } else { addr::PAIRS };
         NativeHost {
             backend,
+            second_forms: RefCell::default(),
+            own_walks: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            light_layers: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
@@ -1073,6 +1142,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             entry_missed: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            #[cfg(test)]
+            unregistered_again: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
             quick_run: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_RUN)),
             remirror_fast: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::REMIRROR_FAST)),
@@ -1090,6 +1161,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
+            direct_stamps: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS), baremetal_core::switches::SLOT_VIEWS.on()),
+            #[cfg(target_os = "macos")]
+            typed_once: slot_runs::TypedOnce::new(PrepMode::read(&baremetal_core::switches::TYPED_ONCE)),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -1102,14 +1178,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
             submit_arena: RefCell::default(),
+            held: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            structures: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
+            twin_bits: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_BITS),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
+            arg_plan: super::command_verify::PrepMode::read(&baremetal_core::switches::ARG_PLAN),
+            small_cuts: super::command_verify::PrepMode::read(&baremetal_core::switches::SMALL_CUTS),
             #[cfg(target_os = "macos")]
-            trace_mirrors: frame_time::enabled(),
+            trace_mirrors: frame_time::detailed(),
             memory,
             buffers: RefCell::default(),
             pool_chunks,
@@ -1153,6 +1235,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            finer: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
@@ -1481,6 +1564,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// parameter, not unmapped memory).
     pub fn failed(&self) -> u64 {
         self.failed.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held.borrow().count()
     }
 
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
@@ -2088,6 +2176,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mark: self.backend.work_mark(),
             flushed: false,
             buffers: kept,
+            #[cfg(target_os = "macos")]
+            textures: self.typed_once.release(&gone),
+            #[cfg(not(target_os = "macos"))]
+            textures: Vec::new(),
             ids: gone.clone(),
         });
         self.released.borrow_mut().extend(gone);
@@ -2124,15 +2216,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.mark = self.backend.work_mark();
                     front.flushed = true;
                 }
-                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                if pool_may_go(front.mark, |m| self.backend.work_done(m)) && self.backend.reclaimed() {
                     held.pop_front()
                 } else {
                     None
                 }
             };
             let Some(batch) = gone else { break };
-            self.backend.reclaim_completed();
-            drop(batch.buffers);
+            drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
             }
@@ -2327,8 +2418,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: CacheMap<(u64, u64), Option<u64>> = CacheMap::default();
         let mut visited = 0u64;
+        let cuts = super::ab::Switch::SmallCuts.enabled(self.small_cuts != PrepMode::Off);
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
+            views.skip_quiet(cuts);
             let mirrored = heap.mirrored.borrow();
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
@@ -2337,11 +2430,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                     None => None,
                 };
-                let direct = mirrored.get(&index).is_some_and(|s| s.direct_pool.is_some());
+                let direct = mirrored.get(&index).is_some_and(|s| s.direct_pool.is_some()) || heap.is_pure(index);
                 (direct || now != was).then_some((index, addr, len, was, now))
             };
             let moved: Vec<_> = match &changed {
-                Some(c) => views.near_overlapping(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+                Some(c) => {
+                    let near = views.near_overlapping(c);
+                    if self.small_cuts == PrepMode::Verify {
+                        views.missed(c, &near).for_each(|i| super::fast_trace::small_cuts_mismatch("a view over changed pages", i));
+                    }
+                    near.into_iter().filter_map(|i| check(i, views.get(&i)?)).collect()
+                }
                 None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
             };
             drop((views, mirrored));
@@ -2583,7 +2682,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut handles = Vec::new();
         for heap in self.heaps.borrow().iter() {
             let step = Self::step(heap.kind);
-            let mut indices = heap.entries_of(key);
+            let mut indices = heap.entries_of(key, self.settle_shown(heap, key));
             indices.extend(heap.take_gone(key));
             indices.sort_unstable();
             indices.dedup();
@@ -2615,6 +2714,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// before (`bake.rs`: a texture made again for it). Whether it now shows something.
     #[cfg(target_os = "macos")]
     pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        self.settle(heap, index..index + 1);
         heap.mirrored.borrow_mut().remove(&index);
         heap.pending_mirror.borrow_mut().remove(&index);
         self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
@@ -2633,6 +2733,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return ([0; 12], "out");
         }
         let rec = self.entry_record(heap, index);
+        self.settle(heap, index..index + 1);
         let status = match heap.mirrored.borrow().get(&index) {
             None if heap.pending_mirror.borrow().contains_key(&index) => "mir=pending",
             None => "mir=none",
@@ -2828,21 +2929,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
-            images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
+            images: super::list::Images::new(count, self.dense_entries),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, false)),
             spanned: RefCell::new(super::list::SpannedEntries::new(count, false)),
             unmapped: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(count, false)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(count, false)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(count, false)),
+            // `BAREMETAL_TWIN_BITS` asks these for single entries, which costs more than the index in the ordered form.
+            twin_uavs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
+            twin_srvs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
+            depth_srvs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
             twin_index: Default::default(),
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
             used: Default::default(),
+            // Only `batch_tables` reads the set, and it leaves guest descriptors alone.
             typed_pending: RefCell::new(super::list::PendingTyped::new(
-                self.descriptor_batch != descriptor_batch::Mode::Off,
+                self.guest_mode == PrepMode::Off && self.descriptor_batch != descriptor_batch::Mode::Off,
             )),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
+            pure: Default::default(),
+            light: Default::default(),
+            #[cfg(target_os = "macos")]
+            handed: Default::default(),
         });
         self.heaps.borrow_mut().push(heap.clone());
         Ok(heap)
@@ -2955,12 +3062,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn resources_changed(&self, key: usize) {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::named_offlock::offlock_launch() != super::textures::bake::named_offlock::Mode::Off {
+            self.memory.named_buffers.update(key, super::descriptors::registered_buffer(&self.resources.borrow(), key));
+        }
         let mut versions = self.resource_versions.borrow_mut();
         if self.resources.borrow().contains_key(&key) {
             versions.insert(key, epoch);
         } else {
             versions.remove(&key);
         }
+        drop(versions);
+        #[cfg(target_os = "macos")]
+        self.untell_resource(key);
     }
 
     pub(crate) fn resource_version(&self, key: usize) -> u64 {
@@ -3160,7 +3274,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         for heap in self.heaps.borrow().iter() {
-            for index in heap.take_entries(key) {
+            for index in heap.take_entries(key, self.settle_shown(heap, key)) {
+                // The note of a view can outlive it ([`Self::remirror_shown`]): a buffer the title has there by now stays, and
+                // only the entry's hold on the texture goes, unless the buffer has replaced that by its own.
+                let holds = heap.guest.borrow().claims(index) || heap.mirrored.borrow().get(&index).is_some_and(|s| s.direct_pool.is_some());
+                if holds { self.backend.release_entries(&heap.heap, &[index]); }
+                // An image has no address.
+                if holds || self.backend.argument_words(&heap.heap, index).is_some_and(|words| words[0] != 0) { continue; }
                 if remirror {
                     heap.mirrored.borrow_mut().remove(&index);
                     heap.pending_mirror.borrow_mut().remove(&index);
@@ -3315,6 +3435,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         std::mem::take(&mut self.wanted.borrow_mut())
     }
 
+    /// An entry names placed texture `key` from level `first` on, which its host texture lacks.
+    fn ask_finer(&self, key: usize, first: u32) {
+        if super::textures::shown::asks(key) {
+            self.finer.borrow_mut().push((key, first));
+        }
+    }
+
+    /// What [`Self::ask_finer`] noted since the last [`Self::take_finer`].
+    pub(crate) fn asked_finer(&self) -> std::cell::Ref<'_, Vec<(usize, u32)>> {
+        self.finer.borrow()
+    }
+
+    pub(crate) fn take_finer(&self) -> Vec<(usize, u32)> {
+        std::mem::take(&mut self.finer.borrow_mut())
+    }
+
     /// Whether an entry ever showed texture `key` for unordered access.
     pub(crate) fn ever_unordered(&self, key: usize) -> bool {
         self.unordered.borrow().contains(&key)
@@ -3333,8 +3469,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn stale_entries(&self) -> (usize, HashMap<(usize, u64), u32>) {
         let (mut shown, mut stale) = (0, HashMap::new());
         for heap in self.heaps.borrow().iter() {
+            let shown_entries = heap.shown_entries(self.settle(heap, 0..heap.count));
             let mirrored = heap.mirrored.borrow();
-            for (index, key) in heap.shown_entries() {
+            for (index, key) in shown_entries {
                 shown += 1;
                 let version = match mirrored.get(&index).and_then(|s| s.resources) {
                     Some((k, v)) if k == key => v,
@@ -3410,7 +3547,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn step(kind: HeapKind) -> u64 {
+    pub(super) fn step(kind: HeapKind) -> u64 {
         u64::from(crate::descriptor::increment(u32::from(kind == HeapKind::Sampler)).unwrap_or(32))
     }
 
@@ -3434,6 +3571,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
+        self.settle(&heap, index..index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
         let record = if readable {
@@ -3550,12 +3688,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             while run_end < ops.len() && Rc::ptr_eq(heap, &ops[run_end].0) {
                 run_end += 1;
             }
+            if self.read_copies(heap, &ops[run_start..run_end]) {
+                run_start = run_end;
+                continue;
+            }
             let guest_heap = self.guest_heap(heap);
             let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 guest_state.sync_promoted_memory(memory);
             }
-            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+            let mut direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
             let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
             stale.clear();
             let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
@@ -3565,6 +3707,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 let op_idx = run_start + offset;
                 self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                self.settle(heap, *index..*index + 1);
                 let (record, guest) = if *readable {
                     if guest_heap && *index < heap.count {
                         // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
@@ -3863,7 +4006,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let freed_views = crate::descriptor::freed_views();
         let spans = self.cache_mirrors.then(|| self.spans.borrow());
-        let images = self.keep_placed_srv.then(|| heap.images.borrow());
+        let images = self.keep_placed_srv.then(|| heap.images.borrow(heap.never_light()));
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let guest_heap = self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
@@ -4076,13 +4219,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let freed_views = crate::descriptor::freed_views();
         let spans = self.cache_mirrors.then(|| self.spans.borrow());
-        let images = self.keep_placed_srv.then(|| heap.images.borrow());
+        let images = self.keep_placed_srv.then(|| heap.images.borrow(heap.never_light()));
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let mut guest_state = heap.guest.borrow_mut();
         guest_state.sync_promoted_memory(dependencies.memory);
         let mut batch_ready = FAST != 1;
         let mut direct_batch = (FAST != 1)
-            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
+            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c)))
             .flatten();
         let mut views = None;
         let mut stamps = mirrored.cursor();
@@ -4140,7 +4283,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let tail_ptr = (tile_base + i as u64 * 32 + 16) as *const u8;
                     if FAST == 1 && !batch_ready {
                         batch_ready = true;
-                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
                     }
                     if let Some(b) = direct_batch.as_mut() {
                         let Some((c, tail)) = b.claim_tile_slot(
@@ -4359,6 +4502,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Self::forget_entry(heap, index);
                 tables(words);
                 self.count_quick(record, Some(kind), false);
+                self.count_again(kind, heap.pending_mirror.borrow().get(&index).copied(), &record);
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, constant, words } => {
@@ -4461,7 +4605,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
         #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
+        if self.trace_mirrors || nothing.is_some_and(Nothing::no_resource) {
             use mirror_cache::Miss;
             let reason = if !self.cache_mirrors { Miss::Disabled } else if matches!(nothing, Some(Nothing::Foreign | Nothing::Empty)) {
                 Miss::Uncacheable
@@ -4483,11 +4627,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _ = (record, nothing, constant);
     }
 
+    /// Counts an entry whose view could not be made for want of its resource, if the look before (`noted`) already left the
+    /// entry as it was for the same view.
+    fn count_again(&self, nothing: Nothing, noted: Option<super::list::PendingMirror>, record: &[u8; 12]) {
+        if nothing == Nothing::Unregistered && noted.is_some_and(|(before, ..)| before == *record) {
+            #[cfg(test)]
+            self.unregistered_again.set(self.unregistered_again.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::MissUnregisteredAgain, 1);
+        }
+    }
+
     /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
     /// ordinary invalidation. Leave both the descriptor and its side tables intact for the retry.
     fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> bool {
         use crate::descriptor::View;
-        let Some(old) = heap.shown(index) else { return false };
+        let Some(old) = self.shows_at(heap, index) else { return false };
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
         if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
@@ -4529,13 +4684,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             else { return Ok(true); };
             Some(view)
         } else { None };
+        // Whether the entry has this very view already.
+        let again = heap.mirrored.borrow().get(&index).is_some_and(|stamp| stamp.record == record);
         Self::forget_entry(heap, index);
         #[cfg(not(target_os = "macos"))]
         let direct_guest = false;
         let miss = if direct_guest {
             mirror_cache::Miss::Uncacheable
         } else {
-            match self.cached_mirror(heap, index, record, memory, epoch, promote_typed) {
+            match self.cached_mirror(heap, index, record, memory, epoch, promote_typed, again) {
                 Ok(()) => return Ok(true),
                 Err(reason) => reason,
             }
@@ -4581,7 +4738,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 || !matches!(&decoded, Some(Decoded::Buffer { addr, .. }) if *addr != 0)
                 || typed_buffer(&view, &resources).is_some());
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
-        let Some(decoded) = decoded else { return Ok(false); };
+        let Some(decoded) = decoded else {
+            self.count_again(nothing, heap.pending_mirror.borrow().get(&index).copied(), &record);
+            return Ok(false);
+        };
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
@@ -4684,13 +4844,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return Err(e.into());
                     }
                 };
-                self.backend
-                    .write_buffer(&heap.heap, index, &buf, ptr, size);
                 let typed_info = typed_buffer(&view, &resources);
+                // Every scan writes a direct view again, and an earlier command may still read its entry as a texel buffer.
+                let texels = if direct_guest {
+                    self.backend.argument_words(&heap.heap, index).zip(self.backend.buffer_words(&buf, ptr, size))
+                        .is_some_and(|([gpu, texture, words], plain)| texture != 0 && [gpu, 0, words & 0xffff_ffff] == plain)
+                } else {
+                    again && !promote_typed && typed_info.is_some() && self.stays_typed(heap, index)
+                };
+                let kept = typed_info.is_some_and(|(fmt, writable, _)| {
+                    texels && self.backend.write_typed_buffer(&heap.heap, index, &buf, ptr, size, fmt, writable)
+                });
+                if !kept { self.backend.write_buffer(&heap.heap, index, &buf, ptr, size); }
+                // The cache takes the plain entry.
+                cacheable &= !kept;
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
-                match typed_info {
+                match typed_info.filter(|_| !kept) {
                     Some((fmt, writable, is_explicit)) => {
                         heap.typed_pending.borrow_mut().set_with_meta(
                             index,
@@ -4744,6 +4915,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         return Ok(true);
                     }
+                    self.ask_finer(resource, mips.map_or(0, |(first, _)| first));
                     return Ok(false);
                 };
                 stamp.memory_independent = true;
@@ -4773,6 +4945,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+                        if (first as usize) < dropped {
+                            self.ask_finer(resource, first);
+                        }
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
                         let v = self.backend.create_texture_view(
                             tex,
@@ -4837,6 +5012,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// Those that [`Self::take_gpu_written`] would take.
+    #[cfg(target_os = "macos")]
+    pub(super) fn gpu_written_now(&self) -> Vec<usize> {
+        self.gpu_written.borrow().iter().copied().collect()
+    }
+
     /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn note_written_key_for_test(&self, key: usize) {
@@ -4881,6 +5062,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 back.extend(written.iter().copied());
             }
             self.gpu_written.borrow_mut().extend(written.iter().copied());
+            #[cfg(target_os = "macos")]
+            super::textures::life::bound(self, root, binding, &written);
             written.clear();
         }
         *self.note_written_scratch.borrow_mut() = written;
@@ -5063,26 +5246,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
-        let promote_typed = binding
-            .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
-        let typed_masks = binding.and_then(|b| match &b.ps {
-            Some(ps) => super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
-            None => b.typed_buf_masks,
-        });
+        let typed_reads = quick_run::TypedReads::of(binding);
         let mut views = self.quick_views.replace(quick_run::Views::new());
         views.clear();
+        #[cfg(target_os = "macos")]
+        let mut scanned_told = None;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            let slot_promote = if !promote_typed {
-                quick_run::TypedPromote::None
-            } else if let Some(m) = typed_masks {
-                match m.get(slot).copied().unwrap_or(0) {
-                    0 => quick_run::TypedPromote::None,
-                    bits => quick_run::TypedPromote::Mask(*at, bits),
-                }
-            } else {
-                quick_run::TypedPromote::All
-            };
+            let slot_promote = typed_reads.table(slot, *at);
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -5124,6 +5295,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 gaps.clear();
                 gaps.push((*at, end));
             }
+            #[cfg(target_os = "macos")]
+            if let Some(n) = self.told_unsettled(h, *at, end, &gaps) {
+                scanned_told = Some(scanned_told == Some(true) || n != 0);
+                frame_time::count(Metric::ToldSlotsScanned, n);
+            }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
@@ -5136,6 +5312,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            #[cfg(target_os = "macos")]
+            let told_before = self.told_before(h, *at, end);
             let mut complete = true;
             let mut whole_all = true;
             let mut reads_failed = 0;
@@ -5149,6 +5327,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
+            self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
@@ -5307,13 +5486,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             if live && complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            }) {
+                self.clean_tables.mark(table, dependencies);
+                #[cfg(target_os = "macos")]
+                self.settle_told(h, table, dependencies);
+            }
+            #[cfg(target_os = "macos")]
+            self.told_after(h, told_before);
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
         }
+        #[cfg(target_os = "macos")]
+        if scanned_told == Some(false) { frame_time::count(Metric::ToldDrawsSkipped, 1); }
         views.clear();
         self.quick_views.replace(views);
     }
@@ -5360,24 +5547,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_typed {
             return;
         }
-        let masks = binding.and_then(|b| match &b.ps {
-            Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
-            None => b.typed_buf_masks,
-        });
+        // What the shaders read as typed of the table at root `slot`, both stages together. `None`: any of it.
+        let typed_reads = |slot: usize| {
+            let of = |b: &Binding| Some(b.typed_buf_masks.as_ref()?.get(slot).copied().unwrap_or(0));
+            let b = binding?;
+            Some(of(b)? | b.ps.as_deref().map_or(Some(0), of)?)
+        };
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates();
+        let direct_typed_candidates = |h: &NativeHeap<B>, at: usize, mask| h.guest.borrow().has_typed_candidates(at, mask) || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
-        let direct_typed_candidates = |_: &NativeHeap<B>| false;
+        let direct_typed_candidates = |_: &NativeHeap<B>, _: usize, _: Option<u64>| false;
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
         });
         if !super::descriptors::tracing_formats()
-            && !root.iter().any(|r| {
-                matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource
-                    && (!h.typed_pending.borrow().is_empty() || direct_typed_candidates(h)))
+            && !root.iter().enumerate().any(|(slot, r)| {
+                let Some(Root::Table(h, at)) = r else { return false };
+                let mask = typed_reads(slot);
+                h.kind == HeapKind::Resource
+                    && mask != Some(0)
+                    && (h.typed_pending.borrow().waits(*at, mask) || direct_typed_candidates(h, *at, mask))
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
+            #[cfg(target_os = "macos")]
+            self.typed_once.count_skipped();
             return;
         }
         let memory = self.memory.generation();
@@ -5459,13 +5653,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let slot_mask = match masks {
-                Some(m) => match m.get(slot).copied() {
-                    Some(sm) if sm != 0 => Some(sm),
-                    _ => continue,
-                },
-                None => None,
-            };
+            let slot_mask = typed_reads(slot);
+            if slot_mask == Some(0) {
+                continue;
+            }
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
             if super::descriptors::tracing_formats() {
@@ -5484,7 +5675,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             #[cfg(target_os = "macos")]
-            self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            {
+                self.verify_typed_once(h, *at..end, slot_mask, (memory, epoch));
+                self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            }
         }
         if heap_typed
             && let Some(h) = heap
@@ -5545,6 +5739,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if u.slot == QUAD_SAMPLE_MASK {
                     args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
                     continue;
+                }
+                #[cfg(target_os = "macos")]
+                if super::rt::structure_slot(u).is_some() {
+                    continue; // Not read: it names the view bound below.
                 }
                 let value = match (u.root, set(u.slot)?) {
                     (RootType::Constants, Root::Constants(c)) => {
@@ -5628,6 +5826,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
                 bufs.push(pages.buf.clone());
                 args = args.address(gpu);
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(u) = super::rt::structure_of(&b.user_data, slot) {
+                let title = self.structure_address(root, usize::from(u.slot), u.dword);
+                let header = self.backend.structure_header(title).ok_or_else(|| "no host ray-tracing structures".to_string())?;
+                args = args.address(header);
                 continue;
             }
             let Root::View(a) = set(slot)? else {
@@ -5934,6 +6139,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
         let locks = self.lock_words()?;
+        super::fast_trace::same_lanes_checked(&locks);
+        super::shaders::note_ray_counts(locks.ptr().wrapping_add(baremetal_shader::emit::ATOMIC_LOCKS_AT as usize).cast());
         let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
         bufs.push(locks.buf.clone());
         p.untracked_resources = true;
@@ -6106,7 +6313,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
-            images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
+            images: super::list::Images::new(0, self.dense_entries),
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::list::SpannedEntries::new(0, false)),
             unmapped: Default::default(),
@@ -6119,6 +6326,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
+            pure: Default::default(),
+            light: Default::default(),
+            #[cfg(target_os = "macos")]
+            handed: Default::default(),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
         Ok(heap)
@@ -6726,7 +6937,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<TwinCopy<B>>> {
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
-        match self.twin_fast {
+        let mode = if self.twin_bits == PrepMode::Verify { PrepMode::Verify } else { self.twin_fast };
+        match mode {
             super::command_verify::PrepMode::Off => self.twin_copies_before_legacy(cmds, cut, true),
             super::command_verify::PrepMode::On => self.twin_copies_before_fast(cmds, cut, true),
             super::command_verify::PrepMode::Verify => {
@@ -6830,8 +7042,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -6882,7 +7094,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        super::fast_trace::twin_fast_pass(cmds.len());
+        // `BAREMETAL_TWIN_BITS`: a table asks the heap's bit for each entry. The index of the entries is
+        // out of date at nearly every submission.
+        let by_bits = super::ab::Switch::TwinBits.enabled(self.twin_bits != PrepMode::Off);
+        super::fast_trace::twin_fast_pass(cmds.len(), by_bits);
         let host_twins_ver = self.twins_version.get();
         let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
@@ -6890,6 +7105,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pre: Vec<Vec<TwinCopy<B>>> = Vec::new();
         let mut last_heap: (usize, bool, usize, usize) = (0, false, usize::MAX, 0);
         let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
+        // The twins newer than their depth texture: without one, reading a depth side needs no copy.
+        let ahead = Cell::new(twins.values().flatten().filter(|t| t.newer.get() == twin::TWIN).count());
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
@@ -6900,6 +7117,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if writes {
                     t.newer.set(side);
                 }
+                ahead.set(ahead.get() + usize::from(t.newer.get() == twin::TWIN) - usize::from(was == twin::TWIN));
             };
             let mut of_tex = |t: &Rc<B::Texture>| -> Option<Rc<Twin<B>>> {
                 let ptr = Rc::as_ptr(t) as usize;
@@ -6953,8 +7171,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
-                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -6967,6 +7185,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
                 if end <= *at {
+                    continue;
+                }
+                if by_bits {
+                    let views = h.slot_has_views.borrow();
+                    let shown = || super::entries::set_bits(&views, *at..end);
+                    if shown().next().is_none() {
+                        continue;
+                    }
+                    for (entries, side, writes) in
+                        [(&h.depth_srvs, twin::DEPTH, false), (&h.twin_srvs, twin::TWIN, false), (&h.twin_uavs, twin::TWIN, true)]
+                    {
+                        if side == twin::DEPTH && ahead.get() == 0 {
+                            continue;
+                        }
+                        let entries = entries.borrow();
+                        for key in shown().filter_map(|slot| entries.get(&slot)) {
+                            if let Some(t) = twins.get(key).and_then(Option::as_ref)
+                                && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
+                            {
+                                need(t, side, writes);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let h_ptr = Rc::as_ptr(h) as usize;
@@ -7190,7 +7431,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(b) => {
                     {
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                        self.translated_args(root, b, heaps.0.as_ref(), *threads, None, p, bufs, root_cbv_reads)?;
+                        self.stage_args(root, b, heaps.0.as_ref(), *threads, None, p, bufs, root_cbv_reads)?;
                     }
                     if b.memory {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7206,17 +7447,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                     }
-                    let bh = p.heap.clone().or_else(|| heaps.0.clone());
-                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
-                    push_stage_heap_ranges(
-                        &b.heap_access,
-                        false,
-                        root,
-                        bh.as_ref(),
-                        p,
-                        range_start,
-                        ranges,
-                    );
+                    if self.backend.reads_dispatch_ranges() {
+                        let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
+                        push_stage_heap_ranges(
+                            &b.heap_access,
+                            false,
+                            root,
+                            bh.as_ref(),
+                            p,
+                            range_start,
+                            ranges,
+                        );
+                    } else {
+                        // Not known, should anything look all the same.
+                        p.heap_all_stages = STAGE_FIRST;
+                        p.heap_all_writes = true;
+                    }
                     p.heap_ranges = (range_start, ranges.len());
                 }
                 None => {
@@ -7267,7 +7514,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(b) => {
                         {
                             #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                            self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads)?;
+                            self.stage_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads)?;
                         }
                         if b.memory {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7285,7 +7532,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
                             {
                                 #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                                self.translated_args(
+                                self.stage_args(
                                     root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, p, bufs, root_cbv_reads,
                                 )?;
                             }
@@ -7381,14 +7628,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::BufferBarrier => {}
+            #[cfg(target_os = "macos")]
+            Cmd::Structures(ops) => {
+                let made = self.backend.prepare_structures(ops, &mut |at, len| self.resolve_or_alias(at, len).ok());
+                self.structures.borrow_mut().push_back(made);
+            }
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier(_) => {}
         }
         Ok(())
     }
 
     #[cfg(test)]
-    pub(super) fn submit_arena_slab_allocs(&self) -> u64 {
-        self.submit_arena.borrow().slab_allocs()
+    pub(super) fn submit_arena_caps(&self) -> arena::ArenaCaps {
+        self.submit_arena.borrow().snapshot_caps()
     }
 
     #[cfg(target_os = "macos")]
@@ -7405,9 +7657,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
+        self.execute_held(queue, lists, None, waits, signals)
+    }
+
+    /// With `owned`, which is `lists` again, the backend may read them after this too ([`held`]).
+    pub(super) fn execute_held(
+        &self,
+        queue: &B::Queue,
+        lists: &[&NativeList<B>],
+        owned: Option<&[Rc<NativeList<B>>]>,
+        waits: &[(&Rc<B::Fence>, u64)],
+        signals: &[(&B::Fence, u64)],
+    ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
+        #[cfg(target_os = "macos")]
+        self.structures.borrow_mut().clear();
         self.submissions.set(self.submissions.get() + 1);
         self.pay_held_fills();
         self.refresh_spans();
@@ -7436,9 +7702,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
+        #[cfg(target_os = "macos")]
+        self.take_told_slots();
         // Like deferred mirrors, take the direct writes before preparing command snapshots.
         #[cfg(target_os = "macos")]
-        self.claim_queued_guest_views();
+        self.take_slots(lists);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console
@@ -7486,7 +7754,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             arena: Some(self.submit_arena.take()),
         };
         let arena = restore.arena.as_mut().expect("taken above");
-        let caps_before = arena.snapshot_caps();
+        self.held.borrow_mut().let_go();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
@@ -7513,8 +7781,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             super::value_writes::partition_value_writes(lists);
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
-                pending_barrier = BarrierBefore::Required;
+            if li > 0 {
+                let free = *BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on());
+                pending_barrier = if free { pending_barrier.and(BarrierBefore::Arguments) } else { BarrierBefore::Required };
             }
             for (ci, c) in l
                 .cmds
@@ -7523,7 +7792,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .enumerate()
             {
             if let Some(kind) = c.submit_barrier_kind() {
-                pending_barrier = pending_barrier.max(kind);
+                pending_barrier = pending_barrier.and(kind);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -7577,25 +7846,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 eprintln!("PASSFAIL exec={exec} li={li} ci={ci} err={e}");
             }
             match prepared {
-                Ok(mut p) => {
+                Ok(p) => {
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         #[cfg(target_os = "macos")]
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
+                    #[cfg(target_os = "macos")]
+                    self.count_structure_readers(c);
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    let prep_idx = arena.prep.preps.len();
                     let has_count = p.count.is_some();
                     cmds.push(c);
+                    let prep_idx = arena.prep.keep(p, &mut arena.pass);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
-                    let p_root = std::mem::take(&mut p.root);
-                    let p_ps_root = p.ps_root.take();
-                    arena.prep.prep_roots.push(p_root);
-                    arena.prep.prep_ps_roots.push(p_ps_root);
-                    arena.prep.preps.push(p);
-                    arena.prep.prep_uses.push(1);
                     // The other records of an `ExecuteIndirect`: share the preparation by index,
                     // resolving only each record's own indirect address and count index (#11).
                     #[cfg(target_os = "macos")]
@@ -7606,7 +7871,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             arena.prep.cmd_barriers.push(BarrierBefore::None);
                             cmds.push(c);
                             arena.prep.slots.push(PrepSlot::record(prep_idx, record));
-                            arena.prep.prep_uses[prep_idx] += 1;
                         }
                         Err(e) => {
                             self.unmapped.set(self.unmapped.get() + 1);
@@ -7657,7 +7921,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Ambient { .. } => "ambient",
                             #[cfg(target_os = "macos")]
                             Cmd::Upscale { .. } => "upscale",
-                            Cmd::Barrier | Cmd::BufferBarrier => "barrier",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Structures(_) => "structures",
+                            Cmd::Barrier(_) => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -7690,16 +7956,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::Cmds, 1);
             match self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check) {
-                Ok(mut p) => {
+                Ok(p) => {
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    let prep_idx = arena.prep.preps.len();
                     cmds.push(c);
+                    let prep_idx = arena.prep.keep(p, &mut arena.pass);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
-                    arena.prep.prep_roots.push(std::mem::take(&mut p.root));
-                    arena.prep.prep_ps_roots.push(p.ps_root.take());
-                    arena.prep.preps.push(p);
-                    arena.prep.prep_uses.push(1);
                 }
                 Err(e) => {
                     lost_fill(c, &e);
@@ -7710,8 +7972,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         drop(prep);
-        batch_check.report(self.submissions.get());
         self.translate_guests();
+        #[cfg(target_os = "macos")]
+        self.keep_typed_views();
+        #[cfg(target_os = "macos")]
+        if frame_time::enabled() { self.count_typed_plain(lists, batch_check.traces()); }
+        #[cfg(target_os = "macos")]
+        self.name_typed_readers(lists);
+        batch_check.report(self, lists, self.submissions.get());
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
@@ -7743,7 +8011,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Ambient { .. } => Group::Ambient(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Upscale { .. } => Group::Upscale(i),
-                    Cmd::Barrier | Cmd::BufferBarrier => unreachable!(),
+                    #[cfg(target_os = "macos")]
+                    Cmd::Structures(_) => Group::Structures(i),
+                    Cmd::Barrier(_) => unreachable!(),
                 });
                 i = j;
             }
@@ -7755,9 +8025,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_vertex,
             prep_blit,
             preps,
-            prep_roots,
-            prep_ps_roots,
-            prep_uses,
+            root_bytes,
+            root_spans,
             slots,
             heap_ranges,
             root_cbv_reads,
@@ -7765,11 +8034,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             groups,
             copy_passes,
             compute_spans,
+            root_views,
+            root_view_spans,
+            dispatches: dispatch_slab,
+            draws: draw_slab,
+            buffers: buffer_slab,
+            streams: stream_slab,
             ..
         } = prep_arena;
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = pass_slabs.buffers.take_as();
+        let mut buffers: Vec<&B::Buffer> = buffer_slab.take_as();
         buffers.extend(prep_bufs.iter().map(|b| &**b));
         buffers.extend(prep_vertex.iter().map(|(_, buffer, _)| &**buffer));
         buffers.extend(prep_blit.iter().map(|b| &*b.0));
@@ -7786,7 +8061,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         drop(resident);
-        pass_slabs.buffers.put_from(buffers);
 
         #[cfg(target_os = "macos")]
         let track_hazards = baremetal_metal::gfx::track_compute_hazards();
@@ -7794,8 +8068,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let track_hazards = false;
         let va_aliases = self.memory.has_va_aliases();
         let guest_descriptors = self.guest_mode == PrepMode::On;
+        // `BAREMETAL_SHADER_OPT_B`: one form for the whole submission.
+        let second_forms = self.second_forms.borrow();
+        #[cfg(target_os = "macos")]
+        let light_layers = self.light_layers.borrow();
+        #[cfg(target_os = "macos")]
+        let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
+        #[cfg(not(target_os = "macos"))]
+        let second_on = false;
+        #[cfg(target_os = "macos")]
+        let pick = super::ab::pick();
+        let mut in_second = 0;
+        // The argument blocks of a preparation: its own, and the pixel stage's.
+        let blocks = |prep: usize| {
+            let (start, end, pixel_end) = root_spans[prep];
+            (&root_bytes[start..end], pixel_end.map(|pixel_end| &root_bytes[end..pixel_end]))
+        };
+        if track_hazards {
+            for (cmd, slot) in cmds.iter().zip(slots.iter()) {
+                let binding = match cmd {
+                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
+                    _ => None,
+                };
+                let start = root_views.len();
+                let known = binding.is_some_and(|b| {
+                    b.heap_access.bound_root_pairs_into(blocks(slot.prep).0, root_views)
+                });
+                root_view_spans.push(known.then_some((start, root_views.len())));
+            }
+        }
+        let folds = self.fold_clears(&cmds, groups, &pre, cmd_barriers);
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
-        let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
+        let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
         compute_spans.reserve(groups.len());
         for g in groups.iter() {
             let start = dispatches.len();
@@ -7803,6 +8107,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for k in *a..*b {
                     let Cmd::Dispatch {
                         pso,
+                        #[cfg(target_os = "macos")]
+                        root: title_root,
                         heaps: h,
                         groups: g_cnt,
                         ..
@@ -7810,39 +8116,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
+                    #[cfg(target_os = "macos")]
+                    if pso.binding.as_ref().is_some_and(|b| b.every_way) {
+                        frame_time::count(Metric::EveryWayDispatches, 1);
+                    }
                     let entry = &slots[k];
-                    let prep_idx = entry.prep;
-                    let prep = &preps[prep_idx];
-                    let uses = &mut prep_uses[prep_idx];
-                    let root = if *uses <= 1 {
-                        *uses = 0;
-                        std::mem::take(&mut prep_roots[prep_idx])
-                    } else {
-                        *uses -= 1;
-                        let mut r = pass_slabs.take_root();
-                        r.0.extend_from_slice(&prep_roots[prep_idx].0);
-                        r
-                    };
-                    let root_heap_views = pso.binding.as_ref().filter(|_| track_hazards).and_then(|b| {
-                        let mut v = pass_slabs.take_root_views();
-                        if b.heap_access.bound_root_pairs_into(&root, &mut v) {
-                            Some(v)
-                        } else {
-                            pass_slabs.recycle_root_views(v);
-                            None
-                        }
+                    let prep = &preps[entry.prep];
+                    let views = root_view_spans.get(k).copied().flatten();
+                    // Both forms bind what the first does.
+                    let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
+                    #[cfg(target_os = "macos")]
+                    let second = second.filter(|s| {
+                        pick.takes(s.program, s.place) && s.fits(self, prep.heap.as_ref().or(h.0.as_ref()), title_root)
                     });
-                    let resources = if prep.bufs.0 == prep.bufs.1 {
-                        Vec::new()
-                    } else {
-                        let mut r = pass_slabs.take_buf_refs::<B>();
-                        r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                        r
-                    };
+                    let second = second.map(|s| &s.pso);
+                    in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
-                        pipeline: &pso.pso,
-                        root,
-                        resources,
+                        pipeline: &second.unwrap_or(pso).pso,
+                        root: blocks(entry.prep).0,
+                        resources: &buffers[prep.bufs.0..prep.bufs.1],
                         heaps: match &prep.heap {
                             Some(m) => Heaps {
                                 resource: Some(&m.heap),
@@ -7865,7 +8157,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             untracked_resources: prep.untracked_resources,
                             root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
                         },
-                        root_heap_views,
+                        root_heap_views: views.map(|(start, end)| &root_views[start..end]),
                         groups: *g_cnt,
                         threads_per_group: pso.threads,
                         indirect: entry.indirect(prep.indirect.as_ref()),
@@ -7876,6 +8168,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             compute_spans.push((start, dispatches.len()));
         }
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::SecondForm, in_second);
 
         #[cfg(target_os = "macos")]
         let ambient: Vec<(usize, AmbientPass<Rc<B::Texture>>)> =
@@ -7924,18 +8218,70 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
+        // Every draw of the submission; the passes take theirs from it in order.
+        let mut streams: Vec<(usize, &B::Buffer, *const u8)> = stream_slab.take_as();
+        streams.extend(prep_vertex.iter().map(|(slot, buffer, at)| (*slot, &**buffer, *at)));
+        let mut draws: Vec<Draw<'_, B>> = draw_slab.take_as();
+        for (k, &cmd) in cmds.iter().enumerate() {
+            let Cmd::Draw { pso, binding, topology, heaps: h, state, call, .. } = cmd else { continue };
+            let entry = &slots[k];
+            let prep = &preps[entry.prep];
+            let (root, fragment_root) = blocks(entry.prep);
+            draws.push(Draw {
+                pipeline: &**pso,
+                topology: *topology,
+                state: *state,
+                root,
+                fragment_root,
+                object_root: None,
+                heaps: match &prep.heap {
+                    Some(m) => Heaps {
+                        resource: Some(&m.heap),
+                        sampler: h.1.as_ref().map(|s| &s.heap),
+                    },
+                    None => heaps(h),
+                },
+                heap_access: HeapAccess {
+                    all_stages: prep.heap_all_stages,
+                    all_writes: prep.heap_all_writes,
+                    ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
+                    ranges_complete: prep.heap_ranges_complete,
+                    guest_descriptors,
+                    buffer_only: false,
+                    unbounded_buffers: binding.as_ref().map_or(
+                        prep.heap_all_stages != 0,
+                        |b| {
+                            let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
+                                && b.effective_unbounded_buffers();
+                            let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
+                                && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
+                            vs_unbounded || ps_unbounded
+                        },
+                    ),
+                    va_aliases,
+                    untracked_resources: prep.untracked_resources,
+                    root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
+                },
+                resources: &buffers[prep.bufs.0..prep.bufs.1],
+                vertex_buffers: &streams[prep.vertex.0..prep.vertex.1],
+                index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
+                call: *call,
+                indirect: entry.indirect(prep.indirect.as_ref()),
+                count: entry.count(prep.count.as_ref()),
+            });
+        }
+        let mut left = &mut draws[..];
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
-            let first = match g {
-                #[cfg(target_os = "macos")]
-                Group::Ambient(a) | Group::Upscale(a) => *a,
-                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
-            };
+            let first = g.span().0;
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 copy_passes.push((passes.len(), first));
                 let mut ops = pass_slabs.take_blits::<B>();
                 ops.extend(copies.iter().flat_map(|(t, to_depth, _)| t.copy(*to_depth)));
                 passes.push(Pass::Blit(ops));
+            }
+            if folds.iter().any(|f| f.clear == first && !f.verify) {
+                continue;
             }
             passes.push(match g {
                 #[cfg(target_os = "macos")]
@@ -7947,6 +8293,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Upscale(_) => {
                     let Some((_, pass)) = upscale.iter().find(|(idx, _)| *idx == n) else { continue };
                     Pass::Upscale(pass)
+                }
+                // In the order `prep` made them, a pass each.
+                #[cfg(target_os = "macos")]
+                Group::Structures(_) => {
+                    let Some(made) = self.structures.borrow_mut().pop_front().flatten() else { continue };
+                    Pass::Structures(made)
                 }
                 Group::Compute(..) => {
                     let (s, e) = compute_spans[n];
@@ -8075,8 +8427,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 clear: *d,
                                 clear_stencil: *s,
                             }),
-                            draws: Vec::new(),
-                            barrier_before: cmd_barriers[*k].is_set(),
+                            draws: &[],
+                            barrier_before: cmd_barriers[*k],
                         })
                     }
                     _ => unreachable!(),
@@ -8099,101 +8451,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }));
                         v
                     };
-                    let mut draws = pass_slabs.take_draws::<B>();
-                    for k in *a..*b {
-                        let Cmd::Draw {
-                            pso,
-                            binding,
-                            topology,
-                            heaps: h,
-                            state,
-                            call,
-                            ..
-                        } = cmds[k]
-                        else {
-                            unreachable!()
-                        };
-                        let entry = &slots[k];
-                        let prep_idx = entry.prep;
-                        let prep = &preps[prep_idx];
-                        let uses = &mut prep_uses[prep_idx];
-                        let (root, fragment_root) = if *uses <= 1 {
-                            *uses = 0;
-                            (
-                                std::mem::take(&mut prep_roots[prep_idx]),
-                                prep_ps_roots[prep_idx].take(),
-                            )
-                        } else {
-                            *uses -= 1;
-                            let mut r = pass_slabs.take_root();
-                            r.0.extend_from_slice(&prep_roots[prep_idx].0);
-                            let fr = prep_ps_roots[prep_idx].as_ref().map(|ps| {
-                                let mut pr = pass_slabs.take_root();
-                                pr.0.extend_from_slice(&ps.0);
-                                pr
-                            });
-                            (r, fr)
-                        };
-                        let resources = if prep.bufs.0 == prep.bufs.1 {
-                            Vec::new()
-                        } else {
-                            let mut r = pass_slabs.take_buf_refs::<B>();
-                            r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
-                            r
-                        };
-                        let vertex_buffers = if prep.vertex.0 == prep.vertex.1 {
-                            Vec::new()
-                        } else {
-                            let mut v = pass_slabs.take_vertex_refs::<B>();
-                            v.extend(
-                                prep_vertex[prep.vertex.0..prep.vertex.1]
-                                    .iter()
-                                    .map(|(slot, buf, ptr)| (*slot, &**buf, *ptr)),
-                            );
-                            v
-                        };
-                        draws.push(Draw {
-                            pipeline: &**pso,
-                            topology: *topology,
-                            state: *state,
-                            root,
-                            fragment_root,
-                            object_root: None,
-                            heaps: match &prep.heap {
-                                Some(m) => Heaps {
-                                    resource: Some(&m.heap),
-                                    sampler: h.1.as_ref().map(|s| &s.heap),
-                                },
-                                None => heaps(h),
-                            },
-                            heap_access: HeapAccess {
-                                all_stages: prep.heap_all_stages,
-                                all_writes: prep.heap_all_writes,
-                                ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
-                                ranges_complete: prep.heap_ranges_complete,
-                                guest_descriptors,
-                                buffer_only: false,
-                                unbounded_buffers: binding.as_ref().map_or(
-                                    prep.heap_all_stages != 0,
-                                    |b| {
-                                        let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
-                                            && b.effective_unbounded_buffers();
-                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
-                                            && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
-                                        vs_unbounded || ps_unbounded
-                                    },
-                                ),
-                                va_aliases,
-                                untracked_resources: prep.untracked_resources,
-                                root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
-                            },
-                            resources,
-                            vertex_buffers,
-                            index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
-                            call: *call,
-                            indirect: entry.indirect(prep.indirect.as_ref()),
-                            count: entry.count(prep.count.as_ref()),
-                        });
+                    let (draws, rest) = std::mem::take(&mut left).split_at_mut(b - a);
+                    left = rest;
+                    #[cfg(target_os = "macos")]
+                    if color.is_empty() && depth.is_none() {
+                        light_layers.spread(draws);
                     }
                     Pass::Render(RenderPass {
                         color: color_targets,
@@ -8203,10 +8465,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             clear_stencil: None,
                         }),
                         draws,
-                        barrier_before: cmd_barriers[*a].is_set(),
+                        barrier_before: if cmd_barriers[*a..*b].iter().any(|b| b.makes_arguments()) {
+                            cmd_barriers[*a].and(BarrierBefore::Arguments)
+                        } else {
+                            cmd_barriers[*a]
+                        },
                     })
                 }
             });
+            if let Some(Pass::Render(pass)) = passes.last_mut() {
+                fold_clears::apply(&folds, first, &cmds, pass);
+            }
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]
@@ -8218,18 +8487,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         gpu_waits.extend(waits.iter().map(|(f, v)| (&***f, *v)));
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
-        // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
+        let work = PassSubmission {
+            waits: &gpu_waits,
+            passes: &passes,
+            signals,
+        };
+        let held = owned.map(|_| held::Held::default());
+        let reader = held.as_ref().map(|held| &held.reader);
+        // SAFETY: `held` keeps the draws, the dispatches and all they borrow until nobody else has the
+        // reader. But for the second forms: the libraries keep a program's pipelines for good.
+        let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
+        let held = held.zip(owned).and_then(|(held, lists)| held.with(lists));
+        // Recycle `Pass` and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
-        pass_slabs.recycle_dispatches(dispatches);
+        // Only their lengths are forgotten: what `held` keeps stays readable.
+        dispatch_slab.put_from(dispatches);
+        draw_slab.put_from(draws);
+        buffer_slab.put_from(buffers);
+        stream_slab.put_from(streams);
         pass_slabs.gpu_waits.put_from(gpu_waits);
         #[cfg(target_os = "macos")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
@@ -8308,8 +8584,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         pass_slabs.cmds.put_from(cmds);
         pass_slabs.dropped.put_from(dropped);
+        if let Some(held) = held {
+            self.held.borrow_mut().keep(held, &mut arena.prep);
+        }
         arena.clear();
-        arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())
     }
 
@@ -8562,17 +8840,17 @@ fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
     host.register_texture(next, &texture);
     host.evict_texture(next);
     assert!(!host.mirror(at).unwrap());
-    assert_eq!(heap.shown(0), Some(old));
+    assert_eq!(heap.shows_at(0), Some(old));
     assert_eq!(host.take_wanted(), [next]);
 
     // An unordered view cannot keep a read-only view in the slot.
     view(0x50_0000, true);
     assert!(!host.mirror(at).unwrap());
-    assert_eq!(heap.shown(0), None);
+    assert_eq!(heap.shows_at(0), None);
     view(0x50_0000, false);
     host.register_texture(next, &texture);
     assert!(host.mirror(at).unwrap());
-    assert_eq!(heap.shown(0), Some(next));
+    assert_eq!(heap.shows_at(0), Some(next));
 }
 
 #[test]
@@ -8605,7 +8883,7 @@ pub(crate) fn heap_set_trace() -> Option<u32> {
 
 /// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
 /// stage's, the larger), if it declares that table at all.
-fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+pub(super) fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
     let slot = u8::try_from(slot).ok()?;
     let b = binding?;
     std::iter::once(b)
@@ -8616,7 +8894,7 @@ fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize>
         .max()
 }
 
-fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
+pub(super) fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
     let mut count = floor;
     let Ok(slot) = u8::try_from(slot) else {
         return count;
@@ -8837,6 +9115,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn twin_copies_before_fast_matches_legacy() {
+        // As without `BAREMETAL_TWIN_BITS`, with it, and in the other phase of a run started with it.
+        for (launch, now) in [(PrepMode::Off, PrepMode::Off), (PrepMode::On, PrepMode::On), (PrepMode::On, PrepMode::Off)] {
+            twin_copies_match(launch, now);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn twin_copies_match(launch: PrepMode, now: PrepMode) {
         let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
         let desc = TextureDesc {
             render_target: true,
@@ -8848,7 +9134,9 @@ mod tests {
         let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
         let plane = twin.planes[0].texture.clone();
         h.twins.borrow_mut().insert(101, Some(twin.clone()));
+        h.twin_bits = launch;
         let heap = h.heap(HeapKind::Resource, 0x1000, 32).unwrap();
+        h.twin_bits = now;
         heap.depth_srvs.borrow_mut().insert(2, 101);
         heap.twin_srvs.borrow_mut().insert(4, 101);
         heap.twin_uavs.borrow_mut().insert(20, 101);
@@ -8893,7 +9181,7 @@ mod tests {
             count: None,
             records: (0, 1),
         };
-        let cmds = [&c0, &c1, &c2, &c3, &c4];
+        let cmds = [&c0, &c1, &c4, &c2, &c3, &c4];
         let mut cut_legacy = vec![false; cmds.len()];
         h.twin_fast = super::super::command_verify::PrepMode::Off;
         let pre_legacy = h.twin_copies_before(&cmds, &mut cut_legacy);
@@ -8931,3 +9219,7 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "rt_tests.rs"]
+mod rt_tests;

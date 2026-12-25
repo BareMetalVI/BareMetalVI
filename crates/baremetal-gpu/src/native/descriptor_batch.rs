@@ -3,6 +3,10 @@
 use super::*;
 use std::ops::Range;
 
+#[cfg(target_os = "macos")]
+#[path = "late_cause.rs"]
+mod late_cause;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Off,
@@ -37,6 +41,8 @@ pub(super) struct Check {
     differences: usize,
     invalidated: usize,
     ordered_slots: usize,
+    #[cfg(target_os = "macos")]
+    late: Option<Box<late_cause::Late>>,
 }
 
 impl Check {
@@ -58,6 +64,29 @@ impl Check {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) {
+        #[cfg(target_os = "macos")]
+        let _time = host.slots.sample();
+        if host.clean_tables.covered(|| host.batch_dependencies()) {
+            #[cfg(target_os = "macos")]
+            if host.slots.mode == PrepMode::Verify { host.verify_covered(root, binding); }
+            #[cfg(target_os = "macos")]
+            if let Some(late) = &mut self.late { late.covered(host, binding); }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::SlotLate, 1);
+        #[cfg(target_os = "macos")]
+        if let Some(mut late) = self.late.take() {
+            let before = late.look(host, root, binding);
+            self.sync_late(host, root, binding);
+            late.done(host, root, binding, before);
+            self.late = Some(late);
+            return;
+        }
+        self.sync_late(host, root, binding);
+    }
+
+    fn sync_late<B: DescriptorBackend>(&mut self, host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         if self
             .dependencies
             .is_none_or(|deps| deps != host.batch_dependencies())
@@ -140,7 +169,15 @@ impl Check {
         (self.compared, self.differences)
     }
 
-    pub(super) fn report(self, submission: u64) {
+    /// Whether this is a run with [`late_cause`], which can afford a longer look.
+    #[cfg(target_os = "macos")]
+    pub(super) fn traces(&self) -> bool { self.late.is_some() }
+
+    pub(super) fn report<B: DescriptorBackend>(self, host: &NativeHost<B>, lists: &[&NativeList<B>], submission: u64) {
+        #[cfg(target_os = "macos")]
+        if let Some(late) = self.late { late.report(host, lists, submission); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (host, lists);
         if self.dependencies.is_some() {
             tracing::info!(
                 submission,
@@ -180,8 +217,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// The root arguments and shaders of the commands `execute` prepares.
+    pub(in crate::native) fn table_commands<'a>(&'a self, lists: &'a [&NativeList<B>]) -> impl Iterator<Item = (&'a [Option<Root<B>>], Option<&'a Binding>)> {
+        lists.iter().flat_map(|list| &list.cmds).filter_map(|cmd| match cmd {
+            Cmd::Dispatch { root, pso, .. } => Some((&root[..], pso.binding.as_ref())),
+            Cmd::Draw {
+                root,
+                binding,
+                targets,
+                pso,
+                ..
+            } if !targets.color.is_empty()
+                || targets.depth.is_some()
+                || self.backend.render_pipeline_targetless(pso) =>
+            {
+                Some((&root[..], binding.as_deref()))
+            }
+            _ => None,
+        })
+    }
+
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
+        #[cfg(target_os = "macos")]
+        { check.late = late_cause::Late::new(); }
         if self.guest_mode != PrepMode::Off || self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
@@ -195,23 +254,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let checking = self.descriptor_batch == Mode::Check;
         check.dependencies = checking.then_some(dependencies);
         let mut heaps: Vec<(*const (), &NativeHeap<B>, Vec<Range<usize>>)> = Vec::new();
-        for cmd in lists.iter().flat_map(|list| &list.cmds) {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw {
-                    root,
-                    binding,
-                    targets,
-                    pso,
-                    ..
-                } if !targets.color.is_empty()
-                    || targets.depth.is_some()
-                    || self.backend.render_pipeline_targetless(pso) =>
-                {
-                    (root, binding.as_deref())
-                }
-                _ => continue,
-            };
+        for (root, binding) in self.table_commands(lists) {
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(heap, first)) = r else {
                     continue;

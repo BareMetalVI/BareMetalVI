@@ -679,6 +679,7 @@ pub(crate) fn try_record_direct_guest_in(
         fence(Ordering::Release);
         base.add(3).write_unaligned(check);
     }
+    crate::native::told_slots::recorded(handle, 32);
     #[cfg(test)]
     DIRECT_RECORDS.with(|n| n.set(n.get() + 1));
     {
@@ -762,15 +763,19 @@ impl View {
 #[derive(Clone, Copy)]
 pub(crate) enum CreatedRealize {
     Nothing,
-    Placed(u64, [u32; 14]),
+    /// Address, description, and the finest level the view shows.
+    Placed(u64, [u32; 14], u8),
     Object(usize),
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn view_realize(view: &View) -> CreatedRealize {
     match view {
-        View::Placed(_, res, d) if res[0] > 1 => {
-            CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res)
+        View::Placed(unordered, res, d) if res[0] > 1 => {
+            // `MostDetailedMip` of a 2D shader view, of an array too (the title shows some textures of one
+            // layer that way); other views count as showing every level.
+            let first = if !unordered && matches!(d[1], 4 | 5) { d[4].min(255) as u8 } else { 0 };
+            CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res, first)
         }
         View::Shader(r, _) | View::Unordered(r, ..) => CreatedRealize::Object(*r),
         _ => CreatedRealize::Nothing,
@@ -943,6 +948,8 @@ fn record_in_views(handle: u64, view: View, guest: bool) {
     let words = [VIEW_TAG, i, generation];
     #[cfg(target_os = "macos")]
     write_slot_ordered(handle, words, guest, guest_sampler, guest_vsharp);
+    #[cfg(target_os = "macos")]
+    crate::native::told_slots::recorded(handle, 16);
     #[cfg(not(target_os = "macos"))]
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -1224,6 +1231,8 @@ fn copy_range(count: u32, dst: u64, src: u64, kind: u32) -> Option<(u64, u32, u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        #[cfg(target_os = "macos")]
+        crate::native::told_slots::recorded(dst, len as usize);
         return Some((dst, count, step));
     }
     None
@@ -1353,6 +1362,9 @@ pub(crate) extern "system" fn create_heap(
                 HAS_NON_GUEST_VIEW_HEAP.store(true, std::sync::atomic::Ordering::Release);
             }
             note_shader_visible_view_heap(start, size);
+            if placed {
+                crate::native::told_slots::heap_made(start, desc.count as usize);
+            }
         }
         crate::native::glue::heap_created(start, desc.kind == SAMPLERS, desc.count as usize, !placed);
     }
@@ -1402,6 +1414,7 @@ extern "system" fn release(this: This) -> u32 {
         }
         #[cfg(target_os = "macos")]
         if let Some((start, ..)) = span(this) {
+            crate::native::told_slots::heap_released(start);
             crate::native::glue::heap_released(start);
         }
     })

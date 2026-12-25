@@ -357,3 +357,170 @@ fn the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_toget
     });
     drop((a, b, c, refused));
 }
+
+/// Per lane n: the ray at `s[0:1] + 64n` (extent, origin, direction, inverse direction, node
+/// pointer) tested against its node; the result stored to `s[2:3] + 16n`.
+const NODE: &[u32] = &[
+    0x3402_0086, // v_lshlrev_b32_e32 v1, 6, v0
+    0xDC38_8000, 0x0200_0001, // global_load_dwordx4 v[2:5], v1, s[0:1]
+    0xDC38_8010, 0x0600_0001, // global_load_dwordx4 v[6:9], v1, s[0:1] offset:16
+    0xDC38_8020, 0x0A00_0001, // global_load_dwordx4 v[10:13], v1, s[0:1] offset:32
+    0xBE88_0380, // s_mov_b32 s8, 0
+    0xBE89_0B81, // s_brev_b32 s9, 1
+    0xBE8A_03C1, // s_mov_b32 s10, -1
+    0xBE8B_03FF, 0x8900_03FF, // s_mov_b32 s11, 0x890003ff
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    // image_bvh64_intersect_ray v[16:19], [v12, v13, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11], s[8:11]
+    0xF19C_9F07, 0x0002_100C, 0x0403_020D, 0x0807_0605, 0x000B_0A09,
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x3434_0084, // v_lshlrev_b32_e32 v26, 4, v0
+    0xDC78_8000, 0x0002_101A, // global_store_dwordx4 v26, v[16:19], s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+/// Random nodes and rays, dense in edge cases: every coordinate is a small multiple of 1/2, so
+/// planes run through origins, directions have zeros and triangles have no area often enough, and
+/// one in 32 is a NaN, an infinity, a negative zero or a huge number.
+struct Random(u32);
+
+impl Random {
+    fn below(&mut self, n: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(0x915F_77F5).wrapping_add(0x3C6E_F35F);
+        (self.0 >> 12) % n
+    }
+
+    fn grid(&mut self) -> f32 {
+        self.below(17) as f32 / 2.0 - 4.0
+    }
+
+    fn value(&mut self) -> f32 {
+        match self.below(160) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => -0.0,
+            4 => 3e38,
+            _ => self.grid(),
+        }
+    }
+
+    /// A ray's ten dwords and a node of type `ty` around a point on it.
+    fn case(&mut self, ty: u32) -> ([u32; 10], [u32; 28]) {
+        let origin: [f32; 3] = std::array::from_fn(|_| self.value());
+        let on: [f32; 3] = std::array::from_fn(|_| self.grid());
+        let dir: [f32; 3] = std::array::from_fn(|k| match self.below(5) {
+            0 => [0.0, -0.0][self.below(2) as usize],
+            _ => on[k] - origin[k],
+        });
+        let extent = [f32::INFINITY, 1.0, 40.0, self.value()][self.below(4) as usize];
+        let mut ray = [f(extent); 10];
+        for k in 0..3 {
+            (ray[1 + k], ray[4 + k], ray[7 + k]) = (f(origin[k]), f(dir[k]), f(1.0 / dir[k]));
+        }
+        let mut w: [u32; 28] = std::array::from_fn(|_| self.below(1 << 20) << 12 | self.below(1 << 12));
+        if ty < 4 {
+            let mut v: [[f32; 3]; 5] = std::array::from_fn(|_| std::array::from_fn(|_| self.value()));
+            if self.below(4) > 0 {
+                // The tested triangle's centroid on the ray.
+                let [p, q, r] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]][ty as usize];
+                v[r] = std::array::from_fn(|k| 3.0 * on[k] - v[p][k] - v[q][k]);
+            }
+            v.iter().flatten().zip(&mut w).for_each(|(x, w)| *w = f(*x));
+            return (ray, w);
+        }
+        for i in 0..4 {
+            // An empty slot is a box of min above max, one of NaNs, or an invalid child.
+            let slot = self.below(12);
+            let b: [f32; 6] = std::array::from_fn(|j| match slot {
+                0 => [1.0, -1.0][j / 3],
+                1 => f32::NAN,
+                2 => self.value(),
+                _ => on[j % 3] + [-1.0, 1.0][j / 3] * self.below(5) as f32 / 2.0,
+            });
+            if slot == 3 {
+                w[i] = INVALID;
+            }
+            for (j, x) in b.into_iter().enumerate() {
+                if ty == 5 {
+                    w[4 + 6 * i + j] = f(x);
+                } else {
+                    let (at, shift) = (4 + 3 * i + j / 2, 16 * (j % 2));
+                    w[at] = w[at] & !(0xFFFF << shift) | to_half(x) << shift;
+                }
+            }
+        }
+        (ray, w)
+    }
+}
+
+/// f16 bits of a multiple of 1/2 below 32, an infinity or a NaN; another number is infinite.
+fn to_half(x: f32) -> u32 {
+    let (bits, sign) = (x.to_bits(), x.to_bits() >> 16 & 0x8000);
+    sign | match x.abs() {
+        0.0 => 0,
+        a if a.is_nan() => 0x7E00,
+        a if a >= 32.0 => 0x7C00,
+        _ => ((bits >> 23 & 0xFF) - 112) << 10 | bits >> 13 & 0x3FF,
+    }
+}
+
+/// The node tests of `BAREMETAL_BVH_BRANCH` 1 and 2 give the dwords of the tests they replace, bit
+/// for bit, for every node type, and for a box32 node whose tail is on the next 64 KiB page, which
+/// other memory backs than the page after its head's.
+#[test]
+fn node_tests_by_kind_equal_the_tests_of_both_kinds_on_the_gpu() {
+    const LANES: usize = 512;
+    const NODES_VA: u64 = 0x13_0000_0000;
+    const PAGE: usize = 0x1_0000;
+    let Some(mut t) = title() else { return };
+    let fx = Fixture::new(&t);
+    // Two pages of nodes, in the pool in the other order.
+    let pages = [0xD_0000, 0xB_0000];
+    for (n, at) in pages.into_iter().enumerate() {
+        fx.show(&t, NODES_VA + (n * PAGE) as u64, PAGE, at);
+    }
+    let modes = [0, 1, 2].map(|bvh_branch| {
+        let options = baremetal_shader::emit::Options { bvh_no_hit: false, bvh_branch, ..shaders::options() };
+        translate_wave(NODE, 4, 0, LANES as u32, false, options)
+    });
+    assert!(modes[0].dxil != modes[1].dxil);
+    let mut random = Random(7);
+    let (mut boxes, mut triangles, mut across) = (0, 0, 0);
+    for batch in 0..64 {
+        let (mut rays, mut nodes) = (vec![0u32; 16 * LANES], vec![0u32; 2 * PAGE / 4]);
+        for n in 0..LANES {
+            // The last lane's node starts 64 bytes before the page's end: a box32 one.
+            let ty = if n == LANES - 1 { 5 } else { [0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 7][random.below(11) as usize] };
+            let (ray, node) = random.case(ty);
+            let at = 64 + 128 * n;
+            rays[16 * n..16 * n + 10].copy_from_slice(&ray);
+            rays[16 * n + 10..16 * n + 12].copy_from_slice(&halves((NODES_VA + at as u64) >> 3 | u64::from(ty)));
+            nodes[at / 4..at / 4 + 28].copy_from_slice(&node);
+        }
+        fx.put(RAYS, &rays);
+        for (n, at) in pages.into_iter().enumerate() {
+            fx.put(at, &nodes[n * PAGE / 4..(n + 1) * PAGE / 4]);
+        }
+        let [a, b] = halves(VA_A);
+        let [c, d] = halves(VA_A + (OUT - RAYS) as u64);
+        let [today, by_kind, shared] = [&modes[0], &modes[1], &modes[2]].map(|cs| {
+            fx.put(OUT, &[CANARY; 4 * LANES]);
+            dispatch(&mut t, cs, &[a, b, c, d], false);
+            fx.get(OUT, 4 * LANES)
+        });
+        for n in 0..LANES {
+            let (at, ty) = (4 * n..4 * n + 4, rays[16 * n + 10] & 7);
+            let want = &today[at.clone()];
+            for (mode, got) in [(1, &by_kind), (2, &shared)] {
+                assert_eq!(want, &got[at.clone()], "mode {mode}, batch {batch}, lane {n}, type {ty}: ray {:08x?}, node {:08x?}", &rays[16 * n..16 * n + 10], &nodes[16 + 32 * n..44 + 32 * n]);
+            }
+            match ty {
+                0..=3 => triangles += usize::from(want[0] != f(f32::INFINITY)),
+                4 | 5 => boxes += want.iter().filter(|&&c| c != INVALID).count(),
+                _ => assert_eq!(want, [INVALID; 4]),
+            }
+            across += usize::from(n == LANES - 1 && want[0] != INVALID);
+        }
+    }
+    assert!(boxes > 5_000 && triangles > 1_000 && across > 16, "{boxes} boxes, {triangles} triangles, {across} across a page");
+}

@@ -6,8 +6,8 @@ use baremetal_backend::resources::PresentBackend;
 use baremetal_metal::metal::Metal;
 
 use super::super::host::DescriptorBackend;
-use super::super::title::Wait;
-use super::{NativeList, Title};
+use super::bake::named_offlock::Prepared;
+use super::Title;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
@@ -16,15 +16,19 @@ pub(in crate::native) enum Mode {
     Verify,
 }
 
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        match baremetal_core::switches::NAMES_ONCE_A_FRAME.value().as_str() {
+impl Mode {
+    pub(super) fn of(value: &str) -> Self {
+        match value {
             "1" => Mode::On,
             "verify" => Mode::Verify,
             _ => Mode::Off,
         }
-    })
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| Mode::of(&baremetal_core::switches::NAMES_ONCE_A_FRAME.value()))
 }
 
 #[derive(Default)]
@@ -34,6 +38,7 @@ pub(super) struct FrameNames {
     pub(super) keys: HashSet<usize>,
     // SUBMIT_ORDER permits only one cached submission between sync and queue handoff.
     pub(super) in_flight: bool,
+    pub(super) under_way: super::under_way::UnderWay,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
@@ -95,6 +100,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.let_named_go(named);
         }
         self.budget.frame_names.in_flight = false;
+        self.names_under_way(self.host.backend.work_mark());
+        self.forget_done(|t, mark| t.host.backend.work_done(mark));
     }
 
     #[cfg(test)]
@@ -114,16 +121,34 @@ impl Title<Metal> {
     pub(in crate::native) fn keep_submission_names(
         &mut self,
         lists: &super::super::glue::Lists,
-        _build: impl FnOnce(&Self) -> Vec<(NativeList<Metal>, Vec<Wait>)>,
+        prepared: Option<Prepared>,
     ) -> HashSet<usize> {
+        let prepared = prepared.filter(|p| p.current(self) && p.slots_unchanged());
         let mode = mode();
         let named = {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
+            // `BAREMETAL_COVERED_NAMED` and `BAREMETAL_COVERED_UNDER_WAY`: every submission's names,
+            // also those a frame's first one stands in for below.
+            let bring_back = super::covered::named_on();
+            let under_way = self.budget.frame_names.under_way.mode != Mode::Off;
+            let own = (bring_back || under_way).then(|| {
+                let names = super::super::list_local::scan_names_for_lists(self, lists);
+                if under_way {
+                    self.note_names(lists, names.clone());
+                }
+                let covered: HashSet<usize> = names.iter().copied().filter(|&k| bring_back && self.host.is_covered(k)).collect();
+                if !covered.is_empty() {
+                    self.bring_back_named(super::super::list_local::namers(self, lists, &covered));
+                }
+                names
+            });
+            let scan_names = |t: &Self| own.clone().unwrap_or_else(|| prepared.as_ref().map_or_else(
+                || super::super::list_local::scan_names_for_lists(t, lists), |p| p.names(t, lists)));
             if mode == Mode::Off {
                 if self.names_wanted() {
-                    let keys = super::super::list_local::scan_names_for_lists(self, lists);
+                    let keys = scan_names(self);
                     self.realize_names(&keys);
                     self.pin_names(&keys);
                     keys
@@ -132,11 +157,11 @@ impl Title<Metal> {
                 }
             } else {
                 self.names_for_frame(crate::frame::current(), mode, |t| {
-                    super::super::list_local::scan_names_for_lists(t, lists)
+                    scan_names(t)
                 })
             }
         };
-        super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
+        super::super::list_local::keep_heap_draw_sources_for_lists(self, lists, prepared);
         named
     }
 }

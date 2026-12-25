@@ -1,6 +1,7 @@
 //! Synthetic compute boundaries from the buffer-hazard tracker (#681).
 
 use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode};
+use super::own_barriers;
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapRange};
 use crate::frame_time::{self, Metric};
 use crate::gfx::Heap;
@@ -330,10 +331,12 @@ impl<'a> HeapTexLookup<'a> {
         }
     }
 
+    /// For an entry with the words of a texture. One without an owner is light (`baremetal-gpu`'s `light_views.rs`): never
+    /// over a buffer.
     #[inline]
     fn is_non_buffer_texture(&self, index: usize) -> bool {
         match self {
-            Self::Dense(dense) => dense.get(index).is_some_and(|(_, alloc, _)| alloc.is_texture),
+            Self::Dense(dense) => dense.get(index).is_none_or(|(_, alloc, _)| alloc.is_texture),
             Self::Refs(refs) => {
                 use objc2_foundation::NSObjectProtocol;
                 refs.get(&index)
@@ -372,7 +375,7 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     if !d.heap_access.ranges_complete || (d.heap_access.all_stages != 0 && d.heap_access.unbounded_buffers) {
         return true;
     }
-    if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) {
+    if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views) {
         let mut lookup = None;
         for &(index, writes) in roots {
             if index >= heap.count {
@@ -390,6 +393,35 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
 }
 
 impl RangeMemo {
+    /// What `d` shares with the accesses `next` so that one must wait for the other: the kinds
+    /// of access and the longest range, as (start, bytes). For the trace of the pairs.
+    fn shared(
+        &mut self,
+        d: &Dispatch<'_, Metal>,
+        use_title_va: bool,
+        next: &[Access],
+    ) -> Option<(&'static str, u64, u64)> {
+        let mut prior = Vec::new();
+        self.decode_dispatch(d, use_title_va, true, &mut IntervalSet::default(), &mut prior);
+        let (mut kinds, mut longest) = (0, (0, 0));
+        for (a, b) in prior.iter().flat_map(|a| next.iter().map(move |b| (*a, *b))) {
+            let flags = a.classify(b);
+            if flags != 0 {
+                kinds |= flags & (RAW | WAW | WAR);
+                let start = a.start.max(b.start);
+                longest = longest.max((a.end.min(b.end) - start, start));
+            }
+        }
+        let kinds = match kinds {
+            0 => return None,
+            WAW => "write after write",
+            RAW => "read after write",
+            WAR => "write after read",
+            _ => "reads and writes",
+        };
+        Some((kinds, longest.1, longest.0))
+    }
+
     fn decode_dispatch(
         &mut self,
         d: &Dispatch<'_, Metal>,
@@ -616,9 +648,9 @@ impl Wave {
         // W2-01's resolved 1-slot `RootPair` ranges) are already exact in `access.ranges`.
         let has_pool_pairs = access.ranges.iter().any(|r| r.pool_pairs);
         let roots = if has_pool_pairs {
-            d.root_heap_views.as_deref()?
+            d.root_heap_views?
         } else {
-            d.root_heap_views.as_deref().unwrap_or(&[])
+            d.root_heap_views.unwrap_or(&[])
         };
         let slots = access
             .ranges
@@ -702,12 +734,24 @@ impl Wave {
     }
 }
 
+#[derive(Default)]
 pub(super) struct PlannedPass<'d, 'r> {
     pub(super) active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
     /// Parallel to `active`: `true` when `active[i].1` is a synthetic buffer-only hazard barrier
     /// whose adjacent waves need no texture/typed-buffer cache flush, so `Mode::Narrow` can emit
     /// `MTLBarrierScope::Buffers` even when the pass also binds read-only textures.
     pub(super) buffer_only_synthetic: Vec<bool>,
+    /// The barriers behind the last dispatch that runs.
+    pub(super) trailing: BarrierBefore,
+}
+
+impl PlannedPass<'_, '_> {
+    /// Whether no buffer became an indirect argument since the last wave started.
+    pub(super) fn ends_final(&self) -> bool {
+        let last_wave = self.active.iter().rposition(|(_, before)| before.is_set());
+        let inside = self.active.iter().skip(last_wave.unwrap_or(0) + 1);
+        !inside.map(|(_, before)| before).chain([&self.trailing]).any(|b| b.makes_arguments())
+    }
 }
 
 pub(super) fn plan_pass<'d, 'r>(
@@ -717,18 +761,28 @@ pub(super) fn plan_pass<'d, 'r>(
     enabled: bool,
 ) -> PlannedPass<'d, 'r> {
     let mut scratch = metal.hazard_scratch.borrow_mut();
-    plan_with_mode_scratch(
+    // With the listed programs known, no dispatch's ranges are read: as without barriers of ours.
+    let after = metal.barrier_after.borrow();
+    let listed = buffer_barriers && own_barriers::listed_only();
+    let planned = plan_with_mode_scratch(
         metal,
         dispatches,
-        buffer_barriers,
+        buffer_barriers && !listed,
+        if listed { &after } else { &[] },
         enabled,
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
         |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
         &mut scratch,
-    )
+    );
+    if buffer_barriers {
+        let metric = if listed { Metric::ComputeHazardSkipped } else { Metric::ComputeHazardAnalyzed };
+        frame_time::count(metric, planned.active.len() as u64);
+    }
+    planned
 }
 
+/// The analysis, also in a run with `BAREMETAL_COMPUTE_BARRIER_AFTER`.
 #[cfg(test)]
 fn plan<'d, 'r>(
     metal: &Metal,
@@ -736,7 +790,7 @@ fn plan<'d, 'r>(
     buffer_barriers: bool,
     enabled: bool,
 ) -> Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)> {
-    plan_pass(metal, dispatches, buffer_barriers, enabled).active
+    plan_with_memo(metal, dispatches, buffer_barriers, enabled).0
 }
 
 #[cfg(test)]
@@ -751,6 +805,7 @@ fn plan_with_memo<'d, 'r>(
         metal,
         dispatches,
         buffer_barriers,
+        &[],
         enabled,
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
@@ -775,6 +830,7 @@ fn plan_with_mode<'d, 'r>(
         metal,
         dispatches,
         buffer_barriers,
+        &[],
         enabled,
         mode,
         unbounded_buffers,
@@ -789,6 +845,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     metal: &Metal,
     dispatches: &'d [Dispatch<'r, Metal>],
     buffer_barriers: bool,
+    barrier_after: &[usize],
     enabled: bool,
     mode: DependencyMode,
     mut unbounded_buffers: impl FnMut(&Dispatch<'r, Metal>) -> bool,
@@ -807,13 +864,16 @@ fn plan_with_mode_scratch<'d, 'r>(
         memo,
         synthetic,
     } = scratch;
-    let trace = enabled && buffer_barriers && frame_time::enabled();
+    // Classified only for the level that prints it, or for the trace of the pairs.
+    let trace = enabled && buffer_barriers && (frame_time::detailed() || own_barriers::tracing_pairs());
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
         Vec::with_capacity(dispatches.len());
     is_synthetic.reserve(dispatches.len());
     dispatch_needs_tex.reserve(dispatches.len());
     let mut carry = BarrierBefore::None;
     let mut previous_unknown = false;
+    let mut after_listed = false;
+    let mut wave_start = 0;
     // Use the zero-lookup raw-V# title-VA fast path only pass-wide when every active dispatch
     // accesses non-aliased raw guest slots, so title-VA and GPU-VA intervals are never mixed.
     let use_title_va = buffer_barriers
@@ -839,13 +899,13 @@ fn plan_with_mode_scratch<'d, 'r>(
     let same_pipe_free = *SAME_PIPE_FREE
         .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
     for d in dispatches {
-        carry = carry.max(d.barrier_before);
+        carry = carry.and(d.barrier_before);
         if d.indirect.is_none() && d.groups.contains(&0) {
             continue;
         }
         let recorded = std::mem::take(&mut carry);
         let mut unknown = false;
-        let mut barrier = recorded.is_set() || previous_unknown;
+        let mut barrier = recorded.is_set() || previous_unknown || after_listed;
         let mut range_needs_tex = false;
         let mut synthetic_conflict = false;
         if buffer_barriers {
@@ -891,6 +951,12 @@ fn plan_with_mode_scratch<'d, 'r>(
                 }
             }
             if barrier {
+                if !recorded.is_set() && own_barriers::tracing_pairs() {
+                    own_barriers::note_pair(metal, &active[wave_start..], d, |p| {
+                        memo.shared(p, use_title_va, next_raw)
+                    });
+                }
+                wave_start = active.len();
                 wave.clear();
                 if trace {
                     wave_raw.clear();
@@ -902,6 +968,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
         }
         previous_unknown = unknown;
+        after_listed = barrier_after.contains(&own_barriers::key(d.pipeline));
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
         is_synthetic.push(synthetic_conflict && before.is_set() && !recorded.is_set());
         dispatch_needs_tex.push(
@@ -942,7 +1009,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             if start > 0
-                && (is_synthetic[start] || active[start].1 == BarrierBefore::TitleBuffers)
+                && (is_synthetic[start] || active[start].1.buffers_only())
                 && !prev_wave_tex
                 && !wave_tex
             {
@@ -955,6 +1022,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     PlannedPass {
         active,
         buffer_only_synthetic,
+        trailing: carry,
     }
 }
 
@@ -988,7 +1056,7 @@ impl History {
 
     fn advance(&mut self, next: &Wave, before: BarrierBefore, synthetic: bool) {
         let cover = match before {
-            BarrierBefore::TitleBuffers | BarrierBefore::Title => COVERED_TITLE,
+            _ if before.is_title() => COVERED_TITLE,
             _ if synthetic => COVERED_SYNTHETIC,
             _ => 0,
         };
@@ -1044,7 +1112,7 @@ fn plan_waves<T: Copy>(
         if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(&next) {
             dropped += 1;
             if mode == DependencyMode::Elide {
-                active[start].1 = BarrierBefore::None;
+                active[start].1 = active[start].1.left_out();
             }
             prior
                 .intervals
@@ -1116,7 +1184,7 @@ mod tests {
 
     #[test]
     fn guest_heap_dispatch_without_guest_slots_joins_wave() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
         use objc2_foundation::NSString;
         use objc2_metal::{MTLDevice, MTLLibrary};
@@ -1139,8 +1207,8 @@ mod tests {
         let ranges = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
         let dispatch = || Dispatch {
             pipeline: &pipeline,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -1151,7 +1219,7 @@ mod tests {
                 buffer_only: true,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(Vec::new()),
+            root_heap_views: Some(&[]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -1232,7 +1300,7 @@ mod tests {
         );
         assert_eq!(
             check(DependencyMode::Elide, &baseline, &[1, 2, 4], &ranges),
-            (2, vec![None, None, Required, Title, None])
+            (2, vec![None, Required.left_out(), Required, Title, Required.left_out()])
         );
     }
 
@@ -1252,7 +1320,7 @@ mod tests {
                 &[1, 2],
                 &ranges
             ),
-            (1, vec![None, None, Required, None])
+            (1, vec![None, Required.left_out(), Required, None])
         );
     }
 
@@ -1388,7 +1456,7 @@ mod tests {
 
     #[test]
     fn fast_title_va_decoder_and_range_memo_match_gpu_resolution() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::guest_descriptor::{
             CONSTANT_DWORD3, GuestCompactEntry, buffer_dword3, buffer_words,
         };
@@ -1453,8 +1521,8 @@ mod tests {
         let r2 = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
         let mk = |pipe, ranges| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -1467,7 +1535,7 @@ mod tests {
                 va_aliases: false,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(Vec::new()),
+            root_heap_views: Some(&[]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -1526,7 +1594,7 @@ mod tests {
 
     #[test]
     fn unresolved_non_empty_guest_vsharp_sets_heap_unknown_and_keeps_raw_barrier() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
@@ -1558,8 +1626,8 @@ mod tests {
         let r1 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
         let mk = |pipe, ranges| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -1661,8 +1729,62 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_program_is_waited_for_and_no_other() {
+        use crate::backend::{HeapAccess, Heaps};
+        use BarrierBefore::{Arguments, Plain, TitleBuffers};
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (listed, other) = make_test_pipelines(&metal);
+        let dispatch = |pipeline, groups, barrier_before| Dispatch {
+            pipeline,
+            root: &[],
+            resources: &[],
+            heaps: Heaps { resource: Option::None, sampler: Option::None },
+            heap_access: HeapAccess::default(),
+            root_heap_views: Option::None,
+            groups: [groups, 1, 1],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+        let dispatches = [
+            (dispatch(&listed, 1, None), Some(None)),
+            // It runs nothing, so the next one still waits.
+            (dispatch(&other, 0, None), Option::None),
+            (dispatch(&other, 1, None), Some(Required)),
+            (dispatch(&other, 1, None), Some(None)),
+            // What the title or a list boundary asked for stays as it is.
+            (dispatch(&listed, 1, Title), Some(Title)),
+            (dispatch(&other, 1, TitleBuffers), Some(TitleBuffers)),
+            (dispatch(&other, 1, Required), Some(Required)),
+            (dispatch(&other, 1, None), Some(None)),
+            // That arguments are made there is told by the next one that runs.
+            (dispatch(&other, 0, Arguments), Option::None),
+            (dispatch(&other, 1, None), Some(Arguments)),
+            (dispatch(&other, 0, Arguments), Option::None),
+            (dispatch(&other, 1, Plain), Some(Title)),
+        ];
+        let (dispatches, expected): (Vec<_>, Vec<_>) = dispatches.into_iter().unzip();
+        let planned = plan_with_mode_scratch(
+            &metal,
+            &dispatches,
+            false,
+            &[own_barriers::key(&listed)],
+            true,
+            DependencyMode::Elide,
+            |_| unreachable!("the analysis runs"),
+            |_, _| unreachable!("the analysis runs"),
+            &mut PlanScratch::default(),
+        );
+        let barriers: Vec<_> = planned.active.iter().map(|&(_, before)| before).collect();
+        assert_eq!(barriers, expected.into_iter().flatten().collect::<Vec<_>>());
+    }
+
+    #[test]
     fn unbounded_textures_only_allows_elision_while_unbounded_buffers_forces_barrier() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -1688,8 +1810,8 @@ mod tests {
         }];
         let mk = |pipe, root_slot, all_stages| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -1703,7 +1825,7 @@ mod tests {
                 buffer_only: false,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(vec![(root_slot, true)]),
+            root_heap_views: Some(vec![(root_slot, true)].leak()),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -1723,7 +1845,7 @@ mod tests {
             &resolve,
         );
         assert_eq!(
-            planned_tex_only.active[1].1, None,
+            planned_tex_only.active[1].1, Required.left_out(),
             "unbounded texture-only bindless reads must not block buffer hazard elision"
         );
         // Unbounded buffer reads (`unbounded_buffers = true`): MUST keep barrier (`RAW_BINDLESS`).
@@ -1759,7 +1881,7 @@ mod tests {
 
     #[test]
     fn read_only_textures_with_exact_buffer_slots_do_not_bail_to_heap_unknown() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -1811,8 +1933,8 @@ mod tests {
         ];
         let mk = |pipe, ranges, roots| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -1834,8 +1956,8 @@ mod tests {
             barrier_before: None,
         };
         let dispatches = [
-            mk(&p1, &ro_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &ro_tex_and_pair, Some(vec![(5, true)])),
+            mk(&p1, &ro_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &ro_tex_and_pair, Some(&[(5, true)])),
         ];
         let mut wave = Wave::default();
         wave.add(&metal, &dispatches[0], false, false, &resolve);
@@ -1853,7 +1975,7 @@ mod tests {
             &resolve,
         );
         assert_eq!(
-            planned.active[1].1, None,
+            planned.active[1].1, Required.left_out(),
             "disjoint buffers alongside read-only MTLTexture SRV must elide synthetic barrier"
         );
 
@@ -1875,8 +1997,8 @@ mod tests {
             },
         ];
         let rw_dispatches = [
-            mk(&p1, &rw_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &ro_tex_and_pair, Some(vec![(5, true)])),
+            mk(&p1, &rw_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &ro_tex_and_pair, Some(&[(5, true)])),
         ];
         let mut rw_wave = Wave::default();
         rw_wave.add(&metal, &rw_dispatches[0], false, false, &resolve);
@@ -1914,8 +2036,8 @@ mod tests {
             },
         ];
         let buf_tex_dispatches = [
-            mk(&p1, &ro_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &buf_tex_and_pair, Some(vec![(5, true)])),
+            mk(&p1, &ro_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &buf_tex_and_pair, Some(&[(5, true)])),
         ];
         let mut bt_wave = Wave::default();
         bt_wave.add(&metal, &buf_tex_dispatches[1], false, false, &resolve);
@@ -1953,8 +2075,8 @@ mod tests {
             },
         ];
         let typed_disjoint = [
-            mk(&p1, &ro_tex_and_pair, Some(vec![(4, true)])),
-            mk(&p2, &typed_range, Some(vec![(5, false)])),
+            mk(&p1, &ro_tex_and_pair, Some(&[(4, true)])),
+            mk(&p2, &typed_range, Some(&[(5, false)])),
         ];
         let mut typed_wave = Wave::default();
         typed_wave.add(&metal, &typed_disjoint[1], false, false, &resolve);
@@ -1968,12 +2090,12 @@ mod tests {
             |_| false,
             &resolve,
         );
-        assert_eq!(planned_typed.active[1].1, None);
+        assert_eq!(planned_typed.active[1].1, Required.left_out());
     }
 
     #[test]
     fn exact_non_pool_pair_ranges_elide_without_root_heap_views() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -2007,8 +2129,8 @@ mod tests {
         }];
         let mk = |pipe, ranges| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -2058,7 +2180,7 @@ mod tests {
 
     #[test]
     fn buffer_only_synthetic_hazards_select_buffers_only_barrier_scope() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use crate::gfx::compute_barriers::Mode;
         use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
         use objc2_metal::MTLBarrierScope;
@@ -2099,8 +2221,8 @@ mod tests {
         ];
         let mk = |pipe, ranges, barrier_before| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps {
                 resource: Some(&heap),
                 sampler: Option::None,
@@ -2263,9 +2385,9 @@ mod tests {
             pool_pairs: false,
         }];
         let mut d0 = mk(&p1, &typed_pair_0, None);
-        d0.root_heap_views = Some(vec![(4, true)]);
+        d0.root_heap_views = Some(&[(4, true)]);
         let mut d1 = mk(&p2, &raw_pair_1, None);
-        d1.root_heap_views = Some(vec![(5, true)]);
+        d1.root_heap_views = Some(&[(5, true)]);
         let d2 = mk(&p1, &raw_read_5, None);
         let merged = [d0, d1, d2];
         let (planned_merged, _) = plan_with_mode(
@@ -2277,7 +2399,7 @@ mod tests {
             |_| false,
             &resolve,
         );
-        assert_eq!(planned_merged.active[1].1, None, "Wave 0 and Wave 1 joined");
+        assert_eq!(planned_merged.active[1].1, Required.left_out(), "Wave 0 and Wave 1 joined");
         assert_eq!(planned_merged.active[2].1, Required, "Wave 2 conflicts with Wave 1 on slot 5");
         assert!(
             !planned_merged.buffer_only_synthetic[2],
@@ -2287,7 +2409,7 @@ mod tests {
 
     #[test]
     fn read_only_host_resources_and_disjoint_root_cbv_allow_exact_hazard_elision() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -2313,8 +2435,8 @@ mod tests {
         let cbv_disjoint = [(metal.gpu_address(&pool, unsafe { pool.base.add(512) }), 256u64)];
         let d0 = Dispatch {
             pipeline: &p1,
-            root: RootArgs::default(),
-            resources: vec![&host_table],
+            root: &[],
+            resources: vec![&host_table].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2328,7 +2450,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(0, true)]),
+            root_heap_views: Some(&[(0, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2337,8 +2459,8 @@ mod tests {
         };
         let d1 = Dispatch {
             pipeline: &p2,
-            root: RootArgs::default(),
-            resources: vec![&host_table, &pool],
+            root: &[],
+            resources: vec![&host_table, &pool].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2352,7 +2474,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &cbv_disjoint,
             },
-            root_heap_views: Some(vec![(1, true)]),
+            root_heap_views: Some(&[(1, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2370,7 +2492,7 @@ mod tests {
             |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
         );
         assert_eq!(
-            planned.active[1].1, None,
+            planned.active[1].1, Required.left_out(),
             "read-only host tables and disjoint root CBV must not poison exact hazard elision"
         );
 
@@ -2378,8 +2500,8 @@ mod tests {
         let cbv_overlap = [(metal.gpu_address(&pool, pool.base), 256u64)];
         let d0_w = Dispatch {
             pipeline: &p1,
-            root: RootArgs::default(),
-            resources: vec![&host_table],
+            root: &[],
+            resources: vec![&host_table].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2393,7 +2515,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(0, true)]),
+            root_heap_views: Some(&[(0, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2402,8 +2524,8 @@ mod tests {
         };
         let d1_overlap = Dispatch {
             pipeline: &p2,
-            root: RootArgs::default(),
-            resources: vec![&host_table, &pool],
+            root: &[],
+            resources: vec![&host_table, &pool].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2417,7 +2539,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &cbv_overlap,
             },
-            root_heap_views: Some(vec![(1, true)]),
+            root_heap_views: Some(&[(1, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2442,8 +2564,8 @@ mod tests {
         // 3. `untracked_resources: true` conservatively sets WHOLE_BUFFER and keeps the barrier.
         let d0_u = Dispatch {
             pipeline: &p1,
-            root: RootArgs::default(),
-            resources: vec![&pool],
+            root: &[],
+            resources: vec![&pool].leak(),
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2457,7 +2579,7 @@ mod tests {
                 untracked_resources: true,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(0, true)]),
+            root_heap_views: Some(&[(0, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2466,8 +2588,8 @@ mod tests {
         };
         let d1_u = Dispatch {
             pipeline: &p2,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages: 0,
@@ -2481,7 +2603,7 @@ mod tests {
                 untracked_resources: false,
                 root_cbv_reads: &[],
             },
-            root_heap_views: Some(vec![(1, true)]),
+            root_heap_views: Some(&[(1, true)]),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2507,7 +2629,7 @@ mod tests {
 
     #[test]
     fn pure_waw_skips_synthetic_barrier_while_raw_war_and_title_buffers_narrow() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::backend::{HeapAccess, HeapRange, Heaps};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
@@ -2525,8 +2647,8 @@ mod tests {
 
         let mk = |pipe, ranges, all_stages, barrier_before| Dispatch {
             pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
+            root: &[],
+            resources: &[],
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
                 all_stages,
@@ -2538,7 +2660,7 @@ mod tests {
                 unbounded_buffers: false,
                 ..HeapAccess::default()
             },
-            root_heap_views: Some(vec![(0, ranges[0].writes)]),
+            root_heap_views: Some(vec![(0, ranges[0].writes)].leak()),
             groups: [1; 3],
             threads_per_group: [1; 3],
             indirect: Option::None,
@@ -2625,6 +2747,6 @@ mod tests {
         assert!(!lookup.is_non_buffer_texture(3), "buffer-backed texture must stay conservative");
         assert!(lookup.is_non_buffer_texture(4), "replayed standalone texture descriptor must match");
         assert!(!lookup.is_non_buffer_texture(5), "replayed buffer-backed texture descriptor must match");
-        assert!(!lookup.is_non_buffer_texture(6), "empty slot must return false");
+        assert!(lookup.is_non_buffer_texture(6), "a texture with no owner is a light entry's");
     }
 }

@@ -440,10 +440,11 @@ fn what_has_no_form_is_refused_clearly() {
         ),
         "{r:?}"
     );
-    // Console flow brings both halves to a ballot in the lanes below 10.
+    // Console flow brings both halves to a ballot in the lanes below 10. (With bit 131072 of
+    // `BAREMETAL_SHADER_OPT` a vote of the group does.)
     let l = lowered(DIV_BCNT, 64, true).unwrap();
-    assert!(l.console_flow && l.exchanges);
-    assert!(l.barriers >= 4);
+    assert!((l.console_flow || l.walked) && l.exchanges);
+    assert!(l.walked || l.barriers >= 4);
 }
 
 /// A wave64 lane mask joined with data at a uniform loop's header (the

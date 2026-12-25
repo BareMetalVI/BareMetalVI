@@ -5757,6 +5757,56 @@ fn lockstep_wins_only_with_fewer_barriers() {
     assert!(!super::lockstep_wins(Some(0), None));
 }
 
+/// `BAREMETAL_SHADER_OPT` bit 1073741824: threads below 100 of a group of four waves meet at a title
+/// barrier, make three passes of a counted loop and meet at a second one; waves 2 and 3 end before
+/// both. Every way but theirs passes both barriers, so with the bit lockstep's paired form takes the
+/// program, and its container says so. Where the waves that leave go on to the store, or to one of
+/// their own before the end, a way with work left misses the barriers: the program stays refused.
+#[test]
+fn barriers_on_every_way_take_the_paired_form_with_bit_1073741824() {
+    let paired = |skip: u32, bits: u32| {
+        let words = [
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7D88_00FF,
+            0x0000_0064, // v_cmp_gt_u32 vcc, 100, v0
+            0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0000 | skip, // s_cbranch_execz
+            0xD834_0000,
+            0x0000_0001, // ds_write_b32 v1, v0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xD760_0006,
+            0x0001_4700, // loop: v_readlane_b32 s6, v0, 35
+            0x4A00_0006, // v_add_nc_u32 v0, s6, v0
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8307, // s_cmp_lt_u32 s7, 3
+            0xBF85_FFFA, // s_cbranch_scc1 loop
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0200_0001, // store: ds_read_b32 v2, v1
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xDC70_8000,
+            0x0002_0201, // global_store_dword v1, v2, s[2:3]
+            0xBF81_0000, // end: s_endpgm
+            0xDC70_8000,
+            0x0002_0001, // global_store_dword v1, v0, s[2:3]
+            0xBF82_FFFC, // s_branch end
+        ];
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let shader = with_cs(&words, true, 256, true, |c, native, p, _, io, res, options| {
+            super::lockstep::retry(c, native, p, io, res, Options { paired_waves: true, ..options }, false)
+        });
+        super::lower::SHADER_OPT_BITS.set(None);
+        shader.ok().map(|s| Container::parse(&s.dxil).unwrap().part(FourCC::PRIV).is_some())
+    };
+    let (to_the_end, to_the_store, to_their_own_store) = (17, 12, 18);
+    assert_eq!(paired(to_the_end, 0), None);
+    assert_eq!(paired(to_the_end, 1073741824), Some(true));
+    assert_eq!(paired(to_the_store, 1073741824), None);
+    assert_eq!(paired(to_their_own_store, 1073741824), None);
+}
+
 /// The predicate behind bit 512 ([`super::lower::lockstep_first`]) and the count behind its choice
 /// ([`super::counting_barriers`]): a program the rule takes, with the bit, is the program of the
 /// two with fewer barriers, whichever that is.
@@ -7214,12 +7264,17 @@ fn a_mesh_waterfall_over_the_heap_the_root_signature_places_translates() {
 /// A wave64 mesh program (128 threads, two console waves) lowered with the vertex output of
 /// `v9` at param 0; user data 0-3 in `s8`-`s11`.
 fn lower_ms(code: &[u32], wave32_host: bool) -> Result<Lowered, ShaderError> {
+    lower_ms_with(code, vec![root_const(0, 4)], wave32_host)
+}
+
+/// [`lower_ms`] with other user data.
+pub(super) fn lower_ms_with(code: &[u32], layout: Vec<RootParam>, wave32_host: bool) -> Result<Lowered, ShaderError> {
     use crate::native::{MeshIo, VsOutput};
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 16,
-        layout: vec![root_const(0, 4)],
+        layout,
         used: vec![],
         io: StageIo::Ms(MeshIo {
             outputs: vec![VsOutput {

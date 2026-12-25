@@ -92,6 +92,16 @@ pub trait DescriptorBackend: GraphicsBackend {
         None
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
+
+    /// Whether `entry` shows a texture with memory of its own, not a buffer's.
+    fn is_whole_texture(&self, _entry: &Self::Descriptor) -> bool {
+        true
+    }
+
+    /// The texture `entry` shows a typed buffer view in: its buffer, where it starts there, its elements and their format.
+    fn typed_texture(&self, _entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+        None
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
 
@@ -161,6 +171,12 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
+    }
+    fn typed_texture(&self, entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+        entry.typed_texture()
+    }
+    fn is_whole_texture(&self, entry: &Self::Descriptor) -> bool {
+        entry.is_whole_texture()
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
@@ -274,7 +290,7 @@ impl<E> MirrorCacheMap<E> {
     const TAG_BYTES: [u8; 4] = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
 
     #[inline(always)]
-    fn direct_key(record: &[u8; 12]) -> Option<(usize, u32)> {
+    pub(super) fn direct_key(record: &[u8; 12]) -> Option<(usize, u32)> {
         if record[0..4] != Self::TAG_BYTES {
             return None;
         }
@@ -491,7 +507,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         {
             frame_time::count(Metric::QuickBufferCleanupCompared, 1);
-            if !Self::quick_buffer_metadata_empty(heap, index) {
+            if !self.quick_buffer_metadata_empty(heap, index) {
                 frame_time::count(Metric::QuickBufferCleanupMismatch, 1);
             }
         }
@@ -500,7 +516,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[cfg(any(target_os = "macos", test))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn quick_buffer_metadata_empty(heap: &NativeHeap<B>, index: usize) -> bool {
+    pub(super) fn quick_buffer_metadata_empty(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         !heap.spanned.borrow().contains_key(&index)
             && !heap.unmapped.borrow().contains_key(&index)
             && !heap.shows_own_at(index)
@@ -508,7 +524,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !heap.twin_srvs.borrow().contains_key(&index)
             && !heap.depth_srvs.borrow().contains_key(&index)
             && !heap.typed_pending.borrow().has_slot_metadata(index)
-            && heap.shown(index).is_none()
+            && self.shows_at(heap, index).is_none()
     }
 
     #[inline]
@@ -631,6 +647,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         memory: u64,
         epoch: u64,
         promote_typed: bool,
+        again: bool,
     ) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
@@ -645,6 +662,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cached_record(c, record);
+        let promote_typed = promote_typed || again && c.pending.0 && self.stays_typed(heap, index);
         let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
@@ -730,7 +748,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             has_aux: span.is_some() || twin_uav.is_some() || twin_srv.is_some() || depth_srv.is_some(),
             span,
             title: heap.title_views.borrow().get(&index).copied(),
-            image: heap.shown(index),
+            image: self.shows_at(heap, index),
             twin_uav,
             twin_srv,
             depth_srv,
@@ -794,7 +812,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn miss_counter(&self, reason: Miss, decoded: Option<&Decoded>, view: Option<&crate::descriptor::View>, nothing: Nothing) -> MissCounter {
         #[cfg(target_os = "macos")]
-        let kind = self.trace_mirrors.then(|| match decoded {
+        let kind = (self.trace_mirrors || nothing.no_resource()).then(|| match decoded {
             Some(Decoded::Buffer { addr: 0, .. }) => Metric::MissNull,
             Some(Decoded::Buffer { .. }) if matches!(view, Some(crate::descriptor::View::Constant(..))) => Metric::MissConstant,
             Some(Decoded::Buffer { .. }) if view.is_some_and(|v| typed_buffer(v, &self.resources.borrow()).is_some()) => Metric::MissTyped,
@@ -809,6 +827,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             reason: Cell::new(if reason == Miss::Cold && decoded.is_none() { Miss::Uncacheable } else { reason }),
             #[cfg(target_os = "macos")]
             kind,
+        }
+    }
+
+    /// Whether entry `index`, about to be written for the typed view that it has already, stays a texel buffer: if it is one,
+    /// for a command prepared before or still on the GPU. The command that now looks at it need not read it as typed.
+    pub(super) fn stays_typed(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.backend.argument_words(&heap.heap, index).is_some_and(|words| words[1] != 0) && self.typed_once.keeps_view(heap.start, index)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (heap, index);
+            false
         }
     }
 

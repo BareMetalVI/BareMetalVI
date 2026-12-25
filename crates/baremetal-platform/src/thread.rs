@@ -16,6 +16,12 @@ pub enum TitleQos {
     Frame,
     /// `all` / `1`: also promote every `CreateThread` worker.
     All,
+    /// `submit`: promote only the host's "baremetal submit" thread; title threads stay at the
+    /// default class (experiment, #50).
+    Submit,
+    /// `fixed`: the host's "baremetal submit" and "baremetal encode" threads at a fixed priority,
+    /// also without a window, where macOS gives the class of `submit` the default priority (#50).
+    Fixed,
 }
 
 impl TitleQos {
@@ -23,6 +29,8 @@ impl TitleQos {
         match value.map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("frame") => Self::Frame,
             Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => Self::All,
+            Some(v) if v.eq_ignore_ascii_case("submit") => Self::Submit,
+            Some(v) if v.eq_ignore_ascii_case("fixed") => Self::Fixed,
             _ => Self::Off,
         }
     }

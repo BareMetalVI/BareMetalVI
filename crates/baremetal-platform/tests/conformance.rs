@@ -288,6 +288,9 @@ fn title_qos_modes_parse_and_scope_promotion() {
     assert_eq!(TitleQos::from_env_value(Some("FRAME")), TitleQos::Frame);
     assert_eq!(TitleQos::from_env_value(Some("all")), TitleQos::All);
     assert_eq!(TitleQos::from_env_value(Some("1")), TitleQos::All);
+    assert_eq!(TitleQos::from_env_value(Some("submit")), TitleQos::Submit);
+    assert_eq!(TitleQos::from_env_value(Some(" SUBMIT ")), TitleQos::Submit);
+    assert_eq!(TitleQos::from_env_value(Some("fixed")), TitleQos::Fixed);
 
     #[cfg(target_os = "macos")]
     {
@@ -325,6 +328,65 @@ fn title_qos_modes_parse_and_scope_promotion() {
         .join();
         assert_eq!(worker_all, thread::QOS_CLASS_USER_INTERACTIVE);
     }
+}
+
+#[test]
+fn only_title_qos_submit_promotes_the_submit_thread() {
+    use thread::TitleQos;
+    for mode in [TitleQos::Off, TitleQos::Frame, TitleQos::All, TitleQos::Submit, TitleQos::Fixed] {
+        let promoted = std::thread::spawn(move || {
+            let promoted = thread::apply_submit_thread_qos_for(mode);
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                thread::current_qos_class() == thread::QOS_CLASS_USER_INTERACTIVE,
+                mode == TitleQos::Submit,
+                "{mode:?}"
+            );
+            promoted
+        })
+        .join()
+        .unwrap();
+        assert_eq!(promoted, cfg!(target_os = "macos") && mode == TitleQos::Submit, "{mode:?}");
+    }
+    // `submit` leaves the title's own threads at the default class.
+    #[cfg(target_os = "macos")]
+    for apply in [thread::apply_frame_thread_qos_for, thread::apply_worker_thread_qos_for] {
+        let class = thread::spawn("title-submit", 1 << 20, move || {
+            apply(TitleQos::Submit);
+            thread::current_qos_class()
+        })
+        .unwrap()
+        .join();
+        assert_ne!(class, thread::QOS_CLASS_USER_INTERACTIVE);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn title_qos_fixed_moves_a_thread_to_the_priority_the_kernel_reports_and_back() {
+    use thread::{TitleQos, keep_priority_for};
+    // GitHub's Mac gives 20 at most, as `taskpolicy -c utility` does here: the system holds such a
+    // process down, with all its threads.
+    let usual = thread::spawn("usual", 1 << 20, || thread::current_priority() as u32)
+        .unwrap()
+        .join();
+    if usual < 31 {
+        eprintln!("skipped: the system holds this process at priority {usual}");
+        return;
+    }
+    std::thread::spawn(|| {
+        for mode in [TitleQos::Off, TitleQos::Frame, TitleQos::All, TitleQos::Submit] {
+            assert_eq!(keep_priority_for(mode, true), None, "{mode:?}");
+        }
+        assert_eq!(keep_priority_for(TitleQos::Fixed, false), None, "nothing to take back");
+        let fixed = keep_priority_for(TitleQos::Fixed, true).unwrap();
+        assert!((42..=45).contains(&fixed), "45, or 42 at the highest niceness: {fixed}");
+        assert_eq!(keep_priority_for(TitleQos::Fixed, true), None, "once");
+        assert_eq!(keep_priority_for(TitleQos::Fixed, false), Some(31));
+        assert_eq!(keep_priority_for(TitleQos::Fixed, true), Some(fixed), "and again");
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]

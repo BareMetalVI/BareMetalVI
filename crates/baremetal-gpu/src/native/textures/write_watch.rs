@@ -157,7 +157,9 @@ static WRITES: Mutex<Writes> = Mutex::new(Writes {
 });
 
 /// Call after writing and before publishing completion to the title.
+#[track_caller]
 pub fn note_texture_write(at: usize, len: usize) {
+    super::life::cpu_wrote(at, len, std::panic::Location::caller());
     if mode() == Mode::Off || len == 0 {
         return;
     }
@@ -171,6 +173,7 @@ pub fn note_texture_write(at: usize, len: usize) {
 }
 
 /// Hot CRT path: title allocations outside the pool hull keep their legacy polling.
+#[track_caller]
 pub fn note_texture_copy(at: usize, len: usize) {
     if mode() != Mode::Off && super::super::pools().may_intersect_mapping(at, len) {
         note_texture_write(at, len);
@@ -300,6 +303,8 @@ pub(super) struct TextureState {
 
 impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     pub(super) fn collect_texture_writes(&mut self, dirty: &mut FastSet<usize>) {
+        self.log_lives();
+        self.log_exposure();
         let mode = mode();
         if mode == Mode::Off {
             return;

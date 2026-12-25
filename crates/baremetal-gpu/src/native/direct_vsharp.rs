@@ -67,14 +67,16 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
 
 impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     #[inline]
-    pub(super) fn new(heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+    pub(super) fn new(host: &NativeHost<B>, heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+        let stamps = host.direct_stamps.take();
+        debug_assert!(stamps.is_empty(), "a scan left its stamps behind");
         Self {
             slots_ptr,
             slot_count,
             pairs_ready: false,
             addresses: heap.addresses.borrow(),
             strides: heap.strides.borrow(),
-            stamps: Vec::new(),
+            stamps,
             release: Vec::new(),
             cleanup: Vec::new(),
             pending_clear: Vec::new(),
@@ -150,7 +152,8 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
-            return Some(GuestClaim::Cpu);
+            // The view of a texture keeps the check of the buffer that was there, which can have been a texel buffer.
+            return Some(guest_state.claim_non_guest(index, VIEW_TAG, PrepMode::On));
         }
         if prev_stamp.is_some_and(|s| {
             s.direct_pool == Some(tail) && s.record == record && host.stamp_current(s, memory, resources)
@@ -178,11 +181,21 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         Some(guest_state.claim_verified_slot_parts(index, head, tail, host.guest_mode))
     }
 
-    pub(super) fn finish(self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
+    pub(super) fn finish(mut self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
         drop((self.addresses, self.strides));
         if !self.stamps.is_empty() {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::MirrorDirect, self.stamps.len() as u64);
             let mut mirrored = heap.mirrored.borrow_mut();
-            for (index, stamp) in self.stamps { mirrored.insert(index, stamp); }
+            for (index, stamp) in self.stamps.drain(..) { mirrored.insert(index, stamp); }
+        }
+        // A heap filled at once while loading must not leave its list behind (80 bytes a stamp).
+        if self.stamps.capacity() <= 1 << 16
+            && super::super::ab::Switch::SmallCuts.enabled(host.small_cuts != PrepMode::Off)
+        {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::maximum(baremetal_metal::frame_time::Metric::StampsKept, self.stamps.capacity() as u64);
+            host.direct_stamps.replace(self.stamps);
         }
         if !self.pending_clear.is_empty() {
             let mut pending = heap.pending_mirror.borrow_mut();
@@ -214,6 +227,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Gives the entries of `slots` in [`NativeHeap::pure`] a stamp that matches no slot: called before the code that goes by
+    /// stamps looks at them.
+    #[inline]
+    pub(super) fn stamp_pure(heap: &NativeHeap<B>, slots: std::ops::Range<usize>) {
+        let mut pure = heap.pure.borrow_mut();
+        for word in slots.start / 64..slots.end.div_ceil(64).min(pure.len()) {
+            let mut bits = pure[word] & light_views::bits_in(&slots, word);
+            pure[word] &= !bits;
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn try_write_direct_vsharp(
@@ -235,9 +264,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]),
             u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]),
         ];
-        // Keep structured views that can be promoted on the GuestHeap path.
+        // Keep structured views that can be promoted on the GuestHeap path, and any view of an entry that an unfinished job
+        // would write over: the next job writes it after that one.
         #[cfg(target_os = "macos")]
-        if guest_descriptors::is_typed_candidate_v(&tail) {
+        if guest_descriptors::is_typed_candidate_v(&tail) || self.slots.on.get() && heap.handed.borrow().unfinished(index) {
             return None;
         }
         if v == NULL_VSHARP {
@@ -278,6 +308,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         end: u64,
         memory: u64,
     ) -> Option<u64> {
+        let (va_start, va_end, gpu_delta) = self.direct_pool_run(heap, addr, size, end)?;
+        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
+        Some(addr.wrapping_add(gpu_delta))
+    }
+
+    /// The title range around `[addr, end)` that one pool buffer holds, and what to add to its addresses for the GPU's.
+    pub(super) fn direct_pool_run(&self, heap: &NativeHeap<B>, addr: u64, size: u64, end: u64) -> Option<(u64, u64, u64)> {
         let m = self.memory.mapping_at(addr)?;
         if end > m.at.saturating_add(m.len) { return None; }
         let pool_at = m.offset.checked_add(addr - m.at)?;
@@ -302,9 +339,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let gpu_lo = self.backend.gpu_address(&buf, (m.base + lo_pool as usize) as *const u8);
         if gpu_lo == 0 { return None; }
-        let gpu_delta = gpu_lo.wrapping_sub(va_start);
-        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
-        Some(addr.wrapping_add(gpu_delta))
+        Some((va_start, va_end, gpu_lo.wrapping_sub(va_start)))
     }
 
     pub(super) fn finish_direct_overwrites(&self, heap: &NativeHeap<B>, release: &[usize], cleanup: &[usize]) {
@@ -397,17 +432,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::mirror_tests::{RecordedBuffer, Recording};
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
     use baremetal_backend::guest_descriptor::{
-        CONSTANT_DWORD3, GuestCompactJob, VIEW_TAG, buffer_dword3, checked_words,
+        CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, VIEW_TAG, buffer_dword3, checked_words,
     };
     use baremetal_backend::resources::{Format, ResourceBackend, SamplerDesc, TextureDesc, ViewDesc};
 
-    struct DirectHeap {
+    pub(in super::super) struct DirectHeap {
         slots: Box<[[u64; 3]]>,
         entries: RefCell<HashMap<usize, (usize, u32)>>,
         released: RefCell<Vec<usize>>,
@@ -425,11 +460,102 @@ mod tests {
         }
     }
 
+    /// The texture a typed view shows: where it starts for the GPU, its elements and their format.
+    #[derive(Debug, PartialEq)]
+    pub(in super::super) struct Texel {
+        pub(in super::super) start: u64,
+        pub(in super::super) width: u64,
+        pub(in super::super) format: Format,
+        pub(in super::super) writable: bool,
+    }
+
+    /// The textures of typed views, as with Metal: neighbours can share one, and it lives as long as something holds it: the
+    /// back end itself, a captured descriptor, or a heap entry and the work before that went.
     #[derive(Default)]
-    struct DirectRecording {
+    pub(in super::super) struct Texels {
+        /// The views that start in the same so many elements share one (0: each has its own).
+        window: u64,
+        /// Those the back end made or used last, `limit` at most, with their entry word.
+        kept: Vec<(u64, Rc<Texel>)>,
+        limit: usize,
+        shown: HashMap<usize, Rc<Texel>>,
+        retired: Vec<(u64, Rc<Texel>)>,
+        /// Every one made, in order: the first has the entry word 1.
+        pub(in super::super) made: Vec<std::rc::Weak<Texel>>,
+    }
+
+    impl Texels {
+        pub(in super::super) fn new(limit: usize, window: u64) -> Self { Self { limit, window, ..Self::default() } }
+
+        /// The texture for a typed view, with its entry word.
+        fn texture(&mut self, texel: Texel) -> (u64, Rc<Texel>) {
+            let kept = match self.kept.iter().position(|kept| *kept.1 == texel) {
+                Some(at) => self.kept.remove(at),
+                None => {
+                    let texel = Rc::new(texel);
+                    self.made.push(Rc::downgrade(&texel));
+                    (self.made.len() as u64, texel)
+                }
+            };
+            self.kept.push(kept.clone());
+            if self.kept.len() > self.limit { self.kept.remove(0); }
+            kept
+        }
+    }
+
+    #[derive(Default)]
+    pub(in super::super) struct DirectRecording {
         inner: Recording,
         compact_calls: Cell<usize>,
         guest_calls: Cell<usize>,
+        /// `Some`: a GPU that takes its translation jobs. These have not run yet.
+        pub(in super::super) jobs: RefCell<Option<std::collections::VecDeque<Vec<GuestCompactEntry>>>>,
+        /// How many have.
+        pub(in super::super) ran: Cell<u64>,
+        /// Whether a job leaves alone what the CPU wrote since it was made, as with Metal.
+        pub(in super::super) recalls: Cell<bool>,
+        /// `None`: every typed view shows the texture 1.
+        pub(in super::super) texels: RefCell<Option<Texels>>,
+    }
+
+    impl DirectRecording {
+        fn recall(&self, index: usize) {
+            let mut jobs = self.jobs.borrow_mut();
+            for job in jobs.iter_mut().flatten().filter(|_| self.recalls.get()) { job.retain(|e| e.index as usize != index); }
+        }
+
+        /// Entry `index` holds `texel` from now on. The work before still reads what it held.
+        fn holds(&self, index: usize, texel: Option<Rc<Texel>>) {
+            let Some(texels) = &mut *self.texels.borrow_mut() else { return };
+            let old = match texel {
+                Some(texel) => texels.shown.insert(index, texel),
+                None => texels.shown.remove(&index),
+            };
+            texels.retired.retain(|r| !self.work_done(r.0));
+            texels.retired.extend(self.work_mark().map(|mark| mark + 1).zip(old));
+        }
+
+        /// The texture word of the entry of a typed view, which entry `index` holds from now on, and the view's first element in
+        /// that texture. None for a view that starts inside an element.
+        fn texel(&self, index: usize, gpu: u64, size: u64, format: Format, writable: bool) -> (u64, u64) {
+            let elem = format.block().1 as u64;
+            let window = self.texels.borrow().as_ref().map_or(256, |texels| texels.window);
+            let from = |align: u64| (gpu / align * align, (gpu % align + size) / elem);
+            let (mut start, used) = from(window.max(1) * elem);
+            // As if a buffer ended every 128 KiB.
+            let mut width = used.next_power_of_two().max(window).min((0x2_0000 - start % 0x2_0000) / elem);
+            if writable || window == 0 || width < used { (start, width) = from(16); }
+            let texel = Texel { start, width, format, writable };
+            let made = self.texels.borrow_mut().as_mut().map(|texels| (gpu % elem == 0).then(|| texels.texture(texel)));
+            match made {
+                None => (1, (gpu - start) / elem),
+                Some(None) => (0, 0),
+                Some(Some((number, texel))) => {
+                    self.holds(index, Some(texel));
+                    (number, (gpu - start) / elem)
+                }
+            }
+        }
     }
 
     impl ComputeBackend for DirectRecording {
@@ -474,6 +600,8 @@ mod tests {
         fn wait(&self, f: &Self::Fence, v: u64, timeout: u64) -> bool {
             self.inner.wait(f, v, timeout)
         }
+        fn work_mark(&self) -> Option<u64> { self.jobs.borrow().as_ref().map(|jobs| self.ran.get() + jobs.len() as u64) }
+        fn work_done(&self, mark: u64) -> bool { self.ran.get() >= mark }
     }
 
     impl ResourceBackend for DirectRecording {
@@ -486,6 +614,8 @@ mod tests {
             h.slots.as_ptr() as u64 + i as u64 * 24
         }
         fn write_buffer(&self, h: &Self::Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
+            self.recall(i);
+            self.holds(i, None);
             let gpu = self.gpu_address(b, p);
             h.entries.borrow_mut().insert(i, (gpu as usize, n));
             if i < h.slots.len() {
@@ -497,6 +627,8 @@ mod tests {
             Some([self.gpu_address(b, p), 0, u64::from(n)])
         }
         fn write_buffer_words(&self, h: &Self::Heap, i: usize, _: &RecordedBuffer, w: [u64; 3], n: u32) {
+            self.recall(i);
+            self.holds(i, None);
             h.entries.borrow_mut().insert(i, (w[0] as usize, n));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -510,13 +642,19 @@ mod tests {
             b: &RecordedBuffer,
             p: *const u8,
             n: u32,
-            _: Format,
-            _: bool,
+            format: Format,
+            writable: bool,
         ) -> bool {
             self.write_buffer(h, i, b, p, n);
+            let gpu = self.gpu_address(b, p);
+            let (texture, skip) = self.texel(i, gpu, u64::from(n), format, writable);
+            // SAFETY: as in `write_buffer`.
+            if i < h.slots.len() { unsafe { (h.slots.as_ptr() as *mut [u64; 3]).add(i).write([gpu, texture, u64::from(n) | skip << 32]) }; }
             true
         }
         fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, _: f32) {
+            self.recall(i);
+            self.holds(i, None);
             h.entries.borrow_mut().insert(i, (*t, 1));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -527,6 +665,8 @@ mod tests {
             h.entries.borrow_mut().insert(i, (0, 0));
         }
         fn clear_entry(&self, h: &Self::Heap, i: usize) {
+            self.recall(i);
+            self.holds(i, None);
             h.entries.borrow_mut().remove(&i);
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -571,7 +711,7 @@ mod tests {
     }
 
     impl DescriptorBackend for DirectRecording {
-        type Descriptor = [u64; 3];
+        type Descriptor = ([u64; 3], Option<Rc<Texel>>);
         type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
         fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
             crate::native::host::DirectHeapWriter::new(self, heap)
@@ -590,12 +730,17 @@ mod tests {
             if !job.entries.is_empty() {
                 self.compact_calls.set(self.compact_calls.get() + 1);
             }
+            if let Some(jobs) = &mut *self.jobs.borrow_mut() {
+                jobs.push_back(job.entries.to_vec());
+                return Some(Vec::new());
+            }
             Some(job.entries.iter().map(|e| e.index).collect())
         }
         fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
             let mut entries = heap.entries.borrow_mut();
             let mut released = heap.released.borrow_mut();
             for &i in indices {
+                self.holds(i, None);
                 entries.remove(&i);
                 released.push(i);
             }
@@ -604,26 +749,34 @@ mod tests {
             Some((heap.slots.as_ptr() as *mut [u64; 3], heap.slots.len()))
         }
         fn clear_guest_active(&self, heap: &Self::Heap, index: usize) {
+            self.recall(index);
             heap.cleared_guest_active.borrow_mut().push(index);
         }
         fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
             heap.slots.get(index).copied()
         }
-        fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> [u64; 3] {
-            heap.slots[index]
+        fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
+            (heap.slots[index], self.texels.borrow().as_ref().and_then(|t| t.shown.get(&index).cloned()))
         }
-        fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &[u64; 3]) {
+        fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
+            self.recall(index);
+            self.holds(index, entry.1.clone());
             // SAFETY: test owns heap exclusively during single-threaded unit tests.
-            unsafe { (heap.slots.as_ptr() as *mut [u64; 3]).add(index).write(*entry) };
+            unsafe { (heap.slots.as_ptr() as *mut [u64; 3]).add(index).write(entry.0) };
+        }
+        fn typed_texture(&self, entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+            // One that shows every view.
+            let Some(texel) = &entry.1 else { return (entry.0[1] == 1).then_some((0, 0, usize::MAX, 0)) };
+            Some((0, texel.start as usize, texel.width as usize, texel.format as usize))
         }
     }
 
-    fn write_guest_slot(dst: &mut [u32; 8], id: u32, generation: u32, v: [u32; 4]) {
+    pub(in super::super) fn write_guest_slot(dst: &mut [u32; 8], id: u32, generation: u32, v: [u32; 4]) {
         let [check, ..] = checked_words([id, generation], v);
         *dst = [VIEW_TAG, id, generation, check, v[0], v[1], v[2], v[3]];
     }
 
-    fn cbv_vsharp(addr: u64, size: u32) -> [u32; 4] {
+    pub(in super::super) fn cbv_vsharp(addr: u64, size: u32) -> [u32; 4] {
         [
             addr as u32,
             ((addr >> 32) as u32) & 0xffff,
@@ -632,7 +785,7 @@ mod tests {
         ]
     }
 
-    fn struct_vsharp(addr: u64, count: u32, stride: u32) -> [u32; 4] {
+    pub(in super::super) fn struct_vsharp(addr: u64, count: u32, stride: u32) -> [u32; 4] {
         [
             addr as u32,
             (((addr >> 32) as u32) & 0xffff) | ((stride & 0x3fff) << 16),
@@ -641,8 +794,8 @@ mod tests {
         ]
     }
 
-    fn setup_direct_host(
-        records: &mut [[u32; 8]; 16],
+    pub(in super::super) fn setup_direct_host(
+        records: &mut [[u32; 8]],
     ) -> (NativeHost<DirectRecording>, Rc<NativeHeap<DirectRecording>>) {
         let mut host = NativeHost::new(DirectRecording::default());
         host.guest_mode = PrepMode::On;
@@ -723,6 +876,35 @@ mod tests {
             [0x9999, 0, 1],
             "unchanged direct_pool stamp skips rewrite"
         );
+    }
+
+    /// `BAREMETAL_SMALL_CUTS`: scans that share one stamp list leave the same stamps and slots as scans with
+    /// a list each, and hand the list on empty.
+    #[test]
+    fn scans_sharing_a_stamp_list_leave_what_scans_with_their_own_do() {
+        let scans = |cuts: PrepMode| {
+            let mut records = [[0u32; 8]; 16];
+            let (mut host, heap) = setup_direct_host(&mut records);
+            host.small_cuts = cuts;
+            let mut left = Vec::new();
+            for (scan, slots) in [(0, 16), (1, 5), (2, 16), (3, 1)] {
+                for i in 0..slots {
+                    let at = 0x7000_0000 + (scan * 16 + i) * 256;
+                    write_guest_slot(&mut records[i as usize], u32::MAX, (scan * 16 + i) as u32, cbv_vsharp(at, 256));
+                }
+                let binding = Binding { table_entries: vec![(0, 16)], ..Binding::default() };
+                host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+                assert!(host.direct_stamps.borrow().is_empty());
+                assert_eq!(host.direct_stamps.borrow().capacity() > 0, cuts != PrepMode::Off);
+                let stamps: Vec<_> = (0..16).map(|i| heap.mirrored.borrow().get(&i).cloned()).collect();
+                assert!(stamps.iter().all(|s| s.as_ref().is_some_and(|s| s.direct_pool.is_some())));
+                // Not the null views behind the heap: their buffer lies elsewhere in each host.
+                left.push((stamps, heap.heap.slots[..16].to_vec()));
+                assert!(left.len() == 1 || left[left.len() - 2] != left[left.len() - 1], "scan {scan} read no slot again");
+            }
+            left
+        };
+        assert_eq!(scans(PrepMode::Off), scans(PrepMode::On));
     }
 
     #[test]
@@ -872,7 +1054,7 @@ mod tests {
         host.materialize_typed_buffers(&roots, Some(&binding), None);
         assert_eq!(host.typed_views.get(), 1);
         host.translate_guests();
-        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 128]);
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 1, 128]);
     }
 
     #[test]
@@ -1023,6 +1205,68 @@ mod tests {
         assert!(heap.mirrored.borrow().get(&4).is_some_and(|s| s.direct_pool.is_some()));
         assert!(heap.mirrored.borrow().get(&5).is_some_and(|s| s.direct_pool.is_some()));
         crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    /// `remirror_shown` takes the stamp of an image but not its note, so that a buffer the title has there by now is written
+    /// as over nothing: the release of the texture must leave it alone.
+    #[test]
+    fn a_released_texture_does_not_clear_a_buffer_in_its_old_slot() {
+        const KEY: usize = 0x51_0740_0000;
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        host.register_texture(KEY, &Rc::new(KEY));
+        for index in 0..4 {
+            let handle = heap.start + index * 32;
+            crate::descriptor::record(handle, crate::descriptor::View::Shader(KEY, None));
+            assert_eq!(host.mirror(handle), Ok(true));
+        }
+        let read = || host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&Binding { table_entries: vec![(0, 4)], ..Binding::default() }));
+        // One that the CPU writes, one that the GPU translates, and one that a view the host keeps follows.
+        write_guest_slot(&mut records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        write_guest_slot(&mut records[1], u32::MAX, 1, struct_vsharp(0x7000_1000, 8, 8));
+        write_guest_slot(&mut records[2], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        host.register_texture(KEY, &Rc::new(KEY + 1));
+        host.remirror_shown(KEY);
+        read();
+        crate::descriptor::record(heap.start + 2 * 32, crate::descriptor::View::Constant(0x7000_0800, 512));
+        read();
+        host.release_resource(KEY);
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 256]);
+        assert!(heap.guest.borrow().claims(1) && heap.heap.slots[1] != [0; 3]);
+        assert_eq!(heap.heap.slots[2], [0x3000_0800, 0, 512]);
+        assert_eq!(heap.heap.slots[3], [0; 3]);
+        assert_eq!(*heap.heap.released.borrow(), [0, 1], "neither keeps the texture");
+        crate::descriptor::forget(KEY);
+    }
+
+    /// The host's mark of a texel buffer goes with it: a slot that kept it would not get the same buffer again, nor lose the
+    /// texture when that is released.
+    #[test]
+    fn a_texture_over_a_texel_buffer_takes_its_mark() {
+        const KEY: usize = 0x51_0750_0000;
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        host.register_texture(KEY, &Rc::new(KEY));
+        let read = |typed_buffers| {
+            let roots = [Some(Root::Table(heap.clone(), 0))];
+            let binding = Binding { table_entries: vec![(0, 1)], typed_buffers, ..Binding::default() };
+            host.remirror_tables(&roots, Some(&binding));
+            host.materialize_typed_buffers(&roots, Some(&binding), None);
+            host.backend.argument_words(&heap.heap, 0).unwrap()
+        };
+        write_guest_slot(&mut records[0], u32::MAX, 1, struct_vsharp(0x7000_0400, 8, 16));
+        // It starts at element 64 of its texture.
+        let (slot, buffer) = (records[0], [0x3000_0400, 1, 64 << 32 | 128]);
+        for _ in 0..2 {
+            records[0] = slot;
+            assert_eq!(read(true), buffer);
+            crate::descriptor::record(heap.start, crate::descriptor::View::Shader(KEY, None));
+            assert_eq!(records[0][3], slot[3], "the old check stays");
+            assert_ne!(read(false), buffer);
+        }
+        host.release_resource(KEY);
+        assert_eq!(heap.heap.slots[0], [0; 3]);
+        crate::descriptor::forget(KEY);
     }
 
     #[test]
