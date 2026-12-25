@@ -3776,6 +3776,11 @@ fn clean_tables_retry_mapping_failures_pending_resources_and_span_refresh() {
     assert!(!h.mirror(start + 32).unwrap());
     h.remirror_tables(&roots, None);
     assert!(heap.pending_mirror.borrow().contains_key(&1));
+    // Counted only from the second look that finds the same view without its resource.
+    let again = h.unregistered_again.get();
+    h.register_texture(key + 1, &Rc::new(98));
+    h.remirror_tables(&roots, None);
+    assert_eq!((again, h.unregistered_again.get()), (0, 1));
     h.register_texture(key, &Rc::new(99));
     assert!(!table_clean_now(&h, &heap, 0, 16));
     h.remirror_tables(&roots, None);
