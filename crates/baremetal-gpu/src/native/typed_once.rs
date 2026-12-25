@@ -430,9 +430,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         found
     }
 
-    /// Counts the slots of [`Self::typed_plain`]: those a shader says it reads, which are faults, and those past the end of
-    /// their tables. A program of several stages counts as reading all of a table's span as typed, and the title may give
-    /// what is past the table to another list by now.
+    /// Counts the slots of [`Self::typed_plain`]: those a shader says it reads, which are faults, and the others. A program of
+    /// several stages counts as reading the whole span of every bound table as typed. The title may give what is past a
+    /// table's end to another list by now, and a table that no stage reads may be one that an earlier pipeline used.
     pub(in crate::native) fn count_typed_plain(
         &self,
         lists: &[&NativeList<B>],
@@ -457,7 +457,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for (&(_, index), reader) in
                     within.take_while(|(at, _)| **at < (heap.start, span.end))
                 {
-                    let says = named == 0 || index < first + named;
+                    let says = index < first + named;
                     let reads = binding.is_none() || typed.table(slot, *first).wants(index);
                     if reads && !reader.0 && (says || reader.1.is_empty()) {
                         let name = binding.map_or("?", |b| &b.name);
@@ -919,14 +919,20 @@ mod tests {
         }
     }
 
-    /// A program of several stages has no mask of what it reads as typed: that is all of its tables, also the slots past
-    /// their ends, which the title writes for another list meanwhile.
+    /// A program of several stages has no mask of what it reads as typed: that is all of every bound table, also the slots
+    /// past its end and a table that no stage reads, which the title writes for another list meanwhile.
     #[test]
-    fn a_slot_past_the_end_of_a_table_is_no_fault() {
+    fn a_slot_that_no_shader_says_it_reads_is_no_fault() {
         for mode in [Off, On, Verify] {
             let mut world = world(mode, 64, 256);
             let buffer = cbv_vsharp(0x7000_0400, 256);
-            for (index, v) in [(0, view(0)), (1, buffer), (5, buffer), (16, buffer)] {
+            for (index, v) in [
+                (0, view(0)),
+                (1, buffer),
+                (5, buffer),
+                (16, buffer),
+                (33, buffer),
+            ] {
                 write_guest_slot(&mut world.records[index], u32::MAX, 1, v);
             }
             let binding = Binding {
@@ -941,20 +947,21 @@ mod tests {
                 binding: Some(binding),
             }));
             list.set_compute_root_table(0, &world.heap, 0);
+            list.set_compute_root_table(1, &world.heap, 32);
             list.dispatch(1, 1, 1).unwrap();
             let counted = |world: &World| world.host.count_typed_plain(&[&list], true);
             world.host.execute(&(), &[&list], &[], &[]).unwrap();
             assert_eq!(counted(&world), (0, 0), "{mode:?}");
-            for index in [5, 16] {
+            for index in [5, 16, 33] {
                 write_guest_slot(&mut world.records[index], u32::MAX, 2, view(1));
             }
-            assert_eq!(counted(&world), (0, 1), "{mode:?}");
+            assert_eq!(counted(&world), (0, 2), "{mode:?}");
             let told = world.host.plain_slot((world.heap.start, 5));
             assert!(told.contains("written by the title since"), "{told}");
             write_guest_slot(&mut world.records[1], u32::MAX, 2, view(1));
             assert_eq!(
                 counted(&world),
-                (1, 1),
+                (1, 2),
                 "{mode:?}: a shader says it reads that one"
             );
         }
