@@ -818,6 +818,23 @@ fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
     assert!((2..=3).contains(&due), "{c}");
 }
 
+/// `BAREMETAL_ENCODE_THREAD`: a call its recorder does not answer ends the process.
+#[test]
+fn a_refit_made_on_the_encode_thread_hits_the_same() {
+    let (Some(a), Some(b)) = (Bench::refitting(), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    a.frame(ALLOW_UPDATE, sheet(&a, 0.0));
+    set_encode_thread(Some(true));
+    for t in 1..=6 {
+        let time = t as f32 * 0.05;
+        let met = a.frame(UPDATE, sheet(&a, time));
+        assert_same(&met, &b.frame(UPDATE, sheet(&b, time)), "on the thread");
+    }
+    set_encode_thread(None);
+    assert_eq!(a.refits().refits, 3, "{}", a.refits());
+}
+
 #[test]
 fn what_a_refit_cannot_follow_is_built_in_full() {
     use refit::Why;
