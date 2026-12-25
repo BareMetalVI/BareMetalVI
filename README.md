@@ -187,7 +187,52 @@ tools/macos/run-summary.sh
 
 It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
 
+### Try the new version
+
+`--hardware-rays` starts the title with ray tracing on the graphics chip and with everything we tested together with it. It is off by default.
+
+**Who can:** a Mac with an M3 or newer and at least 32 GB of memory. With 24 to 31 GB it starts with a warning: untested, please tell us. M1, M2 and Macs with less memory cannot use it. There the option stops with a message, and the plain start from step 2 works as before. So far it has run on one Mac only, an M5 Pro with 48 GB and macOS 27.
+
+First get what is on [the list above](#get-it-running). Then, from a fresh clone:
+
+```bash
+git clone https://github.com/BareMetalVI/BareMetalVI.git
+cd BareMetalVI
+tools/macos/native-setup.sh
+tools/macos/run-native.sh --hardware-rays "/path/to/your/title/folder"
+```
+
+In a checkout you already have:
+
+```bash
+git switch main && git pull
+tools/macos/native-setup.sh
+tools/macos/run-native.sh --hardware-rays "/path/to/your/title/folder"
+```
+
+The script remembers the folder: next time `tools/macos/run-native.sh --hardware-rays` is enough.
+
+**The first time is long:**
+
+1. The build takes a few minutes.
+2. The title's code is translated: about 40 minutes, once. If you have run the command from step 3 before, that work is there already and is used again.
+3. Shaders are made while you play. Until they are there, the picture stops for seconds at times: 23 waits, 12.9 s together, in one of our drives. It gets better with every start. To make them all beforehand, play until you see the world, quit, and run `tools/macos/run-native.sh --hardware-rays --prepare`; that took 53 minutes and about 5 GB on a busy M5 Pro, and you can stop it and go on later.
+
+**What to expect:** about 23 to 25 fps on an M5 Pro, measured without a window, at 1280x720 scaled up to 1080p. A smaller chip gives less. The problems we know are listed under [What we are working on now](#what-we-are-working-on-now).
+
+To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 tools/macos/run-native.sh --hardware-rays` runs without the rays.
+
+**Tell us how it went.** After you quit, run:
+
+```bash
+tools/macos/tester-report.sh
+```
+
+It copies the newest log, takes your user and computer name out, packs the copy into `~/baremetal-reports` and prints the text for the [Tester report](https://github.com/BareMetalVI/BareMetalVI/issues/new?template=tester-report.yml) form. It uploads nothing: you paste the text and attach the file. The log holds the option's settings and no files of the title. Please add the fps from the window's title bar, in the house and on the street, and what looked wrong.
+
 ### The launcher app
+
+The launcher gets a new `main` only when you press **Fetch and build** in **Settings → Builds**, and it cannot start `--hardware-rays` yet. For that use the command from [Try the new version](#try-the-new-version).
 
 **Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
 
