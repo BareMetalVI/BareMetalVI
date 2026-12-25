@@ -356,8 +356,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 continue;
             }
             // A command makes a texel buffer of such a view if a shader wants one, and an earlier one may still read it.
-            let texels = is_typed_candidate_v(&tail)
-                && (!self.light || typed & bit != 0 || stamps & bit != 0 && self.stamps.get(&index).is_some_and(|s| s.record == record));
+            let texels = is_typed_candidate_v(&tail) && (!self.light || typed & bit != 0 || self.texels(index, &tail));
             // Then the entry is left to the next job, as in [`NativeHost::try_write_direct_vsharp`]. A pure one has no job.
             let behind = pure & bit == 0 && !texels && self.handed.unfinished(index);
             if behind {
@@ -388,6 +387,15 @@ impl<B: DescriptorBackend> Scan<'_, B> {
             self.found.strided += 1;
         }
         self.pure[word] = pure;
+    }
+
+    /// Whether entry `index` is a texel buffer, as far as it shows that of the view `tail`. Its stamp can be gone since.
+    #[inline]
+    fn texels(&self, index: usize, tail: &[u8; 16]) -> bool {
+        let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
+        // SAFETY: as in [`Self::write`].
+        let [gpu, texture, size] = unsafe { self.entries.add(index).read() };
+        texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0xffff == 0
     }
 
     /// Writes entry `index` if its slot is a plain buffer view that one pool mapping holds.
@@ -1152,6 +1160,30 @@ mod tests {
             }
         }
         assert!(plain > 65_000 && light > 15_000 && skipped < 100_000, "of 600,000 slots {plain} were pure and {light} light, {skipped} were not compared");
+    }
+
+    #[test]
+    fn a_buffer_read_as_typed_stays_a_texel_buffer_for_later_tables() {
+        let mut world = World::new((On, true));
+        let register = |world: &World| {
+            world.host.register_texture(TEXTURES[0], &Rc::new(TEXTURES[0]));
+            world.host.remirror_shown(TEXTURES[0]);
+        };
+        register(&world);
+        world.record(0, &texture_view(TEXTURES[0], false));
+        world.submit(&[(0, 1, None)]);
+        world.host.release_resource(TEXTURES[0]);
+        write_guest_slot(&mut world.records[0], u32::MAX, 1, struct_vsharp(0x7000_0400, 32, 8));
+        world.submit(&[(0, 1, Some(1))]);
+        assert!(world.promoted(0));
+        // The new texture there takes the stamps of all slots that showed the old one.
+        register(&world);
+        assert!(world.heap.mirrored.borrow().get(&0).is_none());
+        world.submit(&[(0, 1, None)]);
+        assert!(world.promoted(0), "the GPU may still run the command that reads it as typed");
+        write_guest_slot(&mut world.records[0], u32::MAX, 2, struct_vsharp(0x7000_0480, 32, 8));
+        world.submit(&[(0, 1, None)]);
+        assert!(!world.promoted(0) && world.heap.is_pure(0), "a new view");
     }
 
     #[test]
