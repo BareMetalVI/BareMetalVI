@@ -715,7 +715,7 @@ impl Lower<'_> {
     /// lanes outside EXEC keeping it: accumulators, a swap, a lane write, a 16-bit result that
     /// keeps the other half, an SDWA or `op_sel` destination. Conservative: 16-bit and packed
     /// instructions all count.
-    fn reads_own_dst(inst: &crate::ir::Inst) -> bool {
+    pub(super) fn reads_own_dst(inst: &crate::ir::Inst) -> bool {
         use crate::gfx10::Fields;
         let Fields::Valu(f) = &inst.fields else { return true };
         let n = inst.name();
