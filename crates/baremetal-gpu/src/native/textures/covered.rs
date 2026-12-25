@@ -170,7 +170,8 @@ mod tests {
     /// if the title has the smaller levels only.
     #[test]
     fn a_view_covers_the_memory_of_the_levels_it_shows() {
-        for on in [false, true] {
+        // First as launched: suites run with the switch on, too.
+        for on in [switch::on(switch::COVERED_LEVELS), true] {
             let _levels = on.then(|| switch::force(switch::COVERED_LEVELS));
             let mut f = CoveredCopies::new();
             let chain = f.place_from(0, 64, 4, 1);
