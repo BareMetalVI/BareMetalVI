@@ -2828,10 +2828,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                                 continue;
                                             }
                                             if is_direct_guest(&rec) {
+                                                // SAFETY: `readable` covers the 32-byte slot.
+                                                let slot = unsafe { load_slot(handle, true) };
                                                 if let Some(read) = &mut read {
-                                                    read.unfinished += u64::from(guest_buffer_readable(&rec[4..12]));
+                                                    read.slot(e, &slot);
                                                 }
-                                                if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, e, Some(true)) {
+                                                if let Some((addr, size, is_cbv)) = direct_slot_buf(&slot) {
                                                     if is_cbv {
                                                         cached_push(e - at, CachedViewBuf::Constant(addr, size));
                                                     } else if (size as usize) <= SBUF_BYTES {
@@ -3723,7 +3725,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             scanned += 1;
             if let Some(old) = cache.get(&key).filter(|e| e.2.deps.first.is_some()).map(|e| e.2.clone()) {
-                ft::count(Metric::BakeHeldUnfinished, old.unfinished());
                 // Lists that share a scan are scanned again together and share that one.
                 let lists = held_first::sharing(waiting, &cache, &old);
                 let mut new = self.scan_together(&mut sub, &lists);

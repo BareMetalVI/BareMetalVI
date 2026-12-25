@@ -5812,11 +5812,13 @@ fn a_scan_beside_the_title_writing_the_same_views_is_not_kept() {
         assert!(holds && whole.len() == 2 * SLOTS);
         let tail = (at + 5 * 32 + 16) as *mut [u32; 4];
         // SAFETY: the second half of a slot in `memory`, which nothing else uses now.
-        let late = unsafe { tail.replace([0; 4]) };
-        let torn = notes();
+        let view = unsafe { tail.replace([1; 4]) };
+        let kept = notes();
+        let (reads, holds) = kept.notes(&t);
+        assert!(holds && reads.len() + 1 == whole.len(), "split {split}: other data stays there");
         // SAFETY: as above.
-        unsafe { tail.write(late) };
-        assert!(!torn.notes(&t).1, "split {split}: the late half does not show");
+        unsafe { tail.write(view) };
+        assert!(!kept.notes(&t).1, "split {split}: the view is back");
         let alone = Instant::now();
         notes();
         let alone = alone.elapsed();
