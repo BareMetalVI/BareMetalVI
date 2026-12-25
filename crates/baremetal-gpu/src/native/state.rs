@@ -592,6 +592,14 @@ impl Graphics {
             .then(|| (self.depth_write, compare(self.depth_func)))
     }
 
+    /// Whether its draws shade solid objects: six colour targets, and the depth it writes. The title
+    /// draws such an object's depth in a pass of its own first, so a shading draw that is left out
+    /// leaves a black object.
+    pub fn solid_shading(&self) -> bool {
+        self.depth_test().is_some_and(|(write, _)| write)
+            && self.color_formats().is_ok_and(|formats| formats.len() == 6)
+    }
+
     pub fn stencil(&self) -> Option<StencilState> {
         let face = |f: [u32; 4]| StencilFace {
             fail: stencil_op(f[0]),
@@ -994,6 +1002,24 @@ mod tests {
         v.extend(data.iter().flat_map(|w| w.to_le_bytes()));
         v.resize(v.len().next_multiple_of(8), 0);
         v
+    }
+
+    #[test]
+    fn solid_shading_is_six_targets_and_the_depth_it_writes() {
+        let state = |targets: u32, depth: [u32; 2]| {
+            let mut g = Graphics::default();
+            let mut formats = [28; 9];
+            formats[8] = targets;
+            for (kind, data) in [(15, &formats[..]), (11, &[&depth[..], &[7; 11]].concat())] {
+                // SAFETY: a whole subobject of `kind`, without pointers.
+                unsafe { g.read(kind, sub(kind, data).as_ptr()) };
+            }
+            g.solid_shading()
+        };
+        assert!(state(6, [1, 1]));
+        assert!(!state(5, [1, 1]), "another number of targets");
+        assert!(!state(6, [1, 0]), "a depth it only tests");
+        assert!(!state(6, [0, 1]), "no depth");
     }
 
     /// The text pipeline's image: straight alpha on target 0 (`e5010504`), the rest disabled.

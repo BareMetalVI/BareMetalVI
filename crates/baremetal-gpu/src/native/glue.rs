@@ -5578,12 +5578,7 @@ fn make_host_pipe(
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
-            // Use the source mesh identity for the once-per-shader output-limit warning,
-            // regardless of the stream's stage order or which pixel shader it pairs with.
-            (Some(g), Ok(linked)) => {
-                let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
-            }
+            (Some(g), Ok(linked)) => linked_pipe(t, &linked, g, &mesh.hash),
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
                 Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -5675,6 +5670,13 @@ fn make_host_pipe(
     }
 }
 
+/// The pipeline of a mesh program linked to its pixel program. `mesh`, the hash of its container, is
+/// the name for the once-per-shader output-limit warning, whichever pixel program it pairs with.
+pub(super) fn linked_pipe(t: &mut MetalTitle, linked: &crate::pipeline::Linked, g: &Graphics, mesh: &str) -> Pipe<Metal> {
+    let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
+    t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {mesh}"))
+}
+
 /// The shader path's counters: pipelines made and cached, refusals by reason.
 pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
     with_title(|t| t.shaders.clone())
@@ -5701,29 +5703,41 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
+    let prepared = in_rounds(shaders.iter().collect(), done, |t, open| t.prepare_compute_round(open));
+    with_title(|t| t.pair_second_forms(&shaders));
+    if super::shaders::second_bits() != 0 {
+        let programs = with_title(|t| t.host.second_forms.borrow().len());
+        tracing::info!(programs, bits = super::shaders::second_bits(), "compute programs in two forms (BAREMETAL_SHADER_OPT_B)");
+    }
+    prepared
+}
+
+/// The rounds of [`prepare_compute`]: `round` gets what is open and returns what still is, how many
+/// it made and how many failed.
+pub(super) fn in_rounds<T>(
+    items: Vec<T>,
+    done: &std::sync::atomic::AtomicUsize,
+    mut round: impl FnMut(&mut MetalTitle, Vec<T>) -> (Vec<T>, usize, usize),
+) -> PreparedCompute {
     // A queued Metal compile owns a copy of its DXIL (#8), so only so many are open. The next one
     // starts as one ends: waiting for the slowest of each 64 (up to 39 s) left most threads idle.
     const OPEN: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut made, mut failed) = (0, 0);
-    let mut waiting = shaders.iter();
+    let total = items.len();
+    let mut waiting = items.into_iter();
     let mut open = Vec::new();
     loop {
         open.extend(waiting.by_ref().take(OPEN - open.len()));
-        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut open))) else { break };
+        let Some((still, m, f)) = with_title(|t| round(t, std::mem::take(&mut open))) else { break };
         (open, made, failed) = (still, made + m, failed + f);
-        done.store(shaders.len() - waiting.len() - open.len(), Ordering::Relaxed);
+        done.store(total - waiting.len() - open.len(), Ordering::Relaxed);
         if !open.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         } else if waiting.len() == 0 {
             break;
         }
-    }
-    with_title(|t| t.pair_second_forms(&shaders));
-    if super::shaders::second_bits() != 0 {
-        let programs = with_title(|t| t.host.second_forms.borrow().len());
-        tracing::info!(programs, bits = super::shaders::second_bits(), "compute programs in two forms (BAREMETAL_SHADER_OPT_B)");
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();

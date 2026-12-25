@@ -73,19 +73,14 @@ impl FrameBudget {
     }
 }
 
-/// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
+/// The remaining wall time since the frame first asked for a graphics pipeline that it can do
+/// without for a moment. Those `needed` (screen passes, the shading of solid objects) are waited for.
 #[cfg(target_os = "macos")]
-pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
-    use std::sync::{Mutex, OnceLock};
-    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+pub(crate) fn graphics_compile_wait(needed: bool, ordinary: Duration) -> Duration {
     static FRAME: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
-    let limit = *LIMIT.get_or_init(|| {
-        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse::<u64>()
-            .ok().map(Duration::from_millis)
-    });
     let frame = crate::frame::current();
-    if let Some(limit) = limit
-        && graphics_budget_applies(screen, frame)
+    if let Some(limit) = baremetal_metal::metal::graphics_budget()
+        && graphics_budget_applies(needed, frame)
     {
         let left = FRAME.lock().unwrap_or_else(|e| e.into_inner()).left(frame, Instant::now(), limit);
         return ordinary.min(left);
@@ -94,8 +89,8 @@ pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duratio
 }
 
 #[cfg(target_os = "macos")]
-fn graphics_budget_applies(screen: bool, frame: u64) -> bool {
-    !screen && frame >= 300
+fn graphics_budget_applies(needed: bool, frame: u64) -> bool {
+    !needed && frame >= 300
 }
 
 /// Two queues: the shaders earlier runs bound first, then the others.

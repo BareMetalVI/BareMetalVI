@@ -15,7 +15,7 @@ use baremetal_metal::mem::{Alias, page_size};
 use baremetal_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
-mod addr_tests;
+pub(super) mod addr_tests;
 #[path = "barrier_fence_tests.rs"]
 mod barrier_fence_tests;
 #[path = "bvh_tests.rs"]
