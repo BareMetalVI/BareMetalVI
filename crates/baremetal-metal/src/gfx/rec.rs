@@ -33,7 +33,6 @@ type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 type ComputeEncoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 type BlitEncoder = ProtocolObject<dyn MTLBlitCommandEncoder>;
 type StructureEncoder = ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>;
-type Structure = ProtocolObject<dyn MTLAccelerationStructure>;
 type Buf = ProtocolObject<dyn MTLBuffer>;
 type Tex = ProtocolObject<dyn MTLTexture>;
 type Fence = ProtocolObject<dyn MTLFence>;
@@ -404,50 +403,6 @@ define_class!(
                 e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                     &buf, offset, group,
                 )
-            });
-        }
-    }
-
-    /// The acceleration structure encoder.
-    impl Recorder {
-        #[unsafe(method(buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:))]
-        fn build_structure(
-            &self,
-            structure: &Structure,
-            desc: &MTLAccelerationStructureDescriptor,
-            scratch: &Buf,
-            offset: usize,
-        ) {
-            let (structure, desc) = (structure.retain(), desc.retain());
-            let scratch = scratch.retain();
-            self.push(move |p| {
-                if let Encoder::Structures(e) = &p.on {
-                    e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
-                        &structure, &desc, &scratch, offset,
-                    )
-                }
-            });
-        }
-        #[unsafe(method(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:))]
-        fn refit_structure(
-            &self,
-            source: &Structure,
-            desc: &MTLAccelerationStructureDescriptor,
-            destination: Option<&Structure>,
-            scratch: Option<&Buf>,
-            offset: usize,
-        ) {
-            let (source, desc) = (source.retain(), desc.retain());
-            let destination = destination.map(Message::retain);
-            let scratch = scratch.map(Message::retain);
-            self.push(move |p| {
-                if let Encoder::Structures(e) = &p.on {
-                    unsafe {
-                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
-                            &source, &desc, destination.as_deref(), scratch.as_deref(), offset,
-                        )
-                    }
-                }
             });
         }
     }
@@ -902,6 +857,21 @@ fn noted(cb: &CommandBuffer, make: impl FnOnce(&RenderEncoder)) -> (Calls, Vec<u
         calls.take(),
         notes.as_ref().expect("asked for above").take(),
     )
+}
+
+/// Makes the `call`s of an encoder of structures: now, or when it is replayed.
+pub(super) fn structures(e: &StructureEncoder, call: impl FnOnce(&StructureEncoder) + 'static) {
+    let object: &objc2::runtime::AnyObject = e.as_ref();
+    if object.class() != Recorder::class() {
+        return call(e);
+    }
+    // SAFETY: `e` is a `Recorder`, by its class.
+    let this = unsafe { &*std::ptr::from_ref(e).cast::<Recorder>() };
+    this.push(move |p| {
+        if let Encoder::Structures(e) = &p.on {
+            call(e)
+        }
+    });
 }
 
 /// Whether `cb` is being recorded: what cannot be recorded takes another path.

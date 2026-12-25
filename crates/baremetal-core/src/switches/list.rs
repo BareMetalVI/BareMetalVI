@@ -231,11 +231,11 @@ super::switches! {
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
-        "A placed texture view covers only the memory of the levels it shows, not of the texture's whole mip chain";
+        "A placed texture view covers only the memory of the levels that it and the texture's view before it show";
     COVERED_NAMED: Bool = "off", Gpu, Experimental, Number,
         "Makes a covered texture copy again before a submission whose tables name it";
     COVERED_UNDER_WAY: Enum = "off", Gpu, Experimental, Value,
-        "1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under such work";
+        "1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under it";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,
