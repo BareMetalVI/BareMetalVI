@@ -1287,7 +1287,7 @@ mod tests {
         );
         assert_eq!(
             check(DependencyMode::Elide, &baseline, &[1, 2, 4], &ranges),
-            (2, vec![None, None, Required, Title, None])
+            (2, vec![None, Required.left_out(), Required, Title, Required.left_out()])
         );
     }
 
@@ -1307,7 +1307,7 @@ mod tests {
                 &[1, 2],
                 &ranges
             ),
-            (1, vec![None, None, Required, None])
+            (1, vec![None, Required.left_out(), Required, None])
         );
     }
 
@@ -1832,7 +1832,7 @@ mod tests {
             &resolve,
         );
         assert_eq!(
-            planned_tex_only.active[1].1, None,
+            planned_tex_only.active[1].1, Required.left_out(),
             "unbounded texture-only bindless reads must not block buffer hazard elision"
         );
         // Unbounded buffer reads (`unbounded_buffers = true`): MUST keep barrier (`RAW_BINDLESS`).
@@ -1962,7 +1962,7 @@ mod tests {
             &resolve,
         );
         assert_eq!(
-            planned.active[1].1, None,
+            planned.active[1].1, Required.left_out(),
             "disjoint buffers alongside read-only MTLTexture SRV must elide synthetic barrier"
         );
 
@@ -2077,7 +2077,7 @@ mod tests {
             |_| false,
             &resolve,
         );
-        assert_eq!(planned_typed.active[1].1, None);
+        assert_eq!(planned_typed.active[1].1, Required.left_out());
     }
 
     #[test]
@@ -2386,7 +2386,7 @@ mod tests {
             |_| false,
             &resolve,
         );
-        assert_eq!(planned_merged.active[1].1, None, "Wave 0 and Wave 1 joined");
+        assert_eq!(planned_merged.active[1].1, Required.left_out(), "Wave 0 and Wave 1 joined");
         assert_eq!(planned_merged.active[2].1, Required, "Wave 2 conflicts with Wave 1 on slot 5");
         assert!(
             !planned_merged.buffer_only_synthetic[2],
@@ -2479,7 +2479,7 @@ mod tests {
             |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
         );
         assert_eq!(
-            planned.active[1].1, None,
+            planned.active[1].1, Required.left_out(),
             "read-only host tables and disjoint root CBV must not poison exact hazard elision"
         );
 
