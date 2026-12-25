@@ -7946,7 +7946,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         self.keep_typed_views();
         #[cfg(target_os = "macos")]
-        if frame_time::enabled() { frame_time::count(Metric::TypedPlain, self.typed_plain()); }
+        if frame_time::enabled() { frame_time::count(Metric::TypedPlain, self.typed_plain(batch_check.traces())); }
         #[cfg(target_os = "macos")]
         self.name_typed_readers(lists);
         batch_check.report(self, lists, self.submissions.get());

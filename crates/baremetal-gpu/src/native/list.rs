@@ -122,6 +122,12 @@ impl PendingTyped {
             .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
     }
 
+    /// Which of the 64 entries from `64 * word` on are pending.
+    #[cfg(target_os = "macos")]
+    pub(super) fn word(&self, word: usize) -> u64 {
+        self.typed.get(word).copied().unwrap_or(0)
+    }
+
     pub fn count(&self) -> usize {
         self.typed_count
     }
@@ -366,7 +372,7 @@ pub struct TitleViews {
     moved: Vec<usize>,
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
-    small: std::collections::BTreeMap<u64, Vec<usize>>,
+    small: baremetal_core::fast_hash::HashMap<u64, Vec<usize>>,
     /// The other non-null entries grouped by their cached page-rounded `[lo, hi)` wrap range
     /// (typically a few dozen distinct ranges even when thousands of ring-heap slots copy them),
     /// so `near_overlapping` skips non-overlapping ranges in O(1) without touching their slots.
@@ -510,8 +516,6 @@ impl TitleViews {
         #[cfg(target_os = "macos")]
         frame_time::count(Metric::FollowFiled, moved.len() as u64);
         if !self.rebuild {
-            moved.sort_unstable();
-            moved.dedup();
             for &index in &moved {
                 if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
             }
@@ -593,7 +597,8 @@ impl TitleViews {
             // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
             let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
             let hi = (b as u64).saturating_add(Self::PAGE);
-            for (&mib, list) in self.small.range_mut(lo >> 20..=hi >> 20) {
+            let mibs = lo >> 20..=hi >> 20;
+            let mut look = |mib: u64, list: &mut Vec<usize>| {
                 let before = list.len();
                 list.retain(|&i| match entries.get(&i) {
                     Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
@@ -603,6 +608,11 @@ impl TitleViews {
                     _ => false,
                 });
                 dropped += before - list.len();
+            };
+            if mibs.end() - mibs.start() < self.small.len() as u64 {
+                mibs.for_each(|mib| if let Some(list) = self.small.get_mut(&mib) { look(mib, list) });
+            } else {
+                self.small.iter_mut().filter(|(mib, _)| mibs.contains(mib)).for_each(|(&mib, list)| look(mib, list));
             }
         }
         self.held -= dropped;
