@@ -315,9 +315,105 @@ struct Decode {
 
 struct Build {
     object: Rc<Object>,
-    descriptor: Retained<MTLAccelerationStructureDescriptor>,
+    of: Described,
     scratch_at: usize,
     refit: bool,
+}
+
+/// What a level is built of: Metal's descriptor, or what one is made of where it is encoded. That
+/// takes Metal longer than all the rest here, and the thread that submits has no time to spare.
+#[derive(Clone)]
+enum Described {
+    Now(Retained<MTLAccelerationStructureDescriptor>),
+    Later(Arc<Bottom>),
+}
+
+impl Described {
+    fn descriptor(&self) -> Retained<MTLAccelerationStructureDescriptor> {
+        match self {
+            Described::Now(d) => d.clone(),
+            Described::Later(bottom) => bottom.descriptor(),
+        }
+    }
+}
+
+struct Bottom {
+    parts: Vec<Part>,
+    /// The decoded inputs of the call's levels.
+    decoded: Option<RawBuffer>,
+    usage: MTLAccelerationStructureUsage,
+}
+
+/// A geometry of a bottom level.
+struct Part {
+    opaque: bool,
+    triangles: usize,
+    /// Its corners and where they start in their buffer, else in the decoded inputs.
+    vertices: Option<RawBuffer>,
+    vertices_at: usize,
+    format: MTLAttributeFormat,
+    stride: usize,
+    /// Where its indices start in the decoded inputs.
+    indices: Option<(usize, MTLIndexType)>,
+    /// 48 bytes, and where they start.
+    transform: Option<(RawBuffer, usize)>,
+}
+
+impl Part {
+    /// Triangles without a size, at the origin.
+    fn points(zeros: &RawBuffer, opaque: bool, triangles: usize) -> Part {
+        Part {
+            opaque,
+            triangles,
+            vertices: Some(zeros.clone()),
+            vertices_at: 0,
+            format: MTLAttributeFormat::Float3,
+            stride: 12,
+            indices: None,
+            transform: None,
+        }
+    }
+
+    fn descriptor(
+        &self,
+        decoded: Option<&ProtocolObject<dyn MTLBuffer>>,
+    ) -> Retained<MTLAccelerationStructureGeometryDescriptor> {
+        let d = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
+        d.setOpaque(self.opaque);
+        if let Some((at, kind)) = self.indices {
+            d.setIndexBuffer(decoded);
+            // SAFETY: a decode pass writes the triangles' indices there ([`Structures::geometry`]).
+            unsafe { d.setIndexBufferOffset(at) };
+            d.setIndexType(kind);
+        }
+        d.setVertexBuffer(self.vertices.as_deref().or(decoded));
+        // SAFETY: the last vertex ends inside the buffer: [`Structures::geometry`] has looked, or
+        // sized it for the pass that writes them.
+        unsafe { d.setVertexBufferOffset(self.vertices_at) };
+        d.setVertexFormat(self.format);
+        d.setVertexStride(self.stride);
+        d.setTriangleCount(self.triangles);
+        if let Some((buffer, at)) = &self.transform {
+            // SAFETY: 48 bytes written there.
+            unsafe {
+                d.setTransformationMatrixBuffer(Some(buffer));
+                d.setTransformationMatrixBufferOffset(*at);
+            }
+            d.setTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
+        }
+        d.into_super()
+    }
+}
+
+impl Bottom {
+    fn descriptor(&self) -> Retained<MTLAccelerationStructureDescriptor> {
+        let decoded = self.decoded.as_deref();
+        let parts: Vec<_> = self.parts.iter().map(|p| p.descriptor(decoded)).collect();
+        let d = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
+        d.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&parts)));
+        d.setUsage(self.usage);
+        d.into_super()
+    }
 }
 
 /// The GPU work of one call.
@@ -440,16 +536,6 @@ fn idle(stand_in: u64, at: [f32; 3]) -> Record {
     }
 }
 
-fn bottom_descriptor(
-    geometries: &[Retained<MTLAccelerationStructureGeometryDescriptor>],
-    usage: MTLAccelerationStructureUsage,
-) -> Retained<MTLAccelerationStructureDescriptor> {
-    let d = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
-    d.setGeometryDescriptors(Some(&NSArray::from_retained_slice(geometries)));
-    d.setUsage(usage);
-    d.into_super()
-}
-
 /// A top level of the records in `side` ([`records_at`]), at most `most` of them.
 fn top_descriptor(
     side: &RawBuffer,
@@ -542,12 +628,13 @@ impl Structures {
                 ))
             };
         let zeros = raw_buffer(dev, 64, MTLResourceOptions::StorageModeShared).map_err(device)?;
-        let triangle = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
-        triangle.setVertexBuffer(Some(&zeros));
-        triangle.setVertexStride(12);
-        triangle.setTriangleCount(1);
         let none = MTLAccelerationStructureUsage::None;
-        let bottom = bottom_descriptor(&[triangle.into_super()], none);
+        let bottom = Bottom {
+            parts: vec![Part::points(&zeros, true, 1)],
+            decoded: None,
+            usage: none,
+        };
+        let bottom = bottom.descriptor();
         let (stand_in, bottom_scratch) = object(&bottom)?;
         // The one record is the stand-in's, masked out; the count is 0.
         let side = raw_buffer(
@@ -704,10 +791,9 @@ impl Structures {
         stage: &mut Stage,
         dest: u64,
         top: bool,
-        descriptor: Retained<MTLAccelerationStructureDescriptor>,
+        (of, sizes): (Described, MTLAccelerationStructureSizes),
         refit: bool,
     ) -> Result<Rc<Object>, Refusal> {
-        let sizes = dev.accelerationStructureSizesWithDescriptor(&descriptor);
         let need = sizes.accelerationStructureSize as u64;
         if need == 0 {
             return Err(Refusal::Device);
@@ -776,7 +862,7 @@ impl Structures {
         let builds = prepared.stages.last_mut().expect("a stage was pushed");
         builds.push(Build {
             object: object.clone(),
-            descriptor,
+            of,
             scratch_at: stage.scratch,
             refit,
         });
@@ -786,8 +872,7 @@ impl Structures {
         Ok(object)
     }
 
-    /// The descriptor of geometry `g` and whether it has a triangle, with the passes that decode
-    /// its inputs to `out` onwards.
+    /// Geometry `g` for Metal, with the passes that decode its inputs to `out` onwards.
     fn geometry(
         &mut self,
         g: &Geometry,
@@ -796,9 +881,7 @@ impl Structures {
         transforms: Option<&RawBuffer>,
         transform_at: &mut usize,
         resolve: &mut Resolve<'_>,
-    ) -> Result<(Retained<MTLAccelerationStructureGeometryDescriptor>, bool), Refusal> {
-        let d = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
-        d.setOpaque(g.opaque);
+    ) -> Result<Part, Refusal> {
         let triangles = g.triangles() as usize;
         let transform = g.transform.as_ref();
         // One that shrinks every triangle to the same point costs the rays near it all of them.
@@ -806,10 +889,7 @@ impl Structures {
         if triangles == 0 || transform.is_some_and(unfit) {
             // It keeps its place, and so its index.
             self.counts.bad_transforms += u64::from(triangles != 0);
-            d.setVertexBuffer(Some(&self.zeros));
-            d.setVertexStride(12);
-            d.setTriangleCount(0);
-            return Ok((d.into_super(), false));
+            return Ok(Part::points(&self.zeros, g.opaque, 0));
         }
         let mut find = |at: u64, len: u64| -> Result<(RawBuffer, usize), Refusal> {
             let (b, ptr) = resolve(at, len).ok_or(Refusal::NotMapped)?;
@@ -879,15 +959,12 @@ impl Structures {
             }
             (Some(buffer), at, format, g.stride as usize)
         };
-        let mut kind = MTLIndexType::UInt16;
+        let mut indices = None;
         if g.index_format != 0 {
-            let (kernel, align) = match g.index_format {
-                53 => (Kernel::PackedIndices, 4),
-                57 => (Kernel::Indices16, 2),
-                _ => {
-                    kind = MTLIndexType::UInt32;
-                    (Kernel::Indices32, 4)
-                }
+            let (kernel, align, kind) = match g.index_format {
+                53 => (Kernel::PackedIndices, 4, MTLIndexType::UInt16),
+                57 => (Kernel::Indices16, 2, MTLIndexType::UInt16),
+                _ => (Kernel::Indices32, 4, MTLIndexType::UInt32),
             };
             let source = find(g.ib, g.index_len)?;
             let at = decode(
@@ -900,28 +977,24 @@ impl Structures {
                 g.vertices,
                 index_bytes,
             )?;
-            d.setIndexBuffer(prepared.decoded.as_deref());
-            // SAFETY: the pass writes `index_bytes` there, inside the buffer sized from them.
-            unsafe { d.setIndexBufferOffset(at) };
-            d.setIndexType(kind);
+            indices = Some((at, kind));
         }
-        d.setVertexBuffer(vertices.as_deref().or(prepared.decoded.as_deref()));
-        // SAFETY: the last vertex ends inside the buffer: checked above, or sized for the pass.
-        unsafe { d.setVertexBufferOffset(vertices_at) };
-        d.setVertexFormat(format);
-        d.setVertexStride(stride);
-        d.setTriangleCount(triangles);
-        if let (Some(t), Some(buffer)) = (transform, transforms) {
-            write(buffer, *transform_at, *t);
-            // SAFETY: the 48 bytes just written.
-            unsafe {
-                d.setTransformationMatrixBuffer(Some(buffer));
-                d.setTransformationMatrixBufferOffset(*transform_at);
-            }
-            d.setTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
+        let transform = transform.zip(transforms).map(|(t, buffer)| {
+            let at = *transform_at;
+            write(buffer, at, *t);
             *transform_at += size_of_val(t);
-        }
-        Ok((d.into_super(), true))
+            (buffer.clone(), at)
+        });
+        Ok(Part {
+            opaque: g.opaque,
+            triangles,
+            vertices,
+            vertices_at,
+            format,
+            stride,
+            indices,
+            transform,
+        })
     }
 
     /// The side buffer of a top level of `instances`, all but its header, and the bottom levels
@@ -1078,7 +1151,9 @@ impl Structures {
                     prepared.built.extend(built);
                 }
                 let descriptor = top_descriptor(&side, count, usage);
-                let object = self.build(dev, prepared, stage, job.dest, true, descriptor, refit)?;
+                let sizes = dev.accelerationStructureSizesWithDescriptor(&descriptor);
+                let of = (Described::Now(descriptor), sizes);
+                let object = self.build(dev, prepared, stage, job.dest, true, of, refit)?;
                 write_header(&side, &object, count);
                 return Ok(Rc::new(Built {
                     object,
@@ -1118,19 +1193,12 @@ impl Structures {
             None
         };
         self.leaving.extend(transforms.clone().map(Left::Side));
-        let (mut descriptors, mut any, mut transform_at) = (Vec::new(), false, 0);
-        for g in geometries {
-            let (d, some) = self.geometry(
-                g,
-                prepared,
-                out,
-                transforms.as_ref(),
-                &mut transform_at,
-                resolve,
-            )?;
-            descriptors.push(d);
-            any |= some;
-        }
+        let mut transform_at = 0;
+        let parts = geometries.iter().map(|g| {
+            let (transforms, at) = (transforms.as_ref(), &mut transform_at);
+            self.geometry(g, prepared, out, transforms, at, resolve)
+        });
+        let parts = parts.collect::<Result<Vec<_>, _>>()?;
         if refit {
             // A refit takes no corner out: a bad one goes to the mesh's origin until the full
             // build its report asks for.
@@ -1140,9 +1208,30 @@ impl Structures {
                 }
             }
         }
-        let object = if any {
-            let descriptor = bottom_descriptor(&descriptors, usage);
-            self.build(dev, prepared, stage, job.dest, false, descriptor, refit)?
+        let object = if parts.iter().any(|p| p.triangles > 0) {
+            let bottom = Bottom {
+                parts,
+                decoded: prepared.decoded.clone(),
+                usage,
+            };
+            let ask = |d: &_| dev.accelerationStructureSizesWithDescriptor(d);
+            let known = tree.as_ref().and_then(|(t, _)| t.sizes);
+            let of = match known.filter(|(asked, _)| *asked == usage) {
+                Some((_, sizes)) => {
+                    #[cfg(test)]
+                    assert_eq!(sizes, ask(&bottom.descriptor()), "the shape's");
+                    (Described::Later(Arc::new(bottom)), sizes)
+                }
+                None => {
+                    let descriptor = bottom.descriptor();
+                    let sizes = ask(&descriptor);
+                    (Described::Now(descriptor), sizes)
+                }
+            };
+            if let Some((tree, _)) = &mut tree {
+                tree.sizes = Some((usage, of.1));
+            }
+            self.build(dev, prepared, stage, job.dest, false, of, refit)?
         } else {
             self.stand_in.clone()
         };
@@ -1537,22 +1626,24 @@ impl Metal {
             );
             order.wait_structures(&e);
             for b in builds {
-                if b.refit {
-                    // SAFETY: an earlier build of the same shape, allowing refits, stands there; it
-                    // is refitted in place, and the scratch is sized for it.
-                    unsafe {
-                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
-                            &b.object.accel, &b.descriptor, None, Some(scratch), b.scratch_at,
-                        );
+                let (level, of) = (b.object.accel.clone(), b.of.clone());
+                let (scratch, at, refit) = (scratch.clone(), b.scratch_at, b.refit);
+                rec::structures(&e, move |e| {
+                    let d = of.descriptor();
+                    if refit {
+                        // SAFETY: an earlier build of the same shape, allowing refits, stands there;
+                        // it is refitted in place, and the scratch is sized for it.
+                        unsafe {
+                            e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                                &level, &d, None, Some(&scratch), at,
+                            )
+                        }
+                    } else {
+                        e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                            &level, &d, &scratch, at,
+                        )
                     }
-                    continue;
-                }
-                e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
-                    &b.object.accel,
-                    &b.descriptor,
-                    scratch,
-                    b.scratch_at,
-                );
+                });
             }
             order.update_structures(&e);
             order.barrier();
