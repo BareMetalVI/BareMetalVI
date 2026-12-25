@@ -7,6 +7,7 @@ use crate::native::memory::PoolTable;
 use crate::native::shaders::{self, ShaderStats};
 use crate::native::state::{self, Graphics};
 use crate::native::title::{Pipe, Title};
+use std::rc::Rc;
 use std::sync::Arc;
 use baremetal_metal::metal::Metal;
 use baremetal_shader::HwStage;
@@ -198,6 +199,30 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
     assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
     assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
+}
+
+/// `BAREMETAL_SHADER_OPT_B`: the second form of a program is found by the pipeline the title gets, and
+/// only code may tell the two forms apart.
+#[test]
+fn the_second_form_of_a_program_is_found_by_its_first() {
+    let first = host_shader(HwStage::Cs, read("tests/affine.dxil"));
+    let with = |dxil| HostShader { dxil: read(dxil), ..first.clone() };
+    let second = with("tests/fixtures/heap_rw.dxil");
+    assert!(shaders::binds_alike(&first, &second));
+    assert!(!shaders::binds_alike(&first, &HostShader { memory: true, ..second.clone() }), "another argument");
+    assert!(!shaders::binds_alike(&first, &with("tests/fixtures/tex_fill.dxil")), "another group size");
+
+    let Some(mut t) = title() else { return };
+    let made = ["compute a", "compute b", "compute b second"].map(str::to_owned);
+    let made: Vec<_> = made.into_iter().zip([with("tests/fixtures/tex_fill.dxil"), first, second]).collect();
+    let [other, first, second] = [0, 1, 2].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
+        Pipe::Compute(pso) => pso,
+        _ => panic!("{:?}", t.shaders),
+    });
+    t.pair_second_forms(&made);
+    let pairs = t.host.second_forms.borrow();
+    assert!(pairs.get(&(Rc::as_ptr(&first) as usize)).is_some_and(|pso| Rc::ptr_eq(pso, &second)));
+    assert!(!pairs.contains_key(&(Rc::as_ptr(&other) as usize)) && pairs.len() == 1);
 }
 
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing

@@ -33,10 +33,11 @@ pub(super) enum Switch {
     TitleQos,
     ValueEvents,
     SlotViews,
+    ShaderOptB,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 21] = [
+    const ALL: [(Self, switches::Switch); 22] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -58,6 +59,7 @@ impl Switch {
         (Self::TitleQos, switches::TITLE_QOS),
         (Self::ValueEvents, switches::VALUE_EVENTS),
         (Self::SlotViews, switches::SLOT_VIEWS),
+        (Self::ShaderOptB, switches::SHADER_OPT_B),
     ];
 
     /// The switch whose full name is `name`.
@@ -157,6 +159,8 @@ impl Schedule {
                 }
                 // 1 is the value of the launch.
                 Switch::ValueEvents => super::title::value_events_at_launch() != 0,
+                // The second forms are made before the title starts.
+                Switch::ShaderOptB => super::shaders::second_bits() != 0,
                 _ => true,
             };
             if !ready {
@@ -431,6 +435,7 @@ mod tests {
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
             "SHADER_OPT=1;60s",
+            "SHADER_OPT_B=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",

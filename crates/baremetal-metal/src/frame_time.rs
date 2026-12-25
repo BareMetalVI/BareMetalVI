@@ -235,6 +235,8 @@ metrics! {
     Cmds => ("cmds", Count),
     PrepDispatch => ("prep_dispatch", Ms),
     PrepDispatches => ("prep_dispatches", Count),
+    // Dispatches that ran a program's second form (`BAREMETAL_SHADER_OPT_B`).
+    SecondForm => ("second_form", Count),
     PrepDraw => ("prep_draw", Ms),
     PrepDraws => ("prep_draws", Count),
     PrepOtherCmd => ("prep_other", Ms),
@@ -560,7 +562,7 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
-                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked
+                    | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped

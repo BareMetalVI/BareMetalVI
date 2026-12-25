@@ -352,6 +352,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
+    /// The second form of a compute program (`BAREMETAL_SHADER_OPT_B`), by the address of its first;
+    /// the library keeps both.
+    pub(super) second_forms: RefCell<CacheMap<usize, Rc<ComputePso<B>>>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -1067,6 +1070,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pairs_limit = if pool_chunks.enabled() { addr::CHUNKED_PAIRS } else { addr::PAIRS };
         NativeHost {
             backend,
+            second_forms: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
@@ -7866,6 +7870,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let track_hazards = false;
         let va_aliases = self.memory.has_va_aliases();
         let guest_descriptors = self.guest_mode == PrepMode::On;
+        // `BAREMETAL_SHADER_OPT_B`: one form for the whole submission.
+        let second_forms = self.second_forms.borrow();
+        #[cfg(target_os = "macos")]
+        let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
+        #[cfg(not(target_os = "macos"))]
+        let second_on = false;
+        let mut in_second = 0;
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
         compute_spans.reserve(groups.len());
@@ -7911,8 +7922,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         r.extend(prep_bufs[prep.bufs.0..prep.bufs.1].iter().map(|b| &**b));
                         r
                     };
+                    // Both forms bind what the first does.
+                    let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
+                    in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {
-                        pipeline: &pso.pso,
+                        pipeline: &second.unwrap_or(pso).pso,
                         root,
                         resources,
                         heaps: match &prep.heap {
@@ -7948,6 +7962,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             compute_spans.push((start, dispatches.len()));
         }
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::SecondForm, in_second);
 
         #[cfg(target_os = "macos")]
         let ambient: Vec<(usize, AmbientPass<Rc<B::Texture>>)> =
