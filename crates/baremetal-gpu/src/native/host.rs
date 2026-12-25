@@ -314,6 +314,8 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "arena.rs"]
 mod arena;
+#[path = "held.rs"]
+mod held;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
 #[path = "note_written.rs"]
@@ -415,6 +417,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     submit_arena: RefCell<arena::SubmitArena<B>>,
+    held: RefCell<held::HeldSubmissions<B>>,
     /// What `prep` made of the submission's `Cmd::Structures`, for its passes.
     #[cfg(target_os = "macos")]
     structures: RefCell<std::collections::VecDeque<Option<Rc<dyn std::any::Any>>>>,
@@ -1133,6 +1136,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
             submit_arena: RefCell::default(),
+            held: RefCell::default(),
             #[cfg(target_os = "macos")]
             structures: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
@@ -1516,6 +1520,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// parameter, not unmapped memory).
     pub fn failed(&self) -> u64 {
         self.failed.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held.borrow().count()
     }
 
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
@@ -7508,6 +7517,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
+        self.execute_held(queue, lists, None, waits, signals)
+    }
+
+    /// With `owned`, which is `lists` again, the backend may read them after this too ([`held`]).
+    pub(super) fn execute_held(
+        &self,
+        queue: &B::Queue,
+        lists: &[&NativeList<B>],
+        owned: Option<&[Rc<NativeList<B>>]>,
+        waits: &[(&Rc<B::Fence>, u64)],
+        signals: &[(&B::Fence, u64)],
+    ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
@@ -7593,6 +7614,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             arena: Some(self.submit_arena.take()),
         };
         let arena = restore.arena.as_mut().expect("taken above");
+        self.held.borrow_mut().let_go(arena);
         let caps_before = arena.snapshot_caps();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
@@ -8358,14 +8380,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         gpu_waits.extend(waits.iter().map(|(f, v)| (&***f, *v)));
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
+        let work = PassSubmission {
+            waits: &gpu_waits,
+            passes: &passes,
+            signals,
+        };
+        let held = owned.map(|_| held::Held::default());
+        let reader = held.as_ref().map(|held| &held.reader);
+        // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
+        let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
+        let held = held.zip(owned).and_then(|(held, lists)| held.take(&mut passes, lists));
         // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
@@ -8448,6 +8472,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         pass_slabs.cmds.put_from(cmds);
         pass_slabs.dropped.put_from(dropped);
+        if let Some(held) = held {
+            self.held.borrow_mut().keep(held, &mut arena.prep);
+        }
         arena.clear();
         arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())

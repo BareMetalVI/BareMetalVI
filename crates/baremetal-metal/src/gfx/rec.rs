@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
+#[path = "encode_draws.rs"]
+pub(super) mod encode_draws;
+
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 type ComputeEncoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
@@ -157,6 +160,20 @@ impl Calls {
             }
         }
     }
+
+    /// Makes the calls, held back by [`noted`], on the encoder `player` has open.
+    fn play(mut self, player: &mut Player<'_>) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let on = std::mem::replace(&mut player.on, Encoder::None);
+        let mut own = Player {
+            cb: player.cb,
+            on,
+            bytes: &bytes,
+            refused: 0,
+        };
+        self.take_all(Some(&mut own));
+        player.on = own.on;
+    }
 }
 
 impl Drop for Calls {
@@ -169,6 +186,8 @@ struct Ivars {
     cb: Retained<CommandBuffer>,
     calls: RefCell<Calls>,
     mode: Mode,
+    /// Of the calls to a render encoder: which and with what, for [`noted`] only.
+    notes: Option<RefCell<Vec<u64>>>,
 }
 
 define_class!(
@@ -283,7 +302,9 @@ define_class!(
         }
         #[unsafe(method(commit))]
         fn commit(&self) {
-            let Ivars { cb, calls, mode } = self.ivars();
+            let Ivars {
+                cb, calls, mode, ..
+            } = self.ivars();
             cb.enqueue();
             hand_off(
                 Job {
@@ -524,12 +545,16 @@ define_class!(
         #[unsafe(method(waitForFence:beforeStages:))]
         fn render_wait_fence(&self, fence: &Fence, stages: MTLRenderStages) {
             let fence = fence.retain();
-            self.render(move |e, _| e.waitForFence_beforeStages(&fence, stages));
+            self.render([at(&*fence), stages.0 as u64], move |e, _| {
+                e.waitForFence_beforeStages(&fence, stages)
+            });
         }
         #[unsafe(method(updateFence:afterStages:))]
         fn render_update_fence(&self, fence: &Fence, stages: MTLRenderStages) {
             let fence = fence.retain();
-            self.render(move |e, _| e.updateFence_afterStages(&fence, stages));
+            self.render([at(&*fence), stages.0 as u64], move |e, _| {
+                e.updateFence_afterStages(&fence, stages)
+            });
         }
         #[unsafe(method(useResource:usage:stages:))]
         fn render_use(
@@ -539,109 +564,145 @@ define_class!(
             stages: MTLRenderStages,
         ) {
             let resource = resource.retain();
-            self.render(move |e, _| e.useResource_usage_stages(&resource, usage, stages));
+            self.render(
+                [at(&*resource), usage.0 as u64, stages.0 as u64],
+                move |e, _| e.useResource_usage_stages(&resource, usage, stages),
+            );
         }
         #[unsafe(method(setRenderPipelineState:))]
         fn render_pipeline(&self, state: &ProtocolObject<dyn MTLRenderPipelineState>) {
             let state = state.retain();
-            self.render(move |e, _| e.setRenderPipelineState(&state));
+            self.render([at(&*state)], move |e, _| e.setRenderPipelineState(&state));
         }
         #[unsafe(method(setDepthStencilState:))]
         fn depth_stencil(&self, state: Option<&ProtocolObject<dyn MTLDepthStencilState>>) {
             let state = state.map(Message::retain);
-            self.render(move |e, _| e.setDepthStencilState(state.as_deref()));
+            self.render([state.as_deref().map_or(0, at)], move |e, _| {
+                e.setDepthStencilState(state.as_deref())
+            });
         }
         #[unsafe(method(setStencilReferenceValue:))]
         fn stencil_reference(&self, value: u32) {
-            self.render(move |e, _| e.setStencilReferenceValue(value));
+            self.render([value.into()], move |e, _| {
+                e.setStencilReferenceValue(value)
+            });
         }
         #[unsafe(method(setBlendColorRed:green:blue:alpha:))]
         fn blend_color(&self, r: f32, g: f32, b: f32, a: f32) {
-            self.render(move |e, _| e.setBlendColorRed_green_blue_alpha(r, g, b, a));
+            self.render([r, g, b, a].map(|c| c.to_bits().into()), move |e, _| {
+                e.setBlendColorRed_green_blue_alpha(r, g, b, a)
+            });
         }
         #[unsafe(method(setDepthBias:slopeScale:clamp:))]
         fn depth_bias(&self, bias: f32, slope: f32, clamp: f32) {
-            self.render(move |e, _| e.setDepthBias_slopeScale_clamp(bias, slope, clamp));
+            self.render(
+                [bias, slope, clamp].map(|c| c.to_bits().into()),
+                move |e, _| e.setDepthBias_slopeScale_clamp(bias, slope, clamp),
+            );
         }
         #[unsafe(method(setDepthClipMode:))]
         fn depth_clip(&self, mode: MTLDepthClipMode) {
-            self.render(move |e, _| e.setDepthClipMode(mode));
+            self.render([mode.0 as u64], move |e, _| e.setDepthClipMode(mode));
         }
         #[unsafe(method(setCullMode:))]
         fn cull(&self, mode: MTLCullMode) {
-            self.render(move |e, _| e.setCullMode(mode));
+            self.render([mode.0 as u64], move |e, _| e.setCullMode(mode));
         }
         #[unsafe(method(setFrontFacingWinding:))]
         fn winding(&self, winding: MTLWinding) {
-            self.render(move |e, _| e.setFrontFacingWinding(winding));
+            self.render([winding.0 as u64], move |e, _| {
+                e.setFrontFacingWinding(winding)
+            });
         }
         #[unsafe(method(setTriangleFillMode:))]
         fn fill_mode(&self, mode: MTLTriangleFillMode) {
-            self.render(move |e, _| e.setTriangleFillMode(mode));
+            self.render([mode.0 as u64], move |e, _| e.setTriangleFillMode(mode));
         }
         #[unsafe(method(setViewport:))]
         fn viewport(&self, viewport: MTLViewport) {
-            self.render(move |e, _| e.setViewport(viewport));
+            let MTLViewport {
+                originX,
+                originY,
+                width,
+                height,
+                znear,
+                zfar,
+            } = viewport;
+            let note = [originX, originY, width, height, znear, zfar].map(f64::to_bits);
+            self.render(note, move |e, _| e.setViewport(viewport));
         }
         #[unsafe(method(setScissorRect:))]
         fn scissor(&self, rect: MTLScissorRect) {
-            self.render(move |e, _| e.setScissorRect(rect));
+            let note = [rect.x, rect.y, rect.width, rect.height].map(|v| v as u64);
+            self.render(note, move |e, _| e.setScissorRect(rect));
         }
         #[unsafe(method(setVertexBytes:length:atIndex:))]
         fn vertex_bytes(&self, bytes: NonNull<c_void>, len: usize, index: usize) {
             let at = self.bytes(bytes, len);
-            self.render(move |e, all| unsafe {
+            self.render([len as u64, index as u64], move |e, all| unsafe {
                 e.setVertexBytes_length_atIndex(pointer(all, at), len, index)
             });
         }
         #[unsafe(method(setFragmentBytes:length:atIndex:))]
         fn fragment_bytes(&self, bytes: NonNull<c_void>, len: usize, index: usize) {
             let at = self.bytes(bytes, len);
-            self.render(move |e, all| unsafe {
+            self.render([len as u64, index as u64], move |e, all| unsafe {
                 e.setFragmentBytes_length_atIndex(pointer(all, at), len, index)
             });
         }
         #[unsafe(method(setMeshBytes:length:atIndex:))]
         fn mesh_bytes(&self, bytes: NonNull<c_void>, len: usize, index: usize) {
             let at = self.bytes(bytes, len);
-            self.render(move |e, all| unsafe {
+            self.render([len as u64, index as u64], move |e, all| unsafe {
                 e.setMeshBytes_length_atIndex(pointer(all, at), len, index)
             });
         }
         #[unsafe(method(setObjectBytes:length:atIndex:))]
         fn object_bytes(&self, bytes: NonNull<c_void>, len: usize, index: usize) {
             let at = self.bytes(bytes, len);
-            self.render(move |e, all| unsafe {
+            self.render([len as u64, index as u64], move |e, all| unsafe {
                 e.setObjectBytes_length_atIndex(pointer(all, at), len, index)
             });
         }
         #[unsafe(method(setVertexBuffer:offset:atIndex:))]
         fn vertex_buffer(&self, buf: Option<&Buf>, offset: usize, index: usize) {
             let buf = buf.map(Message::retain);
-            self.render(move |e, _| unsafe {
-                e.setVertexBuffer_offset_atIndex(buf.as_deref(), offset, index)
-            });
+            self.render(
+                [buf.as_deref().map_or(0, at), offset as u64, index as u64],
+                move |e, _| unsafe {
+                    e.setVertexBuffer_offset_atIndex(buf.as_deref(), offset, index)
+                },
+            );
         }
         #[unsafe(method(setFragmentBuffer:offset:atIndex:))]
         fn fragment_buffer(&self, buf: Option<&Buf>, offset: usize, index: usize) {
             let buf = buf.map(Message::retain);
-            self.render(move |e, _| unsafe {
-                e.setFragmentBuffer_offset_atIndex(buf.as_deref(), offset, index)
-            });
+            self.render(
+                [buf.as_deref().map_or(0, at), offset as u64, index as u64],
+                move |e, _| unsafe {
+                    e.setFragmentBuffer_offset_atIndex(buf.as_deref(), offset, index)
+                },
+            );
         }
         #[unsafe(method(setMeshBuffer:offset:atIndex:))]
         fn mesh_buffer(&self, buf: Option<&Buf>, offset: usize, index: usize) {
             let buf = buf.map(Message::retain);
-            self.render(move |e, _| unsafe {
-                e.setMeshBuffer_offset_atIndex(buf.as_deref(), offset, index)
-            });
+            self.render(
+                [buf.as_deref().map_or(0, at), offset as u64, index as u64],
+                move |e, _| unsafe {
+                    e.setMeshBuffer_offset_atIndex(buf.as_deref(), offset, index)
+                },
+            );
         }
         #[unsafe(method(setObjectBuffer:offset:atIndex:))]
         fn object_buffer(&self, buf: Option<&Buf>, offset: usize, index: usize) {
             let buf = buf.map(Message::retain);
-            self.render(move |e, _| unsafe {
-                e.setObjectBuffer_offset_atIndex(buf.as_deref(), offset, index)
-            });
+            self.render(
+                [buf.as_deref().map_or(0, at), offset as u64, index as u64],
+                move |e, _| unsafe {
+                    e.setObjectBuffer_offset_atIndex(buf.as_deref(), offset, index)
+                },
+            );
         }
         #[unsafe(method(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:))]
         fn draw(
@@ -652,18 +713,30 @@ define_class!(
             instances: usize,
             base: usize,
         ) {
-            self.render(move |e, _| unsafe {
-                e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                    kind, first, count, instances, base,
-                )
-            });
+            self.render(
+                [
+                    kind.0 as u64,
+                    first as u64,
+                    count as u64,
+                    instances as u64,
+                    base as u64,
+                ],
+                move |e, _| unsafe {
+                    e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        kind, first, count, instances, base,
+                    )
+                },
+            );
         }
         #[unsafe(method(drawPrimitives:indirectBuffer:indirectBufferOffset:))]
         fn draw_indirect(&self, kind: MTLPrimitiveType, buf: &Buf, offset: usize) {
             let buf = buf.retain();
-            self.render(move |e, _| unsafe {
-                e.drawPrimitives_indirectBuffer_indirectBufferOffset(kind, &buf, offset)
-            });
+            self.render(
+                [kind.0 as u64, at(&*buf), offset as u64],
+                move |e, _| unsafe {
+                    e.drawPrimitives_indirectBuffer_indirectBufferOffset(kind, &buf, offset)
+                },
+            );
         }
         #[unsafe(method(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:))]
         fn draw_indexed(
@@ -678,7 +751,7 @@ define_class!(
             base_instance: usize,
         ) {
             let buf = buf.retain();
-            self.render(move |e, _| unsafe {
+            self.render([kind.0 as u64, count as u64, index.0 as u64, at(&*buf), offset as u64, instances as u64, base_vertex as u64, base_instance as u64], move |e, _| unsafe {
                 e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
                     kind, count, index, &buf, offset, instances, base_vertex, base_instance)
             });
@@ -694,29 +767,44 @@ define_class!(
             args_offset: usize,
         ) {
             let (buf, args) = (buf.retain(), args.retain());
-            self.render(move |e, _| unsafe {
+            self.render([kind.0 as u64, index.0 as u64, at(&*buf), offset as u64, at(&*args), args_offset as u64], move |e, _| unsafe {
                 e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
                     kind, index, &buf, offset, &args, args_offset)
             });
         }
         #[unsafe(method(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:))]
         fn draw_mesh(&self, groups: MTLSize, object: MTLSize, mesh: MTLSize) {
-            self.render(move |e, _| {
-                e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                    groups, object, mesh,
-                )
-            });
+            self.render(
+                size(groups)
+                    .into_iter()
+                    .chain(size(object))
+                    .chain(size(mesh)),
+                move |e, _| {
+                    e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        groups, object, mesh,
+                    )
+                },
+            );
         }
         #[unsafe(method(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:))]
         fn draw_mesh_indirect(&self, buf: &Buf, offset: usize, object: MTLSize, mesh: MTLSize) {
             let buf = buf.retain();
-            self.render(move |e, _| unsafe {
+            self.render([at(&*buf), offset as u64].into_iter().chain(size(object)).chain(size(mesh)), move |e, _| unsafe {
                 e.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                     &buf, offset, object, mesh)
             });
         }
     }
 );
+
+/// An object's address, for a note.
+fn at<T: ?Sized>(object: &T) -> u64 {
+    std::ptr::from_ref(object).cast::<u8>() as u64
+}
+
+fn size(s: MTLSize) -> [u64; 3] {
+    [s.width, s.height, s.depth].map(|v| v as u64)
+}
 
 /// The bytes a `set*Bytes` call passes, from `at` in the recording's.
 fn pointer(bytes: &[u8], at: usize) -> NonNull<c_void> {
@@ -728,7 +816,19 @@ impl Recorder {
         self.ivars().calls.borrow_mut().push(call);
     }
 
-    fn render(&self, call: impl FnOnce(&RenderEncoder, &[u8])) {
+    /// `with`: what the caller's selector was called with.
+    #[track_caller]
+    fn render(
+        &self,
+        with: impl IntoIterator<Item = u64>,
+        call: impl FnOnce(&RenderEncoder, &[u8]),
+    ) {
+        if let Some(notes) = &self.ivars().notes {
+            let mut notes = notes.borrow_mut();
+            // Its line here names the selector.
+            notes.push(std::panic::Location::caller().line().into());
+            notes.extend(with);
+        }
         self.push(move |p| {
             if let Encoder::Render(e) = &p.on {
                 call(e, p.bytes)
@@ -758,23 +858,50 @@ impl Recorder {
         let at = all.len();
         // SAFETY: the caller passes `len` readable bytes, as Metal's call takes them.
         all.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), len) });
+        if let Some(notes) = &self.ivars().notes {
+            let word = |c: &[u8]| {
+                c.iter()
+                    .rev()
+                    .fold(0, |word, &byte| word << 8 | u64::from(byte))
+            };
+            notes.borrow_mut().extend(all[at..].chunks(8).map(word));
+        }
         at
     }
 }
 
 /// `cb`, with its calls recorded from here on and made when it is committed.
 pub(super) fn record(cb: Retained<CommandBuffer>, mode: Mode) -> Retained<CommandBuffer> {
+    // SAFETY: a type only used to send the selectors above.
+    unsafe { Retained::cast_unchecked(recorder(cb, mode, None)) }
+}
+
+fn recorder(
+    cb: Retained<CommandBuffer>,
+    mode: Mode,
+    notes: Option<RefCell<Vec<u64>>>,
+) -> Retained<Recorder> {
     let this: Allocated<Recorder> = Recorder::alloc();
     let this = this.set_ivars(Ivars {
         cb,
         calls: RefCell::default(),
         mode,
+        notes,
     });
-    // SAFETY: NSObject's plain `init`; then a type only used to send the selectors above.
-    unsafe {
-        let this: Retained<Recorder> = msg_send![super(this), init];
-        Retained::cast_unchecked(this)
-    }
+    // SAFETY: NSObject's plain `init`.
+    unsafe { msg_send![super(this), init] }
+}
+
+/// The calls `make` makes on a render encoder, which are not made yet, and what each was made with.
+fn noted(cb: &CommandBuffer, make: impl FnOnce(&RenderEncoder)) -> (Calls, Vec<u64>) {
+    let this = recorder(cb.retain(), Mode::Off, Some(RefCell::default()));
+    // SAFETY: a type only used to send the selectors above.
+    make(unsafe { &*Retained::as_ptr(&this).cast::<RenderEncoder>() });
+    let Ivars { calls, notes, .. } = this.ivars();
+    (
+        calls.take(),
+        notes.as_ref().expect("asked for above").take(),
+    )
 }
 
 /// Whether `cb` is being recorded: what cannot be recorded takes another path.
@@ -783,12 +910,15 @@ pub(super) fn recorded(cb: &CommandBuffer) -> bool {
     object.class() == Recorder::class()
 }
 
+fn recorder_of(cb: &CommandBuffer) -> Option<&Recorder> {
+    // SAFETY: `recorded` says that `cb` is a `Recorder`.
+    recorded(cb).then(|| unsafe { &*std::ptr::from_ref(cb).cast::<Recorder>() })
+}
+
 /// Runs `lost` when `cb` is replayed, if Metal would not make one of its encoders so far.
 /// Nothing is done for a `cb` that is not recorded: its encoders were refused to the caller.
 pub(super) fn on_refusal(cb: &CommandBuffer, lost: impl FnOnce() + 'static) {
-    if recorded(cb) {
-        // SAFETY: `recorded` says that `cb` is a `Recorder`.
-        let this = unsafe { &*std::ptr::from_ref(cb).cast::<Recorder>() };
+    if let Some(this) = recorder_of(cb) {
         this.push(move |p| {
             if p.refused > 0 {
                 lost()
@@ -863,6 +993,20 @@ fn hand_off(job: Job, mode: Mode) {
     thread
         .send(job)
         .unwrap_or_else(|_| unreachable!("the encode thread never ends"));
+}
+
+/// Stops the encode thread at this point of its work until the sender is dropped, for tests.
+#[doc(hidden)]
+pub fn hold_encode_thread() -> mpsc::Sender<()> {
+    let queue = MTLCreateSystemDefaultDevice()
+        .unwrap()
+        .newCommandQueue()
+        .unwrap();
+    let (release, held) = mpsc::channel();
+    let cb = record(queue.commandBuffer().unwrap(), Mode::Thread);
+    recorder_of(&cb).unwrap().push(move |_| _ = held.recv());
+    cb.commit();
+    release
 }
 
 /// Waits until everything handed off is committed, at most `limit`; whether it is. The encoder

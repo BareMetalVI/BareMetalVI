@@ -486,6 +486,11 @@ metrics! {
     EncodeReplays => ("encode_replays", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDraws => ("encode_draws", Ms),
+    EncodeDrawsMoved => ("encode_draws_moved", Count),
+    EncodeDrawsBack => ("encode_draws_back", Ms),
+    EncodeDrawsChecked => ("encode_draws_checked", Count),
+    EncodeDrawsDiffers => ("encode_draws_differs", Count),
     EncRenderParallel => ("enc_render_parallel", Count),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),
@@ -617,6 +622,8 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
+                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
+                    | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
