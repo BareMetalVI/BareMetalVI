@@ -85,8 +85,8 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent |
 | `BAREMETAL_HANDLES_RWLOCK` | bool | on | unless 0 | kill switch | Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824) |
 | `BAREMETAL_INPUT_LATCH` | bool | off | value | experimental | Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off |
-| `BAREMETAL_KEYS` | list | unset | value | stable | Scripted input: &lt;seconds&gt;:&lt;key&gt;,... holds each key 0.2 s at that time after input starts |
-| `BAREMETAL_KEYS_FILE` | string | unset | value | stable | File path: each key name appended while the title runs is held 0.2 s (live input for headless runs) |
+| `BAREMETAL_KEYS` | list | unset | value | stable | Scripted input: &lt;seconds&gt;:&lt;key&gt;[:&lt;held&gt;],... holds each key that long (0.2 s) at that time after input starts |
+| `BAREMETAL_KEYS_FILE` | string | unset | value | stable | File path: each &lt;key&gt;[:&lt;held&gt;] line appended while the title runs is held that long, or 0.2 s (live input) |
 | `BAREMETAL_MOUSE` | string | unset | value | experimental | #611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off |
 | `BAREMETAL_MOUSE_LOOK` | bool | on | number | stable | #611: captured mouse drives the stand-in pad while the physical controller is idle |
 | `BAREMETAL_MOUSE_LOOK_SENSITIVITY` | float | 0.025 | value | stable | #611: positive stick deflection per mouse delta unit (needs `BAREMETAL_MOUSE_LOOK`) |
@@ -1057,8 +1057,11 @@ Off.
 - `2`: the frame line plus the GPU idle split below.
 - `3`: the frame line without anything timed or counted per draw, dispatch or descriptor, for
   comparing frame times: those timers slow the submit thread (#23). It keeps the lock, submission,
-  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws` and the GPU
-  wait counts (`Metric::light`), and the GPU idle split below. A field it does not measure is left
+  pacing, command buffer and present fields, `cpu_union`, `gpu_union`, `cmds`, `draws`, the GPU
+  wait counts and `pipe_offlock` (how long the title's threads, summed, spent on pipelines used for
+  the first time: translating and linking their shaders and waiting for the compile, without the
+  translation of compute shaders; `pipe_offlocks` counts the steps) (`Metric::light`), and the GPU
+  idle split below. A field it does not measure is left
   out of the line, not written as 0. Barrier hazard tracking for compute dispatches still runs. Test:
   `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 

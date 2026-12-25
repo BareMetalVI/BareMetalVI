@@ -591,9 +591,9 @@ impl Metric {
         )
     }
 
-    /// Measured by the light level: what is timed at most once per lock hold, submission, list or
-    /// command buffer, `SlotTime` of a sample of the commands, and plain counts. `cpu_union` needs
-    /// every metric of [`Self::samples_cpu`].
+    /// Measured by the light level: what is timed at most once per lock hold, submission, list,
+    /// command buffer or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
+    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`].
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -612,6 +612,7 @@ impl Metric {
                     | Self::SyncNamedSplitMismatch | Self::SyncNamedSplitRaced
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
+                    | Self::PipeOfflock | Self::PipeOfflocks
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
@@ -1244,7 +1245,7 @@ mod tests {
         let kept = [
             LockHeld, SubmitBusy, PaceFrame, Execute, Backend, HoldSubmit, HoldSync, Gpu, Draws,
             SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
-            BakeHeldChangedBufs,
+            BakeHeldChangedBufs, PipeOfflock, PipeOfflocks,
         ];
         let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
         for metric in kept {
