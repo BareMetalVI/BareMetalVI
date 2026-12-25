@@ -534,6 +534,8 @@ super::switches! {
         "Traces the irradiance cache verify pass one frame in N; empty or 0 is off; a non-number means 16";
     TRACE_KIT: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each console kit feature the title uses that the host does not handle";
+    TRACE_LATE_CAUSE: Bool = "off", Gpu, Diagnostic, Number,
+        "One line a submission whose commands read their tables again: what moved, and which entries that changed";
     TRACE_MEMORY: Int = "unset", Gpu, Diagnostic, Value,
         "Seconds between memory-by-kind log lines; 0 or a non-number means 10";
     TRACE_MESH_COUNTS: Bool = "off", Gpu, Diagnostic, Set,
