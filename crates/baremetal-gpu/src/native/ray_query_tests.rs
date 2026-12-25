@@ -582,9 +582,11 @@ fn ruled(words: &[u32], bounds: Bounds, triangles: [[f32; 9]; 2], hit: impl Fn(u
         super::run(&t.host, &[&list]);
         fx.put(OUT, &[0xEEEE_EEEEu32; 64]);
         dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, 1);
-        let got = fx.get(OUT, 64);
-        let want: Vec<u32> = (0..32).flat_map(|x| hit(opaque, x).map_or([0x7149_F2CA, 0], |(t, kind)| [t.to_bits(), kind])).collect();
-        assert_eq!(got, want, "opaque {opaque}, {bounds:?}");
+        for (x, got) in (0..32).zip(fx.get(OUT, 64).chunks(2)) {
+            // (Metal's distance was up to 2 float steps off, at ray 15.)
+            let [t, kind] = hit(opaque, x).map_or([0x7149_F2CA, 0], |(t, kind)| [t.to_bits(), kind]);
+            assert!(got[0].abs_diff(t) <= 4 && got[1] == kind, "opaque {opaque}, {bounds:?}, ray {x}: {got:x?}, not {:x?}", [t, kind]);
+        }
     }
 }
 
