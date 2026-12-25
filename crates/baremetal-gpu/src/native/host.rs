@@ -4932,6 +4932,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// Those that [`Self::take_gpu_written`] would take.
+    #[cfg(target_os = "macos")]
+    pub(super) fn gpu_written_now(&self) -> Vec<usize> {
+        self.gpu_written.borrow().iter().copied().collect()
+    }
+
     /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn note_written_key_for_test(&self, key: usize) {

@@ -1,7 +1,8 @@
 //! A submission's list scan on several threads (`BAREMETAL_SYNC_NAMED_THREADS`): the submit thread
 //! holds `TITLE` and scans too, so nothing has to be read again to be trusted. It finds what
 //! [`HeapDrawScan::visit`] finds in its fast mode; `verify` runs both. For [`held_first`] each
-//! thread notes what it reads, and the submit thread adds the notes up.
+//! thread notes what it reads, and the submit thread adds the notes up. Lists that waited are
+//! scanned the same way when they go ([`held_arrive`]), by whichever thread lets them.
 use super::super::{SYNC_THREADS, helpers, switch};
 use super::*;
 use crate::native::{
@@ -66,13 +67,57 @@ impl Mode {
     }
 }
 
-/// What the threads read, gathered by the submit thread.
+/// The lists that are scanned.
+#[derive(Clone, Copy)]
+enum Of<'a> {
+    Recorded(&'a [&'a MetalList]),
+    /// Those that waited, and the heaps by whose places their tables' heaps are numbered.
+    Held(&'a [Rc<NativeList<Metal>>], &'a [Rc<Heap>]),
+}
+
+impl<'a> Of<'a> {
+    fn lens(self) -> Vec<usize> {
+        match self {
+            Self::Recorded(lists) => lists.iter().map(|l| list_local::fast_len(l)).collect(),
+            Self::Held(lists, _) => lists.iter().map(|l| l.cmds.len()).collect(),
+        }
+    }
+
+    fn draws(self, list: usize, range: std::ops::Range<usize>, visit: impl FnMut(&HeapDraw<'a>)) {
+        match self {
+            Self::Recorded(lists) => list_local::heap_draws(lists[list], range, visit),
+            Self::Held(lists, heaps) => list_local::held_draws(&lists[list], range, heaps, visit),
+        }
+    }
+
+    fn readable(self, title: &MetalTitle) -> Vec<Vec<bool>> {
+        match self {
+            Self::Recorded(lists) => lists
+                .iter()
+                .map(|l| list_local::heaps_readable(title, l))
+                .collect(),
+            Self::Held(lists, heaps) => {
+                let heaps = heaps.iter().map(|h| title.host.records_readable_heap(h));
+                vec![heaps.collect(); lists.len()]
+            }
+        }
+    }
+
+    fn heap(self, title: &MetalTitle, list: usize, at: u32) -> Rc<Heap> {
+        match self {
+            Self::Recorded(lists) => list_local::fast_heap(title, lists[list], at),
+            Self::Held(lists, _) => list_local::held_heap(&lists[list], at),
+        }
+    }
+}
+
+/// What the threads read, gathered by the thread that has them scan.
 struct Shared<'a> {
-    lists: &'a [&'a MetalList],
+    lists: Of<'a>,
     host: &'a NativeHost<Metal>,
     resources: &'a HashMap<usize, Res<Rc<<Metal as ResourceBackend>::Texture>>>,
     memory: &'a PoolTable,
-    /// By list and interned heap: whether its records are read in place.
+    /// By list and number of a table's heap: whether its records are read in place.
     readable: Vec<Vec<bool>>,
     guest: bool,
     index_sources: bool,
@@ -80,13 +125,20 @@ struct Shared<'a> {
     /// Whether to note what is read (`BAREMETAL_BAKE_HELD_FIRST`).
     noted: bool,
 }
-// SAFETY: made and dropped in `scan`, whose caller holds `TITLE`: the submit thread does the same
-// work or waits. The threads read bindings, heap bounds, root arguments and buffer ranges. They
-// clone and drop no `Rc` and touch no `Cell` (`host` only goes to calls told the readability).
+// SAFETY: made and dropped in `scan_on`, whose caller holds `TITLE` and does the same work or
+// waits. The threads read bindings, heap bounds, root arguments and buffer ranges. They clone and
+// drop no `Rc` and touch no `Cell` (`host` only goes to calls told the readability).
 unsafe impl Sync for Shared<'_> {}
 
+impl Shared<'_> {
+    /// Not for a heap the host has let go of: it has no number.
+    fn readable(&self, list: usize, heap: u32) -> bool {
+        self.readable[list].get(heap as usize) == Some(&true)
+    }
+}
+
 /// The candidate entries of one heap for one kind of work. `list` and `heap` say where the heap
-/// is: its `Rc` stays on the submit thread.
+/// is ([`Of::heap`]): its `Rc` stays on the thread that asked.
 struct Found<'a> {
     list: usize,
     heap: u32,
@@ -362,7 +414,7 @@ impl Scratch {
         if let Some(&known) = self.raw.get(&(heap.start, i)) {
             return known;
         }
-        let (readable, at) = (s.readable[list][h as usize], heap.start + i as u64 * 32);
+        let (readable, at) = (s.readable(list, h), heap.start + i as u64 * 32);
         // SAFETY: `i` is inside the heap, whose whole range is readable where `readable` says so.
         let slot = unsafe { load_slot(at, readable) };
         if let Some(notes) = &mut self.notes {
@@ -467,7 +519,7 @@ impl Scratch {
         first: usize,
         (list, h): (usize, u32),
     ) {
-        let readable = s.readable[list][h as usize];
+        let readable = s.readable(list, h);
         let end = table_span_end(b, slot, first, heap);
         let span = end.saturating_sub(first);
         let sbuf = ps_sbuf_mask_for_slot(b, slot, span);
@@ -586,14 +638,46 @@ pub(in crate::native) fn scan(
     scan: &mut HeapDrawScan<Metal>,
     threads: usize,
 ) {
+    scan_on(title, Of::Recorded(lists), scan, threads);
+}
+
+/// Scans `lists`, which waited, the same way. False: they are left to the caller, where [`wanted`]
+/// would leave a submission's.
+pub(in crate::native) fn scan_released(
+    title: &MetalTitle,
+    lists: &[Rc<NativeList<Metal>>],
+    scan: &mut HeapDrawScan<Metal>,
+) -> bool {
+    let threads = Mode::now().threads;
+    let on = threads > 0 && scan.fast && heap_draw_trace_spec().is_none();
+    if on {
+        scan_waited(title, lists, scan, threads);
+    }
+    on
+}
+
+/// [`scan`] for lists that waited.
+pub(in crate::native) fn scan_waited(
+    title: &MetalTitle,
+    lists: &[Rc<NativeList<Metal>>],
+    scan: &mut HeapDrawScan<Metal>,
+    threads: usize,
+) {
+    let starts = title.host.heap_ranges().into_iter().map(|(start, _)| start as u64);
+    let heaps = starts.filter_map(|start| Some(title.host.heap_at(start)?.0));
+    let heaps: Vec<_> = heaps.filter(|h| h.kind == HeapKind::Resource).collect();
+    scan_on(title, Of::Held(lists, &heaps), scan, threads);
+}
+
+fn scan_on(title: &MetalTitle, lists: Of<'_>, scan: &mut HeapDrawScan<Metal>, threads: usize) {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
     }
     let chunks: Vec<(usize, std::ops::Range<usize>)> = lists
-        .iter()
+        .lens()
+        .into_iter()
         .enumerate()
-        .flat_map(|(l, list)| {
-            let len = list_local::fast_len(list);
+        .flat_map(|(l, len)| {
             (0..len)
                 .step_by(CHUNK)
                 .map(move |at| (l, at..(at + CHUNK).min(len)))
@@ -613,10 +697,7 @@ pub(in crate::native) fn scan(
         host: &title.host,
         resources: &resources,
         memory: &memory,
-        readable: lists
-            .iter()
-            .map(|l| list_local::heaps_readable(title, l))
-            .collect(),
+        readable: lists.readable(title),
         guest: title.host.guest_descriptors_on(),
         index_sources: switch::on(switch::TABLE_TEXTURE_INDICES),
         wide: switch::on(switch::TABLE_TEXTURE_INDICES_FROM_VIEWS),
@@ -639,7 +720,7 @@ pub(in crate::native) fn scan(
                     scratch.begin(shared.noted);
                 }
                 taken += 1;
-                list_local::heap_draws(shared.lists[*l], range.clone(), |d| {
+                shared.lists.draws(*l, range.clone(), |d| {
                     scratch.visit(shared, *l, d, &mut mine);
                 });
             }
@@ -670,7 +751,7 @@ pub(in crate::native) fn scan(
         } else {
             Work::Draws
         };
-        let heap = list_local::fast_heap(title, lists[f.list], f.heap);
+        let heap = lists.heap(title, f.list, f.heap);
         (heap, f.indices, f.name.into(), f.draws, work)
     });
     let found = found.collect();
@@ -682,7 +763,7 @@ pub(in crate::native) fn scan(
         let first = deps.first.get_or_insert_default();
         for noted in notes.into_inner().unwrap_or_else(|e| e.into_inner()) {
             for (list, heap, _, read) in noted.entries {
-                let heap = list_local::fast_heap(title, lists[list], heap);
+                let heap = lists.heap(title, list, heap);
                 held_first::of(first, &heap).append(read);
             }
             deps.words.extend(noted.words);

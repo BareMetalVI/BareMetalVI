@@ -51,10 +51,11 @@ pub(super) enum Switch {
     TitleAsync,
     QueueFence,
     EncodeLetGo,
+    HeldArrive,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 38] = [
+    const ALL: [(Self, switches::Switch); 39] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -93,6 +94,7 @@ impl Switch {
         (Self::TitleAsync, switches::TITLE_ASYNC),
         (Self::QueueFence, switches::QUEUE_FENCE),
         (Self::EncodeLetGo, switches::ENCODE_LET_GO),
+        (Self::HeldArrive, switches::HELD_ARRIVE),
     ];
 
     /// The switch whose full name is `name`.

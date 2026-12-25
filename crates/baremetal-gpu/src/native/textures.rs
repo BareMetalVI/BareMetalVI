@@ -2919,9 +2919,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     .is_some_and(|t| t.gpu_written || t.info.flags & UNORDERED_ACCESS != 0)
             })
             .collect();
-        if keys.is_empty() {
-            return;
+        if !keys.is_empty() {
+            self.load_now(keys);
         }
+    }
+
+    /// Uploads `keys`, of [`Self::unloaded`], now.
+    fn load_now(&mut self, keys: Vec<usize>) {
         for k in &keys {
             self.unloaded.remove(k);
         }

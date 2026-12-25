@@ -302,6 +302,8 @@ super::switches! {
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
+    HELD_ARRIVE: Enum = "off", Gpu, Experimental, Value,
+        "1: textures a waiting list names are looked up once, as it goes, not at each submission; verify: both (exp. 2027-01-25)", requires BAKE_SOURCES;
     HIT_SKIP: Enum = "0", Gpu, Experimental, Value,
         "1: no shading of ray hits while rays are off; all: nor with them (wrong picture); verify counts (exp. 2027-01-25)";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,

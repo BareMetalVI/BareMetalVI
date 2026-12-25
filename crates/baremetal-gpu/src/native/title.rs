@@ -759,6 +759,15 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// What the scan of the submission in progress found, for its lists that will be held.
     #[cfg(target_os = "macos")]
     pub(super) held_first: Option<Rc<super::textures::bake::HeldScan<B>>>,
+    /// `BAREMETAL_HELD_ARRIVE`: no submission scans the lists that wait, the pump looks at each when it goes.
+    #[cfg(target_os = "macos")]
+    pub(super) held_unseen: bool,
+    /// How that look scans on several threads, where the backend can.
+    #[cfg(target_os = "macos")]
+    pub(super) held_split: Option<super::textures::bake::held_arrive::Split<B>>,
+    /// With `verify`: the queues whose head could have gone after the last pump, and when that was.
+    #[cfg(target_os = "macos")]
+    pub(super) held_ready: (Vec<usize>, std::time::Instant),
     /// With `BAREMETAL_VALUE_EVENTS=verify`: what went to the GPU ahead of a value.
     #[cfg(target_os = "macos")]
     pub(super) held_late: Option<Vec<super::textures::bake::held_late::Sent<B>>>,
@@ -975,6 +984,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_scanned: Default::default(),
             #[cfg(target_os = "macos")]
             held_first: None,
+            #[cfg(target_os = "macos")]
+            held_unseen: false,
+            #[cfg(target_os = "macos")]
+            held_split: None,
+            #[cfg(target_os = "macos")]
+            held_ready: (Vec::new(), std::time::Instant::now()),
             #[cfg(target_os = "macos")]
             held_late: (baremetal_core::switches::VALUE_EVENTS.value().trim() == "verify").then(Vec::new),
             hot_keys: Vec::new(),
@@ -1243,12 +1258,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         (self.handles.pause)();
         #[cfg(target_os = "macos")]
         let first = self.held_first.take();
+        // The scan of this submission stands for the lists that nothing holds back. For one behind a wait the title may
+        // have written more since.
+        let (mut own, mut free) = (Vec::new(), !self.held.holds_work(queue));
         let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
             let seg = Rc::new(list);
             let ptr = Rc::as_ptr(&seg) as usize;
+            free &= waits.is_empty();
+            if free {
+                own.push(ptr);
+            }
             #[cfg(target_os = "macos")]
             if let Some(scan) = &first {
                 self.held_scanned.insert(ptr, (Rc::downgrade(&seg), self.sync_serial, scan.clone(), 0));
@@ -1275,7 +1297,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
             self.held.push(queue, Item::Segment(seg, Vec::new()));
         }
-        self.pump();
+        self.pump_looked(own);
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
@@ -1473,10 +1495,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
+        self.pump_looked(Vec::new());
+    }
+
+    /// [`Self::pump`]. The lists `looked`, by address, need no scan for textures any more: no others go before they had
+    /// one, if the submissions leave that to the pump ([`Self::held_unseen`]).
+    fn pump_looked(&mut self, mut looked: Vec<usize>) {
         #[cfg(target_os = "macos")]
         if self.upload_in_flight {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let mut kept = std::time::Duration::ZERO;
+        loop {
+            let unseen = self.pump_heads(&looked);
+            if unseen.is_empty() {
+                break;
+            }
+            looked.extend(unseen.iter().map(|l| Rc::as_ptr(l) as usize));
+            #[cfg(target_os = "macos")]
+            self.look_on_release(&unseen, &mut kept);
+        }
+        #[cfg(target_os = "macos")]
+        self.check_none_ready();
+    }
+
+    /// Runs the heads that may run until none can or a piece has lists to be looked at first, which it returns.
+    fn pump_heads(&mut self, looked: &[usize]) -> Vec<Rc<NativeList<B>>> {
         #[cfg(target_os = "macos")]
         self.timer_pump_handoff.pumped();
         #[cfg(target_os = "macos")]
@@ -1494,7 +1539,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !self.prepared_held.is_empty() {
                 self.prepared_held.clear();
             }
-            return;
+            return Vec::new();
         }
         if !self.unmade.signals.is_empty()
             || !self.unmade.waits.is_empty()
@@ -1509,6 +1554,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let value_events = (self.value_events)();
         let max_ahead = if value_events == 2 { u64::MAX } else { MAX_GPU_WAIT_AHEAD };
+        #[cfg(target_os = "macos")]
+        let look = self.held_unseen;
         let Title {
             host,
             handles,
@@ -2226,12 +2273,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
-        let done = held.pump(&mut World {
-            read: &pump_read,
-            fence: &fence,
-            run: &mut run,
-            signal: &mut signal,
-        });
+        let mut world = World { read: &pump_read, fence: &fence, run: &mut run, signal: &mut signal };
+        #[cfg(target_os = "macos")]
+        let seen = |l: &Rc<NativeList<B>>| looked.contains(&(Rc::as_ptr(l) as usize)) || !l.has_heap_work();
+        #[cfg(target_os = "macos")]
+        let (done, unseen) = held.pump_seen(&mut world, look.then_some(&seen));
+        #[cfg(not(target_os = "macos"))]
+        let (done, unseen) = {
+            let _ = looked;
+            held.pump_seen(&mut world, None)
+        };
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
         for (queue, kind, held_for) in &done.released {
@@ -2287,9 +2338,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !self.prepared_held.is_empty() {
                 self.prepared_held.clear();
             }
-        } else {
+        } else if unseen.is_empty() {
             self.prepare_held_segments();
         }
+        unseen
     }
 
     /// Pre-prepares host-side tables and pool buffer wraps for segments currently held behind an
@@ -2524,7 +2576,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 /// The value a wait tests: from the pool via an aligned atomic load when the address lies in a
 /// live pool mapping (zero syscalls), else read from the process's own memory through `safe_read`
 /// (which may fault-free fail: the read is checked by the kernel).
-fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
+pub(super) fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
     if n == 0 {
         return Some(0);
@@ -4228,6 +4280,12 @@ mod gpu_wait_lowering_tests {
         /// Waits on the GPU, and those far ahead of their writer (each time one was seen).
         gpu_waits: usize,
         far_ahead: usize,
+        /// Lists that a pump stopped for, to look at the textures they name.
+        looked: usize,
+    }
+
+    thread_local! {
+        static LOOKED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Plays a random title program: lists on 4 queues that write words of memory, wait for words
@@ -4247,6 +4305,15 @@ mod gpu_wait_lowering_tests {
         let word = |w: usize| (va + 8 * w) as u64;
         let mut random = Random(seed * 2 + 1);
         let mut t = value_title(memory, setting(&mut random));
+        // Every other list names textures. `BAREMETAL_HELD_ARRIVE` stops for these, and comes and goes on the way.
+        let slots = [0u64; 4 * 4];
+        let heap = t.host.heap(HeapKind::Resource, slots.as_ptr() as u64, 4).unwrap();
+        let binding = Some(Binding { heap: true, ..Binding::default() });
+        let naming = Rc::new(ComputePso { pso: (), threads: [1; 3], binding });
+        t.held_split = Some(|_, lists, _| {
+            LOOKED.set(LOOKED.get() + lists.len());
+            true
+        });
         // Whether each word has one queue that writes it, as in the captured frames.
         let one_writer = random.below(2) == 0;
 
@@ -4320,6 +4387,12 @@ mod gpu_wait_lowering_tests {
                     Step::List(list, (w, value)) => {
                         let mut l = writes(word(w), value);
                         l.fill((va + MARKS + list) as u64, 1, 1);
+                        if list % 2 == 0 {
+                            l.set_heaps(Some(&heap), None);
+                            l.set_compute_pipeline(&naming);
+                            l.dispatch(1, 1, 1).unwrap();
+                        }
+                        t.held_unseen = list % 10 < 5;
                         let waits = waits_of[list].iter().map(|&(w, v)| ge(word(w), v)).collect();
                         t.submit_synced(q + 1, vec![(l, waits)]);
                     }
@@ -4350,6 +4423,7 @@ mod gpu_wait_lowering_tests {
                         too_early: too_early.get(),
                         stuck: usize::from(stuck),
                         gpu_waits: gpu.waits,
+                        looked: LOOKED.take(),
                         ..played
                     };
                 }
@@ -4359,7 +4433,7 @@ mod gpu_wait_lowering_tests {
 
     /// Random programs run to their end with an event a queue, and no list ever starts before what
     /// it waited for was written, also when the setting changes on the way. With one event for all
-    /// both go wrong (#23).
+    /// both go wrong (#23). Stops to look at what a list names change none of it.
     #[test]
     fn random_programs_keep_their_order_and_never_get_stuck() {
         const PROGRAMS: u64 = 400;
@@ -4369,6 +4443,7 @@ mod gpu_wait_lowering_tests {
                 stuck: a.stuck + b.stuck,
                 far_ahead: a.far_ahead + b.far_ahead,
                 gpu_waits: a.gpu_waits + b.gpu_waits,
+                looked: a.looked + b.looked,
             })
         };
         let shared = all(|_| 0);
@@ -4376,15 +4451,15 @@ mod gpu_wait_lowering_tests {
         assert_eq!(shared.far_ahead, 0);
         let own = all(|_| 1);
         assert_eq!((own.too_early, own.far_ahead), (0, 0));
-        assert!(own.gpu_waits > 0);
+        assert!(own.gpu_waits > 0 && own.looked > 0);
         let unlimited = all(|_| 2);
         assert_eq!(unlimited.too_early, 0);
         assert!(unlimited.far_ahead > 0, "no wait was far ahead of its writer");
         assert_eq!(all(|r| 1 + r.below(2)).too_early, 0, "1 and 2 in turn");
         all(|r| r.below(3)); // as in an A/B run: that the GPU never gets stuck
         eprintln!(
-            "{PROGRAMS} programs, one event for all queues: {} lists too early at {} GPU waits, {} programs held for good; an event a queue: none at {}, without the limit none at {}",
-            shared.too_early, shared.gpu_waits, shared.stuck, own.gpu_waits, unlimited.gpu_waits
+            "{PROGRAMS} programs, one event for all queues: {} lists too early at {} GPU waits, {} programs held for good; an event a queue: none at {}, without the limit none at {}; {} lists looked at",
+            shared.too_early, shared.gpu_waits, shared.stuck, own.gpu_waits, unlimited.gpu_waits, own.looked
         );
     }
 }
