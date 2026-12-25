@@ -11,7 +11,7 @@
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs.
 
 use super::Metric;
-use baremetal_core::fast_hash::FxHashMap;
+use std::iter::successors;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -68,26 +68,39 @@ fn apart(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
-/// Old instances under a key, those of one key as a chain in their order.
+/// Old instances under a key as a chain in their order. Other keys may share it, so who looks for one
+/// tells them apart: a hash table with the keys in it was half the time of [`Seats::keep`].
 struct Chains {
-    first: FxHashMap<u64, u32>,
+    first: Vec<u32>,
     next: Vec<u32>,
 }
 
 impl Chains {
     fn new(n: usize, keys: impl DoubleEndedIterator<Item = (usize, u64)>) -> Chains {
-        let first = FxHashMap::with_capacity_and_hasher(n, Default::default());
         let mut c = Chains {
-            first,
+            first: vec![NONE; n.next_power_of_two()],
             next: vec![NONE; n],
         };
         for (k, key) in keys.rev() {
-            c.next[k] = c.first.insert(key, k as u32).unwrap_or(NONE);
+            let chain = c.chain(key);
+            c.next[k] = std::mem::replace(&mut c.first[chain], k as u32);
         }
         c
     }
 
+    fn chain(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.first.len() - 1)
+    }
+
+    fn under(&self, key: u64) -> impl Iterator<Item = usize> {
+        let there = |k: u32| (k != NONE).then_some(k as usize);
+        successors(there(self.first[self.chain(key)]), move |k| {
+            there(self.next[*k])
+        })
+    }
+
     /// Takes the nearest under `key` that is nearer than `within`; one nearer than `enough` will do.
+    /// The `distance` of one with another key is infinite.
     fn take(
         &mut self,
         key: u64,
@@ -95,7 +108,8 @@ impl Chains {
         enough: f32,
         distance: impl Fn(usize) -> f32,
     ) -> Option<usize> {
-        let first = self.first.get_mut(&key)?;
+        let chain = self.chain(key);
+        let first = &mut self.first[chain];
         let (mut before, mut at, mut best) = (NONE, *first, (within, NONE, NONE));
         while at != NONE && best.0 > enough {
             let d = distance(at as usize);
@@ -175,16 +189,16 @@ impl Seats {
     fn keep(&mut self, list: &mut [Seated]) -> bool {
         let old = &self.list;
         let had = |k: &usize| old[*k].seat != NONE;
-        let mut lone = FxHashMap::with_capacity_and_hasher(old.len(), Default::default());
-        for k in (0..old.len()).filter(had) {
-            let only = lone.entry(old[k].bottom).and_modify(|v| *v = NONE);
-            only.or_insert(k as u32);
-        }
+        let bottoms = (0..old.len()).filter(had).map(|k| (k, old[k].bottom));
+        let mut others = Chains::new(old.len(), bottoms);
         let mut moves: [Vec<f32>; 3] = Default::default();
         for e in list.iter().filter(|e| e.seat != NONE) {
-            if let Some(&k) = lone.get(&e.bottom).filter(|k| **k != NONE) {
+            let mut of = others
+                .under(e.bottom)
+                .filter(|k| old[*k].bottom == e.bottom);
+            if let (Some(k), None) = (of.next(), of.next()) {
                 for (c, m) in moves.iter_mut().enumerate() {
-                    m.push(e.at[c] - old[k as usize].at[c]);
+                    m.push(e.at[c] - old[k].at[c]);
                 }
                 if moves[0].len() > 100 {
                     break;
@@ -199,9 +213,11 @@ impl Seats {
             *p = std::array::from_fn(|c| p[c] + camera[c]);
         }
         let now = &self.now;
-        let apart_from = |k: usize, e: &Seated| apart(&now[old[k].seat as usize], &e.at);
-        // A bottom level and a cell of half a metre, whatever the order: finds nearly all. Should
-        // two ever have one number, the wrong one only keeps the seat warm for the other.
+        let apart_from = |k: usize, e: &Seated| match old[k].bottom == e.bottom {
+            true => apart(&now[old[k].seat as usize], &e.at),
+            false => f32::INFINITY,
+        };
+        // A bottom level and a cell of half a metre, whatever the order: finds nearly all.
         let spot = |bottom: u64, at: &[f32; 3]| {
             at.iter().fold(bottom, |h, c| {
                 let mixed =
@@ -221,12 +237,14 @@ impl Seats {
             }
         }
         // They moved, or stand at a cell's edge: within 8 m.
-        let others = (0..old.len()).filter(|k| had(k) && !taken[*k]);
-        let mut moved = Chains::new(old.len(), others.map(|k| (k, old[k].bottom)));
         let mut new = Vec::new();
         for i in left {
             let e = &mut list[i];
-            match moved.take(e.bottom, 64.0, 1e-4, |k| apart_from(k, e)) {
+            let distance = |k: usize| match taken[k] {
+                true => f32::INFINITY,
+                false => apart_from(k, e),
+            };
+            match others.take(e.bottom, 64.0, 1e-4, distance) {
                 Some(k) => (e.seat, taken[k]) = (old[k].seat, true),
                 None => new.push(i),
             }
