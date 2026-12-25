@@ -338,7 +338,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_VOLUME_UAV_RANGE` | bool | off | only 1 | experimental | 1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge) |
 | `BAREMETAL_WRITTEN_BEFORE_SYNC` | bool | off | number | experimental | Textures earlier dispatches wrote stop taking title memory before the next sync, not after it |
 
-## Metal backend (`baremetal-metal`) (43)
+## Metal backend (`baremetal-metal`) (44)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -363,6 +363,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0: per encoder; heap: heap sets; other: +pool &gt;16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15) |
 | `BAREMETAL_METAL_RT` | bool | off | only 1 | experimental | Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge) |
 | `BAREMETAL_METAL_RT_CENSUS` | bool | off | only 1 | diagnostic | Logs sizes, formats, distances and unchanged inputs of the structures built, and which top levels are used (CPU cost) (needs `BAREMETAL_METAL_RT`) |
+| `BAREMETAL_METAL_RT_HOLD` | bool | off | only 1 | diagnostic | For measuring what the structures cost: none is built again, and every ray misses (needs `BAREMETAL_METAL_RT`) |
 | `BAREMETAL_METAL_RT_REFIT` | bool | off | only 1 | experimental | Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge) (needs `BAREMETAL_METAL_RT`) |
 | `BAREMETAL_METAL_RT_REFIT_BUNCH` | bool | off | only 1 | experimental | Full builds of refitted bottom levels in every fourth frame only, each in every 16th (expires 14 days after merge) (needs `BAREMETAL_METAL_RT_REFIT`) |
 | `BAREMETAL_METAL_RT_TOP_REFIT` | int | 0 | value | experimental | Refits of a top level in a row before a full build (12 is a good value; WinMac port, expires 14 days after merge) (needs `BAREMETAL_METAL_RT`) |
@@ -497,6 +498,7 @@ schedule stands for their launch value.
 schedule is their launch value, and in a phase with `0` every structure is built in full.
 `BAREMETAL_METAL_RT_REFIT_BUNCH` too; let a phase without it come after one with full builds only,
 since the levels keep the turns they had.
+`BAREMETAL_METAL_RT_HOLD` too: a phase with it builds no structure, and its rays all miss.
 `BAREMETAL_TITLE_QOS` needs `fixed` at launch: `1` is `fixed` and `0` the default priority, which
 is what `submit` gives in a run without a window, but not in the app in front.
 

@@ -22,9 +22,9 @@ pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
 pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
 pub(super) static OFF: AtomicBool = AtomicBool::new(false);
 
-/// Refits of bottom and of top levels and the bunching, held back by an A/B phase
+/// Refits of bottom and of top levels, the bunching and [`holds`], held back by an A/B phase
 /// ([`hold_refits`]).
-static HELD: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static HELD: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
@@ -35,6 +35,7 @@ const MOST: u32 = 7;
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_ON: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_HOLDS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn on() -> bool {
@@ -56,9 +57,9 @@ pub fn top_refits() -> u32 {
 }
 
 /// Holds refits back from now on, for an A/B phase: every build is a full one, as with the switch
-/// off. `bunch` holds back `BAREMETAL_METAL_RT_REFIT_BUNCH`.
-pub fn hold_refits(bottoms: bool, tops: bool, bunch: bool) {
-    for (held, now) in HELD.iter().zip([bottoms, tops, bunch]) {
+/// off. `bunch` holds back `BAREMETAL_METAL_RT_REFIT_BUNCH`, `hold` `BAREMETAL_METAL_RT_HOLD`.
+pub fn hold_refits(bottoms: bool, tops: bool, bunch: bool, hold: bool) {
+    for (held, now) in HELD.iter().zip([bottoms, tops, bunch, hold]) {
         held.store(now, Relaxed);
     }
 }
@@ -69,6 +70,15 @@ pub(super) fn bunch() -> bool {
 }
 pub(super) fn may_bunch() -> bool {
     !HELD[2].load(Relaxed)
+}
+
+/// `BAREMETAL_METAL_RT_HOLD`, for measuring, unless the A/B phase holds it back.
+pub(super) fn holds() -> bool {
+    #[cfg(test)]
+    if TEST_HOLDS.get() {
+        return true;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_HOLD) && !HELD[3].load(Relaxed)
 }
 
 /// Whether levels may be refitted at this time.

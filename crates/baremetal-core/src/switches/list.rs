@@ -646,6 +646,8 @@ super::switches! {
         "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
     METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Logs sizes, formats, distances and unchanged inputs of the structures built, and which top levels are used (CPU cost)", requires METAL_RT;
+    METAL_RT_HOLD: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "For measuring what the structures cost: none is built again, and every ray misses", requires METAL_RT;
     METAL_RT_REFIT: Bool = "off", Metal, Experimental, OnlyOne,
         "Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge)", requires METAL_RT;
     METAL_RT_REFIT_BUNCH: Bool = "off", Metal, Experimental, OnlyOne,

@@ -39,10 +39,11 @@ pub(super) enum Switch {
     MetalRtTopRefit,
     MetalRtRefitBunch,
     BvhSkip,
+    MetalRtHold,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 26] = [
+    const ALL: [(Self, switches::Switch); 27] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -69,6 +70,7 @@ impl Switch {
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
         (Self::BvhSkip, switches::BVH_SKIP),
+        (Self::MetalRtHold, switches::METAL_RT_HOLD),
     ];
 
     /// The switch whose full name is `name`.
@@ -171,7 +173,9 @@ impl Schedule {
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
-                Switch::MetalRtRefit | Switch::MetalRtRefitBunch => registered.on(),
+                Switch::MetalRtRefit | Switch::MetalRtRefitBunch | Switch::MetalRtHold => {
+                    registered.on()
+                }
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
                 // Its programs are looked at from the start.
                 Switch::BvhSkip => super::bvh_skip::at_launch(),
@@ -320,6 +324,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
             held(Switch::MetalRtRefit),
             held(Switch::MetalRtTopRefit),
             held(Switch::MetalRtRefitBunch),
+            held(Switch::MetalRtHold),
         );
         controller.phase = Some(next);
     } else {

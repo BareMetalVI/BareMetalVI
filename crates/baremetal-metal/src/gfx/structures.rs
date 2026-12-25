@@ -683,6 +683,17 @@ impl Structures {
         built.filter(|b| Rc::strong_count(b) == 1 && b.whole())
     }
 
+    /// Whether nothing is built for `job` while [`refit::holds`]. The top level at its address goes,
+    /// so that no ray, then or right after, meets one older than the title's instances.
+    fn leaves_out(&mut self, job: &Job) -> bool {
+        if let Level::Top(_) = job.level {
+            self.put(job.dest, None);
+            return true;
+        }
+        let stands = self.map.get(&job.dest).filter(|b| b.whole());
+        job.flags & PERFORM_UPDATE != 0 && stands.inspect(|b| b.used.set(self.calls)).is_some()
+    }
+
     /// Builds the structure at `dest`: into the object that stands there if it is large
     /// enough and no copy shares it, as the title builds over its own memory.
     #[allow(clippy::too_many_arguments)]
@@ -1179,8 +1190,12 @@ impl Structures {
             prepared.decoded = self.work(dev, bytes).ok();
         }
         let (mut stage, mut out) = (Stage::default(), 0);
+        let holds = refit::holds();
         for op in ops {
             match op {
+                StructureOp::Build(job) if holds && self.leaves_out(job) => {
+                    frame_time::count(Metric::RtHeld, 1);
+                }
                 StructureOp::End(at) => self.put(*at, None),
                 StructureOp::Copy { dest, source } if dest == source => {}
                 StructureOp::Copy { dest, source } => {
