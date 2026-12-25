@@ -584,6 +584,8 @@ super::switches! {
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
     TWIN_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17)";
+    TYPED_WRITES_UNCHECKED: Bool = "off", Gpu, Experimental, Number,
+        "No converter bounds checks where the only buffer writes are typed (#745, expires 14 days after merge)";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,

@@ -12,11 +12,15 @@ A decimal sum of `BAREMETAL_SHADER_OPT` bits. The second form has them besides t
 take one away. Only bits the translator also reads from `Options::shader_opt` do anything: 2097152, 4194304, 8388608,
 16777216 and 33554432.
 
+2147483648 is the host's: the second form goes without the bounds checks that `BAREMETAL_TYPED_WRITES_UNCHECKED` leaves
+out. Like that switch it needs `BAREMETAL_COMPUTE_BARRIER_AFTER=1`, or its phases get more barriers.
+
 ## What it does
 
-Before the title starts, every compute program earlier runs bound is translated with these bits too. Where the code
-differs, a second pipeline is made. Every dispatch of the program then runs the second form. The form is picked once a
-submission, at the pipeline alone: arguments, group counts, barriers and all other work of the CPU are the first form's.
+Before the title starts, every compute program earlier runs bound is translated with these bits too. Where the code or the
+bounds checks differ, a second pipeline is made. Every dispatch of the program then runs the second form. The form is
+picked once a submission, at the pipeline alone: arguments, group counts, barriers and all other work of the CPU are the
+first form's.
 
 `BAREMETAL_AB_SCHEDULE='SHADER_OPT_B=1;3s'` changes between the second form (`1`) and the launch form (`0`) inside a run.
 Two runs with the same settings differ by up to 0.7 ms of GPU time a frame, so a pair of runs cannot show less.

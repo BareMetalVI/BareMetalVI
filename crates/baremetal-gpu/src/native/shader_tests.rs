@@ -212,17 +212,37 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     assert!(!shaders::binds_alike(&first, &HostShader { memory: true, ..second.clone() }), "another argument");
     assert!(!shaders::binds_alike(&first, &with("tests/fixtures/tex_fill.dxil")), "another group size");
 
+    // One that only writes a typed buffer: with the host's bit its second form is the same code without bounds checks.
+    let store = [
+        0xBE8A_0304, 0xBE8B_0380, // s_mov_b32 s10, s4; s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, 0xBF8C_C07F, // s_load_dwordx4 s[12:15], s[10:11], 0x0; s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xE010_2000, 0x8003_0000, // buffer_store_format_x v0, v0, s[12:15], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut uav = [0u8; 32];
+    (uav[0], uav[16]) = (0x41, 1);
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[20..22].copy_from_slice(&[4, 4]);
+    let typed = shaders::translate(&crate::pipeline::test_compute_container(&store, &[uav], 7)).unwrap();
+    let checked = |name, bits| shaders::compute_binding(name, &typed, bits).needs_bounds_check();
+    assert!(checked("compute c", shaders::SECOND_UNCHECKED) && checked("compute c second", 33554432));
+    assert!(!checked("compute c second", shaders::SECOND_UNCHECKED));
+
     let Some(mut t) = title() else { return };
-    let made = ["compute a", "compute b", "compute b second"].map(str::to_owned);
-    let made: Vec<_> = made.into_iter().zip([with("tests/fixtures/tex_fill.dxil"), first, second]).collect();
-    let [other, first, second] = [0, 1, 2].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
+    let made = ["compute a", "compute b", "compute b second", "compute c", "compute c second"].map(str::to_owned);
+    let made: Vec<_> = made.into_iter().zip([with("tests/fixtures/tex_fill.dxil"), first, second, typed.clone(), typed]).collect();
+    let [a, b, b2, c, c2] = [0, 1, 2, 3, 4].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
         Pipe::Compute(pso) => pso,
         _ => panic!("{:?}", t.shaders),
     });
     t.pair_second_forms(&made);
     let pairs = t.host.second_forms.borrow();
-    assert!(pairs.get(&(Rc::as_ptr(&first) as usize)).is_some_and(|pso| Rc::ptr_eq(pso, &second)));
-    assert!(!pairs.contains_key(&(Rc::as_ptr(&other) as usize)) && pairs.len() == 1);
+    for (first, second) in [(&b, &b2), (&c, &c2)] {
+        assert!(!Rc::ptr_eq(first, second));
+        assert!(pairs.get(&(Rc::as_ptr(first) as usize)).is_some_and(|pso| Rc::ptr_eq(pso, second)));
+    }
+    assert!(!pairs.contains_key(&(Rc::as_ptr(&a) as usize)) && pairs.len() == 2);
 }
 
 /// What the host cannot give a shader is refused, counted by reason, and logged once; nothing

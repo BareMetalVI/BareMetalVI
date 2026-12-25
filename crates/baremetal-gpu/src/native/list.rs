@@ -924,9 +924,13 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
-    /// Whether the shader writes to any buffer UAV (root UAV or heap/table raw, structured, or
-    /// typed buffer UAV — excluding texture UAVs which Metal hardware bounds-checks natively).
+    /// Whether the shader writes to any raw or structured buffer UAV (root UAV or heap/table) —
+    /// excluding texture UAVs which Metal hardware bounds-checks natively.
     pub has_buffer_uav: bool,
+    /// Whether it writes to a typed buffer UAV, which Metal hardware bounds-checks too.
+    pub has_typed_buffer_uav: bool,
+    /// Whether typed writes alone ask for no bounds checks (`BAREMETAL_TYPED_WRITES_UNCHECKED`).
+    pub typed_unchecked: bool,
     /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
     /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
     /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
@@ -964,6 +968,8 @@ impl Default for Binding {
             name: Rc::from(""),
             rect_strip: false,
             has_buffer_uav: false,
+            has_typed_buffer_uav: false,
+            typed_unchecked: false,
             bake_buf_masks: None,
             bake_meta_cache: BakeMetaCell::default(),
         }
@@ -1300,6 +1306,8 @@ impl Binding {
             name: "".into(),
             rect_strip: false,
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
+            has_typed_buffer_uav: info.has_typed_buffer_uav,
+            typed_unchecked: baremetal_core::switches::TYPED_WRITES_UNCHECKED.on(),
             bake_buf_masks: info.bake_buf_masks,
             bake_meta_cache: BakeMetaCell::default(),
         }
@@ -1351,9 +1359,14 @@ impl Binding {
                 space: MEMORY_SPACE,
             });
         }
+        let bounds_checked = self.needs_bounds_check();
+        if self.has_typed_buffer_uav && !bounds_checked {
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::TypedUnchecked, 1);
+        }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,
-            bounds_checked: self.needs_bounds_check(),
+            bounds_checked,
             static_samplers: self.static_samplers.clone(),
         })
     }
@@ -1365,6 +1378,8 @@ impl Binding {
     /// - Shaders binding the title page table (`memory`), where unmapped 64 KiB pages are size-0 views.
     /// - Shaders using `atomic_locks` (`VIEW_WRITES`) or writing to any buffer UAV (`has_buffer_uav`),
     ///   so stores through a null (size-0) buffer UAV are dropped rather than writing the shared null page.
+    /// - Shaders whose only buffer UAVs are typed, unless `typed_unchecked`: the converter leaves a
+    ///   typed access to the texture unit with its checks and without.
     /// - The two irradiance-cache compute shaders (`24da8a76ee9d2bda` and `655606bde02cfb00`)
     ///   that intentionally index past the end of the probe list with a sentinel and rely on
     ///   D3D12 returning zeros.
@@ -1376,6 +1391,7 @@ impl Binding {
         self.memory
             || self.atomic_locks
             || self.has_buffer_uav
+            || self.has_typed_buffer_uav && !self.typed_unchecked
             || self.name.contains("24da8a76ee9d2bda")
             || self.name.contains("655606bde02cfb00")
     }
@@ -1399,6 +1415,7 @@ struct DxilInfo {
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
     has_buffer_uav: bool,
+    has_typed_buffer_uav: bool,
     bake_buf_masks: Option<[u64; 16]>,
 }
 
@@ -1427,6 +1444,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
             has_buffer_uav: true,
+            has_typed_buffer_uav: true,
             bake_buf_masks: None,
         })
 }
@@ -1547,6 +1565,7 @@ fn scan_dxil_info(
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut has_buffer_uav = false;
+    let mut has_typed_buffer_uav = false;
     let mut typed_buf_masks = [0u64; 16];
     let mut typed_buf_unbounded = false;
     let mut bake_buf_masks = [0u64; 16];
@@ -1928,7 +1947,9 @@ fn scan_dxil_info(
                                                 let props = props_raw(p_val);
                                                 let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
                                                 let kind = props.map(|p| p & 0xff);
-                                                if is_uav && !matches!(kind, Some(1..=9 | 14)) {
+                                                if is_uav && kind == Some(10) {
+                                                    has_typed_buffer_uav = true;
+                                                } else if is_uav && !matches!(kind, Some(1..=9 | 14)) {
                                                     has_buffer_uav = true;
                                                 }
                                                 let may_be_typed_kind = kind.is_none() || kind == Some(10);
@@ -2456,6 +2477,7 @@ fn scan_dxil_info(
         },
         texture_indices,
         has_buffer_uav: has_buffer_uav || !complete,
+        has_typed_buffer_uav,
         bake_buf_masks: (!bake_buf_unbounded && complete).then_some(bake_buf_masks),
     })
 }
@@ -4333,6 +4355,12 @@ mod title_view_cost {
 
         let with_buf_uav = Binding { dwords: 8, has_buffer_uav: true, ..Binding::default() };
         assert!(with_buf_uav.layout().unwrap().bounds_checked);
+
+        let typed = Binding { dwords: 8, has_typed_buffer_uav: true, ..Binding::default() };
+        assert!(typed.layout().unwrap().bounds_checked);
+        assert!(!Binding { typed_unchecked: true, ..typed.clone() }.layout().unwrap().bounds_checked);
+        let both = Binding { has_buffer_uav: true, typed_unchecked: true, ..typed };
+        assert!(both.layout().unwrap().bounds_checked, "a raw write keeps them");
 
         let with_locks = Binding { dwords: 8, atomic_locks: true, ..Binding::default() };
         assert!(with_locks.layout().unwrap().bounds_checked);
