@@ -431,6 +431,8 @@ metrics! {
     // that `BAREMETAL_COMPUTE_BARRIER_AFTER` spared it (#526).
     ComputeHazardAnalyzed => ("compute_hazard_analyzed", Count),
     ComputeHazardSkipped => ("compute_hazard_skipped", Count),
+    // Pipelines made without the converter's bounds checks (`BAREMETAL_TYPED_WRITES_UNCHECKED`).
+    TypedUnchecked => ("typed_unchecked", Count),
     ComputeHazardRaw => ("compute_hazard_barriers_raw", Count),
     ComputeHazardWaw => ("compute_hazard_barriers_waw", Count),
     ComputeHazardWar => ("compute_hazard_barriers_war", Count),
@@ -556,6 +558,7 @@ impl Metric {
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
+                    | Self::TypedUnchecked
                     | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues
