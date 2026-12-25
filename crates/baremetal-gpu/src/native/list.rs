@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use baremetal_backend::backend::{RootArgs, RootLayout, RootParam};
+use baremetal_backend::backend::{BarrierBefore, RootArgs, RootLayout, RootParam};
 use baremetal_backend::resources::{
     ClearRect, DrawCall, DrawState, GraphicsBackend, HeapKind, Topology, Viewport,
 };
@@ -2755,9 +2755,7 @@ pub enum Cmd<B: GraphicsBackend> {
         records: (u32, u32),
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
-    Barrier,
-    /// Title-recorded buffer-only barrier (`BUFFER_GROUP`): orders buffers without texture cache flush.
-    BufferBarrier,
+    Barrier(BarrierBefore),
     #[cfg(target_os = "macos")]
     Ambient {
         request: super::ambient::Request,
@@ -2779,12 +2777,8 @@ pub enum Cmd<B: GraphicsBackend> {
 
 impl<B: GraphicsBackend> Cmd<B> {
     /// Counts marker visits in queue order and returns the barrier kind (`None` for non-barriers).
-    pub(super) fn submit_barrier_kind(&self) -> Option<baremetal_backend::backend::BarrierBefore> {
-        let kind = match self {
-            Self::Barrier => baremetal_backend::backend::BarrierBefore::Title,
-            Self::BufferBarrier => baremetal_backend::backend::BarrierBefore::TitleBuffers,
-            _ => return None,
-        };
+    pub(super) fn submit_barrier_kind(&self) -> Option<BarrierBefore> {
+        let &Self::Barrier(kind) = self else { return None };
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
         Some(kind)
@@ -2920,8 +2914,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
-            Cmd::Barrier => Cmd::Barrier,
-            Cmd::BufferBarrier => Cmd::BufferBarrier,
+            Cmd::Barrier(kind) => Cmd::Barrier(*kind),
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
@@ -3353,29 +3346,26 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))
+        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier(_)))
     }
 
     pub fn barrier(&mut self) {
-        self.cmds.push(Cmd::Barrier);
+        self.barrier_of(BarrierBefore::Title);
+    }
+
+    pub(super) fn barrier_of(&mut self, kind: BarrierBefore) {
+        self.cmds.push(Cmd::Barrier(kind));
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
+    /// The barrier that the list ends with.
     #[cfg(target_os = "macos")]
-    pub fn barrier_buffers(&mut self) {
-        self.cmds.push(Cmd::BufferBarrier);
-        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn ends_with_barrier(&self) -> bool {
-        matches!(self.cmds.last(), Some(Cmd::Barrier | Cmd::BufferBarrier))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn ends_with_full_barrier(&self) -> bool {
-        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    pub(crate) fn ends_with_barrier(&self) -> BarrierBefore {
+        match self.cmds.last() {
+            Some(&Cmd::Barrier(kind)) => kind,
+            _ => BarrierBefore::None,
+        }
     }
 
     #[cfg(all(test, target_os = "macos"))]

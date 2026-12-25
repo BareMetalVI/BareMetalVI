@@ -6961,7 +6961,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -7090,7 +7090,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -7551,7 +7551,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let made = self.backend.prepare_structures(ops, &mut |at, len| self.resolve_or_alias(at, len).ok());
                 self.structures.borrow_mut().push_back(made);
             }
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::BufferBarrier => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier(_) => {}
         }
         Ok(())
     }
@@ -7699,8 +7699,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             super::value_writes::partition_value_writes(lists);
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
-                pending_barrier = BarrierBefore::Required;
+            if li > 0 {
+                let free = *BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on());
+                pending_barrier = if free { pending_barrier.and(BarrierBefore::Arguments) } else { BarrierBefore::Required };
             }
             for (ci, c) in l
                 .cmds
@@ -7709,7 +7710,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .enumerate()
             {
             if let Some(kind) = c.submit_barrier_kind() {
-                pending_barrier = pending_barrier.max(kind);
+                pending_barrier = pending_barrier.and(kind);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -7847,7 +7848,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Upscale { .. } => "upscale",
                             #[cfg(target_os = "macos")]
                             Cmd::Structures(_) => "structures",
-                            Cmd::Barrier | Cmd::BufferBarrier => "barrier",
+                            Cmd::Barrier(_) => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -7937,7 +7938,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Upscale { .. } => Group::Upscale(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Structures(_) => Group::Structures(i),
-                    Cmd::Barrier | Cmd::BufferBarrier => unreachable!(),
+                    Cmd::Barrier(_) => unreachable!(),
                 });
                 i = j;
             }

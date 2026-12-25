@@ -203,7 +203,7 @@ fn plan_waves<T: Copy>(
         if prior.join(&mut next, active[start].1) {
             skippable += 1;
             if mode == DependencyMode::Elide {
-                active[start].1 = BarrierBefore::None;
+                active[start].1 = active[start].1.left_out();
             }
         }
         start = end;
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn compute_dependencies_check_the_entire_next_wave_and_accumulate_skipped_waves() {
-        use BarrierBefore::{None, Title};
+        use BarrierBefore::{Arguments, None, Title};
         let baseline = [(0, None), (1, Title), (2, Title), (3, None), (4, Title)];
         let accesses = [
             (10, 20, true),
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(plan_waves(DependencyMode::Elide, &mut active, add), 2);
         assert_eq!(
             active.map(|(_, before)| before),
-            [None, None, Title, None, None]
+            [None, Arguments, Title, None, Arguments]
         );
     }
 

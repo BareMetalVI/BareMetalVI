@@ -20,6 +20,7 @@ use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use baremetal_backend::backend::BarrierBefore;
 use baremetal_backend::resources::{HeapKind};
 use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::metal::Metal;
@@ -4554,17 +4555,14 @@ pub(crate) fn pass_note_barrier(this: This, what: &str) {
 }
 
 pub(crate) fn barrier(this: This) {
-    with_plain_list(this, |l| {
-        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_full_barrier() {
-            l.list.barrier();
-        }
-    });
+    barrier_of(this, BarrierBefore::Title);
 }
 
-pub(crate) fn barrier_buffers(this: This) {
+pub(crate) fn barrier_of(this: This, kind: BarrierBefore) {
     with_plain_list(this, |l| {
-        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
-            l.list.barrier_buffers();
+        let last = l.list.ends_with_barrier();
+        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || last.and(kind) != last {
+            l.list.barrier_of(kind);
         }
     });
 }
