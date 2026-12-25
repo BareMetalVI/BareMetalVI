@@ -17,10 +17,11 @@ pub(super) enum Switch {
     SyncNamedOfflock,
     ArgPlan,
     SlotRuns,
+    SlotViews,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 7] = [
+    const ALL: [(Self, switches::Switch); 8] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -28,6 +29,7 @@ impl Switch {
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
         (Self::SlotRuns, switches::SLOT_RUNS),
+        (Self::SlotViews, switches::SLOT_VIEWS),
     ];
 
     fn bit(self) -> u8 {

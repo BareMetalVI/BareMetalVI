@@ -34,7 +34,7 @@ const TIMED: u32 = 7;
 /// The switch, with what is kept between submissions.
 pub(super) struct SlotRuns {
     pub(super) mode: PrepMode,
-    /// Level 2: slots without a view, those with a cached one and buffers of small strides are read the short way too.
+    /// `BAREMETAL_SLOT_VIEWS`: slots without a view, those with a cached one and buffers of small strides too.
     light: bool,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
@@ -55,10 +55,9 @@ pub(super) struct SlotRuns {
 type SlotBytes = Vec<(usize, Option<GuestSlot>)>;
 
 impl SlotRuns {
-    pub(super) fn new(value: &str) -> Self {
+    pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
-            mode: if value == "2" { PrepMode::On } else { PrepMode::from_value(value) }, light: matches!(value, "2" | "verify"),
-            on: Cell::new(false), pages: RefCell::default(), spare: RefCell::default(), commands: Cell::new(0),
+            mode, light, on: Cell::new(false), pages: RefCell::default(), spare: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
             #[cfg(test)]
             last: RefCell::default(),
@@ -580,12 +579,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let found = {
             let mut pages = self.slots.pages.borrow_mut();
             pages.follow(&self.memory, deps.memory);
+            let light = super::super::ab::Switch::SlotViews.enabled(self.slots.light) && !self.keep_placed_srv;
             let mut scan = Scan {
                 host: self, heap, entries, pages: &mut pages,
                 addresses: heap.addresses.borrow(), strides: heap.strides.borrow(),
                 stamps: heap.mirrored.borrow_mut(), notes: heap.pending_mirror.borrow_mut(), guest: heap.guest.borrow_mut(),
                 images: heap.images.borrow_mut(), title: heap.title_views.borrow_mut(), pure: heap.pure.borrow_mut(), views: heap.light.borrow_mut(),
-                handed: heap.handed.borrow(), light: self.slots.light && !self.keep_placed_srv, deps, found: Found::default(),
+                handed: heap.handed.borrow(), light, deps, found: Found::default(),
             };
             scan.pure.resize(heap.count.div_ceil(64), 0);
             scan.views.fit(heap.count);
@@ -840,6 +840,7 @@ mod tests {
     use super::*;
     use crate::descriptor::View;
     use crate::native::memory::{PoolInfo, PoolObserver};
+    use PrepMode::{Off, On, Verify};
 
     /// `0..n`, repeatable by seed.
     fn random(seed: u64) -> impl FnMut(u64) -> u64 {
@@ -900,10 +901,11 @@ mod tests {
     const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
 
     impl World {
-        fn new(switch: &str) -> Self {
+        /// With the two switches as given.
+        fn new((mode, light): (PrepMode, bool)) -> Self {
             let mut records = Box::new([[0u32; 8]; 200]);
             let (mut host, heap) = setup_direct_host(&mut records[..]);
-            host.slots = SlotRuns::new(switch);
+            host.slots = SlotRuns::new(mode, light);
             host.memory.mapped(0x7002_0000, 0x2_0000, &pool(2), 0);
             Self { records, host, heap }
         }
@@ -1027,7 +1029,7 @@ mod tests {
         for seed in 1..=60 {
             let mut random = random(seed);
             let (mut unsure, mut empty, mut texels) = ([false; 200], [false; 200], [false; 200]);
-            let mut worlds = ["off", "2", "verify", "1"].map(World::new);
+            let mut worlds = [(Off, false), (On, true), (Verify, true), (On, false)].map(World::new);
             let mut alive = [false; TEXTURES.len()];
             for step in 0..50u32 {
                 for (key, alive) in TEXTURES.into_iter().zip(&mut alive) {
@@ -1097,8 +1099,8 @@ mod tests {
                     if worlds[0].holds_view(index) != Some(true) { continue; }
                     for world in &worlds { let _ = world.host.mirror(world.heap.start + index as u64 * 32); }
                 }
-                let (way, slots) = (SlotRuns::new(["off", "1", "2"][random(3) as usize]), &mut worlds[3].host.slots);
-                (slots.mode, slots.light) = (way.mode, way.light);
+                let slots = &mut worlds[3].host.slots;
+                (slots.mode, slots.light) = [(Off, false), (On, false), (On, true)][random(3) as usize];
                 let tables: Vec<_> = (0..random(8))
                     .map(|_| {
                         let (at, slots) = (random(200) as usize, 1 + random(90) as usize);
@@ -1156,7 +1158,7 @@ mod tests {
     fn verify_counts_an_entry_that_differs_and_keeps_todays() {
         // The second is one that today's scan leaves to the GPU.
         for view in [cbv_vsharp(0x7000_0400, 256), struct_vsharp(0x7000_0400, 32, 8)] {
-            let mut world = World::new("verify");
+            let mut world = World::new((Verify, true));
             write_guest_slot(&mut world.records[0], u32::MAX, 1, view);
             write_guest_slot(&mut world.records[1], u32::MAX, 2, cbv_vsharp(0x7001_0400, 256));
             world.submit(&[(0, 2, None)]);
@@ -1170,8 +1172,8 @@ mod tests {
 
     #[test]
     fn a_slot_written_behind_the_read_is_seen_by_the_next_submission() {
-        for switch in ["1", "verify"] {
-            let mut world = World::new(switch);
+        for (mode, light) in [(On, false), (On, true), (Verify, true)] {
+            let mut world = World::new((mode, light));
             write_guest_slot(&mut world.records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
             write_guest_slot(&mut world.records[1], u32::MAX, 1, struct_vsharp(0x7000_0800, 8, 8));
             let list = world.list(&[(0, 2, None)]);
@@ -1179,13 +1181,13 @@ mod tests {
             world.host.take_slots(&[&list]);
             write_guest_slot(&mut world.records[0], u32::MAX, 2, cbv_vsharp(0x7001_0400, 256));
             write_guest_slot(&mut world.records[1], u32::MAX, 2, struct_vsharp(0x7001_0800, 8, 8));
-            if switch == "verify" {
+            if mode == Verify {
                 for (root, binding) in world.host.table_commands(&[&list, &list]) { world.host.verify_covered(root, binding); }
                 assert_eq!(world.host.slots.raced.get(), 2);
             }
             drop(tables);
             world.submit(&[(0, 2, None)]);
-            assert_eq!([0, 1].map(|i| world.shown(i).0.0), [[0x3001_0400, 0, 256], [0x3001_0800, 0, 64]], "{switch}");
+            assert_eq!([0, 1].map(|i| world.shown(i).0.0), [[0x3001_0400, 0, 256], [0x3001_0800, 0, 64]], "{mode:?}, {light}");
         }
     }
 
@@ -1196,8 +1198,9 @@ mod tests {
             let mut random = random(seed);
             // With the switch a buffer does not even count on a job leaving alone what the CPU wrote since.
             let all = seed % 2 == 0;
-            let switch = if all { ["off", "1", "2", "verify"][seed as usize / 2 % 4] } else { ["1", "2", "verify"][seed as usize / 2 % 3] };
-            let mut worlds = ["off", switch].map(World::new);
+            let ways = [(On, false), (On, true), (Verify, true), (Off, false)];
+            let way = ways[seed as usize / 2 % if all { 4 } else { 3 }];
+            let mut worlds = [(Off, false), way].map(World::new);
             for (key, world) in TEXTURES.into_iter().flat_map(|key| worlds.iter().map(move |w| (key, w))) { world.host.register_texture(key, &Rc::new(key)); }
             worlds[1].host.backend.jobs.replace(Some(VecDeque::new()));
             worlds[1].host.backend.recalls.set(all);
@@ -1230,7 +1233,7 @@ mod tests {
                 if late.host.backend.jobs.borrow().as_ref().unwrap().is_empty() {
                     for i in 0..200 {
                         let (shown, expected) = (late.shown(i).0.0, worlds[0].shown(i).0.0);
-                        assert!(shown == expected || empty[i] && shown == [0; 3], "{switch}, seed {seed}, step {step}, slot {i}: {shown:x?} {expected:x?}");
+                        assert!(shown == expected || empty[i] && shown == [0; 3], "{way:?}, seed {seed}, step {step}, slot {i}: {shown:x?} {expected:x?}");
                     }
                 }
             }
@@ -1243,7 +1246,7 @@ mod tests {
     fn a_queued_slot_is_read_without_a_table() {
         let _direct = crate::descriptor::force_gd_direct(true);
         crate::descriptor::drain_direct_guest_handles(|_| {});
-        let world = World::new("1");
+        let world = World::new((On, false));
         let handle = world.heap.start + 150 * 32;
         crate::descriptor::note_shader_visible_view_heap(world.heap.start, 200 * 32);
         assert!(crate::descriptor::try_record_direct_guest_in(handle, &crate::descriptor::View::Constant(0x7000_0500, 256), &world.host.memory));

@@ -1,4 +1,4 @@
-//! `BAREMETAL_SLOT_RUNS=2`: heap entries that show a view of the mirror cache with nothing else kept of each.
+//! `BAREMETAL_SLOT_VIEWS`: heap entries that show a view of the mirror cache with nothing else kept of each.
 //!
 //! The tables of a frame name some 1,800 image and typed buffer views in 22,000 slots, nearly all new ones of the title's
 //! ring. For each the host stamped the entry, noted its image and counted it among the owners of the texture, and dropped

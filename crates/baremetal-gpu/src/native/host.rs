@@ -1107,7 +1107,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
             #[cfg(target_os = "macos")]
-            slots: slot_runs::SlotRuns::new(&baremetal_core::switches::SLOT_RUNS.value()),
+            slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS), baremetal_core::switches::SLOT_VIEWS.on()),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),

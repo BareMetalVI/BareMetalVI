@@ -398,7 +398,9 @@ super::switches! {
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
-        "1 reads a submission's descriptor slots once, 2 also stamps no cached view; verify compares (expires 2027-01-15)";
+        "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
+    SLOT_VIEWS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SLOT_RUNS, cached views, empty slots and small strides are written without a stamp each too (expires 2027-01-15)", requires SLOT_RUNS;
     SUBMIT_LOOKAHEAD: Enum = "off", Gpu, Experimental, Value,
         "frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
