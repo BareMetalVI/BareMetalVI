@@ -7930,6 +7930,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         self.keep_typed_views();
         #[cfg(target_os = "macos")]
+        if frame_time::enabled() { frame_time::count(Metric::TypedPlain, self.typed_plain()); }
+        #[cfg(target_os = "macos")]
         self.name_typed_readers(lists);
 
         // Depth textures with a writable twin: before each command, the copies that bring the
