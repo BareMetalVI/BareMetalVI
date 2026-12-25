@@ -1,0 +1,830 @@
+//! `BAREMETAL_TYPED_ONCE`: the entry of a buffer that shaders read as typed, written once a submission.
+//!
+//! The read at the start of a submission ([`super`]) leaves a buffer of small strides to the GPU's translation, and every
+//! command whose shaders read it as typed then makes a texel buffer of it. That needs a texture, which the back end shares
+//! among all views that start in the same 256 elements ([`window`]): which one a view shows hangs on its address alone. So
+//! the read writes the entry itself where it knows the window's texture, and the commands find nothing left to do. A
+//! window it does not know is left to them, and learnt from the entry they write.
+//!
+//! Such an entry is a pure one ([`NativeHeap::pure`]) with a texture in it: it is written whenever it is read, and code
+//! that goes by stamps finds one that matches no slot. It does not own the texture. [`Windows`] does, for as long as the
+//! back end would keep it for itself, and as an entry or the GPU may still use it.
+use super::*;
+use crate::descriptor::{is_direct_guest_record, is_direct_guest_uav_record};
+use baremetal_backend::guest_descriptor::valid_slot;
+
+/// So many windows make a turn: several times what a frame uses.
+const TURN: usize = 16384;
+/// The textures let go of at once.
+const LET_GO: usize = 64;
+
+/// Where the shared texture of typed views starts for the GPU, and its elements as a power of two above the bytes of one.
+type Window = (u64, u32);
+
+/// The window of a view of `size` bytes at `gpu`, and the last word of its entry: the rule of `texbuf_window` in the Metal
+/// back end. `None` for a view that gets a texture of its own.
+fn window(gpu: u64, size: u64, stride: u32) -> Option<(Window, u64)> {
+    let (elem, bits) = (stride.trailing_zeros(), 8 + stride.trailing_zeros());
+    let (start, past) = (gpu >> bits << bits, gpu & ((1 << bits) - 1));
+    if past & u64::from(stride - 1) != 0 || size >> elem == 0 {
+        return None;
+    }
+    let skip = past >> elem;
+    let width = (skip + (size >> elem)).next_power_of_two().max(256);
+    (width <= 1 << 26).then_some((
+        (start, width.trailing_zeros() << 8 | stride),
+        size | skip << 32,
+    ))
+}
+
+/// The switch, with the textures known.
+pub(in crate::native) struct TypedOnce<D> {
+    mode: PrepMode,
+    /// Whether this submission goes the new way.
+    on: Cell<bool>,
+    windows: RefCell<Windows<D>>,
+    /// `verify`: the slots of this submission that were compared.
+    compared: RefCell<CacheSet<(u64, usize)>>,
+    differs: Cell<u64>,
+}
+
+impl<D> TypedOnce<D> {
+    pub(in crate::native) fn new(mode: PrepMode) -> Self {
+        let windows = Windows {
+            hot: CacheMap::default(),
+            cold: CacheMap::default(),
+            gone: VecDeque::new(),
+            turn: TURN,
+        };
+        Self {
+            mode,
+            on: Cell::new(false),
+            windows: RefCell::new(windows),
+            compared: RefCell::default(),
+            differs: Cell::new(0),
+        }
+    }
+
+    pub(in crate::native) fn verifies(&self) -> bool {
+        self.on.get() && self.mode == PrepMode::Verify
+    }
+
+    /// A command whose shaders read typed buffers found none left to make.
+    #[inline]
+    pub(in crate::native) fn count_skipped(&self) {
+        if self.on.get() {
+            frame_time::count(Metric::TypedSkipped, 1);
+        }
+    }
+
+    /// For the read of a submission that goes the new way.
+    pub(super) fn windows(&self) -> Option<RefMut<'_, Windows<D>>> {
+        self.on.get().then(|| self.windows.borrow_mut())
+    }
+
+    /// The textures over the released `pools`, to go with their buffers, and those on their way out.
+    pub(in crate::native) fn release(&self, pools: &[usize]) -> Vec<D> {
+        let Windows {
+            hot, cold, gone, ..
+        } = &mut *self.windows.borrow_mut();
+        let over = |_: &Window, kept: &mut Kept<D>| pools.contains(&kept.pool);
+        gone.drain(..)
+            .flat_map(|g| g.1)
+            .chain(
+                hot.extract_if(over)
+                    .chain(cold.extract_if(over))
+                    .map(|w| w.1.entry),
+            )
+            .collect()
+    }
+}
+
+/// The texture of a window.
+struct Kept<D> {
+    /// Its word in an entry.
+    texture: u64,
+    /// The title's pool it lies over.
+    pool: usize,
+    /// Holds it.
+    entry: D,
+}
+
+/// The textures of windows, in two generations as the back end keeps its own.
+pub(super) struct Windows<D> {
+    /// Those used since the last turn, and those used only between it and the one before.
+    hot: CacheMap<Window, Kept<D>>,
+    cold: CacheMap<Window, Kept<D>>,
+    /// Those of earlier turns, with the work that may still read them.
+    gone: VecDeque<(Option<u64>, Vec<D>)>,
+    turn: usize,
+}
+
+impl<D> Windows<D> {
+    fn texture(&mut self, window: Window) -> Option<u64> {
+        if let Some(kept) = self.hot.get(&window) {
+            return Some(kept.texture);
+        }
+        let kept = self.cold.remove(&window)?;
+        let texture = kept.texture;
+        self.hot.insert(window, kept);
+        Some(texture)
+    }
+}
+
+impl<B: DescriptorBackend> Scan<'_, B> {
+    /// Writes entry `index` for a buffer of small strides, as a texel buffer if a shader of this submission reads it as one
+    /// (`wanted`). Whether it did: else the GPU and the commands do.
+    pub(super) fn small_strides(
+        &mut self,
+        index: usize,
+        record: &[u8; 12],
+        tail: &[u8; 16],
+        wanted: bool,
+        pure: bool,
+    ) -> bool {
+        // An unfinished job would write over it, as in [`Self::read`].
+        let written = (pure || !self.handed.unfinished(index))
+            && self.buffer(index, tail, |scan, [gpu, _, size], stride| {
+                if wanted {
+                    let shared =
+                        is_direct_guest_record(record) && !is_direct_guest_uav_record(record);
+                    let (window, last) = window(gpu, size, stride).filter(|_| shared)?;
+                    return Some([gpu, scan.windows.as_mut()?.texture(window)?, last]);
+                }
+                // SAFETY: as in [`Self::write`].
+                let shown = unsafe { scan.entries.add(index).read() };
+                // A command of an earlier submission may still read it as typed.
+                let same = shown[1] != 0 && [shown[0], shown[2] & 0xffff_ffff] == [gpu, size];
+                if same {
+                    pure.then_some(shown)
+                } else {
+                    Some([gpu, 0, size])
+                }
+            });
+        if wanted {
+            *if written {
+                &mut self.found.typed
+            } else {
+                &mut self.found.typed_left
+            } += 1;
+        }
+        written
+    }
+}
+
+impl<B: DescriptorBackend> NativeHost<B> {
+    /// At the start of a submission, whose slots are read once if `runs`.
+    pub(super) fn begin_typed_once(&self, runs: bool) {
+        let once = &self.typed_once;
+        once.on.set(
+            runs && super::super::super::ab::Switch::TypedOnce.enabled(once.mode != PrepMode::Off),
+        );
+        if once.on.get() {
+            self.turn_windows(&mut once.windows.borrow_mut());
+        }
+        once.compared.borrow_mut().clear();
+    }
+
+    /// Lets go of the windows unused for a turn. The commands of the earlier submissions are in command buffers by now, and
+    /// this one's read is still to come.
+    fn turn_windows(&self, windows: &mut Windows<B::Descriptor>) {
+        if windows.hot.len() >= windows.turn {
+            let mut old = std::mem::replace(&mut windows.cold, std::mem::take(&mut windows.hot));
+            // The entry of a slot no table has reached since can still show one, for a shader that goes by its index.
+            let mut textures: CacheMap<u64, Window> = old
+                .iter()
+                .map(|(&window, kept)| (kept.texture, window))
+                .collect();
+            for (entries, count) in self
+                .heaps
+                .borrow()
+                .iter()
+                .filter_map(|heap| self.direct_pool_slots(heap))
+            {
+                for index in 0..count {
+                    // SAFETY: an entry of this coherent heap storage.
+                    let [_, texture, _] = unsafe { entries.add(index).read_volatile() };
+                    if texture == 0 {
+                        continue;
+                    }
+                    windows.hot.extend(
+                        textures
+                            .remove(&texture)
+                            .and_then(|window| old.remove_entry(&window)),
+                    );
+                }
+            }
+            windows.gone.push_back((
+                self.backend.work_mark(),
+                old.into_values().map(|kept| kept.entry).collect(),
+            ));
+        }
+        // A few at a time: thousands freed at once would hold up a frame.
+        let Some((mark, entries)) = windows.gone.front_mut() else {
+            return;
+        };
+        if mark.is_none_or(|mark| self.backend.work_done(mark)) {
+            entries.truncate(entries.len().saturating_sub(LET_GO));
+            if entries.is_empty() {
+                windows.gone.pop_front();
+            }
+        }
+    }
+
+    /// Keeps the texture of the read-only typed view that a command has just written in entry `index`, if others can share it.
+    pub(in crate::native) fn learn_window(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        (addr, size, stride): (u64, u64, u32),
+    ) {
+        if !self.typed_once.on.get() {
+            return;
+        }
+        let Some([gpu, texture, last]) = self.backend.argument_words(&heap.heap, index) else {
+            return;
+        };
+        let Some((window, _)) = window(gpu, size, stride).filter(|window| window.1 == last) else {
+            return;
+        };
+        let mut windows = self.typed_once.windows.borrow_mut();
+        if windows.texture(window).is_some() {
+            return;
+        }
+        // Not over a buffer of the host's own: that can go at any time.
+        let Some(pool) = self
+            .direct_pool_run(heap, addr, size, addr + size)
+            .and_then(|_| self.memory.mapping_at(addr))
+            .map(|m| m.pool)
+        else {
+            return;
+        };
+        let entry = self.backend.capture_descriptor(&heap.heap, index);
+        // At the end of its pool a texture is cut short.
+        let whole = self
+            .backend
+            .typed_texture(&entry)
+            .is_some_and(|t| t.2 >= 1 << (window.1 >> 8));
+        if whole {
+            windows.hot.insert(
+                window,
+                Kept {
+                    texture,
+                    pool,
+                    entry,
+                },
+            );
+        }
+    }
+
+    /// `verify`, before a command makes the texel buffers it still lacks in `range`, of which its shaders read those in
+    /// `mask`: what it would write over an entry that the read has written must be the same. Then the read's stays, else
+    /// today's.
+    #[cold]
+    pub(in crate::native) fn verify_typed_once(
+        &self,
+        heap: &NativeHeap<B>,
+        range: Range<usize>,
+        mask: Option<u64>,
+        (memory, epoch): (u64, u64),
+    ) {
+        let once = &self.typed_once;
+        let Some((entries, _)) = self.direct_pool_slots(heap).filter(|_| once.verifies()) else {
+            return;
+        };
+        for index in range.clone() {
+            let read = mask.is_none_or(|mask| {
+                mask.checked_shr((index - range.start) as u32).unwrap_or(0) & 1 != 0
+            });
+            if !read
+                || !heap.is_pure(index)
+                || !once.compared.borrow_mut().insert((heap.start, index))
+            {
+                continue;
+            }
+            // SAFETY: `index` is a slot of the heap, whose entries and two tables hold a row for each.
+            let shown = || unsafe {
+                (
+                    entries.add(index).read_volatile(),
+                    heap.addresses
+                        .borrow()
+                        .as_ref()
+                        .map(|p| p.ptr().cast::<[u32; 8]>().add(index).read_volatile()),
+                    heap.strides
+                        .borrow()
+                        .as_ref()
+                        .map(|p| p.ptr().cast::<u32>().add(index).read_volatile()),
+                )
+            };
+            let slot = self.read_guest_slot(heap, index, true);
+            let Some(slot) = slot.filter(valid_slot) else {
+                continue;
+            };
+            let (head, tail) = (
+                slot[..16].try_into().expect("16 bytes"),
+                slot[16..].try_into().expect("16 bytes"),
+            );
+            let ours = shown();
+            // Of another kind, or written by the title since the read.
+            let v = ours
+                .1
+                .map(|row| <[u32; 4]>::try_from(&row[..4]).expect("4 dwords"));
+            let slot_v = std::array::from_fn(|i| {
+                u32::from_le_bytes(slot[16 + 4 * i..20 + 4 * i].try_into().expect("4 bytes"))
+            });
+            if !is_typed_candidate_v(&tail) || v.is_some_and(|v| v != slot_v) {
+                continue;
+            }
+            heap.guest
+                .borrow_mut()
+                .claim_verified_slot_parts(index, head, tail, PrepMode::On);
+            self.promote_direct_guest_typed_range(heap, index..index + 1, None, memory, epoch);
+            frame_time::count(Metric::TypedCompared, 1);
+            let mut todays = shown();
+            // One the command cannot make is the GPU's to write, as a plain one.
+            if !heap.guest.borrow().promoted(index) {
+                todays.0 = [ours.0[0], 0, ours.0[2] & 0xffff_ffff];
+            }
+            // The back end can have forgotten the texture and made the same again.
+            if todays.0[1] != ours.0[1] && todays.0[1] != 0 {
+                let (_, size, stride) = vsharp_range(slot_v);
+                let windows = once.windows.borrow();
+                let kept = window(ours.0[0], size, stride)
+                    .and_then(|(window, _)| windows.hot.get(&window))
+                    .filter(|kept| kept.texture == ours.0[1]);
+                let made = self
+                    .backend
+                    .typed_texture(&self.backend.capture_descriptor(&heap.heap, index));
+                if made.is_some()
+                    && kept.is_some_and(|kept| self.backend.typed_texture(&kept.entry) == made)
+                {
+                    todays.0[1] = ours.0[1];
+                }
+            }
+            if todays == ours {
+                heap.mirrored.borrow_mut().remove(&index);
+                heap.guest
+                    .borrow_mut()
+                    .claim_non_guest(index, VIEW_TAG, PrepMode::On);
+                self.backend.release_entries(&heap.heap, &[index]);
+                // SAFETY: as above.
+                unsafe { entries.add(index).write(ours.0) };
+                continue;
+            }
+            heap.pure.borrow_mut()[index / 64] &= !(1 << (index % 64));
+            heap.title_views.borrow_mut().remove(&index);
+            frame_time::count(Metric::TypedDiffers, 1);
+            let n = once.differs.get() + 1;
+            once.differs.set(n);
+            if n <= 16 {
+                tracing::warn!(
+                    n,
+                    "BAREMETAL_TYPED_ONCE=verify: slot {index} of the heap at {:#x}: {ours:x?}, today {todays:x?}",
+                    heap.start
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::direct_vsharp::tests::{
+        Texel, Texels, cbv_vsharp, struct_vsharp, write_guest_slot,
+    };
+    use super::super::tests::{World, pool, random};
+    use super::*;
+    use crate::descriptor::DIRECT_GUEST_UAV_INDEX;
+    use crate::native::memory::PoolObserver;
+    use PrepMode::{Off, On, Verify};
+    use baremetal_backend::backend::ComputeBackend;
+
+    /// A host with the switch as given, whose GPU runs a submission when told to, over a back end that remembers `limit`
+    /// textures, each shared by the views that start in the same `window` elements.
+    fn world(mode: PrepMode, limit: usize, window: u64) -> World {
+        let mut world = World::new((On, false));
+        world.host.typed_once = TypedOnce::new(mode);
+        world
+            .host
+            .backend
+            .texels
+            .replace(Some(Texels::new(limit, window)));
+        world.host.backend.jobs.replace(Some(VecDeque::new()));
+        world.host.backend.recalls.set(true);
+        world
+    }
+
+    /// Submits commands. The mark after which the GPU has run them.
+    fn submit(world: &World, tables: &[(usize, usize, Option<u64>)]) -> u64 {
+        world.submit(tables);
+        if let Some(jobs) = &mut *world.host.backend.jobs.borrow_mut() {
+            jobs.push_back(Vec::new());
+        }
+        world.host.backend.work_mark().unwrap_or(0)
+    }
+
+    fn finish(world: &World, mark: u64) {
+        while !world.host.backend.work_done(mark) {
+            assert!(world.run_job());
+        }
+    }
+
+    fn made(world: &World) -> usize {
+        world
+            .host
+            .backend
+            .texels
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .made
+            .len()
+    }
+
+    /// The texture of entry word `texture`, if it still lives.
+    fn living(world: &World, texture: u64) -> Option<Rc<Texel>> {
+        world.host.backend.texels.borrow().as_ref().unwrap().made[texture as usize - 1].upgrade()
+    }
+
+    fn texture_at(world: &World, index: usize) -> u64 {
+        world
+            .host
+            .backend
+            .argument_words(&world.heap.heap, index)
+            .unwrap()[1]
+    }
+
+    /// A view in window `n` of the first pool.
+    fn view(n: u64) -> [u32; 4] {
+        struct_vsharp(0x7000_0000 + n * 1024 + 64, 32, 4)
+    }
+
+    /// Has a command read `v` from slot `index` as typed.
+    fn show(world: &mut World, index: usize, v: [u32; 4]) -> u64 {
+        write_guest_slot(&mut world.records[index], u32::MAX, 1, v);
+        submit(world, &[(index, 1, Some(1))])
+    }
+
+    #[test]
+    fn a_window_that_comes_back_still_has_its_texture() {
+        let mut world = world(On, 4, 256);
+        show(&mut world, 0, view(0));
+        assert!(!world.heap.is_pure(0), "the command makes the first");
+        show(&mut world, 1, view(0));
+        assert!(world.heap.is_pure(1) && texture_at(&world, 1) == 1);
+        // Then no entry shows it, and the back end forgets it.
+        for index in [0, 1] {
+            write_guest_slot(
+                &mut world.records[index],
+                u32::MAX,
+                2,
+                cbv_vsharp(0x7000_0400, 256),
+            );
+        }
+        submit(&world, &[(0, 2, None)]);
+        for n in 1..=8 {
+            let mark = show(&mut world, 2, view(n));
+            finish(&world, mark);
+        }
+        assert_eq!(made(&world), 9);
+        show(&mut world, 0, view(0));
+        assert!(
+            world.heap.is_pure(0) && texture_at(&world, 0) == 1 && made(&world) == 9,
+            "made anew"
+        );
+        assert!(living(&world, 1).is_some());
+    }
+
+    #[test]
+    fn a_texture_outlives_the_commands_that_read_it() {
+        let mut world = world(On, 4, 256);
+        world.host.typed_once.windows.borrow_mut().turn = 2;
+        for _ in 0..3 {
+            let mark = show(&mut world, 0, view(0));
+            finish(&world, mark);
+        }
+        // Empties the host's own cache of such entries.
+        world.host.memory.mapped(0x7003_0000, 0x1_0000, &pool(2), 0);
+        let last = show(&mut world, 0, view(0));
+        assert!(world.heap.is_pure(0));
+        for n in 1..=12 {
+            show(&mut world, 0, view(n));
+        }
+        assert!(
+            !world
+                .host
+                .typed_once
+                .windows
+                .borrow()
+                .hot
+                .contains_key(&window(0x3000_0040, 128, 4).unwrap().0)
+        );
+        assert!(
+            living(&world, 1).is_some(),
+            "the GPU has not run its command yet"
+        );
+        finish(&world, last);
+        for n in 13..=16 {
+            let mark = show(&mut world, 0, view(n));
+            finish(&world, mark);
+        }
+        assert!(living(&world, 1).is_none(), "nothing needs it any more");
+    }
+
+    #[test]
+    fn a_texture_goes_with_the_pool_it_lies_over() {
+        let mut world = world(On, 0, 256);
+        show(&mut world, 0, view(0));
+        show(&mut world, 1, struct_vsharp(0x7002_0040, 32, 4));
+        world.host.memory.mapped(0x7002_0000, 0x2_0000, &pool(3), 0);
+        world.host.memory.pool_released(&pool(2));
+        // Its last command is still to run.
+        let last = submit(&world, &[(0, 2, Some(3))]);
+        assert!(living(&world, 2).is_some());
+        finish(&world, last);
+        submit(&world, &[(0, 2, Some(3))]);
+        assert!(living(&world, 2).is_none() && living(&world, 1).is_some());
+        assert_eq!(
+            living(&world, texture_at(&world, 1)).map(|texel| texel.start),
+            Some(0x7000_0000)
+        );
+    }
+
+    #[test]
+    fn verify_counts_an_entry_that_differs_and_keeps_todays() {
+        let mut world = world(Verify, 4, 256);
+        for index in [0, 1] {
+            show(&mut world, index, view(index as u64));
+        }
+        let both = [(0, 2, Some(3))];
+        submit(&world, &both);
+        assert!(
+            world.host.typed_once.differs.get() == 0
+                && world.heap.is_pure(0)
+                && world.heap.is_pure(1)
+        );
+        // The first window with the texture of the second.
+        let mut windows = world.host.typed_once.windows.borrow_mut();
+        let second = windows
+            .hot
+            .extract_if(|_, kept| kept.texture == 2)
+            .next()
+            .unwrap()
+            .1;
+        *windows.hot.values_mut().next().unwrap() = second;
+        drop(windows);
+        submit(&world, &both);
+        assert_eq!(world.host.typed_once.differs.get(), 1);
+        assert_eq!([0, 1].map(|index| texture_at(&world, index)), [1, 2]);
+    }
+
+    /// The words of entry `index` that every shader reads, and its texture with the view's first element in it.
+    fn shown(world: &World, index: usize) -> ([u64; 2], Option<(Rc<Texel>, u64)>) {
+        let [gpu, texture, last] = world
+            .host
+            .backend
+            .argument_words(&world.heap.heap, index)
+            .unwrap();
+        let texel = (texture != 0).then(|| {
+            (
+                living(world, texture)
+                    .unwrap_or_else(|| panic!("entry {index} shows a texture that went")),
+                last >> 32,
+            )
+        });
+        ([gpu, last & 0xffff_ffff], texel)
+    }
+
+    /// What a submission may still read.
+    struct Reads {
+        mark: u64,
+        /// The textures its entries showed, for a shader that goes by the index.
+        textures: Vec<u64>,
+        /// Its typed slots, by their version.
+        typed: Vec<(usize, u32, ([u64; 2], u64))>,
+    }
+
+    /// Slots, tables and pools change at random, and the GPU is behind. With the switch on, comparing and changing, what a
+    /// submission reads as typed shows at once what it shows with the switch off, the rest once the GPU has translated it.
+    /// And neither a texture goes nor a typed entry changes that a command may still read.
+    #[test]
+    fn every_submission_shows_the_typed_views_of_todays_way() {
+        let (mut once, mut left, mut gone) = (0, 0, 0);
+        for seed in 1..=60 {
+            let mut random = random(seed);
+            // Also back ends with another rule than [`window`]: a texture for each view, and larger windows.
+            let window = [0, 512, 256, 256][seed as usize % 4];
+            let mut worlds = [Off, On, Verify, On].map(|mode| world(mode, 3, window));
+            // Here each entry is right at once.
+            worlds[0].host.backend.jobs.replace(None);
+            // With and without the short way for other views.
+            worlds[1].host.slots = SlotRuns::new(On, seed % 3 == 0);
+            worlds[2].host.slots = SlotRuns::new(Verify, seed % 3 == 0);
+            for world in &worlds {
+                world.host.typed_once.windows.borrow_mut().turn =
+                    if seed % 2 == 0 { 6 } else { 60 };
+                world.host.memory.mapped(0x7000_0000, 0x4_0000, &pool(2), 0);
+            }
+            let mut reads: [Vec<Reads>; 4] = Default::default();
+            let (mut versions, mut torn) = ([0u32; 200], [false; 200]);
+            for step in 0..60 {
+                for _ in 0..random(16) {
+                    let (index, kind, from) =
+                        (random(200) as usize, random(17), random(200) as usize);
+                    let (stride, generation) =
+                        ([4, 8, 16][random(3) as usize], 1 + random(3) as u32);
+                    // Few places, so that windows come back. The last is cut short in half of the pages.
+                    let (block, most) = [(0, 600), (0x1000, 600), (0x1_0000 - 768 * stride, 700)]
+                        [random(3) as usize];
+                    let past = random(16) * if random(8) == 0 { 4 } else { stride };
+                    let (at, count) = (
+                        0x7000_0000 + random(4) * 0x1_0000 + block + past,
+                        1 + random(most) as u32,
+                    );
+                    versions[index] += 1;
+                    for world in &mut worlds {
+                        let copied = world.records[from];
+                        let slot = &mut world.records[index];
+                        match kind {
+                            0..=7 => write_guest_slot(
+                                slot,
+                                u32::MAX,
+                                generation,
+                                struct_vsharp(at, count, stride as u32),
+                            ),
+                            8 => write_guest_slot(
+                                slot,
+                                DIRECT_GUEST_UAV_INDEX,
+                                generation,
+                                struct_vsharp(at, count, stride as u32),
+                            ),
+                            9 => write_guest_slot(
+                                slot,
+                                u32::MAX,
+                                generation,
+                                cbv_vsharp(at & !0xff, 256),
+                            ),
+                            10 => write_guest_slot(
+                                slot,
+                                u32::MAX,
+                                generation,
+                                struct_vsharp(at, 1 + count / 8, 32),
+                            ),
+                            11 => write_guest_slot(slot, u32::MAX, generation, NULL_VSHARP),
+                            12 => *slot = [0; 8],
+                            // Its writer is not done.
+                            13 => slot[4] ^= 0x100,
+                            _ => *slot = copied,
+                        }
+                    }
+                }
+                // Every page stays mapped: what a view of a hole shows is not the same in any two runs.
+                let (page, id, offset, change) = (
+                    random(4) as usize,
+                    2 + random(3) as usize,
+                    random(4) as usize,
+                    random(16),
+                );
+                if change < 4 {
+                    versions.iter_mut().for_each(|version| *version += 1);
+                }
+                for memory in worlds.iter().map(|world| &world.host.memory) {
+                    match change {
+                        0..=2 => memory.mapped(
+                            0x7000_0000 + page * 0x1_0000,
+                            0x1_0000,
+                            &pool(id),
+                            offset * 0x1_0000,
+                        ),
+                        3 => {
+                            memory.mapped(0x7000_0000, 0x4_0000, &pool(id % 3 + 2), 0);
+                            memory.pool_released(&pool(id));
+                        }
+                        _ => {}
+                    }
+                }
+                if random(4) == 0 {
+                    worlds[3].host.typed_once.mode = [Off, On][random(2) as usize];
+                }
+                let tables: Vec<_> = (0..random(6))
+                    .map(|_| {
+                        let (at, slots) = (random(200) as usize, 1 + random(90) as usize);
+                        let typed = (at..(at + 64).min(200))
+                            .filter(|&i| worlds[0].is_typed(i))
+                            .fold(0, |mask, i| mask | 1 << (i - at));
+                        (
+                            at,
+                            slots,
+                            (random(3) != 0).then(|| typed & random(u64::MAX)),
+                        )
+                    })
+                    .collect();
+                // Of a shorter table 16 are read.
+                let read = |index: usize| {
+                    tables
+                        .iter()
+                        .filter(move |t| (t.0..t.0 + t.1.max(16)).contains(&index))
+                };
+                let typed = |index: usize| {
+                    read(index).any(|t| {
+                        index - t.0 < 64 && t.2.is_some_and(|mask| mask >> (index - t.0) & 1 != 0)
+                    })
+                };
+                // No shader may read a slot whose writer is not done, nor what it then shows until a table reads a view there.
+                for (index, torn) in torn.iter_mut().enumerate() {
+                    let view = worlds[0].holds_view(index);
+                    let again = view == Some(true) && read(index).next().is_some();
+                    *torn = view == Some(false) || *torn && !again;
+                }
+                let runs = random(4);
+                for (n, (world, reads)) in worlds.iter().zip(&mut reads).enumerate() {
+                    let what = format!("seed {seed}, step {step}, world {n}");
+                    let mut now = Reads {
+                        mark: submit(world, &tables),
+                        textures: Vec::new(),
+                        typed: Vec::new(),
+                    };
+                    for index in 0..200 {
+                        let typed = typed(index);
+                        if torn[index] || !typed && world.heap.handed.borrow().unfinished(index) {
+                            continue;
+                        }
+                        let (ours, todays) = (shown(world, index), shown(&worlds[0], index));
+                        if ours.1.is_some() {
+                            now.textures.push(texture_at(world, index));
+                        }
+                        if world.holds_view(index) != Some(true) {
+                            continue;
+                        }
+                        assert!(
+                            !typed || ours == todays,
+                            "{what}, slot {index}: {ours:x?}, today {todays:x?}"
+                        );
+                        assert!(
+                            read(index).next().is_none() || ours.0 == todays.0,
+                            "{what}, slot {index}: {ours:x?}, today {todays:x?}"
+                        );
+                        if let Some((_, first)) = ours.1.filter(|_| typed) {
+                            now.typed.push((index, versions[index], (ours.0, first)));
+                        }
+                        if n == 1 && typed {
+                            *if world.heap.is_pure(index) {
+                                &mut once
+                            } else {
+                                &mut left
+                            } += 1;
+                        }
+                    }
+                    reads.push(now);
+                    reads.retain(|reads| !world.host.backend.work_done(reads.mark));
+                    for before in &*reads {
+                        for &texture in &before.textures {
+                            assert!(
+                                living(world, texture).is_some(),
+                                "{what}: texture {texture} went"
+                            );
+                        }
+                        for &(index, version, was) in &before.typed {
+                            let now = shown(world, index);
+                            assert!(
+                                versions[index] != version
+                                    || (now.0, now.1.clone().map_or(u64::MAX, |texel| texel.1))
+                                        == was,
+                                "{what}, slot {index} changed: {now:x?}, was {was:x?}"
+                            );
+                        }
+                    }
+                    for _ in 0..runs {
+                        world.run_job();
+                    }
+                }
+                assert_eq!(
+                    worlds[2].host.typed_once.differs.get(),
+                    0,
+                    "seed {seed}, step {step}"
+                );
+                assert_eq!(
+                    worlds[2].host.slots.differs.get(),
+                    0,
+                    "seed {seed}, step {step}: {}",
+                    worlds[2].host.slots.last.borrow()
+                );
+            }
+            gone += worlds[1]
+                .host
+                .backend
+                .texels
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .made
+                .iter()
+                .filter(|texel| texel.strong_count() == 0)
+                .count();
+        }
+        assert!(
+            once > 5_000 && gone > 1_000,
+            "{once} typed slots were written once and {left} left, {gone} textures went"
+        );
+    }
+}

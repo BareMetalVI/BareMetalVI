@@ -34,10 +34,11 @@ pub(super) enum Switch {
     ValueEvents,
     SlotViews,
     ShaderOptB,
+    TypedOnce,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 22] = [
+    const ALL: [(Self, switches::Switch); 23] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -60,6 +61,7 @@ impl Switch {
         (Self::ValueEvents, switches::VALUE_EVENTS),
         (Self::SlotViews, switches::SLOT_VIEWS),
         (Self::ShaderOptB, switches::SHADER_OPT_B),
+        (Self::TypedOnce, switches::TYPED_ONCE),
     ];
 
     /// The switch whose full name is `name`.

@@ -1561,6 +1561,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             frame_time::count(Metric::SlotOvertaken, u64::from(heap.handed.borrow().unfinished(index)));
             // The GPU no longer reads the title's record there, so the entry is good for this memory only.
             self.clean_tables.untell(heap.start, index, index + 1);
+            if !writable { self.learn_window(heap, index, (addr, size, stride)); }
         }
     }
 }

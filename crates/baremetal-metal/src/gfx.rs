@@ -500,6 +500,13 @@ impl Descriptor {
     pub fn is_whole_texture(&self) -> bool {
         self.keep.as_ref().is_some_and(|keep| objc2_foundation::NSObjectProtocol::respondsToSelector(&*keep.0, objc2::sel!(textureType)))
     }
+
+    /// The texture of a typed buffer view: its buffer, where it starts there, its elements and their format.
+    pub fn typed_texture(&self) -> Option<(usize, usize, usize, usize)> {
+        let texture = self.keep.as_ref()?.1.as_ref()?;
+        let buffer = Retained::as_ptr(&texture.buffer()?).cast::<()>() as usize;
+        Some((buffer, texture.bufferOffset(), texture.width(), texture.pixelFormat().0))
+    }
 }
 
 impl Heap {

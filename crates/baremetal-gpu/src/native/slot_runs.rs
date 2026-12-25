@@ -18,6 +18,10 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+#[path = "typed_once.rs"]
+mod typed_once;
+pub(super) use typed_once::TypedOnce;
+
 /// The console's memory page.
 const PAGE: u32 = 16;
 /// The title pages a V# can start in: a pool view's address has 40 bits.
@@ -268,6 +272,9 @@ struct Found {
     release: Vec<usize>,
     cleanup: Vec<usize>,
     strided: u64,
+    /// Buffers that a shader reads as typed: written as such, and left to its command.
+    typed: u64,
+    typed_left: u64,
     ranges: u64,
     empty: u64,
     light: u64,
@@ -296,6 +303,8 @@ struct Scan<'a, B: DescriptorBackend> {
     handed: Ref<'a, Handed>,
     /// [`SlotRuns::light`].
     light: bool,
+    /// With `BAREMETAL_TYPED_ONCE`.
+    windows: Option<RefMut<'a, typed_once::Windows<B::Descriptor>>>,
     deps: table_clean::Dependencies,
     found: Found,
 }
@@ -355,6 +364,11 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 self.found.left.push(index);
                 continue;
             }
+            if self.windows.is_some() && is_typed_candidate_v(&tail) && self.small_strides(index, &record, &tail, typed & bit != 0, pure & bit != 0) {
+                pure |= bit;
+                if (stamps | notes | guest | lit) & bit != 0 { self.forget(index); }
+                continue;
+            }
             // A command makes a texel buffer of such a view if a shader wants one, and an earlier one may still read it.
             let texels = is_typed_candidate_v(&tail)
                 && (!self.light || typed & bit != 0 || stamps & bit != 0 && self.stamps.get(&index).is_some_and(|s| s.record == record));
@@ -392,7 +406,11 @@ impl<B: DescriptorBackend> Scan<'_, B> {
 
     /// Writes entry `index` if its slot is a plain buffer view that one pool mapping holds.
     #[inline]
-    fn plain(&mut self, index: usize, tail: &[u8; 16]) -> bool {
+    fn plain(&mut self, index: usize, tail: &[u8; 16]) -> bool { self.buffer(index, tail, |_, words, _| Some(words)) }
+
+    /// [`Self::plain`] with the entry that `made` gives for the plain one's words and the stride, if it does.
+    #[inline]
+    fn buffer(&mut self, index: usize, tail: &[u8; 16], made: impl FnOnce(&mut Self, [u64; 3], u32) -> Option<[u64; 3]>) -> bool {
         let bits = u128::from_le_bytes(*tail);
         let v = [bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32];
         let (entry, address, stride) = if v == NULL_VSHARP {
@@ -406,10 +424,11 @@ impl<B: DescriptorBackend> Scan<'_, B> {
             if word == 0 { word = self.pages.look_up(self.host, self.heap, first); }
             let pages = ((addr + size - 1) >> PAGE) as usize - first + 1;
             if word == NONE || pages > (word & !BASE) as usize { return false; }
+            let Some(entry) = made(self, [(word & BASE) + (addr & 0xffff), 0, size], stride) else { return false };
             // Followed on remaps for shaders that read the entry by a computed index (#1066).
             self.title.insert(index, (addr, size, None));
             self.found.ranges += 1;
-            ([(word & BASE) + (addr & 0xffff), 0, size], [v[0], v[1], v[2], v[3], 0, 0, 0, 0], stride)
+            (entry, [v[0], v[1], v[2], v[3], 0, 0, 0, 0], stride)
         };
         self.write(index, entry, &address, [stride, 0]);
         true
@@ -495,6 +514,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !super::super::silent::on()
             && heap_set_trace().is_none();
         self.slots.on.set(on);
+        self.begin_typed_once(on);
         if on { self.read_slots(lists); } else { self.claim_queued_guest_views(); }
     }
 
@@ -585,7 +605,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 addresses: heap.addresses.borrow(), strides: heap.strides.borrow(),
                 stamps: heap.mirrored.borrow_mut(), notes: heap.pending_mirror.borrow_mut(), guest: heap.guest.borrow_mut(),
                 images: heap.images.borrow_mut(), title: heap.title_views.borrow_mut(), pure: heap.pure.borrow_mut(), views: heap.light.borrow_mut(),
-                handed: heap.handed.borrow(), light, deps, found: Found::default(),
+                handed: heap.handed.borrow(), light, windows: self.typed_once.windows(), deps, found: Found::default(),
             };
             scan.pure.resize(heap.count.div_ceil(64), 0);
             scan.views.fit(heap.count);
@@ -610,6 +630,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Metric::SlotReads, wanted.list.iter().map(|w| u64::from(w.1.count_ones())).sum()),
             (Metric::SlotViews, found.left.len() as u64),
             (Metric::SlotStrided, found.strided),
+            (Metric::TypedOnce, found.typed),
+            (Metric::TypedLeft, found.typed_left),
             (Metric::SlotRanges, found.ranges),
             (Metric::SlotEmpty, found.empty),
             (Metric::SlotLight, found.light),
@@ -758,6 +780,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for ((mut ours, plain, light), (index, slot)) in ours.into_iter().zip(before) {
             let (index, mut todays) = (*index, shown(*index, slot));
             let left = slot.as_ref().filter(|_| plain && todays.handed);
+            // `BAREMETAL_TYPED_ONCE` compares the rest of a texel buffer at the first command that reads it. Both leave one
+            // alone whose writer is not done.
+            let texels = ours.entry.filter(|entry| plain && entry[1] != 0 && todays.entry != ours.entry);
+            if let Some([gpu, _, size]) = texels { ours.entry = Some([gpu, 0, size & 0xffff_ffff]); }
             if let Some(slot) = left { todays = translated(slot, &ours); }
             // Any plain stamp will do: a slot whose writer is not done keeps the one it had.
             if plain { ours.stamp = Some((todays.stamp.unwrap_or_default().0, true)); }
@@ -777,6 +803,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.title_views.borrow_mut().insert(index, range);
                 }
                 if plain { heap.pure.borrow_mut()[index / 64] |= 1 << (index % 64); }
+                // SAFETY: as in `shown`.
+                if let Some(entry) = texels { unsafe { entries.add(index).write(entry) }; }
                 if light {
                     heap.images.borrow_mut().of.remove(&index);
                     release.push(index);
@@ -843,7 +871,7 @@ mod tests {
     use PrepMode::{Off, On, Verify};
 
     /// `0..n`, repeatable by seed.
-    fn random(seed: u64) -> impl FnMut(u64) -> u64 {
+    pub(super) fn random(seed: u64) -> impl FnMut(u64) -> u64 {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         move |n| {
             state ^= state << 13;
@@ -891,10 +919,10 @@ mod tests {
         }
     }
 
-    struct World {
-        records: Box<[[u32; 8]; 200]>,
-        host: NativeHost<DirectRecording>,
-        heap: Rc<NativeHeap<DirectRecording>>,
+    pub(super) struct World {
+        pub(super) records: Box<[[u32; 8]; 200]>,
+        pub(super) host: NativeHost<DirectRecording>,
+        pub(super) heap: Rc<NativeHeap<DirectRecording>>,
     }
 
     /// Resources of the title, with a version as `Rc` for each time one is registered.
@@ -902,7 +930,7 @@ mod tests {
 
     impl World {
         /// With the two switches as given.
-        fn new((mode, light): (PrepMode, bool)) -> Self {
+        pub(super) fn new((mode, light): (PrepMode, bool)) -> Self {
             let mut records = Box::new([[0u32; 8]; 200]);
             let (mut host, heap) = setup_direct_host(&mut records[..]);
             host.slots = SlotRuns::new(mode, light);
@@ -936,23 +964,29 @@ mod tests {
             list
         }
 
+        /// The entry the GPU makes of a buffer view.
+        fn entry_of(&self, v: [u32; 4]) -> [u64; 3] {
+            let (addr, size, _) = vsharp_range(v);
+            self.host.memory.mapping_at(addr).map_or([0; 3], |m| [m.base as u64 + m.offset + (addr - m.at), 0, size])
+        }
+
         /// The GPU runs its oldest job, if it has one.
-        fn run_job(&self) -> bool {
+        pub(super) fn run_job(&self) -> bool {
             let backend = &self.host.backend;
             let Some(job) = backend.jobs.borrow_mut().as_mut().and_then(VecDeque::pop_front) else { return false };
             let (entries, _) = backend.direct_pool_slots_ptr(&self.heap.heap).unwrap();
             // SAFETY: only this thread uses the heap, and a job names entries of it.
-            for entry in job { unsafe { entries.add(entry.index as usize).write(entry_of(entry.v)) }; }
+            for entry in job { unsafe { entries.add(entry.index as usize).write(self.entry_of(entry.v)) }; }
             backend.ran.set(backend.ran.get() + 1);
             true
         }
 
-        fn submit(&self, tables: &[(usize, usize, Option<u64>)]) {
+        pub(super) fn submit(&self, tables: &[(usize, usize, Option<u64>)]) {
             self.host.execute(&(), &[&self.list(tables)], &[], &[]).unwrap();
         }
 
         /// Whether slot `index` holds a view and its writer is done with it; `None` for no view.
-        fn holds_view(&self, index: usize) -> Option<bool> {
+        pub(super) fn holds_view(&self, index: usize) -> Option<bool> {
             let slot = self.records[index];
             let mut done = slot;
             write_guest_slot(&mut done, slot[1], slot[2], [slot[4], slot[5], slot[6], slot[7]]);
@@ -968,7 +1002,7 @@ mod tests {
         /// Whether entry `index` is a texel buffer, which `write_typed_buffer` marks with a texture of 1.
         fn promoted(&self, index: usize) -> bool { self.host.backend.argument_words(&self.heap.heap, index).unwrap()[1] == 1 }
 
-        fn is_typed(&self, index: usize) -> bool {
+        pub(super) fn is_typed(&self, index: usize) -> bool {
             let mut tail = [0; 16];
             for (bytes, dword) in tail.chunks_exact_mut(4).zip(&self.records[index][4..]) { bytes.copy_from_slice(&dword.to_le_bytes()); }
             is_typed_candidate_v(&tail)
@@ -990,7 +1024,7 @@ mod tests {
             let mut entry = self.host.backend.argument_words(&self.heap.heap, index).unwrap();
             // Above the pools: the null view or a span, buffers of this host's own.
             entry[0] = entry[0].min(1 << 32);
-            if self.promoted(index) { entry[1] = 0; }
+            if self.promoted(index) { entry = [entry[0], 0, entry[2] & 0xffff_ffff]; }
             if entry == [1 << 32, 0, 0] && address == [0; 8] { entry = [0; 3]; }
             // One of an older view can outlive an empty slot with the switch off, and is not used where the GPU translates.
             let (claimed, at) = (self.heap.guest.borrow().claims(index), vsharp_range(address[..4].try_into().unwrap()).0);
@@ -1011,13 +1045,7 @@ mod tests {
         View::Placed(false, res, desc)
     }
 
-    /// The entry of a buffer in the first pool.
-    fn entry_of(v: [u32; 4]) -> [u64; 3] {
-        let (addr, size, _) = vsharp_range(v);
-        if addr == 0 { [0; 3] } else { [addr - 0x4000_0000, 0, size] }
-    }
-
-    fn pool(id: usize) -> PoolInfo {
+    pub(super) fn pool(id: usize) -> PoolInfo {
         PoolInfo { id, base: 0x2000_0000 * id + 0x1000_0000, len: 0x4_0000, memory_entry: None }
     }
 

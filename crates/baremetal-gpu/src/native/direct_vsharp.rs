@@ -459,6 +459,49 @@ pub(super) mod tests {
         }
     }
 
+    /// The texture a typed view shows: where it starts for the GPU, its elements and their format.
+    #[derive(Debug, PartialEq)]
+    pub(in super::super) struct Texel {
+        pub(in super::super) start: u64,
+        pub(in super::super) width: u64,
+        format: Format,
+        writable: bool,
+    }
+
+    /// The textures of typed views, as with Metal: neighbours can share one, and it lives as long as something holds it: the
+    /// back end itself, a captured descriptor, or a heap entry and the work before that went.
+    #[derive(Default)]
+    pub(in super::super) struct Texels {
+        /// The views that start in the same so many elements share one (0: each has its own).
+        window: u64,
+        /// Those the back end made or used last, `limit` at most, with their entry word.
+        kept: Vec<(u64, Rc<Texel>)>,
+        limit: usize,
+        shown: HashMap<usize, Rc<Texel>>,
+        retired: Vec<(u64, Rc<Texel>)>,
+        /// Every one made, in order: the first has the entry word 1.
+        pub(in super::super) made: Vec<std::rc::Weak<Texel>>,
+    }
+
+    impl Texels {
+        pub(in super::super) fn new(limit: usize, window: u64) -> Self { Self { limit, window, ..Self::default() } }
+
+        /// The texture for a typed view, with its entry word.
+        fn texture(&mut self, texel: Texel) -> (u64, Rc<Texel>) {
+            let kept = match self.kept.iter().position(|kept| *kept.1 == texel) {
+                Some(at) => self.kept.remove(at),
+                None => {
+                    let texel = Rc::new(texel);
+                    self.made.push(Rc::downgrade(&texel));
+                    (self.made.len() as u64, texel)
+                }
+            };
+            self.kept.push(kept.clone());
+            if self.kept.len() > self.limit { self.kept.remove(0); }
+            kept
+        }
+    }
+
     #[derive(Default)]
     pub(in super::super) struct DirectRecording {
         inner: Recording,
@@ -470,12 +513,47 @@ pub(super) mod tests {
         pub(in super::super) ran: Cell<u64>,
         /// Whether a job leaves alone what the CPU wrote since it was made, as with Metal.
         pub(in super::super) recalls: Cell<bool>,
+        /// `None`: every typed view shows the texture 1.
+        pub(in super::super) texels: RefCell<Option<Texels>>,
     }
 
     impl DirectRecording {
         fn recall(&self, index: usize) {
             let mut jobs = self.jobs.borrow_mut();
             for job in jobs.iter_mut().flatten().filter(|_| self.recalls.get()) { job.retain(|e| e.index as usize != index); }
+        }
+
+        /// Entry `index` holds `texel` from now on. The work before still reads what it held.
+        fn holds(&self, index: usize, texel: Option<Rc<Texel>>) {
+            let Some(texels) = &mut *self.texels.borrow_mut() else { return };
+            let old = match texel {
+                Some(texel) => texels.shown.insert(index, texel),
+                None => texels.shown.remove(&index),
+            };
+            texels.retired.retain(|r| !self.work_done(r.0));
+            texels.retired.extend(self.work_mark().map(|mark| mark + 1).zip(old));
+        }
+
+        /// The texture word of the entry of a typed view, which entry `index` holds from now on, and the view's first element in
+        /// that texture. None for a view that starts inside an element.
+        fn texel(&self, index: usize, gpu: u64, size: u64, format: Format, writable: bool) -> (u64, u64) {
+            let elem = format.block().1 as u64;
+            let window = self.texels.borrow().as_ref().map_or(256, |texels| texels.window);
+            let from = |align: u64| (gpu / align * align, (gpu % align + size) / elem);
+            let (mut start, used) = from(window.max(1) * elem);
+            // As if a buffer ended every 128 KiB.
+            let mut width = used.next_power_of_two().max(window).min((0x2_0000 - start % 0x2_0000) / elem);
+            if writable || window == 0 || width < used { (start, width) = from(16); }
+            let texel = Texel { start, width, format, writable };
+            let made = self.texels.borrow_mut().as_mut().map(|texels| (gpu % elem == 0).then(|| texels.texture(texel)));
+            match made {
+                None => (1, (gpu - start) / elem),
+                Some(None) => (0, 0),
+                Some(Some((number, texel))) => {
+                    self.holds(index, Some(texel));
+                    (number, (gpu - start) / elem)
+                }
+            }
         }
     }
 
@@ -536,6 +614,7 @@ pub(super) mod tests {
         }
         fn write_buffer(&self, h: &Self::Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
             self.recall(i);
+            self.holds(i, None);
             let gpu = self.gpu_address(b, p);
             h.entries.borrow_mut().insert(i, (gpu as usize, n));
             if i < h.slots.len() {
@@ -548,6 +627,7 @@ pub(super) mod tests {
         }
         fn write_buffer_words(&self, h: &Self::Heap, i: usize, _: &RecordedBuffer, w: [u64; 3], n: u32) {
             self.recall(i);
+            self.holds(i, None);
             h.entries.borrow_mut().insert(i, (w[0] as usize, n));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -561,17 +641,19 @@ pub(super) mod tests {
             b: &RecordedBuffer,
             p: *const u8,
             n: u32,
-            _: Format,
-            _: bool,
+            format: Format,
+            writable: bool,
         ) -> bool {
             self.write_buffer(h, i, b, p, n);
-            // Its texture.
+            let gpu = self.gpu_address(b, p);
+            let (texture, skip) = self.texel(i, gpu, u64::from(n), format, writable);
             // SAFETY: as in `write_buffer`.
-            if i < h.slots.len() { unsafe { (h.slots.as_ptr() as *mut [u64; 3]).add(i).cast::<u64>().add(1).write(1) }; }
+            if i < h.slots.len() { unsafe { (h.slots.as_ptr() as *mut [u64; 3]).add(i).write([gpu, texture, u64::from(n) | skip << 32]) }; }
             true
         }
         fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, _: f32) {
             self.recall(i);
+            self.holds(i, None);
             h.entries.borrow_mut().insert(i, (*t, 1));
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -583,6 +665,7 @@ pub(super) mod tests {
         }
         fn clear_entry(&self, h: &Self::Heap, i: usize) {
             self.recall(i);
+            self.holds(i, None);
             h.entries.borrow_mut().remove(&i);
             if i < h.slots.len() {
                 // SAFETY: test owns heap exclusively during single-threaded unit tests.
@@ -627,7 +710,7 @@ pub(super) mod tests {
     }
 
     impl DescriptorBackend for DirectRecording {
-        type Descriptor = [u64; 3];
+        type Descriptor = ([u64; 3], Option<Rc<Texel>>);
         type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
         fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
             crate::native::host::DirectHeapWriter::new(self, heap)
@@ -656,6 +739,7 @@ pub(super) mod tests {
             let mut entries = heap.entries.borrow_mut();
             let mut released = heap.released.borrow_mut();
             for &i in indices {
+                self.holds(i, None);
                 entries.remove(&i);
                 released.push(i);
             }
@@ -670,13 +754,19 @@ pub(super) mod tests {
         fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
             heap.slots.get(index).copied()
         }
-        fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> [u64; 3] {
-            heap.slots[index]
+        fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
+            (heap.slots[index], self.texels.borrow().as_ref().and_then(|t| t.shown.get(&index).cloned()))
         }
-        fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &[u64; 3]) {
+        fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
             self.recall(index);
+            self.holds(index, entry.1.clone());
             // SAFETY: test owns heap exclusively during single-threaded unit tests.
-            unsafe { (heap.slots.as_ptr() as *mut [u64; 3]).add(index).write(*entry) };
+            unsafe { (heap.slots.as_ptr() as *mut [u64; 3]).add(index).write(entry.0) };
+        }
+        fn typed_texture(&self, entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+            // One that shows every view.
+            let Some(texel) = &entry.1 else { return (entry.0[1] == 1).then_some((0, 0, usize::MAX, 0)) };
+            Some((0, texel.start as usize, texel.width as usize, texel.format as usize))
         }
     }
 
