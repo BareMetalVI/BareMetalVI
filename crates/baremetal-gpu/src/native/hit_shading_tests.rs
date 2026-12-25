@@ -67,7 +67,7 @@ fn hit_shading_is_left_out_only_while_no_ray_can_hit() {
     assert!(!recorded(on_hit, record) && !recorded(on_asks, groups));
     runs(on_other, record);
     hit_shading::TEST_ALL.set(false);
-    runs(on_asks, groups);
+    with_mode(PrepMode::Off, || runs(on_asks, groups));
     with_mode(PrepMode::On, || {
         if crate::native::shaders::builder_runs() {
             return runs(on_hit, record);
