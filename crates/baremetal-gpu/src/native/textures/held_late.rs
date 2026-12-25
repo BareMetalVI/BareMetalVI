@@ -2,6 +2,9 @@
 //! the view slots and texture names it uses are read then. Here they are read again once the awaited values are there.
 //! What has changed by then that work may have written, and the list went without it.
 //!
+//! The scan takes every word of every buffer it finds for a name, also past the end of the tables a program declares.
+//! So a texture that came to a named slot is only missed if a program of the list takes a view at that word.
+//!
 //! Not seen: a write between the encoding and the first look at the end of the same pump, and what GPU work writes in
 //! the title's copy of a texture.
 use super::*;
@@ -86,24 +89,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let running = progress.zip(s.number).is_some_and(|((_, done), number)| done < number);
             pieces += 1;
             slots += (declared.len() + names.len()) as u64;
-            let fault = |at: u64, then: Option<Slot>, now: Slot, word: Option<String>| {
-                static LOGGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-                if LOGGED[usize::from(running)].fetch_add(1, Relaxed) < 16 {
-                    tracing::warn!(running, word, "BAREMETAL_VALUE_EVENTS=verify: view slot {at:#x} was {then:02x?} when its list went, {now:02x?} when the value came");
+            let fault = |at: u64, then: Option<Slot>, now: Slot, read: bool, words: Option<String>| {
+                static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+                if LOGGED[usize::from(running) * 2 + usize::from(read)].fetch_add(1, Relaxed) < 16 {
+                    tracing::warn!(running, read, words, "BAREMETAL_VALUE_EVENTS=verify: view slot {at:#x} was {then:02x?} when its list went, {now:02x?} when the value came");
                 }
-                1
+                u64::from(read)
             };
             let mut found = [0; 3];
             for (&(at, then), &(_, now)) in first.declared.iter().zip(&declared) {
                 if then != now {
-                    found[0] += fault(at, Some(then), now, None);
+                    found[0] += fault(at, Some(then), now, true, None);
                 }
             }
             for (&at, &now) in names.iter().filter(|(at, now)| first.named.get(at) != Some(now)) {
                 found[1] += 1;
-                if self.lacks_texture(at) {
-                    let word = noted.as_ref().and_then(|noted| self.word_that_names(noted, at));
-                    found[2] += fault(at, first.named.get(&at).copied(), now, word);
+                if self.lacks_texture(at)
+                    && let Some((read, words)) = noted.as_ref().and_then(|noted| self.read_by(&s.lists, noted, at))
+                {
+                    found[2] += fault(at, first.named.get(&at).copied(), now, read, Some(words));
                 }
             }
             if running {
@@ -167,15 +171,46 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         })
     }
 
-    /// The first word in the buffers read that is the index of the slot at `at`, for the log: what read the buffer, its
-    /// address and length, and the word's offset. A word far into a buffer may be another list's.
-    fn word_that_names(&self, noted: &HeldScan<B>, at: u64) -> Option<String> {
-        let index = (self.host.heap_at(at)?.1 as u32).to_le_bytes();
-        let mut buf = Vec::new();
-        noted.bufs.iter().find_map(|b| {
+    /// Whether a program of `lists` may take a view at a word that is the index of the slot at `at`, and for the log
+    /// where these words are: in which entry of which program's table, how many it declares, the offset in the buffer.
+    fn read_by(&self, lists: &[Rc<NativeList<B>>], noted: &HeldScan<B>, at: u64) -> Option<(bool, String)> {
+        let index = self.host.heap_at(at)?.1;
+        let (mut buf, mut words) = (Vec::new(), Vec::new());
+        for b in &noted.bufs {
             let n = read_buffer(&self.host.memory(), &mut buf, b.addr, b.len, b.fallback);
-            let word = buf[..n].as_chunks::<4>().0.iter().position(|w| *w == index)?;
-            Some(format!("{} {:#x}+{:#x} of {:#x}", b.src, b.addr, word * 4, b.len))
-        })
+            let all = buf[..n].as_chunks::<4>().0.iter().enumerate();
+            words.extend(all.filter(|(_, w)| u32::from_le_bytes(**w) as usize == index).map(|(i, _)| (b, i * 4)));
+        }
+        let mut read = noted.deps.words.iter().any(|(_, w)| w.is_some_and(|w| texture_index(w) == index));
+        let mut found = Vec::new();
+        let lists: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+        for (root, binding) in self.host.table_commands(&lists) {
+            let Some(b) = binding.filter(|b| is_heap_draw(b)) else { continue };
+            for (slot, r) in root.iter().enumerate() {
+                match r {
+                    Some(Root::Constants(c)) => read |= c.iter().any(|&w| w as usize == index),
+                    Some(Root::View(a)) => read |= words.iter().any(|(b, _)| b.addr == *a),
+                    Some(Root::Table(heap, first)) if heap.kind == HeapKind::Resource => {
+                        for entry in *first..table_span_end(b, slot, *first, heap) {
+                            let view = self.host.entry_buffer(heap, entry).map(|(addr, _)| addr);
+                            for (buffer, offset) in words.iter().filter(|(b, _)| Some(b.addr) == view) {
+                                let taken = b.takes_index(slot, entry - first, *offset);
+                                read |= taken;
+                                found.push(format!(
+                                    "{} {:#x}+{offset:#x} of {:#x} in entry {} of {} of table {slot} of {}, taken {taken}",
+                                    buffer.src, buffer.addr, buffer.len, entry - first, table_check_count(slot, binding, 0), b.name
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        read |= found.is_empty();
+        found.sort_unstable();
+        found.dedup();
+        found.truncate(4);
+        Some((read, found.join("; ")))
     }
 }
