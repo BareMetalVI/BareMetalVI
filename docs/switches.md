@@ -259,7 +259,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SKIP_DRAWS` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored |
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
-| `BAREMETAL_SLOT_COPIES` | bool | off | only 1 | experimental | With SLOT_RUNS, the views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25) (needs `BAREMETAL_SLOT_RUNS`) |
+| `BAREMETAL_SLOT_COPIES` | bool | off | only 1 | experimental | With SLOT_RUNS, views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25) (needs `BAREMETAL_SLOT_RUNS`) |
 | `BAREMETAL_SLOT_RUNS` | enum | off | value | experimental | 1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15) |
 | `BAREMETAL_SLOT_VIEWS` | bool | off | only 1 | experimental | With SLOT_RUNS, cached views, empty slots and small strides are written without a stamp each too (expires 2027-01-15) (needs `BAREMETAL_SLOT_RUNS`) |
 | `BAREMETAL_SMALL_CUTS` | enum | 0 | value | experimental | 1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15) |

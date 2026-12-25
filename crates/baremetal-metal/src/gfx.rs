@@ -1277,6 +1277,7 @@ impl StaticSamplers {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MeshDispatch {
     threads: MTLSize,
     object_threads: MTLSize,
@@ -3302,6 +3303,13 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     *key.finalize().as_bytes()
 }
 
+/// [`render_key`] of what Metal compiles; the rest is set at each draw ([`encode_render_draws_slice`]).
+fn compiled_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
+    let mesh = d.mesh.as_ref().map(|mesh| MeshPipelineDesc { ..*mesh });
+    let raster = Raster { layer_step: d.raster.layer_step, ..Raster::default() };
+    render_key(&RenderPipelineDesc { mesh, depth_test: None, cull: Cull::None, stencil: None, raster, ..*d })
+}
+
 /// What a compiler crash is remembered by: the stages' DXIL and the converter target their
 /// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
 /// before, so default runs keep what earlier runs remembered.
@@ -3337,12 +3345,7 @@ impl GraphicsBackend for Metal {
         d: &RenderPipelineDesc<'_>,
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
-        let key = render_key(d);
-        let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some() || crate::metal::render_offlock(), || {
-            let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
-            Ok(move || compiler.render(&owned.desc()))
-        })?;
-        made.map(|made| made.and_then(|(pso, mesh)| self.finish_render(d, pso, mesh))).transpose()
+        self.render_pipeline_within(d, wait, baremetal_core::switches::COMPUTE_AHEAD.var().is_ok())
     }
 
     fn render_pipeline_targetless(&self, p: &RenderPipeline) -> bool {
@@ -4174,6 +4177,28 @@ impl Metal {
         owed
     }
 
+    /// `create_render_pipeline_within`. With `share` one state serves all pipelines that differ only in
+    /// what a draw sets, as the title's do in cull mode and stencil masks: none of them waits for a job.
+    fn render_pipeline_within(&self, d: &RenderPipelineDesc<'_>, wait: std::time::Duration, share: bool) -> Result<Option<RenderPipeline>, String> {
+        let key = if share { compiled_key(d) } else { render_key(d) };
+        let there = self.compiled_render.borrow().get(&key).cloned();
+        let made = match there {
+            Some(compiled) => {
+                frame_time::count(Metric::PipeShared, 1);
+                Some(Ok(compiled))
+            }
+            None => crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some() || crate::metal::render_offlock(), || {
+                let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
+                Ok(move || compiler.render(&owned.desc()))
+            })?,
+        };
+        let Some((pso, mesh)) = made.transpose()? else { return Ok(None) };
+        if share {
+            self.compiled_render.borrow_mut().insert(key, (pso.clone(), mesh.clone()));
+        }
+        self.finish_render(d, pso, mesh).map(Some)
+    }
+
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
     fn finish_render(&self, d: &RenderPipelineDesc<'_>, pso: RenderState, mesh: Option<MeshDispatch>) -> Result<RenderPipeline, String> {
         let has_stencil = d.depth == Some(Format::D32FloatS8);
@@ -4221,6 +4246,8 @@ impl Metal {
 }
 
 pub(crate) type RenderState = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+/// What Metal compiles of a render or mesh pipeline.
+pub(crate) type Compiled = (RenderState, Option<MeshDispatch>);
 
 /// The mesh and object stages retained until their compile thread finishes.
 struct OwnedMesh {
@@ -7922,6 +7949,36 @@ mod render_target_tests {
         REFUSE_DEPTH_STATE.with(|r| r.set(false));
         assert!(made.is_err(), "a pipeline without its depth state must not be made");
         assert!(metal.finish_render(&desc, pso, None).unwrap().depth.is_some());
+    }
+
+    /// The state is there at once for a pipeline of the same programs and targets, which keeps its
+    /// own cull mode, depth test, stencil and bias.
+    #[test]
+    fn pipelines_that_differ_in_what_a_draw_sets_share_what_metal_compiled() {
+        let metal = Metal::new().expect("Metal device");
+        let first = || RenderPipelineDesc { vs: &[1], color: &[Format::Rgba8Unorm], depth: Some(Format::D32Float), ..Default::default() };
+        let state = green_pipeline(&metal, true, None).pso;
+        metal.compiled_render.borrow_mut().insert(compiled_key(&first()), (state.clone(), None));
+        let face = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, compare: Compare::Always };
+        let again = RenderPipelineDesc {
+            cull: Cull::Front,
+            depth_test: Some((true, Compare::GreaterEqual)),
+            stencil: Some(StencilState { read_mask: 0xff, write_mask: 0x4f, back_masks: (0xff, 0x4f), front: face, back: face }),
+            raster: Raster { front_ccw: true, wireframe: true, depth_clip: false, depth_bias: (1.0, 2.0, 3.0), layer_step: 0 },
+            ..first()
+        };
+        let made = metal.render_pipeline_within(&again, std::time::Duration::ZERO, true).unwrap().expect("no compile");
+        assert_eq!((made.pso, made.cull, made.raster), (state, Some(MTLCullMode::Front), again.raster));
+        assert!(made.depth.is_some());
+
+        let key = compiled_key(&first());
+        assert_ne!(compiled_key(&RenderPipelineDesc { vs: &[2], ..first() }), key);
+        assert_ne!(compiled_key(&RenderPipelineDesc { color: &[Format::Rgba16Float], ..first() }), key);
+        assert_ne!(compiled_key(&RenderPipelineDesc { depth: None, ..first() }), key);
+        let layered = Raster { layer_step: 4, ..Default::default() };
+        assert_ne!(compiled_key(&RenderPipelineDesc { raster: layered, ..first() }), key);
+        let masked = [ColorState { write_mask: 1, ..Default::default() }];
+        assert_ne!(compiled_key(&RenderPipelineDesc { color_state: &masked, ..first() }), key);
     }
 
     /// The state bound when a draw without depth state follows one with is made with the device,

@@ -5701,7 +5701,7 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
-    let prepared = in_rounds(shaders.iter().collect(), done, |t, open| t.prepare_compute_round(open));
+    let prepared = in_rounds(&shaders, done, |t, open| t.prepare_compute_round(open));
     with_title(|t| t.pair_second_forms(&shaders));
     if super::shaders::second_bits() != 0 {
         let programs = with_title(|t| t.host.second_forms.borrow().len());
@@ -5713,7 +5713,7 @@ pub fn prepare_compute(
 /// The rounds of [`prepare_compute`]: `round` gets what is open and returns what still is, how many
 /// it made and how many failed.
 pub(super) fn in_rounds<T>(
-    items: Vec<T>,
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     done: &std::sync::atomic::AtomicUsize,
     mut round: impl FnMut(&mut MetalTitle, Vec<T>) -> (Vec<T>, usize, usize),
 ) -> PreparedCompute {
@@ -5723,8 +5723,8 @@ pub(super) fn in_rounds<T>(
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut made, mut failed) = (0, 0);
-    let total = items.len();
     let mut waiting = items.into_iter();
+    let total = waiting.len();
     let mut open = Vec::new();
     loop {
         open.extend(waiting.by_ref().take(OPEN - open.len()));

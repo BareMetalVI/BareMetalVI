@@ -43,7 +43,7 @@ mod tests {
     /// when each was mirrored, whether a table reaches it or not.
     #[test]
     fn copies_read_together_show_what_a_mirror_of_each_shows() {
-        let (mut light, mut waited) = ([0; 2], 0);
+        let (mut light, mut waited, mut found) = ([0; 2], 0, 0);
         for seed in 1..=60 {
             let mut random = random(seed);
             let mut worlds = [(On, false), (On, true), (Verify, true)].map(|(mode, copies)| {
@@ -52,13 +52,16 @@ mod tests {
                 if seed % 2 == 0 { world.host.mirror_cache_limit = 4; }
                 world
             });
-            let (mut alive, mut typed) = ([false; TEXTURES.len()], [false; 200]);
+            // What the views in the slots are of: typed buffers, or which texture until that is released. The host makes no
+            // writable view of a whole texture.
+            let (mut alive, mut typed, mut names) = ([false; TEXTURES.len()], [false; 200], [None::<usize>; 200]);
             for step in 0..50 {
-                for (key, alive) in TEXTURES.into_iter().zip(&mut alive) {
+                for (few, (key, alive)) in TEXTURES.into_iter().zip(&mut alive).enumerate() {
                     match random(if *alive { 30 } else { 3 }) {
                         0 if *alive => {
                             for world in &worlds { world.host.release_resource(key); }
                             crate::descriptor::forget(key);
+                            names.iter_mut().for_each(|name| *name = name.filter(|&n| n != few));
                             *alive = false;
                         }
                         1 => {
@@ -78,6 +81,7 @@ mod tests {
                     let (at, size) = (0x7000_0000 + random(4) * 0x1_0000 + random(200) * 256, 16 * (1 + random(180) as u32));
                     let stride = [4, 8, 16, 32, 48][random(5) as usize];
                     typed[index] = if kind < 9 { kind == 8 } else { typed[from] };
+                    names[index] = match kind { 0..=3 | 8 => None, 4..=7 if alive[few] => (kind != 7).then_some(few), _ => names[from] };
                     written.insert(index);
                     for world in &mut worlds {
                         let copied = world.records[from];
@@ -112,17 +116,21 @@ mod tests {
                 for world in &worlds { world.submit(&tables); }
                 for index in 0..200 {
                     let [each, together, verified] = [0, 1, 2].map(|n| { let shown = worlds[n].shown(index).0; (shown.0, shown.1, shown.2) });
-                    // The read also clears the entry of a slot without a view. A view of a texture that is gone leaves what the
-                    // entry showed, until a table that reads it finds the texture back: a slot that showed it before can have it
-                    // earlier, and which slots did hangs on the clearing.
+                    if let Some(few) = names[index] {
+                        assert_eq!(together.0[1] as usize & !0xff, TEXTURES[few], "seed {seed}, step {step}, slot {index}: {each:x?}, {together:x?}");
+                        found += 1;
+                    }
+                    // The read also clears the entry of a slot without a view. A view that cannot be made, as its texture was
+                    // released, leaves what the entry showed, and that hangs on the clearing.
                     let cleared = worlds[0].holds_view(index).is_none() && together.0 == [0; 3];
-                    let waits = worlds[1].heap.pending_mirror.borrow().contains_key(&index);
+                    let waits = names[index].is_none() && worlds[1].heap.pending_mirror.borrow().contains_key(&index);
                     waited += usize::from(waits && together != each);
                     assert!(together == verified && (together == each || cleared || waits), "seed {seed}, step {step}, slot {index}: {each:x?}, {together:x?}, {verified:x?}");
                 }
                 assert_eq!(worlds[2].host.slots.differs.get(), 0, "seed {seed}, step {step}: {}", worlds[2].host.slots.last.borrow());
             }
         }
-        assert!(light[0] == 0 && light[1] > 3_000 && waited < 3_000, "{light:?} copies were light at once, {waited} of 600,000 entries differed and were let off");
+        eprintln!("{light:?} copies were light at once; {found} views of a texture showed it; {waited} of 600,000 entries are of a released one and differed");
+        assert!(light[0] == 0 && light[1] > 3_000 && found > 10_000 && waited < 3_000);
     }
 }

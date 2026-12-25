@@ -37,9 +37,9 @@ const SMALL: usize = 64 << 10;
 /// Guess: uploads from which on the CPU draws a texture over and over. Many small linear ones get a second
 /// upload and no more, when their contents arrive; those filled the list, and the occluders fell out of it.
 const OFTEN: u64 = 8;
-/// Bytes a call reads at most: 18 us from the cache. shortcut: what a full list loses is left to the
-/// scanner again, to be raised when `texture_at_use_out` counts on in a still view.
-const MOST: usize = 512 << 10;
+/// Bytes a call reads at most: 35 us from the cache. shortcut: what a full list loses is left to the
+/// scanner again, to be raised when `texture_at_use_out` counts on in a still view (512 KiB did after 3,800 frames).
+const MOST: usize = 1 << 20;
 
 /// Whether the textures are compared and renewed, and whether old copies read are logged.
 fn mode() -> (bool, bool) {

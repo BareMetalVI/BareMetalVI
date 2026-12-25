@@ -511,7 +511,9 @@ fn prepare(every: bool) {
     PROGRESS.start(2, shaders, None);
     let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
     let secs = compiling.elapsed().as_secs();
-    solid(every);
+    if every {
+        solid(true);
+    }
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
         shaders,
@@ -526,22 +528,30 @@ fn prepare(every: bool) {
         "compute pipelines made before the title; starting it"
     );
     compute_ahead::start(unbound);
+    if !every {
+        std::thread::spawn(|| solid(false));
+    }
     if let Some(places) = shaders::second_forms_by_place() {
         tracing::info!("second forms by place: {places}");
     }
 }
 
-/// The pipelines that shade solid objects (`solid_ahead`): with `every` all are compiled, a start
-/// reads them, some seconds.
+/// The pipelines that shade solid objects (`solid_ahead`): with `every` all are compiled. A start
+/// reads them while the title loads: that takes 10 to 30 s, and the first world more.
 fn solid(every: bool) {
     let list = solid_ahead::list();
     if list.is_empty() {
         return;
     }
     let (began, pipelines) = (Instant::now(), list.len());
-    PROGRESS.start(3, pipelines, None);
-    let limit = Duration::from_secs(if every { u64::MAX } else { 60 });
-    let p = solid_ahead::prepare(list, limit, &PROGRESS.done);
+    let unseen = AtomicUsize::new(0);
+    let (limit, done) = if every {
+        PROGRESS.start(3, pipelines, None);
+        (Duration::MAX, &PROGRESS.done)
+    } else {
+        (Duration::from_secs(60), &unseen)
+    };
+    let p = solid_ahead::prepare(list, limit, done);
     tracing::info!(
         pipelines,
         made = p.made,
@@ -550,7 +560,7 @@ fn solid(every: bool) {
         archive_hit = p.archive_hit,
         archive_miss = p.archive_miss,
         secs = began.elapsed().as_secs(),
-        "pipelines of solid objects made before the title"
+        "pipelines of solid objects made ahead"
     );
 }
 
