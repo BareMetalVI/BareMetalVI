@@ -59,7 +59,13 @@ fn keeps_levels() -> bool {
 
 /// The bytes from its start that a view of `info` from level `first` on covers.
 pub(in crate::native) fn covers(info: &TextureInfo, first: u8) -> usize {
-    if first > 0 && levels_on() { info.layout.bytes_from(first.into()) as usize } else { info.size }
+    if first == 0 || !levels_on() {
+        return info.size;
+    }
+    // Slices follow each other, each with all its levels, so levels do not say where the title's memory
+    // for an array ends: only its first block is sure. Too little costs memory, too much a picture in use.
+    let bytes = info.layout.bytes_from(first.into());
+    (if bytes == info.layout.size { bytes.min(info.layout.alignment) } else { bytes }) as usize
 }
 
 /// Of a placed texture with several levels: the finest one its last view shows, and the finest one its
@@ -155,7 +161,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let first = self.shown_levels.get(&key).map_or(0, |s| s.sure);
         format!(
             "{:#x} f{} {}x{}, {} bytes, {} of them from level {first} on",
-            i.memory as usize, i.format, i.width, i.height, i.size, i.layout.bytes_from(first.into()),
+            i.memory as usize, i.format, i.width, i.height, i.size, covers(i, first),
         )
     }
 
@@ -241,6 +247,24 @@ mod tests {
             assert!(!f.title.covered.contains_key(&chain));
             f.place(0x1800, 16);
             assert!(f.title.covered.contains_key(&chain));
+        }
+    }
+
+    /// A view of all levels of a 32x32 texture of six slices (8 KiB each) covers its first block, and the
+    /// whole texture when the next one shows them too.
+    #[test]
+    fn an_array_shown_once_covers_its_first_block() {
+        use baremetal_formats::texture::{Desc, Layout};
+        let _levels = switch::force(switch::COVERED_LEVELS);
+        let mut f = CoveredCopies::new();
+        let behind = f.place(0x1000, 16);
+        let (address, key, mut info) = f.placed(0, 32, 3);
+        info.layout = Layout::new(&Desc { depth: 6, ..info.layout.desc }).unwrap();
+        (info.size, info.depth_or_layers) = (info.layout.size as usize, 6);
+        assert_eq!((info.size, info.layout.alignment), (6 * 0x2000, 0x1000));
+        for covered in [false, true] {
+            f.title.placed_view(address, key, 1, info.clone(), 0, true);
+            assert_eq!(f.title.covered.contains_key(&behind), covered);
         }
     }
 

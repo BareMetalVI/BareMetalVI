@@ -56,6 +56,8 @@ pub(in crate::native) struct TypedOnce<D> {
     found: RefCell<Vec<(u64, usize)>>,
     lost: Cell<u64>,
     named: Cell<Option<Instant>>,
+    /// When slots of [`NativeHost::typed_plain`] were last told.
+    told: Cell<Option<Instant>>,
     /// `BAREMETAL_KEEP_TYPED_VIEWS`, and the entries of this submission that it keeps, or would.
     keep_views: bool,
     views: RefCell<Vec<(u64, usize)>>,
@@ -78,6 +80,7 @@ impl<D> TypedOnce<D> {
             found: RefCell::default(),
             lost: Cell::new(0),
             named: Cell::new(None),
+            told: Cell::new(None),
             keep_views: baremetal_core::switches::KEEP_TYPED_VIEWS.on(),
             views: RefCell::default(),
         }
@@ -374,16 +377,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Once a submission is ready to run: how many of the slots that its commands read as typed show no texels, though their
+    /// Once a submission is ready to run: the slots that its commands read as typed and that show no texels, though their
     /// view could. It goes by what the slots are now, so it also finds one that the counts of the two above know nothing of.
     /// `verify` asks the entries themselves as well, and so does the caller if it is to `look`.
-    pub(in crate::native) fn typed_plain(&self, look: bool) -> u64 {
+    fn typed_plain(&self, look: bool) -> Vec<(u64, usize)> {
+        let mut found = Vec::new();
         if !self.slots.on.get() {
-            return 0;
+            return found;
         }
         let (gathered, heaps) = (self.slots.wanted.borrow(), self.heaps.borrow().clone());
-        let mut found = self.typed_once.found.borrow_mut();
-        let before = found.len();
         for heap in &heaps {
             let of_heap = |wanted: &&(_, Wanted)| wanted.0 == Rc::as_ptr(heap).cast();
             let Some((_, wanted)) = gathered.iter().find(of_heap) else {
@@ -424,10 +426,102 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        (found.len() - before) as u64
+        found.sort_unstable();
+        found
     }
 
-    /// Names the programs that read the slots found by the three above, once a second at most.
+    /// Counts the slots of [`Self::typed_plain`]: those a shader says it reads, which are faults, and those past the end of
+    /// their tables. A program of several stages counts as reading all of a table's span as typed, and the title may give
+    /// what is past the table to another list by now.
+    pub(in crate::native) fn count_typed_plain(
+        &self,
+        lists: &[&NativeList<B>],
+        look: bool,
+    ) -> (u64, u64) {
+        let plain = self.typed_plain(look);
+        if plain.is_empty() {
+            return (0, 0);
+        }
+        // Of each, whether a shader says it reads it, and one that does or could.
+        let mut readers = vec![(false, String::new()); plain.len()];
+        for (root, binding) in self.table_commands(lists) {
+            let typed = TypedReads::of(binding);
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(heap, first)) = r else {
+                    continue;
+                };
+                let span = Self::table_span(heap, slot, *first, binding);
+                let named = table_check_count(slot, binding, 0);
+                let from = plain.partition_point(|&at| at < (heap.start, span.start));
+                let within = plain.iter().zip(&mut readers).skip(from);
+                for (&(_, index), reader) in
+                    within.take_while(|(at, _)| **at < (heap.start, span.end))
+                {
+                    let says = named == 0 || index < first + named;
+                    let reads = binding.is_none() || typed.table(slot, *first).wants(index);
+                    if reads && !reader.0 && (says || reader.1.is_empty()) {
+                        let name = binding.map_or("?", |b| &b.name);
+                        *reader = (says, format!("{name} entry {} of {named}", index - first));
+                    }
+                }
+            }
+        }
+        let read = readers.iter().filter(|reader| reader.0).count() as u64;
+        let beyond = plain.len() as u64 - read;
+        frame_time::count(Metric::TypedPlain, read);
+        frame_time::count(Metric::TypedBeyond, beyond);
+        let lately = |at: Instant| at.elapsed().as_secs() == 0;
+        if frame_time::enabled() && !self.typed_once.told.get().is_some_and(lately) {
+            self.typed_once.told.set(Some(Instant::now()));
+            // Those that count first.
+            let mut slots: Vec<_> = plain.iter().zip(&readers).collect();
+            slots.sort_by_key(|(_, reader)| !reader.0);
+            let slots: Vec<_> = slots
+                .iter()
+                .take(8)
+                .map(|(at, reader)| format!("{}: {}", reader.1, self.plain_slot(**at)))
+                .collect();
+            tracing::info!(
+                read,
+                beyond,
+                ?slots,
+                "slots that show no texels to a command that reads them as typed"
+            );
+        }
+        (read, beyond)
+    }
+
+    /// What a slot of [`Self::typed_plain`] is, for the log: why it is plain, its entry, the view this was written for as
+    /// far as it is known, and what the title holds there now.
+    fn plain_slot(&self, (start, index): (u64, usize)) -> String {
+        let Some((heap, _)) = self.heap_at(start) else {
+            return "gone".into();
+        };
+        let entry = self.backend.argument_words(&heap.heap, index);
+        let was = heap.addresses.borrow().as_ref().map(|pages| {
+            // SAFETY: the row of a slot of this heap.
+            let row = unsafe { pages.ptr().cast::<[u32; 8]>().add(index).read_volatile() };
+            [row[0], row[1], row[2], row[3]]
+        });
+        let now = self.read_direct_guest_slot(&heap, index).map(|slot| {
+            let dword = |i: usize| slot[4 * i..4 * i + 4].try_into().expect("4 bytes");
+            std::array::from_fn::<u32, 8, _>(|i| u32::from_le_bytes(dword(i)))
+        });
+        let why = if heap.typed_pending.borrow().contains(index) {
+            "waits"
+        } else if heap.guest.borrow().claims(index) {
+            "left to the GPU"
+        } else {
+            match (was, now) {
+                (Some(was), Some(now)) if was == now[4..] => "written plain",
+                (Some(_), Some(_)) => "written by the title since",
+                _ => "plain",
+            }
+        };
+        format!("slot {index} {why}, shows {entry:x?} for {was:x?}, now {now:x?}")
+    }
+
+    /// Names the programs that read the slots found by the first two above, once a second at most.
     pub(in crate::native) fn name_typed_readers(&self, lists: &[&NativeList<B>]) {
         let once = &self.typed_once;
         let mut found = once.found.take();
@@ -809,7 +903,7 @@ mod tests {
                         break;
                     }
                     let mark = submit(&world, &[(0, 9, Some(0x1ff)), (0, 9, None)]);
-                    counted += world.host.typed_plain(true);
+                    counted += world.host.typed_plain(true).len() as u64;
                     finish(&world, mark);
                     plain += (0..9)
                         .filter(|&index| texture_at(&world, index) == 0)
@@ -822,6 +916,47 @@ mod tests {
             assert_eq!(counted, plain, "{mode:?}: not all were seen");
             assert_eq!(plain != 0, mode == Off, "{mode:?}: {plain} were lost");
             assert_eq!(once.differs.get(), 0);
+        }
+    }
+
+    /// A program of several stages has no mask of what it reads as typed: that is all of its tables, also the slots past
+    /// their ends, which the title writes for another list meanwhile.
+    #[test]
+    fn a_slot_past_the_end_of_a_table_is_no_fault() {
+        for mode in [Off, On, Verify] {
+            let mut world = world(mode, 64, 256);
+            let buffer = cbv_vsharp(0x7000_0400, 256);
+            for (index, v) in [(0, view(0)), (1, buffer), (5, buffer), (16, buffer)] {
+                write_guest_slot(&mut world.records[index], u32::MAX, 1, v);
+            }
+            let binding = Binding {
+                table_entries: vec![(0, 2)],
+                typed_buffers: true,
+                ..Binding::default()
+            };
+            let mut list = NativeList::default();
+            list.set_compute_pipeline(&Rc::new(ComputePso {
+                pso: (),
+                threads: [1; 3],
+                binding: Some(binding),
+            }));
+            list.set_compute_root_table(0, &world.heap, 0);
+            list.dispatch(1, 1, 1).unwrap();
+            let counted = |world: &World| world.host.count_typed_plain(&[&list], true);
+            world.host.execute(&(), &[&list], &[], &[]).unwrap();
+            assert_eq!(counted(&world), (0, 0), "{mode:?}");
+            for index in [5, 16] {
+                write_guest_slot(&mut world.records[index], u32::MAX, 2, view(1));
+            }
+            assert_eq!(counted(&world), (0, 1), "{mode:?}");
+            let told = world.host.plain_slot((world.heap.start, 5));
+            assert!(told.contains("written by the title since"), "{told}");
+            write_guest_slot(&mut world.records[1], u32::MAX, 2, view(1));
+            assert_eq!(
+                counted(&world),
+                (1, 1),
+                "{mode:?}: a shader says it reads that one"
+            );
         }
     }
 

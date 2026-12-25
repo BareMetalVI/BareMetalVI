@@ -812,7 +812,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn miss_counter(&self, reason: Miss, decoded: Option<&Decoded>, view: Option<&crate::descriptor::View>, nothing: Nothing) -> MissCounter {
         #[cfg(target_os = "macos")]
-        let kind = self.trace_mirrors.then(|| match decoded {
+        let kind = (self.trace_mirrors || nothing.no_resource()).then(|| match decoded {
             Some(Decoded::Buffer { addr: 0, .. }) => Metric::MissNull,
             Some(Decoded::Buffer { .. }) if matches!(view, Some(crate::descriptor::View::Constant(..))) => Metric::MissConstant,
             Some(Decoded::Buffer { .. }) if view.is_some_and(|v| typed_buffer(v, &self.resources.borrow()).is_some()) => Metric::MissTyped,

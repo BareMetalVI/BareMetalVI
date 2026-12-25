@@ -534,6 +534,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.remirror_foreign_difference(heap, index);
                     }
                     self.count_quick(record, Some(reason), false);
+                    self.count_again(reason, prev_pending, &record);
                 }
                 _ => break,
             }
