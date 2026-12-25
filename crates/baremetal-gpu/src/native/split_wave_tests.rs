@@ -5169,7 +5169,8 @@ fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
 
 /// Lanes on their own branches (`lower/walk.rs` in `baremetal_shader`, `BAREMETAL_SHADER_OPT` bit
 /// 33554432, #745) store what they store in step: the programs its own tests run on the CPU, one group a
-/// dispatch, with the lanes below `s4` in their `if`.
+/// dispatch, with the lanes below `s4` in their `if`. The smallest come first, each named before it
+/// starts, so that one that hangs is known.
 #[test]
 fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
     #[allow(dead_code)] // the programs that load through a table or are refused are for the CPU
@@ -5179,6 +5180,7 @@ fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
     let [c, d] = halves(VA_A + 0x4_0000);
+    let mut programs = Vec::new();
     for case in cases::CASES {
         let once = cases::with_lanes(case.body, 0x7D88_0004); // v_cmp_gt_u32 vcc, s4, v0
         let looped = case.looped.then(|| cases::twice(&once));
@@ -5187,23 +5189,27 @@ fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
             words.extend([0xBF80_0000, V_LSHLREV_V1_2_V0]); // s_nop 0
             words.extend(GLOBAL_STORE_V2_AT_V1);
             words.push(S_ENDPGM);
-            for &threads in case.sizes {
-                let made = |shader_opt| {
-                    let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
-                    translate_io(&words, 5, 2 << 15, threads, options)
-                };
-                let forms = [made(0), made(33554432)];
-                assert_ne!(forms[0].dxil, forms[1].dxil, "{}", case.name);
-                for lanes in [0u32, 1, 20, 32, 50, 64, 100, 256] {
-                    let [step, own] = forms.each_ref().map(|cs| {
-                        f.put(DST, &[CANARY; 256]);
-                        dispatch(&mut t, cs, &[0, 0, c, d, lanes], false);
-                        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
-                        f.get(DST, 256)
-                    });
-                    assert_eq!(own, step, "{}, {threads} threads, lanes below {lanes}, passes {}", case.name, n + 1);
-                }
-            }
+            programs.extend(case.sizes.iter().map(|&threads| (threads, n, words.clone(), case.name)));
+        }
+    }
+    programs.sort_by_key(|(threads, n, words, _)| (*n, *threads, words.len()));
+    for (threads, n, words, name) in programs {
+        let made = |shader_opt| {
+            let options = baremetal_shader::emit::Options { shader_opt, ..shaders::options() };
+            translate_io(&words, 5, 2 << 15, threads, options)
+        };
+        let forms = [made(0), made(33554432)];
+        assert_ne!(forms[0].dxil, forms[1].dxil, "{name}");
+        for lanes in [0u32, 1, 20, 32, 50, 64, 100, 256] {
+            let [step, own] = ["in step", "on their own branches"].map(|form| {
+                let program = format!("{name}, {threads} threads, lanes below {lanes}, passes {}, {form}", n + 1);
+                eprintln!("{program}");
+                f.put(DST, &[CANARY; 256]);
+                dispatch(&mut t, &forms[usize::from(form != "in step")], &[0, 0, c, d, lanes], false);
+                assert_eq!(t.shaders.refusals(), 0, "{program}: {:?}", t.shaders.refused);
+                f.get(DST, 256)
+            });
+            assert_eq!(own, step, "{name}, {threads} threads, lanes below {lanes}, passes {}", n + 1);
         }
     }
 }
