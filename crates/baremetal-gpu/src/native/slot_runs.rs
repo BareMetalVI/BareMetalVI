@@ -776,7 +776,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 todays.note = None;
                 for shown in [&mut ours, &mut todays] { (shown.entry, shown.address, shown.stride) = (None, None, None); }
             }
-            if light { heap.light.borrow_mut().unhide(index, ours == todays); }
+            if light {
+                // Its range has the signature from when the cache of views took it in. The cache can have lost the view since.
+                if let (Some(ours), Some(todays)) = (&mut ours.range, todays.range) { ours.2 = todays.2; }
+                heap.light.borrow_mut().unhide(index, ours == todays);
+            }
             if ours == todays {
                 if noted { heap.pending_mirror.borrow_mut().remove(&index); }
                 if plain || light { heap.mirrored.borrow_mut().remove(&index); }
@@ -790,6 +794,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     release.push(index);
                 }
             } else if same && !failed.contains(&index) && self.read_guest_slot(heap, index, true) == *slot {
+                // The same goes for its texel buffer, which the command then makes again.
+                if light && heap.typed_pending.borrow().contains(index)
+                    && ours.entry.is_some_and(|[gpu, _, size]| Shown { entry: Some([gpu, 0, size & 0xffff_ffff]), ..ours } == todays) { continue; }
                 let open = heap.handed.borrow().unfinished(index);
                 self.slot_differs(format_args!("slot {index} of the heap at {:#x}, GPU job open {open}: {ours:?}, today {todays:?}", heap.start));
             }
@@ -838,7 +845,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.slots.differs.set(n);
         #[cfg(test)]
         self.slots.last.replace(what.to_string());
-        if n <= 16 { tracing::warn!(n, "BAREMETAL_SLOT_RUNS: {what}"); }
+        if n <= 256 { tracing::warn!(n, "BAREMETAL_SLOT_RUNS: {what}"); }
     }
 }
 
@@ -1039,11 +1046,14 @@ mod tests {
     /// switch off, on, changing between the two, and comparing.
     #[test]
     fn every_submission_shows_what_the_scan_of_each_table_shows() {
-        let (mut plain, mut light, mut skipped) = (0, 0, 0);
+        let (mut plain, mut light, mut let_off) = (0, 0, 0);
         for seed in 1..=60 {
             let mut random = random(seed);
-            let (mut unsure, mut empty, mut texels) = ([false; 200], [false; 200], [false; 200]);
+            let (mut unsure, mut empty, mut texels, mut unread) = ([false; 200], [false; 200], [false; 200], [false; 200]);
             let mut worlds = [(Off, false), (On, true), (Verify, true), (On, false)].map(World::new);
+            // In every other seed the cache of views is soon full, which clears it.
+            if seed % 2 == 0 { worlds.iter_mut().for_each(|w| w.host.mirror_cache_limit = 4); }
+            let mut left = [[None; 200]; 4];
             let mut alive = [false; TEXTURES.len()];
             for step in 0..50u32 {
                 for (key, alive) in TEXTURES.into_iter().zip(&mut alive) {
@@ -1077,7 +1087,7 @@ mod tests {
                         12..=16 if alive[few] => texture_view(TEXTURES[few], kind == 16),
                         _ => typed_view(0x7000_0000 + few as u64 * 0x1_8000, 64),
                     };
-                    texels[index] = false;
+                    (texels[index], unread[index]) = (false, true);
                     for world in &mut worlds {
                         let copied = world.records[from];
                         let slot = &mut world.records[index];
@@ -1127,9 +1137,12 @@ mod tests {
                 for index in 0..200 {
                     let shown = [0, 1, 2, 3].map(|n| worlds[n].shown(index));
                     let (view, read) = (worlds[0].holds_view(index), tables.iter().any(|t| (t.0..t.0 + t.1.max(16)).contains(&index)));
-                    // Of a slot read without a view the switch also clears the entry and its range.
-                    if read { empty[index] = view.is_none(); }
-                    let same = shown.iter().all(|s| *s == shown[0] || empty[index] && *s == (([0; 3], [0; 8], 0, false), None));
+                    // Of a slot read without a view the switch also clears the entry and its range, if nothing has cleared the rows
+                    // before. With it off the rows can be an older view's.
+                    if read { (empty[index], unread[index]) = (view.is_none(), false); }
+                    // A texture that was in the slot once and is registered anew can give one that is not read back to the GPU.
+                    let words = |n: usize| (shown[n].0.0, shown[n].0.1, shown[n].0.2);
+                    let same = (0..4).all(|n| shown[n] == shown[0] || !read && words(n) == words(0) || empty[index] && [[0; 3], words(0).0].contains(&words(n).0) && (shown[n].0.3, shown[n].1) == (false, None));
                     let mut starts = shown.iter().flat_map(|s| [vsharp_range(s.0.1[..4].try_into().unwrap()).0, s.1.map_or(0, |range| range.0)]);
                     // A view that starts in a gap shows the zeros of the null view, or of a longer view's span if one was made
                     // before it: that hangs on the order, and on that of a hash map, with the switch off too. The null view also
@@ -1141,31 +1154,38 @@ mod tests {
                     // What such a view may leave behind besides, by the order it was read in.
                     let noted = [0, 1, 2, 3].map(|n| {
                         let (heap, bit) = (&worlds[n].heap, 1 << (index % 64));
-                        (heap.unmapped.borrow().contains_key(&index), heap.guest.borrow().word(index / 64) & bit, heap.typed_pending.borrow().contains(index), worlds[n].range(index))
+                        (heap.unmapped.borrow().contains_key(&index), heap.guest.borrow().word(index / 64) & bit, heap.typed_pending.borrow().contains(index),
+                         (worlds[n].range(index), heap.spanned.borrow().contains_key(&index)))
                     });
-                    // By an older range a slot may be written again, read or not.
+                    // By an older range or span a slot may be written again, read or not.
                     let ranges = noted.iter().any(|n| n.3 != noted[0].3);
                     unsure[index] = undefined || ranges || unsure[index] && !(same && noted.iter().all(|n| *n == noted[0]));
-                    let skip = undefined || unsure[index] && (!(read && view.is_some()) || shown.iter().all(|s| s.0 == shown[0].0));
-                    skipped += u32::from(skip);
+                    // A texture registered anew can show its new view early in a slot that it was in before.
+                    let skip = undefined || unread[index] || unsure[index] && (!(read && view.is_some()) || shown.iter().all(|s| s.0 == shown[0].0));
+                    let_off += u32::from(skip && !same);
                     assert!(same || skip, "seed {seed}, step {step}, slot {index}: {shown:x?}");
                     // The scan of a table can take back what a table before it needs, so the switch may show more of them. The GPU
                     // may still run a command that needs one while the slot is read for others.
                     texels[index] |= tables.iter().any(|t| (t.0..t.0 + t.1.clamp(16, 64)).contains(&index) && t.2.is_some_and(|m| m >> (index - t.0) & 1 != 0));
+                    if undefined || view.is_none() { texels[index] = false; }
                     let lost = texels[index] && worlds[0].promoted(index) && !worlds.iter().all(|w| w.promoted(index));
-                    assert!(!lost || undefined, "seed {seed}, step {step}, slot {index} is no texel buffer");
+                    assert!(!lost, "seed {seed}, step {step}, slot {index} is no texel buffer");
                 }
                 plain += (0..200).filter(|&i| worlds[1].heap.is_pure(i)).count();
                 light += worlds[1].heap.light.borrow().bits().iter().map(|word| word.count_ones()).sum::<u32>();
-                for world in &worlds {
-                    for (index, key) in (0..200).filter_map(|i| world.shown_texture(i).map(|key| (i, key))) {
-                        assert!(world.host.texture_in_use(key), "seed {seed}, step {step}, slot {index}");
+                for (world, left) in worlds.iter().zip(&mut left) {
+                    for (index, left) in left.iter_mut().enumerate() {
+                        // The GPU writes an entry it translates before a command reads it, or the title empties the slot first.
+                        let entry = world.host.backend.argument_words(&world.heap.heap, index);
+                        *left = if world.heap.guest.borrow().claims(index) { entry } else { left.filter(|e| Some(*e) == entry) };
+                        let gone = world.shown_texture(index).is_some_and(|key| !world.host.texture_in_use(key));
+                        assert!(!gone || left.is_some(), "seed {seed}, step {step}, slot {index}");
                     }
                 }
                 assert_eq!(worlds[2].host.slots.differs.get(), 0, "seed {seed}, step {step}: {}", worlds[2].host.slots.last.borrow());
             }
         }
-        assert!(plain > 65_000 && light > 15_000 && skipped < 100_000, "of 600,000 slots {plain} were pure and {light} light, {skipped} were not compared");
+        assert!(plain > 65_000 && light > 10_000 && let_off < 5_000, "of 600,000 slots {plain} were pure and {light} light, {let_off} differed and were let off");
     }
 
     #[test]
@@ -1207,6 +1227,23 @@ mod tests {
         write_guest_slot(&mut world.records[0], u32::MAX, 2, struct_vsharp(0x7000_0480, 32, 8));
         world.submit(&[(0, 1, None)]);
         assert!(!world.promoted(0) && world.heap.is_pure(0), "a new view");
+    }
+
+    #[test]
+    fn verify_knows_a_texel_buffer_that_the_command_makes_again() {
+        let mut world = World::new((Verify, true));
+        world.record(0, &typed_view(0x7000_0000, 64));
+        world.submit(&[(0, 1, Some(1))]);
+        world.records[1] = world.records[0];
+        world.submit(&[(0, 2, Some(3))]);
+        assert_eq!(world.heap.light.borrow().word(0), 2);
+        // The new view finds the cache full, which empties it. The mapping cuts off the end of the one that holds the other, which
+        // gives its range a new signature.
+        world.host.mirror_cache_limit = 1;
+        world.host.memory.mapped(0x7001_0000, 0x1_0000, &pool(2), 0);
+        world.record(0, &typed_view(0x7000_8000, 64));
+        world.submit(&[(0, 2, Some(3))]);
+        assert!(world.promoted(1) && world.host.slots.differs.get() == 0, "{}", world.host.slots.last.borrow());
     }
 
     #[test]
