@@ -6298,8 +6298,8 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
     assert_eq!(dispatches.len(), 4, "1 direct + 3 indirect compute records");
     let CapturedPass::Render { ref draws, .. } = baseline[2] else { panic!("expected Render") };
     assert_eq!(draws.len(), 3, "1 direct + 2 indirect draw records");
-    let allocs_after_warm = h.submit_arena_slab_allocs();
-    assert!(allocs_after_warm > 0, "warm-up must allocate initial arena slabs");
+    let after_warm = h.submit_arena_caps();
+    assert_ne!(after_warm, Default::default(), "warm-up must allocate initial arena slabs");
 
     // Repeated steady-state submissions must produce bit-identical passes with 0 new slab allocs.
     for run in 0..6 {
@@ -6311,8 +6311,8 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
             "pass sequence diverged on steady-state submission {run}"
         );
         assert_eq!(
-            h.submit_arena_slab_allocs(),
-            allocs_after_warm,
+            h.submit_arena_caps(),
+            after_warm,
             "steady-state submission {run} must not grow or reallocate any arena slab"
         );
     }

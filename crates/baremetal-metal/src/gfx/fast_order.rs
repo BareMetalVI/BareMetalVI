@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type Event = ProtocolObject<dyn MTLEvent>;
@@ -40,6 +40,21 @@ pub fn set_fast_order(on: Option<bool>) {
 pub fn fast_order_at_launch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::FAST_ORDER.value().trim() == "1")
+}
+
+/// An A/B phase's choice for `BAREMETAL_QUEUE_FENCE`: 0 the launch's, 1 off, 2 on.
+static QUEUE_FENCE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_queue_fence(on: Option<bool>) {
+    QUEUE_FENCE.store(on.map_or(0, |on| 1 + u8::from(on)), Relaxed);
+}
+
+/// Whether the next command buffer orders its encoders with its queue's fence, not a new one.
+pub(super) fn queue_fence() -> bool {
+    match QUEUE_FENCE.load(Relaxed) {
+        0 => baremetal_core::switch_on!(baremetal_core::switches::QUEUE_FENCE),
+        live => live == 2,
+    }
 }
 
 /// Where the empty command buffers that raise twins run. Made with the first twin, so a failure
@@ -250,6 +265,71 @@ mod tests {
             [0x5A; 64],
             "the next command buffer failed with it"
         );
+    }
+
+    /// `BAREMETAL_QUEUE_FENCE`: one fence orders the encoders of every command buffer of the queue,
+    /// also after the first has failed without raising it. Each copy takes what the copy before it
+    /// wrote, in a buffer Metal does not track.
+    #[test]
+    fn one_fence_orders_the_encoders_of_every_command_buffer_of_a_queue() {
+        const LEN: usize = 1 << 20;
+        const BUFFERS: usize = 8;
+        const PASSES: usize = 4;
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order is the host's
+        make_twin(&m.dev, &q.2);
+        let (never, fence) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+        let mut buf = m.host_buffer(1).unwrap().0;
+        let options =
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked;
+        buf.len = LEN * (BUFFERS * PASSES + 2);
+        buf.buf = m.dev.newBufferWithLength_options(buf.len, options).unwrap();
+        buf.base = buf.buf.contents().as_ptr().cast();
+        let at = |n: usize| buf.base.wrapping_add(n * LEN);
+        // SAFETY: inside the buffer, which the GPU does not use yet.
+        unsafe { std::ptr::write_bytes(buf.base.cast_mut(), 0xC3, LEN) };
+        let submit = |waits: &[(&Fence, u64)], copies: Vec<(usize, usize)>, value| {
+            let copy = |(from, to)| {
+                Pass::Blit(vec![BlitOp::Copy {
+                    src: (&buf, at(from)),
+                    dst: (&buf, at(to)),
+                    len: LEN,
+                }])
+            };
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits,
+                    passes: &copies.into_iter().map(copy).collect::<Vec<_>>(),
+                    signals: &[(&fence, value)],
+                },
+            )
+            .unwrap();
+        };
+        set_queue_fence(Some(true));
+        let last = BUFFERS * PASSES + 1;
+        submit(&[(&never, 1)], vec![(0, last), (0, last)], 1);
+        // As above: the others' waits must not run out with the first's.
+        std::thread::sleep(Duration::from_secs(1));
+        for n in 0..BUFFERS {
+            let first = n * PASSES;
+            let copies = (first..first + PASSES).map(|k| (k, k + 1)).collect();
+            submit(&[], copies, n as u64 + 2);
+        }
+        set_queue_fence(None);
+        assert!(
+            m.wait(&fence, BUFFERS as u64 + 1, 30_000),
+            "the queue is stuck"
+        );
+        // SAFETY: inside the buffer; the GPU is done with it.
+        let end = unsafe { std::slice::from_raw_parts(at(BUFFERS * PASSES), LEN) };
+        assert!(
+            end.iter().all(|b| *b == 0xC3),
+            "a copy ran before the one it reads from"
+        );
+        assert_eq!(q.4.borrow().len(), 1);
     }
 
     /// A stop lets go a command buffer waiting for a plain event nobody will raise, as it does one

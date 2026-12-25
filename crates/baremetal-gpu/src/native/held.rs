@@ -131,12 +131,11 @@ impl<B: GraphicsBackend> HeldSubmissions<B> {
         if self.held.is_empty() {
             return;
         }
-        // Dropped after the timer: without the switch `execute`'s caller drops them, untimed too.
+        #[cfg(target_os = "macos")]
+        use baremetal_metal::frame_time::{Metric, Timer};
         let mut lists = Vec::new();
         #[cfg(target_os = "macos")]
-        let _time = baremetal_metal::frame_time::Timer::new(
-            baremetal_metal::frame_time::Metric::EncodeDrawsBack,
-        );
+        let back = Timer::new(Metric::EncodeDrawsBack);
         while self.held.front_mut().is_some_and(|held| !held.read()) {
             let mut held = self.held.pop_front().expect("looked at above");
             for draws in held.draws.drain(..) {
@@ -147,5 +146,11 @@ impl<B: GraphicsBackend> HeldSubmissions<B> {
             lists.append(&mut held.lists);
             self.spare.push(std::mem::take(&mut held.prep));
         }
+        // Timed apart: without the switch `execute`'s caller drops them, untimed.
+        #[cfg(target_os = "macos")]
+        drop(back);
+        #[cfg(target_os = "macos")]
+        let _time = Timer::new(Metric::EncodeDrawsLists);
+        drop(lists);
     }
 }

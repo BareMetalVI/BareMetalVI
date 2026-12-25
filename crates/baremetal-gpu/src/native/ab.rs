@@ -49,10 +49,12 @@ pub(super) enum Switch {
     RayQueries,
     TypedOnce,
     TitleAsync,
+    QueueFence,
+    EncodeLetGo,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 36] = [
+    const ALL: [(Self, switches::Switch); 38] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -89,6 +91,8 @@ impl Switch {
         (Self::RayQueries, switches::RAY_QUERIES),
         (Self::TypedOnce, switches::TYPED_ONCE),
         (Self::TitleAsync, switches::TITLE_ASYNC),
+        (Self::QueueFence, switches::QUEUE_FENCE),
+        (Self::EncodeLetGo, switches::ENCODE_LET_GO),
     ];
 
     /// The switch whose full name is `name`.
@@ -415,8 +419,10 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
+        baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
+        baremetal_metal::gfx::set_queue_fence(Switch::QueueFence.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         let held = |switch: Switch| switch.selected(overrides) == Some(false);
         structures::hold_refits(

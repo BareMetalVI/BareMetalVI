@@ -516,11 +516,17 @@ metrics! {
     Commit => ("commit", Ms),
     EncodeReplay => ("encode_replay", Ms),
     EncodeReplays => ("encode_replays", Count),
+    // Freeing what finished command buffers held: this thread's time, and the encode thread's
+    // (`BAREMETAL_ENCODE_LET_GO`) with the objects it was given.
+    LetGo => ("let_go", Ms),
+    EncodeLetGo => ("encode_let_go", Ms),
+    EncodeLetGoMoved => ("encode_let_go_moved", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
+    EncodeDrawsLists => ("encode_draws_lists", Ms),
     EncodeDrawsChecked => ("encode_draws_checked", Count),
     EncodeDrawsDiffers => ("encode_draws_differs", Count),
     EncRenderParallel => ("enc_render_parallel", Count),
@@ -532,6 +538,8 @@ metrics! {
     // those already reached (no wait), and the command buffers with one or more not reached. Then
     // the empty command buffers that raised plain events.
     GpuWaitsOrder => ("gpu_waits_order", Count),
+    // Fences made to order the encoders of a command buffer (`BAREMETAL_QUEUE_FENCE` keeps them).
+    OrderFences => ("order_fences", Count),
     GpuWaitsOrderFast => ("gpu_waits_order_fast", Count),
     GpuWaitsFence => ("gpu_waits_fence", Count),
     GpuWaitsFenceSameQueue => ("gpu_waits_fence_same_queue", Count),
@@ -658,7 +666,9 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
-                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
+                    | Self::LetGo | Self::EncodeLetGo | Self::EncodeLetGoMoved
+                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
+                    | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
@@ -668,7 +678,7 @@ impl Metric {
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
                     | Self::TypedUnchecked
-                    | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
+                    | Self::OrderFences | Self::GpuWaitsOrder | Self::GpuWaitsOrderFast | Self::GpuWaitsFence
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
