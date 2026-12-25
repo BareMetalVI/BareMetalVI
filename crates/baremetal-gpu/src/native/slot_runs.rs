@@ -43,8 +43,8 @@ pub(super) struct SlotRuns {
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
     pages: RefCell<PageWords>,
-    /// For their memory.
-    spare: RefCell<Vec<Wanted>>,
+    /// The slots of this submission's tables, by heap. The next one uses their memory.
+    wanted: RefCell<Vec<(*const (), Wanted)>>,
     commands: Cell<u32>,
     pub(super) differs: Cell<u64>,
     #[cfg(test)]
@@ -61,7 +61,7 @@ type SlotBytes = Vec<(usize, Option<GuestSlot>)>;
 impl SlotRuns {
     pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
-            mode, light, on: Cell::new(false), pages: RefCell::default(), spare: RefCell::default(), commands: Cell::new(0),
+            mode, light, on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
             #[cfg(test)]
             last: RefCell::default(),
@@ -297,6 +297,13 @@ struct Found {
     old_images: u64,
 }
 
+/// Whether an entry is a texel buffer, as far as it shows that of the view `tail`.
+#[inline]
+fn shows_texels([gpu, texture, size]: [u64; 3], tail: &[u8; 16]) -> bool {
+    let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
+    texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0xffff == 0
+}
+
 /// One heap while its wanted slots are read.
 struct Scan<'a, B: DescriptorBackend> {
     host: &'a NativeHost<B>,
@@ -418,10 +425,8 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// Whether entry `index` is a texel buffer, as far as it shows that of the view `tail`. Its stamp can be gone since.
     #[inline]
     fn texels(&self, index: usize, tail: &[u8; 16]) -> bool {
-        let (addr, bytes, _) = vsharp_range(std::array::from_fn(|i| u32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().expect("4 bytes"))));
         // SAFETY: as in [`Self::write`].
-        let [gpu, texture, size] = unsafe { self.entries.add(index).read() };
-        texture != 0 && size & 0xffff_ffff == bytes && (gpu ^ addr) & 0xffff == 0
+        shows_texels(unsafe { self.entries.add(index).read() }, tail)
     }
 
     /// Writes entry `index` if its slot is a plain buffer view that one pool mapping holds.
@@ -542,7 +547,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn read_slots(&self, lists: &[&NativeList<B>]) {
         let _prep = Timer::new(Metric::Prep);
         let _time = Timer::new(Metric::SlotTime);
-        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare: self.slots.spare.take() };
+        let mut spare: Vec<_> = self.slots.wanted.take().into_iter().map(|w| w.1).collect();
+        spare.iter_mut().for_each(Wanted::clear);
+        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare };
         self.slots.declared.borrow_mut().clear();
         self.claim_queued_guest_views_unless(|heap, slots| {
             let (_, reads, wanted) = gathered.of(self, heap);
@@ -563,7 +570,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !span.is_empty() { gathered.of(self, heap).2.add(span, typed); }
             }
         }
-        let Gathered { mut heaps, mut spare, .. } = gathered;
+        let Gathered { mut heaps, spare, .. } = gathered;
         heaps.iter_mut().for_each(|h| h.2.sort());
         // A view made here can make an earlier slot stale: then all are looked at again.
         for _ in 0..3 {
@@ -578,11 +585,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 break;
             }
         }
-        spare.extend(heaps.into_iter().map(|mut h| {
-            h.2.clear();
-            h.2
-        }));
-        self.slots.spare.replace(spare);
+        let spare = spare.into_iter().map(|wanted| (std::ptr::null(), wanted));
+        self.slots.wanted.replace(heaps.into_iter().map(|h| (Rc::as_ptr(&h.0).cast(), h.2)).chain(spare).collect());
     }
 
     /// Today's scan over the wanted slots, each run as one table. Whether all are clean now.
