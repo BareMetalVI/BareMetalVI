@@ -469,7 +469,7 @@ mod tests {
             assert_eq!(Arc::strong_count(&reader), 1, "live {live}");
             // SAFETY: the GPU has finished with the `words` words.
             let got = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), words) };
-            assert_eq!(got[0], (1 * 3 + 2) * 3 + 3, "live {live}: not in order");
+            assert_eq!(got[0], (3 + 2) * 3 + 3, "live {live}: not in order");
             for (n, got) in got[1..].iter().enumerate() {
                 assert_eq!(*got, n as u32, "live {live}, indirect dispatch {n}");
             }

@@ -241,7 +241,11 @@ impl Metal {
         for new in waiting.iter_mut().rev().take_while(|c| c.mark.is_none()) {
             new.mark = Some(mark);
         }
-        while let Some(copies) = waiting.pop_front_if(|c| c.mark.is_some_and(work_done)) {
+        while waiting
+            .front()
+            .is_some_and(|c| c.mark.is_some_and(work_done))
+        {
+            let copies = waiting.pop_front().expect("one stands in front");
             frame_time::count(Metric::CheckEarlyCompared, copies.twice.len() as u64);
             #[cfg(test)]
             COMPARED.set((
