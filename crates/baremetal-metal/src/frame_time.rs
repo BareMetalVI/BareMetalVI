@@ -183,6 +183,8 @@ metrics! {
     ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
     TwinFastMismatch => ("twin_fast_mismatch", Count),
+    // Commands whose twins `BAREMETAL_TWIN_BITS` looked up; `twin` is the time.
+    TwinBits => ("twin_bits", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
@@ -216,6 +218,8 @@ metrics! {
     DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
+    // Due refreshes a sync or submit hold left to the next lock drop (`BAREMETAL_LIST_TARGETS_LOCAL`).
+    RefreshesLeft => ("refreshes_left", Count),
     Submits => ("submits", Count),
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
@@ -315,6 +319,15 @@ metrics! {
     SlotBehind => ("slot_behind", Count),
     SlotOvertaken => ("slot_overtaken", Count),
     SlotOldImage => ("slot_old_image", Count),
+    // `BAREMETAL_TYPED_ONCE`: buffers that shaders read as typed, written as such in the read of a submission's slots, and
+    // left to their commands; commands with such shaders that found none left to do; entries kept as they are as a command
+    // looked at its tables again; `verify`: entries compared, and those that differ.
+    TypedOnce => ("typed_once", Count),
+    TypedLeft => ("typed_left", Count),
+    TypedSkipped => ("typed_skipped", Count),
+    TypedKept => ("typed_kept", Count),
+    TypedCompared => ("typed_compared", Count),
+    TypedDiffers => ("typed_differs", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -419,12 +432,26 @@ metrics! {
     HitSkip => ("hit_skip", Count),
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
+    // Placed copies given up because a newer placement covers them. `BAREMETAL_COVERED_LEVELS`:
+    // placements that covered less than their mip chain. `BAREMETAL_COVERED_NAMED`: copies made again
+    // because a dispatch's or a draw's table names them, their KiB, and those left away for room.
+    CoveredGone => ("covered_gone", Count),
+    CoveredLevels => ("covered_levels", Count),
+    CoveredDispatch => ("covered_dispatch", Count),
+    CoveredDraw => ("covered_draw", Count),
+    CoveredKib => ("covered_kib", Count),
+    CoveredNoRoom => ("covered_no_room", Count),
+    // `BAREMETAL_COVERED_UNDER_WAY`: covered copies kept for work the GPU had not finished; `verify`:
+    // copies given up under such work.
+    CoveredUnderWay => ("covered_under_way", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
-    // dispatched; `verify`: draws and dispatches given such a structure, the builder's own and others.
+    // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
+    // those that are given it for their ray queries but can also read memory by address.
     BvhSkip => ("bvh_skip", Count),
     BvhSkipWalks => ("bvh_skip_walks", Count),
     BvhSkipOwn => ("bvh_skip_own", Count),
     BvhSkipReaders => ("bvh_skip_readers", Count),
+    BvhSkipQueryViews => ("bvh_skip_query_views", Count),
     BarrierCalls => ("barrier_calls", Count),
     BarrierCallsKept => ("barrier_calls_kept", Count),
     BarrierTransitionCalls => ("barrier_transition_calls", Count),
@@ -488,6 +515,11 @@ metrics! {
     EncodeReplays => ("encode_replays", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDraws => ("encode_draws", Ms),
+    EncodeDrawsMoved => ("encode_draws_moved", Count),
+    EncodeDrawsBack => ("encode_draws_back", Ms),
+    EncodeDrawsChecked => ("encode_draws_checked", Count),
+    EncodeDrawsDiffers => ("encode_draws_differs", Count),
     EncRenderParallel => ("enc_render_parallel", Count),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),
@@ -619,8 +651,12 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
+                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
+                    | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
-                    | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders
+                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
+                    | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
+                    | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
@@ -631,6 +667,8 @@ impl Metric {
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
+                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedCompared
+                    | Self::TypedDiffers
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
@@ -638,6 +676,8 @@ impl Metric {
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
+                    | Self::RefreshesLeft | Self::FenceOfflockHits
+                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
             )
     }
 }

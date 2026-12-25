@@ -106,7 +106,7 @@ super::switches! {
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
-        "File path: each <key>[:<held>[:<share>]] line appended while the title runs is held that long, or 0.2 s, share of the way (live input)";
+        "File path: each <key>[:<held>[:<share>]] line appended in a run holds the key that long (0.2 s), share of the way";
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
     MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
@@ -230,6 +230,12 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
+        "A placed texture view covers only the memory of the levels it shows, not of the texture's whole mip chain";
+    COVERED_NAMED: Bool = "off", Gpu, Experimental, Number,
+        "Makes a covered texture copy again before a submission whose tables name it";
+    COVERED_UNDER_WAY: Enum = "off", Gpu, Experimental, Value,
+        "1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under such work";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,
@@ -399,7 +405,7 @@ super::switches! {
     REMIRROR_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 reuses foreign descriptor clears and defers empty mirror setup; verify checks it against legacy (expires 2026-12-25)";
     COMPUTE_AHEAD: Int = "unset", Gpu, Experimental, Value,
-        "Makes the compute pipelines no run bound yet, in the background or by translate --cache --pipelines, with this many GiB of disk free (exp. 2027-01-25)";
+        "Also makes compute pipelines no run bound: translate --cache --pipelines, or a run; leaves so many GiB (exp. 2027-01-25)";
     COMPUTE_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs under the title and list locks again (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -572,6 +578,8 @@ super::switches! {
         "Logs each distinct pipeline state stream subobject sequence, with the first full stream";
     TRACE_TARGETS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs per present the textures drawn, cleared and presented, dropped work, and first draws' root data";
+    TRACE_TEXTURE_LIFE: List = "unset", Gpu, Diagnostic, Value,
+        "Comma list of <w>x<h>[x<DXGI format>]: logs what fills the title's textures of these sizes, and when";
     TRACE_TEXTURE_SYNC: Bool = "off", Gpu, Diagnostic, Set,
         "Logs texture sync cost (probes, uploads, hot textures) once a second, and address takeovers";
     TRACE_TITLE_LOCK: Bool = "off", Gpu, Diagnostic, Set,
@@ -588,8 +596,12 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    TWIN_BITS: Enum = "0", Gpu, Experimental, Value,
+        "1 asks the heap for a table's depth twins, not a sorted index; verify: as TWIN_FAST=verify (expires 2027-01-25)", requires TWIN_FAST;
     TWIN_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17)";
+    TYPED_ONCE: Enum = "off", Gpu, Experimental, Value,
+        "With SLOT_RUNS, 1 writes a buffer that shaders read as typed once a submission; verify compares (expires 2027-01-25)", requires SLOT_RUNS;
     TYPED_WRITES_UNCHECKED: Bool = "off", Gpu, Experimental, Number,
         "No converter bounds checks where the only buffer writes are typed (#745, expires 14 days after merge)";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -634,6 +646,8 @@ super::switches! {
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
+    ENCODE_DRAWS: Enum = "off", Metal, Experimental, Value,
+        "1: with ENCODE_THREAD, that thread turns draws into Metal calls too; verify: compares them (#1023, expires 2027-01-08)";
     ENCODE_THREAD: Enum = "off", Metal, Experimental, Value,
         "1: a thread makes and commits the Metal calls a submission records; inline: at commit (#1023, expires 2027-01-07)";
     FAST_ORDER: Enum = "0", Metal, Experimental, Value,

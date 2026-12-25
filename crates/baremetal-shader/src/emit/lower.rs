@@ -2183,6 +2183,15 @@ impl<'a> Lower<'a> {
                 }
                 return self.query_field(inst, &queries, field, false, pointer, b, i);
             }
+            // The root pointer, loaded per lane: 1, as for the scalar load of it (`smem`).
+            if plan.roots.contains(&at)
+                && let Some(Operand::Vector { reg, .. }) = *dst
+            {
+                let guard = self.guard(b, i)?;
+                let one = self.s.m.i32(1);
+                self.write(inst, Reg::V(reg), one, guard);
+                return Ok(());
+            }
         }
         let rest = &name["global_load_".len()..];
         let (n, sub) = match rest {
@@ -3075,6 +3084,9 @@ impl<'a> Lower<'a> {
                 self.s.m.elide_exchange_releases();
                 if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
                     return Err(unsupported(0, "a group barrier some threads could go round"));
+                }
+                if self.s.m.loop_ends_apart() {
+                    return Err(unsupported(0, "a loop whose ways out bring different values"));
                 }
             }
         }

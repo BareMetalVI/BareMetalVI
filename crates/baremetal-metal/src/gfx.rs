@@ -35,7 +35,7 @@ mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
 mod rec;
-pub use rec::set_encode_thread;
+pub use rec::{encode_draws::set_encode_draws, hold_encode_thread, set_encode_thread};
 pub mod structures;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
@@ -500,6 +500,13 @@ impl Descriptor {
     /// Whether it shows a texture with memory of its own, not a buffer's.
     pub fn is_whole_texture(&self) -> bool {
         self.keep.as_ref().is_some_and(|keep| objc2_foundation::NSObjectProtocol::respondsToSelector(&*keep.0, objc2::sel!(textureType)))
+    }
+
+    /// The texture of a typed buffer view: its buffer, where it starts there, its elements and their format.
+    pub fn typed_texture(&self) -> Option<(usize, usize, usize, usize)> {
+        let texture = self.keep.as_ref()?.1.as_ref()?;
+        let buffer = Retained::as_ptr(&texture.buffer()?).cast::<()>() as usize;
+        Some((buffer, texture.bufferOffset(), texture.width(), texture.pixelFormat().0))
     }
 }
 
@@ -3323,6 +3330,16 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // SAFETY: without a reader nothing is read after the call.
+        unsafe { self.submit_passes_kept(queue, work, None) }
+    }
+
+    unsafe fn submit_passes_kept(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         self.submitting_structures(queue);
@@ -3485,7 +3502,7 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    self.encode_render(&cb, rp, reader, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -6244,6 +6261,7 @@ impl Metal {
                 draws: vec![],
                 barrier_before: true,
             },
+            None,
             set_on_queue,
             order,
             attached_heaps,
@@ -6271,6 +6289,8 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         rp: &RenderPass<'_, Metal>,
+        // For draws that stay as they are while it has clones (`submit_passes_kept`).
+        reader: Option<&std::sync::Arc<()>>,
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
@@ -6278,7 +6298,7 @@ impl Metal {
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };
-        let (gates, records) = collect_render_gate_records(rp);
+        let (mut gates, records) = collect_render_gate_records(rp);
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
@@ -6382,23 +6402,30 @@ impl Metal {
                 },
             );
         }
-        encode_render_draws_slice(
-            &e,
-            &rp.draws,
-            &gates,
-            gated_ref,
-            &self.default_depth,
-            rt_size,
-            targetless,
-            set_on_queue,
-            encode_dedup(),
-            |heaps| {
-                for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
-                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-                }
-            },
-            || self.count(|c| c.use_resource += 1),
-        )?;
+        let mut on_heaps = |heaps: &Heaps<'_, Metal>| {
+            for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
+                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            }
+        };
+        // SAFETY: a reader comes with draws that stay as they are while it has clones.
+        if !unsafe {
+            self.hand_over_draws(cb, &rp.draws, reader, &mut gates, &gated, rt_size, targetless, set_on_queue, &mut on_heaps)
+        } {
+            encode_render_draws_slice(
+                &e,
+                &rp.draws,
+                &gates,
+                gated_ref,
+                &self.default_depth,
+                rt_size,
+                targetless,
+                set_on_queue,
+                encode_dedup(),
+                on_heaps,
+                || self.count(|c| c.use_resource += 1),
+                || frame_time::count(Metric::Draws, 1),
+            )?;
+        }
         if let Some(o) = order {
             o.update_render(&e);
         }
@@ -6630,6 +6657,7 @@ pub(crate) fn encode_render_draws_slice(
     dedup: bool,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
+    mut on_draw: impl FnMut(),
 ) -> Result<(), String> {
     let mut names = |b: &Buffer| -> bool {
         let needed = !(set_on_queue && b.is_resident());
@@ -6830,7 +6858,7 @@ pub(crate) fn encode_render_draws_slice(
                         m.threads,
                     ),
                 }
-                frame_time::count(Metric::Draws, 1);
+                on_draw();
             }
             continue;
         }
@@ -6909,7 +6937,7 @@ pub(crate) fn encode_render_draws_slice(
                     return Err("indexed draw without an index buffer".into());
                 }
             }
-            frame_time::count(Metric::Draws, 1);
+            on_draw();
             continue;
         }
         let mut dp = [0u32; 5];
@@ -7005,7 +7033,7 @@ pub(crate) fn encode_render_draws_slice(
                 };
             }
         }
-        frame_time::count(Metric::Draws, 1);
+        on_draw();
     }
     Ok(())
 }
@@ -7645,7 +7673,7 @@ mod render_target_tests {
 
     /// One green triangle over the whole viewport. With `depth_target` it is made for a
     /// `Depth32Float` attachment, and `compare` gives it a depth state of that comparison.
-    fn green_pipeline(metal: &Metal, depth_target: bool, compare: Option<MTLCompareFunction>) -> RenderPipeline {
+    pub(super) fn green_pipeline(metal: &Metal, depth_target: bool, compare: Option<MTLCompareFunction>) -> RenderPipeline {
         let library = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(r#"
             #include <metal_stdlib>
             using namespace metal;

@@ -163,10 +163,14 @@ impl std::ops::DerefMut for TitleGuard {
 }
 
 /// `BAREMETAL_LIST_TARGETS_LOCAL` (#167). Recording targets, clears and `DREW` off `TITLE` is
-/// always on here (`list_local::try_targets`, `defer_drew`); the switch keeps only the skipped
-/// refresh on sync and submit lock drops.
-fn list_targets_local() -> bool {
-    baremetal_core::switch_on!(baremetal_core::switches::LIST_TARGETS_LOCAL)
+/// always on here (`list_local::try_targets`, `defer_drew`); the switch keeps only this: a due
+/// refresh is left to the next lock drop after a sync or submit hold.
+fn leaves_refresh(kind: Metric) -> bool {
+    let launch = baremetal_core::switch_on!(baremetal_core::switches::LIST_TARGETS_LOCAL);
+    let leaves = matches!(kind, Metric::HoldSync | Metric::HoldSubmit)
+        && super::ab::Switch::ListTargetsLocal.enabled(launch);
+    frame_time::count(Metric::RefreshesLeft, u64::from(leaves));
+    leaves
 }
 
 impl Drop for TitleGuard {
@@ -178,9 +182,7 @@ impl Drop for TitleGuard {
         if let Some(guard) = self.guard.as_mut() {
             if !std::thread::panicking()
                 && REFRESH_DUE.load(Ordering::Acquire)
-                // BAREMETAL_LIST_TARGETS_LOCAL (#167): a sync or submit hold leaves the refresh to
-                // the next lock drop.
-                && !(matches!(self.kind, Metric::HoldSync | Metric::HoldSubmit) && list_targets_local())
+                && !leaves_refresh(self.kind)
                 && let Some(t) = guard.as_mut()
             {
                 const MAX_CONSECUTIVE_DEFERS: u32 = 4;
@@ -633,7 +635,7 @@ impl CoalesceScratch {
                         skipped += 1;
                     }
                     let placed_key = match realize {
-                        crate::descriptor::CreatedRealize::Placed(addr, ref res) => {
+                        crate::descriptor::CreatedRealize::Placed(addr, ref res, _) => {
                             super::textures::placed_key(addr, res)
                         }
                         _ => 0,
@@ -659,7 +661,7 @@ impl CoalesceScratch {
                             .map(crate::descriptor::view_realize)
                             .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
                         let placed_key = match realize {
-                            crate::descriptor::CreatedRealize::Placed(addr, ref res) => {
+                            crate::descriptor::CreatedRealize::Placed(addr, ref res, _) => {
                                 super::textures::placed_key(addr, res)
                             }
                             _ => 0,
@@ -740,8 +742,9 @@ struct TitleDeferScratch {
     to_mirror: Vec<(Rc<super::list::NativeHeap<Metal>>, usize, u64, bool, [u8; 12])>,
     cache_epoch: (u64, u64),
     /// Placed keys known to `t.host.knows(key)` at `cache_epoch`, with cached byte size when known.
-    known_placed: baremetal_core::fast_hash::HashMap<usize, Option<usize>>,
-    placed_done: baremetal_core::fast_hash::HashSet<(u64, usize)>,
+    /// Beside the key, with `BAREMETAL_COVERED_LEVELS`: the finest level the view shows (else 0).
+    known_placed: baremetal_core::fast_hash::HashMap<(usize, u8), Option<usize>>,
+    placed_done: baremetal_core::fast_hash::HashSet<(u64, (usize, u8))>,
     resource_buf: Vec<ResourceOp>,
 }
 
@@ -773,29 +776,31 @@ fn apply_realize_fast(
             let _realize = Timer::new(Metric::Realize);
             t.realize(r);
         }
-        crate::descriptor::CreatedRealize::Placed(address, res) => {
+        crate::descriptor::CreatedRealize::Placed(address, res, first) => {
             scratch.sync_epoch(t);
             let key = placed_key;
+            // What this view covers may differ from another view's of the same texture.
+            let view = (key, if super::textures::covered::levels_on() { first } else { 0 });
             if !placement {
                 if !t.covered.is_empty() {
                     t.copied_while_covered(key);
                 }
-                if scratch.known_placed.contains_key(&key) {
+                if scratch.known_placed.contains_key(&view) {
                     return;
                 }
                 if t.host.knows(key) {
-                    scratch.known_placed.insert(key, None);
+                    scratch.known_placed.insert(view, None);
                     return;
                 }
                 if let Some(info) = crate::resource::placed_info(address, &res)
                     && let Some((pool, _)) = t.host.memory().resolve(address, 1)
                 {
-                    let size = info.size;
+                    let size = super::textures::covered::covers(&info, first);
                     let _realize = Timer::new(Metric::Realize);
-                    t.placed_view(address, key, pool.id, info, false);
+                    t.placed_view(address, key, pool.id, info, first, false);
                     scratch.sync_epoch(t);
                     if t.host.knows(key) {
-                        scratch.known_placed.insert(key, Some(size));
+                        scratch.known_placed.insert(view, Some(size));
                     }
                 }
                 return;
@@ -803,34 +808,36 @@ fn apply_realize_fast(
             if !t.reread_placed
                 && !t.host.is_covered(key)
                 && !t.covered.contains_key(&key)
-                && scratch.placed_done.contains(&(address, key))
+                && scratch.placed_done.contains(&(address, view))
                 && t.placed.get(&address).is_some_and(|&(k, _)| k == key)
             {
+                t.shows_from(key, first);
                 return;
             }
-            if let Some(&Some(size)) = scratch.known_placed.get(&key)
+            if let Some(&Some(size)) = scratch.known_placed.get(&view)
                 && t.host.knows(key)
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
+                t.shows_from(key, first);
                 t.texture_placed(address, key, pool.id, size);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
-                    scratch.known_placed.insert(key, Some(size));
-                    scratch.placed_done.insert((address, key));
+                    scratch.known_placed.insert(view, Some(size));
+                    scratch.placed_done.insert((address, view));
                 }
                 return;
             }
             if let Some(info) = crate::resource::placed_info(address, &res)
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
-                let size = info.size;
+                let size = super::textures::covered::covers(&info, first);
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, true);
+                t.placed_view(address, key, pool.id, info, first, true);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
-                    scratch.known_placed.insert(key, Some(size));
-                    scratch.placed_done.insert((address, key));
+                    scratch.known_placed.insert(view, Some(size));
+                    scratch.placed_done.insert((address, view));
                 }
             }
         }
@@ -2214,6 +2221,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         } else {
             t.submit(queue as usize, segments);
         }
+        t.log_dispatches();
         t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
         // interval, so the title's first store into each is seen.
@@ -4090,7 +4098,7 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
         let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
         let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
         if let Some((address, desc)) = placed {
-            apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc), false);
+            apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc, 0), false);
         }
         // The texture the view names is realized first (the host only knows realized ones).
         if let crate::descriptor::View::Unordered(r, ..) = &view
@@ -4483,7 +4491,7 @@ fn apply_realize(
     match realize {
         // A texture the title placed in its own memory has no resource object: the host
         // reuses a GPU-written object's texture there, or makes one at the first view.
-        crate::descriptor::CreatedRealize::Placed(address, res) => {
+        crate::descriptor::CreatedRealize::Placed(address, res, first) => {
             let key = super::textures::placed_key(address, &res);
             // A copy of the record of a view another placement covers shows the view in use.
             if !placement {
@@ -4494,7 +4502,7 @@ fn apply_realize(
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, placement);
+                t.placed_view(address, key, pool.id, info, first, placement);
             }
         }
         // A view of a texture object that no list has used yet.
@@ -5888,9 +5896,8 @@ fn with_compute_dispatch(
     how: How,
     kind: ComputeDispatch,
     translate: impl Fn(ComputeDispatch, &crate::pipeline::Shader),
-    record: impl FnOnce(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
+    record: impl Fn(&mut MetalTitle, &mut MetalList, Pipe<Metal>, Option<std::time::Instant>),
 ) {
-    let mut record = Some(record);
     let rounds = std::cell::Cell::new(0);
     while let Some(Some(cold)) = with_list(this, |t, l| {
         if skip_builder_dispatches(l.pipeline, count) {
@@ -5945,7 +5952,18 @@ fn with_compute_dispatch(
         if let Pipe::Refused(reason) = &pso {
             pipeline_trace::record(Work::Compute, Skip::from_reason(reason), count);
         }
-        record.take().unwrap()(t, l, pso, lookup_started);
+        let pso = match pso {
+            Pipe::Compute(pso) => {
+                let (other, pso) = t.walks(pso);
+                if let Some(other) = other {
+                    record(t, l, Pipe::Compute(other), lookup_started);
+                    l.list.barrier();
+                }
+                Pipe::Compute(pso)
+            }
+            refused => refused,
+        };
+        record(t, l, pso, lookup_started);
         None
     }) {
         match cold {
@@ -8659,6 +8677,7 @@ pub(crate) fn copy_texture_region(
     const SUBRESOURCE: u32 = 0;
     const FOOTPRINT: u32 = 1;
     let dst_origin = [origin[0] as usize, origin[1] as usize, origin[2] as usize];
+    super::textures::life::copy(&dst, origin, &src, source_box);
     match (dst.kind, src.kind) {
         (SUBRESOURCE, SUBRESOURCE) => {
             let (Some(src_info), Some(dst_info)) = (

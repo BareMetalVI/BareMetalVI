@@ -40,6 +40,7 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+pub(super) mod covered;
 mod staging;
 mod subresource;
 
@@ -49,9 +50,13 @@ pub(super) mod write_watch;
 pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
 #[cfg(target_os = "macos")]
+pub(crate) mod life;
+#[cfg(target_os = "macos")]
 mod memory_trace;
 #[cfg(target_os = "macos")]
 pub(super) mod names;
+#[cfg(target_os = "macos")]
+pub(super) mod under_way;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 512;
@@ -106,7 +111,13 @@ pub(super) mod switch {
     /// indices whose raw buffer offset is a dword of another raw table view (a character's
     /// per-figure block offset), so their textures (metalness among them) are made before the draw.
     pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 2048;
-    const NAMES: [(&str, u32); 11] = [
+    /// `BAREMETAL_COVERED_LEVELS=1`: a placement covers the memory of the levels its view shows
+    /// (`covered.rs`).
+    pub const COVERED_LEVELS: u32 = 4096;
+    /// `BAREMETAL_COVERED_NAMED=1`: a covered copy a submission's tables name is made again before
+    /// that submission's work (`covered.rs`).
+    pub const COVERED_NAMED: u32 = 8192;
+    const NAMES: [(&str, u32); 13] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
@@ -118,6 +129,8 @@ pub(super) mod switch {
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
         ("BAREMETAL_PROBE_ONCE_A_FRAME", PROBE_ONCE_A_FRAME),
+        ("BAREMETAL_COVERED_LEVELS", COVERED_LEVELS),
+        ("BAREMETAL_COVERED_NAMED", COVERED_NAMED),
     ];
 
     #[cfg(test)]
@@ -2593,6 +2606,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let placed = (!is_placed_key(key) && info.format == 42)
             .then(|| self.placed.get(&(info.memory as u64)).map(|&(k, _)| k))
             .flatten();
+        #[cfg(target_os = "macos")]
+        life::made(key, &info);
         self.pending.insert(key, info);
         if let Some(placed) = placed {
             self.alias_placed_late(placed, key);
@@ -2859,7 +2874,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// before the write runs (a copy of a region keeps the rest).
     /// shortcut: what the title writes into its memory afterwards is not seen; when a title is
     /// found to refill a GPU-written texture from the CPU, upload a change again.
+    #[track_caller]
     pub fn gpu_written(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        life::note(key, "GPU write noted", std::panic::Location::caller());
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
@@ -3472,6 +3490,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.note_replaced(old);
             self.host.forget_resource(old);
             self.texture_released(old);
+            self.first_levels.remove(&old);
         }
     }
 
@@ -3522,6 +3541,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// A placed descriptor created by the title (`placement`), or an existing record copied
     /// to another heap slot. Only creation changes which placement owns overlapping memory.
+    /// `first`: the finest level the view shows.
     #[cfg(target_os = "macos")]
     pub(super) fn placed_view(
         &mut self,
@@ -3529,10 +3549,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         key: usize,
         pool: usize,
         info: TextureInfo,
+        first: u8,
         placement: bool,
     ) {
         if placement {
-            self.texture_placed(address, key, pool, info.size);
+            self.shows_from(key, first);
+            self.texture_placed(address, key, pool, covered::covers(&info, first));
+            self.placed_reach = self.placed_reach.max(info.size as u64);
         } else if self.placed.get(&address).is_some_and(|&(k, _)| k != key) {
             return;
         } else if self.host.is_covered(key) {
@@ -3548,6 +3571,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // release too, but its discovery is not evidence of a new placement.
             self.placed.entry(address).or_insert((key, pool));
             self.placed_reach = self.placed_reach.max(info.size as u64);
+            self.shows_from(key, first);
             if !self.alias_placed(address, key, &info) {
                 self.texture_created(key, info);
                 self.realize(key);
@@ -3587,7 +3611,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.textures.get(k).is_some_and(|t| {
                     let o = t.info.memory as u64;
                     o < end
-                        && o + t.info.size as u64 > address
+                        && o + covered::covers(&t.info, self.first_levels.get(k).copied().unwrap_or(0)) as u64 > address
                         && self.holds_only_memory(*k, t)
                 })
             })
@@ -3642,10 +3666,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             }
             let info = t.info.clone();
+            #[cfg(target_os = "macos")]
+            if self.stays_for_work(k) {
+                continue;
+            }
             if clear {
                 OVERLAP_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 OVERLAP_TRACE[3].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::CoveredGone, 1);
             OVERLAP_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             OVERLAP_TRACE[1].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
             if self.covered_clear {
@@ -3810,6 +3840,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let (key, _) = self.placed.remove(&a).expect("listed above");
             self.host.release_resource(key);
             self.texture_released(key);
+            self.first_levels.remove(&key);
             keys.insert(key);
         }
         self.covered_history.forget(&keys);
@@ -5757,6 +5788,12 @@ impl CoveredHistory {
         for (new, old) in pairs {
             self.exempt(new, old);
         }
+    }
+
+    /// The placement that covered given-up copy `old`, for a log line.
+    #[cfg(target_os = "macos")]
+    fn coverer(&self, old: usize) -> Option<usize> {
+        self.released.iter().find(|p| p.1 == old).map(|p| p.0)
     }
 
     /// Views released with their pool: their keys name nothing any more, so their exemptions and

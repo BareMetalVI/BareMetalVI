@@ -97,6 +97,11 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn is_whole_texture(&self, _entry: &Self::Descriptor) -> bool {
         true
     }
+
+    /// The texture `entry` shows a typed buffer view in: its buffer, where it starts there, its elements and their format.
+    fn typed_texture(&self, _entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+        None
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
 
@@ -166,6 +171,9 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
+    }
+    fn typed_texture(&self, entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
+        entry.typed_texture()
     }
     fn is_whole_texture(&self, entry: &Self::Descriptor) -> bool {
         entry.is_whole_texture()

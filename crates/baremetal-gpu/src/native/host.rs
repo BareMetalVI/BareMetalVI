@@ -314,6 +314,8 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "arena.rs"]
 mod arena;
+#[path = "held.rs"]
+mod held;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
 #[path = "note_written.rs"]
@@ -355,6 +357,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The second form of a compute program (`BAREMETAL_SHADER_OPT_B`), by the address of its first;
     /// the library keeps both.
     pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
+    /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
+    pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
     cache_mirrors: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -401,6 +405,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     direct_stamps: RefCell<Vec<(usize, MirrorStamp)>>,
     #[cfg(target_os = "macos")]
     slots: slot_runs::SlotRuns,
+    #[cfg(target_os = "macos")]
+    typed_once: slot_runs::TypedOnce<B::Descriptor>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -415,10 +421,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     submit_arena: RefCell<arena::SubmitArena<B>>,
+    held: RefCell<held::HeldSubmissions<B>>,
     /// What `prep` made of the submission's `Cmd::Structures`, for its passes.
     #[cfg(target_os = "macos")]
     structures: RefCell<std::collections::VecDeque<Option<Rc<dyn std::any::Any>>>>,
     twin_fast: super::command_verify::PrepMode,
+    twin_bits: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
     release_generation: Cell<u64>,
@@ -450,7 +458,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     released: RefCell<Vec<usize>>,
     /// Released pools whose buffers and memory are kept until the work submitted before the host
     /// heard of the release has finished ([`Self::let_go_of_pools`]).
-    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
+    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer, B::Descriptor>>>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
@@ -592,12 +600,14 @@ const SPAN_GRACE: u64 = 64;
 /// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
 /// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
 /// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
-/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
-struct HeldPools<Buf> {
+/// the buffers (pool buffers and invalidated title aliases) kept alive, the textures over them that
+/// `BAREMETAL_TYPED_ONCE` kept, and the released pool ids.
+struct HeldPools<Buf, D> {
     release_gen: u64,
     mark: Option<u64>,
     flushed: bool,
     buffers: Vec<Rc<Buf>>,
+    textures: Vec<D>,
     ids: Vec<usize>,
 }
 
@@ -1076,6 +1086,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             second_forms: RefCell::default(),
+            own_walks: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
@@ -1121,6 +1132,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_stamps: RefCell::default(),
             #[cfg(target_os = "macos")]
             slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS), baremetal_core::switches::SLOT_VIEWS.on()),
+            #[cfg(target_os = "macos")]
+            typed_once: slot_runs::TypedOnce::new(PrepMode::read(&baremetal_core::switches::TYPED_ONCE)),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -1133,9 +1146,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
             submit_arena: RefCell::default(),
+            held: RefCell::default(),
             #[cfg(target_os = "macos")]
             structures: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
+            twin_bits: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_BITS),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -1516,6 +1531,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// parameter, not unmapped memory).
     pub fn failed(&self) -> u64 {
         self.failed.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held.borrow().count()
     }
 
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
@@ -2123,6 +2143,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mark: self.backend.work_mark(),
             flushed: false,
             buffers: kept,
+            #[cfg(target_os = "macos")]
+            textures: self.typed_once.release(&gone),
+            #[cfg(not(target_os = "macos"))]
+            textures: Vec::new(),
             ids: gone.clone(),
         });
         self.released.borrow_mut().extend(gone);
@@ -2167,7 +2191,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let Some(batch) = gone else { break };
             self.backend.reclaim_completed();
-            drop(batch.buffers);
+            drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
             }
@@ -2877,9 +2901,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_buffers: RefCell::new(super::list::OwnShown::new(count, false)),
             spanned: RefCell::new(super::list::SpannedEntries::new(count, false)),
             unmapped: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(count, false)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(count, false)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(count, false)),
+            // `BAREMETAL_TWIN_BITS` asks these for single entries, which costs more than the index in the ordered form.
+            twin_uavs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
+            twin_srvs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
+            depth_srvs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
             twin_index: Default::default(),
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
             used: Default::default(),
@@ -4952,6 +4977,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 back.extend(written.iter().copied());
             }
             self.gpu_written.borrow_mut().extend(written.iter().copied());
+            #[cfg(target_os = "macos")]
+            super::textures::life::bound(self, root, binding, &written);
             written.clear();
         }
         *self.note_written_scratch.borrow_mut() = written;
@@ -5215,6 +5242,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
+            #[cfg(target_os = "macos")]
+            self.keep_texels(h, gap_at..gap_end);
             self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
@@ -5440,7 +5469,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None => b.typed_buf_masks,
         });
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates();
+        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates() || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
         let direct_typed_candidates = |_: &NativeHeap<B>| false;
         let heap_typed = binding.is_some_and(|b| {
@@ -5453,6 +5482,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
+            #[cfg(target_os = "macos")]
+            self.typed_once.count_skipped();
             return;
         }
         let memory = self.memory.generation();
@@ -5559,7 +5590,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             #[cfg(target_os = "macos")]
-            self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            {
+                self.verify_typed_once(h, *at..end, slot_mask, (memory, epoch));
+                self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            }
         }
         if heap_typed
             && let Some(h) = heap
@@ -6818,7 +6852,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<TwinCopy<B>>> {
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
-        match self.twin_fast {
+        let mode = if self.twin_bits == PrepMode::Verify { PrepMode::Verify } else { self.twin_fast };
+        match mode {
             super::command_verify::PrepMode::Off => self.twin_copies_before_legacy(cmds, cut, true),
             super::command_verify::PrepMode::On => self.twin_copies_before_fast(cmds, cut, true),
             super::command_verify::PrepMode::Verify => {
@@ -6974,7 +7009,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        super::fast_trace::twin_fast_pass(cmds.len());
+        // `BAREMETAL_TWIN_BITS`: a table asks the heap's bit for each entry. The index of the entries is
+        // out of date at nearly every submission.
+        let by_bits = super::ab::Switch::TwinBits.enabled(self.twin_bits != PrepMode::Off);
+        super::fast_trace::twin_fast_pass(cmds.len(), by_bits);
         let host_twins_ver = self.twins_version.get();
         let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
@@ -6982,6 +7020,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pre: Vec<Vec<TwinCopy<B>>> = Vec::new();
         let mut last_heap: (usize, bool, usize, usize) = (0, false, usize::MAX, 0);
         let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
+        // The twins newer than their depth texture: without one, reading a depth side needs no copy.
+        let ahead = Cell::new(twins.values().flatten().filter(|t| t.newer.get() == twin::TWIN).count());
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
@@ -6992,6 +7032,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if writes {
                     t.newer.set(side);
                 }
+                ahead.set(ahead.get() + usize::from(t.newer.get() == twin::TWIN) - usize::from(was == twin::TWIN));
             };
             let mut of_tex = |t: &Rc<B::Texture>| -> Option<Rc<Twin<B>>> {
                 let ptr = Rc::as_ptr(t) as usize;
@@ -7059,6 +7100,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
                 if end <= *at {
+                    continue;
+                }
+                if by_bits {
+                    let views = h.slot_has_views.borrow();
+                    let shown = || super::entries::set_bits(&views, *at..end);
+                    if shown().next().is_none() {
+                        continue;
+                    }
+                    for (entries, side, writes) in
+                        [(&h.depth_srvs, twin::DEPTH, false), (&h.twin_srvs, twin::TWIN, false), (&h.twin_uavs, twin::TWIN, true)]
+                    {
+                        if side == twin::DEPTH && ahead.get() == 0 {
+                            continue;
+                        }
+                        let entries = entries.borrow();
+                        for key in shown().filter_map(|slot| entries.get(&slot)) {
+                            if let Some(t) = twins.get(key).and_then(Option::as_ref)
+                                && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
+                            {
+                                need(t, side, writes);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let h_ptr = Rc::as_ptr(h) as usize;
@@ -7508,6 +7572,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
+        self.execute_held(queue, lists, None, waits, signals)
+    }
+
+    /// With `owned`, which is `lists` again, the backend may read them after this too ([`held`]).
+    pub(super) fn execute_held(
+        &self,
+        queue: &B::Queue,
+        lists: &[&NativeList<B>],
+        owned: Option<&[Rc<NativeList<B>>]>,
+        waits: &[(&Rc<B::Fence>, u64)],
+        signals: &[(&B::Fence, u64)],
+    ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
@@ -7593,6 +7669,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             arena: Some(self.submit_arena.take()),
         };
         let arena = restore.arena.as_mut().expect("taken above");
+        self.held.borrow_mut().let_go(arena);
         let caps_before = arena.snapshot_caps();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
@@ -8358,14 +8435,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         gpu_waits.extend(waits.iter().map(|(f, v)| (&***f, *v)));
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
+        let work = PassSubmission {
+            waits: &gpu_waits,
+            passes: &passes,
+            signals,
+        };
+        let held = owned.map(|_| held::Held::default());
+        let reader = held.as_ref().map(|held| &held.reader);
+        // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
+        let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
+        let held = held.zip(owned).and_then(|(held, lists)| held.take(&mut passes, lists));
         // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
@@ -8448,6 +8527,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         pass_slabs.cmds.put_from(cmds);
         pass_slabs.dropped.put_from(dropped);
+        if let Some(held) = held {
+            self.held.borrow_mut().keep(held, &mut arena.prep);
+        }
         arena.clear();
         arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())
@@ -8745,7 +8827,7 @@ pub(crate) fn heap_set_trace() -> Option<u32> {
 
 /// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
 /// stage's, the larger), if it declares that table at all.
-fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+pub(super) fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
     let slot = u8::try_from(slot).ok()?;
     let b = binding?;
     std::iter::once(b)
@@ -8977,6 +9059,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn twin_copies_before_fast_matches_legacy() {
+        // As without `BAREMETAL_TWIN_BITS`, with it, and in the other phase of a run started with it.
+        for (launch, now) in [(PrepMode::Off, PrepMode::Off), (PrepMode::On, PrepMode::On), (PrepMode::On, PrepMode::Off)] {
+            twin_copies_match(launch, now);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn twin_copies_match(launch: PrepMode, now: PrepMode) {
         let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
         let desc = TextureDesc {
             render_target: true,
@@ -8988,7 +9078,9 @@ mod tests {
         let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
         let plane = twin.planes[0].texture.clone();
         h.twins.borrow_mut().insert(101, Some(twin.clone()));
+        h.twin_bits = launch;
         let heap = h.heap(HeapKind::Resource, 0x1000, 32).unwrap();
+        h.twin_bits = now;
         heap.depth_srvs.borrow_mut().insert(2, 101);
         heap.twin_srvs.borrow_mut().insert(4, 101);
         heap.twin_uavs.borrow_mut().insert(20, 101);
@@ -9033,7 +9125,7 @@ mod tests {
             count: None,
             records: (0, 1),
         };
-        let cmds = [&c0, &c1, &c2, &c3, &c4];
+        let cmds = [&c0, &c1, &c4, &c2, &c3, &c4];
         let mut cut_legacy = vec![false; cmds.len()];
         h.twin_fast = super::super::command_verify::PrepMode::Off;
         let pre_legacy = h.twin_copies_before(&cmds, &mut cut_legacy);

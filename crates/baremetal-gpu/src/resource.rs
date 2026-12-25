@@ -1526,6 +1526,8 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     let _ = read;
+    #[cfg(target_os = "macos")]
+    crate::native::textures::life::note(this as usize, "Map", std::panic::Location::caller());
     if !out.is_null() {
         #[cfg(target_os = "macos")]
         if !this.is_null() && crate::native::textures::barrier_ownership() {
@@ -1543,6 +1545,8 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
     #[cfg(not(target_os = "macos"))]
     let _ = (this, written);
+    #[cfg(target_os = "macos")]
+    crate::native::textures::life::note(this as usize, "Unmap", std::panic::Location::caller());
     #[cfg(target_os = "macos")]
     if !this.is_null() && crate::native::textures::barrier_ownership() {
         let r = resource(this);

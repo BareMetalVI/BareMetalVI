@@ -149,10 +149,14 @@ fn counted_programs() -> &'static [String] {
     static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     NAMED.get_or_init(|| {
         let mut named = baremetal_core::switches::RAY_COUNT.var().ok().and_then(|v| named_programs(&v)).unwrap_or_default();
-        named.truncate(baremetal_shader::emit::queries::COUNT_PROGRAMS as usize);
+        named.truncate(if walks_in_turn() { OWN_COUNTS } else { 2 * OWN_COUNTS });
         named
     })
 }
+
+/// Where the counters of the title's own walks start, in programs, in a run that has both walks
+/// ([`walks_in_turn`]): past those of the queries.
+const OWN_COUNTS: usize = baremetal_shader::emit::queries::COUNT_PROGRAMS as usize / 2;
 
 #[cfg(target_os = "macos")]
 fn ray_counted(container: &[u8], o: Options) -> Options {
@@ -161,7 +165,8 @@ fn ray_counted(container: &[u8], o: Options) -> Options {
         return o;
     }
     let hash = blake3::hash(container).to_hex();
-    Options { ray_count: named.iter().position(|h| hash.starts_with(h.as_str())).map(|n| n as u8), ..o }
+    let own = if walks_in_turn() && o.ray_queries.is_none() { OWN_COUNTS } else { 0 };
+    Options { ray_count: named.iter().position(|h| hash.starts_with(h.as_str())).map(|n| (n + own) as u8), ..o }
 }
 
 /// Every 5 s, what the walks `BAREMETAL_RAY_COUNT` counts met since the last time, from the counters
@@ -175,20 +180,23 @@ pub(super) fn note_ray_counts(words: *const u32) {
         return;
     }
     let mut last = LAST.lock().unwrap();
-    let n = named.len() * (COUNT_WALKS * COUNT_WORDS) as usize;
+    let programs = named.len() + if walks_in_turn() { OWN_COUNTS } else { 0 };
+    let n = programs * (COUNT_WALKS * COUNT_WORDS) as usize;
     let (at, before) = last.get_or_insert_with(|| (Instant::now(), vec![0; n]));
     if at.elapsed() < Duration::from_secs(5) {
         return;
     }
     *at = Instant::now();
-    // SAFETY: the lock words hold `COUNT_PROGRAMS` programs' counters, and `named` is no longer.
+    // SAFETY: the lock words hold `COUNT_PROGRAMS` programs' counters, and `programs` is not more.
     let now: Vec<u32> = (0..n).map(|k| unsafe { words.add(k).read_volatile() }).collect();
     let since: Vec<u32> = now.iter().zip(before.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
     *before = now;
     for (k, walk) in since.chunks(COUNT_WORDS as usize).enumerate().filter(|(_, w)| w[0] > 0) {
-        let (program, walk_no) = (&named[k / COUNT_WALKS as usize], k % COUNT_WALKS as usize);
+        let (place, walk_no) = (k / COUNT_WALKS as usize, k % COUNT_WALKS as usize);
+        let own_walk = walks_in_turn() && place >= OWN_COUNTS;
+        let Some(program) = named.get(if own_walk { place - OWN_COUNTS } else { place }) else { continue };
         let c = RayCount::of(walk);
-        tracing::info!(program, walk = walk_no, rays = c.rays, hits = c.hits, share = c.share, mean = c.mean, p10 = c.at[0], p50 = c.at[1], p90 = c.at[2], "ray count");
+        tracing::info!(program, walk = walk_no, own_walk, rays = c.rays, hits = c.hits, share = c.share, mean = c.mean, p10 = c.at[0], p50 = c.at[1], p90 = c.at[2], "ray count");
     }
 }
 
@@ -413,13 +421,18 @@ fn translate_cached_on_miss(
 /// The ray node tests (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`) in a compute
 /// container's code, which it holds packed; also in one the host put together from pieces.
 fn node_tests(container: &[u8]) -> usize {
+    instructions(container, |name| name.starts_with("image_bvh"))
+}
+
+/// How many instructions of `container`'s programs have such a name.
+fn instructions(container: &[u8], such: impl Fn(&str) -> bool) -> usize {
     use baremetal_shader::FourCC;
     let programs = baremetal_shader::Container::parse(container)
         .ok()
         .and_then(|c| baremetal_shader::native_programs(c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?.data).ok())
         .unwrap_or_default();
     let list = programs.iter().filter_map(|p| baremetal_shader::gfx10::decode(&p.code).ok()).flatten();
-    list.filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))).count()
+    list.filter(|i| i.name().is_some_and(&such)).count()
 }
 
 /// Says that a ray program was given `BAREMETAL_BVH_BRANCH`'s node tests, translated now or taken
@@ -435,6 +448,20 @@ fn note_node_tests(container: &[u8], mode: u8) {
     }
 }
 
+/// Whether `shader` traces ray queries: it binds a structure for them.
+fn traces_queries(shader: &HostShader) -> bool {
+    use baremetal_shader::emit::queries::{SLOT_STRUCTURE, STRUCTURES};
+    shader.root_srvs.iter().any(|s| (SLOT_STRUCTURE..SLOT_STRUCTURE + STRUCTURES).contains(s))
+}
+
+/// Whether ray programs are made with the title's own walk too: `BAREMETAL_AB_SCHEDULE` names
+/// `RAY_QUERIES`, which compares the two walks inside one run.
+pub(super) fn walks_in_turn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let named = || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| s.contains("RAY_QUERIES"));
+    *ON.get_or_init(|| ray_programs().is_some() && named())
+}
+
 /// Counts the ray programs `BAREMETAL_RAY_QUERIES` gave host ray queries and those that keep the
 /// software walk, and says which and why, translated now or taken from the cache.
 fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<usize, String>>) {
@@ -445,7 +472,7 @@ fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<us
     if shader.stage != baremetal_shader::HwStage::Cs {
         return;
     }
-    let taken = shader.root_srvs.iter().any(|&s| (queries::SLOT_STRUCTURE..queries::SLOT_STRUCTURE + queries::STRUCTURES).contains(&s));
+    let taken = traces_queries(shader);
     let node_tests = node_tests(container);
     if node_tests == 0 {
         return;
@@ -485,10 +512,24 @@ pub(super) const SECOND_UNCHECKED: u32 = 1 << 31;
 /// What a second form's name ends in, for the pass timing to tell it from the first.
 pub(super) const SECOND: &str = " second";
 
+/// Before it in the name of a title's own walk that is dispatched together with the queries.
+const SAME_RAYS: &str = " same rays";
+
 /// The second form of compute program `name`, with its name: `container` translated with
 /// [`second_bits`] besides the bits of `first`. `None` where they change nothing, and where they
 /// change what the program binds, which stays the first form's ([`binds_alike`]).
+///
+/// Of a ray program whose walks take turns ([`walks_in_turn`]) it is the title's own walk. Where rays
+/// are counted and the program writes to images only, both are dispatched each time, for the same rays.
 pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(String, HostShader)> {
+    if walks_in_turn() && traces_queries(first) {
+        let own = translate_cached(container, Options { ray_queries: None, ..options() }).ok()?;
+        let not_images = |name: &str| name.contains("atomic") || name.contains("store") && !name.starts_with("image_");
+        let both = !counted_programs().is_empty() && instructions(container, not_images) == 0;
+        let same = if both { SAME_RAYS } else { "" };
+        tracing::info!("{name} has the title's own walk too (BAREMETAL_AB_SCHEDULE){same}");
+        return Some((format!("{name}{same}{SECOND}"), own));
+    }
     let bits = second_bits();
     if bits == 0 {
         return None;
@@ -892,6 +933,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].0, &pair[i].1)));
             if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(second))) = (first, second) {
                 self.host.backend.share_pipeline(&second.pso, &pair[1].0);
+                if traces_queries(&pair[0].1) && !traces_queries(&pair[1].1) {
+                    let own = (second.clone(), pair[1].0.contains(SAME_RAYS));
+                    self.host.own_walks.borrow_mut().insert(Rc::as_ptr(first) as usize, own);
+                    continue;
+                }
                 let hash = pair[0].0.trim_start_matches("compute ").get(..8);
                 let program = hash.and_then(|hash| u32::from_str_radix(hash, 16).ok()).unwrap_or(0);
                 let second = SecondForm { pso: second.clone(), program, place: 0 };
@@ -904,6 +950,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for (place, second) in forms.into_iter().enumerate() {
             second.place = place;
         }
+    }
+
+    /// The title's own walk of ray program `queries`, where the two take turns, and whether both are
+    /// dispatched each time.
+    pub(super) fn own_walk(&self, queries: &Rc<ComputePso<B>>) -> Option<(Rc<ComputePso<B>>, bool)> {
+        self.host.own_walks.borrow().get(&(Rc::as_ptr(queries) as usize)).cloned()
+    }
+
+    /// What a dispatch of `pso` is recorded with: the walk of this phase (`BAREMETAL_RAY_QUERIES`),
+    /// behind the other one where both are dispatched each time.
+    pub(super) fn walks(&self, pso: Rc<ComputePso<B>>) -> (Option<Rc<ComputePso<B>>>, Rc<ComputePso<B>>) {
+        #[cfg(target_os = "macos")]
+        if let Some((own, both)) = self.own_walk(&pso) {
+            let queries = super::ab::Switch::RayQueries.enabled(true);
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::SecondForm, u64::from(!queries));
+            let (first, last) = if queries { (own, pso) } else { (pso, own) };
+            return (both.then_some(first), last);
+        }
+        (None, pso)
     }
 
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.

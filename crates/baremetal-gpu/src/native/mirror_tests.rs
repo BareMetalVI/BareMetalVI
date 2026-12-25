@@ -2170,20 +2170,26 @@ impl CoveredCopies {
     }
 
     pub(in crate::native) fn place(&mut self, at: usize, size: u32) -> usize {
+        self.place_from(at, size, 1, 0)
+    }
+
+    /// As [`Self::place`], of a texture of `mips` levels that its view shows from level `first` on.
+    pub(in crate::native) fn place_from(&mut self, at: usize, size: u32, mips: u32, first: u8) -> usize {
         use crate::native::textures::{TextureInfo, placed_key};
         use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let address = self.memory.as_ptr() as u64 + at as u64;
         let key = placed_key(address, &[size; 14]);
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d, width: size, height: size, depth: 1,
-            mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+            mips, element_bytes: 4, block: 1, samples: 1,
+            swizzle: if mips == 1 { Swizzle::LINEAR } else { Swizzle::SW_4KB_S },
         }).unwrap();
         let info = TextureInfo {
             dimension: Dimension::Tex2d, format: 28, width: size, height: size,
             depth_or_layers: 1, flags: 0, size: layout.size as usize, layout,
             memory: address as *const u8,
         };
-        self.title.placed_view(address, key, 1, info, true);
+        self.title.placed_view(address, key, 1, info, first, true);
         assert!(self.title.host.knows(key));
         key
     }
@@ -2288,7 +2294,7 @@ fn covered_clear_makes_a_copy_again_when_the_title_copies_its_record() {
     f.title.sync_dirty();
     assert!(f.title.host.is_covered(old) && !heap.shows_texture(old));
     let info = f.title.pending[&old].clone();
-    f.title.placed_view(info.memory as u64, old, 1, info, false);
+    f.title.placed_view(info.memory as u64, old, 1, info, 0, false);
     assert!(f.title.host.knows(old) && !f.title.host.is_covered(old), "made again");
     assert!(f.title.host.knows(new), "beside the placement that covered it");
     f.title.host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
@@ -2303,6 +2309,33 @@ fn covered_clear_makes_a_copy_again_when_the_title_copies_its_record() {
         assert!(f.title.covered.is_empty() && f.title.host.knows(old) && heap.shows_texture(old));
     }
     assert_eq!(f.title.covered_history.copied, 1);
+}
+
+/// `BAREMETAL_COVERED_NAMED`: a given-up copy that a submission's tables name is made again before that
+/// submission reads title memory, its entry shows it again, and the placement over it never clears it
+/// again. With the memory for copies used up it stays away.
+#[test]
+fn a_covered_copy_a_table_names_is_made_again() {
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let new = f.place(0x800, 16);
+    f.title.sync_dirty();
+    assert!(f.title.host.is_covered(old));
+    let named = || [(old, (true, "a program 0.0".to_string()))].into_iter().collect();
+    let live = std::mem::replace(&mut f.title.budget.live, crate::native::textures::covered::ROOM);
+    f.title.bring_back_named(named());
+    assert!(f.title.host.is_covered(old));
+    f.title.budget.live = live;
+    f.title.bring_back_named(named());
+    assert!(f.title.host.knows(old) && f.title.host.knows(new));
+    f.title.host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+    f.title.sync_dirty();
+    assert!(heap.shows_texture(old));
+    assert_eq!(f.title.uploads_of(old), 1);
+    assert_eq!(f.place(0x800, 16), new);
+    f.title.sync_dirty();
+    assert!(f.title.host.knows(old));
 }
 
 /// A copy of the record seen while the covered copy is still resident (named by work in flight)
