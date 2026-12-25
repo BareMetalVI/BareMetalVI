@@ -750,6 +750,8 @@ const UPDATE: u32 = ALLOW_UPDATE | PERFORM_UPDATE;
 impl Bench {
     /// With `BAREMETAL_METAL_RT_REFIT` on.
     fn refitting() -> Option<Bench> {
+        refit::BEGUN.store(false, Relaxed);
+        refit::OFF.store(false, Relaxed);
         refit::TEST_ON.set(true);
         let b = Bench::new().inspect(|b| assert!(b.metal.structures().is_some()));
         refit::TEST_ON.set(false);
@@ -816,6 +818,37 @@ fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
     let (settling, due) = (c.full(refit::Why::Settling), c.full(refit::Why::Due));
     assert_eq!((settling, c.refits + due), (3, 337), "{c}");
     assert!((2..=3).contains(&due), "{c}");
+}
+
+/// The completion handler of every command buffer tells the watch, which counts only those of
+/// submissions that trace rays.
+#[test]
+fn a_slow_or_failed_command_buffer_ends_refits() {
+    let Some(b) = Bench::refitting() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let submit = || b.submit(&[bottom(BOTTOM, UPDATE, vec![sheet(&b, 1.0)])]);
+    let off = || b.refits().full(refit::Why::Off);
+    b.frame(ALLOW_UPDATE, sheet(&b, 1.0));
+    refit::ended(u64::MAX, true);
+    (0..8).for_each(|_| drop(b.frame(UPDATE, sheet(&b, 1.0))));
+    assert!(b.refits().refits > 0 && off() == 0, "{}", b.refits());
+    // The last frame's trace has asked for a header: this one may trace, those after it do not.
+    submit();
+    refit::SLOW.store(0, Relaxed);
+    (0..3).for_each(|_| submit());
+    assert_eq!(off(), 0, "slow, but without rays");
+    b.metal.structure_header(Some(TOP));
+    submit();
+    refit::SLOW.store(100_000_000, Relaxed);
+    (0..3).for_each(|_| submit());
+    assert_eq!(off(), 3, "one with rays was slow");
+    refit::OFF.store(false, Relaxed);
+    submit();
+    assert_eq!(off(), 3);
+    refit::ended(0, true);
+    submit();
+    assert_eq!(off(), 4, "one failed");
 }
 
 /// `BAREMETAL_ENCODE_THREAD`: a call its recorder does not answer ends the process.

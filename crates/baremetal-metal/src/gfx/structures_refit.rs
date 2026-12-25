@@ -13,6 +13,14 @@ use super::*;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
+/// GPU nanoseconds past which a command buffer that traces rays ends refits for the session (in the
+/// world one takes 1 to 2 ms on average). A test lowers it.
+pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
+
+/// Whether this session has made a refit, and whether it makes no more.
+pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
+pub(super) static OFF: AtomicBool = AtomicBool::new(false);
+
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
 /// Refits in a row at most; levels take their full build in different frames.
@@ -31,6 +39,18 @@ pub(super) fn on() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT)
 }
 
+/// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
+/// structures has failed. A refit may be why, so after a slow or failed one there are no more.
+pub(super) fn ended(nanos: u64, failed: bool) {
+    if (failed || nanos > SLOW.load(Relaxed)) && BEGUN.load(Relaxed) && !OFF.swap(true, Relaxed) {
+        tracing::warn!(
+            failed,
+            ms = nanos / 1_000_000,
+            "metal rt refit: off from here on, after a command buffer that was slow or failed"
+        );
+    }
+}
+
 /// Why an update, or a build, is a full one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Why {
@@ -38,6 +58,8 @@ pub(super) enum Why {
     NotAsked,
     /// The update starts from another structure than the one at its destination.
     Source,
+    /// A command buffer was slow or failed ([`ended`]).
+    Off,
     /// Nothing whole stands there that is this level's alone and was built to be refitted.
     New,
     /// Another count, format or flag.
@@ -53,17 +75,19 @@ pub(super) enum Why {
     Due,
 }
 
-const WHYS: [Why; 10] = [
-    Why::NotAsked,
-    Why::Source,
-    Why::New,
-    Why::Shape,
-    Why::Format,
-    Why::Indices,
-    Why::Dropped,
-    Why::Lost,
-    Why::Settling,
-    Why::Due,
+/// In their order, each with its counter on the `frame time:` line.
+const WHYS: [(Why, Metric); 11] = [
+    (Why::NotAsked, Metric::RtFullNotAsked),
+    (Why::Source, Metric::RtFullSource),
+    (Why::Off, Metric::RtFullOff),
+    (Why::New, Metric::RtFullNew),
+    (Why::Shape, Metric::RtFullShape),
+    (Why::Format, Metric::RtFullFormat),
+    (Why::Indices, Metric::RtFullIndices),
+    (Why::Dropped, Metric::RtFullDropped),
+    (Why::Lost, Metric::RtFullLost),
+    (Why::Settling, Metric::RtFullSettling),
+    (Why::Due, Metric::RtFullDue),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -85,7 +109,7 @@ impl Counts {
 impl std::fmt::Display for Counts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "refits={}", self.refits)?;
-        for why in WHYS {
+        for (why, _) in WHYS {
             write!(f, " {why:?}={}", self.full(why))?;
         }
         write!(
@@ -264,6 +288,8 @@ pub(super) fn next(
         Some(Why::NotAsked)
     } else if job.source != Some(job.dest) {
         Some(Why::Source)
+    } else if OFF.load(Relaxed) {
+        Some(Why::Off)
     } else if other {
         Some(Why::Shape)
     } else if tree.fulls == 0 {
@@ -278,6 +304,7 @@ pub(super) fn next(
         }
         Some(why) => {
             counts.full[why as usize] += 1;
+            frame_time::count(WHYS[why as usize].1, 1);
             tree.fulls = tree.fulls.saturating_add(1);
             tree.allowed = job.flags & ALLOW_UPDATE != 0;
             (tree.refits, tree.indices) = (0, None);

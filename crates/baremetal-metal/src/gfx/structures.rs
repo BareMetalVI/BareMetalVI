@@ -216,6 +216,18 @@ struct Counts {
     bound_empty: u64,
 }
 
+/// Command buffers numbered below this may trace rays.
+static RAYS_BELOW: AtomicU64 = AtomicU64::new(0);
+
+/// From the completion handlers: command buffer `serial` has ended.
+pub(super) fn ended(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if serial < RAYS_BELOW.load(Relaxed) {
+        let nanos = ((done.GPUEndTime() - done.GPUStartTime()) * 1e9) as u64;
+        frame_time::maximum(Metric::RtCbMax, nanos);
+        refit::ended(nanos, crate::encode_parallel::cb_failed(done));
+    }
+}
+
 pub(crate) struct Structures {
     map: FastMap<u64, Rc<Built>>,
     /// A bottom level nobody's ray meets, for instances that name none, and a top level with no
@@ -241,6 +253,8 @@ pub(crate) struct Structures {
     counts: Counts,
     said: std::time::Instant,
     census: Option<census::Census>,
+    /// The submission being put together traces rays.
+    rays: bool,
     refit: bool,
     /// With refits on, or the census, which counts what they would do.
     reports: Option<(Arc<refit::Spare>, refit::Counts)>,
@@ -562,6 +576,7 @@ impl Structures {
             counts: Counts::default(),
             said: std::time::Instant::now(),
             census,
+            rays: false,
             refit,
             reports,
         })
@@ -636,6 +651,7 @@ impl Structures {
         // Nothing large enough stands: what would be a refit builds a new one.
         let refit = refit && standing.is_some();
         frame_time::count(Metric::RtRefits, u64::from(refit));
+        refit::BEGUN.fetch_or(refit, Relaxed);
         let object = match standing {
             Some(object) => {
                 self.counts.in_place += 1;
@@ -1084,6 +1100,13 @@ impl Structures {
     /// until they have finished, what the GPU has finished with is reused or freed, and the
     /// queue sees the residency set as it is now.
     fn submitting(&mut self, queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>) {
+        // Its headers were asked for ahead of it, and its command buffers are numbered from here on.
+        let below = if std::mem::take(&mut self.rays) {
+            u64::MAX
+        } else {
+            RAYS_BELOW.load(Relaxed).min(SERIAL.load(Relaxed))
+        };
+        RAYS_BELOW.store(below, Relaxed);
         let left = std::mem::replace(&mut self.left, std::mem::take(&mut self.leaving));
         if !left.is_empty() {
             self.kept.push_back((work_mark(), left));
@@ -1246,6 +1269,7 @@ impl Metal {
         } else {
             &mut s.counts.bound_empty
         } += 1;
+        s.rays = true;
         let built = built.unwrap_or_else(|| s.empty.clone());
         built.used.set(s.calls);
         built.top.as_ref().map(|(side, _)| side.gpuAddress())
@@ -1373,6 +1397,7 @@ impl Metal {
                 if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
                     lost.store(true, Relaxed);
                     let _ = report.set(Box::default());
+                    refit::ended(0, true);
                 } else if let Some((told, spare)) = &told {
                     spare.land(told, passes, &report);
                 }
