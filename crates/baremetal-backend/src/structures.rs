@@ -10,6 +10,7 @@ pub const QUANTISED_HEADER: u64 = 32;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_*`.
 pub const ALLOW_UPDATE: u32 = 1;
 pub const PREFER_FAST_BUILD: u32 = 8;
+pub const PERFORM_UPDATE: u32 = 0x20;
 
 /// Why a structure gets no host structure, or a part of one is left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,8 @@ pub struct Job {
     pub dest: u64,
     /// The D3D12 build flags.
     pub flags: u32,
+    /// The structure an update starts from.
+    pub source: Option<u64>,
     pub level: Level,
 }
 

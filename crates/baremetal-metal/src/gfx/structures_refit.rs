@@ -1,0 +1,307 @@
+//! `BAREMETAL_METAL_RT_REFIT`: when a title's update of a bottom level is a Metal refit.
+//!
+//! A refit keeps the tree of the last full build. Its hits are a full build's only over the same
+//! triangles, and a corner that build saw as NaN stays out of the tree. So the decode kernels, which
+//! read every index and position anyway, report a sum of the indices and the corners they made NaN
+//! ([`Report`]). A report lands frames after its build: what it says stops the next refit, not those
+//! already queued. Nothing of this reads the title's buffers on the CPU.
+//!
+//! The rule that an update is of the structure where it stands, and [`Tree::due`], follow WinMac
+//! (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/rt.rs and metal/rt.rs.
+
+use super::*;
+use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
+
+/// Full builds a level has before its first refit.
+const FIRST: u32 = 4;
+/// Refits in a row at most; levels take their full build in different frames.
+const MOST: u32 = 160;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn on() -> bool {
+    #[cfg(test)]
+    if TEST_ON.get() {
+        return true;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT)
+}
+
+/// Why an update, or a build, is a full one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// The title does not ask for an update.
+    NotAsked,
+    /// The update starts from another structure than the one at its destination.
+    Source,
+    /// Nothing whole stands there that is this level's alone and was built to be refitted.
+    New,
+    /// Another count, format or flag.
+    Shape,
+    /// Vertices Metal reads as they are: nothing reports on them.
+    Format,
+    Indices,
+    /// The last full build reported on lost a corner.
+    Dropped,
+    /// The command buffer of a build or refit it stands on failed, or never ran.
+    Lost,
+    Settling,
+    Due,
+}
+
+const WHYS: [Why; 10] = [
+    Why::NotAsked,
+    Why::Source,
+    Why::New,
+    Why::Shape,
+    Why::Format,
+    Why::Indices,
+    Why::Dropped,
+    Why::Lost,
+    Why::Settling,
+    Why::Due,
+];
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Counts {
+    pub(super) refits: u64,
+    full: [u64; WHYS.len()],
+    /// Builds and refits reported on, those that lost a corner, and a level's first builds of them.
+    landed: u64,
+    dropped: u64,
+    dropped_first: u64,
+}
+
+impl Counts {
+    pub(super) fn full(&self, why: Why) -> u64 {
+        self.full[why as usize]
+    }
+}
+
+impl std::fmt::Display for Counts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refits={}", self.refits)?;
+        for why in WHYS {
+            write!(f, " {why:?}={}", self.full(why))?;
+        }
+        write!(
+            f,
+            " reported={} dropped={} dropped_first={}",
+            self.landed, self.dropped, self.dropped_first
+        )
+    }
+}
+
+/// What a call's decode passes say, once the GPU has run them: for each the sum of its indices and
+/// the corners it made NaN. Empty if they never ran.
+pub(super) type Report = Arc<OnceLock<Box<[[u32; 2]]>>>;
+
+/// Report buffers no command buffer writes.
+#[derive(Default)]
+pub(super) struct Spare(Mutex<Vec<RawBuffer>>);
+// SAFETY: a Metal buffer may be used and let go on any thread, and the lock orders the uses.
+unsafe impl Send for Spare {}
+// SAFETY: as above.
+unsafe impl Sync for Spare {}
+
+impl Spare {
+    /// A zeroed buffer for `n` passes.
+    pub(super) fn take(
+        &self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        n: usize,
+    ) -> Result<RawBuffer, Refusal> {
+        let had = reuse(&mut self.0.lock().unwrap(), n * 8);
+        let b = match had {
+            Some(b) => b,
+            None => raw_buffer(dev, n * 8, MTLResourceOptions::StorageModeShared)?,
+        };
+        (0..n).for_each(|i| write(&b, i * 8, [0u32; 2]));
+        Ok(b)
+    }
+
+    /// The GPU has written `n` passes' words to `buffer` and is done with it.
+    pub(super) fn land(&self, buffer: &RawBuffer, n: usize, report: &Report) {
+        assert!(n * 8 <= buffer.length(), "a report past its buffer");
+        // SAFETY: inside the shared buffer, checked above, whose command buffer has ended.
+        let words =
+            unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<[u32; 2]>(), n) };
+        let _ = report.set(words.into());
+        let mut spare = self.0.lock().unwrap();
+        if spare.len() < SPARE_MOST {
+            spare.push(buffer.clone());
+        }
+    }
+}
+
+/// A build or refit of a level, the passes of its call's report that are its own, and the full
+/// build whose tree it has.
+struct Waited {
+    report: Report,
+    passes: Range<usize>,
+    of: u32,
+    full: bool,
+}
+
+/// What a level's next update must match.
+pub(super) struct Tree {
+    /// Its last full build was made to be refitted.
+    allowed: bool,
+    shape: Vec<[u32; 5]>,
+    reported: bool,
+    waiting: Vec<Waited>,
+    /// Full builds so far, and refits since.
+    fulls: u32,
+    refits: u32,
+    /// The index sum of the last full build, and whether the last one reported on kept every corner.
+    indices: Option<u32>,
+    kept_all: Option<bool>,
+    other_indices: bool,
+    lost: bool,
+}
+
+/// What of `g` a refit cannot change, as Metal is told it.
+fn shape(g: &Geometry) -> [u32; 5] {
+    let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
+    let left_out = g.transform.as_ref().is_some_and(unfit);
+    let flags = [g.opaque, g.swap, g.transform.is_some()];
+    [
+        flags.iter().fold(0, |all, &f| all << 1 | u32::from(f)),
+        g.index_format,
+        g.vertex_format,
+        if left_out { 0 } else { g.triangles() },
+        g.vertices,
+    ]
+}
+
+impl Tree {
+    /// Takes in the reports that have landed.
+    fn hear(&mut self, counts: &mut Counts) {
+        for w in std::mem::take(&mut self.waiting) {
+            let Some(words) = w.report.get() else {
+                self.waiting.push(w);
+                continue;
+            };
+            let Some(words) = words.get(w.passes.clone()) else {
+                self.lost |= w.of == self.fulls;
+                continue;
+            };
+            let sum = words
+                .iter()
+                .fold(0u32, |all, [i, _]| all.rotate_left(5) ^ i);
+            let kept = words.iter().all(|[_, dropped]| *dropped == 0);
+            counts.landed += 1;
+            counts.dropped += u64::from(!kept);
+            if w.full {
+                counts.dropped_first += u64::from(!kept && w.of == 1);
+                self.kept_all = Some(kept);
+            }
+            if w.of == self.fulls {
+                self.other_indices |= *self.indices.get_or_insert(sum) != sum;
+            }
+        }
+    }
+
+    fn due(&self, dest: u64) -> bool {
+        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % MOST;
+        // The first round is the shorter by the phase, each later one whole.
+        self.refits
+            >= if self.fulls == FIRST {
+                MOST - phase
+            } else {
+                MOST
+            }
+    }
+
+    fn why_full(&mut self, dest: u64, counts: &mut Counts) -> Option<Why> {
+        self.hear(counts);
+        if !self.reported {
+            Some(Why::Format)
+        } else if self.lost {
+            Some(Why::Lost)
+        } else if self.other_indices {
+            Some(Why::Indices)
+        } else if self.kept_all == Some(false) {
+            Some(Why::Dropped)
+        } else if self.fulls < FIRST || self.kept_all.is_none() {
+            Some(Why::Settling)
+        } else {
+            self.due(dest).then_some(Why::Due)
+        }
+    }
+}
+
+/// The tree `job` leaves at its destination, where `standing` was, and whether it is a refit's.
+pub(super) fn next(
+    job: &Job,
+    geometries: &[Geometry],
+    standing: Option<Tree>,
+    counts: &mut Counts,
+) -> (Tree, bool) {
+    let shape: Vec<_> = geometries.iter().map(shape).collect();
+    let (same, other) = match standing {
+        Some(t) if t.allowed && t.shape == shape => (Some(t), false),
+        t => (None, t.is_some_and(|t| t.allowed)),
+    };
+    let mut tree = same.unwrap_or_else(|| Tree {
+        allowed: job.flags & ALLOW_UPDATE != 0,
+        reported: shape.iter().all(|s| s[3] == 0 || matches!(s[2], 6 | 16)),
+        shape,
+        waiting: Vec::new(),
+        fulls: 0,
+        refits: 0,
+        indices: None,
+        kept_all: None,
+        other_indices: false,
+        lost: false,
+    });
+    let update = ALLOW_UPDATE | PERFORM_UPDATE;
+    let why = if job.flags & update != update {
+        Some(Why::NotAsked)
+    } else if job.source != Some(job.dest) {
+        Some(Why::Source)
+    } else if other {
+        Some(Why::Shape)
+    } else if tree.fulls == 0 {
+        Some(Why::New)
+    } else {
+        tree.why_full(job.dest, counts)
+    };
+    match why {
+        None => {
+            counts.refits += 1;
+            tree.refits += 1;
+        }
+        Some(why) => {
+            counts.full[why as usize] += 1;
+            tree.fulls = tree.fulls.saturating_add(1);
+            tree.allowed = job.flags & ALLOW_UPDATE != 0;
+            (tree.refits, tree.indices) = (0, None);
+            (tree.other_indices, tree.lost) = (false, false);
+        }
+    }
+    (tree, why.is_none())
+}
+
+impl Tree {
+    #[cfg(test)]
+    pub(super) fn told(&self) -> bool {
+        self.waiting.iter().all(|w| w.report.get().is_some())
+    }
+
+    /// The build or refit [`next`] chose has these passes of `report`.
+    pub(super) fn wait_for(&mut self, report: &Report, passes: Range<usize>, refit: bool) {
+        if !passes.is_empty() {
+            self.waiting.push(Waited {
+                report: report.clone(),
+                passes,
+                of: self.fulls,
+                full: !refit,
+            });
+        }
+    }
+}
