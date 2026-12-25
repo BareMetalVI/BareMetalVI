@@ -5039,3 +5039,197 @@ fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal(
         assert_eq!(got, want, "data={data} limit={limit}");
     }
 }
+
+/// Code only some lanes need, jumped over by each lane alone (`Options::lone_skips`, #745), gives
+/// what asking both halves of the wave first gives, for cut-offs that leave a half, a wave or
+/// nothing on; the wave's halves meet again at a count in the same pass of a loop.
+#[test]
+fn lanes_that_skip_code_alone_meet_their_wave_again() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_that_skip_code_alone_meet_their_wave_again") { return; }
+    let w = [
+        0xBE89_03FFu32, 77, // s_mov_b32 s9, 77
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0xBE8E_0382, // s_mov_b32 s14, 2
+        0x7D88_00BC, // loop: v_cmp_gt_u32 vcc, 60, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(2),
+        0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0x7D88_0004, // v_cmp_gt_u32 vcc, s4, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(1),
+        0x4A04_0500, // v_add_nc_u32 v2, v0, v2
+        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+        0x7D88_049E, // v_cmp_gt_u32 vcc, 30, v2
+        0xBE8F_106A, // s_bcnt1_i32_b64 s15, vcc
+        0x4A04_040F, // v_add_nc_u32 v2, s15, v2
+        0x808E_810E, // s_sub_u32 s14, s14, 1
+        0xBF07_800E, // s_cmp_lg_u32 s14, 0
+        0xBF85_FFEF, // s_cbranch_scc1 loop
+        0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    let made = |lone_skips| {
+        let options = baremetal_shader::emit::Options { lone_skips, ..fast_path() };
+        translate_wave(&w, 5, 0, 128, true, options)
+    };
+    let (shared, lone) = (made(false), made(true));
+    assert_ne!(shared.dxil, lone.dxil);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for cut in [0u32, 1, 20, 32, 50, 64, 100, 128] {
+        let mut want = vec![5u32; 128];
+        for _ in 0..2 {
+            for (lane, x) in want.iter_mut().enumerate().take(cut as usize) {
+                *x += lane as u32;
+            }
+            for wave in want.chunks_mut(64) {
+                let few = wave.iter().filter(|&&x| x < 30).count() as u32;
+                wave.iter_mut().for_each(|x| *x += few);
+            }
+        }
+        for (lane, x) in want.iter_mut().enumerate() {
+            *x += if lane < 64 { 40 } else { 77 };
+        }
+        for (name, cs) in [("shared", &shared), ("lone", &lone)] {
+            dispatch(&mut t, cs, &[0, 0, c, d, cut], false);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            assert_eq!(f.get(DST, 128), want, "{name}, lanes below {cut}");
+        }
+    }
+}
+
+/// The same without a loop, so in the flattened form of a group of two waves: a row of skips, each
+/// with a skip and a store of its own inside. A lane runs what follows a skip whether it took it or
+/// not (the guard of such a join is the one of the block before the skip).
+#[test]
+fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows") { return; }
+    const INNER: [u32; 8] = [1, 20, 32, 33, 50, 60, 64, 7];
+    let mut w = vec![
+        0xBE89_03FF, 77, // s_mov_b32 s9, 77
+        V_LSHLREV_V1_2_V0,
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0x7D88_00BC, // v_cmp_gt_u32 vcc, 60, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        skip_execz(2),
+        0xD760_0009, 0x0001_5100, // v_readlane_b32 s9, v0, 40
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+    ];
+    for k in INNER {
+        w.extend([
+            0x7D88_0004, // v_cmp_gt_u32 vcc, s4, v0
+            0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+            skip_execz(8),
+            0x4A04_0483, // v_add_nc_u32 v2, 3, v2
+            0x7D88_0080 + k, // v_cmp_gt_u32 vcc, k, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            skip_execz(3),
+            0x4A04_0500, // v_add_nc_u32 v2, v0, v2
+            0xDC70_8200, 0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:512
+            0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
+            0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+        ]);
+    }
+    w.push(0x4A04_0409); // v_add_nc_u32 v2, s9, v2
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    let made = |lone_skips| {
+        let options = baremetal_shader::emit::Options { lone_skips, ..fast_path() };
+        translate_wave(&w, 5, 0, 128, true, options)
+    };
+    let (shared, lone) = (made(false), made(true));
+    assert_ne!(shared.dxil, lone.dxil);
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for cut in [0u32, 1, 20, 32, 50, 64, 100, 128] {
+        let mut want = vec![0u32; 256];
+        for lane in 0..128 {
+            let mut x = 5;
+            for k in INNER.into_iter().filter(|_| lane < cut) {
+                x += 3;
+                if lane < k {
+                    x += lane;
+                    want[128 + lane as usize] = x;
+                }
+            }
+            want[lane as usize] = x + if lane < 64 { 40 } else { 77 };
+        }
+        for (name, cs) in [("shared", &shared), ("lone", &lone)] {
+            f.put(DST, &[0; 256]);
+            dispatch(&mut t, cs, &[0, 0, c, d, cut], false);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            assert_eq!(f.get(DST, 256), want, "{name}, lanes below {cut}");
+        }
+    }
+}
+
+/// The programs `lower/walk.rs` in `baremetal_shader` is tested with on the CPU (#745), in groups of more
+/// than one console wave, each in a loop too where it can be, and stored by lane: name, threads, passes,
+/// and its code in step and with lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432). The
+/// smallest come first. The bit leaves two lanes a thread alone, which these programs run as in one
+/// wave (`emit/lockstep.rs`), and in more by default (`paired_waves`, switched off here).
+fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [baremetal_shader::emit::HostShader; 2])> {
+    #[allow(dead_code)] // the programs that load through a table or are refused are for the CPU
+    mod cases {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
+    }
+    let mut programs = Vec::new();
+    for case in cases::CASES {
+        let once = cases::with_lanes(case.body, 0x7D88_0004); // v_cmp_gt_u32 vcc, s4, v0
+        let looped = case.looped.then(|| cases::twice(&once));
+        for (n, body) in [Some(once), looped].into_iter().flatten().enumerate() {
+            let mut words = body;
+            words.extend([0xBF80_0000, V_LSHLREV_V1_2_V0]); // s_nop 0
+            words.extend(GLOBAL_STORE_V2_AT_V1);
+            words.push(S_ENDPGM);
+            programs.extend(case.sizes.iter().filter(|&&t| t > 64).map(|&threads| (threads, n + 1, words.clone(), case.name)));
+        }
+    }
+    programs.sort_by_key(|(threads, passes, words, _)| (*passes, *threads, words.len()));
+    let forms = |(threads, passes, words, name): (u32, usize, Vec<u32>, &'static str)| {
+        let [step, own] = [0, 33554432].map(|shader_opt| {
+            let options = baremetal_shader::emit::Options { shader_opt, paired_waves: false, ..shaders::options() };
+            translate_io(&words, 5, 2 << 15, threads, options)
+        });
+        (name, threads, passes, [step, own])
+    };
+    programs.into_iter().map(forms).collect()
+}
+
+/// Without a GPU too: the next test compares two forms.
+#[test]
+fn programs_for_lanes_on_their_own_branches_take_that_form() {
+    if super::ran_without_shader_opt("split_wave_tests::programs_for_lanes_on_their_own_branches_take_that_form") { return; }
+    for (name, threads, passes, [step, own]) in programs_of_lanes_on_their_own_branches() {
+        assert_ne!(step.dxil, own.dxil, "{name}, {threads} threads, passes {passes}");
+    }
+}
+
+/// Lanes on their own branches store what they store in step, one group a dispatch, with the lanes
+/// below `s4` in their `if`. Each program is named before it starts, so that one that hangs is known.
+#[test]
+fn lanes_on_their_own_branches_store_what_they_stored_in_step() {
+    if super::ran_without_shader_opt("split_wave_tests::lanes_on_their_own_branches_store_what_they_stored_in_step") { return; }
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for (name, threads, passes, [step, own]) in programs_of_lanes_on_their_own_branches() {
+        for lanes in [0u32, 1, 20, 32, 50, 64, 100, 256] {
+            let program = format!("{name}, {threads} threads, lanes below {lanes}, passes {passes}");
+            let [a, b] = [(&step, "in step"), (&own, "on their own branches")].map(|(cs, form)| {
+                eprintln!("{program}, {form}");
+                f.put(DST, &[CANARY; 256]);
+                dispatch(&mut t, cs, &[0, 0, c, d, lanes], false);
+                assert_eq!(t.shaders.refusals(), 0, "{program}: {:?}", t.shaders.refused);
+                f.get(DST, 256)
+            });
+            assert_eq!(b, a, "{program}");
+        }
+    }
+}

@@ -20,6 +20,8 @@ mod addr_tests;
 mod barrier_fence_tests;
 #[path = "bvh_tests.rs"]
 mod bvh_tests;
+#[path = "ray_query_tests.rs"]
+mod ray_query_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
 #[path = "cvt_nan_tests.rs"]
@@ -32,14 +34,22 @@ mod f16_fma_tests;
 mod half_load_tests;
 #[path = "heap_tests.rs"]
 mod heap_tests;
+#[path = "hit_shading_tests.rs"]
+mod hit_shading_tests;
 #[path = "legacy_fma_tests.rs"]
 mod legacy_fma_tests;
+#[path = "legacy_mul_tests.rs"]
+mod legacy_mul_tests;
+#[path = "loose_math_tests.rs"]
+mod loose_math_tests;
 #[path = "double_tests.rs"]
 mod double_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
 #[path = "nan_tests.rs"]
 mod nan_tests;
+#[path = "native32_tests.rs"]
+mod native32_tests;
 #[path = "rect_tests.rs"]
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
@@ -64,6 +74,8 @@ mod texture_tests;
 mod tile_wave_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "value_event_tests.rs"]
+mod value_event_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;
 
@@ -75,6 +87,23 @@ fn host() -> Option<Host> {
         return None;
     }
     Some(Host::new(Metal::for_shader_test()?))
+}
+
+/// The translator adds the bits of `BAREMETAL_SHADER_OPT` to every program. So a `test` that compares the program with a
+/// bit to the one without runs again without the variable, in a process of its own, if this one has it. Whether it did.
+fn ran_without_shader_opt(test: &str) -> bool {
+    let opt = &baremetal_core::switches::SHADER_OPT;
+    if !opt.is_set() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("native::tests::{test}")])
+        .env_remove(opt.name)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    true
 }
 
 #[test]

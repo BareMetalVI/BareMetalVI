@@ -1736,6 +1736,11 @@ impl<'a> Tracer<'a> {
         let Operand::Scalar { code, dwords: 4 } = *op else {
             return Err("a descriptor not in SGPRs");
         };
+        // A node test with no descriptor stands for a whole walk, taken out of the program
+        // (`ir::sites::substitute`): a host ray query, which reads no node.
+        if code == NULL {
+            return Ok(None);
+        }
         let word = |k| {
             inst.read(Reg::S(code + k))
                 .map(|v| self.origin(v))

@@ -1,6 +1,7 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
+use super::super::told_slots::Checked;
 use baremetal_core::fast_hash::HashMap;
 use std::{cell::{Cell, RefCell, RefMut}, collections::BTreeMap, ops::Range};
 
@@ -34,11 +35,16 @@ pub(super) struct Written {
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
+    /// Every table of the submission's commands is clean under these.
+    pub covered: Cell<Option<Dependencies>>,
     entries: RefCell<HashMap<Heap, Clean>>,
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
     touching: RefCell<Vec<usize>>,
+    /// `BAREMETAL_TOLD_SLOTS`: the told heap's settled slots, kept across submissions. Its tables use them in place
+    /// of `ranges` (except to `verify`).
+    pub told: RefCell<Option<Checked<Dependencies>>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -46,6 +52,7 @@ pub(super) struct Preparation<'a>(&'a CleanTables);
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
+        self.0.covered.set(None);
         self.0.entries.borrow_mut().clear();
         self.0.partial.borrow_mut().clear();
     }
@@ -59,6 +66,15 @@ impl CleanTables {
         Preparation(self)
     }
 
+    /// Notes that every table of the submission's commands was found clean, until a slot is written.
+    #[cfg(target_os = "macos")]
+    pub fn cover(&self, dependencies: Dependencies) { self.covered.set(self.active.get().then_some(dependencies)); }
+
+    #[inline]
+    pub fn covered(&self, dependencies: impl FnOnce() -> Dependencies) -> bool {
+        self.covered.get().is_some_and(|c| c == dependencies())
+    }
+
     #[cfg(test)]
     pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
         self.gaps(table, dependencies).is_empty()
@@ -69,6 +85,20 @@ impl CleanTables {
     pub fn gaps(&self, (addr, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
         if first >= end {
             return Vec::new();
+        }
+        if self.active.get()
+            && let Some(told) = self.told.borrow_mut().as_mut().filter(|t| t.start == addr)
+        {
+            #[cfg(target_os = "macos")]
+            if told.depend(dependencies) {
+                baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ToldDependencyChanges, 1);
+            }
+            if !told.verify {
+                let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
+                gaps.clear();
+                told.gaps(first, end, &mut gaps);
+                return gaps;
+            }
         }
         let entries = self.entries.borrow();
         let clean = entries.get(&(addr, id)).filter(|c| self.active.get() && c.dependencies == Some(dependencies));
@@ -108,7 +138,7 @@ impl CleanTables {
     }
 
     pub fn mark(&self, (addr, id, first, end): Table, dependencies: Dependencies) {
-        if !self.active.get() || first >= end {
+        if !self.active.get() || first >= end || self.told_only(addr) {
             return;
         }
         self.partial.borrow_mut().remove(&(addr, id, first, end));
@@ -147,7 +177,23 @@ impl CleanTables {
         if !self.active.get() {
             return None;
         }
+        let told = self.told_only(addr);
+        if told {
+            let gaps = self.gaps((addr, id, first, end), dependencies);
+            let settled = gaps.is_empty();
+            self.recycle(gaps);
+            if !settled {
+                return None;
+            }
+        }
         RefMut::filter_map(self.entries.borrow_mut(), |entries| {
+            if told {
+                let clean = entries.entry((addr, id)).or_default();
+                if clean.dependencies != Some(dependencies) {
+                    *clean = Clean { dependencies: Some(dependencies), ..Default::default() };
+                }
+                return Some(clean.written.get_or_insert_with(HashMap::default).entry((first, end)).or_default());
+            }
             let clean = entries.get_mut(&(addr, id))?;
             if clean.dependencies != Some(dependencies)
                 || !clean.ranges.range(..=first).next_back().is_some_and(|(_, &e)| e >= end)
@@ -163,6 +209,7 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
+        self.covered.set(None);
         let (addr, id, first, end) = table;
         if let Some(clean) = self.entries.borrow_mut().get_mut(&(addr, id)) {
             Self::cut(clean, first, end);
@@ -177,10 +224,24 @@ impl CleanTables {
         }
     }
 
+    /// Whether the tables of the heap at `addr` go by the told slots alone.
+    fn told_only(&self, addr: u64) -> bool {
+        self.told.borrow().as_ref().is_some_and(|t| t.start == addr && !t.verify)
+    }
+
+    /// The told slots alone: `first..end` are read again at the next table that names them.
+    pub fn untell(&self, heap: u64, first: usize, end: usize) {
+        if let Some(told) = self.told.borrow_mut().as_mut().filter(|t| t.start == heap) {
+            told.clear(first, end);
+        }
+    }
+
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+        self.untell(heap, first, end);
         if !self.active.get() {
             return;
         }
+        self.covered.set(None);
         for (&(addr, _), clean) in self.entries.borrow_mut().iter_mut() {
             if addr == heap {
                 Self::cut(clean, first, end);
@@ -215,6 +276,30 @@ impl CleanTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cover_ends_with_the_first_write_change_or_submission() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let table = (100, std::ptr::dangling::<()>(), 4, 16);
+        clean.cover(deps);
+        assert!(!clean.covered(|| deps), "outside a submission nothing is kept");
+        {
+            let _scope = clean.begin(true);
+            clean.cover(deps);
+            clean.mark(table, deps);
+            assert!(clean.covered(|| deps) && !clean.covered(|| Dependencies { spans: 4, ..deps }));
+            clean.invalidate(100, 40, 41);
+            assert!(!clean.covered(|| deps));
+            clean.cover(deps);
+            clean.mark_partial(table, deps, 2..3);
+            assert!(!clean.covered(|| deps));
+            clean.cover(deps);
+        }
+        let _scope = clean.begin(true);
+        assert!(!clean.covered(|| deps));
+    }
+
     #[test]
     fn boundaries_dependencies_and_overlapping_writes() {
         let clean = CleanTables::default();

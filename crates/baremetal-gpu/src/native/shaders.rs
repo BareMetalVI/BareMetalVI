@@ -47,7 +47,7 @@ fn builder_fenced() -> bool {
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
     #[cfg(target_os = "macos")]
-    return fenced_builder(builder_fenced(), container, o);
+    return fenced_builder(builder_fenced(), container, ray_counted(container, ray_options(container, o)));
     #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
@@ -74,6 +74,8 @@ pub fn options() -> Options {
         zero_copy_memory: true,
         bvh_no_hit: !builder_runs(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
+        bvh_branch: bvh_branch(),
+        ray_queries: ray_programs().map(|_| ray_bounds()),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
         no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
@@ -96,6 +98,135 @@ pub fn options() -> Options {
         sampler_words: true,
         ..Options::default()
     }
+}
+
+/// The programs `BAREMETAL_RAY_QUERIES` names: `1` every one (an empty list), else those whose hash
+/// begins as one of a comma-separated list. `None` with it unset or 0, or without the structures.
+fn ray_programs() -> Option<&'static [String]> {
+    use baremetal_core::switches::{METAL_RT, RAY_QUERIES};
+    static NAMED: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| RAY_QUERIES.var().ok().filter(|_| METAL_RT.on()).and_then(|v| named_programs(&v))).as_deref()
+}
+
+fn named_programs(value: &str) -> Option<Vec<String>> {
+    match value.trim() {
+        "0" => None,
+        "1" => Some(Vec::new()),
+        list => Some(list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect::<Vec<_>>())
+            .filter(|named| !named.is_empty()),
+    }
+}
+
+/// `o` for `container`: no ray queries where `BAREMETAL_RAY_QUERIES` names other programs.
+#[cfg(target_os = "macos")]
+fn ray_options(container: &[u8], o: Options) -> Options {
+    let named = ray_programs().unwrap_or_default();
+    if o.ray_queries.is_none() || named.is_empty() {
+        return o;
+    }
+    let hash = blake3::hash(container).to_hex();
+    Options { ray_queries: o.ray_queries.filter(|_| named.iter().any(|h| hash.starts_with(h.as_str()))), ..o }
+}
+
+/// The programs whose walks `BAREMETAL_RAY_COUNT` counts, by the start of their hashes; each one's
+/// place in the list is its number (`Options::ray_count`).
+fn counted_programs() -> &'static [String] {
+    static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| {
+        let mut named = baremetal_core::switches::RAY_COUNT.var().ok().and_then(|v| named_programs(&v)).unwrap_or_default();
+        named.truncate(baremetal_shader::emit::queries::COUNT_PROGRAMS as usize);
+        named
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ray_counted(container: &[u8], o: Options) -> Options {
+    let named = counted_programs();
+    if named.is_empty() {
+        return o;
+    }
+    let hash = blake3::hash(container).to_hex();
+    Options { ray_count: named.iter().position(|h| hash.starts_with(h.as_str())).map(|n| n as u8), ..o }
+}
+
+/// Every 5 s, what the walks `BAREMETAL_RAY_COUNT` counts met since the last time, from the counters
+/// at `words` (`baremetal_shader`'s `queries::COUNT_WORDS`), which the GPU goes on adding to.
+pub(super) fn note_ray_counts(words: *const u32) {
+    use baremetal_shader::emit::queries::{COUNT_WALKS, COUNT_WORDS};
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<(Instant, Vec<u32>)>> = std::sync::Mutex::new(None);
+    let named = counted_programs();
+    if named.is_empty() {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    let n = named.len() * (COUNT_WALKS * COUNT_WORDS) as usize;
+    let (at, before) = last.get_or_insert_with(|| (Instant::now(), vec![0; n]));
+    if at.elapsed() < Duration::from_secs(5) {
+        return;
+    }
+    *at = Instant::now();
+    // SAFETY: the lock words hold `COUNT_PROGRAMS` programs' counters, and `named` is no longer.
+    let now: Vec<u32> = (0..n).map(|k| unsafe { words.add(k).read_volatile() }).collect();
+    let since: Vec<u32> = now.iter().zip(before.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+    *before = now;
+    for (k, walk) in since.chunks(COUNT_WORDS as usize).enumerate().filter(|(_, w)| w[0] > 0) {
+        let (program, walk_no) = (&named[k / COUNT_WALKS as usize], k % COUNT_WALKS as usize);
+        let c = RayCount::of(walk);
+        tracing::info!(program, walk = walk_no, rays = c.rays, hits = c.hits, share = c.share, mean = c.mean, p10 = c.at[0], p50 = c.at[1], p90 = c.at[2], "ray count");
+    }
+}
+
+/// What one walk's counters say: the hits, their share of the rays, and their distance (each
+/// counter's is the middle of what it covers): the mean and the 10th, 50th and 90th percentiles.
+#[derive(Debug, PartialEq)]
+pub(super) struct RayCount {
+    pub rays: u32,
+    pub hits: u64,
+    pub share: f64,
+    pub mean: f64,
+    pub at: [f64; 3],
+}
+
+impl RayCount {
+    pub(super) fn of(words: &[u32]) -> RayCount {
+        use baremetal_shader::emit::queries::{COUNT_DISTANCES, COUNT_SMALLEST};
+        let distance = |k: usize| {
+            let edge = |k: usize| f64::from(f32::from_bits((COUNT_SMALLEST + k as u32) << 21));
+            (edge(k) + edge(k + 1)) / 2.0
+        };
+        // (Past the largest finite t there is nothing.)
+        let bins: Vec<(f64, u64)> = words[COUNT_DISTANCES as usize..]
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(k, &n)| (distance(k), u64::from(n)))
+            .collect();
+        let hits: u64 = bins.iter().map(|b| b.1).sum();
+        let mean = bins.iter().map(|b| b.0 * b.1 as f64).sum::<f64>() / hits.max(1) as f64;
+        let at = [10, 50, 90].map(|p| {
+            let mut left = (hits * p).div_ceil(100);
+            bins.iter().find(|b| { let here = left <= b.1; left = left.saturating_sub(b.1); here }).map_or(0.0, |b| b.0)
+        });
+        RayCount { rays: words[0], hits, share: hits as f64 / f64::from(words[0].max(1)), mean, at }
+    }
+}
+
+/// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units.
+fn ray_bounds() -> baremetal_shader::emit::queries::Bounds {
+    let reach = baremetal_core::switches::RAY_QUERY_REACH.var().ok().and_then(|v| v.trim().parse::<f32>().ok());
+    baremetal_shader::emit::queries::Bounds { reach: reach.filter(|r| *r > 0.0).map(f32::to_bits), ..Default::default() }
+}
+
+/// `BAREMETAL_BVH_BRANCH`: how the ray node tests are written (`Options::bvh_branch`); 0 while the
+/// builder is off, as no node is read then. Part of the options, so of the shader cache key.
+fn bvh_branch() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::BVH_BRANCH.var().as_deref().map(str::trim) {
+        Ok("1") if builder_runs() => 1,
+        Ok("2") if builder_runs() => 2,
+        _ => 0,
+    })
 }
 
 /// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
@@ -243,15 +374,111 @@ fn translate_cached_on_miss(
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
+    let shader = crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
     #[cfg(not(target_os = "macos"))]
-    return translate(container);
+    let shader = translate(container);
+    if o.bvh_branch > 0 && shader.as_ref().is_ok_and(|s| s.stage == baremetal_shader::HwStage::Cs) {
+        note_node_tests(container, o.bvh_branch);
+    }
+    if ray_programs().is_some() {
+        let why = baremetal_shader::emit::queries::last();
+        let why = if o.ray_queries.is_some() { why } else { Some(Err("not a program the switch names".into())) };
+        if let Ok(s) = &shader {
+            note_ray_queries(container, s, why);
+        }
+    }
+    shader
+}
+
+/// The ray node tests (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`) in a compute
+/// container's code, which it holds packed.
+fn node_tests(container: &[u8]) -> usize {
+    let programs = baremetal_shader::Container::parse(container)
+        .ok()
+        .and_then(|c| baremetal_shader::native_programs(c.part(baremetal_shader::FourCC::DXIL)?.data).ok())
+        .unwrap_or_default();
+    let list = programs.iter().filter_map(|p| baremetal_shader::gfx10::decode(&p.code).ok()).flatten();
+    list.filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))).count()
+}
+
+/// Says that a ray program was given `BAREMETAL_BVH_BRANCH`'s node tests, translated now or taken
+/// from the cache.
+fn note_node_tests(container: &[u8], mode: u8) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static PROGRAMS: AtomicUsize = AtomicUsize::new(0);
+    let node_tests = node_tests(container);
+    if node_tests > 0 {
+        let programs = PROGRAMS.fetch_add(1, Relaxed) + 1;
+        let program = &blake3::hash(container).to_hex()[..8];
+        tracing::info!(program, node_tests, mode, programs, "bvh branch: a ray program");
+    }
+}
+
+/// Counts the ray programs `BAREMETAL_RAY_QUERIES` gave host ray queries and those that keep the
+/// software walk, and says which and why, translated now or taken from the cache.
+fn note_ray_queries(container: &[u8], shader: &HostShader, why: Option<Result<usize, String>>) {
+    use baremetal_shader::emit::queries;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    if shader.stage != baremetal_shader::HwStage::Cs {
+        return;
+    }
+    let taken = shader.root_srvs.iter().any(|&s| (queries::SLOT_STRUCTURE..queries::SLOT_STRUCTURE + queries::STRUCTURES).contains(&s));
+    let node_tests = node_tests(container);
+    if node_tests == 0 {
+        return;
+    }
+    let count = if taken { &TAKEN } else { &KEPT };
+    count.fetch_add(1, Relaxed);
+    let why = match why {
+        Some(Err(why)) => why,
+        Some(Ok(walks)) => format!("{walks} walks"),
+        None => "from the cache".into(),
+    };
+    let (hardware, software) = (TAKEN.load(Relaxed), KEPT.load(Relaxed));
+    let program = &blake3::hash(container).to_hex()[..8];
+    tracing::info!(program, node_tests, taken, hardware, software, why, "ray queries: a ray program");
 }
 
 /// A compute shader's container translated for dispatches of thread counts
 /// (`Options::thread_counts`).
 pub fn translate_threads(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { thread_counts: true, ..options() })
+}
+
+/// `BAREMETAL_SHADER_OPT_B`: the bits of the second form of compute programs; 0 without one.
+pub(super) fn second_bits() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| baremetal_core::switches::SHADER_OPT_B.value().trim().parse().unwrap_or(0))
+}
+
+/// What a second form's name ends in, for the pass timing to tell it from the first.
+pub(super) const SECOND: &str = " second";
+
+/// The second form of compute program `name`, with its name: `container` translated with
+/// [`second_bits`] besides the bits of `first`. `None` where they change nothing, and where they
+/// change what the program binds, which stays the first form's ([`binds_alike`]).
+pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(String, HostShader)> {
+    let shader_opt = second_bits();
+    if shader_opt == 0 {
+        return None;
+    }
+    let second = translate_cached(container, Options { shader_opt, ..options() });
+    let why = match second {
+        Ok(second) if second.dxil == first.dxil => return None,
+        Ok(second) if binds_alike(first, &second) => return Some((format!("{name}{SECOND}"), second)),
+        Ok(_) => "it binds other arguments".into(),
+        Err(e) => e,
+    };
+    tracing::warn!("{name} has no second form: {why}");
+    None
+}
+
+/// Whether a dispatch set up for `first` can run `second`: only their code differs.
+pub(super) fn binds_alike(first: &HostShader, second: &HostShader) -> bool {
+    threads_of(&first.dxil) == threads_of(&second.dxil)
+        && *second == HostShader { dxil: second.dxil.clone(), ..first.clone() }
 }
 
 /// A vertex shader's rectangle variant: guessed attribute strips or described output expansion.
@@ -335,8 +562,13 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
-    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
-    if shader.view_marks && !options().atomic_locks {
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on, or the counts of the
+    // first-lane check or of compute's rays (`Options::ray_count`), in the same buffer.
+    if shader.view_marks
+        && !options().atomic_locks
+        && !baremetal_shader::emit::check_same_lanes()
+        && shader.stage != baremetal_shader::HwStage::Cs
+    {
         return Some("needs write marks");
     }
     None
@@ -506,6 +738,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = compute_key(shader);
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
+            if let Pipe::Compute(c) = p {
+                self.host.backend.share_pipeline(&c.pso, name);
+            }
             return p.clone();
         }
         let put_off = self.shaders.put_off;
@@ -587,6 +822,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             })
             .collect();
         (left, made, failed)
+    }
+
+    /// Tells the host the second form ([`second_form`]) of each program in `made`, where it comes
+    /// right after the first; both are in the library.
+    pub fn pair_second_forms(&self, made: &[(String, HostShader)]) {
+        for pair in made.windows(2).filter(|pair| pair[1].0.ends_with(SECOND)) {
+            let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].1)));
+            if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(second))) = (first, second) {
+                self.host.backend.share_pipeline(&second.pso, &pair[1].0);
+                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second.clone());
+            }
+        }
     }
 
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.
@@ -893,6 +1140,14 @@ mod builder_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ray_queries_are_for_the_programs_named() {
+        use super::named_programs;
+        assert_eq!((named_programs("0"), named_programs(""), named_programs(" , ")), (None, None, None));
+        assert_eq!(named_programs("1"), Some(vec![]));
+        assert_eq!(named_programs("17829AC7, f22a76fc"), Some(vec!["17829ac7".to_string(), "f22a76fc".into()]));
+    }
+
     /// Past 256 reasons the detail stops growing but the total stays exact (#17).
     #[test]
     fn refusals_past_the_detail_cap_are_counted() {

@@ -341,6 +341,11 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         wave32_host: false,
         // The paired form is for 32-lane hosts.
         paired_waves: false,
+        native_wave32: false,
+        short_legacy_mul: false,
+        short_norms: false,
+        lone_skips: false,
+        shader_opt: 0,
         // The D3D12 host copies title memory: it needs the pages marked.
         zero_copy_memory: false,
         rect_list: false,
@@ -348,6 +353,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         bvh_no_hit: false,
         builder_fenced: false,
         shadow_occlusion: false,
+        bvh_branch: 0,
+        ray_queries: None,
+        ray_count: None,
         particle_local_waves: false,
         // Multi-wave lowerings are for a 32-lane host only.
         no_if_convert: false,

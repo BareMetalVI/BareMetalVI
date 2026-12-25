@@ -150,6 +150,8 @@ impl<'a> Scene<'a> {
 
     fn submit(&self, passes: &[Pass<'_, Metal>]) {
         let q = self.m.create_queue().unwrap();
+        // As every real submission does: only a queue that has the pool's set runs its passes in order.
+        self.m.make_resident(&q, &[&self.arena.buf]).unwrap();
         let f = self.m.create_fence(0).unwrap();
         self.m
             .submit_passes(

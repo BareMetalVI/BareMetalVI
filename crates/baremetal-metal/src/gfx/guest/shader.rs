@@ -112,6 +112,7 @@ kernel void translate_guest_compact(device const CompactEntry *job [[buffer(0)]]
                                     constant Params &p [[buffer(7)]],
                                     uint id [[thread_position_in_grid]]) {
     uint index = job[id].index, stride = 0;
+    if (index & RECALLED) return;
     uint4 v = uint4(job[id].v[0], job[id].v[1], job[id].v[2], job[id].v[3]);
     uint reason = 0;
     Entry entry = translate_v(v, table, p, heap, stride, reason);

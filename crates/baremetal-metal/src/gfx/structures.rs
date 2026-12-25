@@ -1271,13 +1271,14 @@ impl Metal {
         // Only the fences keep a top level's build behind those of the bottom levels it names.
         let order = order.ok_or("structure builds need a queue whose encoders are fenced")?;
         let _encode = Timer::new(Metric::RtEncode);
-        let key = |what: &str, n: usize| crate::pass_timing::key("structures", what, n, &[]);
         if let Some(out) = &p.decoded
             && !p.decodes.is_empty()
         {
-            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-                s.compute(key("decodes", p.decodes.len()), MTLDispatchType::Concurrent)
-            });
+            let timed = self
+                .samples
+                .borrow_mut()
+                .as_mut()
+                .and_then(|s| s.decodes(p.decodes.len()));
             let e = Encoding(
                 match &timed {
                     Some(d) => cb.computeCommandEncoderWithDescriptor(d),
@@ -1330,7 +1331,7 @@ impl Metal {
                 .ok_or("no scratch buffer for structure builds")?;
             let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
                 let refits = builds.iter().any(|b| b.refit);
-                s.structures(key(if refits { "refits" } else { "builds" }, builds.len()))
+                s.structures(if refits { "refits" } else { "builds" }, builds.len())
             });
             let e = Encoding(
                 match &timed {

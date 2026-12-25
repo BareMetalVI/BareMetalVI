@@ -174,6 +174,11 @@ pub(super) fn try_translate_wave(
 /// A 64-lane compute shader with root constants in `s0..s3` and a root view (`kind`, a root
 /// descriptor in root slot 1) in `s4:s5`, translated the way the host translates.
 fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
+    translate_root_view_with(words, kind, shaders::options())
+}
+
+/// [`translate_root_view`] made as `options` say.
+fn translate_root_view_with(words: &[u32], kind: ResourceType, options: baremetal_shader::emit::Options) -> HostShader {
     let mut native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -201,7 +206,7 @@ fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
         user_data: 4,
         slot: 1,
     });
-    try_translate_native(&native, shaders::options()).expect("emit")
+    try_translate_native(&native, options).expect("emit")
 }
 
 /// [`try_translate_wave`] of a program built by the caller (its own root layout and resources).
@@ -225,6 +230,10 @@ pub(super) fn try_translate_native(
 }
 
 pub(super) fn title() -> Option<Title<Metal>> {
+    title_with(|metal| metal)
+}
+
+pub(super) fn title_with(set: impl FnOnce(Metal) -> Metal) -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
@@ -232,7 +241,7 @@ pub(super) fn title() -> Option<Title<Metal>> {
         return None;
     }
     Some(Title::new(
-        Metal::for_shader_test()?,
+        set(Metal::for_shader_test()?),
         Arc::new(crate::native::memory::PoolTable::default()),
     ))
 }
@@ -272,6 +281,11 @@ impl Fixture {
         f
     }
 
+    /// Shows `len` bytes of the pool from `at` at title address `va` too.
+    pub(super) fn show(&self, t: &Title<Metal>, va: u64, len: usize, at: usize) {
+        t.host.memory().mapped(va as usize, len, &self.info, at);
+    }
+
     pub(super) fn put<T: Copy>(&self, at: usize, v: &[T]) {
         // SAFETY: inside the pool's own mapping; the GPU is idle.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.mem.primary.add(at).cast(), v.len()) };
@@ -297,6 +311,27 @@ pub(super) fn dispatch(t: &mut Title<Metal>, shader: &HostShader, root: &[u32], 
         let h = t.host.heap(HeapKind::Resource, slots.as_ptr() as u64, 8).unwrap();
         l.set_heaps(Some(&h), None);
     }
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+}
+
+/// [`dispatch`] with the root constants in slot 0 and the descriptor table at `heap`'s entry
+/// `index` in slot 1.
+pub(super) fn dispatch_table(
+    t: &mut Title<Metal>,
+    shader: &HostShader,
+    root: &[u32],
+    heap: &std::rc::Rc<crate::native::list::NativeHeap<Metal>>,
+    index: usize,
+) {
+    let Pipe::Compute(pso) = t.compute_pipe(shader, "table") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_heaps(Some(heap), None);
+    l.set_compute_root_constants(0, root);
+    l.set_compute_root_table(1, heap, index);
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
 }
@@ -2390,5 +2425,84 @@ fn a_compute_buffer_descriptor_honours_stride_and_mode_zero_bounds_on_the_gpu() 
         dispatch(&mut t, &cs, &[a, b, c, d], false);
         assert_eq!(t.shaders.refusals(), 0, "{label}: {:?}", t.shaders.refused);
         assert_eq!(f.get(0x6_0000, 32), want, "{label}");
+    }
+}
+
+/// Typed loads of normalized formats without an integer division (`Options::short_norms`, #745)
+/// give the nearest float of every code, as the division does: 8, 10, 16 and 2 bits, unsigned and
+/// signed, the two lowest signed codes -1.0.
+#[test]
+fn short_norms_load_the_nearest_float_of_every_code() {
+    if super::ran_without_shader_opt("addr_tests::short_norms_load_the_nearest_float_of_every_code") { return; }
+    #[rustfmt::skip]
+    let load = [
+        &[
+            0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+            0x4A1C_02FF, 0x0000_0800, // v_add_nc_u32_e32 v14, 0x800, v1
+        ][..],
+        &root_descriptor!(),
+        &[
+            0xE808_1000, 0x8002_0201, // tbuffer_load_format_x v2, v1, s[8:11], 0 offen
+            0xE810_1000, 0x8002_0301, // tbuffer_load_format_x v3, v1, s[8:11], 0 format:[BUF_FMT_8_SNORM] offen
+            0xE838_1000, 0x8002_0401, // tbuffer_load_format_x v4, v1, s[8:11], 0 format:[BUF_FMT_16_UNORM] offen
+            0xE840_1000, 0x8002_0501, // tbuffer_load_format_x v5, v1, s[8:11], 0 format:[BUF_FMT_16_SNORM] offen
+            0xE993_1000, 0x8002_0601, // tbuffer_load_format_xyzw v[6:9], v1, s[8:11], 0 format:[BUF_FMT_2_10_10_10_UNORM] offen
+            0xE99B_1000, 0x8002_0A01, // tbuffer_load_format_xyzw v[10:13], v1, s[8:11], 0 format:[BUF_FMT_2_10_10_10_SNORM] offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xDC70_8000, 0x0000_0201, // global_store_dword v1, v2, s[0:1]
+            0xDC70_8100, 0x0000_0301, // global_store_dword v1, v3, s[0:1] offset:256
+            0xDC70_8200, 0x0000_0401, // global_store_dword v1, v4, s[0:1] offset:512
+            0xDC70_8300, 0x0000_0501, // global_store_dword v1, v5, s[0:1] offset:768
+            0xDC70_8400, 0x0000_0601, // global_store_dword v1, v6, s[0:1] offset:1024
+            0xDC70_8500, 0x0000_0701, // global_store_dword v1, v7, s[0:1] offset:1280
+            0xDC70_8600, 0x0000_0801, // global_store_dword v1, v8, s[0:1] offset:1536
+            0xDC70_8700, 0x0000_0901, // global_store_dword v1, v9, s[0:1] offset:1792
+            0xDC70_8000, 0x0000_0A0E, // global_store_dword v14, v10, s[0:1]
+            0xDC70_8100, 0x0000_0B0E, // global_store_dword v14, v11, s[0:1] offset:256
+            0xDC70_8200, 0x0000_0C0E, // global_store_dword v14, v12, s[0:1] offset:512
+            0xDC70_8300, 0x0000_0D0E, // global_store_dword v14, v13, s[0:1] offset:768
+            0xBF81_0000, // s_endpgm
+        ],
+    ]
+    .concat();
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let made = |short_norms| {
+        let options = baremetal_shader::emit::Options { short_norms, ..shaders::options() };
+        translate_root_view_with(&load, ResourceType::Srv, options)
+    };
+    let (plain, short) = (made(false), made(true));
+    assert!(short.dxil.len() < plain.dxil.len());
+    let unorm = |x: u32, bits: u32| ((x & ((1 << bits) - 1)) as f32 / ((1u32 << bits) - 1) as f32).to_bits();
+    let snorm = |x: u32, bits: u32| {
+        let top = (1i32 << (bits - 1)) - 1;
+        (((x << (32 - bits)) as i32 >> (32 - bits)).max(-top) as f32 / top as f32).to_bits()
+    };
+    for group in 0..1024u32 {
+        // Every 16-bit code in the low half, other bits in the high one.
+        let src: Vec<u32> = (0..64).map(|i| (group * 64 + i) | (group * 64 + i).wrapping_mul(0x9E37_79B1) & 0xFFFF_0000).collect();
+        f.put(0x2_0000, &src);
+        for (name, cs) in [("division", &plain), ("short", &short)].into_iter().skip(usize::from(group % 64 != 0)) {
+            let Pipe::Compute(pso) = t.compute_pipe(cs, "norms") else { panic!("not made: {:?}", t.shaders) };
+            let [c, d] = halves(VA_A + 0x4_0000);
+            let mut l = NativeList::default();
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_constants(0, &[c, d, 0, 0]);
+            l.set_compute_root_view(1, VA_A);
+            l.dispatch(1, 1, 1).unwrap();
+            super::run(&t.host, &[&l]);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            let got = f.get(0x6_0000, 12 * 64);
+            for (i, &x) in src.iter().enumerate() {
+                let want = [
+                    unorm(x, 8), snorm(x, 8), unorm(x, 16), snorm(x, 16),
+                    unorm(x, 10), unorm(x >> 10, 10), unorm(x >> 20, 10), unorm(x >> 30, 2),
+                    snorm(x, 10), snorm(x >> 10, 10), snorm(x >> 20, 10), snorm(x >> 30, 2),
+                ];
+                for (row, w) in want.into_iter().enumerate() {
+                    assert_eq!(got[row * 64 + i], w, "{name}, row {row} of {x:#010x}");
+                }
+            }
+        }
     }
 }

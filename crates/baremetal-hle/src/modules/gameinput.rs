@@ -1214,6 +1214,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    baremetal_core::wait_trace::mark("input", || u64::from(kind));
     let hub = hub(this);
     let mut state = hub.state();
     let newest = |i: usize| {

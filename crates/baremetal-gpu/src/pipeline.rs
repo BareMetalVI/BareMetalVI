@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// A builder program of the copy shape (`native::bvh_copy_trace`).
     #[cfg(target_os = "macos")]
     builder_copy: bool,
+    /// A program that shades what rays hit (`native::hit_shading`).
+    #[cfg(target_os = "macos")]
+    hit_shading: bool,
     #[cfg(target_os = "macos")]
     ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
@@ -306,6 +309,8 @@ impl Shader {
             builder: stage == "compute" && builder.0,
             #[cfg(target_os = "macos")]
             builder_copy: stage == "compute" && builder.1,
+            #[cfg(target_os = "macos")]
+            hit_shading: stage == "compute" && crate::native::hit_shading::shades_hits(bytes),
             #[cfg(target_os = "macos")]
             ambient,
             #[cfg(any(test, target_os = "macos"))]
@@ -901,6 +906,12 @@ pub(crate) fn compute_shader(this: This) -> Option<Arc<Shader>> {
         return None;
     };
     Some(shader.clone())
+}
+
+/// The program of title compute pipeline `this`, if it shades what rays hit.
+#[cfg(target_os = "macos")]
+pub(crate) fn hit_shading(this: This) -> Option<Arc<Shader>> {
+    compute_shader(this).filter(|shader| shader.hit_shading)
 }
 
 /// Compute pipeline `this`'s shader hash (as logged) and its translation for dispatches of thread

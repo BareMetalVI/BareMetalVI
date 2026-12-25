@@ -221,6 +221,7 @@ fn join<B: DescriptorBackend>(cmds: &mut Vec<Cmd<B>>, after: Option<usize>, ops:
 
 fn record(list: u64, after: Option<usize>, ops: Vec<StructureOp>) {
     if !ops.is_empty() {
+        super::hit_shading::structure_built();
         super::glue::with_list(list as This, |_, l| join(&mut l.list.cmds, after, ops));
     }
 }

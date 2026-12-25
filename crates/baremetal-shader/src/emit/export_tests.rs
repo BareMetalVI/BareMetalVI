@@ -10,7 +10,7 @@ use super::lower::{self, Lowered, Parts};
 use crate::native::{HwStage, MeshIo, NativeProgram, StageIo, Usage, VsOutput};
 use crate::{ShaderError, io, ir, resource, structure};
 
-fn element(name: &str, index: u32, kind: u8, row: u32, cols: u8, half: bool) -> SigElement {
+pub(super) fn element(name: &str, index: u32, kind: u8, row: u32, cols: u8, half: bool) -> SigElement {
     SigElement {
         name: name.into(),
         index,
@@ -25,7 +25,7 @@ fn element(name: &str, index: u32, kind: u8, row: u32, cols: u8, half: bool) -> 
     }
 }
 
-fn lowered(
+pub(super) fn lowered(
     stage: HwStage,
     stage_io: StageIo,
     words: &[u32],

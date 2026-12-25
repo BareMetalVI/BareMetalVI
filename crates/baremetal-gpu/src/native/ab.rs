@@ -1,9 +1,12 @@
 //! Opt-in A/B phases. Publish all overrides together, between presents and submissions.
 
+use super::textures::bake::list_split;
+use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
 use baremetal_metal::frame_time::{self, Phase};
+use baremetal_platform::thread::{self, TitleQos};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,16 +15,59 @@ pub(super) enum Switch {
     ProbeOnce = 0,
     PlainReads,
     TextureHelpers,
+    EncodeThread,
+    SyncNamedOfflock,
+    ArgPlan,
+    BarrierAfter,
+    FastOrder,
+    DrawDistance,
+    CrowdDensity,
+    TrafficDensity,
+    SmallCuts,
+    SlotRuns,
+    BakeHeldFirst,
+    SubmitLookahead,
+    SyncNamedThreads,
+    HitSkip,
+    SubmitLead,
+    TitleQos,
+    ValueEvents,
+    SlotViews,
+    ShaderOptB,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 3] = [
+    const ALL: [(Self, switches::Switch); 22] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
+        (Self::EncodeThread, switches::ENCODE_THREAD),
+        (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
+        (Self::ArgPlan, switches::ARG_PLAN),
+        (Self::BarrierAfter, switches::COMPUTE_BARRIER_AFTER),
+        (Self::FastOrder, switches::FAST_ORDER),
+        (Self::DrawDistance, switches::DRAW_DISTANCE),
+        (Self::CrowdDensity, switches::CROWD_DENSITY),
+        (Self::TrafficDensity, switches::TRAFFIC_DENSITY),
+        (Self::SmallCuts, switches::SMALL_CUTS),
+        (Self::SlotRuns, switches::SLOT_RUNS),
+        (Self::BakeHeldFirst, switches::BAKE_HELD_FIRST),
+        (Self::SubmitLookahead, switches::SUBMIT_LOOKAHEAD),
+        (Self::SyncNamedThreads, switches::SYNC_NAMED_THREADS),
+        (Self::HitSkip, switches::HIT_SKIP),
+        (Self::SubmitLead, switches::SUBMIT_LEAD),
+        (Self::TitleQos, switches::TITLE_QOS),
+        (Self::ValueEvents, switches::VALUE_EVENTS),
+        (Self::SlotViews, switches::SLOT_VIEWS),
+        (Self::ShaderOptB, switches::SHADER_OPT_B),
     ];
 
-    fn bit(self) -> u8 {
+    /// The switch whose full name is `name`.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, registered)| registered.name == name).map(|&(switch, _)| switch)
+    }
+
+    fn bit(self) -> u32 {
         1 << self as u8
     }
 
@@ -30,10 +76,16 @@ impl Switch {
         Self::resolve(OVERRIDES.load(Relaxed), self, launch)
     }
 
+    /// Its value in `overrides`, when they select it.
+    fn selected(self, overrides: u64) -> Option<bool> {
+        let [off, on] = [false, true].map(|launch| Self::resolve(overrides, self, launch));
+        (off == on).then_some(on)
+    }
+
     #[inline]
-    fn resolve(overrides: u8, switch: Self, launch: bool) -> bool {
-        let bit = switch.bit();
-        if overrides & (bit << 4) != 0 {
+    fn resolve(overrides: u64, switch: Self, launch: bool) -> bool {
+        let bit = u64::from(switch.bit());
+        if overrides & (bit << 32) != 0 {
             overrides & bit != 0
         } else {
             launch
@@ -41,53 +93,91 @@ impl Switch {
     }
 }
 
-// High nibble selects switches to override. Low nibble holds their values.
-static OVERRIDES: AtomicU8 = AtomicU8::new(0);
+// High half selects switches to override. Low half holds their values.
+static OVERRIDES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this run may switch.
+pub(super) fn scheduled() -> bool {
+    static SCHEDULED: OnceLock<bool> = OnceLock::new();
+    *SCHEDULED.get_or_init(|| AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty()))
+}
 
 struct Schedule {
-    mask: u8,
-    a: u8,
+    /// The overrides of each phase in turn.
+    sets: Vec<u64>,
     interval: Duration,
 }
 
 impl Schedule {
     fn parse(spec: &str) -> Result<Self, String> {
-        let (assignments, interval) = spec.trim().split_once(';').ok_or("expected SET;Ns")?;
+        let (sets, interval) = spec.trim().split_once(';').ok_or("expected SET;Ns or SET/SET;Ns")?;
         let seconds = interval
             .trim()
             .strip_suffix('s')
             .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&s| s > 5)
-            .ok_or("phase length must be a whole number of seconds greater than 5")?;
-        let mut schedule = Self {
-            mask: 0,
-            a: 0,
+            .filter(|&s| s > 1)
+            .ok_or("phase length must be a whole number of seconds greater than 1")?;
+        let mut sets = sets.split('/').map(Self::parse_set).collect::<Result<Vec<_>, _>>()?;
+        if let [a] = sets[..] {
+            // One set: against all its values the other way round.
+            sets.push(a ^ a >> 32);
+        }
+        Ok(Self {
+            sets,
             interval: Duration::from_secs(seconds),
-        };
-        for assignment in assignments.split(',') {
+        })
+    }
+
+    fn parse_set(set: &str) -> Result<u64, String> {
+        let (mut mask, mut values) = (0, 0);
+        for assignment in set.split(',') {
             let (name, value) = assignment
                 .split_once('=')
                 .ok_or("expected SWITCH=0 or SWITCH=1")?;
             let name = name.trim();
-            let Some(&(switch, _)) = Switch::ALL.iter().find(|(_, registered)| {
+            let Some(&(switch, registered)) = Switch::ALL.iter().find(|(_, registered)| {
                 registered.name.strip_prefix("BAREMETAL_") == Some(name) || registered.name == name
             }) else {
                 return Err(format!(
                     "{name:?} is launch-only or unavailable in this build"
                 ));
             };
+            let ready = match switch {
+                // Only a run started with it on keeps the buffer registry its scan reads.
+                Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
+                // `1` stands for the number of threads it was started with.
+                Switch::SyncNamedThreads => list_split::Mode::launch().threads != 0,
+                // And here for the lead it was started with.
+                Switch::SubmitLead => super::glue::submit_lead() != 0,
+                // `1` is `fixed`, `0` the default priority: a thread cannot return to a QoS class.
+                Switch::TitleQos => TitleQos::configured() == TitleQos::Fixed,
+                // A plain event is made with the shared event it stands in for.
+                Switch::FastOrder => baremetal_metal::gfx::fast_order_at_launch(),
+                // 1 is the scale of the launch, 0 the title's own.
+                Switch::DrawDistance | Switch::CrowdDensity | Switch::TrafficDensity => {
+                    super::title_scales::holds_for(registered.name)
+                }
+                // 1 is the value of the launch.
+                Switch::ValueEvents => super::title::value_events_at_launch() != 0,
+                // The second forms are made before the title starts.
+                Switch::ShaderOptB => super::shaders::second_bits() != 0,
+                _ => true,
+            };
+            if !ready {
+                return Err(format!("{name} must also be on at launch"));
+            }
             let bit = switch.bit();
-            if schedule.mask & bit != 0 {
+            if mask & bit != 0 {
                 return Err(format!("{name} appears twice"));
             }
-            schedule.mask |= bit;
+            mask |= bit;
             match value.trim() {
                 "0" => {}
-                "1" => schedule.a |= bit,
+                "1" => values |= bit,
                 _ => return Err(format!("expected 0 or 1 for {name}")),
             }
         }
-        Ok(schedule)
+        Ok(u64::from(mask) << 32 | u64::from(values))
     }
 
     fn next(&self, phase: Option<Phase>, now: Instant) -> Option<Phase> {
@@ -102,25 +192,15 @@ impl Schedule {
         })
     }
 
-    fn overrides(&self, phase: Phase) -> u8 {
-        let values = if phase.number.is_multiple_of(2) {
-            self.a ^ self.mask
-        } else {
-            self.a
-        };
-        self.mask << 4 | values
+    fn overrides(&self, phase: Phase) -> u64 {
+        self.sets[(phase.number as usize - 1) % self.sets.len()]
     }
 
-    fn label(&self, overrides: u8) -> String {
+    fn label(&self, overrides: u64) -> String {
         Switch::ALL
             .iter()
-            .filter(|(switch, _)| self.mask & switch.bit() != 0)
-            .map(|&(switch, entry)| {
-                format!(
-                    "{}={}",
-                    entry.name,
-                    u8::from(Switch::resolve(overrides, switch, false))
-                )
+            .filter_map(|&(switch, entry)| {
+                Some(format!("{}={}", entry.name, u8::from(switch.selected(overrides)?)))
             })
             .collect::<Vec<_>>()
             .join(",")
@@ -175,6 +255,7 @@ impl Controller {
 }
 
 pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
+    baremetal_metal::gfx::log_barrier_pairs();
     static CONTROLLER: OnceLock<Option<Mutex<Controller>>> = OnceLock::new();
     let controller = CONTROLLER.get_or_init(|| {
         let spec = AB_SCHEDULE.var().ok()?;
@@ -216,6 +297,10 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         tracing::warn!("ab phase {}: {}", next.number, schedule.label(overrides));
         next.started = Instant::now();
         OVERRIDES.store(overrides, Relaxed);
+        baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
+        baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
+        baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
+        thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);
@@ -273,6 +358,16 @@ mod tests {
             Switch::ProbeOnce,
             false
         ));
+        assert_eq!(
+            Switch::ProbeOnce.selected(schedule.overrides(b)),
+            Some(true)
+        );
+        assert_eq!(Switch::EncodeThread.selected(schedule.overrides(b)), None);
+        let last = Schedule::parse("COMPUTE_BARRIER_AFTER=1;60s").unwrap();
+        for (phase, on) in [(a, true), (b, false)] {
+            assert_eq!(Switch::BarrierAfter.selected(last.overrides(phase)), Some(on));
+            assert_eq!(Switch::ArgPlan.selected(last.overrides(phase)), None);
+        }
         for phase in [a, b, a2, b2] {
             for launch in [false, true] {
                 let bits = schedule.overrides(phase);
@@ -286,6 +381,50 @@ mod tests {
     }
 
     #[test]
+    fn each_switch_is_overridden_alone() {
+        for (i, (switch, _)) in Switch::ALL.iter().enumerate() {
+            let bit = u64::from(switch.bit());
+            let schedule = Schedule {
+                sets: vec![bit << 32 | bit, bit << 32],
+                interval: Duration::from_secs(60),
+            };
+            for (j, (other, _)) in Switch::ALL.iter().enumerate() {
+                let selected = [1, 2].map(|number| {
+                    let started = Instant::now();
+                    other.selected(schedule.overrides(Phase { number, started }))
+                });
+                let expected = [true, false].map(|on| (i == j).then_some(on));
+                assert_eq!(selected, expected, "{i} {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn slot_runs_can_change_inside_a_run() {
+        let schedule = Schedule::parse("SLOT_RUNS=1;15s").unwrap();
+        let [on, off] = [1, 2].map(|number| schedule.overrides(Phase { number, started: Instant::now() }));
+        assert!(Switch::resolve(on, Switch::SlotRuns, false) && !Switch::resolve(off, Switch::SlotRuns, true));
+        assert!(!Switch::resolve(on, Switch::ArgPlan, false));
+    }
+
+    #[test]
+    fn several_sets_take_turns() {
+        use Switch::{BakeHeldFirst, SubmitLookahead};
+        let spec = "SUBMIT_LOOKAHEAD=1,BAKE_HELD_FIRST=1/SUBMIT_LOOKAHEAD=1,BAKE_HELD_FIRST=0/SUBMIT_LOOKAHEAD=0;15s";
+        let schedule = Schedule::parse(spec).unwrap();
+        let mut now = Instant::now();
+        let (mut phase, mut seen) = (None, Vec::new());
+        for _ in 0..4 {
+            phase = schedule.next(phase, now);
+            now += Duration::from_secs(15);
+            let set = schedule.overrides(phase.unwrap());
+            seen.push([SubmitLookahead, BakeHeldFirst].map(|s| s.selected(set)));
+        }
+        let first = [Some(true); 2];
+        assert_eq!(seen, [first, [Some(true), Some(false)], [Some(false), None], first]);
+    }
+
+    #[test]
     fn rejects_launch_only_malformed_and_duplicate_switches() {
         for spec in [
             "TEXTURE_WRITE_WATCH=1;60s",
@@ -293,12 +432,28 @@ mod tests {
             "AMBIENT_LIST_LOCAL=1;60s",
             "TIMER_COALESCE_PUMP=1;60s",
             "NOT_A_SWITCH=1;60s",
+            "DRAW_DISTANCE=1;60s",
+            "TRAFFIC_DENSITY=1;60s",
+            "SHADER_OPT=1;60s",
+            "SHADER_OPT_B=1;60s",
+            "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
-            "TEXTURE_HELPERS=1;5s",
+            "TEXTURE_HELPERS=1;1s",
             "TEXTURE_HELPERS=1,BAREMETAL_TEXTURE_HELPERS=0;60s",
+            "TEXTURE_HELPERS=1/;60s",
+            "TEXTURE_HELPERS=1/NOT_A_SWITCH=1;60s",
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
+        }
+        assert!(Schedule::parse("HIT_SKIP=1;2s").is_ok());
+        for (spec, on) in [
+            ("FAST_ORDER=0;60s", baremetal_metal::gfx::fast_order_at_launch()),
+            ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
+            ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
+            ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
+        ] {
+            assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
         }
     }
 
@@ -323,6 +478,6 @@ mod tests {
         let Source::Schedule(schedule) = controller.source else {
             panic!("schedule not armed")
         };
-        assert_eq!(schedule.a, Switch::TextureHelpers.bit());
+        assert_eq!(Switch::TextureHelpers.selected(schedule.sets[0]), Some(true));
     }
 }

@@ -92,6 +92,11 @@ pub trait DescriptorBackend: GraphicsBackend {
         None
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
+
+    /// Whether `entry` shows a texture with memory of its own, not a buffer's.
+    fn is_whole_texture(&self, _entry: &Self::Descriptor) -> bool {
+        true
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
 
@@ -161,6 +166,9 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
+    }
+    fn is_whole_texture(&self, entry: &Self::Descriptor) -> bool {
+        entry.is_whole_texture()
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
@@ -274,7 +282,7 @@ impl<E> MirrorCacheMap<E> {
     const TAG_BYTES: [u8; 4] = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
 
     #[inline(always)]
-    fn direct_key(record: &[u8; 12]) -> Option<(usize, u32)> {
+    pub(super) fn direct_key(record: &[u8; 12]) -> Option<(usize, u32)> {
         if record[0..4] != Self::TAG_BYTES {
             return None;
         }
@@ -491,7 +499,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         {
             frame_time::count(Metric::QuickBufferCleanupCompared, 1);
-            if !Self::quick_buffer_metadata_empty(heap, index) {
+            if !self.quick_buffer_metadata_empty(heap, index) {
                 frame_time::count(Metric::QuickBufferCleanupMismatch, 1);
             }
         }
@@ -500,7 +508,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[cfg(any(target_os = "macos", test))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn quick_buffer_metadata_empty(heap: &NativeHeap<B>, index: usize) -> bool {
+    pub(super) fn quick_buffer_metadata_empty(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         !heap.spanned.borrow().contains_key(&index)
             && !heap.unmapped.borrow().contains_key(&index)
             && !heap.shows_own_at(index)
@@ -508,7 +516,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !heap.twin_srvs.borrow().contains_key(&index)
             && !heap.depth_srvs.borrow().contains_key(&index)
             && !heap.typed_pending.borrow().has_slot_metadata(index)
-            && heap.shown(index).is_none()
+            && self.shows_at(heap, index).is_none()
     }
 
     #[inline]
@@ -730,7 +738,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             has_aux: span.is_some() || twin_uav.is_some() || twin_srv.is_some() || depth_srv.is_some(),
             span,
             title: heap.title_views.borrow().get(&index).copied(),
-            image: heap.shown(index),
+            image: self.shows_at(heap, index),
             twin_uav,
             twin_srv,
             depth_srv,

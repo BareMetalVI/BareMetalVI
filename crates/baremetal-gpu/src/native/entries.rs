@@ -75,6 +75,10 @@ impl<T> Entries<T> {
         }
     }
 
+    /// Which of the 64 entries from `64 * word` on are held (dense entries only).
+    #[inline]
+    pub fn word(&self, word: usize) -> u64 { self.slot_bits.get(word).copied().unwrap_or(0) }
+
     #[inline]
     pub fn contains_key(&self, index: &usize) -> bool {
         if self.occupied == 0 { return false; }

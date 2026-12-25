@@ -88,6 +88,8 @@ pub struct Metal {
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// Pipeline state pointers of the programs of `BAREMETAL_COMPUTE_BARRIER_AFTER`.
+    pub(crate) barrier_after: std::cell::RefCell<Vec<usize>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
@@ -304,7 +306,8 @@ pub struct Queue(
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
-    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU (what
+    /// command buffers wait on may be its plain twin: `gfx/fast_order.rs`).
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -335,6 +338,8 @@ pub struct FenceEvents(
     /// True while epoch 0 on `self.0` (`offset == 0`) is the only active epoch: lets
     /// `completed()` and satisfied `encode_wait()` read `self.0.signaledValue()` lock-free.
     AtomicBool,
+    /// The queue whose command buffer was the last made to signal it, 0 before any: for a counter.
+    pub(crate) std::sync::atomic::AtomicUsize,
 );
 
 struct FenceEpoch {
@@ -418,6 +423,7 @@ impl FenceEvents {
                 carry_waiters: Vec::new(),
             }),
             AtomicBool::new(true),
+            Default::default(),
         )
     }
 
@@ -725,6 +731,7 @@ impl Metal {
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
+            barrier_after: Default::default(),
             pass_timing,
             samples: Default::default(),
             trace_enc: Default::default(),
@@ -797,11 +804,11 @@ impl Metal {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
     }
 
-    /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`); off if the GPU
-    /// cannot sample timestamps at stage boundaries.
+    /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`), as the summary of
+    /// one frame in `every` if given; off if the GPU cannot sample timestamps at stage boundaries.
     #[cfg(test)]
-    pub(crate) fn with_pass_timing(mut self) -> Metal {
-        self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
+    pub(crate) fn with_pass_timing(mut self, every: Option<u64>) -> Metal {
+        self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev, every);
         self
     }
 
@@ -1176,6 +1183,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             .ok_or("newCommandQueue failed")?;
         queue_made();
         let order = crate::gfx::track_event(self.dev.borrow().newSharedEvent().ok_or("newSharedEvent failed")?);
+        let order = crate::gfx::fast_order::pair(self.dev.borrow(), order);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.ordered;
@@ -1456,9 +1464,19 @@ impl ComputeBackend for Metal {
         b.gpu_address_at(title)
     }
 
+    fn share_pipeline(&self, p: &Pipeline, name: &str) {
+        self.note_barrier_after(p, name);
+    }
+
+    fn reads_dispatch_ranges(&self) -> bool {
+        crate::gfx::reads_dispatch_ranges(self)
+    }
+
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        self.note_barrier_after(p, name);
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() || crate::gfx::own_barriers::tracing_pairs() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
+            crate::pass_timing::name(key, name);
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
     }

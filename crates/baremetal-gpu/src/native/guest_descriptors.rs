@@ -399,6 +399,28 @@ impl GuestHeap {
     }
 
     #[inline]
+    /// Whether the GPU reads slot `index` from the title's own record.
+    pub(super) fn claims(&self, index: usize) -> bool {
+        self.active.contains(index) && !self.promoted_bits.contains(index)
+    }
+
+    /// Whether entry `index` was claimed or promoted with these bytes in its slot.
+    pub(super) fn holds(&self, index: usize, slot: &Slot) -> bool {
+        if self.promoted(index) { self.promoted_slots.get(&index) == Some(slot) } else { self.active.contains(index) && self.last.get(index) == Some(slot) }
+    }
+
+    /// Whether entry `index` is a typed buffer made for the memory mapped now ([`Self::sync_promoted_memory`]).
+    pub(super) fn promoted(&self, index: usize) -> bool {
+        self.promoted_bits.contains(index)
+    }
+
+    /// Which of the 64 entries from `64 * word` on anything is kept of here.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn word(&self, word: usize) -> u64 {
+        [&self.active, &self.fallback_bits, &self.promoted_bits].iter().fold(0, |bits, b| bits | b.0.get(word).copied().unwrap_or(0))
+    }
+
     pub(super) fn has_active_or_fallback(&self) -> bool {
         self.active_count != 0 || self.fallback_count != 0 || self.promoted_count != 0
     }
@@ -782,8 +804,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn claim_queued_guest_views(&self) {
+        let _time = Timer::new(Metric::SlotTime);
+        self.claim_queued_guest_views_unless(|_, _| false);
+    }
+
+    /// Claims the views the title queued since the last call, but for the slots of a heap that `taken` takes.
+    #[cfg(target_os = "macos")]
+    pub(super) fn claim_queued_guest_views_unless(&self, taken: impl FnMut(&Rc<NativeHeap<B>>, &[usize]) -> bool) {
         if self.guest_mode == PrepMode::On && crate::descriptor::gd_direct() {
-            self.claim_direct_guest_handles(&self.heaps.borrow());
+            self.claim_direct_guest_handles(&self.heaps.borrow(), taken);
         }
     }
 
@@ -801,7 +830,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(target_os = "macos")]
-    fn claim_direct_guest_handles(&self, heaps: &[Rc<NativeHeap<B>>]) {
+    fn claim_direct_guest_handles(&self, heaps: &[Rc<NativeHeap<B>>], mut taken: impl FnMut(&Rc<NativeHeap<B>>, &[usize]) -> bool) {
         // Batched, hoisted-fence drain of lock-free direct-guest handles:
         // 1. Resolve handles to `(heap_idx, index)` with a 1-entry MRU heap check.
         // 2. Pass 1 reads 16-byte headers across the heap's batch, then issues ONE Acquire fence.
@@ -854,8 +883,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let heap = &heaps[hi];
+            if taken(heap, &indices) {
+                continue;
+            }
             for &index in &indices {
                 self.clean_tables.invalidate(heap.start, index, index + 1);
+                self.settle(heap, index..index + 1);
             }
             let readable = self.records_readable(heap);
             stale.clear();
@@ -1037,6 +1070,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Some(compact.iter().map(|entry| entry.index).collect())
             };
+            #[cfg(target_os = "macos")]
+            if self.slots.on.get() && compact_fallback.as_ref().is_some_and(|refused| refused.len() < compact.len()) {
+                heap.handed.borrow_mut().add(heap.count, &compact);
+            }
             if let Some(fallback) = compact_fallback {
                 if !fallback.is_empty() && table.is_none() {
                     #[cfg(target_os = "macos")]
@@ -1521,6 +1558,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             heap.mark_mirrored(index, self.quick_stamp(slot_rec, memory, epoch, None));
             heap.guest.borrow_mut().mark_typed_promoted(index, slot, memory);
+            frame_time::count(Metric::SlotOvertaken, u64::from(heap.handed.borrow().unfinished(index)));
+            // The GPU no longer reads the title's record there, so the entry is good for this memory only.
+            self.clean_tables.untell(heap.start, index, index + 1);
         }
     }
 }
@@ -1975,6 +2015,75 @@ mod tests {
         assert_eq!(heap.heap.borrow()[&2], (0x4000_0400, 128));
         assert_eq!(crate::descriptor::VIEW_LOCKS.with(Cell::get), locks_before);
         crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    /// `BAREMETAL_TOLD_SLOTS`: a slot settled while the GPU read the title's record, then made a typed buffer, is made
+    /// again when its memory is mapped elsewhere, though the title wrote nothing.
+    #[test]
+    fn a_promoted_told_slot_follows_a_remap() {
+        use crate::descriptor::{self, View};
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+        *host.clean_tables.told.borrow_mut() = Some(super::super::super::told_slots::Checked::new(heap.start, 16, false));
+        let mut res = [0; 14];
+        res[0] = 1;
+        let mut desc = [0; 16];
+        (desc[1], desc[6], desc[7], desc[10]) = (1, 8, 16, 0x7000_0400);
+        assert!(descriptor::try_record_direct_guest_in(heap.start, &View::Placed(false, res, desc), &host.memory));
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let submit = |typed_buffers| {
+            let binding = Binding { table_entries: vec![(0, 1)], typed_buffers, ..Binding::default() };
+            let _scope = host.clean_tables.begin(true);
+            host.remirror_tables(&roots, Some(&binding));
+            host.materialize_typed_buffers(&roots, Some(&binding), None);
+        };
+        submit(false);
+        submit(true);
+        submit(true);
+        assert_eq!(heap.heap.borrow()[&0], (0x3000_0400, 128));
+        host.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 2, base: 0x4000_0000, len: 65536, memory_entry: None }, 0);
+        submit(true);
+        assert_eq!(heap.heap.borrow()[&0], (0x4000_0400, 128));
+        descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    /// The 12 bytes a stamp keeps hold only a fingerprint of a direct view: the rest of the slot is compared too.
+    #[test]
+    fn a_direct_slot_told_again_is_compared_whole() {
+        use crate::descriptor::{self, View};
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+        let write = |address| {
+            let (mut res, mut desc) = ([0; 14], [0; 16]);
+            res[0] = 1;
+            (desc[1], desc[6], desc[7], desc[10]) = (1, 8, 16, address);
+            assert!(descriptor::try_record_direct_guest_in(heap.start, &View::Placed(false, res, desc), &host.memory));
+        };
+        let shows = || NativeHost::shows_record(&heap, 0);
+        write(0x7000_0400);
+        assert!(!shows(), "not scanned yet");
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        assert!(shows());
+        write(0x7000_0800);
+        assert!(!shows(), "another buffer");
+        write(0x7000_0400);
+        assert!(shows());
+        // As the scan stamps it when it writes the entry itself.
+        heap.guest.borrow_mut().deactivate(0);
+        // SAFETY: slot 0 of `records`.
+        let slot = unsafe { (heap.start as *const Slot).read_volatile() };
+        let stamp = |shown| {
+            let mut stamp = host.stamp_of(slot[..12].try_into().unwrap(), 0, 0, &View::Shader(0, None));
+            stamp.direct_pool = shown;
+            heap.mirrored.borrow_mut().insert(0, stamp);
+        };
+        stamp(None);
+        assert!(!shows(), "the fingerprint alone does not say which view was shown");
+        stamp(Some([0; 16]));
+        assert!(!shows(), "another view with the same fingerprint");
+        stamp(Some(slot[16..].try_into().unwrap()));
+        assert!(shows());
+        descriptor::drain_direct_guest_handles(|_| {});
     }
 
     #[test]

@@ -530,9 +530,11 @@ fn translate(
                                                 && let Some(name) = file.file_name().and_then(|n| n.to_str())
                                                 && first_binds.is_some_and(|bound| bound.contains(name))
                                             {
-                                                kept.lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .push((format!("compute {name}"), h));
+                                                let name = format!("compute {name}");
+                                                let second = shaders::second_form(&container, &name, &h);
+                                                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                                                kept.push((name, h));
+                                                kept.extend(second);
                                             }
                                             usize::from(!cached)
                                         }

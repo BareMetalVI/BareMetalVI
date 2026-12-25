@@ -573,6 +573,7 @@ pub(crate) fn signal_events_cpu(events: &[(Retained<ProtocolObject<dyn MTLShared
             event.setSignaledValue(*value);
         }
     }
+    crate::gfx::fast_order::raise_twins(events.iter().map(|(event, value)| (&**event, *value)));
 }
 
 /// Attaches a completion handler to `cb` that unconditionally signals every `(event, value)` pair
@@ -1092,8 +1093,9 @@ mod tests {
                 .submit_passes(&queue, &PassSubmission { waits: &[], passes: &passes, signals: &signals })
                 .unwrap();
             let committed_delta = metal.committed.get() - committed_before;
+            // The encode thread puts all of it into one.
             assert!(
-                committed_delta >= 2,
+                committed_delta >= 2 || matches!(baremetal_core::switches::ENCODE_THREAD.value().as_str(), "1" | "inline"),
                 "8-pass submission should split across >=2 parallel CBs (got {committed_delta})"
             );
             assert!(metal.wait(&fence, fence_val, 5000));
@@ -1765,7 +1767,7 @@ mod tests {
             };
             let before_parallel = metal.committed.get();
             let result = metal.try_submit_guest_parallel_for_test(&queue, &work);
-            let release_queue = || queue.2.setSignaledValue(queue.2.signaledValue().max(base));
+            let release_queue = || signal_events_cpu(&[(queue.2.clone(), base)]);
             let release_submission = || metal.signal(&gate, 1);
             let blocked = if release_queue_first {
                 release_queue();

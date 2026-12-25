@@ -1,5 +1,6 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use crate::pass_timing::{Class, Facts};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
 struct WorkerShared<'a> {
@@ -317,13 +318,7 @@ impl Metal {
                 .map_err(SubmitFailure::uncommitted)?;
             cbs.push(cb);
         }
-        let mut initial_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
-            Vec::with_capacity(work.waits.len());
-        for (f, v) in work.waits {
-            if let Some(pair) = f.encode_wait(*v) {
-                initial_waits.push(pair);
-            }
-        }
+        let mut initial_waits = fast_order::fence_waits(queue, work.waits);
         let base_seq = queue.3.get();
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
@@ -344,7 +339,7 @@ impl Metal {
                 cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
             }
             if base_seq > 0 {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                fast_order::wait(&cbs[0], &queue.2, base_seq);
             }
             let guest_order =
                 set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
@@ -361,6 +356,7 @@ impl Metal {
             Vec::with_capacity(work.signals.len());
         let mut signal_error: Option<String> = None;
         for (f, v) in work.signals {
+            f.3.store(queue_id, std::sync::atomic::Ordering::Relaxed);
             match f.encode_signal(&self.dev, *v) {
                 Ok(pairs) => final_signals.extend(pairs),
                 Err(e) => {
@@ -556,7 +552,7 @@ fn encode_and_commit_chunk(
         cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
     }
     if wait_seq > 0 {
-        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(queue_event), wait_seq);
+        fast_order::wait(cb, queue_event, wait_seq);
     }
     let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
     let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
@@ -626,7 +622,7 @@ fn encode_and_commit_chunk(
     let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
         Vec::with_capacity(signals.len() + 1);
     if !held {
-        cb.encodeSignalEvent_value(ProtocolObject::from_ref(queue_event), signal_seq);
+        fast_order::signal(cb, queue_event, signal_seq);
     }
     events.push((queue_event.retain(), signal_seq));
     for (ev, raw) in signals {
@@ -1157,6 +1153,21 @@ pub(super) fn prepare_render_pass_desc(
         }
     }
     Ok(Some((desc, rt_size, targetless)))
+}
+
+/// What pass timing's summary files `rp` under, with the loads and stores chosen above.
+pub(super) fn render_class(rp: &RenderPass<'_, Metal>, size: (usize, usize)) -> (Class, Facts) {
+    let color = rp.color.iter().map(|c| (c.texture, c.clear.is_some()));
+    let targets = || color.clone().chain(rp.depth.iter().map(|d| (d.texture, d.clear.is_some())));
+    let bytes = |t: &Texture| t.format.row_bytes(size.0) * size.1 * t.target_layers * t.meta.sample_count;
+    let class = Class::Render {
+        size,
+        colors: rp.color.len(),
+        depth: rp.depth.is_some(),
+        samples: targets().map(|(t, _)| t.meta.sample_count).max().unwrap_or(1),
+        draws: !rp.draws.is_empty(),
+    };
+    (class, Facts::render(rp.draws.len(), targets().map(|(t, cleared)| (bytes(t), cleared))))
 }
 
 /// Clamps float clear values to the representable integer range for integer `MTLPixelFormat`s.

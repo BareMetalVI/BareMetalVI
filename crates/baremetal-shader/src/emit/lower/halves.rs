@@ -53,7 +53,7 @@
 //! LDS shared by one console wave gets barriers between accesses in console
 //! flow. The existing narrow-wave barrier analysis is retained elsewhere.
 
-use super::{Lower, Why};
+use super::{Lower, Why, shader_opt};
 use crate::emit::bitcode::{Attr, Bin, V, pred};
 use crate::emit::shader::flags;
 use crate::emit::wave::Op;
@@ -63,7 +63,7 @@ impl Lower<'_> {
     /// Bitwise OR preserves both votes independently; no extra shared storage.
     pub(super) fn group_vote(&mut self, at: usize, on: V, abort: Option<V>) -> (V, Option<V>) {
         let f = self.console_flat();
-        let index = if self.communicating {
+        let index = if self.half_slots() {
             let five = self.s.m.i32(5);
             self.s.m.bin(at, Bin::LShr, f, five)
         } else { f };
@@ -80,7 +80,7 @@ impl Lower<'_> {
         let mut any = self.s.m.i32(0);
         let lanes = self.s.threads.unwrap().iter().product::<u32>();
         for lane in (0..lanes).step_by(32) {
-            let lane = self.s.m.i32(if self.communicating { lane / 32 } else { lane });
+            let lane = self.s.m.i32(if self.half_slots() { lane / 32 } else { lane });
             let p = self.xchg_slot(at, lane);
             let x = self.s.m.load(at, p);
             any = self.s.m.bin(at, Bin::Or, any, x);
@@ -104,12 +104,28 @@ impl Lower<'_> {
 
     /// Whether every thread of the group (both halves of a console wave)
     /// reaches IR block `ir` together.
-    fn exchange_site(&self, ir: usize) -> Result<(), Why> {
+    pub(super) fn exchange_site(&self, ir: usize) -> Result<(), Why> {
         // Both wave-wide forms bring every thread to each exchange.
         if self.console_cf || self.once[ir] || self.x.st.lockstep {
             return Ok(());
         }
+        // (the walked form's look for the skips round such places goes on past them)
+        if super::walk::asked([ir]) {
+            return Ok(());
+        }
         Err(super::DIVERGENT_EXCHANGE)
+    }
+
+    /// Whether the group is one console wave, whose number in it is 0: in the walked form it is
+    /// written so, and what the wave reads there is then plainly the same in the whole group.
+    fn one_wave(&self) -> bool {
+        super::walk::on() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 64)
+    }
+
+    /// Whether an exchange takes one slot a host wave, not one a thread: several then have slots of
+    /// their own (`batch_exchanges`), and one's reads need no barrier before the next one's stores.
+    fn half_slots(&self) -> bool {
+        self.communicating || super::walk::on()
     }
 
     /// The group-shared slot `index`.
@@ -276,7 +292,7 @@ impl Lower<'_> {
         let slot = self.xchg_slot(at, mine);
         self.s.m.store(at, slot, x);
         self.xchg_barrier(at);
-        let pair = self.s.m.bin(at, Bin::LShr, f, six);
+        let pair = if self.one_wave() { self.s.m.i32(0) } else { self.s.m.bin(at, Bin::LShr, f, six) };
         let lo_at = self.s.m.bin(at, Bin::Shl, pair, one);
         let hi_at = self.s.m.bin(at, Bin::Add, lo_at, one);
         let (lo_p, hi_p) = (self.xchg_slot(at, lo_at), self.xchg_slot(at, hi_at));
@@ -290,7 +306,7 @@ impl Lower<'_> {
             }
             None => hi,
         };
-        if self.synchronized { self.s.m.exchange_end(at, start); }
+        if self.synchronized || super::walk::on() { self.s.m.exchange_end(at, start); }
         Ok((lo, hi))
     }
 
@@ -303,6 +319,7 @@ impl Lower<'_> {
     pub(super) fn mesh_first_lane(&mut self, x: V, on: V) -> V {
         let at = self.cur;
         let f = self.mesh_thread();
+        let start = self.s.m.exchange_start(at);
         let (lo, _) = self.host_ballot(at, on);
         let i32t = self.s.t.i32;
         // First set bit (-1 for none); the host wave's own lanes, 32 of them.
@@ -331,7 +348,32 @@ impl Lower<'_> {
         self.xchg_barrier(at);
         self.s.flags |= flags::WAVE_OPS;
         let lower_on = self.s.m.cmp(at, pred::NE, lf, z);
-        self.s.m.select(at, lower_on, lv, uv)
+        let first = self.s.m.select(at, lower_on, lv, uv);
+        if shader_opt::on(shader_opt::SAME_LANES) {
+            let check = shader_opt::check_same_lanes().then(|| self.check_first_lane(x, first, f));
+            self.s.m.wave_read(at, start, x, first, check);
+        }
+        first
+    }
+
+    /// `BAREMETAL_SHADER_OPT` bit 268435456: adds up the threads whose `x` is not the hand-over's
+    /// `first` (dword 0 of the lock words' buffer, which a mesh program has no other use for) and
+    /// the checks made, one a group (dword 1), by its first `thread`. The condition, which
+    /// `Module::drop_same_lane_reads` turns off where the lanes may differ, and the atomic.
+    fn check_first_lane(&mut self, x: V, first: V, thread: V) -> [V; 2] {
+        let c = self.cur;
+        let (zero, one, four) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(4));
+        let differs = self.s.m.cmp(c, pred::NE, x, first);
+        let leader = self.s.m.cmp(c, pred::EQ, thread, zero);
+        let counts = self.s.m.bin(c, Bin::Or, differs, leader);
+        let to = self.s.m.select(c, differs, zero, four);
+        let words = self.s.view_writes_handle();
+        let at = self.begin_guarded(Some(counts));
+        let (i32t, unused) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        let args = [words, zero, to, unused, unused, one];
+        let atomic = self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        self.end_guarded(at, &[]);
+        [counts, atomic]
     }
 
     /// The bit each thread reads after lane-mask join `i` of IR block `b`, in a wave64 mesh
@@ -447,7 +489,7 @@ impl Lower<'_> {
         let start = self.s.m.exchange_start(c);
         let f = self.console_flat();
         // One slot per host half: every thread of it stores the same value.
-        let (slot_index, value) = if self.communicating {
+        let (slot_index, value) = if self.half_slots() {
             let five = self.s.m.i32(5);
             let low = self.s.m.bin(c, Bin::And, lane, k31);
             let value = self.read_lane(x, low);
@@ -457,10 +499,10 @@ impl Lower<'_> {
         self.s.m.store(c, slot, value);
         self.xchg_barrier(c);
         let (k63, not63) = (self.s.m.i32(63), self.s.m.i32(!63));
-        let wave = self.s.m.bin(c, Bin::And, f, not63);
+        let wave = if self.one_wave() { z } else { self.s.m.bin(c, Bin::And, f, not63) };
         let lane = self.s.m.bin(c, Bin::And, lane, k63);
         let src = self.s.m.bin(c, Bin::Or, wave, lane);
-        let index = if self.communicating {
+        let index = if self.half_slots() {
             let five = self.s.m.i32(5);
             self.s.m.bin(c, Bin::LShr, src, five)
         } else { src };
@@ -472,7 +514,7 @@ impl Lower<'_> {
             Some(there) => self.s.m.select(c, there, r, z),
             None => r,
         };
-        if self.synchronized { self.s.m.exchange_end(c, start); }
+        if self.synchronized || super::walk::on() { self.s.m.exchange_end(c, start); }
         Ok(result)
     }
 
@@ -521,6 +563,9 @@ impl Lower<'_> {
         if !split {
             let lane = self.lockstep_first_lane(inst)?;
             return Ok(Some(self.wide_read_lane(a, lane)?));
+        }
+        if self.alone() {
+            return Ok(Some(a));
         }
         if !self.halves {
             // Lowered again with the console's lanes, which turn the halves on.
@@ -719,6 +764,7 @@ impl Lower<'_> {
         let f = self.console_flat();
         let (five, six, one) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(1));
         let half = self.s.m.bin(c, Bin::LShr, f, five);
+        let start = self.s.m.exchange_start(c);
         let slot = self.xchg_slot(c, half);
         self.s.m.store(c, slot, bits);
         self.xchg_barrier(c);
@@ -728,6 +774,7 @@ impl Lower<'_> {
         let (lo_p, hi_p) = (self.xchg_slot(c, lo_at), self.xchg_slot(c, hi_at));
         let (lo, hi) = (self.s.m.load(c, lo_p), self.s.m.load(c, hi_p));
         self.xchg_barrier(c);
+        if super::walk::on() { self.s.m.exchange_end(c, start); }
         let (lo, hi) = if float {
             (self.as_float(lo), self.as_float(hi))
         } else {

@@ -63,6 +63,13 @@ impl Module {
 }
 
 impl TestProgram {
+    /// How many ORs of two bits are written.
+    pub(crate) fn bit_ors(&self) -> usize {
+        self.blocks.iter().flat_map(|b| &b.body).map(|&i| &self.insts[i as usize])
+            .filter(|i| matches!(i.op, Op::Bin(Bin::Or, ..)) && self.types[i.ty.0 as usize] == TypeDef::Int(1))
+            .count()
+    }
+
     /// Shrink a compiled safety limit for an escape-path value test. This only
     /// changes the constant; all emitted control flow and rendezvous still run.
     pub(crate) fn replace_i32_constant(&mut self, from: u32, to: u32) {
@@ -539,6 +546,11 @@ impl TestProgram {
                         let arg = |n, lane| self.get(&lanes[lane], args[n])[0];
                         match name {
                             "dx.op.waveGetLaneIndex" => vec![(id - start) as u64],
+                            // (kind 0: a sum)
+                            "dx.op.waveActiveOp.i32" if arg(2, start) == 0 => {
+                                vec![(start..end).fold(0u32, |sum, l| sum.wrapping_add(arg(1, l) as u32)) as u64]
+                            }
+                            "dx.op.waveAllTrue" => vec![u64::from((start..end).all(|l| arg(1, l) != 0))],
                             "dx.op.waveReadLaneFirst.i32" => vec![arg(1, start)],
                             "dx.op.waveReadLaneAt.i32" => vec![arg(1, start + arg(2, id) as usize)],
                             "dx.op.waveActiveBallot" => vec![

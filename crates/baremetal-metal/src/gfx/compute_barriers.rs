@@ -1,6 +1,6 @@
 //! Scope selection and frame counts for barriers emitted by the pass encoder.
 
-use super::Order;
+use super::{Order, own_barriers};
 use crate::backend::{BarrierBefore, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
@@ -35,8 +35,20 @@ pub(super) fn exact_hazard_mode() -> DependencyMode {
     })
 }
 
-pub fn track_compute_hazards() -> bool {
+/// Whether some submission of this run reads what the range analysis needs.
+pub(super) fn may_analyze() -> bool {
     frame_time::enabled() || exact_hazard_mode() != DependencyMode::Off
+}
+
+/// The same for the next submission.
+pub fn track_compute_hazards() -> bool {
+    may_analyze() && !own_barriers::listed_only()
+}
+
+/// Whether the next submission reads the heap ranges of its dispatches: for the range analysis,
+/// for `BAREMETAL_COMPUTE_DEP_BARRIERS`, or to name their resources without residency sets.
+pub(crate) fn reads_dispatch_ranges(metal: &Metal) -> bool {
+    !own_barriers::listed_only() || dependency_mode() != DependencyMode::Off || !metal.residency_sets
 }
 
 #[derive(Clone, Copy)]

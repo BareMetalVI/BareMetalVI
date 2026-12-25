@@ -63,19 +63,54 @@ struct Buffer<Buf> {
 
 /// Per-table filter telling `run_quick` which heap indices may promote cached `TypedBuffer` views.
 #[derive(Clone, Copy)]
-pub(super) enum TypedPromote {
+pub(super) enum TypedPromote<'a> {
     None,
     All,
     Mask(usize, u64),
+    /// A bit for each entry of the heap.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Slots(&'a [u64]),
 }
 
-impl TypedPromote {
+impl TypedPromote<'_> {
     #[inline]
     pub(super) fn wants(self, index: usize) -> bool {
         match self {
             Self::None => false,
             Self::All => true,
             Self::Mask(base, bits) => index.checked_sub(base).is_some_and(|o| o < 64 && (bits >> o) & 1 != 0),
+            Self::Slots(bits) => bits[index / 64] >> (index % 64) & 1 != 0,
+        }
+    }
+}
+
+/// What a command's shaders read as typed buffers: for each root slot, a mask over its table.
+pub(super) struct TypedReads {
+    any: bool,
+    masks: Option<[u64; 16]>,
+}
+
+impl TypedReads {
+    pub(super) fn of(binding: Option<&Binding>) -> Self {
+        Self {
+            any: binding.is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers)),
+            masks: binding.and_then(|b| match &b.ps {
+                Some(ps) => super::super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
+                None => b.typed_buf_masks,
+            }),
+        }
+    }
+
+    /// For the table at root `slot`, whose first entry is `at`.
+    #[inline]
+    pub(super) fn table(&self, slot: usize, at: usize) -> TypedPromote<'static> {
+        match &self.masks {
+            _ if !self.any => TypedPromote::None,
+            None => TypedPromote::All,
+            Some(m) => match m.get(slot).copied().unwrap_or(0) {
+                0 => TypedPromote::None,
+                bits => TypedPromote::Mask(at, bits),
+            },
         }
     }
 }

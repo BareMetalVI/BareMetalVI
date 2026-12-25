@@ -134,9 +134,21 @@ fn convert_program() -> Vec<u32> {
 
 #[test]
 fn f32_to_f16_every_input_rounds_as_the_console() {
+    every_input(false, console_f16);
+}
+
+/// Metal's own conversion to a half (`Options::native_f16`): the console's for every f32 but a
+/// NaN's payload and sign.
+#[test]
+fn f32_to_a_native_half_rounds_every_input_as_the_console() {
+    every_input(true, |x| if x & 0x7FFF_FFFF > 0x7F80_0000 { 0x7E00 } else { console_f16(x) });
+}
+
+fn every_input(native_f16: bool, reference: fn(u32) -> u32) {
     let Some(mut t) = title() else { return };
     let pool = Pool::new(&t);
-    let cs = translate(&convert_program(), 1 << 7);
+    let options = baremetal_shader::emit::Options { native_f16, ..shaders::options() };
+    let cs = super::addr_tests::translate_io(&convert_program(), 5, 1 << 7, 64, options);
     let lanes = GROUPS * 64;
     for half in 0..2u32 {
         let base = half << 31;
@@ -154,7 +166,7 @@ fn f32_to_f16_every_input_rounds_as_the_console() {
                                 let mut h = 0u32;
                                 for i in 0..PER_LANE {
                                     let x = base.wrapping_add(gid).wrapping_add(i * lanes);
-                                    h = (h ^ console_f16(x)).wrapping_mul(0x0100_0193);
+                                    h = (h ^ reference(x)).wrapping_mul(0x0100_0193);
                                 }
                                 h
                             })

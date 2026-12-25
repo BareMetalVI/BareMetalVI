@@ -12,6 +12,9 @@ use crate::structure::Map;
 mod rect;
 mod synchronized;
 mod exchanges;
+mod legacy_mul;
+mod same_lanes;
+mod reuse;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]
@@ -104,6 +107,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -223,6 +227,8 @@ pub(crate) struct Module {
     /// Barriers whose only purpose is to order an LDS atomic after the
     /// previous LDS access (`elide_order_fences`).
     order_fences: Vec<u32>,
+    /// First-lane reads `drop_same_lane_reads` may take the hand-over out of.
+    wave_reads: Vec<same_lanes::WaveRead>,
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
@@ -231,6 +237,8 @@ pub(crate) struct Module {
     funcs: Vec<Func>,
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
+    /// The float operations of [`Module::loosen`].
+    loose: crate::structure::Set<u32>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
@@ -395,6 +403,11 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// How many blocks and instructions there are, those later passes drop among them.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.blocks.len(), self.insts.len())
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -423,6 +436,11 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// Lets Metal's compiler make the product `v` and the sum it goes into one fused operation, and
+    /// a quotient a product with an approximate reciprocal (`lower/fast_math.rs`).
+    pub fn loosen(&mut self, v: V) {
+        if let V::Inst(i) = v { self.loose.insert(i); }
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -700,26 +718,29 @@ impl Module {
                 owner[i as usize] = (b, k);
             }
         }
-        let mut dom = vec![vec![true; n]; n];
-        loop {
-            let mut changed = false;
-            for &b in &plan.layout {
-                let mut d = if let Some(&p) = predecessors[b].first() {
-                    dom[p].clone()
-                } else { vec![false; n] };
-                for &p in predecessors[b].iter().skip(1) {
-                    for k in 0..n { d[k] &= dom[p][k]; }
-                }
-                d[b] = true;
-                changed |= d != dom[b];
-                dom[b] = d;
+        // Dominators, as the post-dominators of the graph turned round (the entry is its one end), and
+        // each block's span in a walk of their tree: a block dominates those whose span its own holds.
+        // (A row of all blocks for each took over 600 MB in a program of 25,000.)
+        let above = super::lower::postdominators(&predecessors);
+        let mut below = vec![Vec::new(); n + 1];
+        (0..n).filter(|&b| above[b] <= n).for_each(|b| below[above[b]].push(b));
+        let mut span = vec![(0, 0); n + 1];
+        let (mut clock, mut stack) = (0, vec![(n, false)]);
+        while let Some((b, left)) = stack.pop() {
+            clock += 1;
+            if left {
+                span[b].1 = clock;
+            } else {
+                span[b].0 = clock;
+                stack.push((b, true));
+                stack.extend(below[b].iter().map(|&c| (c, false)));
             }
-            if !changed { break; }
         }
+        let dominates = |a: usize, b: usize| span[a].0 <= span[b].0 && span[b].1 <= span[a].1;
         let available = |v: V, b: usize, k: usize| match v {
             V::Inst(i) => {
                 let (from, at) = owner[i as usize];
-                from < n && dom[b][from] && (from != b || at < k)
+                from < n && dominates(from, b) && (from != b || at < k)
             }
             _ => true,
         };
@@ -1196,6 +1217,7 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(op, a, b) if self.loose.contains(&i) => w.record(2, &[rel(*a), rel(*b), *op as u64, LOOSE]),
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -1253,6 +1275,11 @@ impl Module {
         w.finish()
     }
 }
+
+/// The flags of a [`Module::loosen`]ed operation: `arcp` (16) and `contract` (32). WinMac's 0x19
+/// becomes `fast` here, which also promises no NaN or infinity, so Metal's compiler drops the tests
+/// for them; its reordering and dropped zero signs made no hot program smaller (#745).
+const LOOSE: u64 = 0x30;
 
 const MODULE_BLOCK: u64 = 8;
 const PARAMATTR_BLOCK: u64 = 9;

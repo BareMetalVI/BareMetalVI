@@ -264,6 +264,7 @@ mod gfx_refusal_tests;
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
+pub mod queries;
 mod sampler;
 #[cfg(test)]
 mod sample_tests;
@@ -287,6 +288,12 @@ mod wave32_tests;
 #[cfg(test)]
 mod console_tests;
 #[cfg(test)]
+mod lone_skip_tests;
+#[cfg(test)]
+mod walk_tests;
+#[cfg(test)]
+mod same_lane_tests;
+#[cfg(test)]
 mod synchronized_tests;
 #[cfg(test)]
 mod communicating_tests;
@@ -298,6 +305,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use heap_access::{StageHeapAccess, classify_heap_access};
+pub use lower::check_same_lanes;
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
@@ -577,6 +585,18 @@ pub struct Options {
     pub bvh_no_hit: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
+    /// How ray node tests that read their nodes are written (`lower::bvh`), with the same results:
+    /// 0 both the box and the triangle test in every lane; 1 each lane runs its node's test alone;
+    /// 2 that, and equal page-table lookups are made once (`bitcode::reuse`). Programs without a
+    /// node test are the same whatever it is.
+    pub bvh_branch: u8,
+    /// Compute: a program whose every walk of a ray-tracing structure is one the translator
+    /// explains traces the host's structures instead ([`queries`]); another is translated as
+    /// without it.
+    pub ray_queries: Option<queries::Bounds>,
+    /// Compute, for diagnosis: every walk of a ray-tracing structure counts its rays and hits, as
+    /// the program with this number of those counted ([`queries::COUNT_WORDS`]).
+    pub ray_count: Option<u8>,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
     /// memory fences (`lower::builder`; the fence half of bulbulogludemir's VIctory-Metal port,
     /// #422). Each `buffer_atomic*` and `global_atomic*` stands between two fences and each
@@ -616,6 +636,24 @@ pub struct Options {
     /// (#376; after TaynanGT/Vice-Tay 5e588e8). Off by default; the native host sets it from
     /// `BAREMETAL_PAIRED_WAVES=1`.
     pub paired_waves: bool,
+    /// A wave64 compute program proven not to need 64-lane waves runs as 32-lane host waves,
+    /// each its own wave (`lower/native32.rs`, #745 C3.1). Also on with `BAREMETAL_SHADER_OPT`
+    /// bit 262144.
+    pub native_wave32: bool,
+    /// `v_mul_legacy_f32` in fewer operations where the bits are the same
+    /// (`bitcode/legacy_mul.rs`, #745). Also on with `BAREMETAL_SHADER_OPT` bit 524288.
+    pub short_legacy_mul: bool,
+    /// Typed loads' UNORM and SNORM codes without an integer division, the same bits
+    /// (`Lower::split_norm`). Also on with `BAREMETAL_SHADER_OPT` bit 1048576.
+    pub short_norms: bool,
+    /// A branch over code that does nothing for a lane that is off is taken by each lane alone,
+    /// without asking the rest of its console wave (`lower/lone_skip.rs`, #745). Also on with
+    /// `BAREMETAL_SHADER_OPT` bit 2097152.
+    pub lone_skips: bool,
+    /// Bits of `BAREMETAL_SHADER_OPT` this translation has whatever the variable says
+    /// (`lower/shader_opt.rs`): the inexact maths, 4194304, 8388608 and 16777216, and the real
+    /// branches, 33554432.
+    pub shader_opt: u32,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -625,8 +663,10 @@ pub struct Options {
     pub zero_copy_memory: bool,
     /// 16-bit float multiply-adds (`v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, `v_mac_f16`) run as one
     /// native `half` multiply-add, rounded once as the console's fused one is, instead of in f32
-    /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
-    /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
+    /// and narrowed to a half (#708). This also applies to `v_pk_fma_f16` and `v_pk_fmac_f16`
+    /// in compute shaders with known nearest-even rounding (#1103). The module then declares
+    /// native 16-bit types. Sums, differences, products and every narrowing to a half use native
+    /// halves too. Off by default, enabled with `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
@@ -688,6 +728,9 @@ impl Default for Options {
             no_comm_waves: false,
             bvh_no_hit: false,
             shadow_occlusion: false,
+            bvh_branch: 0,
+            ray_queries: None,
+            ray_count: None,
             builder_fenced: false,
             view_marks: false,
             atomic_locks: false,
@@ -696,6 +739,11 @@ impl Default for Options {
             wave32_host: false,
             particle_local_waves: false,
             paired_waves: false,
+            native_wave32: false,
+            short_legacy_mul: false,
+            short_norms: false,
+            lone_skips: false,
+            shader_opt: 0,
             zero_copy_memory: false,
             native_f16: false,
             rect_list: false,
@@ -1243,6 +1291,12 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    if (options.ray_queries.is_some() || options.ray_count.is_some())
+        && keep.is_none()
+        && let Some(traced) = queries::form(c, native, p, options)
+    {
+        return Ok(traced);
+    }
     // Fail fast on provably irrecoverable sampler-dword data reads BEFORE running expensive
     // `SHADER_OPT` (bit 512), paired-wave, or multi-round lockstep retry passes.
     if !options.sampler_words
@@ -1312,6 +1366,10 @@ fn emit_kept(
     }
     emit_retried(&mut lockstep_cache, c, native, p, st, io, res, options, keep, fit)
 }
+
+/// The programs this process translated with lanes on their own branches (`lower/walk.rs`), and how
+/// often that form was too large for one, which then keeps the form in step.
+pub static REAL_BRANCHES: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
 
 thread_local! {
     /// The group barriers (`dx.op.barrier` calls) written in the last program [`emit_fast`] made on
@@ -1738,6 +1796,9 @@ fn emit_fast(
         l => l?,
     };
     MADE_BARRIERS.set(Some(l.barriers));
+    if l.walked {
+        REAL_BRANCHES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,
