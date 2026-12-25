@@ -154,7 +154,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_COVERED_CLEAR` | bool | on | unless 0 | kill switch | Clears heap entries of a copy a newer placed view covers; 0 keeps them |
 | `BAREMETAL_COVERED_LEVELS` | bool | off | number | experimental | A placed texture view covers only the memory of the levels it shows, not of the texture's whole mip chain |
 | `BAREMETAL_COVERED_NAMED` | bool | off | number | experimental | Makes a covered texture copy again before a submission whose tables name it |
-| `BAREMETAL_COVERED_UNDER_WAY` | enum | off | value | experimental | 1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under such work |
+| `BAREMETAL_COVERED_UNDER_WAY` | enum | off | value | experimental | 1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under it |
 | `BAREMETAL_DEBUG_DEPTH_ALWAYS` | list | unset | value | diagnostic | Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS |
 | `BAREMETAL_DEBUG_FILL_INPUT` | string | unset | value | diagnostic | `<hash>:<slot>.<entry>:<byte>`: fills that compute shader's input texture with the byte before each dispatch |
 | `BAREMETAL_DEBUG_NO_DEPTH` | bool | off | set | diagnostic | Disables the depth test of pipelines with guessed state |
