@@ -5,6 +5,7 @@
 mod intervals;
 
 use self::intervals::{Totals, Tracker, Window};
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +32,8 @@ fn intervals() -> std::sync::MutexGuard<'static, Tracker<Option<(u64, bool)>>> {
 #[derive(Clone, Copy, PartialEq)]
 enum Level {
     Off,
-    /// `BAREMETAL_TRACE_FRAME_TIME=3`: only [`Metric::light`], nothing timed per draw (#23).
+    /// `BAREMETAL_TRACE_FRAME_TIME=3`: only [`Metric::light`], and [`Metric::step`] of one command in
+    /// [`STEPPED`]: nothing timed per draw (#23).
     Light,
     Full,
 }
@@ -48,7 +50,12 @@ fn level() -> Level {
         }
         let _ = ORIGIN.set(Instant::now());
         intervals().start(host_clock());
-        if trace.var().is_ok_and(|v| v.trim() == "3") { Level::Light } else { Level::Full }
+        if trace.var().is_ok_and(|v| v.trim() == "3") {
+            step_cost();
+            Level::Light
+        } else {
+            Level::Full
+        }
     })
 }
 
@@ -68,9 +75,30 @@ pub fn detailed() -> bool {
 fn wants(level: Level, metric: Metric) -> bool {
     match level {
         Level::Off => false,
-        Level::Light => metric.light(),
+        Level::Light => metric.light() || metric.step() && UNTIL_STEPPED.load(Relaxed) == 0,
         Level::Full => true,
     }
+}
+
+/// With the light level the submit thread times the steps of one command in this many, and counts
+/// them for all. A prime, so that it does not fall in with how the title repeats its commands.
+const STEPPED: u64 = 101;
+/// Commands left before the next one whose steps are timed; 0 while that one is prepared. Only the
+/// submit thread writes it.
+static UNTIL_STEPPED: AtomicU64 = AtomicU64::new(1);
+/// Steps timed so far.
+static STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// What the timer of a step adds to its own time, and to that of a step around it, in nanoseconds.
+fn step_cost() -> (i64, i64) {
+    static COST: OnceLock<(i64, i64)> = OnceLock::new();
+    *COST.get_or_init(|| {
+        const TIMERS: u32 = 10_000;
+        let started = Instant::now();
+        let own: Duration = (0..TIMERS).map(|_| std::hint::black_box(Instant::now()).elapsed()).sum();
+        let around = started.elapsed() / TIMERS;
+        ((own / TIMERS).as_nanos() as i64, around.as_nanos() as i64)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +231,17 @@ metrics! {
     // The kernel's priority of the thread that writes the line, the submit thread when there is
     // one (`BAREMETAL_TITLE_QOS`).
     SubmitPriority => ("submit_priority", Count),
+    // Of `submit_busy`: the title lock held by the submit thread, for every kind of work and with
+    // what it drained, and the submit thread waiting for that lock.
+    SubmitHeld => ("submit_held", Ms),
+    SubmitLockWait => ("submit_lock_wait", Ms),
+    // What the thread that writes the line used since the one before: processor time, the kernel's
+    // part of it (page faults), its part on the slower cores, instructions and cycles.
+    SubmitCpu => ("submit_cpu", Ms),
+    SubmitSystem => ("submit_system", Ms),
+    SubmitSlowCore => ("submit_slow_core", Ms),
+    SubmitInstructions => ("submit_instructions", Count),
+    SubmitCycles => ("submit_cycles", Count),
     PaceFrame => ("pace_frame", Ms),
     PaceFrameWaits => ("pace_frame_waits", Count),
     PaceSubmit => ("pace_submit", Ms),
@@ -243,6 +282,15 @@ metrics! {
     LoneSignals => ("lone_signals", Count),
     LoneWaits => ("lone_waits", Count),
     Prep => ("prep", Ms),
+    // The same five during `prep`.
+    PrepCpu => ("prep_cpu", Ms),
+    PrepSystem => ("prep_system", Ms),
+    PrepSlowCore => ("prep_slow_core", Ms),
+    PrepInstructions => ("prep_instructions", Count),
+    PrepCycles => ("prep_cycles", Count),
+    // Of `prep`: sorting the lists' value writes, which looks through the commands of later lists.
+    PrepValueWrites => ("prep_value_writes", Ms),
+    TranslateGuests => ("translate_guests", Ms),
     Cmds => ("cmds", Count),
     PrepDispatch => ("prep_dispatch", Ms),
     PrepDispatches => ("prep_dispatches", Count),
@@ -685,7 +733,7 @@ impl Metric {
 
     /// Measured by the light level: what is timed at most once per lock hold, submission, list,
     /// command buffer or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
-    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`].
+    /// counts. `cpu_union` needs every metric of [`Self::samples_cpu`]. [`Self::step`] has the rest.
     #[inline]
     fn light(self) -> bool {
         self.samples_cpu()
@@ -693,6 +741,11 @@ impl Metric {
                 self,
                 Self::LockHeld | Self::LockWait | Self::LockTakes | Self::LockMaxHold
                     | Self::HoldOther | Self::DrainDeferred | Self::DrainRetired
+                    | Self::SubmitHeld | Self::SubmitLockWait
+                    | Self::SubmitCpu | Self::SubmitSystem | Self::SubmitSlowCore | Self::SubmitInstructions | Self::SubmitCycles
+                    | Self::PrepCpu | Self::PrepSystem | Self::PrepSlowCore | Self::PrepInstructions | Self::PrepCycles
+                    | Self::PrepValueWrites | Self::TranslateGuests | Self::RefreshSpans | Self::Released | Self::Resident
+                    | Self::Segments | Self::SyncJobs | Self::SyncApplyProbes | Self::SyncUpload
                     | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::SubmitLeadResets | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
@@ -745,6 +798,27 @@ impl Metric {
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax
                     | Self::RefreshesLeft | Self::FenceOfflockHits
                     | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
+            )
+    }
+
+    /// The preparation of one command, by its kind.
+    #[inline]
+    fn command(self) -> bool {
+        matches!(self, Self::PrepDispatch | Self::PrepDraw | Self::PrepOtherCmd)
+    }
+
+    /// The preparation of a command and its steps, with their counts: the light level estimates
+    /// these from one command in [`STEPPED`].
+    #[inline]
+    fn step(self) -> bool {
+        self.command()
+            || matches!(
+                self,
+                Self::PrepDispatches | Self::PrepDraws | Self::PrepOthers
+                    | Self::PrepResolve | Self::PrepRemirror | Self::Typed | Self::Args
+                    | Self::PrepTranslated | Self::PrepMemory | Self::PrepViewAddr | Self::PrepPairs
+                    | Self::PrepLocks | Self::PrepRootArgs | Self::PrepRanges
+                    | Self::NoteWritten | Self::MoreRecords
             )
     }
 }
@@ -803,10 +877,14 @@ impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
             // Left out, not zero: the light level did not measure it.
-            if self.level == Level::Light && !metric.light() {
+            if self.level == Level::Light && !metric.light() && !metric.step() {
                 continue;
             }
             match unit {
+                // The estimate of a step too short to time can end below zero.
+                Unit::Ms if self.level == Level::Light && metric.step() => {
+                    write!(f, " {name}={:.3}", (value as i64).max(0) as f64 / 1_000_000.0)?;
+                }
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,
             }
@@ -864,13 +942,46 @@ impl Drop for CpuScope {
     }
 }
 
+type ThreadCounts = [[u64; 4]; 2];
+
+/// Adds what the calling thread used since `before`: processor time, the kernel's part of it, its
+/// part on the slower cores, instructions and cycles. Returns the counts now.
+fn used_since(before: Option<ThreadCounts>, metrics: [Metric; 5]) -> Option<ThreadCounts> {
+    let now = baremetal_platform::thread::self_counts();
+    if let (Some(before), Some(now)) = (before, now) {
+        let of = |core: usize, i: usize| now[core][i] - before[core][i];
+        let both = |i| of(0, i) + of(1, i);
+        let used = [both(2) + both(3), both(3), of(1, 2) + of(1, 3), both(0), both(1)];
+        metrics.into_iter().zip(used).for_each(|(metric, n)| TOTAL.add(metric, n));
+    }
+    now
+}
+
+/// What the thread uses during [`Metric::Prep`].
+struct PrepCounts(Option<ThreadCounts>);
+
+impl Drop for PrepCounts {
+    fn drop(&mut self) {
+        use Metric::*;
+        used_since(self.0, [PrepCpu, PrepSystem, PrepSlowCore, PrepInstructions, PrepCycles]);
+    }
+}
+
+thread_local! {
+    /// Whether this is the submit thread, the one that times [`Metric::SubmitBusy`].
+    static SUBMITS: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
 /// their time and count together on exit, including early returns and errors.
 pub struct Timer {
     started: Option<Instant>,
     metric: Metric,
     count: Option<Metric>,
+    /// [`STEPS`] at the start.
+    steps: u64,
     _cpu: Option<CpuScope>,
+    _used: Option<PrepCounts>,
 }
 
 impl Timer {
@@ -886,9 +997,32 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = wants(level(), metric).then(Instant::now);
+        let level = level();
+        if metric.command() && level == Level::Light {
+            let left = UNTIL_STEPPED.load(Relaxed);
+            UNTIL_STEPPED.store(if left == 0 { STEPPED - 1 } else { left - 1 }, Relaxed);
+        }
+        let on = wants(level, metric);
+        if on && matches!(metric, Metric::SubmitBusy) {
+            SUBMITS.set(true);
+        }
+        let used = (on && matches!(metric, Metric::Prep)).then(|| PrepCounts(baremetal_platform::thread::self_counts()));
+        let steps = if on && metric.step() { STEPS.load(Relaxed) } else { 0 };
+        let started = on.then(Instant::now);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
-        Self { started, metric, count, _cpu: cpu }
+        Self { started, metric, count, steps, _cpu: cpu, _used: used }
+    }
+
+    /// Counts a step of one command for all, without what its timer and those inside it cost.
+    fn add_step(&self, took: Duration) {
+        let (own, around) = step_cost();
+        let inside = STEPS.fetch_add(1, Relaxed) - self.steps;
+        let ns = nanos(took) as i64 - own - inside as i64 * around;
+        // Below zero where the clock is too coarse: the sum over many commands is right.
+        TOTAL.add(self.metric, (ns * STEPPED as i64) as u64);
+        if let Some(count) = self.count {
+            TOTAL.add(count, STEPPED);
+        }
     }
 
     #[inline]
@@ -902,6 +1036,9 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(started) = self.started {
             let took = started.elapsed();
+            if self.metric.step() && level() == Level::Light {
+                return self.add_step(took);
+            }
             TOTAL.add(self.metric, nanos(took));
             let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
@@ -924,6 +1061,9 @@ pub struct LockTiming {
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
+    if SUBMITS.get() {
+        TOTAL.add(Metric::SubmitLockWait, nanos(held.duration_since(waiting)));
+    }
     wait_trace::step("title_lock_wait", waiting, held.duration_since(waiting), false);
     TOTAL.add(Metric::LockTakes, 1);
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
@@ -936,6 +1076,9 @@ pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     wait_trace::step(FIELDS[kind as usize].0, timing.held, held, false);
     let ns = nanos(held);
     TOTAL.add(Metric::LockHeld, ns);
+    if SUBMITS.get() {
+        TOTAL.add(Metric::SubmitHeld, ns);
+    }
     TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
 }
@@ -1164,6 +1307,13 @@ pub fn report(phase: Option<Phase>) {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     TOTAL.max(Metric::SubmitPriority, baremetal_platform::thread::current_priority() as u64);
+    thread_local! {
+        static BEFORE: Cell<Option<ThreadCounts>> = const { Cell::new(None) };
+    }
+    BEFORE.with(|before| {
+        use Metric::*;
+        before.set(used_since(before.get(), [SubmitCpu, SubmitSystem, SubmitSlowCore, SubmitInstructions, SubmitCycles]));
+    });
     let snapshot = TOTAL.snapshot();
     crate::pass_timing::frame_ended(snapshot.values[Metric::Draws as usize]);
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
@@ -1369,11 +1519,34 @@ mod tests {
         let counters = Counters::new();
         counters.add(Draws, 12_856);
         let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
-        assert!(line.contains(" draws=12856 ") && line.contains(" lock_held=") && !line.contains("remirror="));
+        assert!(line.contains(" draws=12856 ") && line.contains(" lock_held=") && !line.contains(" remirror="));
         for &metric in METRICS {
             assert!(wants(Level::Full, metric) && !wants(Level::Off, metric));
             assert!(!metric.samples_cpu() || metric.light());
         }
+    }
+
+    #[test]
+    fn a_step_counts_for_all_commands_without_what_the_timers_in_it_cost() {
+        let step = |steps| Timer {
+            started: None, metric: Metric::PrepDraw, count: Some(Metric::PrepDraws), steps, _cpu: None, _used: None,
+        };
+        let total = |metric: Metric| TOTAL.values[metric as usize].swap(0, Relaxed) as i64;
+        let (own, around) = step_cost();
+        STEPS.fetch_add(3, Relaxed);
+        step(STEPS.load(Relaxed) - 3).add_step(Duration::from_nanos(1000));
+        assert_eq!(total(Metric::PrepDraw), (1000 - own - 3 * around) * STEPPED as i64);
+        assert_eq!(total(Metric::PrepDraws), STEPPED as i64);
+        // One the clock saw no time pass in, then a long one: the sum keeps what the first lacked.
+        step(STEPS.load(Relaxed)).add_step(Duration::ZERO);
+        step(STEPS.load(Relaxed)).add_step(Duration::from_nanos(500));
+        assert_eq!(total(Metric::PrepDraw), (500 - 2 * own) * STEPPED as i64);
+        assert_eq!(total(Metric::PrepDraws), 2 * STEPPED as i64);
+        let counters = Counters::new();
+        counters.add(Metric::PrepLocks, -70_000_i64 as u64);
+        counters.add(Metric::PrepRanges, 1_234_000);
+        let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
+        assert!(line.contains(" prep_locks=0.000 prep_root_args=0.000 prep_ranges=1.234 "), "{line}");
     }
 
     #[test]

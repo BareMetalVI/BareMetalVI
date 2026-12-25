@@ -841,6 +841,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.guest_mode == PrepMode::Off {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _time = Timer::new(Metric::TranslateGuests);
         let heaps = self.heaps.borrow().clone();
         let generation = self.memory.generation();
         for heap in heaps {
