@@ -740,6 +740,9 @@ impl Drop for Timer {
             if let Some(count) = self.count {
                 TOTAL.add(count, 1);
             }
+            if matches!(self.metric, Metric::PipeOfflock) && took >= Duration::from_millis(20) {
+                tracing::info!(ms = took.as_millis() as u64, "a new pipeline held one of the title's threads");
+            }
         }
     }
 }
