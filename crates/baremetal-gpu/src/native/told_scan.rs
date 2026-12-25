@@ -59,7 +59,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(told) = told.as_mut() else { return };
         let start = told.start;
         for heap in self.heaps.borrow().iter().filter(|h| h.start == start) {
-            for index in heap.entries_of(key) {
+            for index in heap.entries_of(key, self.settle_shown(heap, key)) {
                 told.clear(index, index + 1);
             }
         }
@@ -112,7 +112,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // By address alone: `follow_title_pages` writes it again when its pages change.
                 None => s.quick_buffer && titled.contains_key(&i),
                 // `untell_resource` takes it back when the texture changes.
-                Some((key, _)) => s.memory_independent && h.shown(i) == Some(key),
+                Some((key, _)) => s.memory_independent && self.shows_at(h, i) == Some(key),
             })
         });
     }

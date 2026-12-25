@@ -3955,6 +3955,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if fast == FastMode::On {
             return self.ensure_sources_fast_on(heap, indices, pipeline, draws, work);
         }
+        let settled = self.host.settle_each(heap, indices);
         let verify_fast = fast == FastMode::Verify;
         let mut fast_skips: HashMap<usize, ([u8; 12], Option<(usize, u64)>)> = Default::default();
         let object_epoch = crate::resource::object_epoch();
@@ -3962,7 +3963,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let readable = self.host.records_readable_heap(heap);
             let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
             let rv_epoch_now = self.host.resources_epoch();
-            let images = heap.images.borrow();
+            let images = heap.images.borrow(settled);
             let mirrored = heap.mirrored.borrow();
             let mut images_cur = images.of.cursor();
             let mut mirrored_cur = mirrored.cursor();
@@ -4030,7 +4031,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 memoed = self.ensure_memo.get(&(heap.start, index)).is_some_and(|m| {
                     m.record == record
                         && m.shown.is_none_or(|(key, version)| {
-                            heap.shows_at(index) == Some(key)
+                            self.host.shows_at(heap, index) == Some(key)
                                 && self.host.resource_version(key) == version
                                 && self.host.mirror_carries(heap, index, &record, key, version)
                         })
@@ -4106,7 +4107,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 tracing::warn!(index, key, "BAREMETAL_ENSURE_FAST=verify: cached non-texture became texture");
             }
             let mut would_change = false;
-            let shown = heap.shows_at(index) == Some(key)
+            let shown = self.host.shows_at(heap, index) == Some(key)
                 && self.host.texture_at(key).is_some()
                 && mir == "mir=ok";
             if !shown {
@@ -4115,7 +4116,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
                 self.make_for_heap_read(key, placed);
-                let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                let now = self.host.mirror_index(heap, index) && self.host.shows_at(heap, index) == Some(key);
                 found.made += usize::from(now);
                 found.still_null += usize::from(!now);
                 let n = bake[2].fetch_add(1, Relaxed);
@@ -4188,7 +4189,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if memo.is_some() || verify_fast {
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
-                    && heap.shows_at(index) == Some(key)
+                    && self.host.shows_at(heap, index) == Some(key)
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
                 if memo.is_some() {
@@ -4207,7 +4208,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 key,
                                 version,
                                 rv_epoch: self.host.resources_epoch(),
-                                images_ver: heap.images.borrow().of.version(),
+                                images_ver: heap.images.borrow(settled).of.version(),
                                 mirrored_ver: heap.mirrored.borrow().version(),
                             }
                         } else {
@@ -4274,6 +4275,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         draws: u64,
         work: Work,
     ) -> Sources {
+        let settled = self.host.settle_each(heap, indices);
         let mut found = Sources::default();
         let bake = work.counters();
         let before = bake[0].fetch_add(draws.max(1), Relaxed);
@@ -4291,7 +4293,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         touch_covered.clear();
 
         {
-            let images = heap.images.borrow();
+            let images = heap.images.borrow(settled);
             let mirrored = heap.mirrored.borrow();
             let images_ver_now = images.of.version();
             let mirrored_ver_now = mirrored.version();
@@ -4459,7 +4461,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             for (index, record, key, placed) in tex_slow.drain(..) {
                 found.textures += 1;
                 let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
-                let shown = heap.shows_at(index) == Some(key)
+                let shown = self.host.shows_at(heap, index) == Some(key)
                     && self.host.texture_at(key).is_some()
                     && mir == "mir=ok";
                 if !shown {
@@ -4467,7 +4469,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
                     self.make_for_heap_read(key, placed);
-                    let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                    let now = self.host.mirror_index(heap, index) && self.host.shows_at(heap, index) == Some(key);
                     found.made += usize::from(now);
                     found.still_null += usize::from(!now);
                     let n = bake[2].fetch_add(1, Relaxed);
@@ -4530,7 +4532,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
-                    && heap.shows_at(index) == Some(key)
+                    && self.host.shows_at(heap, index) == Some(key)
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
                 if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
@@ -4542,7 +4544,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 key,
                                 version,
                                 rv_epoch: self.host.resources_epoch(),
-                                images_ver: heap.images.borrow().of.version(),
+                                images_ver: heap.images.borrow(settled).of.version(),
                                 mirrored_ver: heap.mirrored.borrow().version(),
                             }
                         } else {
@@ -4647,7 +4649,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     ) {
         let key = self.host.entry_texture(heap, index).map(|(key, _)| key);
         let (record, mirror) = self.host.entry_mirror_status(heap, index, key);
-        let shown = heap.shows_at(index);
+        let shown = self.host.shows_at(heap, index);
         let bad = mirror != "mir=ok" || key != shown || key.is_none();
         // Keep some healthy references and some misses from each stage at each phase.
         static LOGGED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -4825,7 +4827,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 continue;
                             }
                             let (_, mir) = self.host.entry_mirror_status(heap, idx, Some(key));
-                            let shown_at = heap.shows_at(idx);
+                            let shown_at = self.host.shows_at(heap, idx);
                             let shown_ok = shown_at == Some(key) && self.host.texture_at(key).is_some();
                             let cov = self.host.is_covered(key);
                             let ev = self.host.is_evicted(key);

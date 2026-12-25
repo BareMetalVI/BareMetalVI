@@ -325,6 +325,9 @@ mod quick_run;
 mod slot_runs;
 #[cfg(target_os = "macos")]
 pub(super) use slot_runs::Handed;
+#[path = "light_views.rs"]
+mod light_views;
+pub(super) use light_views::{LightViews, NotLight};
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
@@ -1104,7 +1107,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
             #[cfg(target_os = "macos")]
-            slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS)),
+            slots: slot_runs::SlotRuns::new(&baremetal_core::switches::SLOT_RUNS.value()),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -2599,7 +2602,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut handles = Vec::new();
         for heap in self.heaps.borrow().iter() {
             let step = Self::step(heap.kind);
-            let mut indices = heap.entries_of(key);
+            let mut indices = heap.entries_of(key, self.settle_shown(heap, key));
             indices.extend(heap.take_gone(key));
             indices.sort_unstable();
             indices.dedup();
@@ -2631,6 +2634,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// before (`bake.rs`: a texture made again for it). Whether it now shows something.
     #[cfg(target_os = "macos")]
     pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        self.settle(heap, index..index + 1);
         heap.mirrored.borrow_mut().remove(&index);
         heap.pending_mirror.borrow_mut().remove(&index);
         self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
@@ -2649,6 +2653,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return ([0; 12], "out");
         }
         let rec = self.entry_record(heap, index);
+        self.settle(heap, index..index + 1);
         let status = match heap.mirrored.borrow().get(&index) {
             None if heap.pending_mirror.borrow().contains_key(&index) => "mir=pending",
             None => "mir=none",
@@ -2844,7 +2849,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
-            images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
+            images: super::list::Images::new(count, self.dense_entries),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, false)),
             spanned: RefCell::new(super::list::SpannedEntries::new(count, false)),
             unmapped: Default::default(),
@@ -2861,6 +2866,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
             pure: Default::default(),
+            light: Default::default(),
             #[cfg(target_os = "macos")]
             handed: Default::default(),
         });
@@ -3187,7 +3193,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         for heap in self.heaps.borrow().iter() {
-            for index in heap.take_entries(key) {
+            for index in heap.take_entries(key, self.settle_shown(heap, key)) {
                 if remirror {
                     heap.mirrored.borrow_mut().remove(&index);
                     heap.pending_mirror.borrow_mut().remove(&index);
@@ -3360,8 +3366,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn stale_entries(&self) -> (usize, HashMap<(usize, u64), u32>) {
         let (mut shown, mut stale) = (0, HashMap::new());
         for heap in self.heaps.borrow().iter() {
+            let shown_entries = heap.shown_entries(self.settle(heap, 0..heap.count));
             let mirrored = heap.mirrored.borrow();
-            for (index, key) in heap.shown_entries() {
+            for (index, key) in shown_entries {
                 shown += 1;
                 let version = match mirrored.get(&index).and_then(|s| s.resources) {
                     Some((k, v)) if k == key => v,
@@ -3461,7 +3468,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
-        Self::stamp_pure(&heap, index..index + 1);
+        self.settle(&heap, index..index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
         let record = if readable {
@@ -3593,7 +3600,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 let op_idx = run_start + offset;
                 self.clean_tables.invalidate(heap.start, *index, *index + 1);
-                Self::stamp_pure(heap, *index..*index + 1);
+                self.settle(heap, *index..*index + 1);
                 let (record, guest) = if *readable {
                     if guest_heap && *index < heap.count {
                         // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
@@ -3892,7 +3899,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let freed_views = crate::descriptor::freed_views();
         let spans = self.cache_mirrors.then(|| self.spans.borrow());
-        let images = self.keep_placed_srv.then(|| heap.images.borrow());
+        let images = self.keep_placed_srv.then(|| heap.images.borrow(heap.never_light()));
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let guest_heap = self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
@@ -4105,7 +4112,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let freed_views = crate::descriptor::freed_views();
         let spans = self.cache_mirrors.then(|| self.spans.borrow());
-        let images = self.keep_placed_srv.then(|| heap.images.borrow());
+        let images = self.keep_placed_srv.then(|| heap.images.borrow(heap.never_light()));
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let mut guest_state = heap.guest.borrow_mut();
         guest_state.sync_promoted_memory(dependencies.memory);
@@ -4516,7 +4523,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// ordinary invalidation. Leave both the descriptor and its side tables intact for the retry.
     fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> bool {
         use crate::descriptor::View;
-        let Some(old) = heap.shown(index) else { return false };
+        let Some(old) = self.shows_at(heap, index) else { return false };
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
         if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
@@ -5173,7 +5180,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
-            Self::stamp_pure(h, gap_at..gap_end);
+            self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
@@ -6139,7 +6146,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
-            images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
+            images: super::list::Images::new(0, self.dense_entries),
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::list::SpannedEntries::new(0, false)),
             unmapped: Default::default(),
@@ -6153,6 +6160,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
             pure: Default::default(),
+            light: Default::default(),
             #[cfg(target_os = "macos")]
             handed: Default::default(),
         });
@@ -8600,17 +8608,17 @@ fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
     host.register_texture(next, &texture);
     host.evict_texture(next);
     assert!(!host.mirror(at).unwrap());
-    assert_eq!(heap.shown(0), Some(old));
+    assert_eq!(heap.shows_at(0), Some(old));
     assert_eq!(host.take_wanted(), [next]);
 
     // An unordered view cannot keep a read-only view in the slot.
     view(0x50_0000, true);
     assert!(!host.mirror(at).unwrap());
-    assert_eq!(heap.shown(0), None);
+    assert_eq!(heap.shows_at(0), None);
     view(0x50_0000, false);
     host.register_texture(next, &texture);
     assert!(host.mirror(at).unwrap());
-    assert_eq!(heap.shown(0), Some(next));
+    assert_eq!(heap.shows_at(0), Some(next));
 }
 
 #[test]

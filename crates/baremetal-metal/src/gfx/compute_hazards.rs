@@ -330,10 +330,12 @@ impl<'a> HeapTexLookup<'a> {
         }
     }
 
+    /// For an entry with the words of a texture. One without an owner is light (`baremetal-gpu`'s `light_views.rs`): never
+    /// over a buffer.
     #[inline]
     fn is_non_buffer_texture(&self, index: usize) -> bool {
         match self {
-            Self::Dense(dense) => dense.get(index).is_some_and(|(_, alloc, _)| alloc.is_texture),
+            Self::Dense(dense) => dense.get(index).is_none_or(|(_, alloc, _)| alloc.is_texture),
             Self::Refs(refs) => {
                 use objc2_foundation::NSObjectProtocol;
                 refs.get(&index)
@@ -2625,6 +2627,6 @@ mod tests {
         assert!(!lookup.is_non_buffer_texture(3), "buffer-backed texture must stay conservative");
         assert!(lookup.is_non_buffer_texture(4), "replayed standalone texture descriptor must match");
         assert!(!lookup.is_non_buffer_texture(5), "replayed buffer-backed texture descriptor must match");
-        assert!(!lookup.is_non_buffer_texture(6), "empty slot must return false");
+        assert!(lookup.is_non_buffer_texture(6), "a texture with no owner is a light entry's");
     }
 }

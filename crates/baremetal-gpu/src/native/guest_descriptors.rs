@@ -888,7 +888,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             for &index in &indices {
                 self.clean_tables.invalidate(heap.start, index, index + 1);
-                Self::stamp_pure(heap, index..index + 1);
+                self.settle(heap, index..index + 1);
             }
             let readable = self.records_readable(heap);
             stale.clear();

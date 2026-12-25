@@ -222,14 +222,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn stamp_pure(heap: &NativeHeap<B>, slots: std::ops::Range<usize>) {
         let mut pure = heap.pure.borrow_mut();
         for word in slots.start / 64..slots.end.div_ceil(64).min(pure.len()) {
-            let mut bits = pure[word];
+            let mut bits = pure[word] & light_views::bits_in(&slots, word);
+            pure[word] &= !bits;
             while bits != 0 {
                 let index = word * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if slots.contains(&index) {
-                    pure[word] &= !(1 << (index % 64));
-                    heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
-                }
+                heap.mirrored.borrow_mut().insert(index, Self::direct_pool_stamp([0xff; 12], [0; 16], u64::MAX, u64::MAX, false));
             }
         }
     }
@@ -546,6 +544,9 @@ pub(super) mod tests {
             _: bool,
         ) -> bool {
             self.write_buffer(h, i, b, p, n);
+            // Its texture.
+            // SAFETY: as in `write_buffer`.
+            if i < h.slots.len() { unsafe { (h.slots.as_ptr() as *mut [u64; 3]).add(i).cast::<u64>().add(1).write(1) }; }
             true
         }
         fn write_texture(&self, h: &Self::Heap, i: usize, t: &usize, _: f32) {
@@ -908,7 +909,7 @@ pub(super) mod tests {
         host.materialize_typed_buffers(&roots, Some(&binding), None);
         assert_eq!(host.typed_views.get(), 1);
         host.translate_guests();
-        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 128]);
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 1, 128]);
     }
 
     #[test]

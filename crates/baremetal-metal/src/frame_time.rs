@@ -259,6 +259,11 @@ metrics! {
     // Buffer slots left to the GPU's translation.
     SlotStrided => ("slot_strided", Count),
     SlotRanges => ("slot_ranges", Count),
+    // Slots without a view that ended one, slots of cached views written with no stamp, and such ones stamped after all
+    // for code that asked.
+    SlotEmpty => ("slot_empty", Count),
+    SlotLight => ("slot_light", Count),
+    SlotSettled => ("slot_settled", Count),
     SlotLetGo => ("slot_let_go", Count),
     // Commands whose tables were looked at in their turn, as with the switch off.
     SlotLate => ("slot_late", Count),
@@ -271,6 +276,7 @@ metrics! {
     // over which that job may still write the old view.
     SlotBehind => ("slot_behind", Count),
     SlotOvertaken => ("slot_overtaken", Count),
+    SlotOldImage => ("slot_old_image", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -478,8 +484,9 @@ impl Metric {
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
-                    | Self::SlotRanges | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
-                    | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken
+                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo
+                    | Self::SlotLate | Self::SlotDiffers
+                    | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
             )
     }
 }

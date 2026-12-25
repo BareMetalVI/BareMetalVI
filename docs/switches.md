@@ -236,7 +236,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SKIP_DRAWS` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored |
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
-| `BAREMETAL_SLOT_RUNS` | enum | off | value | experimental | 1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15) |
+| `BAREMETAL_SLOT_RUNS` | enum | off | value | experimental | 1 reads a submission's descriptor slots once, 2 also stamps no cached view; verify compares (expires 2027-01-15) |
 | `BAREMETAL_SUBMIT_LOOKAHEAD` | enum | off | value | experimental | frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07) |
 | `BAREMETAL_SUBMIT_THREAD` | bool | on | unless 0 | kill switch | Runs submissions, queue signals and waits, and presents on a "baremetal submit" thread behind a bounded queue (macOS) |
 | `BAREMETAL_SPAN_PRUNE` | bool | on | unless 0 | kill switch | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
