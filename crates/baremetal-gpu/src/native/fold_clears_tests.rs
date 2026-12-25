@@ -654,6 +654,10 @@ fn a_light_entry_of_the_target_is_seen() {
     let paint = s.pipe(&red(), 0.0, 1, None, |_| {});
     let known = s.pipe(&named(), 0.0, 1, None, |_| {});
     const COPIED: usize = 7;
+    // An entry is light if the mirror cache knows its record: a list has read the same one before.
+    let mut before = NativeList::default();
+    s.draw(&mut before, &known, &[OUT], None, Some(A), FIRST);
+    super::run(&s.t.host, &[&before]);
     s.slots.copy_within(8 * A..8 * (A + 1), 8 * COPIED);
     let t = s.tex.clone();
     let got = s.check(0, |l| {

@@ -163,7 +163,10 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 impl<B: DescriptorBackend> NativeHost<B> {
     /// From here on this host reads slots in runs and makes light entries.
     #[cfg(test)]
-    pub(in crate::native) fn make_light(&mut self) { self.slots = slot_runs::SlotRuns::new(PrepMode::On, true); }
+    pub(in crate::native) fn make_light(&mut self) {
+        self.set_guest_mode_on_for_tests();
+        self.slots = slot_runs::SlotRuns::new(PrepMode::On, true);
+    }
 
     /// The light view of `record` for a slot that shaders read as a typed buffer or not. `None`: the mirror cache has none
     /// that is current, or it has more to an entry than a light one keeps.
