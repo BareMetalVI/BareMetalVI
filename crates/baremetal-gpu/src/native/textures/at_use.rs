@@ -12,7 +12,10 @@
 //! copy again only once the GPU is past the work. So a comparison inside the call sees the finished picture,
 //! whichever way the work names the texture (a table, a heap index), and costs the submit thread only the
 //! upload: a changed texture gets the mark the scanner gives, which the submission takes before its work.
-//! The first times a texture is written again are still found the old way.
+//! The first time a texture is written again is still found the old way.
+//!
+//! What was not written for a while and never often, each frame's first call looks at alone. So all of them can
+//! stay listed, thousands on a road, and the picture of a car that has just come near is not lost for them.
 //!
 //! `verify` leaves the copies as they are without the switch and logs those a submission's tables name that
 //! are not what memory holds, and those whose memory changed between their submission and the next frame.
@@ -30,16 +33,17 @@ use baremetal_metal::metal::Metal;
 
 use super::super::content_hash::Hash;
 use super::super::glue::{Lists, presents};
-use super::{Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, probe_hash, watch, watch_in};
+use super::{FastMap, Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, probe_hash, watch, watch_in};
 
 /// Guess: what a CPU draws every frame is linear and small. (All the title's linear textures are.)
 const SMALL: usize = 64 << 10;
-/// Guess: uploads from which on the CPU draws a texture over and over. Many small linear ones get a second
-/// upload and no more, when their contents arrive; those filled the list, and the occluders fell out of it.
-const OFTEN: u64 = 8;
-/// Bytes a call reads at most: 35 us from the cache. shortcut: what a full list loses is left to the
-/// scanner again, to be raised when `texture_at_use_out` counts on in a still view (512 KiB did after 3,800 frames).
-const MOST: usize = 1 << 20;
+/// Guess: uploads from which on every call looks at a texture, also while it rests: the occluders have hundreds.
+const OFTEN: u64 = 64;
+/// Guess: the frames after its last upload in which every call looks at a texture.
+const LATELY: u64 = 64;
+/// Bytes listed at most, which a frame reads once: 0.6 ms from the cache. shortcut: what a full list loses is left
+/// to the scanner again, to be raised when `texture_at_use_out` counts.
+const MOST: usize = 16 << 20;
 
 /// Whether the textures are compared and renewed, and whether old copies read are logged.
 fn mode() -> (bool, bool) {
@@ -61,20 +65,31 @@ fn small_linear<B: ResourceBackend>(t: &Tracked<B>) -> bool {
 /// The copy `t` was filled from memory.
 pub(super) fn uploaded<B: ResourceBackend>(key: usize, t: &Tracked<B>) {
     if mode() != (false, false) {
-        watch(|w| list(w, key, t));
+        watch(|w| list(w, presents(), key, t));
     }
 }
 
-/// Lists `t` if its memory was written often. A full list loses what was written least often, of equals the oldest.
-fn list<B: ResourceBackend>(w: &mut Watch, key: usize, t: &Tracked<B>) {
-    if t.uploads < OFTEN || !small_linear(t) {
+/// Lists `t` if its memory was written again since its first upload.
+fn list<B: ResourceBackend>(w: &mut Watch, now: u64, key: usize, t: &Tracked<B>) {
+    if t.uploads >= 2 && small_linear(t) {
+        w.rewritten.insert(key, (t.info.size, t.uploads, now));
+    }
+}
+
+/// A full list loses what was written longest ago.
+fn trim(listed: &mut FastMap<usize, (usize, u64, u64)>) {
+    let mut bytes: usize = listed.values().map(|r| r.0).sum();
+    if bytes <= MOST {
         return;
     }
-    w.rewritten.retain(|r| r.0 != key);
-    w.rewritten.push((key, t.info.size, t.uploads));
-    while w.rewritten.iter().map(|r| r.1).sum::<usize>() > MOST {
-        let least = (0..w.rewritten.len()).min_by_key(|&i| w.rewritten[i].2).unwrap();
-        w.rewritten.remove(least);
+    let mut oldest: Vec<_> = listed.iter().map(|(&key, r)| (r.2, key, r.0)).collect();
+    oldest.sort_unstable();
+    for (_, key, size) in oldest {
+        if bytes <= MOST {
+            break;
+        }
+        listed.remove(&key);
+        bytes -= size;
         count(Metric::TextureAtUseOut, 1);
     }
 }
@@ -84,21 +99,29 @@ pub(in crate::native) fn submitting() {
     thread_local!(static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
     let (renew, look) = mode();
     if renew || look {
-        let [compared, bytes, renewed] = BUF.with_borrow_mut(|buf| compare(&WATCH, renew, buf));
+        let [compared, bytes, renewed] = BUF.with_borrow_mut(|buf| compare(&WATCH, presents(), renew, buf));
         count(Metric::TextureAtUse, compared);
         count(Metric::TextureAtUseKib, bytes >> 10);
         count(Metric::TextureRenewed, renewed);
     }
 }
 
-/// Reads the listed textures and, to `renew` them, marks those that are not what was last read of them.
-/// How many were read, their bytes, and how many were marked.
+/// Reads the listed textures, in the first call of frame `now` all of them and then those written lately or often.
+/// To `renew` them, marks those that are not what was last read of them. How many were read, their bytes, and how
+/// many were marked.
 ///
 /// Unlike the scanner it does not ask whether a submission has read one meanwhile: that may have been before
 /// the title was done writing, and what is read here is what the work about to be submitted has to see.
-fn compare(watched: &Watched, renew: bool, buf: &mut Vec<u8>) -> [u64; 3] {
+fn compare(watched: &Watched, now: u64, renew: bool, buf: &mut Vec<u8>) -> [u64; 3] {
     let listed: Vec<_> = watch_in(watched, |w| {
-        w.rewritten.iter().filter_map(|&(key, ..)| {
+        let all = std::mem::replace(&mut w.looked, now) != now;
+        if all {
+            trim(&mut w.rewritten);
+        }
+        w.rewritten.iter().filter_map(|(&key, &(_, uploads, written))| {
+            if !all && uploads < OFTEN && written + LATELY < now {
+                return None;
+            }
             Some((key, *w.entries.get(&key)?, w.pools.get(&key).cloned(), w.partial.contains(&key), w.seen.get(&key).copied()))
         }).collect()
     });
@@ -137,7 +160,7 @@ impl Title<Metal> {
         let (pools, present, mut buf) = (self.host.memory(), presents(), Vec::new());
         let mut now = |t: &Tracked<Metal>| probe_hash(Some(&pools), t.info.memory as usize, t.info.size, None, true, t.partial, &mut buf);
         let name = |key: usize, t: &Tracked<Metal>| {
-            let (i, listed) = (&t.info, watch(|w| w.rewritten.iter().any(|r| r.0 == key)));
+            let (i, listed) = (&t.info, watch(|w| w.rewritten.contains_key(&key)));
             let levels = i.layout.mips.len();
             format!("{:#x} f{} {}x{}, levels {levels}, bytes {}, listed {listed}", i.memory as usize, i.format, i.width, i.height, i.size)
         };
@@ -209,13 +232,13 @@ mod tests {
             memory[i * WORDS + 128 * 50] = depth;
             content_hash::hash(&memory[i * WORDS..][..size / 4].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>())
         };
-        let listed = || watch(|w| w.rewritten.iter().map(|r| r.0).collect::<Vec<_>>());
+        let listed = |key| watch(|w| w.rewritten.contains_key(&key));
 
         f.title.sync_dirty();
-        for n in 0..3 * OFTEN as usize {
+        for n in 0..9 {
             let i = n % 3;
-            watch(|w| list(w, keys[i], &f.title.textures[&keys[i]]));
-            assert_eq!(listed().contains(&keys[i]), n / 3 + 1 >= OFTEN as usize, "once it is written often");
+            watch(|w| list(w, 0, keys[i], &f.title.textures[&keys[i]]));
+            assert_eq!(listed(keys[i]), n >= 3, "from the first time it was written again");
             let drawn = draw(i, n as u32);
             watch(|w| w.dirty.insert(keys[i]));
             f.title.sync_dirty();
@@ -240,21 +263,37 @@ mod tests {
         for i in 0..3 {
             let drawn = draw(i, 200);
             watch(|w| w.entries.insert(keys[i], entries[i]));
-            assert_eq!(compare(&WATCH, false, &mut buf), [i as u64 + 1, (i as u64 + 1) * size as u64, 0], "to look only");
-            compare(&WATCH, true, &mut buf);
+            assert_eq!(compare(&WATCH, 1, false, &mut buf), [i as u64 + 1, (i as u64 + 1) * size as u64, 0], "to look only");
+            compare(&WATCH, 1, true, &mut buf);
             f.title.sync_dirty();
             assert_eq!(f.title.textures[&keys[i]].last, Some(drawn), "frame {i} reads its own");
         }
 
-        // A full list loses what was written least often, and a released texture is gone from it.
-        watch(|w| w.rewritten.insert(0, (1, MOST - 3 * size, u64::MAX)));
-        watch(|w| list(w, keys[1], &f.title.textures[&keys[1]]));
-        assert_eq!(listed(), [1, keys[0], keys[2], keys[1]]);
-        watch(|w| w.rewritten[0].1 += 1);
-        watch(|w| list(w, keys[1], &f.title.textures[&keys[1]]));
-        assert_eq!(listed(), [1, keys[2], keys[1]]);
-        watch(|w| w.released(keys[2]));
-        assert_eq!(listed(), [1, keys[1]]);
+        // At rest a frame's first call looks at them, and every call at one written again.
+        let rest = LATELY + 1;
+        let mut looks = |now| [(); 2].map(|()| compare(&WATCH, now, false, &mut buf)[0]);
+        assert_eq!([looks(rest - 1), looks(rest)], [[3, 3], [3, 0]]);
+        watch(|w| list(w, rest, keys[0], &f.title.textures[&keys[0]]));
+        assert_eq!(looks(rest + 1), [3, 1]);
+
+        // On a road the list is full of what was written far more often. The second write of what has just come near is seen
+        // all the same, and what was written longest ago makes room.
+        let other = |n: usize| usize::MAX - n;
+        watch(|w| {
+            w.rewritten.clear();
+            w.rewritten.extend((0..MOST / SMALL).map(|n| (other(n), (SMALL, u64::MAX, n as u64))));
+        });
+        let now = (MOST / SMALL) as u64;
+        f.title.textures.get_mut(&keys[1]).unwrap().uploads = 2;
+        watch(|w| list(w, now, keys[1], &f.title.textures[&keys[1]]));
+        let drawn = draw(1, 300);
+        assert_eq!(compare(&WATCH, now + 1, true, &mut buf), [1, size as u64, 1]);
+        f.title.sync_dirty();
+        assert_eq!(f.title.textures[&keys[1]].last, Some(drawn));
+        assert_eq!([other(0), other(1), keys[1]].map(listed), [false, true, true]);
+
+        watch(|w| w.released(keys[1]));
+        assert!(!listed(keys[1]));
         watch(|w| w.rewritten.clear());
     }
 }

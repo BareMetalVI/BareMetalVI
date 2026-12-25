@@ -1492,9 +1492,12 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: FastMap<usize, u64>,
-    /// Small linear textures whose memory is written often, their bytes and uploads (`at_use.rs`).
+    /// Small linear textures whose memory was written again: their bytes, uploads and the frame of the last one; and the
+    /// last frame that looked at all of them (`at_use.rs`).
     #[cfg(target_os = "macos")]
-    rewritten: Vec<(usize, usize, u64)>,
+    rewritten: FastMap<usize, (usize, u64, u64)>,
+    #[cfg(target_os = "macos")]
+    looked: u64,
 }
 
 impl Watch {
@@ -1511,7 +1514,7 @@ impl Watch {
         self.partial.remove(&key);
         self.epoch.remove(&key);
         #[cfg(target_os = "macos")]
-        self.rewritten.retain(|r| r.0 != key);
+        self.rewritten.remove(&key);
     }
 }
 
