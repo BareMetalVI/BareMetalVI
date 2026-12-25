@@ -1077,6 +1077,33 @@ pub(super) mod tests {
         crate::descriptor::drain_direct_guest_handles(|_| {});
     }
 
+    /// `remirror_shown` takes the stamp of an image but not its note, so that a buffer the title has there by now is written
+    /// as over nothing: the release of the texture must leave it alone.
+    #[test]
+    fn a_released_texture_does_not_clear_a_buffer_in_its_old_slot() {
+        const KEY: usize = 0x51_0740_0000;
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+        host.register_texture(KEY, &Rc::new(KEY));
+        for index in 0..3 {
+            let handle = heap.start + index * 32;
+            crate::descriptor::record(handle, crate::descriptor::View::Shader(KEY, None));
+            assert_eq!(host.mirror(handle), Ok(true));
+        }
+        // One that the CPU writes and one that the GPU translates.
+        write_guest_slot(&mut records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        write_guest_slot(&mut records[1], u32::MAX, 1, struct_vsharp(0x7000_1000, 8, 8));
+        host.register_texture(KEY, &Rc::new(KEY + 1));
+        host.remirror_shown(KEY);
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&Binding { table_entries: vec![(0, 3)], ..Binding::default() }));
+        host.release_resource(KEY);
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 256]);
+        assert!(heap.guest.borrow().claims(1) && heap.heap.slots[1] != [0; 3]);
+        assert_eq!(heap.heap.slots[2], [0; 3]);
+        assert_eq!(*heap.heap.released.borrow(), [0, 1], "neither keeps the texture");
+        crate::descriptor::forget(KEY);
+    }
+
     #[test]
     fn direct_vsharp_mirror_expected_batch_writes_coherently_with_zero_guest_jobs() {
         let mut records = [[0u32; 8]; 16];

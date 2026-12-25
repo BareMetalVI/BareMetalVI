@@ -3194,6 +3194,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         for heap in self.heaps.borrow().iter() {
             for index in heap.take_entries(key, self.settle_shown(heap, key)) {
+                // The note of a view can outlive it ([`Self::remirror_shown`]): a buffer the title has there by now stays, and
+                // only the entry's hold on the texture goes. A texel buffer has replaced that by its own.
+                let texels = heap.guest.borrow().promoted(index);
+                let buffer = heap.guest.borrow().claims(index) || heap.mirrored.borrow().get(&index).is_some_and(|s| s.direct_pool.is_some());
+                if buffer { self.backend.release_entries(&heap.heap, &[index]); }
+                if buffer || texels { continue; }
                 if remirror {
                     heap.mirrored.borrow_mut().remove(&index);
                     heap.pending_mirror.borrow_mut().remove(&index);
