@@ -208,7 +208,7 @@ metrics! {
     SubmitEnqueue => ("submit_enqueue", Ms),
     // Of it, on the title thread that presents: the others' waits overlap.
     SubmitEnqueuePresenter => ("submit_enqueue_presenter", Ms),
-    // List resets that took no place in the submit queue (`BAREMETAL_SUBMIT_LEAD`).
+    // List resets that went on without waiting (`BAREMETAL_SUBMIT_LEAD`).
     SubmitLeadResets => ("submit_lead_resets", Count),
     DrainDeferred => ("drain_deferred", Ms),
     DrainRetired => ("drain_retired", Ms),

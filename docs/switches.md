@@ -245,7 +245,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SLOT_RUNS` | enum | off | value | experimental | 1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15) |
 | `BAREMETAL_SLOT_VIEWS` | bool | off | only 1 | experimental | With SLOT_RUNS, cached views, empty slots and small strides are written without a stamp each too (expires 2027-01-15) (needs `BAREMETAL_SLOT_RUNS`) |
 | `BAREMETAL_SMALL_CUTS` | enum | 0 | value | experimental | 1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15) |
-| `BAREMETAL_SUBMIT_LEAD` | int | 0 | value | experimental | Jobs with work the title may queue before waiting; list resets wait too, taking no place. 0: 48 of any (exp. 2027-01-25) |
+| `BAREMETAL_SUBMIT_LEAD` | int | 0 | value | experimental | Jobs with work the title may queue before waiting; list resets go on without waiting. 0: 48 of any (exp. 2027-01-25) |
 | `BAREMETAL_SUBMIT_LOOKAHEAD` | enum | off | value | experimental | frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07) |
 | `BAREMETAL_SUBMIT_THREAD` | bool | on | unless 0 | kill switch | Runs submissions, queue signals and waits, and presents on a "baremetal submit" thread behind a bounded queue (macOS) |
 | `BAREMETAL_SPAN_PRUNE` | bool | on | unless 0 | kill switch | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |

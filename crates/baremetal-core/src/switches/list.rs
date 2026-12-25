@@ -416,7 +416,7 @@ super::switches! {
     SMALL_CUTS: Enum = "0", Gpu, Experimental, Value,
         "1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15)";
     SUBMIT_LEAD: Int = "0", Gpu, Experimental, Value,
-        "Jobs with work the title may queue before waiting; list resets wait too, taking no place. 0: 48 of any (exp. 2027-01-25)";
+        "Jobs with work the title may queue before waiting; list resets go on without waiting. 0: 48 of any (exp. 2027-01-25)";
     SUBMIT_LOOKAHEAD: Enum = "off", Gpu, Experimental, Value,
         "frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,

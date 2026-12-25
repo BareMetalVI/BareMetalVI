@@ -1677,9 +1677,11 @@ fn lookahead_frame() -> bool {
 /// `BAREMETAL_SUBMIT_LEAD` at launch: how many jobs with work may be pending before the title waits.
 ///
 /// Four of five jobs only say that a list was reset ([`Job::ForgetList`]) and take no time. Among
-/// [`SUBMIT_QUEUE`] places they leave few for work, and the thread runs dry when the title is slow
-/// to start its next frame. With a lead a reset still waits, so that the title gets no further
-/// ahead (its input would be older), but takes no place.
+/// [`SUBMIT_QUEUE`] places they leave few for work, and a recording thread that waits with one starts
+/// its next list so late that the submit thread runs dry. With a lead they neither wait nor take a
+/// place. They stay bounded: [`forget_list`] sends one only for a list that a submission took, so a
+/// list has at most one more pending than pending submissions, and keeps at most one recording more
+/// than those hold.
 pub(super) fn submit_lead() -> usize {
     static LEAD: OnceLock<usize> = OnceLock::new();
     *LEAD.get_or_init(|| baremetal_core::switches::SUBMIT_LEAD.value().trim().parse().unwrap_or(0))
@@ -1711,12 +1713,6 @@ impl Pending {
     /// Waits for room, then counts one more.
     fn queue(&self, limit: impl Fn() -> usize) {
         *self.room(limit) += 1;
-    }
-
-    /// Waits for room and leaves it to the next one waiting.
-    fn pass(&self, limit: impl Fn() -> usize) {
-        drop(self.room(limit));
-        self.1.notify_one();
     }
 
     fn done(&self) {
@@ -1753,31 +1749,36 @@ fn a_present_or_job_waits_until_fewer_than_its_limit_are_pending() {
     assert_eq!(*PENDING.0.lock().unwrap(), 4);
 }
 
+/// Waits for room among the jobs with work and takes a place for `job`; a list reset does neither
+/// ([`submit_lead`]).
+fn take_place(work: &Pending, job: &Job, limit: impl Fn() -> usize) {
+    if matches!(job, Job::ForgetList(_)) {
+        frame_time::count(Metric::SubmitLeadResets, u64::from(lead_on()));
+    } else {
+        work.queue(limit);
+    }
+}
+
 #[cfg(test)]
 #[test]
-fn a_reset_waits_for_the_work_ahead_but_takes_no_place() {
+fn with_the_lead_full_a_reset_goes_on_and_work_waits() {
     static WORK: Pending = Pending(Mutex::new(0), std::sync::Condvar::new());
-    let lead = || 2;
-    (0..2).for_each(|_| WORK.queue(lead));
+    take_place(&WORK, &Job::QueueReleased(0), || 1);
     let (tx, went) = std::sync::mpsc::channel();
-    for reset in [true, true, false] {
+    for reset in [false, true] {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            if reset { WORK.pass(lead) } else { WORK.queue(lead) }
+            let job = if reset { Job::ForgetList(1) } else { Job::QueueReleased(0) };
+            take_place(&WORK, &job, || 1);
             tx.send(reset).unwrap();
         });
-        // Asleep in this order, so that a reset is woken first.
-        assert!(went.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "two are ahead");
     }
-    let next = || went.recv_timeout(std::time::Duration::from_secs(10)).expect("woken");
+    let next = |ms| went.recv_timeout(std::time::Duration::from_millis(ms));
+    assert_eq!(next(10_000), Ok(true));
+    assert!(next(50).is_err(), "the one place is taken");
     WORK.done();
-    // The one place goes to the job with work, whoever was woken.
-    while next() {}
-    assert_eq!(*WORK.0.lock().unwrap(), 2);
-    WORK.done();
-    drop(tx);
-    went.iter().for_each(|reset| assert!(reset));
-    assert_eq!(*WORK.0.lock().unwrap(), 1);
+    assert_eq!(next(10_000), Ok(false));
+    assert_eq!(*WORK.0.lock().unwrap(), 1, "only the work counts");
 }
 
 thread_local! {
@@ -1820,13 +1821,7 @@ fn enqueue(w: &Fifo<Queued>, job: Job) {
         PENDING_PRESENT.queue(|| if lookahead_frame() { 1 } else { usize::MAX });
     }
     if submit_lead() != 0 {
-        let limit = || if lead_on() { submit_lead() } else { usize::MAX };
-        if matches!(job, Job::ForgetList(_)) {
-            PENDING_WORK.pass(limit);
-            frame_time::count(Metric::SubmitLeadResets, u64::from(lead_on()));
-        } else {
-            PENDING_WORK.queue(limit);
-        }
+        take_place(&PENDING_WORK, &job, || if lead_on() { submit_lead() } else { usize::MAX });
     }
     let pushed = w.push(Queued(job));
     drop((presenter, timer));
