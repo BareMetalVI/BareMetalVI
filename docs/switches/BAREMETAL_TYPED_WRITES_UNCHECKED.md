@@ -17,3 +17,4 @@ Only the compiled code changes, not what the host binds. The pipelines are made 
 ## Check
 
 `typed_unchecked` on the `frame time:` line counts the pipelines made without checks because of this switch.
+`BAREMETAL_SHADER_OPT_B=2147483648` compares compute programs with and without it inside one run.
