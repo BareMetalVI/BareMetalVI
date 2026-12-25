@@ -131,7 +131,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_BAKE_SOURCES` | bool | on | number | kill switch | Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off |
 | `BAREMETAL_BAKE_RESCAN_AGE` | string | off | value | experimental | N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses |
 | `BAREMETAL_BAKE_HELD_ONCE` | string | 1 | value | experimental | 1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses |
-| `BAREMETAL_BAKE_HELD_FIRST` | enum | off | value | experimental | 1: held lists keep what their own submission's scan found. verify scans them too (#167, expires 2027-01-08) (needs `BAREMETAL_BAKE_HELD_ONCE`) |
+| [`BAREMETAL_BAKE_HELD_FIRST`](#baremetal_bake_held_first) | enum | off | value | experimental | 1: held lists keep their own submission's scan; verify scans both. Not for use yet, see note (#167, expires 2027-01-08) (needs `BAREMETAL_BAKE_HELD_ONCE`) |
 | `BAREMETAL_BAKE_HELD_WIDE_HASH` | enum | off | value | experimental | 1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge) (needs `BAREMETAL_BAKE_HELD_ONCE`) |
 | `BAREMETAL_BAKE_SCAN_FAST` | enum | 1 | value | experimental | 1 speeds up bindless bake scans and per-frame name checks. verify compares legacy (#1, expires 2026-12-17) |
 | `BAREMETAL_ENCODE_DEDUP` | bool | on | unless 0 | experimental | Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds |
@@ -831,6 +831,24 @@ See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
 ## Origin
 
 The native ambient port extends the dispatch hooks from #246. See #54.
+
+### BAREMETAL_BAKE_HELD_FIRST
+
+Held lists keep what the scan of their own submission found, instead of being scanned again (#167).
+
+## Do not use it yet
+
+On 25 December 2026 `verify` reported missing textures in 2 of 2,906 frames of a run with hardware rays: in those two the
+second scan found buffers and textures that the first had not. The check may be at fault, not the lists: its scan keeps
+decoded views from earlier frames and knows them again by the first half of an entry, which the first scan does not do.
+Before the switch is used, give the check a scan object of its own, without old views, and have a run with `verify` that
+reports nothing.
+
+## Values
+
+- `0` (default): off.
+- `1`: on.
+- `verify`: also scans held lists again, and counts and reports what the first scan had missed.
 
 ### BAREMETAL_NATIVE_F16
 

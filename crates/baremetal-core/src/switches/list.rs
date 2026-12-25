@@ -188,7 +188,7 @@ super::switches! {
     BAKE_HELD_ONCE: String = "1", Gpu, Experimental, Value,
         "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
     BAKE_HELD_FIRST: Enum = "off", Gpu, Experimental, Value,
-        "1: held lists keep what their own submission's scan found. verify scans them too (#167, expires 2027-01-08)", requires BAKE_HELD_ONCE;
+        "1: held lists keep their own submission's scan; verify scans both. Not for use yet, see note (#167, expires 2027-01-08)", requires BAKE_HELD_ONCE;
     BAKE_HELD_WIDE_HASH: Enum = "off", Gpu, Experimental, Value,
         "1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge)", requires BAKE_HELD_ONCE;
     BAKE_SCAN_FAST: Enum = "1", Gpu, Experimental, Value,
