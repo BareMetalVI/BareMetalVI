@@ -332,7 +332,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_UAV_CLEAR_REGIONS` | bool | on | unless 0 | kill switch | 0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge) |
 | `BAREMETAL_UAV_DECLARED_ONLY` | bool | off | number | experimental | A dispatch marks GPU-written only the table entries its shader declares, not at least 16 |
 | `BAREMETAL_UNORDERED_NOW_KB` | int | 1024 | value | experimental | KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16) |
-| [`BAREMETAL_VALUE_EVENTS`](#baremetal_value_events) | enum | 0 | value | experimental | 1: an event per queue for the memory values it writes; 2: also no limit on waits (#23, expires 14 days after merge) |
+| [`BAREMETAL_VALUE_EVENTS`](#baremetal_value_events) | enum | 0 | value | experimental | 1: an event a queue for memory values; 2: also no limit on waits; verify: 2, checked (#23, expires 14 days after merge) |
 | [`BAREMETAL_VIEWS_RECLAIM`](#baremetal_views_reclaim) | bool | off | set, not 0 | experimental | Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge) |
 | `BAREMETAL_VOLUME_UAV_RANGE` | bool | off | only 1 | experimental | 1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge) |
 | `BAREMETAL_WRITTEN_BEFORE_SYNC` | bool | off | number | experimental | Textures earlier dispatches wrote stop taking title memory before the next sync, not after it |
@@ -484,7 +484,7 @@ default one.
 scan reads is kept from the start, also while a phase has it off. So must
 `BAREMETAL_FAST_ORDER`: its plain events are made with the queues, and signalled also
 while a phase waits on the shared ones. `BAREMETAL_VALUE_EVENTS` must be set at launch to the
-value to try: in a schedule `1` is that value. The last three must also be set at launch, to
+value to try: in a schedule `1` is that value and `0` the one below it. The last three must also be set at launch, to
 their scale: in a schedule `1` is that scale and `0` the title's own. People and
 vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
@@ -1115,6 +1115,8 @@ What the frame's command buffers wait for on the GPU before they start:
 - `value_waits_ahead`: waits for a value put on the GPU more than 8 command buffers ahead of its
   writer (`BAREMETAL_VALUE_EVENTS=2`). `value_ahead_saved`: how much sooner that was than with the
   limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
+- `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
+  `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
 
 ## Baseline counters (#2)
 
@@ -1284,8 +1286,9 @@ How a list that waits for a memory value another queue's list writes goes to the
 
 - `1`: each queue that writes values has an event of its own.
 - `2`: also without the limit on how far ahead of its writer a wait goes to the GPU.
+- `verify`: `2`, and counts what the host read too early (below).
 
-`BAREMETAL_AB_SCHEDULE='VALUE_EVENTS=1;15s'` changes between the value given at launch and `0` inside a run.
+`BAREMETAL_AB_SCHEDULE='VALUE_EVENTS=1;15s'` changes inside a run between the value given at launch and the one below it: `2` against `1`, or `1` against `0`.
 
 ## What it does
 
@@ -1302,6 +1305,16 @@ A wait goes to the GPU when its writer is at most 8 command buffers ahead on its
 A command buffer waits only for something committed before it: the command buffer before it on its queue, a number whose writer's command buffer is already committed, or a title fence value whose signal is. So no two can wait for each other. A value no committed list writes (one that never comes, a smaller one, one whose writer is held itself, two queues that wait for each other) is not waited for on the GPU: the queue stays held on the CPU, with every value of the switch. A command buffer that fails raises its events from the CPU, after its value writes.
 
 Limits: the host must number the queue's command buffers itself (it does wherever Metal has residency sets); otherwise a wait goes to the GPU with at most 2 of the writer's command buffers in flight, as before. What the host reads from title memory when a list is let go (descriptor records, tables) is read before the awaited work has run, as for every wait that goes to the GPU.
+
+## `verify`
+
+A command buffer that goes to the GPU behind a value was encoded before the work it waits for has run, and so were those behind it on its queue. The view slots they use are read right after that, and again once the values are there: every slot their tables declare, and for one command buffer in four those that the words in its constants name. `value_late_pieces` and `value_late_slots` say how much was compared.
+
+- `value_late_differs`: slots a table declares that hold something else by then. The list went with the old view: a fault, unless its shader does not use the slot.
+- `value_late_named`: slots that only the later words name, or named ones whose view has changed. Most words are no index, so these alone say little. `value_late_missed`: those of them with a texture that the slot's entry did not show even then. A list that uses such a name read nothing there.
+- `value_late_unjudged`: command buffers whose values came before the first look, or with a difference found only once they had run, when the title may use their slots for something else.
+
+The first 16 differences are logged with both contents, and as many found only after the command buffer had run (`running=false`); for a name, `word` says which buffer it came from and how far into it. Not seen: a write between the encoding and the first look, at the end of the same pump, and what the awaited work writes into the title's copy of a texture.
 
 ## Counters
 

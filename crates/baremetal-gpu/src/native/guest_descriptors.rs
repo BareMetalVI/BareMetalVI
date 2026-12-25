@@ -581,7 +581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[inline]
-    pub(super) fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
+    pub(in crate::native) fn read_guest_slot(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> Option<Slot> {
         let ptr = (heap.start + index as u64 * 32) as *const u8;
         if readable {
             // Pair Acquire fence between header+check (bytes 0..16) and V# payload (bytes 16..32)

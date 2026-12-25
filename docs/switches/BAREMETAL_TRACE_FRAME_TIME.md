@@ -75,6 +75,8 @@ What the frame's command buffers wait for on the GPU before they start:
 - `value_waits_ahead`: waits for a value put on the GPU more than 8 command buffers ahead of its
   writer (`BAREMETAL_VALUE_EVENTS=2`). `value_ahead_saved`: how much sooner that was than with the
   limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
+- `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
+  `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
 
 ## Baseline counters (#2)
 
