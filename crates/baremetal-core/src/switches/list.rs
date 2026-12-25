@@ -568,6 +568,8 @@ super::switches! {
         "Logs each distinct pipeline state stream subobject sequence, with the first full stream";
     TRACE_TARGETS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs per present the textures drawn, cleared and presented, dropped work, and first draws' root data";
+    TRACE_TEXTURE_LIFE: List = "unset", Gpu, Diagnostic, Value,
+        "Comma list of <w>x<h>[x<DXGI format>]: logs what fills the title's textures of these sizes, and when";
     TRACE_TEXTURE_SYNC: Bool = "off", Gpu, Diagnostic, Set,
         "Logs texture sync cost (probes, uploads, hot textures) once a second, and address takeovers";
     TRACE_TITLE_LOCK: Bool = "off", Gpu, Diagnostic, Set,
