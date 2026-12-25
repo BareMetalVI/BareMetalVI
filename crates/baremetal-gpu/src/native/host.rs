@@ -7686,6 +7686,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
+                    #[cfg(target_os = "macos")]
+                    self.count_structure_readers(c);
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     let prep_idx = arena.prep.preps.len();

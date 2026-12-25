@@ -34,10 +34,11 @@ pub(super) enum Switch {
     ValueEvents,
     SlotViews,
     ShaderOptB,
+    BvhSkip,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 22] = [
+    const ALL: [(Self, switches::Switch); 23] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -60,6 +61,7 @@ impl Switch {
         (Self::ValueEvents, switches::VALUE_EVENTS),
         (Self::SlotViews, switches::SLOT_VIEWS),
         (Self::ShaderOptB, switches::SHADER_OPT_B),
+        (Self::BvhSkip, switches::BVH_SKIP),
     ];
 
     /// The switch whose full name is `name`.
@@ -161,6 +163,8 @@ impl Schedule {
                 Switch::ValueEvents => super::title::value_events_at_launch() != 0,
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
+                // Its programs are looked at from the start.
+                Switch::BvhSkip => super::bvh_skip::at_launch(),
                 _ => true,
             };
             if !ready {

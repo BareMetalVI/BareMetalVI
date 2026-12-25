@@ -417,6 +417,12 @@ metrics! {
     HitSkip => ("hit_skip", Count),
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
+    // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
+    // dispatched; `verify`: draws and dispatches given such a structure, the builder's own and others.
+    BvhSkip => ("bvh_skip", Count),
+    BvhSkipWalks => ("bvh_skip_walks", Count),
+    BvhSkipOwn => ("bvh_skip_own", Count),
+    BvhSkipReaders => ("bvh_skip_readers", Count),
     BarrierCalls => ("barrier_calls", Count),
     BarrierCallsKept => ("barrier_calls_kept", Count),
     BarrierTransitionCalls => ("barrier_transition_calls", Count),
@@ -573,6 +579,7 @@ impl Metric {
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
+                    | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped

@@ -29,25 +29,25 @@ pub fn on() -> bool {
 /// most.
 const MOST_GEOMETRIES: u32 = 5000;
 const MOST_INSTANCES: u32 = 1 << 20;
-const MOST_DESCRIPTIONS: u32 = 4096;
+pub(super) const MOST_DESCRIPTIONS: u32 = 4096;
 
 const BUILD_DESC: u64 = 80;
 const REHYDRATE_DESC: u64 = 48;
 
 /// `N` bytes of title memory as dwords; `None` if they cannot be read.
-fn read<const N: usize>(at: u64) -> Option<[u32; N]> {
+pub(super) fn read<const N: usize>(at: u64) -> Option<[u32; N]> {
     let mut words = [[0u32; 1]; N];
     (at != 0 && read_into(at, &mut words)).then(|| words.map(|[w]| w))
 }
 
-fn read_into<const N: usize>(at: u64, out: &mut [[u32; N]]) -> bool {
+pub(super) fn read_into<const N: usize>(at: u64, out: &mut [[u32; N]]) -> bool {
     // SAFETY: the bytes of plain dwords, any value of which is valid.
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), size_of_val(out)) };
     super::safe_read(at as *const u8, bytes)
 }
 
-fn quad(words: &[u32], at: usize) -> u64 {
+pub(super) fn quad(words: &[u32], at: usize) -> u64 {
     u64::from(words[at]) | u64::from(words[at + 1]) << 32
 }
 

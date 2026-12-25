@@ -216,6 +216,8 @@ super::switches! {
         requires BVH_BUILDER;
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
+    BVH_SKIP: Enum = "0", Gpu, Experimental, Value,
+        "1 leaves out the title's ray structure builds of every frame (rays are queries); verify counts readers (exp. 2027-01-25)", requires RAY_QUERIES;
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,
