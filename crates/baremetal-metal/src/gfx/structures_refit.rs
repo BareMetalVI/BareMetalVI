@@ -2,9 +2,10 @@
 //!
 //! A refit keeps the tree of the last full build. Its hits are a full build's only over the same
 //! triangles, and a corner that build saw as NaN stays out of the tree. So the decode kernels, which
-//! read every index and position anyway, report a sum of the indices and the corners they made NaN
-//! ([`Report`]). A report lands frames after its build: what it says stops the next refit, not those
-//! already queued. Nothing of this reads the title's buffers on the CPU.
+//! read every index and position anyway, report a sum of the indices and the corners that were not
+//! good ([`Report`]). A report lands frames after its build: what it says stops the next refit, not
+//! those already queued, which is why a refit's own passes write no NaN and another index buffer is
+//! told by its address. Nothing of this reads the title's buffers on the CPU.
 //!
 //! The rule that an update is of the structure where it stands, and [`Tree::due`], follow WinMac
 //! (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/rt.rs and metal/rt.rs.
@@ -23,8 +24,9 @@ pub(super) static OFF: AtomicBool = AtomicBool::new(false);
 
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
-/// Refits in a row at most; levels take their full build in different frames.
-const MOST: u32 = 160;
+/// Refits in a row at most, so a full build every eighth update; levels take theirs in different
+/// frames.
+const MOST: u32 = 7;
 
 #[cfg(test)]
 thread_local! {
@@ -62,12 +64,12 @@ pub(super) enum Why {
     Off,
     /// Nothing whole stands there that is this level's alone and was built to be refitted.
     New,
-    /// Another count, format or flag.
+    /// Another count, format, flag or index buffer.
     Shape,
     /// Vertices Metal reads as they are: nothing reports on them.
     Format,
     Indices,
-    /// The last full build reported on lost a corner.
+    /// The last full build reported on, or a refit since, had a corner that was not good.
     Dropped,
     /// The command buffer of a build or refit it stands on failed, or never ran.
     Lost,
@@ -121,7 +123,7 @@ impl std::fmt::Display for Counts {
 }
 
 /// What a call's decode passes say, once the GPU has run them: for each the sum of its indices and
-/// the corners it made NaN. Empty if they never ran.
+/// the corners that were not good. Empty if they never ran.
 pub(super) type Report = Arc<OnceLock<Box<[[u32; 2]]>>>;
 
 /// Report buffers no command buffer writes.
@@ -175,13 +177,14 @@ struct Waited {
 pub(super) struct Tree {
     /// Its last full build was made to be refitted.
     allowed: bool,
-    shape: Vec<[u32; 5]>,
+    shape: Vec<[u64; 6]>,
     reported: bool,
     waiting: Vec<Waited>,
     /// Full builds so far, and refits since.
     fulls: u32,
     refits: u32,
-    /// The index sum of the last full build, and whether the last one reported on kept every corner.
+    /// The index sum of the last full build, and whether every corner was good in the last one
+    /// reported on and the refits since.
     indices: Option<u32>,
     kept_all: Option<bool>,
     other_indices: bool,
@@ -189,16 +192,17 @@ pub(super) struct Tree {
 }
 
 /// What of `g` a refit cannot change, as Metal is told it.
-fn shape(g: &Geometry) -> [u32; 5] {
+fn shape(g: &Geometry) -> [u64; 6] {
     let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
     let left_out = g.transform.as_ref().is_some_and(unfit);
     let flags = [g.opaque, g.swap, g.transform.is_some()];
     [
-        flags.iter().fold(0, |all, &f| all << 1 | u32::from(f)),
-        g.index_format,
-        g.vertex_format,
-        if left_out { 0 } else { g.triangles() },
-        g.vertices,
+        flags.iter().fold(0, |all, &f| all << 1 | u64::from(f)),
+        g.index_format.into(),
+        g.vertex_format.into(),
+        if left_out { 0 } else { g.triangles().into() },
+        g.vertices.into(),
+        if g.index_format == 0 { 0 } else { g.ib },
     ]
 }
 
@@ -220,8 +224,8 @@ impl Tree {
             let kept = words.iter().all(|[_, dropped]| *dropped == 0);
             counts.landed += 1;
             counts.dropped += u64::from(!kept);
-            if w.full {
-                counts.dropped_first += u64::from(!kept && w.of == 1);
+            counts.dropped_first += u64::from(w.full && !kept && w.of == 1);
+            if w.full || (!kept && w.of == self.fulls) {
                 self.kept_all = Some(kept);
             }
             if w.of == self.fulls {
@@ -231,7 +235,7 @@ impl Tree {
     }
 
     fn due(&self, dest: u64) -> bool {
-        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % MOST;
+        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % (MOST + 1);
         // The first round is the shorter by the phase, each later one whole.
         self.refits
             >= if self.fulls == FIRST {

@@ -730,13 +730,18 @@ fn what_merging_calls_saves() {
     }
 }
 
+/// The 8 * 8 * 2 triangles of [`sheet`].
+fn sheet_indices() -> Vec<[u32; 6]> {
+    (0..64)
+        .map(|i| i + i / 8)
+        .map(|v| [v, v + 1, v + 9, v + 1, v + 10, v + 9])
+        .collect()
+}
+
 /// A sheet of 8 * 8 * 2 triangles in 32-bit indices at 0, and its corners at 0x1000 as they stand
 /// at `time`.
 fn sheet(b: &Bench, time: f32) -> Geometry {
-    let ib: Vec<[u32; 6]> = (0..64)
-        .map(|i| i + i / 8)
-        .map(|v| [v, v + 1, v + 9, v + 1, v + 10, v + 9])
-        .collect();
+    let ib = sheet_indices();
     let corners: Vec<[f32; 3]> = (0..81)
         .map(|i| [(i % 9) as f32, (i / 9) as f32])
         .map(|[x, y]| [x + time * 0.1 * y, y, (x + time).sin() * 2.0 + y * 0.3])
@@ -800,6 +805,39 @@ fn assert_same(a: &[Hit], b: &[Hit], what: &str) {
     }
 }
 
+/// The rules alone, without a GPU: each report has landed by the next update.
+#[test]
+fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
+    refit::OFF.store(false, Relaxed);
+    let (mut counts, mut tree) = (refit::Counts::default(), None);
+    // Whether an update is a refit: of indices at `ib` that add up to `sum`, a corner bad or not.
+    let mut refits = |ib: u64, sum: u32, bad: u32| {
+        let g = vec![geometry([42, 6], 3, 3, ib, 0, 12, 12)];
+        let level = Level::Bottom(g.clone());
+        let (dest, source, flags) = (BOTTOM, Some(BOTTOM), UPDATE);
+        let job = Job { dest, flags, source, level };
+        let (mut t, refit) = refit::next(&job, &g, tree.take(), &mut counts);
+        let report = refit::Report::default();
+        t.wait_for(&report, 0..2, refit);
+        report.set(Box::new([[sum, 0], [0, bad]])).unwrap();
+        tree = Some(t);
+        refit
+    };
+    let went: Vec<bool> = (0..100).map(|_| refits(0, 7, 0)).collect();
+    assert_eq!(went[..4], [false; 4]);
+    let full = |w: &[bool]| w.iter().filter(|r| !**r).count();
+    // The first round is shorter, by the address.
+    assert!((4..11).any(|i| went[i..].chunks_exact(8).all(|w| full(w) == 1 && !w[0])), "{went:?}");
+    while refits(0, 7, 0) {}
+    assert_eq!([refits(0, 7, 1), refits(0, 7, 0), refits(0, 7, 0)], [true, false, true], "bad");
+    assert_eq!([refits(64, 7, 0), refits(64, 7, 0)], [false; 2], "another address");
+    while !refits(64, 7, 0) {}
+    assert_eq!([refits(64, 8, 0), refits(64, 8, 0), refits(64, 8, 0)], [true, false, true], "sum");
+    refit::OFF.store(true, Relaxed);
+    assert!((0..20).all(|_| !refits(64, 8, 0)), "off");
+    refit::OFF.store(false, Relaxed);
+}
+
 #[test]
 fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
     let (Some(a), Some(b)) = (Bench::refitting(), Bench::new()) else {
@@ -817,7 +855,7 @@ fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
     let c = a.refits();
     let (settling, due) = (c.full(refit::Why::Settling), c.full(refit::Why::Due));
     assert_eq!((settling, c.refits + due), (3, 337), "{c}");
-    assert!((2..=3).contains(&due), "{c}");
+    assert!((42..=43).contains(&due), "every eighth: {c}");
 }
 
 /// The completion handler of every command buffer tells the watch, which counts only those of
@@ -889,9 +927,14 @@ fn what_a_refit_cannot_follow_is_built_in_full() {
             .1
     };
     let plain = |b: &Bench| sheet(b, 1.0);
+    // To the start of a round: what comes next is refitted, if a refit can follow it.
     let settle = || {
-        for _ in 0..8 {
+        let due = a.refits().full(Why::Due);
+        for _ in 0..20 {
             a.frame(UPDATE, plain(&a));
+            if a.refits().full(Why::Due) > due {
+                break;
+            }
         }
         assert_eq!(frame(UPDATE, &plain, Why::Due, "settled"), [1, 0]);
     };
@@ -913,6 +956,14 @@ fn what_a_refit_cannot_follow_is_built_in_full() {
     assert_eq!(frame(UPDATE, &turned, Why::Indices, "indices"), [0, 1]);
     assert_eq!(frame(UPDATE, &turned, Why::Indices, "after"), [1, 0]);
     a.frame(UPDATE, plain(&a));
+    settle();
+
+    // The same indices at another address: seen by the update itself.
+    let elsewhere = |b: &Bench| Geometry {
+        ib: b.put(0x4000, &sheet_indices()),
+        ..plain(b)
+    };
+    assert_eq!(frame(UPDATE, &elsewhere, Why::Shape, "address"), [0, 1]);
     settle();
 
     let fewer = |b: &Bench| Geometry {
@@ -981,9 +1032,13 @@ fn what_a_refit_cannot_follow_is_built_in_full() {
     assert_eq!(frame(UPDATE, &torn, Why::Dropped, "torn"), [0, 1]);
     assert_eq!(frame(UPDATE, &plain, Why::Dropped, "mended"), [0, 1]);
     assert_eq!(frame(UPDATE, &plain, Why::Due, "whole"), [1, 0]);
-    // One missing from a refit only comes back with the next.
-    a.frame(UPDATE, torn(&a));
-    assert_eq!(frame(UPDATE, &plain, Why::Due, "healed"), [1, 0]);
+    // One that goes bad in a refit is at the mesh's origin there, and the next build is full.
+    let met = a.frame(UPDATE, torn(&a));
+    let g = plain(&b);
+    b.put(0x1000 + 40 * 12, &[0.0f32; 3]);
+    assert_same(&met, &b.frame(UPDATE, g), "at the origin");
+    assert_eq!(frame(UPDATE, &plain, Why::Dropped, "healed"), [0, 1]);
+    assert_eq!(frame(UPDATE, &plain, Why::Due, "whole again"), [1, 0]);
 }
 
 /// Prints what refits cost this thread, against a hash of the index bytes on it.

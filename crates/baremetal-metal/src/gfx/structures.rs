@@ -747,6 +747,7 @@ impl Structures {
                           align: usize,
                           count: u32,
                           arg: u32,
+                          most: u32,
                           bytes: usize| {
             if !from.is_multiple_of(align) {
                 return Err(Refusal::Alignment);
@@ -761,7 +762,7 @@ impl Structures {
                 source,
                 at,
                 out: to,
-                args: [count, arg, bias as u32, limit, g.vertices],
+                args: [count, arg, bias as u32, limit, most],
             });
             *out += bytes;
             Ok(to)
@@ -784,6 +785,7 @@ impl Structures {
                     4,
                     g.vertices,
                     g.stride as u32,
+                    0x7FC0_0000, // NaN
                     position_bytes,
                 )?,
                 float3,
@@ -815,6 +817,7 @@ impl Structures {
                 align,
                 triangles as u32,
                 u32::from(g.swap),
+                g.vertices,
                 index_bytes,
             )?;
             d.setIndexBuffer(prepared.decoded.as_deref());
@@ -979,6 +982,15 @@ impl Structures {
             )?;
             descriptors.push(d);
             any |= some;
+        }
+        if refit {
+            // A refit takes no corner out: a bad one goes to the mesh's origin until the full
+            // build its report asks for.
+            for d in &mut prepared.decodes[passes..] {
+                if matches!(d.kernel, Kernel::Quantised | Kernel::Float3) {
+                    d.args[4] = 0;
+                }
+            }
         }
         let object = if any {
             let descriptor = bottom_descriptor(&descriptors, usage);
