@@ -19,6 +19,8 @@ super::switches! {
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Interactive QoS: frame = main, present threads; all or 1 = also workers; submit = submit thread (#50, until 2026-12-16)";
+    TRACE_WAITS: String = "unset", Host, Diagnostic, Value,
+        "File for every wait, wake-up and timed step of each thread, in 16 of every 64 frames (expires 2027-01-25)", requires TRACE_FRAME_TIME;
 
     // App
     ALLOW_SERIES_X_LOW_MEMORY: Bool = "off", App, Stable, OnlyOne,

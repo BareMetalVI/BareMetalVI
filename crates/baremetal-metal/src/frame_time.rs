@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use baremetal_core::wait_trace;
+
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
 static INTERVALS: Mutex<Tracker<Option<(u64, bool)>>> = Mutex::new(Tracker::new());
 
@@ -695,7 +697,10 @@ impl Drop for Timer {
     #[inline]
     fn drop(&mut self) {
         if let Some(started) = self.started {
-            TOTAL.add(self.metric, nanos(started.elapsed()));
+            let took = started.elapsed();
+            TOTAL.add(self.metric, nanos(took));
+            let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
+            wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
             if let Some(count) = self.count {
                 TOTAL.add(count, 1);
             }
@@ -712,6 +717,7 @@ pub struct LockTiming {
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
+    wait_trace::step("title_lock_wait", waiting, held.duration_since(waiting), false);
     TOTAL.add(Metric::LockTakes, 1);
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
@@ -719,7 +725,9 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
 /// Called immediately before the TITLE guard unlocks. `drained` nanoseconds of the hold were
 /// billed to their own counters, so `kind` does not get them.
 pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
-    let ns = nanos(timing.held.elapsed());
+    let held = timing.held.elapsed();
+    wait_trace::step(FIELDS[kind as usize].0, timing.held, held, false);
+    let ns = nanos(held);
     TOTAL.add(Metric::LockHeld, ns);
     TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
@@ -920,6 +928,7 @@ fn phase_tag(phase: Option<Phase>, now: Instant, wall: Duration) -> Option<(u64,
 
 /// One line after the title lock and present timer drop. Report before changing A/B settings.
 pub fn report(phase: Option<Phase>) {
+    wait_trace::frame(phase.map_or(0, |p| p.number));
     if !enabled() {
         return;
     }

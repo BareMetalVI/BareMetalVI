@@ -116,6 +116,7 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
+    let _trace = baremetal_core::wait_trace::wait("sleep", ms as usize as *const ());
     sleep_with(ms, std::thread::yield_now, thread::sleep);
 }
 
