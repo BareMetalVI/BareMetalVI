@@ -3663,6 +3663,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             while run_end < ops.len() && Rc::ptr_eq(heap, &ops[run_end].0) {
                 run_end += 1;
             }
+            if self.read_copies(heap, &ops[run_start..run_end]) {
+                run_start = run_end;
+                continue;
+            }
             let guest_heap = self.guest_heap(heap);
             let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
             if let Some(guest_state) = guest_state.as_deref_mut() {

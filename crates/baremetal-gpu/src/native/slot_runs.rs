@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+#[path = "slot_copies.rs"]
+mod slot_copies;
 #[path = "typed_once.rs"]
 mod typed_once;
 pub(super) use typed_once::TypedOnce;
@@ -41,6 +43,9 @@ pub(super) struct SlotRuns {
     pub(super) mode: PrepMode,
     /// `BAREMETAL_SLOT_VIEWS`: slots without a view, those with a cached one and buffers of small strides too.
     light: bool,
+    /// `BAREMETAL_SLOT_COPIES`, and the slots of its reads: the next one uses their memory.
+    pub(super) copies: bool,
+    copied: RefCell<Wanted>,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
     pages: RefCell<PageWords>,
@@ -62,7 +67,8 @@ type SlotBytes = Vec<(usize, Option<GuestSlot>)>;
 impl SlotRuns {
     pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
-            mode, light, on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
+            mode, light, copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
+            on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
             #[cfg(test)]
             last: RefCell::default(),
@@ -971,7 +977,7 @@ mod tests {
     }
 
     /// Resources of the title, with a version as `Rc` for each time one is registered.
-    const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
+    pub(super) const TEXTURES: [usize; 3] = [0x51_0710_0000, 0x51_0720_0000, 0x51_0730_0000];
 
     impl World {
         /// With the two switches as given.
@@ -1063,7 +1069,7 @@ mod tests {
 
         /// Entry `index` with its rows of the two tables and whether the GPU translates it, and its title range. Not the
         /// range's signature, which a retry left from an older view can add to an entry that stays the same.
-        fn shown(&self, index: usize) -> (([u64; 3], [u32; 8], u32, bool), Option<(u64, u64)>) {
+        pub(super) fn shown(&self, index: usize) -> (([u64; 3], [u32; 8], u32, bool), Option<(u64, u64)>) {
             let (a, s) = (self.heap.addresses.borrow(), self.heap.strides.borrow());
             // SAFETY: `setup_direct_host` made both tables with a row for each entry.
             let (address, stride) = unsafe {
@@ -1084,7 +1090,7 @@ mod tests {
         }
     }
 
-    fn texture_view(key: usize, writes: bool) -> View {
+    pub(super) fn texture_view(key: usize, writes: bool) -> View {
         if writes { View::Unordered(key, 0, None) } else { View::Shader(key, None) }
     }
 
