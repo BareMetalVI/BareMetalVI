@@ -300,3 +300,5 @@ The full rules for merging, evidence, switches, docs and agents, and the command
 Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
 
 This project grew out of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend and the shader translator's split-wave work were built here, by the maintainer and by everyone who sent pull requests, sweeps, traces and test runs while the project was public.
+
+Much of the hardware ray tracing and part of the shader work comes from [WinMac](https://github.com/sahib453/WinMac) (GPL-3.0-or-later) by sahib453 and contributors: some of it is ported code, some only the method, and the files say which. Making the Metal calls on a thread of their own follows [itar3's fork](https://github.com/itar3/BareMetalVI) of this project.
