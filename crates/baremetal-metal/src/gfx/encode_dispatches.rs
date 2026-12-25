@@ -260,7 +260,10 @@ impl Metal {
 
 #[cfg(test)]
 mod tests {
-    use super::super::encode_draws::tests::{Switched, target, triangle};
+    use super::super::encode_draws::{
+        DRAWS,
+        tests::{Switched, target, triangle},
+    };
     use super::super::hold_encode_thread;
     use super::*;
     use crate::backend::{BarrierBefore, Dispatch};
@@ -439,6 +442,7 @@ mod tests {
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
         let (buf, at) = metal.host_buffer(256).unwrap();
+        let _draws = Switched::to(&DRAWS, 1);
         // SAFETY: four words of a buffer the GPU has not seen yet: a triangle.
         unsafe { at.cast::<[u32; 4]>().write([3, 1, 0, 0]) };
         for (live, handed_over) in [(1, 0), (2, 1), (3, 1)] {

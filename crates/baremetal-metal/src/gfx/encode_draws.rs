@@ -66,7 +66,7 @@ impl Live {
     }
 }
 
-static DRAWS: Live = Live::of(switches::ENCODE_DRAWS);
+pub(super) static DRAWS: Live = Live::of(switches::ENCODE_DRAWS);
 
 pub fn set_encode_draws(on: Option<bool>) {
     DRAWS.set(on);
