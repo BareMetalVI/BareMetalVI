@@ -5706,7 +5706,8 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
                     }
                     let table = (&heaps[rng.below(3)], rng.below(VIEWS - 10));
                     let constants = [0; 4].map(|_| rng.below(ENTRIES + 9) as u32);
-                    let view = pool.va(16 * rng.below(len / 16));
+                    // A constant buffer is read 4096 bytes long: behind the pool lies what others write.
+                    let view = pool.va(16 * rng.below((len - 4096) / 16));
                     let slot = rng.below(9);
                     match (rng.one_in(3), slot) {
                         (_, 8) => {}
