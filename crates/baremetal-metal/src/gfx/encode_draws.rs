@@ -346,7 +346,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &[left],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),
@@ -403,7 +403,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             })];
             let work = PassSubmission {
                 waits: &[],

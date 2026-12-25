@@ -795,6 +795,8 @@ fn encode_gate_worker(
 pub(super) enum ComputeGateOp<'a> {
     /// With the barrier in front of their wave where they are made one wave before it.
     Batch(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize), Option<BarrierBefore>),
+    /// Those of a draw pass behind the encoder: nothing in it waits for them.
+    Ahead(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize)),
     Single(
         Option<(&'a Buffer, *const u8, u32)>,
         (&'a Buffer, *const u8),
@@ -817,6 +819,8 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
     // Where in its buffer the copies made early start (`check_early`).
     early: Option<usize>,
+    // Passes whose records are checked in the last wave, where they have a place.
+    ahead: &[check_early::Ahead<'_>],
     mut encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
@@ -885,6 +889,14 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                             }
                         }
                         first += batch_records.len();
+                    }
+                }
+                if wave_end == active.len() {
+                    for pass in ahead {
+                        if let Some(((out, _), at)) = &pass.early {
+                            encode_gate_op(ComputeGateOp::Ahead(&pass.records, (out, *at, 0)))?;
+                            bound_pso = None;
+                        }
                     }
                 }
             }
@@ -1028,8 +1040,9 @@ fn encode_compute_planned_worker(
         shared.dedup,
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
         None,
+        &[],
         |op| match op {
-            ComputeGateOp::Batch(recs, out, _) => {
+            ComputeGateOp::Batch(recs, out, _) | ComputeGateOp::Ahead(recs, out) => {
                 encode_gates_into_worker(shared, ctx, &e, recs, out, None, true)
             }
             ComputeGateOp::Single(count, rec, pipe, out) => {
@@ -1438,7 +1451,7 @@ mod clear_color_tests {
             }],
             depth: None,
             draws: &[],
-            barrier_before: false,
+            barrier_before: BarrierBefore::None,
         };
         let copy = BlitOp::CopyTextureToBuffer {
             src: &tex,

@@ -1,7 +1,7 @@
 //! Descriptor heaps, textures, samplers and render passes: the second slice of the seam (`backend`
 //! has queues, fences and compute). Platform neutral, no Metal types.
 
-use crate::backend::{ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
+use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
 
 /// Which descriptor heap type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -914,8 +914,9 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
     pub draws: &'a [Draw<'a, B>],
-    /// True when the title recorded a barrier or pipeline sync before this pass.
-    pub barrier_before: bool,
+    /// The barrier or pipeline sync the title recorded before this pass. One between its draws orders
+    /// nothing here, but counts in `makes_arguments`.
+    pub barrier_before: BarrierBefore,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.

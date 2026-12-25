@@ -145,7 +145,7 @@ impl<'a> Scene<'a> {
                 clear_stencil: Some(0),
             }),
             draws: draws.leak(),
-            barrier_before: true,
+            barrier_before: BarrierBefore::Title,
         })
     }
 
@@ -668,7 +668,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 clear_stencil: Some(0),
             }),
             draws: &[present],
-            barrier_before: true,
+            barrier_before: BarrierBefore::Title,
         });
         s.submit(&[s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]), second]);
         assert!(s.pixels().iter().all(|p| *p == [0, 255, 0, 255]), "pass 1 drew green");
@@ -788,7 +788,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             clear_stencil: Some(0),
         }),
         draws: &[present],
-        barrier_before: true,
+        barrier_before: BarrierBefore::Title,
     });
     s.submit(&[
         s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]),
@@ -955,7 +955,7 @@ fn a_depth_target_is_read_through_a_blit() {
             color: vec![ColorTarget { texture: &color, clear: Some([0.0; 4]) }],
             depth: Some(DepthTarget { texture: &depth, clear: Some(0.25), clear_stencil: Some(0) }),
             draws: &[],
-            barrier_before: true,
+            barrier_before: BarrierBefore::Title,
         });
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[pass], signals: &[(&f, 1)] }).unwrap();
         assert!(m.wait(&f, 1, 10_000), "GPU did not finish");

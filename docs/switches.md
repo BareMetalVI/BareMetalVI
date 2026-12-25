@@ -359,7 +359,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
 | [`BAREMETAL_AB_SCHEDULE`](#baremetal_ab_schedule) | string | unset | value | diagnostic | Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file |
-| `BAREMETAL_CHECK_EARLY` | enum | 0 | value | experimental | 1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25) |
+| `BAREMETAL_CHECK_EARLY` | enum | 0 | value | experimental | 1 checks indirect records of a wave or draw pass beside the wave before, if final; verify compares (expires 2027-01-25) |
 | `BAREMETAL_COMPUTE_BARRIER_AFTER` | list | off | value | experimental | Own compute barriers only after listed programs, no range analysis: 1 or hashes (#526, expires 14 days after merge) (needs `BAREMETAL_COMPUTE_BUFFER_BARRIERS`) |
 | `BAREMETAL_COMPUTE_BATCH_GATES` | bool | on | unless 0 | kill switch | 0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave |
 | `BAREMETAL_COMPUTE_BUFFER_BARRIERS` | bool | on | unless 0 | stable | 0 disables synthetic compute boundaries for overlapping buffer accesses (#526) (needs `BAREMETAL_CONCURRENT_COMPUTE`) |

@@ -35,7 +35,7 @@ pub(super) struct Capture {
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
-    render_barriers: RefCell<Vec<bool>>,
+    render_barriers: RefCell<Vec<BarrierBefore>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
     pub(super) buffer_writes: RefCell<Vec<(usize, usize, usize, u32)>>,
@@ -356,7 +356,7 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
 #[test]
 fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect() {
     use super::list::ComputePso;
-    use BarrierBefore::{None as NoBarrier, Required, Title};
+    use BarrierBefore::{Arguments, None as NoBarrier, Plain, Required, Title};
     let host = NativeHost::new(Capture::default());
     let mem = vec![0u8; 0x4000].into_boxed_slice();
     let alias = aliased_pool(&host, &mem);
@@ -399,7 +399,20 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),
-        vec![true],
+        vec![Title],
         "barrier before a dropped draw carries onto the next kept render pass"
     );
+
+    // One between two draws of a pass orders nothing there, but may make an indirect argument.
+    for (inside, told) in [(Plain, NoBarrier), (Title, Arguments)] {
+        let host = NativeHost::new(Capture::default());
+        let mut list = NativeList::default();
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.barrier_of(inside);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        host.execute(&(), &[&list], &[], &[]).unwrap();
+        assert_eq!(*host.backend.render_barriers.borrow(), vec![told]);
+    }
 }

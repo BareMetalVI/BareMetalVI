@@ -1,10 +1,13 @@
-//! `BAREMETAL_CHECK_EARLY`: a wave's indirect records are checked beside the wave before it.
+//! `BAREMETAL_CHECK_EARLY`: indirect records of a wave or a draw pass are checked beside the wave
+//! before it.
 //!
 //! An indirect command runs the checked copy of its record (`GATE`). Made at the start of its own
-//! wave, the copies cost a wait in which the GPU does nothing else. The title may use a record only
-//! once a barrier has made its buffer an indirect argument, and may not write it from there on. So
-//! where no barrier in front of a wave or in it makes arguments (`BarrierBefore::makes_arguments`),
-//! its records were final before the wave in front of it, and are checked beside that one.
+//! wave, or in an encoder in front of its draw pass, the copies cost a wait in which the GPU does
+//! nothing else. The title may use a record only once a barrier has made its buffer an indirect
+//! argument, and may not write it from there on. So where no barrier in front of a wave or in it
+//! makes arguments (`BarrierBefore::makes_arguments`), its records were final before the wave in
+//! front of it, and are checked beside that one. The same holds for a draw pass and the last wave of
+//! the compute pass before it.
 //! A command runs the checked copy all the same: a record that changes after it was copied gives
 //! its old count for one frame, never an unchecked one.
 //!
@@ -66,13 +69,75 @@ impl Mode {
     }
 }
 
+/// What runs a record, and all barriers between that and the place of its early copy.
+type Behind = (&'static str, BarrierBefore);
+
 /// A record copied at both places: its number in the encoder, the words that run, its pipeline
-/// (`GateRecord::pipe`), and the barrier in front of its wave.
+/// (`GateRecord::pipe`).
 pub(super) struct Twice {
-    pub(super) at: usize,
-    pub(super) words: u32,
-    pub(super) pipe: u32,
-    pub(super) behind: BarrierBefore,
+    at: usize,
+    words: u32,
+    pipe: u32,
+    behind: Behind,
+}
+
+/// `records` of one encoder, numbered from `first` on.
+pub(super) fn twice(
+    records: &[GateRecord<'_>],
+    first: usize,
+    behind: Behind,
+) -> impl Iterator<Item = Twice> {
+    records.iter().zip(first..).map(move |(r, at)| Twice {
+        at,
+        words: r.words,
+        pipe: r.pipe,
+        behind,
+    })
+}
+
+/// A buffer of checked copies and where they start in it.
+type Checked = (Retained<ProtocolObject<dyn MTLBuffer>>, usize);
+
+/// The indirect records of a render pass (`collect_render_gate_records`).
+pub(crate) struct Ahead<'a> {
+    pub(super) gates: Vec<Option<usize>>,
+    pub(super) records: Vec<GateRecord<'a>>,
+    pub(super) behind: Behind,
+    /// Where they are checked beside the wave before the pass: the copies it runs, and where in that
+    /// buffer the early ones start. The same place but in `verify`.
+    pub(super) early: Option<(Checked, usize)>,
+}
+
+impl<'a> Ahead<'a> {
+    pub(super) fn of(rp: &'a RenderPass<'a, Metal>) -> Self {
+        let (gates, records) = collect_render_gate_records(rp);
+        Self {
+            gates,
+            records,
+            behind: ("a draw pass", rp.barrier_before),
+            early: None,
+        }
+    }
+}
+
+/// The first render passes of `passes`, up to a barrier that makes arguments. Nothing else is
+/// stepped over: a copy may change a record, and the barrier in front of it is not told here.
+fn ahead<'a>(passes: &'a [Pass<'a, Metal>]) -> Vec<Ahead<'a>> {
+    let mut found = Vec::new();
+    let mut behind = ("a draw pass", BarrierBefore::None);
+    for pass in passes {
+        let Pass::Render(rp) = pass else { break };
+        behind.1 = behind.1.and(rp.barrier_before);
+        if behind.1.makes_arguments() {
+            break;
+        }
+        found.push(Ahead {
+            behind,
+            ..Ahead::of(rp)
+        });
+        behind.0 = "a later draw pass";
+    }
+    found
 }
 
 /// The records of one encoder that wait to be compared.
@@ -104,12 +169,33 @@ impl Copies {
 }
 
 impl Metal {
-    /// Room for the checked copies of an encoder's `records`, and in `verify` for the early ones.
-    pub(super) fn checked_copies(
+    /// The draw passes right behind a compute pass whose records are checked beside its last wave;
+    /// `passes` is what follows it in its command buffer.
+    pub(super) fn passes_ahead<'a>(
         &self,
-        mode: Mode,
-        records: usize,
-    ) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String> {
+        order: Ordering<'_>,
+        passes: &'a [Pass<'a, Metal>],
+    ) -> Vec<Ahead<'a>> {
+        // The trace reads the copies of an encoder in front of the pass. And with fences between
+        // waves only, nothing would hold the pass back until the copies are made.
+        if mode() == Mode::Off || self.trace_fails || order.is_some_and(|o| o.single.is_none()) {
+            return Vec::new();
+        }
+        ahead(passes)
+    }
+
+    pub(super) fn place_ahead(&self, ahead: &mut [Ahead<'_>]) -> Result<(), String> {
+        let mode = mode();
+        for pass in ahead.iter_mut().filter(|pass| !pass.records.is_empty()) {
+            let copies = self.checked_copies(mode, pass.records.len())?;
+            let at = mode.place(copies.1, pass.records.len());
+            pass.early = at.map(|at| (copies, at));
+        }
+        Ok(())
+    }
+
+    /// Room for the checked copies of an encoder's `records`, and in `verify` for the early ones.
+    pub(super) fn checked_copies(&self, mode: Mode, records: usize) -> Result<Checked, String> {
         if mode != Mode::Verify {
             return self.gate_buffer(records);
         }
@@ -158,15 +244,13 @@ impl Metal {
                     .iter()
                     .find(|(key, _)| **key as u32 == t.pipe)
                     .map_or_else(|| format!("{:#x}", t.pipe), |(_, name)| name.clone());
+                let behind = format!("{} behind a {:?} barrier", t.behind.0, t.behind.1);
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let count = seen
-                    .entry((name.clone(), format!("{:?}", t.behind)))
-                    .or_default();
+                let count = seen.entry((name.clone(), behind.clone())).or_default();
                 *count += 1;
                 if count.is_power_of_two() {
                     tracing::warn!(
-                        "BAREMETAL_CHECK_EARLY=verify: {count} records of {name} behind a {:?} barrier changed after their early copy: {ran:?} ran, {early:?} was early",
-                        t.behind
+                        "BAREMETAL_CHECK_EARLY=verify: {count} records of {name} in {behind} changed after their early copy: {ran:?} ran, {early:?} was early"
                     );
                 }
             }
@@ -185,7 +269,7 @@ mod tests {
     use super::*;
     use crate::backend::Dispatch;
     use crate::metal::{Fence, Pipeline};
-    use BarrierBefore::{None as Nothing, Plain, PlainBuffers, Title};
+    use BarrierBefore::{Arguments, None as Nothing, Plain, PlainBuffers, Title};
     use objc2_foundation::NSString;
 
     const WORDS: usize = 256;
@@ -199,12 +283,21 @@ mod tests {
     /// loop, with their groups.
     type Step = (BarrierBefore, Option<usize>, usize, [(usize, u32); 2]);
 
+    /// The counter of a dispatch without groups.
+    const IDLE: usize = 63;
+
+    /// A draw pass: the barrier in front of it and the record its draw runs. The counter of the same
+    /// number ends as its vertices.
+    type DrawPass = (BarrierBefore, usize);
+
     struct Bench {
         metal: Metal,
         queue: Queue,
         fence: Fence,
         done: u64,
         step: Pipeline,
+        draw: RenderPipeline,
+        target: Texture,
         heap: Heap,
         buf: Buffer,
         at: *mut u8,
@@ -212,8 +305,9 @@ mod tests {
 
     impl Bench {
         /// The mode as `LIVE` gives it and only the title's barriers, until dropped.
-        fn new() -> Option<Self> {
+        fn new(with: impl FnOnce(Metal) -> Metal) -> Option<Self> {
             let metal = crate::msc::test_resource(Metal::new())?.with_residency_sets(true);
+            let metal = with(metal);
             let source = r#"
                 #include <metal_stdlib>
                 using namespace metal;
@@ -233,6 +327,12 @@ mod tests {
                         words[s.at[k] + 1] = words[s.at[k] + 2] = 1;
                     }
                 }
+                // The record's third word makes the first vertex number 1.
+                vertex void draw(device const Entry *heap [[buffer(0)]], constant Step &s [[buffer(2)]],
+                                 uint number [[vertex_id]]) {
+                    device uint *words = (device uint *)heap[0].gpu;
+                    atomic_fetch_max_explicit((device atomic_uint *)words + s.counter, number, memory_order_relaxed);
+                }
             "#;
             let library = metal
                 .dev
@@ -249,6 +349,36 @@ mod tests {
                 None,
                 true,
             );
+            let desc = MTLRenderPipelineDescriptor::new();
+            let function = library
+                .newFunctionWithName(&NSString::from_str("draw"))
+                .unwrap();
+            desc.setVertexFunction(Some(&function));
+            desc.setRasterizationEnabled(false);
+            // SAFETY: the descriptor has a colour attachment at index 0.
+            unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            let draw = RenderPipeline {
+                pso: metal
+                    .dev
+                    .newRenderPipelineStateWithDescriptor_error(&desc)
+                    .unwrap(),
+                depth: None,
+                cull: None,
+                raster: Raster::default(),
+                stencil: false,
+                targetless: false,
+                mesh: None,
+                object_static: None,
+                vs_static: None,
+                ps_static: None,
+            };
+            let target = metal
+                .create_texture(&TextureDesc {
+                    render_target: true,
+                    ..TextureDesc::d2(Format::Rgba8Unorm, 8, 8)
+                })
+                .unwrap();
             let (buf, at) = metal.host_buffer(WORDS * 4).unwrap();
             let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
             metal.write_buffer(&heap, 0, &buf, at, (WORDS * 4) as u32);
@@ -263,6 +393,8 @@ mod tests {
                 fence,
                 done: 0,
                 step,
+                draw,
+                target,
                 heap,
                 buf,
                 at,
@@ -275,21 +407,24 @@ mod tests {
             unsafe { std::slice::from_raw_parts_mut(self.at.cast::<u32>(), WORDS) }
         }
 
-        /// What the counters say after `steps`, and the records compared and different.
+        /// What the counters say after `steps` and `draws`, and the records compared and different.
         fn run(
             &mut self,
             live: u8,
             encode_thread: bool,
             steps: &[Step],
+            draws: &[DrawPass],
         ) -> (Vec<u32>, (usize, usize)) {
             eprintln!(
-                "  mode {live}, encode thread {encode_thread}, {} dispatches",
-                steps.len()
+                "  mode {live}, encode thread {encode_thread}, {} dispatches, {} draw passes",
+                steps.len(),
+                draws.len()
             );
             LIVE.store(live, Relaxed);
             set_encode_thread(Some(encode_thread));
             COMPARED.set((0, 0));
             self.words()[..64].fill(0);
+            let buf = &self.buf;
             let ranges = [crate::backend::HeapRange {
                 start: 0,
                 end: 1,
@@ -297,6 +432,19 @@ mod tests {
                 fragment: false,
                 pool_pairs: false,
             }];
+            let heap_access = HeapAccess {
+                ranges: &ranges,
+                ranges_complete: true,
+                buffer_only: true,
+                ..Default::default()
+            };
+            // SAFETY: inside the buffer.
+            let at_record = |n: usize| {
+                (
+                    &self.buf,
+                    unsafe { self.at.add(record(n) * 4) }.cast_const(),
+                )
+            };
             let dispatches: Vec<_> = steps
                 .iter()
                 .map(|&(barrier_before, from, counter, writes)| {
@@ -315,31 +463,64 @@ mod tests {
                             resource: Some(&self.heap),
                             sampler: None,
                         },
-                        heap_access: HeapAccess {
-                            ranges: &ranges,
-                            ranges_complete: true,
-                            buffer_only: true,
-                            ..Default::default()
-                        },
+                        heap_access,
                         root_heap_views: None,
-                        groups: [1; 3],
+                        groups: [usize::from(counter != IDLE); 3],
                         threads_per_group: [1; 3],
-                        // SAFETY: inside the buffer.
-                        indirect: from.map(|n| {
-                            (
-                                &self.buf,
-                                unsafe { self.at.add(record(n) * 4) }.cast_const(),
-                            )
-                        }),
+                        indirect: from.map(at_record),
                         count: None,
                         barrier_before,
                     }
                 })
                 .collect();
+            let roots: Vec<_> = draws
+                .iter()
+                .map(|(_, n)| [*n as u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat())
+                .collect();
+            let draw_calls: Vec<_> = draws
+                .iter()
+                .zip(&roots)
+                .map(|(&(_, n), root)| Draw {
+                    pipeline: &self.draw,
+                    topology: Topology::Points,
+                    state: DrawState::default(),
+                    root,
+                    fragment_root: None,
+                    object_root: None,
+                    heaps: Heaps {
+                        resource: Some(&self.heap),
+                        sampler: None,
+                    },
+                    heap_access,
+                    resources: std::slice::from_ref(&buf),
+                    vertex_buffers: &[],
+                    index_buffer: None,
+                    call: DrawCall::Arrays {
+                        vertex_count: 0,
+                        instance_count: 0,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    indirect: Some(at_record(n)),
+                    count: None,
+                })
+                .collect();
+            let mut passes = vec![Pass::Compute(&dispatches)];
+            for (&(barrier_before, _), draw) in draws.iter().zip(&draw_calls) {
+                passes.push(Pass::Render(RenderPass {
+                    color: vec![ColorTarget {
+                        texture: &self.target,
+                        clear: None,
+                    }],
+                    depth: None,
+                    draws: std::slice::from_ref(draw),
+                    barrier_before,
+                }));
+            }
             self.done += 1;
             let work = PassSubmission {
                 waits: &[],
-                passes: &[Pass::Compute(&dispatches)],
+                passes: &passes,
                 signals: &[(&self.fence, self.done)],
             };
             self.metal.submit_passes(&self.queue, &work).unwrap();
@@ -371,7 +552,7 @@ mod tests {
     #[test]
     fn waves_checked_early_run_what_their_records_ask_for() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let Some(mut bench) = Bench::new() else {
+        let Some(mut bench) = Bench::new(|metal| metal) else {
             return;
         };
         const TOO_MANY: usize = 40;
@@ -394,7 +575,7 @@ mod tests {
                         ));
                         steps.push((Nothing, Some(TOO_MANY), TOO_MANY, [(0, 0); 2]));
                     }
-                    let (counted, compared) = bench.run(live, encode_thread, &steps);
+                    let (counted, compared) = bench.run(live, encode_thread, &steps, &[]);
                     let expected: Vec<_> = (0..13)
                         .map(|wave| if wave == 0 { 1 } else { groups(wave) })
                         .collect();
@@ -413,42 +594,110 @@ mod tests {
         }
     }
 
+    /// The records of the first two draw passes were final before the last wave, which writes the
+    /// third's. With `sets` a fence orders the passes, without them Metal does.
+    #[test]
+    fn draw_passes_checked_early_run_what_their_records_ask_for() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        for sets in [true, false] {
+            let Some(mut bench) = Bench::new(|metal| metal.with_residency_sets(sets)) else {
+                return;
+            };
+            for encode_thread in [false, true] {
+                for live in [1, 2, 3] {
+                    let count = |n: usize| 3 + (n as u32 * 5 + u32::from(live)) % 13;
+                    let steps: [Step; 2] = [
+                        (Nothing, None, 0, [(1, count(1)), (2, count(2))]),
+                        (Title, None, 0, [(3, count(3)), (0, 0)]),
+                    ];
+                    let draws = [(Nothing, 1), (Plain, 2), (Title, 3)];
+                    let (counted, compared) = bench.run(live, encode_thread, &steps, &draws);
+                    assert_eq!(
+                        counted[1..4],
+                        [count(1), count(2), count(3)],
+                        "sets {sets}, mode {live}, encode thread {encode_thread}"
+                    );
+                    assert_eq!(compared, if live == 3 { (2, 0) } else { (0, 0) });
+                }
+            }
+        }
+    }
+
     /// A title that breaks the console's rule: the wave right before writes the record, and the
     /// barrier between them does not say so. The checked copy runs with the old count, and `verify`
     /// runs the new one and tells.
     #[test]
     fn a_record_that_changes_after_its_early_copy_runs_its_old_count_and_is_told() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let Some(mut bench) = Bench::new() else {
+        let Some(mut bench) = Bench::new(|metal| metal.with_passes_per_buffer(2)) else {
             return;
         };
         bench.words()[record(1)..][..3].copy_from_slice(&[5, 1, 1]);
-        for encode_thread in [false, true] {
-            let mut steps = |live, before, groups| {
-                let steps: [Step; 2] = [
-                    (Nothing, None, 0, [(1, groups), (0, 0)]),
-                    (before, Some(1), 1, [(0, 0); 2]),
-                ];
-                let (counted, compared) = bench.run(live, encode_thread, &steps);
+        for (draw, encode_thread) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut run = |live, before, groups| {
+                let write: Step = (Nothing, None, 0, [(1, groups), (0, 0)]);
+                let (counted, compared) = if draw {
+                    bench.run(live, encode_thread, &[write], &[(before, 1)])
+                } else {
+                    let read = (before, Some(1), 1, [(0, 0); 2]);
+                    bench.run(live, encode_thread, &[write, read], &[])
+                };
                 (counted[1], compared)
             };
             assert_eq!(
-                steps(2, Plain, 7),
+                run(2, Plain, 7),
                 (5, (0, 0)),
                 "on: the copy made before the write"
             );
             assert_eq!(
-                steps(2, Title, 8),
+                run(2, Title, 8),
                 (8, (0, 0)),
                 "on, behind a barrier that says so"
             );
-            assert_eq!(steps(3, Plain, 9), (9, (1, 1)), "verify");
+            assert_eq!(run(3, Plain, 9), (9, (1, 1)), "verify");
             assert_eq!(
-                steps(3, Title, 10),
+                run(3, Title, 10),
                 (10, (0, 0)),
                 "verify, behind a barrier that says so"
             );
-            assert_eq!(steps(1, Plain, 5), (5, (0, 0)), "off");
+            assert_eq!(run(1, Plain, 5), (5, (0, 0)), "off");
         }
+        // What else says so in front of a draw pass: a barrier that orders nothing in the last wave,
+        // one in front of a dispatch that does not run, and the end of the command buffer.
+        for (groups, last, draws) in [
+            (6, (Arguments, None, 0), [(Nothing, 1)].as_slice()),
+            (7, (Title, None, IDLE), &[(Nothing, 1)]),
+            (8, (Nothing, None, 0), &[(Nothing, 2), (Nothing, 1)]),
+        ] {
+            let write: Step = (Nothing, None, 0, [(1, groups), (0, 0)]);
+            let last = (last.0, last.1, last.2, [(0, 0); 2]);
+            let (counted, _) = bench.run(2, true, &[write, last], draws);
+            assert_eq!(counted[1], groups);
+        }
+    }
+
+    #[test]
+    fn the_look_ahead_ends_at_a_barrier_that_makes_arguments_and_at_a_copy() {
+        let render = |barrier_before| {
+            Pass::Render(RenderPass {
+                color: Vec::new(),
+                depth: None,
+                draws: &[],
+                barrier_before,
+            })
+        };
+        let found = |passes: &[Pass<'_, Metal>]| -> Vec<_> {
+            ahead(passes).iter().map(|a| a.behind).collect()
+        };
+        let passes = [Nothing, Plain, PlainBuffers, Arguments, Nothing].map(render);
+        let expected = [
+            ("a draw pass", Nothing),
+            ("a later draw pass", Plain),
+            ("a later draw pass", Plain),
+        ];
+        assert_eq!(found(&passes), expected);
+        assert!(found(&[render(Title), render(Nothing)]).is_empty());
+        let copy = [render(Nothing), Pass::Blit(Vec::new()), render(Nothing)];
+        assert_eq!(found(&copy), expected[..1]);
     }
 }
