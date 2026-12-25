@@ -407,6 +407,28 @@ define_class!(
                 }
             });
         }
+        #[unsafe(method(refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:))]
+        fn refit_structure(
+            &self,
+            source: &Structure,
+            desc: &MTLAccelerationStructureDescriptor,
+            destination: Option<&Structure>,
+            scratch: Option<&Buf>,
+            offset: usize,
+        ) {
+            let (source, desc) = (source.retain(), desc.retain());
+            let destination = destination.map(Message::retain);
+            let scratch = scratch.map(Message::retain);
+            self.push(move |p| {
+                if let Encoder::Structures(e) = &p.on {
+                    unsafe {
+                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &source, &desc, destination.as_deref(), scratch.as_deref(), offset,
+                        )
+                    }
+                }
+            });
+        }
     }
 
     /// The blit encoder.

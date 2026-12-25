@@ -2,9 +2,10 @@
 //!
 //! A refit keeps the tree of the last full build. Its hits are a full build's only over the same
 //! triangles, and a corner that build saw as NaN stays out of the tree. So the decode kernels, which
-//! read every index and position anyway, report a sum of the indices and the corners they made NaN
-//! ([`Report`]). A report lands frames after its build: what it says stops the next refit, not those
-//! already queued. Nothing of this reads the title's buffers on the CPU.
+//! read every index and position anyway, report a sum of the indices and the corners that were not
+//! good ([`Report`]). A report lands frames after its build: what it says stops the next refit, not
+//! those already queued, which is why a refit's own passes write no NaN and another index buffer is
+//! told by its address. Nothing of this reads the title's buffers on the CPU.
 //!
 //! The rule that an update is of the structure where it stands, and [`Tree::due`], follow WinMac
 //! (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/rt.rs and metal/rt.rs.
@@ -13,10 +14,22 @@ use super::*;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
+/// GPU nanoseconds past which a command buffer that traces rays ends refits for the session (in the
+/// world one takes 1 to 2 ms on average). A test lowers it.
+pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
+
+/// Whether this session has made a refit, and whether it makes no more.
+pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
+pub(super) static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Refits of bottom and of top levels, held back by an A/B phase ([`hold_refits`]).
+static HELD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
-/// Refits in a row at most; levels take their full build in different frames.
-const MOST: u32 = 160;
+/// Refits in a row at most, so a full build every eighth update; levels take theirs in different
+/// frames.
+const MOST: u32 = 7;
 
 #[cfg(test)]
 thread_local! {
@@ -31,6 +44,40 @@ pub(super) fn on() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT)
 }
 
+/// `BAREMETAL_METAL_RT_TOP_REFIT`: how many refits in a row a top level has at most; 0: each is a
+/// full build.
+pub fn top_refits() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let set = baremetal_core::switches::METAL_RT_TOP_REFIT.value();
+        set.trim().parse().unwrap_or(0)
+    })
+}
+
+/// Holds refits back from now on, for an A/B phase: every build is a full one, as with the switch
+/// off.
+pub fn hold_refits(bottoms: bool, tops: bool) {
+    HELD[0].store(bottoms, Relaxed);
+    HELD[1].store(tops, Relaxed);
+}
+
+/// Whether levels may be refitted at this time.
+pub(super) fn may(top: bool) -> bool {
+    !OFF.load(Relaxed) && !HELD[usize::from(top)].load(Relaxed)
+}
+
+/// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
+/// structures has failed. A refit may be why, so after a slow or failed one there are no more.
+pub(super) fn ended(nanos: u64, failed: bool) {
+    if (failed || nanos > SLOW.load(Relaxed)) && BEGUN.load(Relaxed) && !OFF.swap(true, Relaxed) {
+        tracing::warn!(
+            failed,
+            ms = nanos / 1_000_000,
+            "metal rt refit: off from here on, after a command buffer that was slow or failed"
+        );
+    }
+}
+
 /// Why an update, or a build, is a full one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Why {
@@ -38,14 +85,16 @@ pub(super) enum Why {
     NotAsked,
     /// The update starts from another structure than the one at its destination.
     Source,
+    /// A command buffer was slow or failed ([`ended`]), or an A/B phase holds refits back.
+    Off,
     /// Nothing whole stands there that is this level's alone and was built to be refitted.
     New,
-    /// Another count, format or flag.
+    /// Another count, format, flag or index buffer.
     Shape,
     /// Vertices Metal reads as they are: nothing reports on them.
     Format,
     Indices,
-    /// The last full build reported on lost a corner.
+    /// The last full build reported on, or a refit since, had a corner that was not good.
     Dropped,
     /// The command buffer of a build or refit it stands on failed, or never ran.
     Lost,
@@ -53,17 +102,19 @@ pub(super) enum Why {
     Due,
 }
 
-const WHYS: [Why; 10] = [
-    Why::NotAsked,
-    Why::Source,
-    Why::New,
-    Why::Shape,
-    Why::Format,
-    Why::Indices,
-    Why::Dropped,
-    Why::Lost,
-    Why::Settling,
-    Why::Due,
+/// In their order, each with its counter on the `frame time:` line.
+const WHYS: [(Why, Metric); 11] = [
+    (Why::NotAsked, Metric::RtFullNotAsked),
+    (Why::Source, Metric::RtFullSource),
+    (Why::Off, Metric::RtFullOff),
+    (Why::New, Metric::RtFullNew),
+    (Why::Shape, Metric::RtFullShape),
+    (Why::Format, Metric::RtFullFormat),
+    (Why::Indices, Metric::RtFullIndices),
+    (Why::Dropped, Metric::RtFullDropped),
+    (Why::Lost, Metric::RtFullLost),
+    (Why::Settling, Metric::RtFullSettling),
+    (Why::Due, Metric::RtFullDue),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -85,7 +136,7 @@ impl Counts {
 impl std::fmt::Display for Counts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "refits={}", self.refits)?;
-        for why in WHYS {
+        for (why, _) in WHYS {
             write!(f, " {why:?}={}", self.full(why))?;
         }
         write!(
@@ -97,7 +148,7 @@ impl std::fmt::Display for Counts {
 }
 
 /// What a call's decode passes say, once the GPU has run them: for each the sum of its indices and
-/// the corners it made NaN. Empty if they never ran.
+/// the corners that were not good. Empty if they never ran.
 pub(super) type Report = Arc<OnceLock<Box<[[u32; 2]]>>>;
 
 /// Report buffers no command buffer writes.
@@ -151,13 +202,14 @@ struct Waited {
 pub(super) struct Tree {
     /// Its last full build was made to be refitted.
     allowed: bool,
-    shape: Vec<[u32; 5]>,
+    shape: Vec<[u64; 6]>,
     reported: bool,
     waiting: Vec<Waited>,
     /// Full builds so far, and refits since.
     fulls: u32,
     refits: u32,
-    /// The index sum of the last full build, and whether the last one reported on kept every corner.
+    /// The index sum of the last full build, and whether every corner was good in the last one
+    /// reported on and the refits since.
     indices: Option<u32>,
     kept_all: Option<bool>,
     other_indices: bool,
@@ -165,16 +217,17 @@ pub(super) struct Tree {
 }
 
 /// What of `g` a refit cannot change, as Metal is told it.
-fn shape(g: &Geometry) -> [u32; 5] {
+fn shape(g: &Geometry) -> [u64; 6] {
     let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
     let left_out = g.transform.as_ref().is_some_and(unfit);
     let flags = [g.opaque, g.swap, g.transform.is_some()];
     [
-        flags.iter().fold(0, |all, &f| all << 1 | u32::from(f)),
-        g.index_format,
-        g.vertex_format,
-        if left_out { 0 } else { g.triangles() },
-        g.vertices,
+        flags.iter().fold(0, |all, &f| all << 1 | u64::from(f)),
+        g.index_format.into(),
+        g.vertex_format.into(),
+        if left_out { 0 } else { g.triangles().into() },
+        g.vertices.into(),
+        if g.index_format == 0 { 0 } else { g.ib },
     ]
 }
 
@@ -196,8 +249,8 @@ impl Tree {
             let kept = words.iter().all(|[_, dropped]| *dropped == 0);
             counts.landed += 1;
             counts.dropped += u64::from(!kept);
-            if w.full {
-                counts.dropped_first += u64::from(!kept && w.of == 1);
+            counts.dropped_first += u64::from(w.full && !kept && w.of == 1);
+            if w.full || (!kept && w.of == self.fulls) {
                 self.kept_all = Some(kept);
             }
             if w.of == self.fulls {
@@ -207,7 +260,7 @@ impl Tree {
     }
 
     fn due(&self, dest: u64) -> bool {
-        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % MOST;
+        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % (MOST + 1);
         // The first round is the shorter by the phase, each later one whole.
         self.refits
             >= if self.fulls == FIRST {
@@ -248,7 +301,7 @@ pub(super) fn next(
         t => (None, t.is_some_and(|t| t.allowed)),
     };
     let mut tree = same.unwrap_or_else(|| Tree {
-        allowed: job.flags & ALLOW_UPDATE != 0,
+        allowed: false,
         reported: shape.iter().all(|s| s[3] == 0 || matches!(s[2], 6 | 16)),
         shape,
         waiting: Vec::new(),
@@ -264,6 +317,8 @@ pub(super) fn next(
         Some(Why::NotAsked)
     } else if job.source != Some(job.dest) {
         Some(Why::Source)
+    } else if !may(false) {
+        Some(Why::Off)
     } else if other {
         Some(Why::Shape)
     } else if tree.fulls == 0 {
@@ -278,8 +333,9 @@ pub(super) fn next(
         }
         Some(why) => {
             counts.full[why as usize] += 1;
+            frame_time::count(WHYS[why as usize].1, 1);
             tree.fulls = tree.fulls.saturating_add(1);
-            tree.allowed = job.flags & ALLOW_UPDATE != 0;
+            tree.allowed = job.flags & ALLOW_UPDATE != 0 && may(false);
             (tree.refits, tree.indices) = (0, None);
             (tree.other_indices, tree.lost) = (false, false);
         }

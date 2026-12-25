@@ -337,7 +337,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_VOLUME_UAV_RANGE` | bool | off | only 1 | experimental | 1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge) |
 | `BAREMETAL_WRITTEN_BEFORE_SYNC` | bool | off | number | experimental | Textures earlier dispatches wrote stop taking title memory before the next sync, not after it |
 
-## Metal backend (`baremetal-metal`) (41)
+## Metal backend (`baremetal-metal`) (42)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -363,6 +363,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_METAL_RT` | bool | off | only 1 | experimental | Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge) |
 | `BAREMETAL_METAL_RT_CENSUS` | bool | off | only 1 | diagnostic | Logs the sizes, formats and distances of the bottom levels built, how many had the inputs of their last build, and which top levels programs are given (CPU cost) (needs `BAREMETAL_METAL_RT`) |
 | `BAREMETAL_METAL_RT_REFIT` | bool | off | only 1 | experimental | Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge) (needs `BAREMETAL_METAL_RT`) |
+| `BAREMETAL_METAL_RT_TOP_REFIT` | int | 0 | value | experimental | Refits a top level for a frame's instances so many times in a row, then builds it in full (12 is a good value; WinMac port, expires 14 days after merge) (needs `BAREMETAL_METAL_RT`) |
 | `BAREMETAL_MSC_DYLIB` | string | /usr/local/lib/libmetalirconverter.dylib | value | stable | Path to the Metal Shader Converter library; unset or empty uses the installed default |
 | `BAREMETAL_MSC_TARGET` | enum | off | value | experimental | 1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15) |
 | `BAREMETAL_MSC_UNALIGNED_TYPED` | bool | on | unless 0 | kill switch | 0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path) |

@@ -212,10 +212,15 @@ impl RayCount {
     }
 }
 
-/// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units.
+/// `BAREMETAL_RAY_QUERY_REACH`: the longest ray a query traces, in the title's units; and whether
+/// top levels keep their instances' seats (`BAREMETAL_METAL_RT_TOP_REFIT`).
 fn ray_bounds() -> baremetal_shader::emit::queries::Bounds {
     let reach = baremetal_core::switches::RAY_QUERY_REACH.var().ok().and_then(|v| v.trim().parse::<f32>().ok());
-    baremetal_shader::emit::queries::Bounds { reach: reach.filter(|r| *r > 0.0).map(f32::to_bits), ..Default::default() }
+    baremetal_shader::emit::queries::Bounds {
+        reach: reach.filter(|r| *r > 0.0).map(f32::to_bits),
+        seated: baremetal_metal::gfx::structures::top_refits() > 0,
+        ..Default::default()
+    }
 }
 
 /// `BAREMETAL_BVH_BRANCH`: how the ray node tests are written (`Options::bvh_branch`); 0 while the

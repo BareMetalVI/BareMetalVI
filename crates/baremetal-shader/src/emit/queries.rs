@@ -70,11 +70,14 @@ pub struct Bounds {
     /// How many triangles that are not opaque a ray stops at; past them it has the closest hit
     /// until then.
     pub candidates: u16,
+    /// The structure's own index of an instance is not the title's, which is in the top bytes of
+    /// its ID and its contribution (`BAREMETAL_METAL_RT_TOP_REFIT`).
+    pub seated: bool,
 }
 
 impl Default for Bounds {
     fn default() -> Self {
-        Self { reach: None, candidates: 1024 }
+        Self { reach: None, candidates: 1024, seated: false }
     }
 }
 

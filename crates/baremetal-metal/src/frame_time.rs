@@ -538,6 +538,28 @@ metrics! {
     RtRefits => ("rt_refits", Count),
     RtTops => ("rt_tops", Count),
     RtRefused => ("rt_refused", Count),
+    // The longest command buffer on the GPU of the submissions that trace rays.
+    RtCbMax => ("rt_cb_max", Ms),
+    // Bottom levels built in full while refits are asked about, by reason (`structures_refit.rs`).
+    RtFullNotAsked => ("rt_full_not_asked", Count),
+    RtFullSource => ("rt_full_source", Count),
+    RtFullOff => ("rt_full_off", Count),
+    RtFullNew => ("rt_full_new", Count),
+    RtFullShape => ("rt_full_shape", Count),
+    RtFullFormat => ("rt_full_format", Count),
+    RtFullIndices => ("rt_full_indices", Count),
+    RtFullDropped => ("rt_full_dropped", Count),
+    RtFullLost => ("rt_full_lost", Count),
+    RtFullSettling => ("rt_full_settling", Count),
+    RtFullDue => ("rt_full_due", Count),
+    // Top levels refitted, and those built in full with `BAREMETAL_METAL_RT_TOP_REFIT`, by reason
+    // (`structures_seats.rs`).
+    RtTopRefits => ("rt_top_refits", Count),
+    RtTopFullOff => ("rt_top_full_off", Count),
+    RtTopFullNew => ("rt_top_full_new", Count),
+    RtTopFullRoom => ("rt_top_full_room", Count),
+    RtTopFullOthers => ("rt_top_full_others", Count),
+    RtTopFullDue => ("rt_top_full_due", Count),
 }
 
 impl Metric {

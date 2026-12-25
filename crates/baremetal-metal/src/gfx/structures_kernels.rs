@@ -1,7 +1,7 @@
 //! The title's index and vertex formats that no Metal structure build takes, decoded ahead of the
 //! build (`structures.rs`). A read past `limit` words gives 0; a triangle with an index of `most` or
 //! more becomes 0 0 0; a position that is not finite or lies past `FAR` becomes NaN, which Metal
-//! leaves out of the structure.
+//! leaves out of a full build, or for a refit, which must not meet one, 0 0 0.
 //!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), tools/macos/metal-bridge.sh.
 
@@ -13,7 +13,7 @@ using namespace metal;
 constant float FAR = 100000.0f;
 
 // `count` triangles or vertices; `arg` the corner swap or the vertex stride; `bias` the bytes from
-// the bound offset to the source.
+// the bound offset to the source; `most` the vertices, or the bits of a position that is not good.
 struct Args { uint count, arg, bias, limit, most; };
 
 static uint word(const device uint *src, constant Args &a, uint byte) {
@@ -51,9 +51,9 @@ static uint mixed(uint t, uint3 i) {
 static uint mixed(uint, uint3) { return 0u; }
 #endif
 
-static uint position(device uint *out, uint v, float3 p) {
+static uint position(device uint *out, constant Args &a, uint v, float3 p) {
     bool good = all(isfinite(p)) && all(abs(p) <= FAR);
-    uint3 bits = good ? as_type<uint3>(p) : uint3(0x7FC00000u);
+    uint3 bits = good ? as_type<uint3>(p) : uint3(a.most);
     out[3u * v] = bits.x;
     out[3u * v + 1u] = bits.y;
     out[3u * v + 2u] = bits.z;
@@ -115,12 +115,12 @@ kernel void rt_quantised(const device uint *src [[buffer(0)]], device uint *out 
     uint d0 = word(src, a, 32u + a.arg * v), d1 = word(src, a, 36u + a.arg * v);
     float3 q = float3(uint3(d0 >> 8, ((d1 & 0xFFFFu) << 8) | (d0 & 0xFFu), d1 >> 16));
     float3 p = q * scale + offset;
-    TELL(1, position(out, v, mode == 0u ? p.zyx : (mode == 1u ? p.yzx : p)));
+    TELL(1, position(out, a, v, mode == 0u ? p.zyx : (mode == 1u ? p.yzx : p)));
 }
 
 kernel void rt_float3(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],
                       constant Args &a [[buffer(2)]] REPORT_ARG, uint v [[thread_position_in_grid]]) {
     float3 p = as_type<float3>(uint3(word(src, a, a.arg * v), word(src, a, a.arg * v + 4u), word(src, a, a.arg * v + 8u)));
-    TELL(1, position(out, v, p));
+    TELL(1, position(out, a, v, p));
 }
 "#;

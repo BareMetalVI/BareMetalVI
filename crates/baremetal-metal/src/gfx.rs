@@ -5001,8 +5001,9 @@ fn commits_traced() -> bool {
     *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_COMMITS"))
 }
 
-/// The completion line of [`commits_traced`].
+/// The completion line of [`commits_traced`], and the watch over structure refits.
 fn trace_done(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
+    structures::ended(serial, done);
     if commits_traced() {
         tracing::info!(
             "cb done #{serial} t={:.3} gpu_ms={:.1} failed={}",
