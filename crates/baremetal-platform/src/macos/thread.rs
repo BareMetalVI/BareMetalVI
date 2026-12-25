@@ -1,8 +1,10 @@
 //! pthread implementation of `thread` (through `std::thread`, which wraps
 //! them and takes the stack size).
 
+use std::ffi::{c_char, c_void};
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -15,6 +17,8 @@ unsafe extern "C" {
     fn pthread_setschedparam(thread: usize, policy: i32, param: *const [i32; 2]) -> i32;
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut [i32; 28], size: i32) -> i32;
     fn getpriority(which: i32, who: u32) -> i32;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
 }
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
@@ -147,6 +151,35 @@ pub fn current_priority() -> i32 {
     info[10]
 }
 
+/// What the calling thread has used so far on the fastest cores, then on the others: instructions,
+/// cycles, user and system time in nanoseconds. `None` where the system does not say.
+pub fn self_counts() -> Option<[[u64; 4]; 2]> {
+    type Counts = [[u64; 4]; 2];
+    type Call = unsafe extern "C" fn(kind: u32, counts: *mut Counts, size: usize) -> i32;
+    const TIME_CPI_PER_PERF_LEVEL: u32 = 4;
+    static CALL: OnceLock<Option<(Call, [u32; 2])>> = OnceLock::new();
+    let (call, [numer, denom]) = (*CALL.get_or_init(|| {
+        let mut timebase = [0; 2];
+        // By name: libsystem_kernel exports it without a public header, so a macOS may lack it.
+        // SAFETY: a lookup in the libraries already loaded, and a documented call.
+        let call = unsafe {
+            mach_timebase_info(&mut timebase);
+            dlsym(-2isize as *mut c_void, c"thread_selfcounts".as_ptr())
+        };
+        // SAFETY: the symbol has this shape (`thread_selfcounts` in Apple's open xnu source).
+        (!call.is_null()).then(|| (unsafe { std::mem::transmute::<*mut c_void, Call>(call) }, timebase))
+    }))?;
+    let mut counts = Counts::default();
+    // SAFETY: it fills at most the size it is told, for the calling thread.
+    if unsafe { call(TIME_CPI_PER_PERF_LEVEL, &mut counts, size_of::<Counts>()) } != 0 {
+        return None;
+    }
+    for ticks in counts.iter_mut().flat_map(|c| &mut c[2..]) {
+        *ticks = *ticks * u64::from(numer) / u64::from(denom);
+    }
+    Some(counts)
+}
+
 /// Of `BAREMETAL_TITLE_QOS=fixed`: above the title's threads, below what the system's own
 /// interface needs (macOS gives the interactive class 47 in the app in front).
 const FIXED_PRIORITY: i32 = 45;
@@ -252,6 +285,19 @@ pub fn promote_submit_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_counts_grow_with_the_work_of_the_thread_that_asks() {
+        let Some(before) = self_counts() else { return };
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
+        let after = self_counts().expect("it answered before");
+        let grown = |i: usize| after.iter().map(|c| c[i]).sum::<u64>() - before.iter().map(|c| c[i]).sum::<u64>();
+        assert!(grown(0) > 0 && grown(1) > 0);
+        assert!(grown(2) + grown(3) <= started.elapsed().as_nanos() as u64);
+    }
 
     #[test]
     fn current_id_caches_distinct_nonzero_thread_ids() {
