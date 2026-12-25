@@ -330,6 +330,12 @@ metrics! {
     TypedLost => ("typed_lost", Count),
     TypedCompared => ("typed_compared", Count),
     TypedDiffers => ("typed_differs", Count),
+    // Entries that showed a typed view when a table over them was read again for a command that does not read it as one:
+    // those still typed once all commands of the submission are prepared; those that are plain buffers then, as happens with
+    // `BAREMETAL_KEEP_TYPED_VIEWS=0`; and those that no command of this submission reads as typed, but one still on the GPU may.
+    TypedViewKept => ("typed_view_kept", Count),
+    TypedViewLost => ("typed_view_lost", Count),
+    TypedViewPast => ("typed_view_past", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -699,6 +705,7 @@ impl Metric {
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
                     | Self::TypedCompared | Self::TypedDiffers
+                    | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches

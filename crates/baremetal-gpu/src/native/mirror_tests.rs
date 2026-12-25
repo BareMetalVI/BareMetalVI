@@ -3937,7 +3937,7 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
     h.memory.mapped(0x7000_0000, 65536, &pool, 0);
     let generation = h.memory.generation();
-    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false), Err(Miss::Cold));
+    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false, false), Err(Miss::Cold));
     assert_eq!(h.miss_counter(Miss::Cold, None, None, Nothing::Foreign).reason.get(), Miss::Uncacheable);
     assert_eq!(h.miss_counter(Miss::Stale, None, None, Nothing::Foreign).reason.get(), Miss::Stale);
     assert_eq!(h.miss_counter(Miss::Disabled, None, None, Nothing::Foreign).reason.get(), Miss::Disabled);
@@ -3945,11 +3945,11 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
         crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0x7000_0000 + i * 256, 256));
         h.mirror(start + i * 32).unwrap();
     }
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Evicted));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false, false), Err(Miss::Evicted));
     h.memory.unmapped(0x7000_0000, 65536);
-    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false), Err(Miss::Stale));
+    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false, false), Err(Miss::Stale));
     h.cache_mirrors = false;
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Disabled));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false, false), Err(Miss::Disabled));
 }
 
 #[test]

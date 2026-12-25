@@ -967,7 +967,7 @@ mod tests {
             Self { records, host, heap }
         }
 
-        fn record(&self, index: usize, view: &View) { crate::descriptor::record(self.heap.start + index as u64 * 32, view.clone()); }
+        pub(super) fn record(&self, index: usize, view: &View) { crate::descriptor::record(self.heap.start + index as u64 * 32, view.clone()); }
 
         /// Whether slot `index` names a view that is no direct record's, and one of a typed buffer.
         fn named_view(&self, index: usize) -> Option<bool> {
@@ -977,7 +977,7 @@ mod tests {
         }
 
         /// A dispatch over each of `tables`: its first slot, its slots and those read as typed buffers.
-        fn list(&self, tables: &[(usize, usize, Option<u64>)]) -> NativeList<DirectRecording> {
+        pub(super) fn list(&self, tables: &[(usize, usize, Option<u64>)]) -> NativeList<DirectRecording> {
             let mut list = NativeList::default();
             for &(at, slots, typed) in tables {
                 let binding = Binding {
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     /// A buffer of four floats an element.
-    fn typed_view(at: u64, elements: u32) -> View {
+    pub(super) fn typed_view(at: u64, elements: u32) -> View {
         let (mut res, mut desc) = ([0; 14], [0; 16]);
         res[0] = 1;
         (desc[0], desc[1], desc[6], desc[10], desc[11]) = (2, 1, elements, at as u32, (at >> 32) as u32);
