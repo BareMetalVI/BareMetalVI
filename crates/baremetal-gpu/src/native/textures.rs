@@ -1461,9 +1461,9 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: FastMap<usize, u64>,
-    /// Small linear textures whose memory was written again, and their bytes (`at_use.rs`).
+    /// Small linear textures whose memory is written often, their bytes and uploads (`at_use.rs`).
     #[cfg(target_os = "macos")]
-    rewritten: Vec<(usize, usize)>,
+    rewritten: Vec<(usize, usize, u64)>,
 }
 
 impl Watch {

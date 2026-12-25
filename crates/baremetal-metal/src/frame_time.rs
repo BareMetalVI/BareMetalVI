@@ -448,11 +448,12 @@ metrics! {
     // copies given up under such work.
     CoveredUnderWay => ("covered_under_way", Count),
     // `BAREMETAL_TEXTURE_AT_USE`: small linear textures compared with memory at `ExecuteCommandLists`, their
-    // KiB, and those found changed; `verify`: old copies that a submission's tables name, and textures
-    // written after the submission that reads them.
+    // KiB, those found changed, and those that a full list lost; `verify`: old copies that a submission's
+    // tables name, and textures written after the submission that reads them.
     TextureAtUse => ("texture_at_use", Count),
     TextureAtUseKib => ("texture_at_use_kib", Count),
     TextureRenewed => ("texture_renewed", Count),
+    TextureAtUseOut => ("texture_at_use_out", Count),
     TextureOldRead => ("texture_old_read", Count),
     TextureWrittenLate => ("texture_written_late", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
@@ -667,8 +668,8 @@ impl Metric {
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
-                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureOldRead
-                    | Self::TextureWrittenLate
+                    | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureAtUseOut
+                    | Self::TextureOldRead | Self::TextureWrittenLate
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
