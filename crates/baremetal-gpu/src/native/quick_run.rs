@@ -401,14 +401,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         title.remove(&index);
                     }
                     match c.image {
-                        Some(key) => {
-                            if images.of.insert(index, key) != Some(key) {
-                                let list = images.entries.entry(key).or_default();
-                                if list.last() != Some(&index) {
-                                    list.push(index);
-                                }
-                            }
-                        }
+                        Some(key) => images.show(index, key),
                         None if clean && !images.of.is_empty() => {
                             images.of.remove(&index);
                         }

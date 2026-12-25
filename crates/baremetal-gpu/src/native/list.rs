@@ -605,13 +605,45 @@ impl std::ops::Deref for TitleViews {
     fn deref(&self) -> &Entries<TitleView> { &self.entries }
 }
 
+/// Adds entry `index`, which shows `key` from now on, to the list of those that do or did (`of` says which still do).
+#[inline]
+fn list_entry<K: Copy + Eq + std::hash::Hash>(
+    lists: &mut baremetal_core::fast_hash::HashMap<K, Vec<usize>>,
+    of: &Entries<K>,
+    key: K,
+    index: usize,
+) {
+    let list = lists.entry(key).or_default();
+    if list.len() == list.capacity() { trim_list(list, of, &key); }
+    list.push(index);
+}
+
+/// Before a list grows, the entries that show something else by now go, and the doubles: the title goes round in its heap
+/// for as long as it runs, and else only the release of its texture would cut a list.
+#[cold]
+fn trim_list<K: Eq>(list: &mut Vec<usize>, of: &Entries<K>, key: &K) {
+    list.retain(|i| of.get(i) == Some(key));
+    list.sort_unstable();
+    list.dedup();
+    // Room for as many again, so that an entry added costs the same however long the list is.
+    list.reserve(list.len() + 1);
+}
+
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
     pub(super) of: Entries<usize>,
-    pub(super) entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+}
+
+impl Shown {
+    /// Entry `index` now shows title texture `key`.
+    #[inline]
+    pub(super) fn show(&mut self, index: usize, key: usize) {
+        if self.of.insert(index, key) != Some(key) { list_entry(&mut self.entries, &self.of, key, index); }
+    }
 }
 
 /// [`NativeHeap::images`]: read only once the entries asked about are settled, as a light one is not in it.
@@ -668,7 +700,7 @@ impl SpannedEntries {
             self.dec_count(old_key);
         }
         *self.counts.entry(span.0).or_insert(0) += 1;
-        self.by_ref.entry(span).or_default().push(index);
+        list_entry(&mut self.by_ref, &self.of, span, index);
         old
     }
 
@@ -738,15 +770,11 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
-        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
+        let mut images = self.images.borrow_mut();
         match resource {
-            Some(r) => {
-                if of.insert(index, r) != Some(r) {
-                    entries.entry(r).or_default().push(index);
-                }
-            }
+            Some(r) => images.show(index, r),
             None => {
-                of.remove(&index);
+                images.of.remove(&index);
             }
         }
     }
@@ -819,8 +847,9 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         let mut own = self.own_buffers.borrow_mut();
         match resource {
             Some(r) => {
-                if own.of.insert(index, r) != Some(r) {
-                    own.entries.entry(r).or_default().push(index);
+                let OwnShown { of, entries } = &mut *own;
+                if of.insert(index, r) != Some(r) {
+                    list_entry(entries, of, r, index);
                 }
                 drop(own);
                 self.mark_slot_has_view(index);
@@ -837,6 +866,13 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn shows_own_at(&self, index: usize) -> bool {
         self.own_buffers.borrow().of.contains_key(&index)
+    }
+
+    /// How many entries the lists by texture (those of released ones too), own buffer and span hold ([`list_entry`]).
+    pub(super) fn listed(&self) -> usize {
+        let (images, own, spanned) = (self.images.0.borrow(), self.own_buffers.borrow(), self.spanned.borrow());
+        let lists = images.entries.values().chain(images.gone.values()).chain(own.entries.values());
+        lists.chain(spanned.by_ref.values()).map(Vec::len).sum()
     }
 
     /// The entries that show host-memory buffer `resource`, which they stop showing.

@@ -3472,6 +3472,69 @@ fn told_slots_show_what_a_full_scan_shows() {
     for key in keys { crate::descriptor::forget(key); }
 }
 
+/// The title goes round in its heap for as long as it runs. The lists of the entries that show a texture, a buffer of the
+/// host's own or a span stop growing with it, and name the same entries as lists from which nothing is ever taken.
+#[test]
+fn lists_of_entries_stop_growing_and_name_the_same_entries() {
+    use crate::descriptor::{View, record};
+    const SLOTS: usize = 128;
+    let h = NativeHost::new(Recording::default());
+    let (records, others) = (vec![[0u32; 8]; SLOTS], vec![[0u32; 8]; SLOTS]);
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
+    let other = h.heap(HeapKind::Resource, others.as_ptr() as u64, SLOTS).unwrap();
+    let keys: Vec<usize> = (0..6).map(|k| start as usize ^ (0x7012_0000 + k)).collect();
+    for &key in &keys { h.register_texture(key, &Rc::new(key)); }
+    let root = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, SLOTS)], ..Binding::default() };
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut shown = [None; SLOTS];
+    let mut whole = HashMap::<usize, Vec<usize>>::new();
+    let named = |whole: &HashMap<usize, Vec<usize>>, shown: &[Option<usize>], key: usize| {
+        let mut entries: Vec<usize> = whole[&key].iter().copied().filter(|&i| shown[i] == Some(key)).collect();
+        entries.sort_unstable();
+        entries.dedup();
+        entries
+    };
+    for round in 0..300 {
+        for i in 0..SLOTS {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Now and then a buffer, which no list names.
+            let key = keys.get((seed >> 32) as usize % 7).copied();
+            if let Some(key) = key && shown[i] != Some(key) { whole.entry(key).or_default().push(i); }
+            shown[i] = key;
+            record(start + i as u64 * 32, key.map_or(View::Constant(0, 0), |key| View::Shader(key, None)));
+            other.shows_own(i, key);
+            match key {
+                Some(key) => drop(other.spanned.borrow_mut().insert(i, ((key, key + 1), 1))),
+                None => drop(other.spanned.borrow_mut().remove(&i)),
+            }
+        }
+        h.remirror_tables(&root, Some(&binding));
+        for &key in &keys {
+            let mut entries = heap.entries_of(key, h.settle_shown(&heap, key));
+            entries.sort_unstable();
+            entries.dedup();
+            assert_eq!(entries, named(&whole, &shown, key), "round {round}");
+        }
+    }
+    let grown: usize = whole.values().map(Vec::len).sum();
+    let (images, others) = (heap.listed(), other.listed());
+    assert!(grown > 200 * SLOTS && images < 6 * SLOTS && others < 12 * SLOTS, "{images} and {others} entries, whole lists {grown}");
+    let mut spans = Vec::new();
+    other.spanned.borrow_mut().collect_stale(&Default::default(), &mut spans);
+    spans.sort_unstable();
+    spans.dedup();
+    assert_eq!(spans, (0..SLOTS).filter(|&i| shown[i].is_some()).collect::<Vec<_>>());
+    for key in keys {
+        assert_eq!(heap.take_entries(key, h.settle_shown(&heap, key)), named(&whole, &shown, key));
+        assert_eq!(other.take_own_entries(key), named(&whole, &shown, key));
+        crate::descriptor::forget(key);
+    }
+}
+
 #[test]
 fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     use crate::descriptor::{View, record};
