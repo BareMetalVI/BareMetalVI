@@ -368,7 +368,7 @@ fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
     let mut instances = [instance([0.0; 3], 1, 0xFF), instance([0.0; 3], 2, 0xFF), instance([12.0, 0.0, 0.0], 3, 0xFF)];
     // The first names a bottom level nobody built.
     (instances[0][14], instances[2][14]) = (0xDEAD_0000, other as u32);
-    let build = |dest, level| StructureOp::Build(Job { dest, flags: 0, level });
+    let build = |dest, level| StructureOp::Build(Job { dest, flags: 0, source: None, level });
     let ops = vec![
         build(BOTTOM, Level::Bottom(first)),
         build(other, Level::Bottom(second)),
