@@ -21,6 +21,10 @@ pub(super) struct Census {
     bottoms: FastMap<u64, Bottom>,
     /// By top level: the bottom levels its last build named, by instance.
     places: FastMap<u64, Vec<u64>>,
+    /// By bottom level: its builds so far. By top level: what its last build was made of, see
+    /// [`Top::same`].
+    made: FastMap<u64, u64>,
+    whole: FastMap<u64, u64>,
 }
 
 /// Metres from the camera that the bottom levels are sorted by.
@@ -37,6 +41,9 @@ struct Top {
     same_places: u64,
     /// Dispatches given it.
     bound: u64,
+    /// Builds that change nothing: from the instances of the build before, byte for byte, none of
+    /// whose bottom levels was built since (a copy onto one is not seen).
+    same: u64,
 }
 
 #[derive(Default)]
@@ -206,6 +213,7 @@ impl Census {
                 let p = unsafe { ptr.cast::<[f32; 3]>().read_unaligned() };
                 Some(g.transform.as_ref().map_or(p, |t| moved(t, p)))
             });
+        *self.made.entry(dest).or_default() += 1;
         let b = self.bottoms.entry(dest).or_default();
         b.builds += 1;
         (b.triangles, b.geometries) = (triangles, geometries.len());
@@ -288,6 +296,10 @@ impl Census {
                 }
             }
         }
+        let words = instances.iter().flatten().map(|&w| u64::from(w));
+        let made = named.iter().map(|b| self.made.get(b).copied().unwrap_or(0));
+        let whole = words.chain(made).fold(u64::from(flags), mix);
+        top.same += u64::from(self.whole.insert(at, whole) == Some(whole));
         top.same_places += u64::from(self.places.get(&at) == Some(&named));
         self.places.insert(at, named);
     }
@@ -409,7 +421,14 @@ mod tests {
         assert_eq!((b.nearest, &b.tops[..]), (Some(5.0), &[1][..]));
         let t = &census.tops[&1];
         assert_eq!((t.builds, t.flags, t.instances), (3, PREFER_FAST_BUILD, 7));
-        assert_eq!((t.met, t.same_places, t.bound), (3, 1, 1));
+        assert_eq!((t.met, t.same_places, t.bound, t.same), (3, 1, 1, 0));
+
+        // The same list again; then its bottom level was built, and once more.
+        for (built, same) in [(0, 1), (1, 1), (0, 2)] {
+            *census.made.entry(7).or_default() += built;
+            census.top(1, 0, &[instance(9.0, 0xFF, 7)], |_| true);
+            assert_eq!(census.tops[&1].same, same);
+        }
     }
 
     #[test]
