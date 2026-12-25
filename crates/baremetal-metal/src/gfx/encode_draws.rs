@@ -229,6 +229,7 @@ impl Metal {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::encode_dispatches::DISPATCHES;
     use super::super::{hold_encode_thread, set_encode_thread};
     use super::*;
     use crate::gfx::render_target_tests::green_pipeline;
@@ -420,6 +421,8 @@ pub(super) mod tests {
     fn a_pass_the_loop_refuses_stays_with_the_submitting_thread() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let _switched = Switched::to(&DRAWS, 2);
+        // The gates of an indirect draw would go there all the same, with a clone of the reader.
+        let _gates_stay = Switched::to(&DISPATCHES, 1);
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
         let (buf, at) = metal.host_buffer(256).unwrap();

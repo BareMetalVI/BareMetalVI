@@ -18,7 +18,7 @@ use crate::encode_parallel::{INLINE_TABLE, encode_gate_core, encode_gates_core};
 use baremetal_core::switches;
 use std::sync::Arc;
 
-static DISPATCHES: Live = Live::of(switches::ENCODE_DISPATCHES);
+pub(super) static DISPATCHES: Live = Live::of(switches::ENCODE_DISPATCHES);
 
 pub fn set_encode_dispatches(on: Option<bool>) {
     DISPATCHES.set(on);
