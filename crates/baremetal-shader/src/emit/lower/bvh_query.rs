@@ -588,6 +588,7 @@ impl Lower<'_> {
     ) -> Result<(), Why> {
         // Of each query its handle, its number and which structure it traces.
         let plan = crate::emit::queries::current();
+        let seated = plan.iter().flat_map(|p| &p.queries).any(|q| q.bounds.seated);
         let mut handles = Vec::new();
         for &(at, id) in queries {
             let planned = plan.iter().flat_map(|p| &p.queries).find(|q| q.query.at == at);
@@ -618,14 +619,33 @@ impl Lower<'_> {
         let of = |l: &mut Self, candidate: bool, (rq, _, k): (V, u32, u8)| -> Vec<V> {
             let c = l.cur;
             let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
+            let (id, contribution) = if candidate { (202, 214) } else { (208, 215) };
+            // What of them is the title's (`Bounds::seated`).
+            let low = |l: &mut Self, opcode: u32| {
+                let x = state(l, opcode);
+                if !seated {
+                    return x;
+                }
+                let mask = l.s.m.i32(0x00FF_FFFF);
+                l.s.m.bin(c, Bin::And, x, mask)
+            };
             match field {
                 Field::InstanceBase => vec![l.s.m.i32(0)],
+                Field::InstanceIndex if seated => {
+                    let (high, by) = (state(l, id), l.s.m.i32(16));
+                    let high = l.s.m.bin(c, Bin::LShr, high, by);
+                    let mask = l.s.m.i32(0xFF00);
+                    let high = l.s.m.bin(c, Bin::And, high, mask);
+                    let (low, by) = (state(l, contribution), l.s.m.i32(24));
+                    let low = l.s.m.bin(c, Bin::LShr, low, by);
+                    vec![l.s.m.bin(c, Bin::Or, high, low)]
+                }
                 // CommittedInstanceIndex / CandidateInstanceIndex.
                 Field::InstanceIndex => vec![state(l, if candidate { 201 } else { 207 })],
                 // InstanceID.
-                Field::InstanceId => vec![state(l, if candidate { 202 } else { 208 })],
+                Field::InstanceId => vec![low(l, id)],
                 // InstanceContributionToHitGroupIndex.
-                Field::InstanceContribution => vec![state(l, if candidate { 214 } else { 215 })],
+                Field::InstanceContribution => vec![low(l, contribution)],
                 // GeometryIndex, in the node's place: above its low byte.
                 Field::TriangleGeometry => {
                     let g = state(l, if candidate { 203 } else { 209 });
