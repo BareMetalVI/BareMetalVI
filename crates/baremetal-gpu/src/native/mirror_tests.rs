@@ -74,6 +74,7 @@ enum CapturedPass {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CapturedDispatch {
+    pipeline: usize,
     root: Vec<u8>,
     resources_len: usize,
     groups: [usize; 3],
@@ -468,6 +469,7 @@ impl GraphicsBackend for Recording {
                             dispatches
                                 .iter()
                                 .map(|d| CapturedDispatch {
+                                    pipeline: std::ptr::from_ref(d.pipeline) as usize,
                                     root: d.root.0.clone(),
                                     resources_len: d.resources.len(),
                                     groups: d.groups,
@@ -5899,6 +5901,35 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
         }]
     );
     assert!(pairs_prep.heap_ranges_complete);
+}
+
+/// `BAREMETAL_SHADER_OPT_B`: a program with a second form runs it, with the first's group size, and
+/// a program without one runs its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dispatch_runs_the_second_form_of_its_program() {
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_passes.set(true);
+    let queue = h.backend.create_queue().unwrap();
+    let [first, second, single] = [8, 4, 2].map(|x| Rc::new(ComputePso { pso: (), threads: [x, 1, 1], binding: None }));
+    let mut list = NativeList::default();
+    for pso in [&first, &single] {
+        list.set_compute_pipeline(pso);
+        list.dispatch(1, 1, 1).unwrap();
+    }
+    let ran = || {
+        h.execute(&queue, &[&list], &[], &[]).unwrap();
+        let passes = std::mem::take(&mut *h.backend.captured_passes.borrow_mut());
+        let dispatches = passes.into_iter().flat_map(|p| match p {
+            CapturedPass::Compute(all) => all,
+            other => panic!("{other:?}"),
+        });
+        dispatches.map(|d| (d.pipeline, d.threads_per_group[0])).collect::<Vec<_>>()
+    };
+    let at = |pso: &Rc<ComputePso<Recording>>| std::ptr::from_ref(&pso.pso) as usize;
+    assert_eq!(ran(), [(at(&first), 8), (at(&single), 2)]);
+    h.second_forms.borrow_mut().insert(Rc::as_ptr(&first) as usize, second.clone());
+    assert_eq!(ran(), [(at(&second), 8), (at(&single), 2)]);
 }
 
 #[test]

@@ -254,6 +254,40 @@ pub fn translate_threads(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { thread_counts: true, ..options() })
 }
 
+/// `BAREMETAL_SHADER_OPT_B`: the bits of the second form of compute programs; 0 without one.
+pub(super) fn second_bits() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| baremetal_core::switches::SHADER_OPT_B.value().trim().parse().unwrap_or(0))
+}
+
+/// What a second form's name ends in, for the pass timing to tell it from the first.
+pub(super) const SECOND: &str = " second";
+
+/// The second form of compute program `name`, with its name: `container` translated with
+/// [`second_bits`] besides the bits of `first`. `None` where they change nothing, and where they
+/// change what the program binds, which stays the first form's ([`binds_alike`]).
+pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(String, HostShader)> {
+    let shader_opt = second_bits();
+    if shader_opt == 0 {
+        return None;
+    }
+    let second = translate_cached(container, Options { shader_opt, ..options() });
+    let why = match second {
+        Ok(second) if second.dxil == first.dxil => return None,
+        Ok(second) if binds_alike(first, &second) => return Some((format!("{name}{SECOND}"), second)),
+        Ok(_) => "it binds other arguments".into(),
+        Err(e) => e,
+    };
+    tracing::warn!("{name} has no second form: {why}");
+    None
+}
+
+/// Whether a dispatch set up for `first` can run `second`: only their code differs.
+pub(super) fn binds_alike(first: &HostShader, second: &HostShader) -> bool {
+    threads_of(&first.dxil) == threads_of(&second.dxil)
+        && *second == HostShader { dxil: second.dxil.clone(), ..first.clone() }
+}
+
 /// A vertex shader's rectangle variant: guessed attribute strips or described output expansion.
 pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { rect_list: true, ..options() })
@@ -591,6 +625,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             })
             .collect();
         (left, made, failed)
+    }
+
+    /// Tells the host the second form ([`second_form`]) of each program in `made`, where it comes
+    /// right after the first; both are in the library.
+    pub fn pair_second_forms(&self, made: &[(String, HostShader)]) {
+        for pair in made.windows(2).filter(|pair| pair[1].0.ends_with(SECOND)) {
+            let [first, second] = [0, 1].map(|i| self.libraries.compute.get(&compute_key(&pair[i].1)));
+            if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(second))) = (first, second) {
+                self.host.backend.share_pipeline(&second.pso, &pair[1].0);
+                self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second.clone());
+            }
+        }
     }
 
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.

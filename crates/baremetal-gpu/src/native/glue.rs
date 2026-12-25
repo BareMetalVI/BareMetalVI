@@ -5677,9 +5677,11 @@ pub fn prepare_compute(
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut made, mut failed, mut completed) = (0, 0, 0);
-    let mut shaders = shaders.into_iter();
+    let mut shaders = shaders.into_iter().peekable();
     'batches: loop {
-        let batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
+        let mut batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
+        // A second form stays with its first.
+        batch.extend(shaders.next_if(|(name, _)| name.ends_with(super::shaders::SECOND)));
         if batch.is_empty() {
             break;
         }
@@ -5693,6 +5695,11 @@ pub fn prepare_compute(
             }
         }
         completed += batch.len();
+        with_title(|t| t.pair_second_forms(&batch));
+    }
+    if super::shaders::second_bits() != 0 {
+        let programs = with_title(|t| t.host.second_forms.borrow().len());
+        tracing::info!(programs, bits = super::shaders::second_bits(), "compute programs in two forms (BAREMETAL_SHADER_OPT_B)");
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
