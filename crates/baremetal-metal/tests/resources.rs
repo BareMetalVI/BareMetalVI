@@ -477,6 +477,34 @@ fn a_sampler_entrys_lod_bias_moves_samples_to_coarser_mips() {
     assert!(at(2.0).iter().all(|c| near(c[0], 50.0 / 255.0)), "bias 2: mip 2");
 }
 
+/// Metal makes a view for every cast the host allows, and is asked for no other (it ends the
+/// process instead of returning an error). Which formats meet over one title object is up to the
+/// title's allocator: views left in its heaps name the object address, whatever is made there next.
+#[test]
+fn metal_makes_every_view_the_cast_rule_allows() {
+    use Format::*;
+    let Some(m) = backend() else { return };
+    let written = [
+        R8Unorm, R8Uint, R16Float, R16Unorm, R16Uint, Rg8Unorm, R32Float, R32Uint, Rgba8Unorm, Rgba8Uint, Rg16Float,
+        Rg16Unorm, Rg16Uint, Rgb10a2Unorm, Rg11b10Float, Rgba16Float, Rgba16Unorm, Rgba16Uint, Rg32Float, Rg32Uint,
+        Rgba32Float, Rgba32Uint,
+    ];
+    let read = [
+        A8Unorm, R8Snorm, R8Sint, R16Snorm, R16Sint, Rg8Uint, Rg8Snorm, Rg8Sint, Bgr5a1Unorm, Abgr4Unorm, R32Sint,
+        Rgba8UnormSrgb, Bgra8Unorm, Bgra8UnormSrgb, Rgba8Snorm, Rgba8Sint, Rg16Snorm, Rg16Sint, Rgb10a2Uint,
+        Rgb9e5Float, Rgba16Snorm, Rgba16Sint, Rg32Sint, Rgba32Sint,
+    ];
+    let views = || written.into_iter().chain(read).chain([D16Unorm, D32Float, D32FloatS8, X32Stencil8]);
+    let textures = written.into_iter().map(|f| (f, true)).chain(written.into_iter().chain(read).map(|f| (f, false)));
+    for (from, target) in textures {
+        let t = m.create_texture(&TextureDesc { render_target: target, unordered_access: target, ..d2(from, 4, 4) }).unwrap();
+        for to in views() {
+            let view = ViewDesc { format: to, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+            assert_eq!(m.create_texture_view(&t, &view).is_ok(), from.color_castable(to), "{from:?} as {to:?}, target {target}");
+        }
+    }
+}
+
 #[test]
 fn texture_views_and_sampler_filters() {
     let Some(m) = backend() else { return };
@@ -538,6 +566,10 @@ fn texture_views_and_sampler_filters() {
     for format in [Format::R32Uint, Format::Rgb10a2Unorm, Format::Bgra8Unorm] {
         assert!(view(format).is_ok(), "{format:?}");
     }
+    // A stencil view has the texel size of a 64-bit colour texture, and is still no cast of it.
+    let wide = m.create_texture(&d2(Format::Rgba16Float, 2, 2)).unwrap();
+    let stencil = ViewDesc { format: Format::X32Stencil8, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY };
+    assert!(m.create_texture_view(&wide, &stencil).is_err());
     let bc = m.create_texture(&d2(Format::Bc7, 4, 4)).unwrap();
     let view = |format| m.create_texture_view(&bc, &ViewDesc { format, dim: None, mips: (0, 1), slices: (0, 1), swizzle: ViewDesc::IDENTITY });
     assert!(view(Format::Bc7Srgb).is_ok() && view(Format::Bc3).is_err() && view(Format::Rgba32Float).is_err());

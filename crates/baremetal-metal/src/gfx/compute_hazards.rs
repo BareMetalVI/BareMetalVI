@@ -888,7 +888,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     let same_pipe_free = *SAME_PIPE_FREE
         .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
     for d in dispatches {
-        carry = carry.max(d.barrier_before);
+        carry = carry.and(d.barrier_before);
         if d.indirect.is_none() && d.groups.contains(&0) {
             continue;
         }
@@ -998,7 +998,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             if start > 0
-                && (is_synthetic[start] || active[start].1 == BarrierBefore::TitleBuffers)
+                && (is_synthetic[start] || active[start].1.buffers_only())
                 && !prev_wave_tex
                 && !wave_tex
             {
@@ -1044,7 +1044,7 @@ impl History {
 
     fn advance(&mut self, next: &Wave, before: BarrierBefore, synthetic: bool) {
         let cover = match before {
-            BarrierBefore::TitleBuffers | BarrierBefore::Title => COVERED_TITLE,
+            _ if before.is_title() => COVERED_TITLE,
             _ if synthetic => COVERED_SYNTHETIC,
             _ => 0,
         };
@@ -1100,7 +1100,7 @@ fn plan_waves<T: Copy>(
         if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(&next) {
             dropped += 1;
             if mode == DependencyMode::Elide {
-                active[start].1 = BarrierBefore::None;
+                active[start].1 = active[start].1.left_out();
             }
             prior
                 .intervals
@@ -1719,7 +1719,7 @@ mod tests {
     #[test]
     fn a_listed_program_is_waited_for_and_no_other() {
         use crate::backend::{HeapAccess, Heaps};
-        use BarrierBefore::TitleBuffers;
+        use BarrierBefore::{Arguments, Plain, TitleBuffers};
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
@@ -1748,6 +1748,11 @@ mod tests {
             (dispatch(&other, 1, TitleBuffers), Some(TitleBuffers)),
             (dispatch(&other, 1, Required), Some(Required)),
             (dispatch(&other, 1, None), Some(None)),
+            // That arguments are made there is told by the next one that runs.
+            (dispatch(&other, 0, Arguments), Option::None),
+            (dispatch(&other, 1, None), Some(Arguments)),
+            (dispatch(&other, 0, Arguments), Option::None),
+            (dispatch(&other, 1, Plain), Some(Title)),
         ];
         let (dispatches, expected): (Vec<_>, Vec<_>) = dispatches.into_iter().unzip();
         let planned = plan_with_mode_scratch(

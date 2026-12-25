@@ -17,7 +17,8 @@ Off.
   wait counts and `pipe_offlock` (how long the title's threads, summed, spent on pipelines used for
   the first time: translating and linking their shaders and waiting for the compile, without the
   translation of compute shaders; `pipe_offlocks` counts the steps) (`Metric::light`), and the GPU
-  idle split below. A field it does not measure is left
+  idle split below. The steps of one command in 101 are timed all the same, see
+  [the submit thread](#the-submit-thread). A field it does not measure is left
   out of the line, not written as 0. Barrier hazard tracking for compute dispatches still runs. Test:
   `frame_time::tests::the_light_level_keeps_the_frame_figures_and_drops_what_is_timed_per_draw`.
 
@@ -52,6 +53,27 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
 Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or unset): one
 atomic load per command buffer and per pump. Test:
 `frame_time::tests::idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own`.
+
+## The submit thread
+
+- `submit_busy`: its jobs. Of it, `submit_held` is the title lock held by this thread (every
+  `hold_*` of its own, `drain_deferred`, `drain_retired`) and `submit_lock_wait` its waiting for
+  that lock; the rest runs without the lock (`sync_probe`, `sync_prepare` and what has no field).
+- `submit_cpu`: the processor time of the thread that writes the line since the last one. Less than
+  `submit_busy` is time it did not run in a job: waiting for a lock, or not scheduled.
+  `submit_system`: the kernel's part of it, page faults for the most. `submit_slow_core`: its part
+  on the slower type of core. `submit_instructions`, `submit_cycles`: what it ran in that time.
+  `prep_cpu`, `prep_system`, `prep_slow_core`, `prep_instructions`, `prep_cycles`: the same during
+  `prep`. All ten are 0 where macOS does not give a thread its counters.
+- With `3` the preparation of a command (`prep_draw`, `prep_dispatch`, `prep_other`, with the counts
+  `prep_draws`, `prep_dispatches`, `prep_others`) and its steps are timed for one command in 101 and
+  counted 101 times, less what the timers cost: right as a mean over many frames, not for one.
+  The steps: `prep_remirror` (table slots), `typed`, `args` with `prep_translated`, `prep_memory`,
+  `prep_view_addr`, `prep_locks`, `prep_pairs` and `prep_root_args` in it, `prep_ranges`,
+  `prep_resolve` (vertex, index and indirect buffers), and after the preparation `note_written`
+  and `more_records`. Test: `frame_time::tests::a_step_counts_for_all_commands_without_what_the_timers_in_it_cost`.
+- `prep_value_writes`: of `prep`, sorting the lists' value writes. `translate_guests`: handing the
+  title's own descriptors to the GPU's translation, part of `execute` outside `prep`.
 
 ## GPU waits (#23)
 
@@ -88,6 +110,12 @@ What the frame's command buffers wait for on the GPU before they start:
   limit, summed over the lists, in milliseconds; time saved on the CPU's hold, not frame time.
 - `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
   `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
+- `held_arrive_saved`: waiting lists that submissions no longer look at
+  ([`BAREMETAL_HELD_ARRIVE`](BAREMETAL_HELD_ARRIVE.md)), each time one does not. `held_arrive_looks`: looks at lists whose
+  waits hold, `held_arrive_lists`: the lists in them, `held_arrive`: their time, uploads included, on any thread.
+  It is part of `sync_named_ensure` and, on several threads, of the `sync_named_split` fields as well.
+  `held_arrive_wait_us`: the longest that the looks of one pump kept a list that could have gone, in microseconds.
+  `held_arrive_differs`, `held_arrive_missed`: faults that its `verify` found.
 
 ## Draws and dispatches on the encode thread (#1023)
 

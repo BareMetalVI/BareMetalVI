@@ -139,20 +139,51 @@ impl Default for HeapAccess<'_> {
 pub enum BarrierBefore {
     #[default]
     None,
+    /// Orders nothing (the title only read before it), but a buffer may be an indirect argument from
+    /// here on.
+    Arguments,
+    /// `TitleBuffers` that turns no buffer into an indirect argument: a record used after it was final
+    /// before it, by the console's own rules.
+    PlainBuffers,
     /// Title-recorded buffer-only barrier (`BUFFER_GROUP`): orders buffers without texture cache flush
     /// when adjacent waves do not touch texture/typed-buffer aliases.
     TitleBuffers,
+    /// `Title` that turns no buffer into an indirect argument.
+    Plain,
     Title,
     Required,
 }
 
 impl BarrierBefore {
     pub fn is_set(self) -> bool {
-        self != Self::None
+        !matches!(self, Self::None | Self::Arguments)
     }
 
     pub fn is_title(self) -> bool {
-        matches!(self, Self::TitleBuffers | Self::Title)
+        self.is_set() && self != Self::Required
+    }
+
+    pub fn buffers_only(self) -> bool {
+        matches!(self, Self::PlainBuffers | Self::TitleBuffers)
+    }
+
+    /// Whether a buffer may become an indirect argument at it. Unknown counts as may.
+    pub fn makes_arguments(self) -> bool {
+        !matches!(self, Self::None | Self::PlainBuffers | Self::Plain)
+    }
+
+    /// What stays of it where the order itself is not needed.
+    pub fn left_out(self) -> Self {
+        if self.makes_arguments() { Self::Arguments } else { Self::None }
+    }
+
+    /// Both, in front of one command: the stronger order, and arguments if either makes them.
+    pub fn and(self, other: Self) -> Self {
+        match (self.max(other), self.makes_arguments() || other.makes_arguments()) {
+            (Self::PlainBuffers, true) => Self::TitleBuffers,
+            (Self::Plain, true) => Self::Title,
+            (max, _) => max,
+        }
     }
 }
 
@@ -365,5 +396,32 @@ pub trait ComputeBackend {
     /// `encodeWaitForEvent` safe against Metal's 5-second `kIOGPUCommandBufferCallbackErrorTimeout`.
     fn supports_error_safe_event_wait(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BarrierBefore::{self, *};
+
+    #[test]
+    fn two_barriers_keep_the_stronger_order_and_the_arguments_of_either() {
+        const ALL: [BarrierBefore; 7] = [None, Arguments, PlainBuffers, TitleBuffers, Plain, Title, Required];
+        // 0 orders nothing, 1 the title's buffers, 2 all of the title's, 3 what the host needs.
+        let order = |b: BarrierBefore| match b {
+            _ if !b.is_set() => 0,
+            _ if b.buffers_only() => 1,
+            _ if b.is_title() => 2,
+            _ => 3,
+        };
+        assert_eq!(ALL.map(order), [0, 0, 1, 1, 2, 2, 3]);
+        assert_eq!(ALL.map(BarrierBefore::makes_arguments), [false, true, false, true, false, true, true]);
+        for a in ALL {
+            assert_eq!((order(a.left_out()), a.left_out().makes_arguments()), (0, a.makes_arguments()), "{a:?}");
+            for b in ALL {
+                let both = a.and(b);
+                assert_eq!(order(both), order(a).max(order(b)), "{a:?} and {b:?}");
+                assert_eq!(both.makes_arguments(), a.makes_arguments() || b.makes_arguments(), "{a:?} and {b:?}");
+            }
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use crate::backend::BarrierBefore;
 use crate::pass_timing::{Class, Facts};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
@@ -792,7 +793,8 @@ fn encode_gate_worker(
 }
 
 pub(super) enum ComputeGateOp<'a> {
-    Batch(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize)),
+    /// With the barrier in front of their wave where they are made one wave before it.
+    Batch(&'a [GateRecord<'a>], (&'a ProtocolObject<dyn MTLBuffer>, usize, usize), Option<BarrierBefore>),
     Single(
         Option<(&'a Buffer, *const u8, u32)>,
         (&'a Buffer, *const u8),
@@ -811,6 +813,8 @@ pub(super) struct ComputePass {
     pub(super) batch_gates: bool,
     pub(super) set_on_queue: bool,
     pub(super) dedup: bool,
+    /// Where in its buffer the copies made early start (`check_early`).
+    pub(super) early: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -824,10 +828,13 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     mut on_use_resource: impl FnMut(),
     mut on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
 ) -> Result<(), String> {
-    let ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup } = pass;
+    let ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup, early } = pass;
     let active = &planned.active;
     let mut gates = 0usize;
     let mut wave_end = 0usize;
+    let wave_from = |start: usize| start + 1 + active[start + 1..].iter().take_while(|(_, before)| !before.is_set()).count();
+    // The next wave's records are checked and in their place.
+    let mut checked = false;
     let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
     let mut bound_pso: Option<usize> = None;
     let mut bound_heaps: [Option<usize>; 2] = [None, None];
@@ -858,24 +865,35 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
         let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
         let gated = if batch_gates {
             if idx >= wave_end {
-                let mut end = idx + 1;
-                while end < active.len() && !active[end].1.is_set() {
-                    end += 1;
-                }
+                let wave = idx..wave_from(idx);
+                wave_end = wave.end;
                 if let Some((out, out_base)) = gate_out {
-                    batch_records.clear();
-                    for &(bd, _) in &active[idx..end] {
-                        if let Some(record) = bd.indirect {
-                            let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                    let next = early.and_then(|base| {
+                        let behind = active.get(wave_end)?.1;
+                        let next = wave_end..wave_from(wave_end);
+                        let is_final = !active[next.clone()].iter().any(|(_, before)| before.makes_arguments());
+                        is_final.then_some((next, base, Some(behind)))
+                    });
+                    let mut first = gates;
+                    for (wave, base, behind) in std::iter::once((wave, out_base, None)).chain(next) {
+                        batch_records.clear();
+                        for &(bd, _) in &active[wave] {
+                            if let Some(record) = bd.indirect {
+                                let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                            }
                         }
-                    }
-                    if !batch_records.is_empty() {
-                        encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, out_base, gates)))?;
-                        bound_pso = None;
+                        if !std::mem::take(&mut checked) && !batch_records.is_empty() {
+                            encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, base, first), behind))?;
+                            bound_pso = None;
+                            if behind.is_some() {
+                                checked = base == out_base;
+                                frame_time::count(Metric::CheckEarly, 1);
+                            }
+                        }
+                        first += batch_records.len();
                     }
                 }
-                wave_end = end;
             }
             match (d.indirect, gate_out) {
                 (Some(_), Some((out, out_base))) => {
@@ -1016,10 +1034,11 @@ fn encode_compute_planned_worker(
             batch_gates: shared.batch_gates,
             set_on_queue: shared.set_on_queue,
             dedup: shared.dedup,
+            early: None,
         },
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
         |op| match op {
-            ComputeGateOp::Batch(recs, out) => {
+            ComputeGateOp::Batch(recs, out, _) => {
                 encode_gates_into_worker(shared, ctx, &e, recs, out, None, true)
             }
             ComputeGateOp::Single(count, rec, pipe, out) => {
@@ -1124,6 +1143,15 @@ pub(super) fn prepare_render_pass_desc(
     desc.setRenderTargetHeight(rt_size.1);
     if targetless {
         desc.setDefaultRasterSampleCount(targetless_samples(dev));
+        let layers = rp.draws.iter().map(|d| match d.call {
+            DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. } => {
+                (d.pipeline.raster.layer_step * instance_count) as usize
+            }
+            _ => 0,
+        });
+        if let Some(layers) = layers.max().filter(|&layers| layers > 1) {
+            desc.setRenderTargetArrayLength(layers);
+        }
     }
     for (i, c) in rp.color.iter().enumerate() {
         // SAFETY: colour attachment index below 8.

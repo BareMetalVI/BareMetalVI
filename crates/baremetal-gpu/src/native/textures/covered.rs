@@ -51,6 +51,12 @@ pub(super) fn named_on() -> bool {
     super::super::ab::Switch::CoveredNamed.enabled(super::switch::on(super::switch::COVERED_NAMED))
 }
 
+/// Whether the levels that views show are kept.
+#[cfg(target_os = "macos")]
+fn keeps_levels() -> bool {
+    levels_on() || named_on() || super::shown::on()
+}
+
 /// The bytes from its start that a view of `info` from level `first` on covers.
 pub(in crate::native) fn covers(info: &TextureInfo, first: u8) -> usize {
     if first > 0 && levels_on() { info.layout.bytes_from(first.into()) as usize } else { info.size }
@@ -60,7 +66,7 @@ pub(in crate::native) fn covers(info: &TextureInfo, first: u8) -> usize {
 /// view before showed too.
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::native) struct Shown {
-    last: u8,
+    pub(super) last: u8,
     pub(super) sure: u8,
 }
 
@@ -71,7 +77,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(super) fn view_covers(&mut self, key: usize, info: &TextureInfo, first: u8) -> usize {
         use baremetal_metal::frame_time::{Metric, count};
         let smallest = info.layout.mips.len().saturating_sub(1) as u8;
-        if smallest == 0 || !levels_on() && !named_on() {
+        if smallest == 0 || !keeps_levels() {
             return info.size;
         }
         let last = first.min(smallest);
@@ -92,7 +98,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// in use, so it counts with what it shows.
     #[cfg(target_os = "macos")]
     pub(super) fn view_copied(&mut self, key: usize, first: u8) {
-        if levels_on() || named_on() {
+        if keeps_levels() {
             self.shown_levels.entry(key).or_insert(Shown { last: first, sure: first });
         }
     }
@@ -143,7 +149,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Placed texture `key` for a log line: where, what, and how much of it its views show.
     #[cfg(target_os = "macos")]
-    fn placed_line(&self, key: usize) -> String {
+    pub(super) fn placed_line(&self, key: usize) -> String {
         let info = self.textures.get(&key).map(|t| &t.info).or_else(|| self.pending.get(&key)).or_else(|| self.copies_of.get(&key).map(|c| &c.1));
         let Some(i) = info else { return format!("{key:#x}, gone since") };
         let first = self.shown_levels.get(&key).map_or(0, |s| s.sure);

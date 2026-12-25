@@ -144,9 +144,10 @@ impl Format {
     }
 
     /// Uncompressed colour formats that can view the same texels without copying or conversion.
-    /// Depth and block formats are outside this rule, even when their element sizes match.
+    /// Depth, stencil and block formats are outside this rule, even when their element sizes match.
     pub fn color_castable(self, to: Format) -> bool {
-        !self.is_depth() && !to.is_depth() && self.block().0 == 1 && self.block() == to.block()
+        let color = |f: Format| !f.is_depth() && f != Format::X32Stencil8 && f.block().0 == 1;
+        color(self) && color(to) && self.block() == to.block()
     }
 
     /// Bytes of one row of `width` texels (of blocks, for BC).
@@ -735,6 +736,9 @@ pub struct Raster {
     pub depth_clip: bool,
     /// Constant bias in depth units, slope scale, clamp; 0 0 0 is none.
     pub depth_bias: (f32, f32, f32),
+    /// Not 0: the vertex program was given layers to write (`emit::Options::instance_layers`), all
+    /// below this many times the draw's instances. A pass without targets gets that many.
+    pub layer_step: u32,
 }
 
 impl Default for Raster {
@@ -744,6 +748,7 @@ impl Default for Raster {
             wireframe: false,
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
+            layer_step: 0,
         }
     }
 }
@@ -1204,6 +1209,8 @@ mod tests {
             (D32Float, R32Float, false),
             (D16Unorm, R16Unorm, false),
             (D32FloatS8, Rgba16Float, false),
+            (X32Stencil8, Rgba16Float, false),
+            (X32Stencil8, Rg32Uint, false),
             (Bc1, Rgba16Float, false),
             (Bc7, Rgba32Uint, false),
             (Bc7, Bc7Srgb, false),

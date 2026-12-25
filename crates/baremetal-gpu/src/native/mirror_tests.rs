@@ -25,7 +25,7 @@ pub(in crate::native) struct Recording {
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
-    capture_details: Cell<bool>,
+    pub(super) capture_details: Cell<bool>,
     wraps: RefCell<Vec<(usize, usize)>>,
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
@@ -39,7 +39,7 @@ pub(in crate::native) struct Recording {
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
-    uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    pub(in crate::native) uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -2175,6 +2175,14 @@ impl CoveredCopies {
 
     /// As [`Self::place`], of a texture of `mips` levels that its view shows from level `first` on.
     pub(in crate::native) fn place_from(&mut self, at: usize, size: u32, mips: u32, first: u8) -> usize {
+        let (address, key, info) = self.placed(at, size, mips);
+        self.title.placed_view(address, key, 1, info, first, true);
+        assert!(self.title.host.knows(key));
+        key
+    }
+
+    /// Address, key and description of such a texture.
+    pub(in crate::native) fn placed(&self, at: usize, size: u32, mips: u32) -> (u64, usize, crate::native::textures::TextureInfo) {
         use crate::native::textures::{TextureInfo, placed_key};
         use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let address = self.memory.as_ptr() as u64 + at as u64;
@@ -2189,19 +2197,33 @@ impl CoveredCopies {
             depth_or_layers: 1, flags: 0, size: layout.size as usize, layout,
             memory: address as *const u8,
         };
-        self.title.placed_view(address, key, 1, info, first, true);
-        assert!(self.title.host.knows(key));
-        key
+        (address, key, info)
     }
 
     pub(in crate::native) fn show(&mut self, key: usize) -> Rc<NativeHeap<Recording>> {
-        let start = self.records.as_ptr() as u64;
-        let heap = self.title.host.heap(HeapKind::Resource, start, 1).unwrap();
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
-        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
-        assert!(self.title.host.mirror(start).unwrap());
+        let heap = self.show_from(key, 0, 1);
+        assert!(heap.shows_texture(key));
         heap
+    }
+
+    /// An entry that shows `count` levels of texture `key` from `first` on.
+    pub(in crate::native) fn show_from(&mut self, key: usize, first: u32, count: u32) -> Rc<NativeHeap<Recording>> {
+        let start = self.records.as_ptr() as u64;
+        let there = self.title.host.heap_at(start).map(|(heap, _)| heap);
+        let heap = there.unwrap_or_else(|| self.title.host.heap(HeapKind::Resource, start, 1).unwrap());
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, first, count);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        self.title.host.backend.capture_details.set(true);
+        self.title.host.mirror(start).unwrap();
+        heap
+    }
+
+    /// The host texture that the entry shows, and its first level shown and their number.
+    pub(in crate::native) fn entry(&self, heap: &NativeHeap<Recording>) -> (usize, (usize, usize)) {
+        let details = self.title.host.backend.details.borrow();
+        let Some(EntryDetail::Image(Some(view), _)) = details.get(&(&heap.heap as *const _ as usize, 0)) else { panic!("no view") };
+        (heap.heap.borrow()[&0].0, view.mips)
     }
 
     fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
@@ -3937,7 +3959,7 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
     h.memory.mapped(0x7000_0000, 65536, &pool, 0);
     let generation = h.memory.generation();
-    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false), Err(Miss::Cold));
+    assert_eq!(h.cached_mirror(&heap, 0, [0x55; 12], generation, 0, false, false), Err(Miss::Cold));
     assert_eq!(h.miss_counter(Miss::Cold, None, None, Nothing::Foreign).reason.get(), Miss::Uncacheable);
     assert_eq!(h.miss_counter(Miss::Stale, None, None, Nothing::Foreign).reason.get(), Miss::Stale);
     assert_eq!(h.miss_counter(Miss::Disabled, None, None, Nothing::Foreign).reason.get(), Miss::Disabled);
@@ -3945,11 +3967,11 @@ fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
         crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0x7000_0000 + i * 256, 256));
         h.mirror(start + i * 32).unwrap();
     }
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Evicted));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false, false), Err(Miss::Evicted));
     h.memory.unmapped(0x7000_0000, 65536);
-    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false), Err(Miss::Stale));
+    assert_eq!(h.cached_mirror(&heap, 2, record_at(start + 64), h.memory.generation(), 0, false, false), Err(Miss::Stale));
     h.cache_mirrors = false;
-    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false), Err(Miss::Disabled));
+    assert_eq!(h.cached_mirror(&heap, 0, record_at(start), generation, 0, false, false), Err(Miss::Disabled));
 }
 
 #[test]
@@ -4121,7 +4143,7 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
 
 /// A resource heap of 32 entries over `slots`, each a constant buffer view of its own in a mapped
 /// pool (#15).
-fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
+pub(super) fn constant_views(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHeap<Recording>> {
     h.memory().mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
     views_in(h, slots)
 }
@@ -5305,7 +5327,7 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.span_prune = true;
     h.refresh_spans();
     let spans = h.spans.borrow();
-    assert_eq!(spans.len(), super::IDLE_SPANS);
+    assert_eq!(spans.len(), super::IDLE_SPANS + 3, "shown spans and the one in use do not count towards the limit");
     assert!(spans.contains_key(&(0x5_0000_0000, 0x2_0000)), "heap-shown span 0 is kept");
     assert!(spans.contains_key(&sampler_span), "sampler-heap reference keeps its span");
     assert!(!spans.contains_key(&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)), "oldest unreferenced span 1 is pruned");

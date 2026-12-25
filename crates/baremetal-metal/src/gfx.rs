@@ -16,6 +16,8 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 pub(crate) mod fast_order;
 pub use fast_order::{fast_order_at_launch, set_fast_order, set_queue_fence};
+pub(crate) mod check_early;
+pub use check_early::set_check_early;
 mod compute_barriers;
 pub(crate) use compute_barriers::reads_dispatch_ranges;
 pub use compute_barriers::track_compute_hazards;
@@ -1353,9 +1355,9 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
     }
 }
 
-/// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
-/// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
-/// the rest); a depth view of a colour texture is not one of them.
+/// Whether a texture of `from` may be viewed as `to`: uncompressed colour formats of one texel
+/// size, or a block format and its sRGB or signed twin. Never wider than what Metal casts (it
+/// asserts on the rest); a depth or stencil view of a colour texture is not one of them.
 fn castable(from: Format, to: Format) -> bool {
     use Format::*;
     let twin = |f| match f {
@@ -1365,10 +1367,7 @@ fn castable(from: Format, to: Format) -> bool {
         Bc6hSigned => Bc6h,
         f => f,
     };
-    if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
-        return false;
-    }
-    if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
+    if from.block().0 == 1 { from.color_castable(to) } else { twin(from) == twin(to) }
 }
 
 fn tex_type(d: TexDim) -> MTLTextureType {
@@ -2906,6 +2905,7 @@ impl ResourceBackend for Metal {
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
         if format != source && !stencil && !castable(t.format, v.format) {
+            frame_time::count(Metric::ViewRefused, 1);
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
@@ -3867,7 +3867,8 @@ impl RenderPipeline {
 /// its draws run in. The title draws such passes with conservative rasterization (light volumes
 /// into a grid of screen tiles, 32 pixels a tile: a tile a volume touches anywhere takes the
 /// light), which Metal does not have. Four sample positions a pixel stand in for it: the pixel
-/// shader runs once for a pixel any of them covers.
+/// shader runs for a pixel any of them covers. As it writes memory it runs once for each that is
+/// covered (measured on an M5 Pro), which these shaders do not notice: they set bits and widen bounds.
 // shortcut: a primitive that crosses a pixel between all four sample positions is missed, where
 // conservative rasterization shades it; expand the primitives in a geometry step if a title's
 // lights are seen to drop out at the edges of their volumes.
@@ -4434,6 +4435,10 @@ impl crate::metal::Compiler {
         }
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
+        }
+        if d.raster.layer_step > 0 {
+            // SAFETY: a class Metal knows; layered pipelines are drawn with triangles only.
+            unsafe { pd.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
         }
         let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
@@ -5913,6 +5918,7 @@ impl Metal {
     fn retire_gate_rings(&self, mark: u64) {
         self.gate_ring.borrow_mut().retire_submitted(mark);
         self.gate_table_ring.borrow_mut().retire_submitted(mark);
+        self.compare_checks(mark);
     }
 
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
@@ -6134,23 +6140,31 @@ impl Metal {
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one ring-suballocated buffer slice.
         let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
-        let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
+        let mode_early = check_early::mode();
+        let gate_out = if records > 0 { Some(self.checked_copies(mode_early, records)?) } else { None };
+        let early = gate_out.as_ref().and_then(|&(_, off)| mode_early.place(off, records));
         let mut on_heaps = |heaps: &Heaps<'_, Metal>| {
             for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
         };
-        let pass = ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup: encode_dedup() };
+        let pass = ComputePass { barriers, mode, barriers_enabled, pass_buffer_only, batch_gates, set_on_queue, dedup: encode_dedup(), early };
+        // What compares the early copies is kept by this thread.
+        let reader = reader.filter(|_| mode_early != check_early::Mode::Verify);
         // SAFETY: a reader comes with dispatches that stay as they are while it has clones.
         if !unsafe { self.hand_over_dispatches(cb, &mut planned, reader, pass, records, &gate_out, &mut on_heaps) }? {
+            let mut twice = Vec::new();
             encode_compute_dispatches_into(
                 &e,
                 &planned,
                 pass,
                 gate_out.as_ref().map(|(g, off)| (&**g, *off)),
                 |op| match op {
-                    ComputeGateOp::Batch(recs, out) => {
-                        self.encode_gates_into(&e, recs, set_on_queue, out, None, true)
+                    ComputeGateOp::Batch(recs, out, early) => {
+                        if let (check_early::Mode::Verify, Some(behind)) = (mode_early, early) {
+                            twice.extend(recs.iter().zip(out.2..).map(|(r, at)| check_early::Twice { at, words: r.words, pipe: r.pipe, behind }));
+                        }
+                        self.encode_gates_into(&e, recs, set_on_queue, out, None, early.is_none())
                     }
                     ComputeGateOp::Single(count, rec, pipe, out) => {
                         self.encode_gate(&e, count, rec, 3, 2, set_on_queue, pipe, out)
@@ -6168,6 +6182,11 @@ impl Metal {
                     }
                 },
             )?;
+            if let Some((out, _)) = gate_out
+                && !twice.is_empty()
+            {
+                self.compare_later(out, twice);
+            }
         }
         if let Some(o) = order {
             o.update_compute(&e);

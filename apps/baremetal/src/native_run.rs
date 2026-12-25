@@ -419,6 +419,9 @@ pub fn run(
     unsafe {
         let scales = baremetal_loader::world_detail::asked(image.base(), image.info().size_of_image as usize);
         baremetal_gpu::native::title_scales::hold(&scales);
+        if let Some(places) = baremetal_loader::title_async::asked(image.base(), image.info().size_of_image as usize) {
+            baremetal_gpu::native::title_async::hold(places);
+        }
     }
     // The title's graphics go to a layer: the window's, or one with no window.
     let layer = baremetal_gpu::native::create_layer(crate::window::WIDTH, crate::window::HEIGHT)

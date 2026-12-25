@@ -141,7 +141,9 @@ fn pass_loop(
             pass,
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
             |op| match op {
-                ComputeGateOp::Batch(records, out) => gates.encode(e, records, out, true, &mut at),
+                ComputeGateOp::Batch(records, out, early) => {
+                    gates.encode(e, records, out, early.is_none(), &mut at)
+                }
                 ComputeGateOp::Single(count, record, pipe, out) => encode_gate_core(
                     &gates.gate,
                     None,
@@ -329,6 +331,7 @@ mod tests {
         let of = |n| dispatch(&metal, &first, (&buf, at), n);
         let mut pass = vec![of(1), of(2)];
         let out = metal.gate_buffer(pass.len()).unwrap();
+        let early = Cell::new(None);
         let notes = |pass: &[Dispatch<'_, Metal>]| {
             let planned = PlannedPass {
                 active: pass.iter().map(|d| (d, d.barrier_before)).collect(),
@@ -342,6 +345,7 @@ mod tests {
                 batch_gates: true,
                 set_on_queue: false,
                 dedup: true,
+                early: early.get(),
             };
             let gates = metal.gates_for(pass.len(), false).unwrap();
             let make = pass_loop(planned, settings, Some(out.clone()), gates);
@@ -372,6 +376,10 @@ mod tests {
         changed(&pass, "where their count is");
         pass[1].count = Some((&more, more_at.cast_const(), 2));
         changed(&pass, "which of them it is");
+        pass[1].barrier_before = BarrierBefore::Plain;
+        changed(&pass, "the barrier that makes no arguments");
+        early.set(Some(out.1));
+        changed(&pass, "a check one wave early");
         pass.swap(0, 1);
         changed(&pass, "the order");
         pass.pop();
@@ -384,6 +392,7 @@ mod tests {
     fn dispatches_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
         /// More records behind one barrier than a table that goes inline has.
         const MANY: usize = 150;
+        set_check_early(Some(true));
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let step = step(&metal);
@@ -404,9 +413,12 @@ mod tests {
             for n in 0..2 * MANY {
                 let mut d = of(1 + n, n as u64);
                 d.indirect = record;
-                if !n.is_multiple_of(MANY) {
-                    d.barrier_before = BarrierBefore::None;
-                }
+                d.barrier_before = match n {
+                    0 => BarrierBefore::Required,
+                    // Its records are checked in the wave before it.
+                    MANY => BarrierBefore::Plain,
+                    _ => BarrierBefore::None,
+                };
                 pass.push(d);
             }
             let (queue, fence) = (
@@ -433,6 +445,7 @@ mod tests {
                 assert_eq!(*got, n as u32, "live {live}, indirect dispatch {n}");
             }
         }
+        set_check_early(None);
     }
 
     /// The same of the gates of a render pass, whose draws stay here.
