@@ -451,6 +451,8 @@ fn lower_program_with(
         lower.loose_math = loose(shader_opt::LOOSE_MATH);
         lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
         lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
+        lower.s.tested_legacy_mul = loose(shader_opt::TESTED_LEGACY_MUL);
+        lower.s.own_checks = parts.native.stage == HwStage::Cs && bit(shader_opt::OWN_CHECKS);
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
@@ -1819,7 +1821,7 @@ impl<'a> Lower<'a> {
                 // wave per console wave, nothing exchanged between host waves.
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
-                    s.every_way = x.st.every_way;
+                    s.notes.every_way = x.st.every_way;
                     // A dispatch of thread counts divides each dimension by the host group the
                     // DXIL declares: a 2-D or 3-D console group made [lanes / 2, 1, 1] would
                     // launch the wrong threads, so that form is refused.
@@ -12219,7 +12221,12 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(byte_offset);
         let addr = self.s.m.bin(entry, Bin::Add, base, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        self.s.m.bin(entry, Bin::LShr, addr, shift)
+        let index = self.s.m.bin(entry, Bin::LShr, addr, shift);
+        let rp = &self.x.native.layout[param];
+        if self.s.own_checks && rp.root == RootType::Table && !sampler {
+            self.s.table_views.insert(index, (rp.slot, byte_offset >> 5));
+        }
+        index
     }
 
     /// The heap index of a descriptor every lane shares, computed in the
@@ -15385,6 +15392,14 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                // The tested legacy multiply gives 0 for a NaN: not where a test tells the two apart.
+                let classes = match &inst.fields {
+                    Fields::Valu(v) => Self::const_u32(&v.src[1]),
+                    _ => None,
+                };
+                if classes.is_none_or(|k| (k & 3 != 0) != (k & 0x60 != 0)) {
+                    self.s.tested_legacy_mul = false;
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)

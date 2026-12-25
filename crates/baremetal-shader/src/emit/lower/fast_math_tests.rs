@@ -2,7 +2,7 @@
 //! operations each changes, and which programs none does. Values: `baremetal-gpu`
 //! `loose_math_tests`.
 use super::Lowered;
-use super::shader_opt::{BITS, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX};
+use super::shader_opt::{BITS, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX, TESTED_LEGACY_MUL};
 use crate::ShaderError;
 use crate::emit::console_tests::lower_body;
 use crate::emit::export_tests::{element, lowered};
@@ -20,7 +20,7 @@ fn dxil(bits: u32, lower: impl Fn() -> Result<Lowered, ShaderError>) -> Vec<u8> 
 fn each_loose_bit_changes_its_own_operations() {
     // `v2` from `v0` and `v1`, and the bits that change it.
     for (name, op, bits) in [
-        ("v_mul_legacy_f32 v2, v0, v1", &[0x0E04_0300][..], LOOSE_LEGACY_MUL | LOOSE_MATH),
+        ("v_mul_legacy_f32 v2, v0, v1", &[0x0E04_0300][..], TESTED_LEGACY_MUL | LOOSE_LEGACY_MUL | LOOSE_MATH),
         ("v_mul_f32 v2, v0, v1", &[0x1004_0300], LOOSE_MATH),
         ("v_add_f32 v2, v0, v1", &[0x0604_0300], LOOSE_MATH),
         ("v_rcp_f32 v2, v0", &[0x7E04_5500], LOOSE_MATH),
@@ -33,9 +33,26 @@ fn each_loose_bit_changes_its_own_operations() {
         body.extend(op);
         let made = |bits| dxil(bits, || lower_body(&body, 64, false));
         let exact = made(0);
-        for bit in [LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX] {
+        for bit in [TESTED_LEGACY_MUL, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX] {
             assert_eq!(made(bit) != exact, bits & bit != 0, "{name}, bit {bit}");
         }
+    }
+}
+
+/// The tested multiply gives 0 for a NaN, and a test of the two apart may be the title's own mark.
+#[test]
+fn a_program_that_tells_a_nan_from_a_zero_keeps_its_multiplies() {
+    for (name, test, stays) in [
+        ("v_cmp_class_f32 vcc, v0, 3", &[0xD488_006A, 0x0201_0700][..], true),
+        ("v_cmp_class_f32 vcc, v0, 0x1f8", &[0xD488_006A, 0x0201_FF00, 0x1F8], true),
+        ("v_cmp_class_f32 vcc, v0, v1", &[0x7D10_0300], true),
+        ("v_cmp_class_f32 vcc, v0, 0x204", &[0xD488_006A, 0x0201_FF00, 0x204], false),
+    ] {
+        let mut body = vec![0x3A02_00AA, 0x0E04_0300]; // v_xor_b32 v1, 42, v0; v_mul_legacy_f32 v2, v0, v1
+        body.extend(test);
+        body.push(0x0204_0500); // v_cndmask_b32 v2, v0, v2, vcc
+        let made = |bits| dxil(bits, || lower_body(&body, 64, false));
+        assert_eq!(made(TESTED_LEGACY_MUL) == made(0), stays, "{name}");
     }
 }
 
@@ -65,7 +82,7 @@ fn programs_that_place_a_vertex_or_write_depth_stay_exact() {
         words.extend(exports.concat());
         words.push(0xBF81_0000); // s_endpgm
         let made = |bits| dxil(bits, || lowered(stage, io(), &words, outputs.clone(), vec![]));
-        for bit in [LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX] {
+        for bit in [TESTED_LEGACY_MUL, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX] {
             assert_eq!(made(bit) != made(0), loose, "{stage:?}, {} exports, bit {bit}", exports.len());
         }
     }

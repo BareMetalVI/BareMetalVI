@@ -991,6 +991,9 @@ pub struct Binding {
     pub typed_unchecked: bool,
     /// Whether `BAREMETAL_SHADER_OPT` bit 1073741824 changed the program (its dispatches are counted).
     pub every_way: bool,
+    /// The buffer reads nothing checks where the converter does not, of a program that checks its others itself
+    /// (`BAREMETAL_SHADER_OPT` bit 8192).
+    pub fixed_reads: Option<Vec<baremetal_shader::emit::FixedReads>>,
     /// Per-root-table bitmask of offsets `0..64` that may hold a CBV or read-only buffer SRV
     /// (excluding pure Texture/Sampler SRVs and UAVs) when every potentially buffer-reading
     /// resource-heap handle in the stage resolves to statically bounded offsets. `None` falls back
@@ -1034,6 +1037,7 @@ impl Default for Binding {
             has_typed_buffer_uav: false,
             typed_unchecked: false,
             every_way: false,
+            fixed_reads: None,
             bake_buf_masks: None,
             index_words: None,
             bake_meta_cache: BakeMetaCell::default(),
@@ -1330,6 +1334,7 @@ impl Binding {
         };
         let typed_buffers = info.typed_buffers;
         let typed_buf_masks = info.typed_buf_masks;
+        let notes = baremetal_shader::emit::Notes::of(&shader.dxil);
         Binding {
             dwords: shader.user_data_dwords() as usize,
             user_data: shader.user_data.clone(),
@@ -1381,8 +1386,8 @@ impl Binding {
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
             has_typed_buffer_uav: info.has_typed_buffer_uav,
             typed_unchecked: baremetal_core::switches::TYPED_WRITES_UNCHECKED.on(),
-            every_way: baremetal_shader::Container::parse(&shader.dxil)
-                .is_ok_and(|c| c.part(baremetal_shader::FourCC::PRIV).is_some()),
+            every_way: notes.every_way,
+            fixed_reads: notes.own_checks,
             bake_buf_masks: info.bake_buf_masks,
             index_words: info.index_words,
             bake_meta_cache: BakeMetaCell::default(),

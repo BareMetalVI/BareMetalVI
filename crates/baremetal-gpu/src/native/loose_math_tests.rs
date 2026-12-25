@@ -12,8 +12,9 @@ use baremetal_shader::emit::Options;
 const SRC: usize = 0x2_0000;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
-const ROWS: usize = 11;
+const ROWS: usize = 13;
 
+const TESTED_MUL: u32 = 2048;
 const LEGACY_MUL: u32 = 4194304;
 const MATH: u32 = 8388608;
 const MINMAX: u32 = 16777216;
@@ -50,6 +51,12 @@ const RESULTS: &[u32] = &[
     0xD5AE_010B, 0x0201_0102, // v_rsq_f32_e64 v11, |v2|
     0x0E14_070B, // v_mul_legacy_f32_e32 v10, v11, v3
     0xDC70_8200, 0x0002_0A01, // global_store_dword v1, v10, s[2:3] offset:512
+    0x2018_0680, // v_max_f32_e32 v12, 0, v3
+    0x0E14_190B, // v_mul_legacy_f32_e32 v10, v11, v12
+    0xDC70_8300, 0x0002_0A01, // global_store_dword v1, v10, s[2:3] offset:768
+    0x0E14_0702, // v_mul_legacy_f32_e32 v10, v2, v3
+    0x7E14_550A, // v_rcp_f32_e32 v10, v10
+    0xDC70_8400, 0x0002_0A01, // global_store_dword v1, v10, s[2:3] offset:1024
     0xBF81_0000, // s_endpgm
 ];
 
@@ -75,10 +82,22 @@ fn may(bits: u32, row: usize, [a, b, c]: [u32; 3], want: u32, got: u32) -> bool 
         }
         3 if bits & MATH != 0 => zero(a) || zeros || near(value(want).abs()),
         4..=8 if bits & MINMAX != 0 => zeros,
+        // A zero for a factor's NaN. (In row 11 the loose maximum makes both factors what the converter
+        // calls numbers. Metal's compiler would drop a test there, so that product stays as it was.)
+        9..=11 if bits & TESTED_MUL != 0 => zeros || nan(want) && zero(got),
         // A zero times an infinity from memory gives a NaN; beside the inverse root of zero, which
         // the program makes itself, the test stays.
         9 if bits & LEGACY_MUL != 0 => zeros || zero(a) || zero(b),
-        10 if bits & LEGACY_MUL != 0 => zeros || !finite(b),
+        10 | 11 if bits & LEGACY_MUL != 0 => zeros || !finite(b),
+        11 => zeros && bits & MINMAX != 0,
+        // The inverse of row 9's: of its zero for a NaN, and of a product too small for a number.
+        12 => {
+            let none = zero(a) || zero(b);
+            let small = !none && (value(a) * value(b)).abs() < 1.2e-38;
+            bits & TESTED_MUL != 0 && (nan(want) || small && !finite(want)) && got & 0x7FFF_FFFF == 0x7F80_0000
+                || bits & LEGACY_MUL != 0 && none
+                || bits & MATH != 0 && (none || small || zeros || near(value(want).abs()))
+        }
         _ => false,
     }
 }
@@ -97,7 +116,8 @@ fn inexact_forms_stay_near_the_exact_ones() {
     let f = Fixture::new(&t);
     let made = |shader_opt| translate_io(RESULTS, 4, 0, 64, Options { shader_opt, ..shaders::options() });
     let exact = made(0);
-    let loose = [LEGACY_MUL, MATH, MINMAX, LEGACY_MUL | MATH | MINMAX].map(|bits| (bits, made(bits)));
+    let loose = [LEGACY_MUL, MATH, MINMAX, LEGACY_MUL | MATH | MINMAX, TESTED_MUL, TESTED_MUL | MATH | MINMAX]
+        .map(|bits| (bits, made(bits)));
     assert!(loose.iter().all(|(_, cs)| cs.dxil != exact.dxil));
     let mut x = 0x2545_F491u32;
     let mut next = || {

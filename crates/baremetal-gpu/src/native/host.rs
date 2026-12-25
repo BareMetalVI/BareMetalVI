@@ -8092,6 +8092,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for k in *a..*b {
                     let Cmd::Dispatch {
                         pso,
+                        #[cfg(target_os = "macos")]
+                        root: title_root,
                         heaps: h,
                         groups: g_cnt,
                         ..
@@ -8109,7 +8111,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Both forms bind what the first does.
                     let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
                     #[cfg(target_os = "macos")]
-                    let second = second.filter(|s| pick.takes(s.program, s.place));
+                    let second = second.filter(|s| {
+                        pick.takes(s.program, s.place) && s.fits(self, prep.heap.as_ref().or(h.0.as_ref()), title_root)
+                    });
                     let second = second.map(|s| &s.pso);
                     in_second += u64::from(second.is_some());
                     dispatches.push(Dispatch {

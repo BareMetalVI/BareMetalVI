@@ -3,7 +3,7 @@
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
 use super::bitcode::{Attr, Md, Module, Ty, Uses, V, pred};
-use super::container::{self, Binding, Psv, SigElement};
+use super::container::{self, Binding, Notes, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -147,6 +147,12 @@ pub(crate) struct Shader {
     pub short_legacy_mul: bool,
     /// The same, taking memory and inputs for finite and a zero's sign for unimportant.
     pub loose_legacy_mul: bool,
+    /// The plain products, with a test for a NaN instead of the tests for a zero.
+    pub tested_legacy_mul: bool,
+    /// Give a compute program range checks of its own when finishing (`bitcode/own_checks.rs`).
+    pub own_checks: bool,
+    /// The heap indices of what lies at a fixed place in one of the title's tables: root parameter and entry.
+    pub table_views: crate::structure::Map<V, (u8, u32)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -184,9 +190,8 @@ pub(crate) struct Shader {
     /// The thread-group size the host runs, where it is not [`Self::threads`] (the console's):
     /// lockstep's paired form runs two console lanes a thread, so half as many threads.
     pub host_threads: Option<[u32; 3]>,
-    /// In the paired form only by bit 1073741824 of `BAREMETAL_SHADER_OPT`: the container says so
-    /// ([`FourCC::PRIV`](crate::FourCC::PRIV)).
-    pub every_way: bool,
+    /// What the container tells the host beside the code.
+    pub notes: Notes,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
@@ -244,6 +249,9 @@ impl Shader {
             sampler_choices: Vec::new(),
             short_legacy_mul: false,
             loose_legacy_mul: false,
+            tested_legacy_mul: false,
+            own_checks: false,
+            table_views: Default::default(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             structures: Vec::new(),
@@ -261,7 +269,7 @@ impl Shader {
             nonuniform_handles: 0,
             threads: None,
             host_threads: None,
-            every_way: false,
+            notes: Notes::default(),
             wave_size: None,
             lds_dwords: 0,
             lds: None,
@@ -684,8 +692,15 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        if self.short_legacy_mul || self.loose_legacy_mul {
+        if self.tested_legacy_mul && !self.loose_legacy_mul {
+            self.m.test_legacy_mul();
+        } else if self.short_legacy_mul || self.loose_legacy_mul {
             self.m.shorten_legacy_mul(self.loose_legacy_mul);
+        }
+        // Title memory needs the converter's checks: a page nothing is mapped at is an empty view.
+        if self.own_checks && self.memory.is_none() {
+            self.notes.own_checks = self.m.own_checks(&self.table_views);
+            if self.notes.own_checks.is_some() { self.flags |= flags::RAW_BUFFERS; }
         }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
@@ -1138,9 +1153,8 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        if self.every_way {
-            parts.push((b"PRIV", &[1, 0, 0, 0]));
-        }
+        let notes = self.notes.data();
+        parts.extend(notes.as_ref().map(|data| (b"PRIV", &data[..])));
         container::build(&parts)
     }
 
