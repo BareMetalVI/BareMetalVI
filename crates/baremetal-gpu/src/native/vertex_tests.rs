@@ -42,6 +42,8 @@ pub(super) struct Capture {
     // When set, `submit_passes` fails with it: (whether the command buffer committed, the pass
     // indices dropped from it).
     pub(super) refuse: std::cell::RefCell<Option<(bool, Vec<usize>)>>,
+    // The last submission's, which counts as being read until it is taken out.
+    reader: RefCell<Option<std::sync::Arc<()>>>,
 }
 
 pub(super) enum CapturedDescriptor {
@@ -102,6 +104,16 @@ impl GraphicsBackend for Capture {
             }
         }
         Ok(())
+    }
+
+    unsafe fn submit_passes_kept(
+        &self,
+        queue: &(),
+        work: &PassSubmission<'_, Self>,
+        reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
+        *self.reader.borrow_mut() = reader.cloned();
+        self.submit_passes(queue, work)
     }
 
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
@@ -234,6 +246,23 @@ fn a_submission_that_never_committed_pays_its_value_writes_on_the_cpu() {
     assert!(err.is_err(), "the backend refused the submission");
     assert_eq!(&mem[0x100..0x108], &[0xAB; 8], "the lost submission's first fill was not paid");
     assert_eq!(&mem[0x200..0x204], &[0x5A; 4], "the lost submission's second fill was not paid");
+}
+
+/// The backend can refuse a pass whose gates the encode thread has yet to make
+/// (`BAREMETAL_ENCODE_DISPATCHES`).
+#[test]
+fn a_refused_submission_is_held_while_it_is_read() {
+    let host = NativeHost::new(Capture::default());
+    *host.backend.refuse.borrow_mut() = Some((true, vec![0]));
+    let list = Rc::new(NativeList::default());
+    let owned = std::slice::from_ref(&list);
+    host.execute_held(&(), &[&*list], Some(owned), &[], &[]).unwrap_err();
+    let reader = host.backend.reader.take();
+    assert!(reader.is_some());
+    assert_eq!((host.held(), Rc::strong_count(&list)), (1, 2), "let go of too early");
+    drop(reader);
+    host.execute(&(), &[&NativeList::default()], &[], &[]).unwrap_err();
+    assert_eq!((host.held(), Rc::strong_count(&list)), (0, 1), "still held");
 }
 
 #[test]
