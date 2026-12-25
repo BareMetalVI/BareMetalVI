@@ -120,7 +120,7 @@ impl Drop for ReusableVec {
 /// Slab and pool capacities, which steady-state submissions must leave as they are.
 #[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct ArenaCaps {
+pub(in crate::native) struct ArenaCaps {
     prep_bufs: usize,
     prep_vertex: usize,
     prep_blit: usize,
