@@ -87,6 +87,14 @@ What the frame's command buffers wait for on the GPU before they start:
 - `value_late_pieces`, `value_late_slots`, `value_late_differs`, `value_late_named`, `value_late_missed`,
   `value_late_unjudged`: what [`BAREMETAL_VALUE_EVENTS=verify`](BAREMETAL_VALUE_EVENTS.md#verify) compared and found.
 
+## Draws on the encode thread (#1023)
+
+- `encode_draws`: that thread's time turning draws into Metal's calls (`BAREMETAL_ENCODE_DRAWS`), part of
+  `encode_replay`. `encode_draws_moved`: how many draws.
+- `encode_draws_back`: the submit thread's time taking the draws back afterwards, part of `execute`.
+- `encode_draws_checked`: with `BAREMETAL_ENCODE_DRAWS=verify`, the draws whose calls both threads made
+  and compared. `encode_draws_differs`: the render passes among them whose calls differed; a fault.
+
 ## Baseline counters (#2)
 
 Fields of the frame line (`1` and `2`):

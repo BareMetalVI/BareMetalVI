@@ -50,9 +50,13 @@ pub(super) mod write_watch;
 pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
 #[cfg(target_os = "macos")]
+pub(crate) mod life;
+#[cfg(target_os = "macos")]
 mod memory_trace;
 #[cfg(target_os = "macos")]
 pub(super) mod names;
+#[cfg(target_os = "macos")]
+pub(super) mod under_way;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 512;
@@ -2602,6 +2606,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let placed = (!is_placed_key(key) && info.format == 42)
             .then(|| self.placed.get(&(info.memory as u64)).map(|&(k, _)| k))
             .flatten();
+        #[cfg(target_os = "macos")]
+        life::made(key, &info);
         self.pending.insert(key, info);
         if let Some(placed) = placed {
             self.alias_placed_late(placed, key);
@@ -2868,7 +2874,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// before the write runs (a copy of a region keeps the rest).
     /// shortcut: what the title writes into its memory afterwards is not seen; when a title is
     /// found to refill a GPU-written texture from the CPU, upload a change again.
+    #[track_caller]
     pub fn gpu_written(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        life::note(key, "GPU write noted", std::panic::Location::caller());
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
@@ -3657,6 +3666,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             }
             let info = t.info.clone();
+            #[cfg(target_os = "macos")]
+            if self.stays_for_work(k) {
+                continue;
+            }
             if clear {
                 OVERLAP_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 OVERLAP_TRACE[3].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);

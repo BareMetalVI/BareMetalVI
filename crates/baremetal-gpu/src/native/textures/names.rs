@@ -16,15 +16,19 @@ pub(in crate::native) enum Mode {
     Verify,
 }
 
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        match baremetal_core::switches::NAMES_ONCE_A_FRAME.value().as_str() {
+impl Mode {
+    pub(super) fn of(value: &str) -> Self {
+        match value {
             "1" => Mode::On,
             "verify" => Mode::Verify,
             _ => Mode::Off,
         }
-    })
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| Mode::of(&baremetal_core::switches::NAMES_ONCE_A_FRAME.value()))
 }
 
 #[derive(Default)]
@@ -34,6 +38,7 @@ pub(super) struct FrameNames {
     pub(super) keys: HashSet<usize>,
     // SUBMIT_ORDER permits only one cached submission between sync and queue handoff.
     pub(super) in_flight: bool,
+    pub(super) under_way: super::under_way::UnderWay,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
@@ -95,6 +100,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.let_named_go(named);
         }
         self.budget.frame_names.in_flight = false;
+        self.names_under_way(self.host.backend.work_mark());
+        self.forget_done(|t, mark| t.host.backend.work_done(mark));
     }
 
     #[cfg(test)]
@@ -122,11 +129,16 @@ impl Title<Metal> {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
-            // `BAREMETAL_COVERED_NAMED`: every submission's names, also those a frame's first one
-            // stands in for below.
-            let own = super::covered::named_on().then(|| {
+            // `BAREMETAL_COVERED_NAMED` and `BAREMETAL_COVERED_UNDER_WAY`: every submission's names,
+            // also those a frame's first one stands in for below.
+            let bring_back = super::covered::named_on();
+            let under_way = self.budget.frame_names.under_way.mode != Mode::Off;
+            let own = (bring_back || under_way).then(|| {
                 let names = super::super::list_local::scan_names_for_lists(self, lists);
-                let covered: HashSet<usize> = names.iter().copied().filter(|&k| self.host.is_covered(k)).collect();
+                if under_way {
+                    self.note_names(lists, names.clone());
+                }
+                let covered: HashSet<usize> = names.iter().copied().filter(|&k| bring_back && self.host.is_covered(k)).collect();
                 if !covered.is_empty() {
                     self.bring_back_named(super::super::list_local::namers(self, lists, &covered));
                 }

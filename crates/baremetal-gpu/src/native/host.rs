@@ -314,6 +314,8 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "arena.rs"]
 mod arena;
+#[path = "held.rs"]
+mod held;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
 #[path = "note_written.rs"]
@@ -403,6 +405,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     direct_stamps: RefCell<Vec<(usize, MirrorStamp)>>,
     #[cfg(target_os = "macos")]
     slots: slot_runs::SlotRuns,
+    #[cfg(target_os = "macos")]
+    typed_once: slot_runs::TypedOnce<B::Descriptor>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -417,6 +421,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     submit_arena: RefCell<arena::SubmitArena<B>>,
+    held: RefCell<held::HeldSubmissions<B>>,
     /// What `prep` made of the submission's `Cmd::Structures`, for its passes.
     #[cfg(target_os = "macos")]
     structures: RefCell<std::collections::VecDeque<Option<Rc<dyn std::any::Any>>>>,
@@ -453,7 +458,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     released: RefCell<Vec<usize>>,
     /// Released pools whose buffers and memory are kept until the work submitted before the host
     /// heard of the release has finished ([`Self::let_go_of_pools`]).
-    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
+    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer, B::Descriptor>>>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
@@ -595,12 +600,14 @@ const SPAN_GRACE: u64 = 64;
 /// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
 /// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
 /// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
-/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
-struct HeldPools<Buf> {
+/// the buffers (pool buffers and invalidated title aliases) kept alive, the textures over them that
+/// `BAREMETAL_TYPED_ONCE` kept, and the released pool ids.
+struct HeldPools<Buf, D> {
     release_gen: u64,
     mark: Option<u64>,
     flushed: bool,
     buffers: Vec<Rc<Buf>>,
+    textures: Vec<D>,
     ids: Vec<usize>,
 }
 
@@ -1125,6 +1132,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_stamps: RefCell::default(),
             #[cfg(target_os = "macos")]
             slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS), baremetal_core::switches::SLOT_VIEWS.on()),
+            #[cfg(target_os = "macos")]
+            typed_once: slot_runs::TypedOnce::new(PrepMode::read(&baremetal_core::switches::TYPED_ONCE)),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -1137,6 +1146,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
             submit_arena: RefCell::default(),
+            held: RefCell::default(),
             #[cfg(target_os = "macos")]
             structures: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
@@ -1521,6 +1531,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// parameter, not unmapped memory).
     pub fn failed(&self) -> u64 {
         self.failed.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held.borrow().count()
     }
 
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
@@ -2128,6 +2143,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mark: self.backend.work_mark(),
             flushed: false,
             buffers: kept,
+            #[cfg(target_os = "macos")]
+            textures: self.typed_once.release(&gone),
+            #[cfg(not(target_os = "macos"))]
+            textures: Vec::new(),
             ids: gone.clone(),
         });
         self.released.borrow_mut().extend(gone);
@@ -2172,7 +2191,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let Some(batch) = gone else { break };
             self.backend.reclaim_completed();
-            drop(batch.buffers);
+            drop((batch.textures, batch.buffers));
             for id in batch.ids {
                 super::memory::let_go_of_pool(id);
             }
@@ -4958,6 +4977,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 back.extend(written.iter().copied());
             }
             self.gpu_written.borrow_mut().extend(written.iter().copied());
+            #[cfg(target_os = "macos")]
+            super::textures::life::bound(self, root, binding, &written);
             written.clear();
         }
         *self.note_written_scratch.borrow_mut() = written;
@@ -5221,6 +5242,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Each part of the table not known clean is read on its own.
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
+            #[cfg(target_os = "macos")]
+            self.keep_texels(h, gap_at..gap_end);
             self.settle(h, gap_at..gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
@@ -5446,7 +5469,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None => b.typed_buf_masks,
         });
         #[cfg(target_os = "macos")]
-        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates();
+        let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates() || self.typed_once.verifies();
         #[cfg(not(target_os = "macos"))]
         let direct_typed_candidates = |_: &NativeHeap<B>| false;
         let heap_typed = binding.is_some_and(|b| {
@@ -5459,6 +5482,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
         {
+            #[cfg(target_os = "macos")]
+            self.typed_once.count_skipped();
             return;
         }
         let memory = self.memory.generation();
@@ -5565,7 +5590,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             #[cfg(target_os = "macos")]
-            self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            {
+                self.verify_typed_once(h, *at..end, slot_mask, (memory, epoch));
+                self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            }
         }
         if heap_typed
             && let Some(h) = heap
@@ -7544,6 +7572,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
+        self.execute_held(queue, lists, None, waits, signals)
+    }
+
+    /// With `owned`, which is `lists` again, the backend may read them after this too ([`held`]).
+    pub(super) fn execute_held(
+        &self,
+        queue: &B::Queue,
+        lists: &[&NativeList<B>],
+        owned: Option<&[Rc<NativeList<B>>]>,
+        waits: &[(&Rc<B::Fence>, u64)],
+        signals: &[(&B::Fence, u64)],
+    ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
@@ -7629,6 +7669,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             arena: Some(self.submit_arena.take()),
         };
         let arena = restore.arena.as_mut().expect("taken above");
+        self.held.borrow_mut().let_go(arena);
         let caps_before = arena.snapshot_caps();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
@@ -8394,14 +8435,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         gpu_waits.extend(waits.iter().map(|(f, v)| (&***f, *v)));
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
+        let work = PassSubmission {
+            waits: &gpu_waits,
+            passes: &passes,
+            signals,
+        };
+        let held = owned.map(|_| held::Held::default());
+        let reader = held.as_ref().map(|held| &held.reader);
+        // SAFETY: `held` keeps the draws and all they borrow until nobody else has the reader.
+        let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
+        let held = held.zip(owned).and_then(|(held, lists)| held.take(&mut passes, lists));
         // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
@@ -8484,6 +8527,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         pass_slabs.cmds.put_from(cmds);
         pass_slabs.dropped.put_from(dropped);
+        if let Some(held) = held {
+            self.held.borrow_mut().keep(held, &mut arena.prep);
+        }
         arena.clear();
         arena.record_growth(&caps_before);
         submitted.map_err(|e| e.to_string())

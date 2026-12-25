@@ -2221,6 +2221,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         } else {
             t.submit(queue as usize, segments);
         }
+        t.log_dispatches();
         t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
         // interval, so the title's first store into each is seen.
@@ -8676,6 +8677,7 @@ pub(crate) fn copy_texture_region(
     const SUBRESOURCE: u32 = 0;
     const FOOTPRINT: u32 = 1;
     let dst_origin = [origin[0] as usize, origin[1] as usize, origin[2] as usize];
+    super::textures::life::copy(&dst, origin, &src, source_box);
     match (dst.kind, src.kind) {
         (SUBRESOURCE, SUBRESOURCE) => {
             let (Some(src_info), Some(dst_info)) = (

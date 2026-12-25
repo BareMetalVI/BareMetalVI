@@ -1137,6 +1137,19 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// [`Self::submit_passes`], after which the backend may go on reading the render passes' draws
+    /// on another thread, as long as it holds a clone of `reader`; without one it may not.
+    ///
+    /// # Safety
+    /// Until then the draws, and all they borrow, stay where and as they are.
+    unsafe fn submit_passes_kept(
+        &self,
+        queue: &Self::Queue,
+        work: &PassSubmission<'_, Self>,
+        _reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
+        self.submit_passes(queue, work)
+    }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws

@@ -317,6 +317,15 @@ metrics! {
     SlotBehind => ("slot_behind", Count),
     SlotOvertaken => ("slot_overtaken", Count),
     SlotOldImage => ("slot_old_image", Count),
+    // `BAREMETAL_TYPED_ONCE`: buffers that shaders read as typed, written as such in the read of a submission's slots, and
+    // left to their commands; commands with such shaders that found none left to do; entries kept as they are as a command
+    // looked at its tables again; `verify`: entries compared, and those that differ.
+    TypedOnce => ("typed_once", Count),
+    TypedLeft => ("typed_left", Count),
+    TypedSkipped => ("typed_skipped", Count),
+    TypedKept => ("typed_kept", Count),
+    TypedCompared => ("typed_compared", Count),
+    TypedDiffers => ("typed_differs", Count),
     ToldTake => ("told_take", Ms),
     ToldSlots => ("told_slots", Count),
     ToldCopied => ("told_copied", Count),
@@ -430,6 +439,9 @@ metrics! {
     CoveredDraw => ("covered_draw", Count),
     CoveredKib => ("covered_kib", Count),
     CoveredNoRoom => ("covered_no_room", Count),
+    // `BAREMETAL_COVERED_UNDER_WAY`: covered copies kept for work the GPU had not finished; `verify`:
+    // copies given up under such work.
+    CoveredUnderWay => ("covered_under_way", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -501,6 +513,11 @@ metrics! {
     EncodeReplays => ("encode_replays", Count),
     EncodeRefused => ("encode_refused", Count),
     EncodeDrain => ("encode_drain", Ms),
+    EncodeDraws => ("encode_draws", Ms),
+    EncodeDrawsMoved => ("encode_draws_moved", Count),
+    EncodeDrawsBack => ("encode_draws_back", Ms),
+    EncodeDrawsChecked => ("encode_draws_checked", Count),
+    EncodeDrawsDiffers => ("encode_draws_differs", Count),
     EncRenderParallel => ("enc_render_parallel", Count),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),
@@ -632,9 +649,11 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
+                    | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
+                    | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
-                    | Self::CoveredKib | Self::CoveredNoRoom
+                    | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
@@ -646,6 +665,8 @@ impl Metric {
                     | Self::SlotTime | Self::SlotRuns | Self::SlotReads | Self::SlotViews | Self::SlotStrided
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::SlotDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
+                    | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedCompared
+                    | Self::TypedDiffers
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches

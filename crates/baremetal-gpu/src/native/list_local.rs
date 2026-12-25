@@ -1742,6 +1742,26 @@ pub(super) fn namers(t: &MetalTitle, lists: &glue::Lists, keys: &baremetal_core:
     found
 }
 
+/// All placed textures that shaders of `lists` or of a held segment take from a table, as [`namers`],
+/// with every program that does.
+pub(super) fn placed_readers(t: &MetalTitle, lists: &glue::Lists) -> super::textures::under_way::Readers {
+    let views = crate::descriptor::view_records();
+    let mut seen = baremetal_core::fast_hash::HashSet::default();
+    let mut found = super::textures::under_way::Readers::default();
+    each_table(t, lists, |_, h, slot, span, binding| {
+        let declared = super::host::table_declared_count(slot, binding).unwrap_or(span.len());
+        if !seen.insert((h.start, span.start, declared, binding.map(std::ptr::from_ref))) {
+            return;
+        }
+        for index in span.take(declared) {
+            let Ok(crate::descriptor::View::Placed(_, res, d)) = views.get(t.host.entry_record(h, index)) else { continue };
+            let key = super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, res);
+            found.entry(key).or_default().insert(binding.map_or("no name", |b| &b.name).to_string());
+        }
+    });
+    found
+}
+
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
 pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists, mut prepared: Option<named_offlock::Prepared>) {

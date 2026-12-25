@@ -3085,6 +3085,9 @@ impl<'a> Lower<'a> {
                 if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
                     return Err(unsupported(0, "a group barrier some threads could go round"));
                 }
+                if self.s.m.loop_ends_apart() {
+                    return Err(unsupported(0, "a loop whose ways out bring different values"));
+                }
             }
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {

@@ -17,6 +17,7 @@ pub(super) enum Switch {
     PlainReads,
     TextureHelpers,
     EncodeThread,
+    EncodeDraws,
     SyncNamedOfflock,
     ArgPlan,
     BarrierAfter,
@@ -46,14 +47,16 @@ pub(super) enum Switch {
     CoveredLevels,
     CoveredNamed,
     RayQueries,
+    TypedOnce,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 33] = [
+    const ALL: [(Self, switches::Switch); 35] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::EncodeThread, switches::ENCODE_THREAD),
+        (Self::EncodeDraws, switches::ENCODE_DRAWS),
         (Self::SyncNamedOfflock, switches::SYNC_NAMED_OFFLOCK),
         (Self::ArgPlan, switches::ARG_PLAN),
         (Self::BarrierAfter, switches::COMPUTE_BARRIER_AFTER),
@@ -83,6 +86,7 @@ impl Switch {
         (Self::CoveredLevels, switches::COVERED_LEVELS),
         (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
+        (Self::TypedOnce, switches::TYPED_ONCE),
     ];
 
     /// The switch whose full name is `name`.
@@ -406,6 +410,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
             word.store(set, Relaxed);
         }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
+        baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
