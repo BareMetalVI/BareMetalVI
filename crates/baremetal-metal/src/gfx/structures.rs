@@ -474,22 +474,32 @@ fn raw_buffer(
         .ok_or(Refusal::Device)
 }
 
-/// Writes `value` at `at` of a shared buffer the GPU is not reading.
+/// A shared buffer the GPU is not reading. Metal is asked once where it is and how long: that takes
+/// longer than a write, and a top level's is written in more than ten thousand places.
+struct Memory<'a> {
+    at: *mut u8,
+    len: usize,
+    _of: &'a RawBuffer,
+}
+
+impl Memory<'_> {
+    fn of(buffer: &RawBuffer) -> Memory<'_> {
+        Memory {
+            at: buffer.contents().as_ptr().cast(),
+            len: buffer.length(),
+            _of: buffer,
+        }
+    }
+
+    fn write<T: Copy>(&self, at: usize, value: T) {
+        assert!(at + size_of::<T>() <= self.len, "a write past the buffer");
+        // SAFETY: inside the shared buffer, checked above; nothing reads it until it is committed.
+        unsafe { self.at.add(at).cast::<T>().write_unaligned(value) };
+    }
+}
+
 fn write<T: Copy>(buffer: &RawBuffer, at: usize, value: T) {
-    assert!(
-        at + size_of::<T>() <= buffer.length(),
-        "a write past the buffer"
-    );
-    // SAFETY: inside the shared buffer, checked above; nothing reads it until it is committed.
-    unsafe {
-        buffer
-            .contents()
-            .as_ptr()
-            .cast::<u8>()
-            .add(at)
-            .cast::<T>()
-            .write_unaligned(value)
-    };
+    Memory::of(buffer).write(at, value);
 }
 
 fn in_bounds(transform: &[f32; 12]) -> bool {
@@ -1061,20 +1071,20 @@ impl Structures {
             (records + count * size_of::<Record>()).next_multiple_of(size_of::<Place>());
         let starts_at = places_at + size_of_val(&places[..]);
         let side = self.side(dev, starts_at + 4 * count)?;
-        write(
-            &side,
+        let to = Memory::of(&side);
+        to.write(
             COUNT_AT + 4,
             [places_at, starts_at - places_at].map(|n| n as u32),
         );
-        write(&side, NO_PLACE as usize, Place::default());
+        to.write(NO_PLACE as usize, Place::default());
         for (i, place) in places.iter().enumerate() {
-            write(&side, places_at + i * size_of::<Place>(), *place);
+            to.write(places_at + i * size_of::<Place>(), *place);
         }
         // What stands at `at` in the level, and in the tables beside it.
         let put = |at: usize, record: Record, contribution: u32, start: u32| {
-            write(&side, records + at * size_of::<Record>(), record);
-            write(&side, CONTRIBUTIONS_AT + 4 * at, contribution);
-            write(&side, starts_at + 4 * at, start);
+            to.write(records + at * size_of::<Record>(), record);
+            to.write(CONTRIBUTIONS_AT + 4 * at, contribution);
+            to.write(starts_at + 4 * at, start);
         };
         for (i, (d, &(bottom, met))) in instances.iter().zip(&of).enumerate() {
             let at = match &seated {
