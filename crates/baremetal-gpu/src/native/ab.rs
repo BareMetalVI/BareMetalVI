@@ -428,9 +428,6 @@ mod tests {
             "NOT_A_SWITCH=1;60s",
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
-            "SUBMIT_LEAD=1;60s",
-            "TITLE_QOS=1;60s",
-            "VALUE_EVENTS=1;60s",
             "SHADER_OPT=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
@@ -443,8 +440,14 @@ mod tests {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
         assert!(Schedule::parse("HIT_SKIP=1;2s").is_ok());
-        let fast = Schedule::parse("FAST_ORDER=0;60s").is_ok();
-        assert_eq!(fast, baremetal_metal::gfx::fast_order_at_launch(), "only a run that made plain events");
+        for (spec, on) in [
+            ("FAST_ORDER=0;60s", baremetal_metal::gfx::fast_order_at_launch()),
+            ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
+            ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
+            ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
+        ] {
+            assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
+        }
     }
 
     #[test]

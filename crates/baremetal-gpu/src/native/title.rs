@@ -3535,7 +3535,7 @@ mod gpu_wait_lowering_tests {
             p_done.write_value(flag_done, 1, 4);
             t.submit_synced(1, vec![(p_done, vec![])]);
             let _ = t.host.backend.take_submits();
-            if let Some((vf, seq)) = t.lower.borrow().value_fences.get(&0).cloned() {
+            if let Some((vf, seq)) = t.lower.borrow().value_fences.values().next().cloned() {
                 t.host.backend.signal(&vf, seq);
             }
             let wait_done = Wait { address: flag_done, bytes: 4, comparison: 3, reference: 1, mask: u32::MAX as u64 };
@@ -3808,7 +3808,7 @@ mod gpu_wait_lowering_tests {
         // 4. Even after frame 1 completes on GPU (advancing memory 7067 -> 7068), consumer on q3
         // waiting on `sem_a >= 7069` still lowers cleanly to `seq2`!
         unsafe { (&*((base + 0x100) as *const AtomicU64)).store(7068, Ordering::Release) };
-        if let Some((f, _)) = t.lower.borrow().value_fences.get(&0).cloned() {
+        if let Some((f, _)) = t.lower.borrow().value_fences.values().next().cloned() {
             t.host.backend.signal(&f, seq1);
         }
         let w_a_69 = Wait { address: sem_a, bytes: 8, comparison: 7, reference: 7069, mask: u64::MAX };
