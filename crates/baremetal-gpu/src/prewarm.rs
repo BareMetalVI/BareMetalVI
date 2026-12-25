@@ -76,15 +76,9 @@ impl FrameBudget {
 /// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
 #[cfg(target_os = "macos")]
 pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
-    use std::sync::{Mutex, OnceLock};
-    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     static FRAME: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
-    let limit = *LIMIT.get_or_init(|| {
-        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse::<u64>()
-            .ok().map(Duration::from_millis)
-    });
     let frame = crate::frame::current();
-    if let Some(limit) = limit
+    if let Some(limit) = baremetal_metal::metal::graphics_budget()
         && graphics_budget_applies(screen, frame)
     {
         let left = FRAME.lock().unwrap_or_else(|e| e.into_inner()).left(frame, Instant::now(), limit);

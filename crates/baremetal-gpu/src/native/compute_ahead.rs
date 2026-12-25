@@ -1,11 +1,12 @@
 //! `BAREMETAL_COMPUTE_AHEAD=<GiB>`: pipelines of the title's compute programs that no run has bound
 //! yet, made in the background while the title runs. The first dispatch at a place nobody has been
-//! to then finds its pipeline in the archive, instead of a frame waiting for Metal's compiler
-//! (draws can be left out for that time, `BAREMETAL_GRAPHICS_BUDGET_MS`; dispatches never are).
+//! to then finds its pipeline in memory (`Ahead`, `compute_ahead=` on the frame line), instead of a
+//! frame waiting for Metal's compiler (draws can be left out for that time,
+//! `BAREMETAL_GRAPHICS_BUDGET_MS`; dispatches never are).
 //! `warm::before_title` prepares the programs runs did bind and hands the others over here.
 //!
-//! Better is to make them all before the title is started: `translate --cache --pipelines` with the
-//! switch set does that ([`every`]), and leaves nothing to do here.
+//! Better is to compile them all before the title is started: `translate --cache --pipelines` with
+//! the switch set does that ([`every`]); then they only have to be read here.
 //!
 //! It gives way to the title: its threads are of the class macOS keeps on the efficiency cores,
 //! and a program is only begun while no compile of a frame is open, a quarter of the cores is idle
@@ -16,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-use baremetal_metal::frame_time::{Metric, count};
 use baremetal_metal::metal::{Ahead, compiles_open, free_disk, free_memory};
 use baremetal_platform::{cpu, thread};
 
@@ -104,9 +104,6 @@ impl Work {
                 Some(false) => 1,
                 None => 2,
             };
-            if kind == 0 {
-                count(Metric::ComputeAhead, 1);
-            }
             self.done[kind].fetch_add(1, Relaxed);
             if self.sum().is_multiple_of(64) {
                 self.report("goes on");
@@ -151,7 +148,7 @@ impl Work {
     }
 }
 
-/// Puts the pipeline a dispatch of the container `file` would ask for in the archive. Whether it
+/// Makes the pipeline a dispatch of the container `file` would ask for. Whether it
 /// had to be compiled; `None` for a program the host refuses, which the title's use reports.
 fn make(maker: &Ahead, file: &Path) -> Option<bool> {
     let shader = shaders::translate_with_cache_status(&shaders::read_kept(file)?)
