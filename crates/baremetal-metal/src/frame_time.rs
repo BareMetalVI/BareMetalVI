@@ -430,6 +430,9 @@ metrics! {
     CoveredDraw => ("covered_draw", Count),
     CoveredKib => ("covered_kib", Count),
     CoveredNoRoom => ("covered_no_room", Count),
+    // `BAREMETAL_COVERED_UNDER_WAY`: covered copies kept for work the GPU had not finished; `verify`:
+    // copies given up under such work.
+    CoveredUnderWay => ("covered_under_way", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -634,7 +637,7 @@ impl Metric {
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
                     | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
-                    | Self::CoveredKib | Self::CoveredNoRoom
+                    | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled

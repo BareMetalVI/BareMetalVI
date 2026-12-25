@@ -4955,6 +4955,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 back.extend(written.iter().copied());
             }
             self.gpu_written.borrow_mut().extend(written.iter().copied());
+            #[cfg(target_os = "macos")]
+            super::textures::life::bound(self, root, binding, &written);
             written.clear();
         }
         *self.note_written_scratch.borrow_mut() = written;
