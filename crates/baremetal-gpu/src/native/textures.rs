@@ -111,8 +111,8 @@ pub(super) mod switch {
     /// indices whose raw buffer offset is a dword of another raw table view (a character's
     /// per-figure block offset), so their textures (metalness among them) are made before the draw.
     pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 2048;
-    /// `BAREMETAL_COVERED_LEVELS=1`: a placement covers the memory of the levels its view shows
-    /// (`covered.rs`).
+    /// `BAREMETAL_COVERED_LEVELS=1`: a placement covers the memory of the levels that its view and the
+    /// texture's view before it show (`covered.rs`).
     pub const COVERED_LEVELS: u32 = 4096;
     /// `BAREMETAL_COVERED_NAMED=1`: a covered copy a submission's tables name is made again before
     /// that submission's work (`covered.rs`).
@@ -3490,7 +3490,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.note_replaced(old);
             self.host.forget_resource(old);
             self.texture_released(old);
-            self.first_levels.remove(&old);
+            self.shown_levels.remove(&old);
         }
     }
 
@@ -3553,8 +3553,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         placement: bool,
     ) {
         if placement {
-            self.shows_from(key, first);
-            self.texture_placed(address, key, pool, covered::covers(&info, first));
+            let covers = self.view_covers(key, &info, first);
+            self.texture_placed(address, key, pool, covers);
             self.placed_reach = self.placed_reach.max(info.size as u64);
         } else if self.placed.get(&address).is_some_and(|&(k, _)| k != key) {
             return;
@@ -3571,7 +3571,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // release too, but its discovery is not evidence of a new placement.
             self.placed.entry(address).or_insert((key, pool));
             self.placed_reach = self.placed_reach.max(info.size as u64);
-            self.shows_from(key, first);
+            if !placement {
+                self.view_copied(key, first);
+            }
             if !self.alias_placed(address, key, &info) {
                 self.texture_created(key, info);
                 self.realize(key);
@@ -3611,7 +3613,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.textures.get(k).is_some_and(|t| {
                     let o = t.info.memory as u64;
                     o < end
-                        && o + covered::covers(&t.info, self.first_levels.get(k).copied().unwrap_or(0)) as u64 > address
+                        && o + covered::covers(&t.info, self.shown_levels.get(k).map_or(0, |s| s.sure)) as u64 > address
                         && self.holds_only_memory(*k, t)
                 })
             })
@@ -3840,7 +3842,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let (key, _) = self.placed.remove(&a).expect("listed above");
             self.host.release_resource(key);
             self.texture_released(key);
-            self.first_levels.remove(&key);
+            self.shown_levels.remove(&key);
             keys.insert(key);
         }
         self.covered_history.forget(&keys);

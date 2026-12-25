@@ -805,21 +805,22 @@ fn apply_realize_fast(
                 }
                 return;
             }
-            if !t.reread_placed
+            let again = t.shows_again(key, first);
+            if again
+                && !t.reread_placed
                 && !t.host.is_covered(key)
                 && !t.covered.contains_key(&key)
                 && scratch.placed_done.contains(&(address, view))
                 && t.placed.get(&address).is_some_and(|&(k, _)| k == key)
             {
-                t.shows_from(key, first);
                 return;
             }
-            if let Some(&Some(size)) = scratch.known_placed.get(&view)
+            if again
+                && let Some(&Some(size)) = scratch.known_placed.get(&view)
                 && t.host.knows(key)
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.shows_from(key, first);
                 t.texture_placed(address, key, pool.id, size);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {

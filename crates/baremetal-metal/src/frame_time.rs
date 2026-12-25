@@ -431,10 +431,13 @@ metrics! {
     HitSkipChecked => ("hit_skip_checked", Count),
     HitSkipAsked => ("hit_skip_asked", Count),
     // Placed copies given up because a newer placement covers them. `BAREMETAL_COVERED_LEVELS`:
-    // placements that covered less than their mip chain. `BAREMETAL_COVERED_NAMED`: copies made again
-    // because a dispatch's or a draw's table names them, their KiB, and those left away for room.
+    // placements that covered less than their mip chain, and of them those that showed a finer level
+    // than the texture's view before. `BAREMETAL_COVERED_NAMED`: copies made again because a dispatch's
+    // or a draw's table names them, and their KiB. `covered_no_room`: views believed at once and copies
+    // left away for want of room.
     CoveredGone => ("covered_gone", Count),
     CoveredLevels => ("covered_levels", Count),
+    CoveredUnsure => ("covered_unsure", Count),
     CoveredDispatch => ("covered_dispatch", Count),
     CoveredDraw => ("covered_draw", Count),
     CoveredKib => ("covered_kib", Count),
@@ -652,7 +655,7 @@ impl Metric {
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm
-                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredDispatch | Self::CoveredDraw
+                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
