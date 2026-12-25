@@ -92,6 +92,7 @@ const EDGES: &[u32] = &[
 
 #[test]
 fn inexact_forms_stay_near_the_exact_ones() {
+    if super::ran_without_shader_opt("loose_math_tests::inexact_forms_stay_near_the_exact_ones") { return; }
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
     let made = |shader_opt| translate_io(RESULTS, 4, 0, 64, Options { shader_opt, ..shaders::options() });

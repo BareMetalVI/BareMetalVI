@@ -55,6 +55,7 @@ fn run(s: &HostShader) -> Vec<u32> {
 
 #[test]
 fn a_first_lane_read_of_a_value_both_halves_hold_runs_as_two_32_lane_waves() {
+    if super::ran_without_shader_opt("native32_tests::a_first_lane_read_of_a_value_both_halves_hold_runs_as_two_32_lane_waves") { return; }
     // `v_readfirstlane_b32 s6, v5`: the flag, the same in every lane. The usual lowering takes the
     // console flow for it (a group vote with barriers at the branch); the proven one does not.
     let words = program(0x7E0C_0505);

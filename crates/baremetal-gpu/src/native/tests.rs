@@ -85,6 +85,23 @@ fn host() -> Option<Host> {
     Some(Host::new(Metal::for_shader_test()?))
 }
 
+/// The translator adds the bits of `BAREMETAL_SHADER_OPT` to every program. So a `test` that compares the program with a
+/// bit to the one without runs again without the variable, in a process of its own, if this one has it. Whether it did.
+fn ran_without_shader_opt(test: &str) -> bool {
+    let opt = &baremetal_core::switches::SHADER_OPT;
+    if !opt.is_set() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("native::tests::{test}")])
+        .env_remove(opt.name)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    true
+}
+
 #[test]
 fn volume_view_mips_and_full_depth_reach_the_backend() {
     use crate::descriptor::{View, record};
