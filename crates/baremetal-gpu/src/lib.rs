@@ -52,10 +52,13 @@ pub mod native;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
-/// Writes the pipelines still queued for the archives before the process exits
-/// (`baremetal_metal::save_pipeline_archives`, #217).
+/// Save the last first binds even when binary archives are disabled, then drain the
+/// pipeline archives before exit. The return value counts pipelines as before (#217).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::save_pipeline_archives;
+pub fn save_pipeline_archives(budget: std::time::Duration) -> usize {
+    pipeline::flush_first_binds();
+    baremetal_metal::save_pipeline_archives(budget)
+}
 
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]

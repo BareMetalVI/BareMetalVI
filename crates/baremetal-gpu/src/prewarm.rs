@@ -161,9 +161,14 @@ impl FirstBinds {
         true
     }
 
-    /// The text to write, if enough is new since the last write.
-    pub(crate) fn due(&mut self) -> Option<String> {
-        if self.order.len() < self.written + WRITE_EVERY {
+    /// Enough new binds for a periodic write during play.
+    pub(crate) fn due(&self) -> bool {
+        self.order.len() >= self.written + WRITE_EVERY
+    }
+
+    /// Take a snapshot for a periodic write or the final partial batch at shutdown.
+    pub(crate) fn take_pending(&mut self) -> Option<String> {
+        if self.order.len() == self.written {
             return None;
         }
         self.written = self.order.len();
@@ -360,13 +365,16 @@ mod tests {
         let mut list = FirstBinds::parse("00000000000000aa\nnot a hash\n00000000000000bb\n");
         assert!(list.contains("00000000000000aa") && list.contains("00000000000000bb"));
         assert!(!list.add("00000000000000aa"));
-        assert_eq!(list.due(), None);
+        assert!(!list.due());
+        assert_eq!(list.take_pending(), None);
         for n in 0..WRITE_EVERY {
             assert!(list.add(&format!("{n:016x}")));
         }
-        let text = list.due().expect("64 new binds");
+        assert!(list.due());
+        let text = list.take_pending().expect("64 new binds");
         assert!(text.starts_with("00000000000000aa\n00000000000000bb\n0000000000000000\n"));
-        assert_eq!(list.due(), None);
+        assert!(!list.due());
+        assert_eq!(list.take_pending(), None);
         // A second run reads what the first wrote.
         let again = FirstBinds::parse(&text);
         assert_eq!(again.order.len(), 2 + WRITE_EVERY);
@@ -375,6 +383,29 @@ mod tests {
         write(&path, &text);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn exit_keeps_partial_batches_on_either_side_of_a_periodic_write() {
+        for count in [0, 1, WRITE_EVERY - 1, WRITE_EVERY, WRITE_EVERY + 1] {
+            let mut list = FirstBinds::default();
+            let mut disk = String::new();
+            for n in 0..count {
+                let hash = format!("{n:016x}");
+                assert!(list.add(&hash));
+                assert!(!list.add(&hash));
+                assert_eq!(list.due(), n + 1 == WRITE_EVERY);
+                if list.due() {
+                    disk = list.take_pending().unwrap();
+                }
+            }
+            let tail = list.take_pending();
+            assert_eq!(tail.is_some(), !count.is_multiple_of(WRITE_EVERY));
+            let mut restored = FirstBinds::parse(&tail.unwrap_or(disk));
+            assert_eq!(restored.order, list.order);
+            assert!(restored.take_pending().is_none());
+            assert!(list.take_pending().is_none());
+        }
     }
 
     #[test]
