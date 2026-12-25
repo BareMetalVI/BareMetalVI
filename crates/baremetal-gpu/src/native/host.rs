@@ -8380,7 +8380,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 clear_stencil: *s,
                             }),
                             draws: &[],
-                            barrier_before: cmd_barriers[*k].is_set(),
+                            barrier_before: cmd_barriers[*k],
                         })
                     }
                     _ => unreachable!(),
@@ -8417,7 +8417,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             clear_stencil: None,
                         }),
                         draws,
-                        barrier_before: cmd_barriers[*a].is_set(),
+                        barrier_before: if cmd_barriers[*a..*b].iter().any(|b| b.makes_arguments()) {
+                            cmd_barriers[*a].and(BarrierBefore::Arguments)
+                        } else {
+                            cmd_barriers[*a]
+                        },
                     })
                 }
             });

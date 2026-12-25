@@ -10,6 +10,7 @@
 //!
 //! The compact descriptors' own dispatches, fences and residency sets stay with that thread.
 
+use super::super::check_early::Ahead;
 use super::super::compute_hazards::PlannedPass;
 use super::super::*;
 use super::encode_draws::{Live, Mode, compare};
@@ -131,6 +132,7 @@ fn pass_loop(
     planned: PlannedPass<'_, '_>,
     pass: ComputePass,
     gate_out: Option<(Retained<Buf>, usize)>,
+    ahead: Vec<Ahead<'_>>,
     gates: Gates,
 ) -> impl Fn(&ComputeEncoder) -> Result<(), String> {
     move |e| {
@@ -140,10 +142,12 @@ fn pass_loop(
             &planned,
             pass,
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
+            &ahead,
             |op| match op {
                 ComputeGateOp::Batch(records, out, early) => {
                     gates.encode(e, records, out, early.is_none(), &mut at)
                 }
+                ComputeGateOp::Ahead(records, out) => gates.encode(e, records, out, false, &mut at),
                 ComputeGateOp::Single(count, record, pipe, out) => encode_gate_core(
                     &gates.gate,
                     None,
@@ -215,11 +219,14 @@ impl Metal {
         pass: ComputePass,
         records: usize,
         gate_out: &Option<(Retained<Buf>, usize)>,
+        ahead: &mut [Ahead<'_>],
         mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     ) -> Result<bool, String> {
         let Some(way) = self.way(cb, reader) else {
             return Ok(false);
         };
+        let ahead: Vec<_> = ahead.iter_mut().filter_map(Ahead::take).collect();
+        let records = records + ahead.iter().map(|a| a.records.len()).sum::<usize>();
         let gates = self.gates_for(records, pass.set_on_queue)?;
         let mut heaps = None;
         for (d, _) in &planned.active {
@@ -228,7 +235,13 @@ impl Metal {
             }
         }
         let n = planned.active.len();
-        let make = pass_loop(std::mem::take(planned), pass, gate_out.clone(), gates);
+        let make = pass_loop(
+            std::mem::take(planned),
+            pass,
+            gate_out.clone(),
+            ahead,
+            gates,
+        );
         // SAFETY: the caller's.
         unsafe { way.hand_over(n, make) };
         Ok(true)
@@ -331,11 +344,12 @@ mod tests {
         let of = |n| dispatch(&metal, &first, (&buf, at), n);
         let mut pass = vec![of(1), of(2)];
         let out = metal.gate_buffer(pass.len()).unwrap();
-        let early = Cell::new(None);
+        let (early, draws) = (Cell::new(None), Cell::new(0));
         let notes = |pass: &[Dispatch<'_, Metal>]| {
             let planned = PlannedPass {
                 active: pass.iter().map(|d| (d, d.barrier_before)).collect(),
                 buffer_only_synthetic: vec![false; pass.len()],
+                trailing: BarrierBefore::None,
             };
             let settings = ComputePass {
                 barriers: ComputeBarriers::new(Narrow, &planned.active, true),
@@ -348,7 +362,20 @@ mod tests {
                 early: early.get(),
             };
             let gates = metal.gates_for(pass.len(), false).unwrap();
-            let make = pass_loop(planned, settings, Some(out.clone()), gates);
+            let records = |_| Ahead {
+                gates: Vec::new(),
+                records: vec![GateRecord {
+                    count: None,
+                    record: (&buf, at.cast_const()),
+                    words: 4,
+                    kind: 0,
+                    pipe: 0,
+                }],
+                behind: ("a draw pass", BarrierBefore::None),
+                early: Some((out.clone(), out.1)),
+            };
+            let ahead = (0..draws.get()).map(records).collect();
+            let make = pass_loop(planned, settings, Some(out.clone()), ahead, gates);
             noted(&cb, |e: &ComputeEncoder| make(e).unwrap()).1
         };
         let mut last = notes(&pass);
@@ -380,6 +407,8 @@ mod tests {
         changed(&pass, "the barrier that makes no arguments");
         early.set(Some(out.1));
         changed(&pass, "a check one wave early");
+        draws.set(1);
+        changed(&pass, "a draw pass whose records are checked here");
         pass.swap(0, 1);
         changed(&pass, "the order");
         pass.pop();
@@ -470,7 +499,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: true,
+                barrier_before: BarrierBefore::Title,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),

@@ -3331,7 +3331,7 @@ impl GraphicsBackend for Metal {
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || check_early::verifies() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
             crate::pass_timing::name(key, name);
             self.pipe_names.borrow_mut().insert(key, name.to_string());
@@ -3495,6 +3495,7 @@ impl GraphicsBackend for Metal {
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let mut first = 0;
         let mut wave_has_render = false;
+        let mut ahead = Vec::new().into_iter();
         for (n, pass) in work.passes.iter().enumerate() {
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
             if matches!(pass, Pass::Upscale(_) | Pass::Ambient(_))
@@ -3506,7 +3507,9 @@ impl GraphicsBackend for Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
-                    self.encode_compute(&cb, dispatches, reader, set_on_queue, order, &mut attached_heaps, pass_guest)
+                    let piece_end = if pieces.is_some() { (n / per + 1) * per } else { usize::MAX };
+                    ahead = self.passes_ahead(order, &work.passes[n + 1..piece_end.min(work.passes.len())]).into_iter();
+                    self.encode_compute(&cb, dispatches, reader, set_on_queue, order, &mut attached_heaps, pass_guest, ahead.as_mut_slice())
                 }
                 Pass::Upscale(pass) => {
                     self.encode_upscale(&cb, pass, order);
@@ -3524,7 +3527,7 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, reader, set_on_queue, order, &mut attached_heaps)
+                    self.encode_render(&cb, rp, ahead.next(), reader, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -3549,6 +3552,9 @@ impl GraphicsBackend for Metal {
                 // re-encoded below, in the GPU's order (#80).
                 if let Pass::Blit(ops) = pass {
                     refused_fills.extend(take_fills(ops));
+                }
+                if let Pass::Compute(_) = pass {
+                    ahead = Vec::new().into_iter();
                 }
                 refused.push(n);
                 if first_error.is_none() {
@@ -6066,6 +6072,7 @@ impl Metal {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_compute(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -6076,6 +6083,7 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
         guest: Vec<guest::Pending>,
+        ahead: &mut [check_early::Ahead<'_>],
     ) -> Result<(), String> {
         let batch_gates = compute_batch_gates();
         let concurrent = concurrent_compute();
@@ -6143,6 +6151,9 @@ impl Metal {
         let mode_early = check_early::mode();
         let gate_out = if records > 0 { Some(self.checked_copies(mode_early, records)?) } else { None };
         let early = gate_out.as_ref().and_then(|&(_, off)| mode_early.place(off, records));
+        if batch_gates && planned.ends_final() {
+            self.place_ahead(ahead)?;
+        }
         let mut on_heaps = |heaps: &Heaps<'_, Metal>| {
             for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
@@ -6152,20 +6163,22 @@ impl Metal {
         // What compares the early copies is kept by this thread.
         let reader = reader.filter(|_| mode_early != check_early::Mode::Verify);
         // SAFETY: a reader comes with dispatches that stay as they are while it has clones.
-        if !unsafe { self.hand_over_dispatches(cb, &mut planned, reader, pass, records, &gate_out, &mut on_heaps) }? {
+        if !unsafe { self.hand_over_dispatches(cb, &mut planned, reader, pass, records, &gate_out, ahead, &mut on_heaps) }? {
             let mut twice = Vec::new();
             encode_compute_dispatches_into(
                 &e,
                 &planned,
                 pass,
                 gate_out.as_ref().map(|(g, off)| (&**g, *off)),
+                ahead,
                 |op| match op {
                     ComputeGateOp::Batch(recs, out, early) => {
                         if let (check_early::Mode::Verify, Some(behind)) = (mode_early, early) {
-                            twice.extend(recs.iter().zip(out.2..).map(|(r, at)| check_early::Twice { at, words: r.words, pipe: r.pipe, behind }));
+                            twice.extend(check_early::twice(recs, out.2, ("a wave", behind)));
                         }
                         self.encode_gates_into(&e, recs, set_on_queue, out, None, early.is_none())
                     }
+                    ComputeGateOp::Ahead(recs, out) => self.encode_gates_into(&e, recs, set_on_queue, out, None, false),
                     ComputeGateOp::Single(count, rec, pipe, out) => {
                         self.encode_gate(&e, count, rec, 3, 2, set_on_queue, pipe, out)
                     }
@@ -6300,8 +6313,9 @@ impl Metal {
                 color: vec![ColorTarget { texture: scratch, clear: Some(color) }],
                 depth: None,
                 draws: &[],
-                barrier_before: true,
+                barrier_before: crate::backend::BarrierBefore::Title,
             },
+            None,
             None,
             set_on_queue,
             order,
@@ -6326,10 +6340,12 @@ impl Metal {
         self.encode_blit(cb, &copies, order)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_render(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         rp: &RenderPass<'_, Metal>,
+        ahead: Option<check_early::Ahead<'_>>,
         // For draws that stay as they are while it has clones (`submit_passes_kept`).
         reader: Option<&std::sync::Arc<()>>,
         set_on_queue: bool,
@@ -6339,8 +6355,15 @@ impl Metal {
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };
-        let (mut gates, mut records) = collect_render_gate_records(rp);
-        let (gated, gate_fence) = if records.is_empty() {
+        let check_early::Ahead { mut gates, mut records, early, behind } = ahead.unwrap_or_else(|| check_early::Ahead::of(rp));
+        if early.is_some() {
+            frame_time::count(Metric::CheckEarlyPasses, 1);
+        }
+        let (gated, gate_fence) = if let Some((copies, at)) = &early
+            && *at == copies.1
+        {
+            (Some(copies.clone()), None)
+        } else if records.is_empty() {
             (None, None)
         } else {
             let class = crate::pass_timing::Class::Gates;
@@ -6355,11 +6378,21 @@ impl Metal {
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
-            let (g, base_off) = self.gate_buffer(records.len())?;
-            // SAFETY: a reader comes with draws that stay as they are while it has clones.
-            if !unsafe { self.hand_over_gates(cb, &mut records, reader, set_on_queue, (&g, base_off)) }? {
-                self.encode_gates_into(&c, &records, set_on_queue, (&g, base_off, 0), None, false)?;
-            }
+            let (g, base_off) = match early {
+                Some((copies, _)) => {
+                    self.encode_gates_into(&c, &records, set_on_queue, (&copies.0, copies.1, 0), None, false)?;
+                    self.compare_later(copies.0.clone(), check_early::twice(&records, 0, behind).collect());
+                    copies
+                }
+                None => {
+                    let (g, base_off) = self.gate_buffer(records.len())?;
+                    // SAFETY: a reader comes with draws that stay as they are while it has clones.
+                    if !unsafe { self.hand_over_gates(cb, &mut records, reader, set_on_queue, (&g, base_off)) }? {
+                        self.encode_gates_into(&c, &records, set_on_queue, (&g, base_off, 0), None, false)?;
+                    }
+                    (g, base_off)
+                }
+            };
             if self.trace_fails {
                 let at = g.contents().as_ptr() as usize + base_off;
                 let mut args = self.trace_args.borrow_mut();
@@ -7646,7 +7679,7 @@ mod render_target_tests {
             };
             let dispatches = [dispatch(BarrierBefore::None), dispatch(BarrierBefore::Title), dispatch(BarrierBefore::None)];
             let green = green_pipeline(&m, false, None);
-            let render = |clear, draws| Pass::Render(RenderPass { color: vec![ColorTarget { texture: &target, clear }], depth: None, draws, barrier_before: true });
+            let render = |clear, draws| Pass::Render(RenderPass { color: vec![ColorTarget { texture: &target, clear }], depth: None, draws, barrier_before: BarrierBefore::Title });
             let draw = Draw {
                 pipeline: &green,
                 topology: Topology::Triangles,
@@ -7788,7 +7821,7 @@ mod render_target_tests {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
             draws: &draws,
-            barrier_before: true,
+            barrier_before: crate::backend::BarrierBefore::Title,
         })];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
