@@ -1111,7 +1111,7 @@ mod tests {
         counters.add(Metric::CopyBack, 200_000);
         counters.add(Metric::CopyBackBytes, 65_536);
         counters.add(Metric::CopyBackBytes, 4096);
-        let line = counters.snapshot().to_string();
+        let line = Snapshot { level: Level::Full, ..counters.snapshot() }.to_string();
         let expected = " copy_back=1.2 copy_back_bytes=69632 ";
         assert!(line.contains(expected), "{line}");
     }

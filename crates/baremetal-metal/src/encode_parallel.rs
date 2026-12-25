@@ -1093,8 +1093,9 @@ mod tests {
                 .submit_passes(&queue, &PassSubmission { waits: &[], passes: &passes, signals: &signals })
                 .unwrap();
             let committed_delta = metal.committed.get() - committed_before;
+            // The encode thread puts all of it into one.
             assert!(
-                committed_delta >= 2,
+                committed_delta >= 2 || matches!(baremetal_core::switches::ENCODE_THREAD.value().as_str(), "1" | "inline"),
                 "8-pass submission should split across >=2 parallel CBs (got {committed_delta})"
             );
             assert!(metal.wait(&fence, fence_val, 5000));
