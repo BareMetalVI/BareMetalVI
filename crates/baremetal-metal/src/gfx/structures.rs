@@ -28,6 +28,9 @@ use baremetal_backend::structures::{
     ALLOW_UPDATE, Geometry, Job, Level, PERFORM_UPDATE, PREFER_FAST_BUILD, QUANTISED_HEADER,
     Refusal, StructureOp,
 };
+use baremetal_shader::emit::queries::{
+    NO_PLACE, NO_PLACES, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACES_AT, Place,
+};
 use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
 use std::collections::VecDeque;
@@ -71,8 +74,8 @@ const FAR: f32 = 100_000.0;
 
 /// Where a top level's side buffer holds what: the shader converter's header (the top level's
 /// resource ID, the address of the contributions), the instance count, a contribution an
-/// instance, then the instance records.
-const COUNT_AT: usize = 64;
+/// instance, the instance records, then where their triangles are ([`PLACES_AT`]).
+const COUNT_AT: usize = PLACES_AT as usize;
 const CONTRIBUTIONS_AT: usize = 128;
 
 fn records_at(instances: usize) -> usize {
@@ -146,6 +149,27 @@ fn decoded(g: &Geometry) -> [usize; 2] {
     [indices, positions].map(|n| n.next_multiple_of(256))
 }
 
+/// Where a ray program finds the vertices of `g` in title memory.
+///
+/// shortcut: only the formats that the title's geometry was seen to have, without a transform of its
+/// own; the vertices of another read as 0 (`placeless` counts them), add its format if that rises.
+fn place(g: &Geometry) -> Option<Place> {
+    let indices = match g.index_format {
+        53 if g.swap => PLACE_PACKED | PLACE_SWAPPED,
+        53 => PLACE_PACKED,
+        57 => 0,
+        _ => return None,
+    };
+    let (header, positions) = match g.vertex_format {
+        6 => (0, 0),
+        16 => (QUANTISED_HEADER, PLACE_QUANTISED),
+        _ => return None,
+    };
+    let vb = g.vb.checked_sub(header)?;
+    let plain = g.transform.is_none() && (g.ib | vb | g.stride << 32) >> 48 == 0;
+    plain.then_some([g.ib | indices | positions, vb | g.stride << 48])
+}
+
 /// A structure object; its memory is let go through [`Structures::dropped`], since the residency
 /// set does not keep it alive.
 struct Object {
@@ -176,6 +200,8 @@ struct Built {
     object: Rc<Object>,
     /// Top level: the side buffer ([`records_at`]) and the bottom levels it names.
     top: Option<(RawBuffer, Vec<Rc<Object>>)>,
+    /// Bottom level: where its geometries are ([`place`]).
+    places: Vec<Place>,
     /// The call that last built or named it.
     used: Cell<u64>,
     /// Its call's [`Prepared::lost`], and that of the full build a refit stands on.
@@ -212,6 +238,8 @@ struct Counts {
     /// Instances of a bottom level that is not built, and with a transform Metal cannot build.
     unbuilt: u64,
     bad_transforms: u64,
+    /// Geometries whose vertices a ray program cannot find ([`place`]).
+    placeless: u64,
     evicted: u64,
     /// Structure views bound: to a top level, to the empty one.
     bound: u64,
@@ -551,6 +579,7 @@ impl Structures {
         let empty = Rc::new(Built {
             object: empty,
             top: Some((side, Vec::new())),
+            places: Vec::new(),
             used: Cell::new(0),
             lost: Arc::default(),
             base: Arc::default(),
@@ -853,37 +882,61 @@ impl Structures {
         dev: &ProtocolObject<dyn MTLDevice>,
         instances: &[[u32; 16]],
     ) -> Result<(RawBuffer, Vec<Rc<Object>>), Refusal> {
-        let records = records_at(instances.len());
-        let side = self.side(
-            dev,
-            records + size_of_val(instances) / 64 * size_of::<Record>(),
-        )?;
+        let count = instances.len();
+        let records = records_at(count);
         let stand_in = self.stand_in.id();
-        let mut named: FastMap<u64, Option<(u64, Rc<Object>)>> = FastMap::default();
-        for (i, d) in instances.iter().enumerate() {
-            let at = u64::from(d[14]) | u64::from(d[15]) << 32;
-            let bottom = named.entry(at).or_insert_with(|| {
-                let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
-                built.used.set(self.calls);
-                Some((built.object.id(), built.object.clone()))
-            });
+        // The bottom levels with where in `places` their geometries start, and each instance's.
+        let mut bottoms: Vec<(u64, Rc<Object>, u32)> = Vec::new();
+        let mut places: Vec<Place> = Vec::new();
+        let mut named: FastMap<u64, Option<usize>> = FastMap::default();
+        let of: Vec<Option<usize>> = instances
+            .iter()
+            .map(|d| {
+                let at = u64::from(d[14]) | u64::from(d[15]) << 32;
+                let bottom = *named.entry(at).or_insert_with(|| {
+                    let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
+                    built.used.set(self.calls);
+                    let start = size_of_val(&places[..]) as u32;
+                    bottoms.push((built.object.id(), built.object.clone(), start));
+                    places.extend_from_slice(&built.places);
+                    Some(bottoms.len() - 1)
+                });
+                self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
+                bottom
+            })
+            .collect();
+        let places_at =
+            (records + count * size_of::<Record>()).next_multiple_of(size_of::<Place>());
+        let starts_at = places_at + size_of_val(&places[..]);
+        let side = self.side(dev, starts_at + 4 * count)?;
+        write(
+            &side,
+            COUNT_AT + 4,
+            [places_at, starts_at - places_at].map(|n| n as u32),
+        );
+        write(&side, NO_PLACE as usize, Place::default());
+        for (i, place) in places.iter().enumerate() {
+            write(&side, places_at + i * size_of::<Place>(), *place);
+        }
+        for (i, (d, bottom)) in instances.iter().zip(&of).enumerate() {
+            let bottom = bottom.map(|k| &bottoms[k]);
+            write(&side, starts_at + 4 * i, bottom.map_or(NO_PLACES, |b| b.2));
             let transform: [f32; 12] = std::array::from_fn(|k| f32::from_bits(d[k]));
             let near = in_bounds(&transform);
             let good = near && invertible(&transform);
-            self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
             self.counts.bad_transforms += u64::from(!good);
             if let (false, Some(census)) = (good, &mut self.census) {
                 census.left_out(&transform, bottom.is_some() && d[12] >> 24 != 0);
             }
             let record = match bottom {
-                Some((id, _)) if good && d[12] >> 24 != 0 => Record {
+                Some(&(id, ..)) if good && d[12] >> 24 != 0 => Record {
                     transform: transform.map(f32::to_bits),
                     // D3D12's instance flags are Metal's options, bit for bit.
                     options: d[13] >> 24 & 0xF,
                     mask: d[12] >> 24,
                     table: 0,
                     user: d[12] & 0xFF_FFFF,
-                    bottom: *id,
+                    bottom: id,
                 },
                 _ if near => idle(stand_in, [3, 7, 11].map(|k| transform[k])),
                 _ => idle(stand_in, [0.0; 3]),
@@ -892,14 +945,7 @@ impl Structures {
             write(&side, CONTRIBUTIONS_AT + 4 * i, d[13] & 0xFF_FFFF);
         }
         self.counts.instances += instances.len() as u64;
-        Ok((
-            side,
-            named
-                .into_values()
-                .flatten()
-                .map(|(_, object)| object)
-                .collect(),
-        ))
+        Ok((side, bottoms.into_iter().map(|b| b.1).collect()))
     }
 
     fn job(
@@ -932,6 +978,7 @@ impl Structures {
                 return Ok(Rc::new(Built {
                     object,
                     top: Some((side, named)),
+                    places: Vec::new(),
                     used,
                     base: lost.clone(),
                     lost,
@@ -1003,9 +1050,15 @@ impl Structures {
         if let Some((tree, refit)) = &mut tree {
             tree.wait_for(&prepared.report, passes..prepared.decodes.len(), *refit);
         }
+        let places = geometries.iter().map(|g| {
+            let place = place(g);
+            self.counts.placeless += u64::from(place.is_none() && g.triangles() > 0);
+            place.unwrap_or_default()
+        });
         Ok(Rc::new(Built {
             object,
             top: None,
+            places: places.collect(),
             used,
             base: base.take_if(|_| refit).unwrap_or_else(|| lost.clone()),
             lost,

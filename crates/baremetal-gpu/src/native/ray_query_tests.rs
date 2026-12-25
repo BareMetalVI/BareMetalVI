@@ -8,6 +8,7 @@ use crate::native::list::{Cmd, NativeList};
 use crate::native::{rt, shaders};
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind};
+use baremetal_backend::structures::{Geometry, Job, Level, StructureOp};
 use baremetal_metal::metal::Metal;
 use baremetal_shader::emit::queries::{Bounds, COUNT_WALKS, COUNT_WORDS};
 use baremetal_shader::emit::{ATOMIC_LOCKS_AT, HostShader, Options};
@@ -149,6 +150,51 @@ const RULED: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// In place of [`WALK`]'s last six words: a lane that hit stores the triangle's vertices, from slots
+/// 1, 3 and 2 of its node, to `s[2:3] + 48n`, 16 bytes each.
+const CORNERS: &[u32] = &[
+    0x7DAA_2880, // v_cmpx_ne_u32_e32 0, v20
+    0x2C2C_2883, // v_lshrrev_b32_e32 v22, 3, v20
+    0x7E2E_0280, // v_mov_b32_e32 v23, 0
+    0xD6FF_0016, 0x0002_2C86, // v_lshlrev_b64 v[22:23], 6, v[22:23]
+    0x1638_00B0, // v_mul_u32_u24_e32 v28, 48, v0
+    0x7E30_0281, // v_mov_b32_e32 v24, 1
+    0x1630_308C, // v_mul_u32_u24_e32 v24, 12, v24
+    0xD70F_6A19, 0x0002_3116, // v_add_co_u32 v25, vcc_lo, v22, v24
+    0x5034_2E80, // v_add_co_ci_u32_e32 v26, vcc_lo, 0, v23, vcc_lo
+    0xDC3C_8000, 0x1F7D_0019, // global_load_dwordx3 v[31:33], v[25:26], off
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xDC7C_8000, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3]
+    0x7E30_0283, // v_mov_b32_e32 v24, 3
+    0x1630_308C, // v_mul_u32_u24_e32 v24, 12, v24
+    0xD70F_6A19, 0x0002_3116, // v_add_co_u32 v25, vcc_lo, v22, v24
+    0x5034_2E80, // v_add_co_ci_u32_e32 v26, vcc_lo, 0, v23, vcc_lo
+    0xDC3C_8000, 0x1F7D_0019, // global_load_dwordx3 v[31:33], v[25:26], off
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xDC7C_8010, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3] offset:16
+    0x7E30_0282, // v_mov_b32_e32 v24, 2
+    0x1630_308C, // v_mul_u32_u24_e32 v24, 12, v24
+    0xD70F_6A19, 0x0002_3116, // v_add_co_u32 v25, vcc_lo, v22, v24
+    0x5034_2E80, // v_add_co_ci_u32_e32 v26, vcc_lo, 0, v23, vcc_lo
+    0xDC3C_8000, 0x1F7D_0019, // global_load_dwordx3 v[31:33], v[25:26], off
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xDC7C_8020, 0x0002_1F1C, // global_store_dwordx3 v28, v[31:33], s[2:3] offset:32
+    0xBF81_0000, // s_endpgm
+];
+
+/// [`WALK`] that keeps the pointer of a triangle's node only, as the title's do, and ends with
+/// [`CORNERS`].
+fn corners() -> Vec<u32> {
+    let mut words = WALK[..WALK.len() - 6].to_vec();
+    let keep = words.iter().position(|&w| w == 0x7E28_030B).unwrap();
+    // v_and_b32_e32 v30, 7, v11; v_cmp_eq_u32_e32 vcc_lo, 6, v30; v_cndmask_b32_e32 v20, v11, v20, vcc_lo
+    words.splice(keep..=keep, [0x363C_1687, 0x7D84_3C86, 0x0228_290B]);
+    // The loop is two words longer.
+    *words.iter_mut().find(|w| **w == 0xBF89_FFE2).unwrap() -= 2;
+    words.extend(CORNERS);
+    words
+}
+
 const VERTICES: usize = 0x2_0000;
 const OUT: usize = 0x3_0000;
 const BOTTOM: u64 = 0xB000;
@@ -245,6 +291,115 @@ fn a_walk_as_a_ray_query_finds_the_closest_triangle_of_the_titles_structure() {
             };
             assert_eq!(got[2 * x..2 * x + 2], want, "ray {x}, built {built}");
         }
+    }
+}
+
+/// The vertices of a hit, read from the title's index and vertex buffers in each form its geometry
+/// has: packed and 16-bit indices, three floats and quantised positions in their three orders.
+#[test]
+fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
+    let Some((mut t, cs)) = query(&corners(), 40, queries(Bounds::default())) else { return };
+    let fx = Fixture::new(&t);
+    let free = std::cell::Cell::new(0);
+    let put = |words: &[u32]| {
+        let at = free.replace(free.get() + 4 * words.len().next_multiple_of(4));
+        fx.put(VERTICES + at, words);
+        VA_A + at as u64
+    };
+    // Triangle k is met by lanes 3k to 3k + 2; its corners as they are stored. The second bottom
+    // level's instance moves it by 12.
+    let triangle = |k: usize| {
+        let (x, z) = ((3 * k + 1) as f32 - if k < 4 { 0.0 } else { 12.0 }, 5.0 + k as f32);
+        [[x - 1.5, -10.0, z], [x + 1.5, -10.0, z], [x, 30.0, z]]
+    };
+    let halfwords = |n: usize| {
+        let all: Vec<u32> = (0..n as u32).flat_map(|t| [3 * t + 1, 3 * t + 2, 3 * t]).chain([0]).collect();
+        all.chunks_exact(2).map(|c| c[0] | c[1] << 16).collect::<Vec<u32>>()
+    };
+    // A block a triangle, whose indices are its three; something in every unused bit.
+    let packed = |n: usize| {
+        let blocks = n as u32;
+        let mut words = vec![0xABC0_0000 | blocks, blocks, !0];
+        words.extend((0..blocks).flat_map(|b| [!(1 << 14), 0xABCD_0000 | 3 * b, !0, !0]));
+        words.extend((0..blocks).map(|b| b << 21 | 2 << 14 | 1 << 7));
+        words.extend(halfwords(n));
+        words
+    };
+    let floats = |k: usize, n: usize| {
+        let of = |v: [f32; 3]| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), !0];
+        put(&(k..k + n).flat_map(triangle).flat_map(of).collect::<Vec<u32>>())
+    };
+    // Half units from -100; stored axis a holds the position's axis `order[a]`.
+    let quantised = |k: usize, n: usize, mode: u32, order: [usize; 3]| {
+        let (offset, scale) = ((-100.0f32).to_bits(), 0.5f32.to_bits());
+        let mut words = vec![offset, offset, offset, mode, scale, scale, scale, !0];
+        for v in (k..k + n).flat_map(triangle) {
+            let [a, b, c] = order.map(|axis| ((v[axis] + 100.0) * 2.0) as u32);
+            words.extend([a << 8 | b & 0xFF, c << 16 | b >> 8]);
+        }
+        put(&words) + 32
+    };
+    let geometry = |n: usize, index_format, swap, vertex_format, vb| {
+        let index = if index_format == 53 { packed(n) } else { halfwords(n) };
+        let (stride, bytes) = if vertex_format == 6 { (16, 12) } else { (8, 8) };
+        let count = 3 * n as u32;
+        Geometry {
+            opaque: true,
+            index_format,
+            vertex_format,
+            indices: count,
+            vertices: count,
+            ib: put(&index),
+            vb,
+            stride,
+            swap,
+            vertex_len: u64::from(count - 1) * stride + bytes,
+            index_len: 4 * index.len() as u64,
+            transform: None,
+        }
+    };
+    let first = vec![geometry(2, 53, true, 6, floats(0, 2)), geometry(2, 57, false, 6, floats(2, 2))];
+    let second = vec![
+        geometry(2, 53, false, 16, quantised(4, 2, 0, [2, 1, 0])),
+        geometry(1, 57, false, 16, quantised(6, 1, 1, [2, 0, 1])),
+        geometry(1, 57, false, 16, quantised(7, 1, 2, [0, 1, 2])),
+    ];
+    let other = BOTTOM + 0x1000;
+    let mut instances = [instance([0.0; 3], 1, 0xFF), instance([0.0; 3], 2, 0xFF), instance([12.0, 0.0, 0.0], 3, 0xFF)];
+    // The first names a bottom level nobody built.
+    (instances[0][14], instances[2][14]) = (0xDEAD_0000, other as u32);
+    let build = |dest, level| StructureOp::Build(Job { dest, flags: 0, level });
+    let ops = vec![
+        build(BOTTOM, Level::Bottom(first)),
+        build(other, Level::Bottom(second)),
+        build(TOP, Level::Top(instances.to_vec())),
+    ];
+    let mut list = NativeList::default();
+    list.cmds.push(Cmd::Structures(Rc::new(ops)));
+    super::run(&t.host, &[&list]);
+
+    let records = [0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[1], srv[4]) = (11, TOP as u32);
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32 * 2);
+    let [lo, hi] = halves(VA_A + (OUT - VERTICES) as u64);
+    const NONE: u32 = 0xEEEE_EEEE;
+    fx.put(OUT, &[NONE; 12 * 32]);
+    dispatch_table(&mut t, &cs, &[lo, hi, lo, hi], &heap, 1);
+    let got = fx.get(OUT, 12 * 32);
+    for (lane, got) in got.chunks_exact(12).enumerate() {
+        let k = lane / 3;
+        let mut want = [NONE; 12];
+        if k < 8 {
+            // Stored as 1, 2, 0; the first geometry's corners 0 and 2 change places.
+            let order = if k < 2 { [0, 2, 1] } else { [1, 2, 0] };
+            for (corner, v) in order.into_iter().enumerate() {
+                want[4 * corner..][..3].copy_from_slice(&triangle(k)[v].map(f32::to_bits));
+            }
+        }
+        assert_eq!(got, want, "lane {lane}");
     }
 }
 

@@ -586,19 +586,25 @@ impl Lower<'_> {
         b: usize,
         i: usize,
     ) -> Result<(), Why> {
-        // shortcut: no host copy of a bottom level's vertices is bound; a program whose code after a
-        // walk reads them keeps its walk until one is.
-        if field == Field::TriangleVertex {
-            return Err("a hit's vertices read after a ray query");
-        }
+        // Of each query its handle, its number and which structure it traces.
+        let plan = crate::emit::queries::current();
         let mut handles = Vec::new();
         for &(at, id) in queries {
-            let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == at) else {
+            let planned = plan.iter().flat_map(|p| &p.queries).find(|q| q.query.at == at);
+            let (Some(&(_, rq)), Some(q)) = (self.query_handles.iter().find(|h| h.0 == at), planned) else {
                 return Err("a committed field read before its ray query");
             };
-            handles.push((rq, id));
+            handles.push((rq, id, q.structure.k));
         }
-        let rq = handles[0].0;
+        // Which of the node's vertex slots the load reads.
+        let slot = match field {
+            Field::TriangleVertex => {
+                let (lo, _) = self.global_address(inst)?;
+                let low = self.s.m.i32(63);
+                Some(self.s.m.bin(self.cur, Bin::And, lo, low))
+            }
+            _ => None,
+        };
         let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = inst.fields else {
             return Err("a global load result");
         };
@@ -609,7 +615,7 @@ impl Lower<'_> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         // The dwords of the field of the query `rq`'s committed hit (`false`) or candidate.
-        let of = |l: &mut Self, candidate: bool, rq: V| -> Vec<V> {
+        let of = |l: &mut Self, candidate: bool, (rq, _, k): (V, u32, u8)| -> Vec<V> {
             let c = l.cur;
             let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
             match field {
@@ -643,8 +649,11 @@ impl Lower<'_> {
                 }
                 Field::TriangleOrder => vec![l.s.m.i32(TRIANGLE_ORDER)],
                 Field::BottomFrame => vec![l.s.m.i32(BOTTOM_FRAME)],
-                // Refused above.
-                Field::TriangleVertex => Vec::new(),
+                Field::TriangleVertex => {
+                    let hit = if candidate { [201, 203, 204] } else { [207, 209, 210] };
+                    let hit = hit.map(|opcode| state(l, opcode));
+                    l.hit_vertex(slot.expect("set for this field"), k, hit)
+                }
             }
         };
         let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
@@ -662,11 +671,11 @@ impl Lower<'_> {
             let one = self.s.m.i32(1);
             let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
             let at_last = self.begin_guarded(Some(last));
-            let committed = of(self, false, rq);
+            let committed = of(self, false, handles[0]);
             let pairs = zeros(self, &committed);
             let committed = self.end_guarded(at_last, &pairs);
             let at_candidate = self.begin_guarded(Some(stepping));
-            let candidate = of(self, true, rq);
+            let candidate = of(self, true, handles[0]);
             let pairs = zeros(self, &candidate);
             let candidate = self.end_guarded(at_candidate, &pairs);
             committed.iter().zip(&candidate).map(|(&a, &b)| self.s.m.select(self.cur, last, a, b)).collect()
@@ -677,11 +686,11 @@ impl Lower<'_> {
             let number = self.s.m.bin(self.cur, Bin::LShr, pointer, three);
             let mut x: Vec<V> = Vec::new();
             let zero = self.s.m.i32(0);
-            for &(rq, id) in &handles {
-                let id = self.s.m.i32(id);
+            for &handle in &handles {
+                let id = self.s.m.i32(handle.1);
                 let this = self.s.m.cmp(self.cur, pred::EQ, number, id);
                 let at = self.begin_guarded(Some(this));
-                let y = of(self, false, rq);
+                let y = of(self, false, handle);
                 let pairs = zeros(self, &y);
                 let y = self.end_guarded(at, &pairs);
                 x.resize(y.len(), zero);
@@ -689,7 +698,7 @@ impl Lower<'_> {
             }
             x
         } else {
-            of(self, false, rq)
+            of(self, false, handles[0])
         };
         let pairs = zeros(self, &x);
         let x = self.end_guarded(guarded, &pairs);
