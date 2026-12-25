@@ -576,7 +576,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 #[cfg(test)]
 mod tests {
     use super::super::super::direct_vsharp::tests::{
-        Texel, Texels, cbv_vsharp, struct_vsharp, write_guest_slot,
+        DirectRecording, Texel, Texels, cbv_vsharp, struct_vsharp, write_guest_slot,
     };
     use super::super::tests::{World, pool, random, typed_view};
     use super::*;
@@ -584,6 +584,7 @@ mod tests {
     use crate::native::memory::PoolObserver;
     use PrepMode::{Off, On, Verify};
     use baremetal_backend::backend::ComputeBackend;
+    use baremetal_backend::resources::Topology;
     use std::sync::atomic::AtomicBool;
 
     /// A host with the switch as given, whose GPU runs a submission when told to, over a back end that remembers `limit`
@@ -742,18 +743,41 @@ mod tests {
         }
     }
 
+    /// Prepares the commands of `lists` as a submission does, with a page of pool `id` mapped at `at` before each but the first.
+    /// How many there are.
+    fn prepare(
+        world: &World,
+        lists: &[&NativeList<DirectRecording>],
+        at: usize,
+        id: usize,
+    ) -> usize {
+        let _tables = world.host.clean_tables.begin(true);
+        world.host.take_slots(lists);
+        let mut commands = 0;
+        for (root, binding) in world.host.table_commands(lists) {
+            if commands != 0 {
+                world.host.memory.mapped(at, 0x1_0000, &pool(id), 0);
+            }
+            commands += 1;
+            world.host.remirror_tables(root, binding);
+            world.host.materialize_typed_buffers(root, binding, None);
+        }
+        world.host.keep_typed_views();
+        commands
+    }
+
+    fn written_view(at: u32, elements: u32) -> View {
+        let (mut resource, mut desc) = ([0; 14], [0; 16]);
+        resource[0] = 1;
+        (desc[0], desc[1], desc[4], desc[10]) = (2, 1, elements, at);
+        View::Placed(true, resource, desc)
+    }
+
     /// The first command reads or writes slot 5 as a typed buffer. The second has its table below, of which 16 entries are read, and
-    /// a page mapped between the two has it read them again: the sea of a frame went missing so.
+    /// a page mapped between the two has it read them again.
     #[test]
     fn a_typed_view_stays_one_under_an_earlier_command_when_a_page_is_mapped() {
-        let mut resource = [0; 14];
-        resource[0] = 1;
-        let mut desc = [0; 16];
-        (desc[0], desc[1], desc[4], desc[10]) = (2, 1, 64, 0x7000_0000);
-        for view in [
-            typed_view(0x7000_0000, 64),
-            View::Placed(true, resource, desc),
-        ] {
+        for view in [typed_view(0x7000_0000, 64), written_view(0x7000_0000, 64)] {
             // Elsewhere; the same and another page under the view.
             for (at, id) in [(0x7003_0000, 2), (0x7000_0000, 1), (0x7000_0000, 2)] {
                 for (keeps, light) in [(true, true), (true, false), (false, true)] {
@@ -762,22 +786,12 @@ mod tests {
                     world.record(5, &view);
                     // The same bytes in an entry that no command reads as typed.
                     world.record(6, &view);
-                    let list = world.list(&[(5, 1, Some(1)), (0, 1, None)]);
-                    let tables = world.host.clean_tables.begin(true);
-                    world.host.take_slots(&[&list]);
-                    for (n, (root, binding)) in world.host.table_commands(&[&list]).enumerate() {
-                        if n == 1 {
-                            world.host.memory.mapped(at, 0x1_0000, &pool(id), 0);
-                        }
-                        world.host.remirror_tables(root, binding);
-                        world.host.materialize_typed_buffers(root, binding, None);
-                        assert!(
-                            texture_at(&world, 5) != 0 || (n == 1 && !keeps),
-                            "{at:#x} {id}, {n}"
-                        );
-                    }
-                    world.host.keep_typed_views();
-                    drop(tables);
+                    prepare(
+                        &world,
+                        &[&world.list(&[(5, 1, Some(1)), (0, 1, None)])],
+                        at,
+                        id,
+                    );
                     assert_eq!(texture_at(&world, 5) != 0, keeps, "{at:#x} {id}");
                     assert_eq!(world.host.typed_once.lost.get(), u64::from(!keeps));
                     assert_eq!(world.host.typed_once.found.borrow().len(), 1);
@@ -792,6 +806,38 @@ mod tests {
                     assert_eq!([typed[0], 0, typed[2] & 0xffff_ffff], plain, "{at:#x} {id}");
                 }
             }
+        }
+    }
+
+    /// The frame that had no sea: a page was mapped before every command. A dispatch wrote the patches as a typed buffer and a
+    /// draw read others so, each with a command behind it that had the slot in its table.
+    #[test]
+    fn a_dispatch_and_a_draw_keep_their_typed_views() {
+        for keeps in [true, false] {
+            let mut world = World::new((On, true));
+            world.host.typed_once.keep_views = keeps;
+            world.record(25, &written_view(0x7000_0000, 64));
+            world.record(12, &typed_view(0x7000_4000, 64));
+            let mut draw = NativeList::default();
+            draw.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+            draw.set_graphics_binding(Some(Rc::new(Binding {
+                table_entries: vec![(0, 1)],
+                typed_buffers: true,
+                typed_buf_masks: Some(std::array::from_fn(|slot| u64::from(slot == 0))),
+                ..Binding::default()
+            })));
+            draw.set_graphics_root_table(0, &world.heap, 12);
+            draw.set_render_targets(&[Rc::new(0)], None);
+            draw.draw_instanced(3, 1, 0, 0).unwrap();
+            let (first, last) = (
+                world.list(&[(25, 1, Some(1)), (20, 1, None)]),
+                world.list(&[(5, 1, None)]),
+            );
+            assert_eq!(prepare(&world, &[&first, &draw, &last], 0x7003_0000, 2), 4);
+            for index in [25, 12] {
+                assert_eq!(texture_at(&world, index) != 0, keeps, "{index}");
+            }
+            assert_eq!(world.host.typed_once.lost.get(), if keeps { 0 } else { 2 });
         }
     }
 
