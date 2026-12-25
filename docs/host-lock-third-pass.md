@@ -71,6 +71,8 @@ realized first. The twin-map lookups per bound table no longer allocate.
   `miss_foreign`: bytes that are not a view record. `miss_dead_view`: a record of a view
   whose resource was released. `miss_unregistered`: a view of a resource object the host has
   not registered. `miss_unknown` keeps only views the host does not decode.
+  `BAREMETAL_TRACE_FRAME_TIME=3` counts the last two as well, and `miss_unregistered_again`:
+  looks at an entry that the look before already left as it was for the same unregistered view.
 - `mirror_quick`: entries the quick path wrote or settled. `mirrors` counts them too;
   `mirror` (ms) times only general-path mirrors, so read quick-path time from `remirror` and
   `device_mirror`.

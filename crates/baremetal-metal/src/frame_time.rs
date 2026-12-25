@@ -433,6 +433,7 @@ metrics! {
     MissDeadView => ("miss_dead_view", Count),
     DeadViewUsed => ("dead_view_used", Count),
     MissUnregistered => ("miss_unregistered", Count),
+    MissUnregisteredAgain => ("miss_unregistered_again", Count),
     MirrorQuick => ("mirror_quick", Count),
     QuickBufferCleanupCompared => ("quick_buffer_cleanup_compared", Count),
     QuickBufferCleanupMismatch => ("quick_buffer_cleanup_mismatch", Count),
@@ -819,6 +820,7 @@ impl Metric {
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches
+                    | Self::MissDeadView | Self::MissUnregistered | Self::MissUnregisteredAgain
                     | Self::CheckEarly | Self::CheckEarlyPasses | Self::CheckEarlyCompared | Self::CheckEarlyDiffers
                     | Self::ValueLatePieces | Self::ValueLateSlots | Self::ValueLateDiffers | Self::ValueLateNamed
                     | Self::ValueLateMissed | Self::ValueLateUnjudged
