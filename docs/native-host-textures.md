@@ -566,6 +566,27 @@ title memory (descriptions of one texture at several sizes, placed over each oth
 one host texture among the descriptions of one chain would take the cost of keeping covered
 copies away.
 
+### What a placed view covers
+
+`BAREMETAL_COVERED_LEVELS=1` and `BAREMETAL_COVERED_NAMED=1` (both off by default, both live;
+`textures/covered.rs`) are for the textures the covering rule takes away while they are in use. Two
+status icons, two 64x64 BC3 textures of their own, were missing in different starts of one build: their
+entry stood in the draw's table, the host had no copy. That run gave up 31,018 copies in 110 s, and the
+title placed 10,510 of them again.
+
+* LEVELS: a view covers, and is covered in, the memory of the levels it shows (from `MostDetailedMip`
+  on) and not of the texture's whole mip chain (`Layout::bytes_from`). Mips lie smallest first, so the
+  finer levels the title has not loaded lie over whatever it placed behind the texture. Counter
+  `covered_levels`: views that show less than the chain; `covered_gone`: copies given up.
+* NAMED: a covered copy that a submission's draw or dispatch takes from a table entry its shader
+  declares is made again before that submission's sync, and the placement over it does not cover it
+  again. Counters `covered_draw`, `covered_dispatch`, `covered_kib`, and `covered_no_room` (over 9 GiB of
+  copies nothing comes back); the log names the first of each format: the texture, the program, and
+  what covered it.
+
+Both rules follow WinMac (sahib453/WinMac), which makes what a slot names on sight and keeps a texture
+from the first level its views name.
+
 ## Bindless G-buffer and material textures at submission sync (#230)
 
 In the prison-cell scene, objects drawn by G-buffer and character material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, `bdf0551e0727b5fb`, `c724e24cf665192f`) were textured in one run or earlier in a run and `(0, 0, 0)` black in G-buffer albedo in another. Tracing post-`execute` bindless heap indices with `BAREMETAL_TRACE_HEAP_DRAWS` across 555 sampled world frames (521,524 bindless texture references) isolated three causes (`bad = 6,803`):

@@ -43,10 +43,12 @@ pub(super) enum Switch {
     ListTargetsLocal,
     FenceOfflock,
     TwinBits,
+    CoveredLevels,
+    CoveredNamed,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 30] = [
+    const ALL: [(Self, switches::Switch); 32] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -77,6 +79,8 @@ impl Switch {
         (Self::ListTargetsLocal, switches::LIST_TARGETS_LOCAL),
         (Self::FenceOfflock, switches::FENCE_OFFLOCK),
         (Self::TwinBits, switches::TWIN_BITS),
+        (Self::CoveredLevels, switches::COVERED_LEVELS),
+        (Self::CoveredNamed, switches::COVERED_NAMED),
     ];
 
     /// The switch whose full name is `name`.

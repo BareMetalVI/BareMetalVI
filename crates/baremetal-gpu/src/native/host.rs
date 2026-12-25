@@ -8778,7 +8778,7 @@ pub(crate) fn heap_set_trace() -> Option<u32> {
 
 /// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
 /// stage's, the larger), if it declares that table at all.
-fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+pub(super) fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
     let slot = u8::try_from(slot).ok()?;
     let b = binding?;
     std::iter::once(b)

@@ -4209,7 +4209,7 @@ fn setup_placed_compressed_view(
     t.gpu_written(obj_key);
 
     let key = crate::native::textures::placed_key(pool.va(0), &words);
-    t.placed_view(pool.va(0), key, 9141, bc7_info, true);
+    t.placed_view(pool.va(0), key, 9141, bc7_info, 0, true);
     (object, obj_key, key)
 }
 
