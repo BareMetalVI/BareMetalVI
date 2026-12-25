@@ -451,6 +451,7 @@ fn lower_program_with(
         lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
         lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
         lower.s.tested_legacy_mul = loose(shader_opt::TESTED_LEGACY_MUL);
+        lower.s.own_checks = parts.native.stage == HwStage::Cs && bit(shader_opt::OWN_CHECKS);
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
@@ -1811,7 +1812,7 @@ impl<'a> Lower<'a> {
                 // wave per console wave, nothing exchanged between host waves.
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
-                    s.every_way = x.st.every_way;
+                    s.notes.every_way = x.st.every_way;
                     // A dispatch of thread counts divides each dimension by the host group the
                     // DXIL declares: a 2-D or 3-D console group made [lanes / 2, 1, 1] would
                     // launch the wrong threads, so that form is refused.
@@ -12209,7 +12210,12 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(byte_offset);
         let addr = self.s.m.bin(entry, Bin::Add, base, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        self.s.m.bin(entry, Bin::LShr, addr, shift)
+        let index = self.s.m.bin(entry, Bin::LShr, addr, shift);
+        let rp = &self.x.native.layout[param];
+        if self.s.own_checks && rp.root == RootType::Table && !sampler {
+            self.s.table_views.insert(index, (rp.slot, byte_offset >> 5));
+        }
+        index
     }
 
     /// The heap index of a descriptor every lane shares, computed in the

@@ -1,7 +1,8 @@
 //! Test-only DXIL executor, of integers and a few float operations. Runs the emitted graph, not a
 //! second copy of the scheduling algorithm. Host waves rendezvous at wave calls; the complete
 //! group must rendezvous at the same barrier instruction. Unknown ops fail.
-//! Resource handles are opaque; fixtures use one raw input/output buffer.
+//! Resource handles are opaque; fixtures use one raw input/output buffer, or buffer views of the
+//! heap ([`TestProgram::views`]).
 use super::*;
 
 type Data = Vec<u64>;
@@ -13,6 +14,11 @@ pub(crate) struct TestProgram {
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     lds: Option<u64>,
+    /// By heap index, where a buffer view starts in the input, in dwords, and how many bytes it has.
+    /// Without any, every handle shows the input from its start.
+    pub views: Vec<(usize, u32)>,
+    /// Whether reads through those are range checked, as the converter does it: by their first dword.
+    pub checked: bool,
 }
 
 pub(crate) struct Execution {
@@ -45,6 +51,11 @@ fn flushed(bits: u64) -> f32 {
     if x.is_subnormal() { 0f32.copysign(x) } else { x }
 }
 
+/// The dword of byte `offset` in structure `index`.
+fn at_element(index: u64, stride: u64, offset: u64) -> usize {
+    (index as u32).wrapping_mul(stride as u32 / 4).wrapping_add(offset as u32 / 4) as usize
+}
+
 fn result(x: f32) -> Data {
     vec![u64::from(flushed(u64::from(x.to_bits())).to_bits())]
 }
@@ -68,6 +79,8 @@ impl Module {
                 .iter()
                 .position(|g| g.name == "lds")
                 .map(|g| g as u64),
+            views: Vec::new(),
+            checked: false,
         }
     }
 }
@@ -141,6 +154,11 @@ impl TestProgram {
             }
         }
         None
+    }
+
+    /// The view of the heap an annotated handle is of.
+    fn view(&self, handle: &[u64]) -> Option<(usize, u32)> {
+        self.views.get((handle[0] as usize).checked_sub(2)?).copied()
     }
 
     fn ty(&self, v: V) -> &TypeDef {
@@ -433,8 +451,14 @@ impl TestProgram {
                                 "dx.op.createHandleFromBinding" => {
                                     vec![u64::from(g(args[1])[2] != 0)]
                                 }
-                                "dx.op.createHandleFromHeap" | "dx.op.createHandle" => vec![1],
-                                "dx.op.annotateHandle" => g(args[1]),
+                                "dx.op.createHandle" => vec![1],
+                                // (The two handles before are the user data and the one buffer.)
+                                "dx.op.createHandleFromHeap" => vec![2 + a[1]],
+                                "dx.op.annotateHandle" => [vec![a[1]], g(args[2])].concat(),
+                                "dx.op.getDimensions" => {
+                                    let bytes = self.view(&g(args[1])).expect("a view of the heap").1;
+                                    vec![u64::from(bytes) / g(args[1])[2].max(1), 0, 0, 0]
+                                }
                                 "dx.op.rawBufferStore.i32" => {
                                     let at = a[2] as usize / 4;
                                     assert!(at < threads * per_thread, "output address {at}");
@@ -443,7 +467,16 @@ impl TestProgram {
                                     vec![0]
                                 }
                                 "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" => {
-                                    let at = a[2] as usize / 4;
+                                    let handle = g(args[1]);
+                                    let mut at = a[2] as usize / 4;
+                                    if let Some((start, bytes)) = self.view(&handle) {
+                                        if handle[1] == 12 {
+                                            at = at_element(a[2], handle[2], a[3]);
+                                        }
+                                        // (Past every input: zeros.)
+                                        let inside = !self.checked || at < bytes as usize / 4;
+                                        at = if inside { start + at } else { usize::MAX / 2 };
+                                    }
                                     out.reads.push(at);
                                     (0..4)
                                         .map(|k| memory.get(&(at + k)).copied().unwrap_or(0) as u64)
