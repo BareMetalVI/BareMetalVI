@@ -37,10 +37,11 @@ pub(super) enum Switch {
     ShaderOptB,
     MetalRtRefit,
     MetalRtTopRefit,
+    MetalRtRefitBunch,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 24] = [
+    const ALL: [(Self, switches::Switch); 25] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -65,6 +66,7 @@ impl Switch {
         (Self::ShaderOptB, switches::SHADER_OPT_B),
         (Self::MetalRtRefit, switches::METAL_RT_REFIT),
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
+        (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
     ];
 
     /// The switch whose full name is `name`.
@@ -167,7 +169,7 @@ impl Schedule {
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
-                Switch::MetalRtRefit => registered.on(),
+                Switch::MetalRtRefit | Switch::MetalRtRefitBunch => registered.on(),
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
                 _ => true,
             };
@@ -310,7 +312,11 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         let held = |switch: Switch| switch.selected(overrides) == Some(false);
-        structures::hold_refits(held(Switch::MetalRtRefit), held(Switch::MetalRtTopRefit));
+        structures::hold_refits(
+            held(Switch::MetalRtRefit),
+            held(Switch::MetalRtTopRefit),
+            held(Switch::MetalRtRefitBunch),
+        );
         controller.phase = Some(next);
     } else {
         frame_time::report(phase);

@@ -865,6 +865,7 @@ fn assert_same(a: &[Hit], b: &[Hit], what: &str) {
 fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
     refit::OFF.store(false, Relaxed);
     let (mut counts, mut tree) = (refit::Counts::default(), None);
+    let bunched = Cell::new(None);
     // Whether an update is a refit: of indices at `ib` that add up to `sum`, a corner bad or not.
     let mut refits = |ib: u64, sum: u32, bad: u32| {
         let g = vec![geometry([42, 6], 3, 3, ib, 0, 12, 12)];
@@ -876,7 +877,7 @@ fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
             source,
             level,
         };
-        let (mut t, refit) = refit::next(&job, &g, tree.take(), &mut counts);
+        let (mut t, refit) = refit::next(&job, &g, bunched.get(), tree.take(), &mut counts);
         let report = refit::Report::default();
         t.wait_for(&report, 0..2, refit);
         report.set(Box::new([[sum, 0], [0, bad]])).unwrap();
@@ -885,10 +886,10 @@ fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
     };
     let went: Vec<bool> = (0..100).map(|_| refits(0, 7, 0)).collect();
     assert_eq!(went[..4], [false; 4]);
-    let full = |w: &[bool]| w.iter().filter(|r| !**r).count();
+    let full_in = |w: &[bool]| w.iter().filter(|r| !**r).count();
     // The first round is shorter, by the address.
     assert!(
-        (4..11).any(|i| went[i..].chunks_exact(8).all(|w| full(w) == 1 && !w[0])),
+        (4..11).any(|i| went[i..].chunks_exact(8).all(|w| full_in(w) == 1 && !w[0])),
         "{went:?}"
     );
     while refits(0, 7, 0) {}
@@ -908,6 +909,19 @@ fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
         [true, false, true],
         "sum"
     );
+    let full: Vec<u32> = (0..96)
+        .filter(|&frame| {
+            bunched.set(Some(frame));
+            !refits(64, 8, 0)
+        })
+        .collect();
+    assert_eq!((full.len(), full[0] % 4), (6, 0), "bunched: {full:?}");
+    assert!(full.windows(2).all(|w| w[1] == w[0] + 16), "{full:?}");
+    // One whose turn never comes.
+    bunched.set(Some(1));
+    let went: Vec<bool> = (0..64).map(|_| refits(64, 8, 0)).collect();
+    assert!(went.windows(16).all(|w| full_in(w) == 1), "{went:?}");
+    bunched.set(None);
     refit::OFF.store(true, Relaxed);
     assert!((0..20).all(|_| !refits(64, 8, 0)), "off");
     refit::OFF.store(false, Relaxed);
@@ -915,9 +929,20 @@ fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
 
 #[test]
 fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
+    hits_the_same_with_a_full_build_in(8);
+}
+
+/// `BAREMETAL_METAL_RT_REFIT_BUNCH`.
+#[test]
+fn bunched_refits_hit_what_full_builds_do() {
+    hits_the_same_with_a_full_build_in(16);
+}
+
+fn hits_the_same_with_a_full_build_in(updates: u64) {
     let (Some(a), Some(b)) = (Bench::refitting(), Bench::new()) else {
         return crate::msc::skip_or_fail("no GPU builds structures here");
     };
+    a.metal.structures().unwrap().borrow_mut().bunch = updates == 16;
     a.frame(ALLOW_UPDATE, sheet(&a, 0.0));
     for t in 1..=340 {
         let time = t as f32 * 0.05;
@@ -930,7 +955,8 @@ fn a_refit_hits_what_a_full_build_does_and_takes_turns_with_one() {
     let c = a.refits();
     let (settling, due) = (c.full(refit::Why::Settling), c.full(refit::Why::Due));
     assert_eq!((settling, c.refits + due), (3, 337), "{c}");
-    assert!((42..=43).contains(&due), "every eighth: {c}");
+    let every = 337 / updates;
+    assert!((every..=every + 1).contains(&due), "one in {updates}: {c}");
 }
 
 /// The completion handler of every command buffer tells the watch, which counts only those of
@@ -1251,7 +1277,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     const TRIANGLES: u64 = BOTTOM + 0x100;
     refit::BEGUN.store(false, Relaxed);
     refit::OFF.store(false, Relaxed);
-    refit::hold_refits(false, false);
+    refit::hold_refits(false, false, false);
     let (Some(a), Some(b)) = (Bench::of(1 << 20, 4), Bench::new()) else {
         return crate::msc::skip_or_fail("no GPU builds structures here");
     };
@@ -1368,9 +1394,9 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     step("more than ever", &all, false);
     step("and again", &all, true);
 
-    refit::hold_refits(false, true);
+    refit::hold_refits(false, true, false);
     step("an A/B phase holds refits back", &all, false);
-    refit::hold_refits(false, false);
+    refit::hold_refits(false, false, false);
     step("the next lets go, and nothing stands to refit", &all, false);
     step("and again", &all, true);
     refit::ended(0, true);

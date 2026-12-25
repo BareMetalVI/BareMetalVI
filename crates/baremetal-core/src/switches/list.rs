@@ -641,11 +641,13 @@ super::switches! {
     METAL_RT: Bool = "off", Metal, Experimental, OnlyOne,
         "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
     METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
-        "Logs the sizes, formats and distances of the bottom levels built, how many had the inputs of their last build, and which top levels programs are given (CPU cost)", requires METAL_RT;
+        "Logs sizes, formats, distances and unchanged inputs of the structures built, and which top levels are used (CPU cost)", requires METAL_RT;
     METAL_RT_REFIT: Bool = "off", Metal, Experimental, OnlyOne,
         "Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge)", requires METAL_RT;
+    METAL_RT_REFIT_BUNCH: Bool = "off", Metal, Experimental, OnlyOne,
+        "Full builds of refitted bottom levels in every fourth frame only, each in every 16th (expires 14 days after merge)", requires METAL_RT_REFIT;
     METAL_RT_TOP_REFIT: Int = "0", Metal, Experimental, Value,
-        "Refits a top level for a frame's instances so many times in a row, then builds it in full (12 is a good value; WinMac port, expires 14 days after merge)", requires METAL_RT;
+        "Refits of a top level in a row before a full build (12 is a good value; WinMac port, expires 14 days after merge)", requires METAL_RT;
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

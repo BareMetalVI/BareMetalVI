@@ -22,8 +22,9 @@ pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
 pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
 pub(super) static OFF: AtomicBool = AtomicBool::new(false);
 
-/// Refits of bottom and of top levels, held back by an A/B phase ([`hold_refits`]).
-static HELD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// Refits of bottom and of top levels and the bunching, held back by an A/B phase
+/// ([`hold_refits`]).
+static HELD: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
@@ -55,10 +56,19 @@ pub fn top_refits() -> u32 {
 }
 
 /// Holds refits back from now on, for an A/B phase: every build is a full one, as with the switch
-/// off.
-pub fn hold_refits(bottoms: bool, tops: bool) {
-    HELD[0].store(bottoms, Relaxed);
-    HELD[1].store(tops, Relaxed);
+/// off. `bunch` holds back `BAREMETAL_METAL_RT_REFIT_BUNCH`.
+pub fn hold_refits(bottoms: bool, tops: bool, bunch: bool) {
+    for (held, now) in HELD.iter().zip([bottoms, tops, bunch]) {
+        held.store(now, Relaxed);
+    }
+}
+
+/// `BAREMETAL_METAL_RT_REFIT_BUNCH` at launch, and whether the A/B phase lets it be.
+pub(super) fn bunch() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT_BUNCH)
+}
+pub(super) fn may_bunch() -> bool {
+    !HELD[2].load(Relaxed)
 }
 
 /// Whether levels may be refitted at this time.
@@ -259,18 +269,24 @@ impl Tree {
         }
     }
 
-    fn due(&self, dest: u64) -> bool {
-        let phase = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % (MOST + 1);
+    /// `bunched` is the frame's number when full builds are made in every fourth frame only, a
+    /// quarter of the levels in each: the first of a frame costs the GPU as much as the next
+    /// 60,000 triangles.
+    fn due(&self, dest: u64, bunched: Option<u32>) -> bool {
+        let at = ((dest >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
+        if let Some(frame) = bunched {
+            return frame % 16 == at % 4 * 4 || self.refits >= 15;
+        }
         // The first round is the shorter by the phase, each later one whole.
         self.refits
             >= if self.fulls == FIRST {
-                MOST - phase
+                MOST - at % (MOST + 1)
             } else {
                 MOST
             }
     }
 
-    fn why_full(&mut self, dest: u64, counts: &mut Counts) -> Option<Why> {
+    fn why_full(&mut self, dest: u64, bunched: Option<u32>, counts: &mut Counts) -> Option<Why> {
         self.hear(counts);
         if !self.reported {
             Some(Why::Format)
@@ -283,7 +299,7 @@ impl Tree {
         } else if self.fulls < FIRST || self.kept_all.is_none() {
             Some(Why::Settling)
         } else {
-            self.due(dest).then_some(Why::Due)
+            self.due(dest, bunched).then_some(Why::Due)
         }
     }
 }
@@ -292,6 +308,7 @@ impl Tree {
 pub(super) fn next(
     job: &Job,
     geometries: &[Geometry],
+    bunched: Option<u32>,
     standing: Option<Tree>,
     counts: &mut Counts,
 ) -> (Tree, bool) {
@@ -324,7 +341,7 @@ pub(super) fn next(
     } else if tree.fulls == 0 {
         Some(Why::New)
     } else {
-        tree.why_full(job.dest, counts)
+        tree.why_full(job.dest, bunched, counts)
     };
     match why {
         None => {
