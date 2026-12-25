@@ -141,6 +141,26 @@ thread_local! {
     pub(crate) static BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// For a test's loop: `cases` with the lanes of a wave in step, then again (`true`) with each lane on
+/// its own branches ([`REAL_BRANCHES`]), whatever `BAREMETAL_SHADER_OPT` says of that. Its other bits
+/// count in both.
+#[cfg(test)]
+pub(crate) fn in_both_forms<T>(
+    cases: impl IntoIterator<Item = T> + Clone,
+) -> impl Iterator<Item = (bool, T)> {
+    let others = bits(Some(&baremetal_core::switches::SHADER_OPT.value())) & !REAL_BRANCHES;
+    [0, REAL_BRANCHES]
+        .into_iter()
+        .flat_map(move |own| {
+            BITS.set(Some(others | own));
+            cases.clone().into_iter().map(move |case| (own != 0, case))
+        })
+        .chain(std::iter::from_fn(|| {
+            BITS.set(None);
+            None
+        }))
+}
+
 /// `BAREMETAL_SHADER_OPT`'s bits; none when unset or unreadable. Pure, for testing.
 pub(super) fn bits(value: Option<&str>) -> u32 {
     value

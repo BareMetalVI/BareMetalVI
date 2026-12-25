@@ -23,9 +23,9 @@
 //! path. Lane ids stay the console's.
 
 use super::{Flow, KeptOutputs, Lowered, Parts, Why, lower_program_with, reads_console_lanes};
-use crate::ir::{EXEC, Reg, VCC, Value};
+use crate::ir::{EXEC, Reg, VCC};
 use crate::native::{HwStage, StageIo};
-use crate::structure::{Atom, Set};
+use crate::structure::Atom;
 
 /// `parts` lowered as 32-lane waves when the bit is on and the program is proven; `None`: the
 /// usual path.
@@ -143,27 +143,7 @@ pub(crate) fn refusal(x: &Parts) -> Option<Why> {
         rpo[b] = n;
     }
     for body in super::lane_loops(p, x.st, &rpo) {
-        let made: Set<Value> = body
-            .iter()
-            .flat_map(|&b| {
-                let k = &p.blocks[b];
-                k.insts
-                    .iter()
-                    .flat_map(|i| i.writes.iter().copied())
-                    .chain(k.phis.iter().map(|ph| (ph.reg, ph.value)))
-            })
-            .filter(|&(r, v)| matches!(r, Reg::S(_)) && !mask(v))
-            .map(|(_, v)| v)
-            .collect();
-        let read_after = (0..p.blocks.len()).filter(|b| !body.contains(b)).any(|b| {
-            let k = &p.blocks[b];
-            k.insts
-                .iter()
-                .flat_map(|i| i.reads.iter().map(|r| r.1))
-                .chain(k.phis.iter().flat_map(|ph| ph.args.iter().copied()))
-                .any(|v| made.contains(&v))
-        });
-        if read_after {
+        if super::scalar_read_after(p, x.st, &body) {
             return Some("a scalar made in a loop lanes leave at different passes, read after it");
         }
     }

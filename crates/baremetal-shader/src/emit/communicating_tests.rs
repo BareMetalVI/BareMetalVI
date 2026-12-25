@@ -1,5 +1,6 @@
 //! Shared-memory ordering in the emitted console-PC schedule. Synthetic only.
 use super::console_tests::lower_body_with_lds;
+use super::lower::in_both_forms;
 mod cases {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -11,10 +12,11 @@ pub(super) use cases::producer;
 
 #[test]
 fn lds_consumers_wait_for_other_waves_scalar_loops_and_partial_exec() {
-    for loops in [false, true] {
+    for (own, loops) in in_both_forms([false, true]) {
         for threads in [128, 256, 1024] {
             let l = lower_body_with_lds(&cases::producer(loops), threads, threads * 4).unwrap();
-            assert!(l.synchronized && l.exchanges);
+            assert_eq!(l.walked, own && !loops);
+            assert!(l.synchronized != l.walked && l.exchanges);
             for reverse in [false, true] {
                 let got = l
                     .values
@@ -56,10 +58,11 @@ fn lds_consumers_wait_for_other_waves_scalar_loops_and_partial_exec() {
 
 #[test]
 fn an_elected_lds_atomic_runs_once_per_console_wave_and_broadcasts_to_empty_halves() {
-    for threads in [128, 256, 1024] {
+    for (own, threads) in in_both_forms([128, 256, 1024]) {
         for iterations in [1, 2] {
             let l = lower_body_with_lds(&cases::elected(iterations), threads, 512).unwrap();
-            assert!(l.synchronized && l.exchanges);
+            assert_eq!(l.walked, own);
+            assert!(l.synchronized != l.walked && l.exchanges);
             for reverse in [false, true] {
                 let got = l
                     .values
@@ -317,10 +320,11 @@ fn inactive_lds_readers_never_dereference_their_invalid_addresses() {
         .position(|&w| w & 0xffff0000 == 0xBF88_0000)
         .unwrap();
     body[at] += 2;
-    let l = lower_body_with_lds(&body, 128, 512).unwrap();
-    for reverse in [false, true] {
+    for (own, reverse) in in_both_forms([false, true]) {
+        let l = lower_body_with_lds(&body, 128, 512).unwrap();
         let got = l.values.as_ref().unwrap().run(128, &[], reverse);
-        assert_eq!(got.lds_reads.len(), 192);
+        // (on their own branches the 64 lanes that are off read word 0)
+        assert_eq!(got.lds_reads.len(), if own { 256 } else { 192 });
         assert!(got.lds_reads.iter().all(|&(_, address)| address < 128));
         for (id, &value) in got.output.iter().enumerate() {
             assert_eq!(
@@ -337,7 +341,7 @@ fn inactive_lds_readers_never_dereference_their_invalid_addresses() {
 
 #[test]
 fn coordinator_shared_memory_fixtures_lower_with_native_bindings() {
-    for (body, lds_bytes) in [
+    for (_, (body, lds_bytes)) in in_both_forms([
         (cases::producer(false), 4096u32),
         (cases::producer(true), 4096),
         (cases::elected(1), 512),
@@ -353,12 +357,12 @@ fn coordinator_shared_memory_fixtures_lower_with_native_bindings() {
             },
             0,
         ),
-    ] {
+    ]) {
         let mut words = body;
         words.extend([0x3402_0082, 0xDC70_8000, 0x0002_0201, 0xBF81_0000]);
         let native = native_fixture(&words, 1024, lds_bytes);
         let l = super::console_tests::lower_native(&native).unwrap();
-        assert!(l.synchronized && l.exchanges);
+        assert!(l.synchronized != l.walked && l.exchanges);
     }
 }
 
@@ -451,17 +455,18 @@ fn root_atomic_fixtures_use_a_positive_address_not_a_negative_immediate() {
 #[test]
 fn identical_lds_initializers_share_their_phase_fences() {
     let original = cases::producer(false);
-    let baseline = lower_body_with_lds(&original, 128, 512).unwrap();
-    let mut batched = original;
+    let mut batched = original.clone();
     let at = batched.windows(2).position(|w| w == [0xD834_0000, 0x0000_0201]).unwrap();
     batched.splice(at..at, [0xD834_0000, 0x0000_0201].repeat(40));
-    let optimized = lower_body_with_lds(&batched, 128, 512).unwrap();
-    assert_eq!(baseline.barriers, optimized.barriers, "identical overlapping writes need no extra fences");
-    for reverse in [false, true] {
+    for (own, reverse) in in_both_forms([false, true]) {
+        let baseline = lower_body_with_lds(&original, 128, 512).unwrap();
+        let optimized = lower_body_with_lds(&batched, 128, 512).unwrap();
+        // shortcut: on its own branches a lane waits at every write, measure if a program that runs long has such a row
+        assert!(own || baseline.barriers == optimized.barriers, "identical overlapping writes need no extra fences");
         let before = baseline.values.as_ref().unwrap().run(128, &[], reverse);
         let after = optimized.values.as_ref().unwrap().run(128, &[], reverse);
         assert_eq!(before.output, after.output);
-        assert_eq!(before.barriers, after.barriers);
+        assert!(own || before.barriers == after.barriers);
         assert_eq!(after.lds_writes.len() - before.lds_writes.len(), 40 * 128);
     }
 }

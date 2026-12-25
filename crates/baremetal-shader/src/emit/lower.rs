@@ -53,7 +53,7 @@ pub(in crate::emit) use shader_opt::{every_way, lockstep_first};
 pub use shader_opt::check_same_lanes;
 mod native32;
 #[cfg(test)]
-pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
+pub(crate) use shader_opt::{BITS as SHADER_OPT_BITS, in_both_forms};
 
 type Why = &'static str;
 
@@ -768,6 +768,8 @@ struct Lower<'a> {
     load_uses: std::cell::OnceCell<Map<Site, Vec<(Site, u8)>>>,
     /// The bodies of the loops lanes leave at different passes ([`Lower::lane_loops`]).
     lane_loops: std::cell::OnceCell<Vec<Set<usize>>>,
+    /// Real branches: the blocks where lanes of one wave meet by different ways ([`walk::parted`]).
+    parted: std::cell::OnceCell<Vec<bool>>,
     data_phis: Vec<(V, usize, usize)>,
     /// [`Lower::spill_slot`]: the phi made for lane `.1` of VGPR phi `.0`, and those whose
     /// incoming values are still to fill (block, phi index, lane).
@@ -1271,6 +1273,32 @@ fn lane_loops(p: &Program, st: &Structured, rpo: &[usize]) -> Vec<Set<usize>> {
             })
         })
         .collect()
+}
+
+/// Whether a scalar made in `body`, a loop lanes leave at different passes, is read after it: the
+/// console's wave holds its last pass's, a lane or a 32-lane wave on its own its own last pass's.
+fn scalar_read_after(p: &Program, st: &Structured, body: &Set<usize>) -> bool {
+    let mask = |v| st.masks.contains_key(&v) || st.highs.contains_key(&v) || st.other.contains_key(&v);
+    let made: Set<Value> = body
+        .iter()
+        .flat_map(|&b| {
+            let k = &p.blocks[b];
+            k.insts
+                .iter()
+                .flat_map(|i| i.writes.iter().copied())
+                .chain(k.phis.iter().map(|ph| (ph.reg, ph.value)))
+        })
+        .filter(|&(r, v)| matches!(r, Reg::S(_)) && !mask(v))
+        .map(|(_, v)| v)
+        .collect();
+    (0..p.blocks.len()).filter(|b| !body.contains(b)).any(|b| {
+        let k = &p.blocks[b];
+        k.insts
+            .iter()
+            .flat_map(|i| i.reads.iter().map(|r| r.1))
+            .chain(k.phis.iter().flat_map(|ph| ph.args.iter().copied()))
+            .any(|v| made.contains(&v))
+    })
 }
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
@@ -1898,6 +1926,7 @@ impl<'a> Lower<'a> {
             unneeded: std::cell::OnceCell::new(),
             load_uses: std::cell::OnceCell::new(),
             lane_loops: std::cell::OnceCell::new(),
+            parted: std::cell::OnceCell::new(),
             data_phis: Vec::new(),
             spill_phis: Map::default(),
             pending_spills: Vec::new(),
@@ -16156,6 +16185,9 @@ impl<'a> Lower<'a> {
     /// Lanes that left EXEC inside a uniform loop (the BVH walks) take no
     /// edge into its header; the others take the wave's.
     fn uniform_join(&self, b: usize, uniform_scc: impl Fn(Value) -> bool) -> bool {
+        if walk::on() && self.lanes_meet(b) {
+            return false;
+        }
         let st = self.x.st;
         let preds = &self.x.p.blocks[b].preds;
         preds
@@ -16173,6 +16205,11 @@ impl<'a> Lower<'a> {
                     .all(|a| matches!(a, Atom::Uniform(v) if uniform_scc(*v))),
                 _ => true,
             })
+    }
+
+    /// Whether lanes of one wave meet at block `b` by different ways ([`walk::parted`]).
+    fn lanes_meet(&self, b: usize) -> bool {
+        self.parted.get_or_init(|| walk::parted(self.x.p, self.x.st))[b]
     }
 
     /// The mask a lane-mask phi (phi `i` of block `b`) gets along edge `n`
@@ -19738,6 +19775,9 @@ impl<'a> Lower<'a> {
             .insts
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
+        if walk::on() && self.answered_apart(b) {
+            return Err(unsupported(offset, walk::ANSWERED_APART).into());
+        }
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.pass_exits.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 self.count_iteration(t, pred::IULT);
@@ -22624,12 +22664,12 @@ impl<'a> Lower<'a> {
             // one arm is the wave's, not the lanes' that took that arm (a `v_readlane_b32` in a
             // branch one lane enters). The lockstep form (`lockstep::fits`) keeps it; this one
             // would not, so it is refused here for the lockstep retry. Lane masks are per-lane
-            // booleans here by design: only plain data.
-            let scalar = matches!(phi.reg, Reg::S(_))
+            // booleans here by design: only plain data. So with real branches, SCC too.
+            let scalar = (matches!(phi.reg, Reg::S(_)) || bit && walk::on())
                 && self.x.wave32_host
                 && !self.x.st.lockstep
                 && self.x.native.stage == HwStage::Cs
-                && (!self.x.native.wave64 || self.native32)
+                && (!self.x.native.wave64 || self.native32 || walk::on())
                 && !PER_LANE_SCALAR_JOINS.get()
                 && phi.args.iter().all(|a| {
                     !self.x.st.masks.contains_key(a) && !self.x.st.highs.contains_key(a)
@@ -22791,7 +22831,7 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             if read_vals.iter().any(|&x| x != read_vals[0])
-                && !self.uniform_join(b, |_| true)
+                && !(if walk::on() { !self.lanes_meet(b) } else { self.uniform_join(b, |_| true) })
                 // Copies of one value round every edge: the same whichever edge a lane took.
                 && self.copy_leaf(phi.value).is_none()
             {
@@ -22838,6 +22878,16 @@ impl<'a> Lower<'a> {
                 }
                 let v = p.blocks[b].phis[i].value;
                 let ys = self.stale_spills(ys, v, lane).map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                // A spilled scalar is one, too ([`SCALAR_LANE_JOIN`] above).
+                if walk::on() && self.lanes_meet(b) {
+                    let reg = p.blocks[b].phis[i].reg;
+                    let ways = (0..p.blocks[b].preds.len()).filter(|&n| self.tail[p.blocks[b].preds[n]].is_some());
+                    let mut read = ys.iter().zip(ways).filter(|&(&y, n)| y != x && !self.dead_slot_on_edge(b, n, reg, lane)).map(|e| e.0);
+                    let first = read.next();
+                    if read.any(|y| Some(y) != first) {
+                        return Err(unsupported(p.blocks[b].offset, SCALAR_LANE_JOIN).into());
+                    }
+                }
                 self.s.m.set_phi(x, ys.into_iter().zip(qbs).collect());
             }
             let Some((v, b, i)) = self.pending_masks.pop() else {

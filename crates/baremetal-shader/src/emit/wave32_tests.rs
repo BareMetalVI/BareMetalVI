@@ -6,7 +6,7 @@
 //! group-shared exchange array; `a_wave64_program_matches_a_reference_on_metal`
 //! in `baremetal-metal` runs the output.
 
-use super::lower::{self, Lowered, Parts};
+use super::lower::{self, Lowered, Parts, in_both_forms};
 use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use crate::{io, ir, resource, structure};
 
@@ -278,10 +278,13 @@ fn a_ballot_of_64_lanes_is_two_host_waves_joined() {
 
 #[test]
 fn a_lane_read_across_the_halves_goes_through_group_shared_memory() {
-    let l = host32(READLANE, 64);
-    assert_eq!(l.wave_size, Some(32));
-    assert!(l.exchanges);
-    assert_eq!(l.barriers, 2);
+    for (own, ()) in in_both_forms([()]) {
+        let l = host32(READLANE, 64);
+        assert_eq!(l.wave_size, Some(32));
+        assert!(l.exchanges);
+        // (on their own branches nothing waits for the last read)
+        assert_eq!(l.barriers, if own { 1 } else { 2 });
+    }
     // BPERMUTE is local to each half even when address bit 7 is set.
     let l = host32(BPERMUTE, 64);
     assert_eq!(l.wave_size, Some(32));
@@ -332,16 +335,21 @@ fn a_group_of_32_lanes_or_fewer_needs_no_exchange() {
 fn exchanges_wait_for_every_thread_to_arrive() {
     // Both halves now run the console branch, so a named lane access can
     // exchange even if only the lower half has active vector lanes.
-    let l = host32(DIVERGENT_READLANE, 64);
-    assert!(l.console_flow && l.exchanges);
-    assert_eq!(l.barriers, 4);
+    for (own, ()) in in_both_forms([()]) {
+        let l = host32(DIVERGENT_READLANE, 64);
+        assert_eq!((l.console_flow, l.walked), (!own, own));
+        // (nothing uses v5: on their own branches the lanes do not read it)
+        assert_eq!((l.exchanges, l.barriers), if own { (false, 0) } else { (true, 4) });
+    }
     // This unused numeric ballot has no effects and still disappears.
     let l = host32(DIVERGENT_BALLOT, 64);
     assert_eq!((l.barriers, l.exchanges), (0, false));
     // Behind a scalar branch every lane takes the same way, both halves.
-    assert_eq!(host32(UNIFORM_BRANCH_READLANE, 64).barriers, 4);
-    // Not in a group of several waves: the scalar may differ between them.
-    assert_eq!(host32(UNIFORM_BRANCH_READLANE, 128).barriers, 2);
+    for (own, ()) in in_both_forms([()]) {
+        assert_eq!(host32(UNIFORM_BRANCH_READLANE, 64).barriers, if own { 2 } else { 4 });
+        // Not in a group of several waves: the scalar may differ between them.
+        assert_eq!(host32(UNIFORM_BRANCH_READLANE, 128).barriers, 2);
+    }
 }
 
 #[test]
@@ -359,10 +367,18 @@ fn lds_a_wave_shares_in_divergent_code_takes_console_flow() {
         0xBEFE_0400, // s_mov_b64 exec, s[0:1]
         S_ENDPGM,
     ];
-    let l = lowered(WRITE_READ_DIVERGENT, 64, true, true).unwrap();
-    assert!(l.console_flow && l.exchanges);
-    assert!(l.barriers >= 4);
-    assert_eq!(l.wave_size, Some(32));
+    for (own, ()) in in_both_forms([()]) {
+        let l = lowered(WRITE_READ_DIVERGENT, 64, true, true).unwrap();
+        assert_eq!((l.console_flow, l.walked), (!own, own));
+        if own {
+            // (one thread alone runs it)
+            assert_eq!((l.exchanges, l.barriers), (false, 0));
+            continue;
+        }
+        assert!(l.exchanges);
+        assert!(l.barriers >= 4);
+        assert_eq!(l.wave_size, Some(32));
+    }
     // Where a barrier fits it is added, and no 64-lane wave is asked for.
     const WRITE_THEN_READ: &[u32] = &[
         0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -395,10 +411,12 @@ fn a_branch_on_a_first_lane_read_stays_one_wave_wide_through_console_flow() {
         0x7E0A_0204, // v_mov_b32_e32 v5, s4
         S_ENDPGM,
     ]);
-    let l = host32(&readlane, 64);
-    assert!(l.console_flow && l.exchanges);
-    assert_eq!(l.wave_size, Some(32));
-    assert_eq!(l.barriers, 6);
+    for (own, ()) in in_both_forms([()]) {
+        let l = host32(&readlane, 64);
+        assert_eq!((l.console_flow, l.walked), (!own, own));
+        assert_eq!(l.wave_size, Some(32));
+        assert_eq!((l.exchanges, l.barriers), (true, if own { 2 } else { 6 }));
+    }
     // The same with LDS written and read behind the branch: the barriers go outside it, where
     // both halves arrive.
     let mut lds = FIRST.to_vec();
@@ -536,8 +554,9 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     // A write to another word in the same phase changes nothing.
     assert!(accepted(program(&[], &WORD_1, &[], false)));
     // The LDS proof can distinguish sibling writes even when the scheduler refuses both
-    // programs because the sibling exit bypasses the second title barrier.
-    for (sibling, stable) in [(WORD_0, false), (WORD_1, true)] {
+    // programs because the sibling exit bypasses the second title barrier. (With the lanes on
+    // their own branches the whole group is seen to take one way.)
+    for (own, (sibling, stable)) in in_both_forms([(WORD_0, false), (WORD_1, true)]) {
         let code: Vec<_> = words(&[], &[], &sibling, false)
             .iter()
             .flat_map(|word| word.to_le_bytes())
@@ -546,7 +565,7 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
         let st = structure::structure(&p).unwrap();
         let cs = ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [128, 1, 1] };
         assert_eq!(!lower::barrier_reads(&p, &st, &cs).is_empty(), stable);
-        assert!(refused(program(&[], &[], &sibling, false)));
+        assert_eq!(refused(program(&[], &[], &sibling, false)), !(own && stable));
     }
     // A write to the word in an earlier phase (the cullers' flag, ORed in before the barrier).
     let earlier = [OR_WORD_0[0], OR_WORD_0[1], 0xBF8C_C07F, BARRIER];
