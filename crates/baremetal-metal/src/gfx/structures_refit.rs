@@ -13,14 +13,20 @@
 use super::*;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
-/// GPU nanoseconds past which a command buffer that traces rays ends refits for the session (in the
-/// world one takes 1 to 2 ms on average). A test lowers it.
+/// GPU nanoseconds past which a command buffer that traces rays pauses refits (in the world one takes
+/// 1 to 2 ms on average, while it loads one was seen to take 130). A test lowers it.
 pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
+/// Seconds without a slow one that such a pause takes, and how many a session has before the next
+/// takes the rest of it.
+const PAUSE: u64 = 60;
+pub(super) const PAUSES: u32 = 8;
 
-/// Whether this session has made a refit, and whether it makes no more.
+/// Whether this session has made a refit, until which of its seconds it makes none, and its pauses.
 pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
-pub(super) static OFF: AtomicBool = AtomicBool::new(false);
+pub(super) static OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+pub(super) static PAUSED: AtomicU32 = AtomicU32::new(0);
 
 /// Refits of bottom and of top levels, the bunching and [`holds`], held back by an A/B phase
 /// ([`hold_refits`]).
@@ -83,17 +89,37 @@ pub(super) fn holds() -> bool {
 
 /// Whether levels may be refitted at this time.
 pub(super) fn may(top: bool) -> bool {
-    !OFF.load(Relaxed) && !HELD[usize::from(top)].load(Relaxed)
+    let until = OFF_UNTIL.load(Relaxed);
+    (until == 0 || until <= second()) && !HELD[usize::from(top)].load(Relaxed)
+}
+
+/// Of this session, from the first call on.
+fn second() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 /// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
-/// structures has failed. A refit may be why, so after a slow or failed one there are no more.
+/// structures has failed. A refit may be why: after a slow one they pause, after a failed one there
+/// are no more.
 pub(super) fn ended(nanos: u64, failed: bool) {
-    if (failed || nanos > SLOW.load(Relaxed)) && BEGUN.load(Relaxed) && !OFF.swap(true, Relaxed) {
+    if !(failed || nanos > SLOW.load(Relaxed)) || !BEGUN.load(Relaxed) {
+        return;
+    }
+    let now = second();
+    // One that ends in a pause only makes that longer.
+    let begins = OFF_UNTIL.load(Relaxed) <= now;
+    let paused = PAUSED.fetch_add(u32::from(begins), Relaxed) + u32::from(begins);
+    let for_good = failed || paused > PAUSES;
+    let until = if for_good { u64::MAX } else { now + PAUSE };
+    let was = OFF_UNTIL.fetch_max(until, Relaxed);
+    if begins || (for_good && was != u64::MAX) {
         tracing::warn!(
             failed,
             ms = nanos / 1_000_000,
-            "metal rt refit: off from here on, after a command buffer that was slow or failed"
+            paused,
+            for_good,
+            "metal rt refit: off for a while, or for good, after a command buffer that was slow or failed"
         );
     }
 }
