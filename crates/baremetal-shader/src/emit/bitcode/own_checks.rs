@@ -14,7 +14,9 @@
 //!
 //! A vertex or mesh program that reads the title's memory has the converter's checks too: a page nothing is
 //! mapped at is an empty view. With bit 4096 every read of such a program asks, those at fixed offsets as
-//! well, so the host has nothing to look at before a draw.
+//! well, so the host has nothing to look at before a draw. One at a fixed offset near its view's start
+//! keeps its address, as in the programs without checks, and only what it gives is chosen: the large
+//! programs run out of registers over the choice of addresses.
 use super::*;
 use crate::emit::FixedReads;
 use crate::structure::Set;
@@ -134,7 +136,7 @@ impl Module {
         };
         let mut need: std::collections::BTreeMap<(u8, u32), u32> =
             std::collections::BTreeMap::new();
-        let mut checked: HashMap<u32, (V, View)> = HashMap::new();
+        let mut checked: HashMap<u32, (V, View, bool)> = HashMap::new();
         for &i in &written {
             let Some((name, 139, args)) = self.dx_op(V::Inst(i)) else {
                 continue;
@@ -155,15 +157,14 @@ impl Module {
                     .map(|(at, e)| at.wrapping_mul(view.stride / 4).wrapping_add(e / 4)),
             };
             let dwords = (self.int_value(mask)? & 15).count_ones();
-            match (first, view.entry) {
-                (Some(first), Some(entry))
-                    if first < NULL_VIEW / 4 && 4 * (first + dwords) <= NULL_VIEW =>
-                {
+            let near = first.filter(|&x| x < NULL_VIEW / 4 && 4 * (x + dwords) <= NULL_VIEW);
+            match (near, view.entry) {
+                (Some(first), Some(entry)) => {
                     let need = need.entry(entry).or_default();
                     *need = (*need).max(4 * first + 4);
                 }
                 _ => {
-                    checked.insert(i, (handle, view));
+                    checked.insert(i, (handle, view, near.is_some() && entries.is_none()));
                 }
             }
         }
@@ -179,8 +180,9 @@ impl Module {
     }
 
     /// Lets each read of `checked` (with its view) read its view's first dword where its own lies past
-    /// the end, and give 0. `blocks`: those written, each after what leads to it.
-    fn check_reads(&mut self, blocks: &[usize], checked: &HashMap<u32, (V, View)>) {
+    /// the end, unless it is told to keep its address, and give 0. `blocks`: those written, each after
+    /// what leads to it.
+    fn check_reads(&mut self, blocks: &[usize], checked: &HashMap<u32, (V, View, bool)>) {
         let viewed: Set<V> = checked.values().map(|x| x.0).collect();
         let (zero, two, i32t) = (self.i32(0), self.i32(2), self.int(32));
         // Each view's memory as a raw view, with how many dwords it has, and whether each read lies in it.
@@ -191,7 +193,7 @@ impl Module {
                 let Inst { ty, op } = self.insts[i as usize].clone();
                 match op {
                     Op::Call(load, mut args) if checked.contains_key(&i) => {
-                        let (handle, view) = checked[&i];
+                        let (handle, view, near) = checked[&i];
                         let (memory, dwords) = raw[&handle];
                         let first = if view.kind == 11 {
                             self.bin(b, Bin::LShr, args[2], two)
@@ -204,9 +206,13 @@ impl Module {
                             self.bin(b, Bin::Add, row, element)
                         };
                         let lies = self.cmp(b, pred::IULT, first, dwords);
-                        let first = self.select(b, lies, first, zero);
+                        let at = if near {
+                            first
+                        } else {
+                            self.select(b, lies, first, zero)
+                        };
                         (args[1], args[2], args[3]) =
-                            (memory, self.bin(b, Bin::Shl, first, two), self.undef(i32t));
+                            (memory, self.bin(b, Bin::Shl, at, two), self.undef(i32t));
                         self.insts[i as usize].op = Op::Call(load, args);
                         inside.insert(V::Inst(i), lies);
                     }
@@ -373,7 +379,8 @@ mod tests {
     }
 
     /// A program of a draw checks all of its reads, so any of the views may be empty or end inside a
-    /// read, and a page of title memory may be missing. No read starts outside its view.
+    /// read, and a page of title memory may be missing. No read starts outside its view but those at
+    /// fixed offsets near its start.
     #[test]
     fn a_program_of_a_draw_checks_every_read() {
         let mut s = program(2);
@@ -395,9 +402,15 @@ mod tests {
         let h = s.heap_handle(b, index, false, true, (11, 0));
         let args = [h, at, undef, all, four];
         let read = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &args);
+        // And four at a fixed offset, too far for an address past the view's end.
+        let far = s.heap_handle(b, page, false, true, (11, 0));
+        let past = s.m.i32(NULL_VIEW);
+        let args = [far, past, undef, all, four];
+        let far = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &args);
         for k in 0..4 {
-            let x = s.m.extract(b, read, k);
-            let x = s.m.cast(b, Cast::Bitcast, x, i32t);
+            let [x, y] = [read, far].map(|v| s.m.extract(b, v, k));
+            let [x, y] = [x, y].map(|v| s.m.cast(b, Cast::Bitcast, v, i32t));
+            let x = s.m.bin(b, Bin::Add, x, y);
             let (name, column) = ("storeVertexOutput.i32", s.m.i8(k as u8));
             let args = [zero, zero, column, x, lane];
             s.op(b, name, Attr::NoUnwind, void, 171, &args);
@@ -428,10 +441,13 @@ mod tests {
             assert_eq!(want.output, got.output, "{bytes} bytes");
             assert_eq!(want.vertices, got.vertices, "{bytes} bytes");
             let lies = |&at: &usize| {
-                let within = |&(start, bytes): &(usize, u32)| {
-                    at == start || (start..start + bytes as usize / 4).contains(&at)
-                };
-                views.iter().any(within)
+                let near: [&[usize]; 4] = [&[], &[], &[3, 5, 7, 9], &[4, 7, 10, 13]];
+                views.iter().enumerate().any(|(k, &(start, bytes))| {
+                    (start..start + 1.max(bytes as usize / 4)).contains(&at)
+                        || near
+                            .get(k)
+                            .is_some_and(|n| n.iter().any(|x| start + x == at))
+                })
             };
             assert!(got.reads.iter().all(lies), "{bytes} bytes");
             today.checked = false;
