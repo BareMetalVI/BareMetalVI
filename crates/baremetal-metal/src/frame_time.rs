@@ -1052,8 +1052,10 @@ impl Timer {
         let steps = if on && metric.step() { STEPS.load(Relaxed) } else { 0 };
         let started = on.then(Instant::now);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
-        // A count can be wanted where its time is not: the light level counts passes and does not time them.
-        let count = count.filter(|&c| on || wants(level, c));
+        // The light level counts passes and does not time them.
+        if let Some(count) = count.filter(|&count| !on && wants(level, count)) {
+            TOTAL.add(count, 1);
+        }
         Self { started, metric, count, steps, _cpu: cpu, _used: used }
     }
 
@@ -1086,13 +1088,12 @@ impl Drop for Timer {
             TOTAL.add(self.metric, nanos(took));
             let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
+            if let Some(count) = self.count {
+                TOTAL.add(count, 1);
+            }
             if matches!(self.metric, Metric::PipeOfflock) && took >= Duration::from_millis(20) {
                 tracing::info!(ms = took.as_millis() as u64, "a new pipeline held one of the title's threads");
             }
-        }
-        // On its own at the light level, which counts passes but does not time them.
-        if let Some(count) = self.count {
-            TOTAL.add(count, 1);
         }
     }
 }
