@@ -581,7 +581,7 @@ impl Prepared {
             let (heap, at) = known.or_else(|| title.host.heap_at(*addr))?;
             let head = slot[..16].try_into().expect("16 bytes");
             let hash = held_first::entry_hash(at, head);
-            held_first::add(&mut first, &heap, at >> 6, 1 << (at & 63), hash);
+            held_first::of(&mut first, &heap).add(at >> 6, 1 << (at & 63), hash);
         }
         let read = |b: Read| BufRec {
             addr: b.addr,
