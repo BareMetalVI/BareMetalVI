@@ -5,8 +5,8 @@
 //! asks only the submission being made, so a copy the frame before still draws with is missing from
 //! that one picture. The title places the texture again in its next frame and gets it back.
 //!
-//! `1` keeps the names of every submission until the backend reports its work done, and gives up
-//! no copy among them. `verify` gives them up as without the switch and logs one
+//! `1` keeps the names of every submission until the backend reports its and the next one's work
+//! done, and gives up no copy among them. `verify` gives them up as without the switch and logs one
 //! `covered textures lost` line a present: the programs that had yet to read a texture given up,
 //! and those whose tables named one already gone when their submission was made.
 
@@ -70,9 +70,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
-    /// Forgets the names of submissions that are `done`.
+    /// Forgets the names of submissions that are `done`: only behind the next one's mark, since work
+    /// held back for another queue gets its command buffers after its own submission's mark.
     pub(super) fn forget_done(&mut self, done: impl Fn(&Self, u64) -> bool) {
-        while self.budget.frame_names.under_way.submissions.front().is_some_and(|s| done(self, s.mark)) {
+        while self.budget.frame_names.under_way.submissions.get(1).is_some_and(|s| done(self, s.mark)) {
             self.budget.frame_names.under_way.submissions.pop_front();
         }
     }
@@ -135,13 +136,15 @@ mod tests {
             f.title.budget.frame_names.under_way.mode = mode;
             f.title.budget.frame_names.under_way.names = [old].into_iter().collect();
             f.title.names_under_way(Some(7));
+            f.title.budget.frame_names.under_way.names = [usize::MAX].into_iter().collect();
+            f.title.names_under_way(Some(8));
             f.place(0x800, 16);
             f.title.give_up_covered();
             assert_eq!(heap.shows_texture(old), mode == Mode::On);
-            f.title.forget_done(|_, mark| mark < 7);
-            f.title.give_up_covered();
-            assert_eq!(heap.shows_texture(old), mode == Mode::On, "still under way");
             f.title.forget_done(|_, mark| mark <= 7);
+            f.title.give_up_covered();
+            assert_eq!(heap.shows_texture(old), mode == Mode::On, "work held back then may be under way");
+            f.title.forget_done(|_, mark| mark <= 8);
             f.title.give_up_covered();
             assert!(!heap.shows_texture(old) && f.title.host.is_covered(old));
         }
