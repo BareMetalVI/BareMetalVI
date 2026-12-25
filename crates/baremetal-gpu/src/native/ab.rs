@@ -111,8 +111,8 @@ impl Schedule {
             .trim()
             .strip_suffix('s')
             .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&s| s > 5)
-            .ok_or("phase length must be a whole number of seconds greater than 5")?;
+            .filter(|&s| s > 1)
+            .ok_or("phase length must be a whole number of seconds greater than 1")?;
         let mut sets = sets.split('/').map(Self::parse_set).collect::<Result<Vec<_>, _>>()?;
         if let [a] = sets[..] {
             // One set: against all its values the other way round.
@@ -431,17 +431,18 @@ mod tests {
             "SUBMIT_LEAD=1;60s",
             "TITLE_QOS=1;60s",
             "VALUE_EVENTS=1;60s",
+            "SHADER_OPT=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",
-            "TEXTURE_HELPERS=1;5s",
+            "TEXTURE_HELPERS=1;1s",
             "TEXTURE_HELPERS=1,BAREMETAL_TEXTURE_HELPERS=0;60s",
             "TEXTURE_HELPERS=1/;60s",
             "TEXTURE_HELPERS=1/NOT_A_SWITCH=1;60s",
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }
-        assert!(Schedule::parse("HIT_SKIP=1;15s").is_ok());
+        assert!(Schedule::parse("HIT_SKIP=1;2s").is_ok());
         let fast = Schedule::parse("FAST_ORDER=0;60s").is_ok();
         assert_eq!(fast, baremetal_metal::gfx::fast_order_at_launch(), "only a run that made plain events");
     }
