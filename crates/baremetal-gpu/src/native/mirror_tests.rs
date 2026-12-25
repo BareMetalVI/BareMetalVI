@@ -39,7 +39,7 @@ pub(in crate::native) struct Recording {
     kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
-    uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    pub(in crate::native) uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -2175,6 +2175,14 @@ impl CoveredCopies {
 
     /// As [`Self::place`], of a texture of `mips` levels that its view shows from level `first` on.
     pub(in crate::native) fn place_from(&mut self, at: usize, size: u32, mips: u32, first: u8) -> usize {
+        let (address, key, info) = self.placed(at, size, mips);
+        self.title.placed_view(address, key, 1, info, first, true);
+        assert!(self.title.host.knows(key));
+        key
+    }
+
+    /// Address, key and description of such a texture.
+    pub(in crate::native) fn placed(&self, at: usize, size: u32, mips: u32) -> (u64, usize, crate::native::textures::TextureInfo) {
         use crate::native::textures::{TextureInfo, placed_key};
         use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let address = self.memory.as_ptr() as u64 + at as u64;
@@ -2189,19 +2197,33 @@ impl CoveredCopies {
             depth_or_layers: 1, flags: 0, size: layout.size as usize, layout,
             memory: address as *const u8,
         };
-        self.title.placed_view(address, key, 1, info, first, true);
-        assert!(self.title.host.knows(key));
-        key
+        (address, key, info)
     }
 
     pub(in crate::native) fn show(&mut self, key: usize) -> Rc<NativeHeap<Recording>> {
-        let start = self.records.as_ptr() as u64;
-        let heap = self.title.host.heap(HeapKind::Resource, start, 1).unwrap();
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
-        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
-        assert!(self.title.host.mirror(start).unwrap());
+        let heap = self.show_from(key, 0, 1);
+        assert!(heap.shows_texture(key));
         heap
+    }
+
+    /// An entry that shows `count` levels of texture `key` from `first` on.
+    pub(in crate::native) fn show_from(&mut self, key: usize, first: u32, count: u32) -> Rc<NativeHeap<Recording>> {
+        let start = self.records.as_ptr() as u64;
+        let there = self.title.host.heap_at(start).map(|(heap, _)| heap);
+        let heap = there.unwrap_or_else(|| self.title.host.heap(HeapKind::Resource, start, 1).unwrap());
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, first, count);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        self.title.host.backend.capture_details.set(true);
+        self.title.host.mirror(start).unwrap();
+        heap
+    }
+
+    /// The host texture that the entry shows, and its first level shown and their number.
+    pub(in crate::native) fn entry(&self, heap: &NativeHeap<Recording>) -> (usize, (usize, usize)) {
+        let details = self.title.host.backend.details.borrow();
+        let Some(EntryDetail::Image(Some(view), _)) = details.get(&(&heap.heap as *const _ as usize, 0)) else { panic!("no view") };
+        (heap.heap.borrow()[&0].0, view.mips)
     }
 
     fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {

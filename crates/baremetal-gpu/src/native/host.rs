@@ -533,6 +533,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<CacheSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Placed textures that entries name since the last [`Self::take_finer`] and that have no host
+    /// texture or lack a level: with the finest level named (`textures/shown.rs`).
+    finer: RefCell<Vec<(usize, u32)>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<CacheSet<usize>>,
@@ -1203,6 +1206,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            finer: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
@@ -3402,6 +3406,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         std::mem::take(&mut self.wanted.borrow_mut())
     }
 
+    /// An entry names placed texture `key` from level `first` on, which its host texture lacks.
+    fn ask_finer(&self, key: usize, first: u32) {
+        if super::textures::shown::asks(key) {
+            self.finer.borrow_mut().push((key, first));
+        }
+    }
+
+    /// What [`Self::ask_finer`] noted since the last [`Self::take_finer`].
+    pub(crate) fn asked_finer(&self) -> std::cell::Ref<'_, Vec<(usize, u32)>> {
+        self.finer.borrow()
+    }
+
+    pub(crate) fn take_finer(&self) -> Vec<(usize, u32)> {
+        std::mem::take(&mut self.finer.borrow_mut())
+    }
+
     /// Whether an entry ever showed texture `key` for unordered access.
     pub(crate) fn ever_unordered(&self, key: usize) -> bool {
         self.unordered.borrow().contains(&key)
@@ -4839,6 +4859,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         return Ok(true);
                     }
+                    self.ask_finer(resource, mips.map_or(0, |(first, _)| first));
                     return Ok(false);
                 };
                 stamp.memory_independent = true;
@@ -4868,6 +4889,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+                        if (first as usize) < dropped {
+                            self.ask_finer(resource, first);
+                        }
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
                         let v = self.backend.create_texture_view(
                             tex,

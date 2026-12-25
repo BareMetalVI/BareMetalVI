@@ -459,6 +459,14 @@ metrics! {
     TextureRenewed => ("texture_renewed", Count),
     TextureOldRead => ("texture_old_read", Count),
     TextureWrittenLate => ("texture_written_late", Count),
+    // `BAREMETAL_SHOWN_LEVELS`: textures made without the levels no view shows and the KiB of title
+    // memory those take, textures made again with a finer level, views that no entry showed; and what a
+    // submission's entries name that was not there for it (0 if the switch works).
+    ShownLevels => ("shown_levels", Count),
+    ShownKib => ("shown_kib", Count),
+    ShownGrown => ("shown_grown", Count),
+    ShownUnseen => ("shown_unseen", Count),
+    ShownLate => ("shown_late", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -698,6 +706,7 @@ impl Metric {
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureOldRead
                     | Self::TextureWrittenLate
+                    | Self::ShownLevels | Self::ShownKib | Self::ShownGrown | Self::ShownUnseen | Self::ShownLate
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled

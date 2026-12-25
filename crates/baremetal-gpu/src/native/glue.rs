@@ -487,6 +487,8 @@ enum PreparedDeferredOp {
         realize: crate::descriptor::CreatedRealize,
         placed_key: usize,
         mirror: bool,
+        /// No entry shows the view, and a texture is made for those that do (`textures/shown.rs`).
+        unseen: bool,
     },
     Copied {
         handle: u64,
@@ -640,7 +642,8 @@ impl CoalesceScratch {
                         }
                         _ => 0,
                     };
-                    out.push(PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror });
+                    let unseen = !mirror && super::textures::shown::on();
+                    out.push(PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror, unseen });
                 }
                 DeferredOp::Copied { handle, record, in_heap } => {
                     if in_heap && !is_last(handle) {
@@ -766,6 +769,7 @@ fn apply_realize_fast(
     realize: crate::descriptor::CreatedRealize,
     placed_key: usize,
     placement: bool,
+    unseen: bool,
 ) {
     match realize {
         crate::descriptor::CreatedRealize::Nothing => {}
@@ -834,7 +838,11 @@ fn apply_realize_fast(
             {
                 let size = super::textures::covered::covers(&info, first);
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, first, true);
+                if unseen {
+                    t.placed_unseen(address, key, pool.id, info, first);
+                } else {
+                    t.placed_view(address, key, pool.id, info, first, true);
+                }
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
                     scratch.known_placed.insert(view, Some(size));
@@ -878,8 +886,8 @@ fn apply_prepared_deferred(
     };
     for op in prepared.drain(..) {
         match op {
-            PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror } => {
-                apply_realize_fast(t, scratch, realize, placed_key, true);
+            PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror, unseen } => {
+                apply_realize_fast(t, scratch, realize, placed_key, true, unseen);
                 if mirror
                     && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
                 {
@@ -905,7 +913,7 @@ fn apply_prepared_deferred(
                         continue;
                     }
                 }
-                apply_realize_fast(t, scratch, realize, placed_key, false);
+                apply_realize_fast(t, scratch, realize, placed_key, false, false);
                 if let Some((heap, index, readable)) = resolved {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
@@ -2183,6 +2191,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     let mut prepared_submit = prepare_deferred_offlock();
     handoff.arm();
     with_title_draining_kind(Metric::HoldSubmit, &mut prepared_submit, |t| {
+        let asked = t.show_grown();
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
             if !unlocked {
@@ -2225,6 +2234,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         } else {
             t.submit(queue as usize, segments);
         }
+        t.count_late(asked);
         t.log_dispatches();
         t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
