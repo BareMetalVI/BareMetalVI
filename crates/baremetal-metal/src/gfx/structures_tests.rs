@@ -820,7 +820,8 @@ impl Bench {
         refit::OFF_UNTIL.store(0, Relaxed);
         refit::TEST_ON.set(true);
         let b = Bench::of(1 << 20, tops);
-        let b = b.inspect(|b| assert!(b.metal.structures().is_some()));
+        // They count full builds, so without the environment's `BAREMETAL_METAL_RT_REFIT_BUNCH`.
+        let b = b.inspect(|b| b.metal.structures().unwrap().borrow_mut().bunch = false);
         refit::TEST_ON.set(false);
         b
     }
