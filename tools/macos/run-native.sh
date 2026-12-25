@@ -1,10 +1,13 @@
 #!/bin/bash
 # Runs the game natively (arm64, on the lifted title) and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--hardware-rays] [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
+# Usage: tools/macos/run-native.sh [--hardware-rays] [--prepare] [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --hardware-rays       ray tracing on the graphics chip, with the settings tested together with it, at 1280x720
 #                         scaled up to 1080p. For an M3 or newer with 24 GB or more; tested only on an M5 Pro with
 #                         48 GB. A BAREMETAL_* variable you set yourself wins over the option's value.
+#   --prepare             do not start the title: make the shaders ahead that earlier runs met, for the settings of
+#                         this command line, so that later runs stop less. Can take an hour; Ctrl-C stops it, and
+#                         the next call goes on from there.
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       override the saved console (Automatic lets the runtime choose)
@@ -24,6 +27,7 @@ fi
 initial_directory="$PWD"
 launch_args=("$@")
 hardware_rays=""
+prepare=""
 headless=()
 seconds=0
 console=""
@@ -32,6 +36,7 @@ relift=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hardware-rays) hardware_rays=1; shift ;;
+    --prepare) prepare=1; shift ;;
     --headless) headless=(--headless); shift ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
@@ -48,7 +53,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$lifted" == /* ]] || lifted="$initial_directory/$lifted"
       shift 2 ;;
     --relift) relift=1; shift ;;
-    -h|--help) sed -n 2,17p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,20p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -56,7 +61,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,17p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,20p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
 settings_dir=$(launcher_settings_dir)
@@ -148,6 +153,10 @@ if [[ -n "$hardware_rays" ]]; then
 fi
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
+if [[ -n "$prepare" ]]; then
+  echo "Making the shaders ahead that earlier runs met. This can take an hour. Ctrl-C stops it; the next call goes on."
+  exec nice -n 15 "$bin" translate --cache --pipelines
+fi
 lift="${lifted:-${BAREMETAL_LIFT_DIR:-}}"
 if [[ -z "$lift" ]]; then
   lift=$(default_lift_dir "$exe") || { echo "Cannot hash $exe to find its lift" >&2; exit 2; }

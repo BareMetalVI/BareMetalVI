@@ -749,7 +749,13 @@ test_hardware_rays() {
   local log line setting
   lift_stub
   fixture "$default"
-  printf '#!/bin/bash\nenv > "$RECORD"\n' > "$default/release/baremetal"
+  printf '#!/bin/bash\n{ echo "$*"; env; } > "$RECORD"\n' > "$default/release/baremetal"
+
+  # It starts neither the title nor a lift, and makes the shaders for the option's settings.
+  run_script run-native.sh --hardware-rays --prepare "$input"
+  [[ "$rc" == 0 && $(head -n 1 "$RECORD") == 'translate --cache --pipelines' ]] || fail "--prepare did not make the shaders"
+  grep -Fxq BAREMETAL_SHADER_OPT=1201669120 "$RECORD" || fail "--prepare made them for other settings"
+  [[ ! -e "$RECORD.lift" && ! -e "$repo/runs" ]] || fail "--prepare started a lift or a run"
 
   run_script run-native.sh "$input"
   [[ "$rc" == 0 ]] || fail "plain launch failed"
