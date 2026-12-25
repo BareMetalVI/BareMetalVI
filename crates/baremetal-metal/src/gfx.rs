@@ -1353,9 +1353,9 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
     }
 }
 
-/// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
-/// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
-/// the rest); a depth view of a colour texture is not one of them.
+/// Whether a texture of `from` may be viewed as `to`: uncompressed colour formats of one texel
+/// size, or a block format and its sRGB or signed twin. Never wider than what Metal casts (it
+/// asserts on the rest); a depth or stencil view of a colour texture is not one of them.
 fn castable(from: Format, to: Format) -> bool {
     use Format::*;
     let twin = |f| match f {
@@ -1365,10 +1365,7 @@ fn castable(from: Format, to: Format) -> bool {
         Bc6hSigned => Bc6h,
         f => f,
     };
-    if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
-        return false;
-    }
-    if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
+    if from.block().0 == 1 { from.color_castable(to) } else { twin(from) == twin(to) }
 }
 
 fn tex_type(d: TexDim) -> MTLTextureType {
@@ -2906,6 +2903,7 @@ impl ResourceBackend for Metal {
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
         if format != source && !stencil && !castable(t.format, v.format) {
+            frame_time::count(Metric::ViewRefused, 1);
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
