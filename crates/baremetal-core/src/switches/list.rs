@@ -432,6 +432,8 @@ super::switches! {
         "Uses a synthetic occluder for shadow rays when the BVH builder is off (#54; review by 2026-12-15)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
+    SHOWN_LEVELS: Bool = "off", Gpu, Experimental, Number,
+        "Placed textures are made of the levels their views show; a finer one is made and loaded when a view names it";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored";
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,

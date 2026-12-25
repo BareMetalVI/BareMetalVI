@@ -596,6 +596,31 @@ title placed 10,510 of them again.
 Both rules follow WinMac (sahib453/WinMac), which makes what a slot names on sight and keeps a texture
 from the first level its views name.
 
+### The levels a placed texture is made of
+
+`BAREMETAL_SHOWN_LEVELS=1` (off by default, read at launch; `textures/shown.rs`) makes a placed texture of
+the levels that its last view shows. Without it every copy is a whole mip chain, whose finest levels are
+the bytes of other textures: in the record above 9.7 GiB of copies for 2.6 GiB that views show, each read
+again when the texture behind it changes.
+
+* `TextureInfo::cut_to` ends the texture's memory where the finest level left out starts, so nothing
+  reads, watches or compares what lies behind; the levels keep the title's numbers, and views find theirs
+  as in a texture made without its top level (`NativeHost::set_dropped_levels`).
+* An entry that names a finer level gets the levels there are and asks for the others. The next sync,
+  which is that of the same submission for a view made before it, makes a texture with them and loads it;
+  only then do the entries change (`Title::show_grown`). So a change of levels shows nobody an empty
+  texture, neither that submission nor work the GPU still runs.
+* A view whose entry was given to another view before the host looked at it makes no texture: of the
+  109,000 views of placed textures in the record 28,800.
+* A texture that a resource object shares, and one that the GPU copies from or to, gets every level.
+* A texture never loses levels again (shortcut in `shown.rs`).
+
+Counters: `shown_levels` textures made shorter, `shown_kib` what they left out, `shown_grown` textures
+made again with a finer level, `shown_unseen` views that made no texture, and `shown_late` levels that a
+submission's entries name and that were not loaded for it, which must stay 0. After WinMac
+(sahib453/WinMac, `crates/winmac-gpu/src/metal/texture.rs`), which leaves out three levels at most and
+waits until a finer view has stood for two frames.
+
 ## Bindless G-buffer and material textures at submission sync (#230)
 
 In the prison-cell scene, objects drawn by G-buffer and character material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, `bdf0551e0727b5fb`, `c724e24cf665192f`) were textured in one run or earlier in a run and `(0, 0, 0)` black in G-buffer albedo in another. Tracing post-`execute` bindless heap indices with `BAREMETAL_TRACE_HEAP_DRAWS` across 555 sampled world frames (521,524 bindless texture references) isolated three causes (`bad = 6,803`):
