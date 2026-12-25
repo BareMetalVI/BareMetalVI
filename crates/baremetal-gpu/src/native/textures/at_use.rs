@@ -270,6 +270,9 @@ mod tests {
         }
 
         // At rest a frame's first call looks at them, and every call at one written again.
+        for key in keys {
+            watch(|w| list(w, 0, key, &f.title.textures[&key])); // with the switch on, an upload listed it at a frame of its own
+        }
         let rest = LATELY + 1;
         let mut looks = |now| [(); 2].map(|()| compare(&WATCH, now, false, &mut buf)[0]);
         assert_eq!([looks(rest - 1), looks(rest)], [[3, 3], [3, 0]]);
