@@ -193,7 +193,11 @@ fn held(
 fn the_command_makes_every_program_only_when_asked_and_with_room_on_the_disk() {
     assert_eq!(room(None, Some(0)), Ok(false), "the switch is off");
     assert_eq!(room(Some(5 << 30), Some(5 << 30)), Ok(true));
-    assert_eq!(room(Some(5 << 30), None), Ok(true), "the disk could not be read");
+    assert_eq!(
+        room(Some(5 << 30), None),
+        Ok(true),
+        "the disk could not be read"
+    );
     assert!(room(Some(5 << 30), Some((5 << 30) - 1)).is_err_and(|e| e.contains("has 4 GiB free")));
 }
 
