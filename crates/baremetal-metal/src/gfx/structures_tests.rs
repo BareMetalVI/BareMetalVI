@@ -817,7 +817,7 @@ impl Bench {
     /// And with top levels refitted at most `tops` times in a row.
     fn refitting_too(tops: u32) -> Option<Bench> {
         refit::BEGUN.store(false, Relaxed);
-        refit::OFF.store(false, Relaxed);
+        refit::OFF_UNTIL.store(0, Relaxed);
         refit::TEST_ON.set(true);
         let b = Bench::of(1 << 20, tops);
         let b = b.inspect(|b| assert!(b.metal.structures().is_some()));
@@ -863,7 +863,7 @@ fn assert_same(a: &[Hit], b: &[Hit], what: &str) {
 /// The rules alone, without a GPU: each report has landed by the next update.
 #[test]
 fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
-    refit::OFF.store(false, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
     let (mut counts, mut tree) = (refit::Counts::default(), None);
     let bunched = Cell::new(None);
     // Whether an update is a refit: of indices at `ib` that add up to `sum`, a corner bad or not.
@@ -922,9 +922,9 @@ fn a_level_is_built_in_full_every_eighth_time_and_when_it_must() {
     let went: Vec<bool> = (0..64).map(|_| refits(64, 8, 0)).collect();
     assert!(went.windows(16).all(|w| full_in(w) == 1), "{went:?}");
     bunched.set(None);
-    refit::OFF.store(true, Relaxed);
+    refit::OFF_UNTIL.store(u64::MAX, Relaxed);
     assert!((0..20).all(|_| !refits(64, 8, 0)), "off");
-    refit::OFF.store(false, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
 }
 
 #[test]
@@ -1010,12 +1010,39 @@ fn a_slow_or_failed_command_buffer_ends_refits() {
     refit::SLOW.store(100_000_000, Relaxed);
     (0..3).for_each(|_| submit());
     assert_eq!(off(), 3, "one with rays was slow");
-    refit::OFF.store(false, Relaxed);
+    let pause_ends = || refit::OFF_UNTIL.swap(0, Relaxed);
+    assert_ne!(pause_ends(), u64::MAX, "a pause");
     submit();
     assert_eq!(off(), 3);
     refit::ended(0, true);
     submit();
-    assert_eq!(off(), 4, "one failed");
+    assert_eq!((off(), pause_ends()), (4, u64::MAX), "one failed");
+}
+
+/// No GPU: `BEGUN` and the rest are this process's, and tests run one at a time.
+#[test]
+fn refits_pause_after_a_slow_command_buffer_a_few_times_a_session() {
+    refit::BEGUN.store(true, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
+    refit::PAUSED.store(0, Relaxed);
+    let slow = || refit::ended(u64::MAX, false);
+    refit::ended(1, false);
+    assert!(refit::may(true) && refit::may(false), "a quick one");
+    for n in 1..=refit::PAUSES {
+        slow();
+        assert!(!refit::may(true) && !refit::may(false));
+        slow();
+        assert_eq!(refit::PAUSED.load(Relaxed), n, "one in a pause begins none");
+        assert_ne!(refit::OFF_UNTIL.swap(0, Relaxed), u64::MAX);
+        assert!(refit::may(true) && refit::may(false), "the pause is over");
+    }
+    slow();
+    assert_eq!(
+        refit::OFF_UNTIL.swap(0, Relaxed),
+        u64::MAX,
+        "once too often"
+    );
+    refit::PAUSED.store(0, Relaxed);
 }
 
 /// `BAREMETAL_ENCODE_THREAD`: a call its recorder does not answer ends the process. What is
@@ -1304,7 +1331,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     const SQUARES: u64 = BOTTOM;
     const TRIANGLES: u64 = BOTTOM + 0x100;
     refit::BEGUN.store(false, Relaxed);
-    refit::OFF.store(false, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
     refit::hold_refits(false, false, false, false);
     let (Some(a), Some(b)) = (Bench::of(1 << 20, 4), Bench::new()) else {
         return crate::msc::skip_or_fail("no GPU builds structures here");
@@ -1429,7 +1456,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     step("and again", &all, true);
     refit::ended(0, true);
     step("after a command buffer that failed", &all, false);
-    refit::OFF.store(false, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
 }
 
 /// Prints what refits cost this thread, against a hash of the index bytes on it.

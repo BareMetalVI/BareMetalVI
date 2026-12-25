@@ -37,7 +37,7 @@ use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 type State = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
