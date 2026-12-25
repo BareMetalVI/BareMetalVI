@@ -5710,7 +5710,8 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
                     }
                     let table = (&heaps[rng.below(3)], rng.below(VIEWS - 10));
                     let constants = [0; 4].map(|_| rng.below(ENTRIES + 9) as u32);
-                    let view = pool.va(16 * rng.below(len / 16));
+                    // A constant buffer is read 4096 bytes long: behind the pool lies what others write.
+                    let view = pool.va(16 * rng.below((len - 4096) / 16));
                     let slot = rng.below(9);
                     match (rng.one_in(3), slot) {
                         (_, 8) => {}
@@ -5815,11 +5816,13 @@ fn a_scan_beside_the_title_writing_the_same_views_is_not_kept() {
         assert!(holds && whole.len() == 2 * SLOTS);
         let tail = (at + 5 * 32 + 16) as *mut [u32; 4];
         // SAFETY: the second half of a slot in `memory`, which nothing else uses now.
-        let late = unsafe { tail.replace([0; 4]) };
-        let torn = notes();
+        let view = unsafe { tail.replace([1; 4]) };
+        let kept = notes();
+        let (reads, holds) = kept.notes(&t);
+        assert!(holds && reads.len() + 1 == whole.len(), "split {split}: other data stays there");
         // SAFETY: as above.
-        unsafe { tail.write(late) };
-        assert!(!torn.notes(&t).1, "split {split}: the late half does not show");
+        unsafe { tail.write(view) };
+        assert!(!kept.notes(&t).1, "split {split}: the view is back");
         let alone = Instant::now();
         notes();
         let alone = alone.elapsed();
