@@ -260,15 +260,19 @@ pub(super) struct Tree {
     kept_all: Option<bool>,
     other_indices: bool,
     lost: bool,
+    /// What Metal needs for this shape, and the usage it was asked for.
+    pub(super) sizes: Option<(MTLAccelerationStructureUsage, MTLAccelerationStructureSizes)>,
 }
 
-/// What of `g` a refit cannot change, as Metal is told it.
+/// What of `g` a refit cannot change, as Metal is told it, and all its [`Tree::sizes`] follow from.
 fn shape(g: &Geometry) -> [u64; 6] {
     let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
     let left_out = g.transform.as_ref().is_some_and(unfit);
     let flags = [g.opaque, g.swap, g.transform.is_some()];
     [
-        flags.iter().fold(0, |all, &f| all << 1 | u64::from(f)),
+        flags
+            .iter()
+            .fold(g.stride, |all, &f| all << 1 | u64::from(f)),
         g.index_format.into(),
         g.vertex_format.into(),
         if left_out { 0 } else { g.triangles().into() },
@@ -364,6 +368,7 @@ pub(super) fn next(
         kept_all: None,
         other_indices: false,
         lost: false,
+        sizes: None,
     });
     let update = ALLOW_UPDATE | PERFORM_UPDATE;
     let why = if job.flags & update != update {
