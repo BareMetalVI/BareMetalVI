@@ -106,7 +106,7 @@ super::switches! {
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
-        "File path: each <key>[:<held>] line appended while the title runs is held that long, or 0.2 s (live input)";
+        "File path: each <key>[:<held>[:<share>]] line appended in a run holds the key that long (0.2 s), share of the way";
     MOUSE: String = "unset", Hle, Experimental, Value,
         "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
     MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
@@ -404,6 +404,8 @@ super::switches! {
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     REMIRROR_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 reuses foreign descriptor clears and defers empty mirror setup; verify checks it against legacy (expires 2026-12-25)";
+    COMPUTE_AHEAD: Int = "unset", Gpu, Experimental, Value,
+        "Also makes compute pipelines no run bound: translate --cache --pipelines, or a run; leaves so many GiB (exp. 2027-01-25)";
     COMPUTE_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs under the title and list locks again (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

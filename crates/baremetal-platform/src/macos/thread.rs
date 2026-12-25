@@ -21,6 +21,8 @@ unsafe extern "C" {
 pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 /// `QOS_CLASS_DEFAULT` in `<sys/qos.h>`.
 pub const QOS_CLASS_DEFAULT: u32 = 0x15;
+/// `QOS_CLASS_UTILITY` in `<sys/qos.h>`.
+pub const QOS_CLASS_UTILITY: u32 = 0x11;
 
 /// A thread started by [`spawn`].
 #[derive(Debug)]
@@ -123,6 +125,13 @@ pub fn lower_priority() {
     // -15 is the lowest relative priority the class allows.
     // SAFETY: libSystem's documented call, for the calling thread only.
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
+}
+
+/// Runs the calling thread in the utility class, which keeps it on the efficiency cores: for work
+/// no frame will wait for, unlike [`lower_priority`].
+pub fn background() {
+    // SAFETY: libSystem's documented call, for the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
 }
 
 /// The priority the kernel schedules the calling thread by, whatever was asked for.
