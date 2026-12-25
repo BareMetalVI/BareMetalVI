@@ -103,9 +103,9 @@ pub(super) fn most(p: &Program) -> Option<(usize, usize)> {
 }
 
 /// Programs that keep the form in step, by the MD5 of their code (#745): eight that ran slower on
-/// their own branches on an M5 Pro, and three whose lanes take turns at an atomic, which may then
-/// come in another order.
-const IN_STEP: [u128; 11] = [
+/// their own branches on an M5 Pro, three whose lanes take turns at an atomic, which may then come in
+/// another order, and fourteen no made-up input takes through, so no GPU has run them in this form.
+const IN_STEP: [u128; 25] = [
     0x74e2_5c6e_f28a_5ff5_adf7_417c_4d2d_13d9,
     0x5646_47f1_e19f_d2d1_8559_3299_e7cc_cc28,
     0xaf5b_e36c_a536_28d6_93a3_c3fc_3210_eb4f,
@@ -117,6 +117,20 @@ const IN_STEP: [u128; 11] = [
     0xc0bf_8130_375a_1e8f_be5c_df74_dbe4_a566,
     0x0b84_27ec_8564_17a6_bdd9_772e_dcbe_3f3c,
     0xb593_bec9_a8d4_8b25_ac23_9ba2_7fe2_d849,
+    0xa51f_6592_e986_e8dd_0b8d_1d76_5ca8_2c94,
+    0x7e6b_2547_5365_ef46_c75d_8437_b848_3677,
+    0xaf87_d979_c9dd_f5d4_b5e5_08d2_16e8_7294,
+    0x1cb7_c43a_1ad9_41f6_a754_09c1_f615_daa4,
+    0x9764_c5fc_45e0_d965_68a5_1f53_4d7b_a3b5,
+    0x17aa_4059_e9c6_e9a7_696f_6fb0_650f_025a,
+    0x25dd_6bde_0e44_7c15_e343_eb42_4ba5_1eb8,
+    0xcbb3_4968_a20a_8977_999d_3ec0_d98b_17a5,
+    0x36b0_903c_1320_deb6_6067_bc8b_0555_3056,
+    0x3ac3_7146_f162_5ac9_8fe1_d4d4_9610_dec0,
+    0x7331_02b6_d5b3_8fd4_7699_883d_9bb9_7cee,
+    0x7fef_4016_1083_5ca4_9911_7575_e05a_79c6,
+    0x3169_3f40_34c6_3f82_178d_76df_baff_51a6,
+    0xb564_debf_3b49_1bcc_bdd6_1571_742c_e0d7,
 ];
 
 pub(super) fn stays_in_step(code: &[u8]) -> bool {
