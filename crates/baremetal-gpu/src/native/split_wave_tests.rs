@@ -5257,9 +5257,11 @@ fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [
     }
     programs.sort_by_key(|(threads, passes, words, ..)| (*passes, *threads, words.len()));
     let forms = |(threads, passes, words, name, bits): (u32, usize, Vec<u32>, &'static str, u32)| {
+        // (a group of one wave takes these forms only without the title's memory beside its own)
+        let lds = if threads > 64 { 2 << 15 } else { 0 };
         let [step, own] = [0, bits].map(|shader_opt| {
             let options = baremetal_shader::emit::Options { shader_opt, paired_waves: false, ..shaders::options() };
-            translate_io(&words, 5, 2 << 15, threads, options)
+            translate_io(&words, 5, lds, threads, options)
         });
         (name, threads, passes, [step, own])
     };
@@ -5270,9 +5272,10 @@ fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [
 #[test]
 fn programs_for_lanes_on_their_own_branches_take_that_form() {
     if super::ran_without_shader_opt("split_wave_tests::programs_for_lanes_on_their_own_branches_take_that_form") { return; }
-    for (name, threads, passes, [step, own]) in programs_of_lanes_on_their_own_branches() {
-        assert_ne!(step.dxil, own.dxil, "{name}, {threads} threads, passes {passes}");
-    }
+    let mut same = programs_of_lanes_on_their_own_branches();
+    same.retain(|(.., [step, own])| step.dxil == own.dxil);
+    let same: Vec<_> = same.into_iter().map(|(name, threads, passes, _)| (name, threads, passes)).collect();
+    assert_eq!(same, []);
 }
 
 /// Lanes on their own branches store what they store in step, one group a dispatch, with the lanes
