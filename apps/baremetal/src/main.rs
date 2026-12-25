@@ -98,7 +98,8 @@ enum Command {
         /// Also create a host D3D12 pipeline for each emitted shader. With
         /// `--cache`: then make every pipeline of the title's shader pack
         /// into the host pipeline library `run` reads (on this GPU and
-        /// driver; a second time only what is not there yet).
+        /// driver; a second time only what is not there yet). On a Mac: the
+        /// compute pipelines `run` makes before the title.
         #[arg(long)]
         pipelines: bool,
         /// Print one line per program and outcome.
@@ -373,15 +374,19 @@ fn main() -> Result<()> {
             ..
         } => {
             // The native host's warm-up goes from the containers earlier runs
-            // kept, and its Metal libraries and pipelines are made in the run.
+            // kept. With `--pipelines` it also makes the compute pipelines a run
+            // makes before the title; render pipelines need a run's state.
             #[cfg(target_os = "macos")]
             {
-                anyhow::ensure!(!pipelines, "--pipelines needs a Windows host for now");
                 anyhow::ensure!(
                     paths.is_empty(),
                     "on a Mac the warm-up translates the containers earlier runs kept, not files: give no paths"
                 );
-                warm::native(jobs)
+                warm::native(jobs)?;
+                if pipelines {
+                    warm::pipelines();
+                }
+                Ok(())
             }
             #[cfg(not(target_os = "macos"))]
             {

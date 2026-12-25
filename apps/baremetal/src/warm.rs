@@ -489,6 +489,13 @@ pub fn before_title() {
     );
 }
 
+/// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new
+/// `BAREMETAL_SHADER_OPT` value or translator, whose first run otherwise compiles for one to three minutes.
+pub fn pipelines() {
+    before_title();
+    while baremetal_gpu::save_pipeline_archives(Duration::from_secs(60)) > 0 {}
+}
+
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
 /// Returns cached, newly translated, newly refused, damaged and cached refusals. When given the
 /// first binds, reads cache entries and retains translations only for compute shaders a run bound.
