@@ -293,7 +293,7 @@ super::switches! {
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HIT_SKIP: Enum = "0", Gpu, Experimental, Value,
-        "1 leaves out the shading of ray hits while rays are off, all (to measure it, wrong picture) also while they are on; verify runs it and counts records with groups (exp. 2027-01-25)";
+        "1: no shading of ray hits while rays are off; all: nor with them (wrong picture); verify counts (exp. 2027-01-25)";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -643,11 +643,11 @@ super::switches! {
     METAL_RT: Bool = "off", Metal, Experimental, OnlyOne,
         "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
     METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
-        "Logs the sizes, formats and distances of the bottom levels built, how many had the inputs of their last build, and which top levels programs are given (CPU cost)", requires METAL_RT;
+        "Logs sizes, formats, distances and unchanged inputs of the structures built, and which top levels are used (CPU cost)", requires METAL_RT;
     METAL_RT_REFIT: Bool = "off", Metal, Experimental, OnlyOne,
         "Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge)", requires METAL_RT;
     METAL_RT_TOP_REFIT: Int = "0", Metal, Experimental, Value,
-        "Refits a top level for a frame's instances so many times in a row, then builds it in full (12 is a good value; WinMac port, expires 14 days after merge)", requires METAL_RT;
+        "Refits of a top level in a row before a full build (12 is a good value; WinMac port, expires 14 days after merge)", requires METAL_RT;
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,
