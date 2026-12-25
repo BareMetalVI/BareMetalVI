@@ -8,7 +8,8 @@
 //! `1` keeps the names of every submission until the backend reports its and the next one's work
 //! done, and gives up no copy among them. `verify` gives them up as without the switch and logs one
 //! `covered textures lost` line a present: the programs that had yet to read a texture given up,
-//! and those whose tables named one already gone when their submission was made.
+//! and those whose tables named one already gone when their submission was made. Each such texture has
+//! a `covered texture` line of its own, one already gone only its first time under the same placement.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -44,6 +45,10 @@ pub(super) struct UnderWay {
     present: u64,
     yet_to_read: BTreeMap<String, u32>,
     already_gone: BTreeMap<String, u32>,
+    /// To verify: the presents at which the title last placed each view, and the time before.
+    placed: HashMap<usize, (u64, Option<u64>)>,
+    /// To verify: textures already gone and what covered them, as the log has named them.
+    told: HashSet<(usize, Option<usize>)>,
 }
 
 impl Default for UnderWay {
@@ -56,6 +61,8 @@ impl Default for UnderWay {
             present: 0,
             yet_to_read: BTreeMap::new(),
             already_gone: BTreeMap::new(),
+            placed: HashMap::default(),
+            told: HashSet::default(),
         }
     }
 }
@@ -78,6 +85,30 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
+    /// To verify: the title placed a view of texture `key`.
+    pub(super) fn note_placed(&mut self, key: usize) {
+        let under_way = &mut self.budget.frame_names.under_way;
+        if under_way.mode == Mode::Verify {
+            let last = under_way.placed.get(&key).map(|p| p.0);
+            under_way.placed.insert(key, (presents(), last));
+        }
+    }
+
+    /// To verify, for the log: placed texture `key`, and `by`, which covers it. The title makes the view
+    /// of a texture it loads twice within some frames, the first time of levels it may not have
+    /// (`covered.rs`), so the line says when `by` was placed.
+    fn lost_line(&self, key: usize, by: Option<usize>) -> String {
+        let over = by.map_or("one long ago".into(), |by| {
+            let placed = self.budget.frame_names.under_way.placed.get(&by);
+            let when = placed.map_or("before the check".into(), |p| match p.1 {
+                Some(before) => format!("at present {}, the time before at {before}", p.0),
+                None => format!("once, at present {}", p.0),
+            });
+            format!("{}, placed {when}", self.placed_line(by))
+        });
+        format!("{}; covered by {over}", self.placed_line(key))
+    }
+
     /// Whether covered copy `key`, about to be given up, has to stay for work under way.
     pub(super) fn stays_for_work(&mut self, key: usize) -> bool {
         let under_way = &mut self.budget.frame_names.under_way;
@@ -92,9 +123,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let programs: BTreeSet<_> = by.flat_map(|s| {
             s.readers.get(&key).into_iter().flatten().map(|p| format!("{} {p}", s.present))
         }).collect();
-        for program in programs {
-            *under_way.yet_to_read.entry(program).or_default() += 1;
+        for program in &programs {
+            *under_way.yet_to_read.entry(program.clone()).or_default() += 1;
         }
+        let lost = self.lost_line(key, self.covered.get(&key).copied());
+        tracing::info!(?programs, "covered texture yet to be read: {lost}");
         false
     }
 }
@@ -103,7 +136,14 @@ impl Title<Metal> {
     /// `names`: all that the tables of `lists` and of the held work name.
     pub(super) fn note_names(&mut self, lists: &Lists, names: HashSet<usize>) {
         let readers = if self.budget.frame_names.under_way.mode == Mode::Verify { super::super::list_local::placed_readers(self, lists) } else { Readers::default() };
-        let gone: Vec<_> = readers.iter().filter(|r| self.host.is_covered(*r.0)).flat_map(|r| r.1.iter().cloned()).collect();
+        let mut gone = Vec::new();
+        for (&key, programs) in readers.iter().filter(|r| self.host.is_covered(*r.0)) {
+            let by = self.covered_history.coverer(key);
+            if self.budget.frame_names.under_way.told.insert((key, by)) {
+                tracing::info!(?programs, "covered texture already gone: {}", self.lost_line(key, by));
+            }
+            gone.extend(programs.iter().cloned());
+        }
         let under_way = &mut self.budget.frame_names.under_way;
         let present = presents();
         if std::mem::replace(&mut under_way.present, present) != present {
@@ -147,6 +187,19 @@ mod tests {
             f.title.forget_done(|_, mark| mark <= 8);
             f.title.give_up_covered();
             assert!(!heap.shows_texture(old) && f.title.host.is_covered(old));
+        }
+    }
+
+    #[test]
+    fn a_lost_texture_is_named_with_what_covers_it_and_when_that_was_placed() {
+        let mut f = CoveredCopies::new();
+        f.title.budget.frame_names.under_way.mode = Mode::Verify;
+        let old = f.place(0, 32);
+        for placed in ["placed once, at present ", ", the time before at "] {
+            f.place(0x800, 16);
+            let line = f.title.lost_line(old, f.title.covered.get(&old).copied());
+            let (lost, over) = line.split_once("; covered by ").unwrap();
+            assert!(lost.contains(" f28 32x32, ") && over.contains(" f28 16x16, ") && over.contains(placed), "{line}");
         }
     }
 }
