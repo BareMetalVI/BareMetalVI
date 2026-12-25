@@ -446,6 +446,7 @@ fn lower_program_with(
         lower.data_joins.clone_from(&data_joins);
         let bit = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
         lower.lone_skips = options.lone_skips || bit(shader_opt::LONE_SKIPS);
+        lower.settled_joins = bit(shader_opt::SETTLED_JOINS);
         let loose = |b| !fast_math::exact(parts.native.stage, parts.io) && bit(b);
         lower.loose_math = loose(shader_opt::LOOSE_MATH);
         lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
@@ -965,6 +966,8 @@ struct Lower<'a> {
     short_norms: bool,
     /// [`Options::lone_skips`](super::Options).
     lone_skips: bool,
+    /// Bit 134217728 of `BAREMETAL_SHADER_OPT` (`Module::settle_joins`).
+    settled_joins: bool,
     /// Bits 8388608 and 16777216 of `BAREMETAL_SHADER_OPT` (`fast_math.rs`).
     loose_math: bool,
     loose_minmax: bool,
@@ -2025,6 +2028,7 @@ impl<'a> Lower<'a> {
             native_f16: false,
             short_norms: false,
             lone_skips: false,
+            settled_joins: false,
             loose_math: false,
             loose_minmax: false,
             lone: Map::default(),
@@ -3085,10 +3089,10 @@ impl<'a> Lower<'a> {
                 if !(self.s.m.values_dominate_uses() && self.s.m.group_meets_barriers(&self.title_barriers)) {
                     return Err(unsupported(0, "a group barrier some threads could go round"));
                 }
-                if self.s.m.loop_ends_apart() {
-                    return Err(unsupported(0, "a loop whose ways out bring different values"));
-                }
             }
+        }
+        if walk::taken() || self.settled_joins {
+            self.s.m.settle_joins();
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;

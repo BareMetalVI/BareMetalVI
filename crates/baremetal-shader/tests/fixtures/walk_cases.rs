@@ -79,6 +79,12 @@ pub const CASES: &[Case] = &[
         sizes: SIZES,
         looped: true,
     },
+    Case {
+        name: "a loop left two ways",
+        body: LEFT_TWO_WAYS,
+        sizes: SIZES,
+        looped: true,
+    },
     // (a title barrier in a loop is left to `emit::unrolled`)
     Case {
         name: "memory of one thread",
@@ -119,15 +125,8 @@ pub const REFUSED: &[Case] = &[
 ];
 
 // What each lane would do by its own answer where its wave does one thing, each before `THEN_ACROSS`: miss
-// a scalar the wave has written since, go the other way at a test of the whole wave's. And what Metal's
-// compiler gets wrong of a lane's own way (`Module::loop_ends_apart`).
+// a scalar the wave has written since, go the other way at a test of the whole wave's.
 pub const REFUSED_BEFORE: &[Case] = &[
-    Case {
-        name: "a loop left two ways",
-        body: LEFT_TWO_WAYS,
-        sizes: SIZES,
-        looped: true,
-    },
     Case {
         name: "a scalar of an if",
         body: SCALAR_OF_AN_IF,
@@ -272,7 +271,7 @@ pub const LEAVING: &[u32] = &[
 ];
 
 // A loop each lane leaves by one of two ways: at its own pass with 0, or after its own number of passes
-// with 1.
+// with 1. Then `THEN_ACROSS`.
 pub const LEFT_TWO_WAYS: &[u32] = &[
     0x7E04_0281, // v_mov_b32 v2, 1
     0x360A_0087, // v_and_b32 v5, 7, v0
@@ -299,6 +298,13 @@ pub const LEFT_TWO_WAYS: &[u32] = &[
     0x8A8A_7E0A, // s_andn2_b64 s[10:11], s[10:11], exec
     0xBF85_FFF2, // s_cbranch_scc1 again
     0xBEFE_0412, // s_mov_b64 exec, s[18:19]
+    0x7D88_0094,
+    0xBE8A_246A,
+    0xBF88_0003,
+    0xD760_0009,
+    0x0001_5100,
+    0x4A04_0409,
+    0x88FE_0A7E,
 ];
 
 // In an `if`, a loop of three passes with a read across lanes and an `if` of its own in each.
