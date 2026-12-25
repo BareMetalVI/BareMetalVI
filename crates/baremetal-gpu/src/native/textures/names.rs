@@ -117,13 +117,23 @@ impl Title<Metal> {
         prepared: Option<Prepared>,
     ) -> HashSet<usize> {
         let prepared = prepared.filter(|p| p.current(self) && p.slots_unchanged());
-        let scan_names = |t: &Self| prepared.as_ref().map_or_else(
-            || super::super::list_local::scan_names_for_lists(t, lists), |p| p.names(t, lists));
         let mode = mode();
         let named = {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
+            // `BAREMETAL_COVERED_NAMED`: every submission's names, also those a frame's first one
+            // stands in for below.
+            let own = super::covered::named_on().then(|| {
+                let names = super::super::list_local::scan_names_for_lists(self, lists);
+                let covered: HashSet<usize> = names.iter().copied().filter(|&k| self.host.is_covered(k)).collect();
+                if !covered.is_empty() {
+                    self.bring_back_named(super::super::list_local::namers(self, lists, &covered));
+                }
+                names
+            });
+            let scan_names = |t: &Self| own.clone().unwrap_or_else(|| prepared.as_ref().map_or_else(
+                || super::super::list_local::scan_names_for_lists(t, lists), |p| p.names(t, lists)));
             if mode == Mode::Off {
                 if self.names_wanted() {
                     let keys = scan_names(self);

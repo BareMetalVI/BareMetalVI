@@ -19,6 +19,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_ARG_PLAN`, `BAREMETAL_BAKE_HELD_FIRST`, `BAREMETAL_SUBMIT_LOOKAHEAD` (`1` is `frame`),
 `BAREMETAL_SUBMIT_LEAD`,
 `BAREMETAL_SLOT_RUNS`, `BAREMETAL_SLOT_VIEWS`,
+`BAREMETAL_COVERED_LEVELS`, `BAREMETAL_COVERED_NAMED`,
 `BAREMETAL_COMPUTE_BARRIER_AFTER`, `BAREMETAL_FAST_ORDER`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
 `BAREMETAL_CROWD_DENSITY`, and `BAREMETAL_TRAFFIC_DENSITY`. Started helpers wait idle while off.
@@ -34,6 +35,7 @@ vehicles come and go slowly, so give those two long phases.
 `BAREMETAL_SMALL_CUTS` is live as well; its `verify` checks run only when set at launch.
 `BAREMETAL_SHADER_OPT_B` must be set at launch, to the bits of the second form: `1` is that form.
 `BAREMETAL_BVH_SKIP` must be `1` at launch.
+`BAREMETAL_COVERED_LEVELS=1` in a phase brings back no texture given up in an earlier one.
 `BAREMETAL_SYNC_NAMED_THREADS` and `BAREMETAL_SUBMIT_LEAD` must also be set at launch: `1` in the
 schedule stands for their launch value.
 `BAREMETAL_METAL_RT_REFIT` and `BAREMETAL_METAL_RT_TOP_REFIT` must be set at launch: `1` in the

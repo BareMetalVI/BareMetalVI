@@ -763,15 +763,18 @@ impl View {
 #[derive(Clone, Copy)]
 pub(crate) enum CreatedRealize {
     Nothing,
-    Placed(u64, [u32; 14]),
+    /// Address, description, and the finest level the view shows.
+    Placed(u64, [u32; 14], u8),
     Object(usize),
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn view_realize(view: &View) -> CreatedRealize {
     match view {
-        View::Placed(_, res, d) if res[0] > 1 => {
-            CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res)
+        View::Placed(unordered, res, d) if res[0] > 1 => {
+            // `MostDetailedMip` of a 2D shader view; other views count as showing every level.
+            let first = if !unordered && d[1] == 4 { d[4].min(255) as u8 } else { 0 };
+            CreatedRealize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res, first)
         }
         View::Shader(r, _) | View::Unordered(r, ..) => CreatedRealize::Object(*r),
         _ => CreatedRealize::Nothing,
