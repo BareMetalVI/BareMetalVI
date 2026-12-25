@@ -1,6 +1,7 @@
 //! A submission's list scan on several threads (`BAREMETAL_SYNC_NAMED_THREADS`): the submit thread
 //! holds `TITLE` and scans too, so nothing has to be read again to be trusted. It finds what
-//! [`HeapDrawScan::visit`] finds in its fast mode; `verify` runs both.
+//! [`HeapDrawScan::visit`] finds in its fast mode; `verify` runs both. For [`held_first`] each
+//! thread notes what it reads, and the submit thread adds the notes up.
 use super::super::{SYNC_THREADS, helpers, switch};
 use super::*;
 use crate::native::{
@@ -76,6 +77,8 @@ struct Shared<'a> {
     guest: bool,
     index_sources: bool,
     wide: bool,
+    /// Whether to note what is read (`BAREMETAL_BAKE_HELD_FIRST`).
+    noted: bool,
 }
 // SAFETY: made and dropped in `scan`, whose caller holds `TITLE`: the submit thread does the same
 // work or waits. The threads read bindings, heap bounds, root arguments and buffer ranges. They
@@ -94,6 +97,27 @@ struct Found<'a> {
     draws: u64,
     indices: Vec<usize>,
     bits: Vec<u64>,
+}
+
+/// What a thread read, for [`HeapDrawScan::noted`]. Noted before it is searched: what changes in
+/// between is found changed.
+#[derive(Default)]
+struct Notes {
+    /// By list and interned heap, which say where the heap is, and by its first slot's address.
+    entries: Vec<(usize, u32, u64, held_first::Read)>,
+    words: Vec<(u64, Option<[u8; 4]>)>,
+    bufs: Vec<BufRec>,
+}
+
+impl Notes {
+    fn of(&mut self, list: usize, heap: u32, start: u64) -> &mut held_first::Read {
+        let known = self.entries.iter().rposition(|e| e.2 == start);
+        let at = known.unwrap_or_else(|| {
+            self.entries.push((list, heap, start, Default::default()));
+            self.entries.len() - 1
+        });
+        &mut self.entries[at].3
+    }
 }
 
 /// What a thread has read for one kind of work in this submission.
@@ -123,12 +147,33 @@ impl Reader {
         }
     }
 
-    fn buffer(&mut self, memory: &PoolTable, out: &mut Found<'_>, at: u64, len: usize, root: bool) {
-        if let Some((_, ptr)) = self.tlb.resolve_linear(memory, at, len as u64) {
-            scan_ptr_words(ptr, len, out.count, &mut out.indices, &mut out.bits);
+    fn buffer(
+        &mut self,
+        memory: &PoolTable,
+        out: &mut Found<'_>,
+        (at, len, root): (u64, usize, bool),
+        notes: Option<&mut Notes>,
+    ) {
+        let (count, indices, bits) = (out.count, &mut out.indices, &mut out.bits);
+        let hash = if let Some((_, ptr)) = self.tlb.resolve_linear(memory, at, len as u64) {
+            if notes.is_none() {
+                return scan_ptr_words(ptr, len, count, indices, bits);
+            }
+            scan_ptr_words_and_fast_hash(ptr, len, count, indices, bits)
         } else {
             let n = read_buffer(memory, &mut self.buf, at, len, root);
-            scan_slice_words(&self.buf[..n], out.count, &mut out.indices, &mut out.bits);
+            scan_slice_words(&self.buf[..n], count, indices, bits);
+            HeldHashMode::Fast.bytes(&self.buf[..n])
+        };
+        if let Some(notes) = notes {
+            notes.bufs.push(BufRec {
+                addr: at,
+                len,
+                fallback: root,
+                hash,
+                src: "split",
+                pool: None,
+            });
         }
     }
 }
@@ -214,6 +259,8 @@ struct Scratch {
     views: Views,
     raw: HashMap<(u64, usize), Option<(u64, u32, bool)>>,
     seen: [Seen; 2],
+    notes: Option<Notes>,
+    noted_words: HashSet<u64>,
     /// Empty bit sets of finished [`Found`]s.
     bits: Vec<Vec<u64>>,
     heads: Vec<(usize, [u8; 12], u32)>,
@@ -222,7 +269,9 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn begin(&mut self) {
+    fn begin(&mut self, noted: bool) {
+        self.notes = noted.then(Notes::default);
+        self.noted_words.clear();
         let epoch = crate::resource::object_epoch();
         if self.views.epoch != epoch || self.views.bound.len() > 32_768 {
             self.views.bound.clear();
@@ -283,7 +332,7 @@ impl Scratch {
                     self.buffer(s, out, at, CBV_BYTES, true);
                 }
                 HeapRoot::Table(h, heap, first) if heap.kind == HeapKind::Resource => {
-                    self.table(s, b, out, slot, heap, first, s.readable[list][h as usize]);
+                    self.table(s, b, out, slot, heap, first, (list, h));
                 }
                 _ => {}
             }
@@ -311,6 +360,10 @@ impl Scratch {
             return known;
         }
         let (readable, at) = (s.readable[list][h as usize], heap.start + i as u64 * 32);
+        if let Some(notes) = &mut self.notes {
+            let read = notes.of(list, h, heap.start);
+            read.note(heap, readable, i, i + 1, None);
+        }
         let record = if readable {
             // SAFETY: the heap's whole range is readable, and `i` is inside it.
             unsafe { record_loaded(at) }
@@ -355,7 +408,7 @@ impl Scratch {
                 Some((slot, entry)) => self
                     .raw_view(s, list, d, slot, entry)
                     .and_then(|(addr, size, _)| word_at(addr, size, source.dword.checked_mul(4)?))
-                    .and_then(|at| self.read.word(s.memory, at))
+                    .and_then(|at| self.word(s, at))
                     .map(u32::from_le_bytes),
             };
             let Some(base) = base else { continue };
@@ -371,7 +424,7 @@ impl Scratch {
                 if self.seen[usize::from(d.dispatch)]
                     .words
                     .insert((out.start, at))
-                    && let Some(word) = self.read.word(s.memory, at)
+                    && let Some(word) = self.word(s, at)
                 {
                     push_bit_index(
                         texture_index(word),
@@ -384,10 +437,21 @@ impl Scratch {
         }
     }
 
+    fn word(&mut self, s: &Shared<'_>, at: u64) -> Option<[u8; 4]> {
+        let word = self.read.word(s.memory, at);
+        if let Some(notes) = &mut self.notes
+            && self.noted_words.insert(at)
+        {
+            notes.words.push((at, word));
+        }
+        word
+    }
+
     fn buffer(&mut self, s: &Shared<'_>, out: &mut Found<'_>, at: u64, len: usize, root: bool) {
         let seen = &mut self.seen[usize::from(out.dispatch)].buffers;
         if at != 0 && len != 0 && seen.insert((out.start, at, len)) {
-            self.read.buffer(s.memory, out, at, len, root);
+            let notes = self.notes.as_mut();
+            self.read.buffer(s.memory, out, (at, len, root), notes);
         }
     }
 
@@ -402,8 +466,9 @@ impl Scratch {
         slot: usize,
         heap: &Heap,
         first: usize,
-        readable: bool,
+        (list, h): (usize, u32),
     ) {
+        let readable = s.readable[list][h as usize];
         let end = table_span_end(b, slot, first, heap);
         let span = end.saturating_sub(first);
         let sbuf = ps_sbuf_mask_for_slot(b, slot, span);
@@ -431,6 +496,11 @@ impl Scratch {
         };
         if need == 0 {
             return;
+        }
+        if let Some(notes) = &mut self.notes {
+            let only = (span <= 64).then_some(need);
+            let read = notes.of(list, h, heap.start);
+            read.note(heap, readable, first, end, only);
         }
         self.heads.clear();
         self.misses.clear();
@@ -542,10 +612,12 @@ pub(in crate::native) fn scan(
         guest: title.host.guest_descriptors_on(),
         index_sources: switch::on(switch::TABLE_TEXTURE_INDICES),
         wide: switch::on(switch::TABLE_TEXTURE_INDICES_FROM_VIEWS),
+        noted: scan.deps.is_some(),
     };
     let submit = std::thread::current().id();
-    let (next, found, wait) = (
+    let (next, found, notes, wait) = (
         AtomicUsize::new(0),
+        Mutex::new(Vec::new()),
         Mutex::new(Vec::new()),
         Mutex::new(None),
     );
@@ -556,7 +628,7 @@ pub(in crate::native) fn scan(
         SCRATCH.with_borrow_mut(|scratch| {
             while let Some((l, range)) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                 if taken == 0 {
-                    scratch.begin();
+                    scratch.begin(shared.noted);
                 }
                 taken += 1;
                 list_local::heap_draws(shared.lists[*l], range.clone(), |d| {
@@ -568,6 +640,7 @@ pub(in crate::native) fn scan(
                 f.indices.iter().for_each(|i| bits[i >> 6] = 0);
                 scratch.bits.push(bits);
             }
+            lock(&notes).extend(scratch.notes.take());
         });
         lock(&found).append(&mut mine);
         if std::thread::current().id() == submit {
@@ -594,7 +667,21 @@ pub(in crate::native) fn scan(
     });
     let found = found.collect();
     drop(resources);
+    // `absorb` ends the notes, which do not cover what it adds. Here the threads' own do.
+    let mut deps = scan.deps.take();
     scan.absorb(title, &found);
+    if let Some((deps, bufs)) = deps.as_mut().zip(scan.bufs.as_mut()) {
+        let first = deps.first.get_or_insert_default();
+        for noted in notes.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            for (list, heap, _, read) in noted.entries {
+                let heap = list_local::fast_heap(title, lists[list], heap);
+                held_first::of(first, &heap).append(read);
+            }
+            deps.words.extend(noted.words);
+            bufs.extend(noted.bufs);
+        }
+    }
+    scan.deps = deps;
 }
 
 /// The lists to scan this way, and how: none when that is off, when the lists are not the submit

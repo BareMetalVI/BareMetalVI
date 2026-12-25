@@ -5573,14 +5573,15 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
     }
     /// Roots 0 to 3 and 17 are tables, 4 and 5 constants, 6 and 7 views.
     fn binding(rng: &mut Rng, name: String, first: bool) -> Binding {
+        // Past the end of many tables: entries that no table scan reads.
         let index = |rng: &mut Rng| StageTextureIndex {
             table: rng.below(4) as u8,
-            entry: rng.below(30) as u32,
+            entry: rng.below(100) as u32,
             constants: 4 + rng.below(2) as u8,
             dword: rng.below(5) as u32,
             mask: [!3, 0x3c][rng.below(2)],
             byte_offset: 4 * rng.below(8) as u32,
-            base_view: rng.one_in(2).then(|| (rng.below(4) as u8, rng.below(30) as u32)),
+            base_view: rng.one_in(2).then(|| (rng.below(4) as u8, rng.below(100) as u32)),
             stride: [0, 16, 64][rng.below(3)],
             wide: rng.one_in(3),
         };
@@ -5737,6 +5738,21 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
         for threads in [1, 2, 4, 6] {
             let several = list_split::found(&t, &recorded, threads);
             assert!(several == one, "round {round}, {threads} threads: other indices than today's scan");
+        }
+        // With notes (`BAREMETAL_BAKE_HELD_FIRST`): together the threads note what one alone notes.
+        let noted = |threads: usize| {
+            let mut scan = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan.note_reads();
+            match threads {
+                0 => lists.iter().for_each(|list| scan.visit_native_list(&t, list)),
+                _ => list_split::scan(&t, &recorded, &mut scan, threads),
+            }
+            (scan.found_sorted_by_work(), scan.noted().unwrap().notes(&t))
+        };
+        let alone = noted(0);
+        assert!(alone.0 == one && alone.1.1, "round {round}");
+        for threads in [1, 2, 4, 6] {
+            assert!(noted(threads) == alone, "round {round}, {threads} threads: other notes");
         }
     }
     assert!(kinds.iter().all(|&n| n > 40), "every kind of view was scanned: {kinds:?}");

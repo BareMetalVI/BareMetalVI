@@ -769,7 +769,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             return cached.resolved;
         }
         if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
-            held_first::note(host, first, table, entry, entry + 1, None);
+            held_first::of(first, table).note(table, host.records_readable_heap(table), entry, entry + 1, None);
         }
         let record = host.entry_record(table, entry);
         let rec_hash = deps.as_ref().map_or(HeldHash::default(), |d| {
@@ -2578,7 +2578,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             };
                             // Noted before they are searched: what changes in between is found changed.
                             if let Some(first) = deps.as_mut().and_then(|d| d.first.as_mut()) {
-                                held_first::note(host, first, th, at, end, only);
+                                held_first::of(first, th).note(th, readable, at, end, only);
                             }
                             if let Some(d) = deps.as_mut().filter(|_| !once) {
                                 let fold_fp = hash_mode == HeldHashMode::Legacy && (probe_only || has_bufs || !fast);
@@ -3577,6 +3577,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
+        let waiting = &*held;
         for (n, list) in held.iter().enumerate() {
             if !list.has_heap_work() {
                 continue;
@@ -3643,12 +3644,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 kept += u64::from(first);
                 if !again {
                     scan.absorb(self, found);
-                    if first {
-                        let hashed = (verify || verify_first).then_some(&mut *hashed);
-                        scan.absorb(self, &self.changed_buffers(&held, reval_tlb, scratch, hashed));
+                }
+                if first && !again {
+                    let more = self.changed_buffers(&held, reval_tlb, scratch);
+                    scan.absorb(self, &more);
+                    if verify || verify_first {
+                        let lists = held_first::sharing(waiting, &cache, &held);
+                        if let Some((textures, raced)) = self.check_kept(&mut sub, &lists, &held, &more) {
+                            missed += if raced { 0 } else { textures };
+                            missed_segs += u64::from(!raced);
+                            races += u64::from(raced);
+                        }
                     }
                 }
-                if verify || first && verify_first {
+                if verify && !first {
                     let (fresh, _, fresh_bufs, _) =
                         self.fresh_found(&mut sub, list, hash_mode);
                     let mut seg_missed = 0u64;
@@ -3673,16 +3682,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             scanned += 1;
             if let Some(old) = cache.get(&key).filter(|e| e.2.deps.first.is_some()).map(|e| e.2.clone()) {
                 // Lists that share a scan are scanned again together and share that one.
-                let key = |list: &Rc<NativeList<B>>| Rc::as_ptr(list) as usize;
-                let shares = |list: &&Rc<NativeList<B>>| cache.get(&key(list)).is_some_and(|e| Rc::ptr_eq(&e.2, &old));
-                let lists: Vec<_> = held.iter().filter(shares).collect();
+                let lists = held_first::sharing(waiting, &cache, &old);
                 let mut new = self.scan_together(&mut sub, &lists);
                 // The one the next of these lists is looked up with.
                 new.deps.pool_gen = pool_gen;
                 let new = Rc::new(new);
                 scan.absorb(self, &new.found);
                 for list in lists {
-                    cache.insert(key(list), (Rc::downgrade(list), serial, new.clone(), 0));
+                    cache.insert(Rc::as_ptr(list) as usize, (Rc::downgrade(list), serial, new.clone(), 0));
                 }
                 checked = Some((new, true));
                 continue;
@@ -3910,7 +3917,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let (mut race, mut settled) = (false, true);
         for f in fresh {
             let Some(old) = cached.iter().find(|c| c.addr == f.addr && c.len == f.len).filter(|c| c.hash.used != f.hash.used) else { continue };
-            race |= hashed.get(&(f.addr, f.len, f.fallback)).is_some_and(|h| h.used != f.hash.used);
+            race |= hashed.get(&(f.addr, f.len, f.fallback)).is_some_and(|h| h.used == old.hash.used);
             let n = read_buffer(&memory, scratch, f.addr, f.len, f.fallback);
             settled &= mode.bytes(&scratch[..n]).used == f.hash.used;
         }
