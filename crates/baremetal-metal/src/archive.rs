@@ -61,10 +61,17 @@ const SPLIT_FOR: Duration = Duration::from_secs(1);
 /// mesh pipelines were not measured, so a write that fails is split too.
 const MAX_WRITE: usize = 128;
 
-/// Most small archive files (those of runs with none of [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`]
+/// Most small archive files (those of runs under [`COLD_RUN_BYTES`] in all) [`Archive::open_in`]
 /// loads, whole runs, newest first (the newest run whatever its number); the rest are deleted. Each run with a miss writes a file, so many short runs left
 /// many small files, and every lookup searches all of them. Big files don't count (#207).
 const MAX_ARCHIVE_FILES: usize = 64;
+
+/// A run whose files add up to this much doesn't count towards [`MAX_ARCHIVE_FILES`], only towards
+/// [`MAX_ARCHIVE_BYTES`]. A cold run writes about 800 pipelines in 9 to 14 files (330 to 490 MB),
+/// later runs 2 to 5 small files each, so after some 17 of those the count dropped the cold run, the
+/// oldest, and the next start compiled for one to three minutes. A run under this is about 130
+/// pipelines at most: 120 took 14 s.
+const COLD_RUN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Most bytes of pipeline archives [`Archive::open_in`] loads; the rest are deleted. Because
 /// `metal/` outlives translator builds (#19), every translator change whose DXIL differs adds
@@ -97,12 +104,12 @@ struct Run {
 }
 
 /// Which of `runs` (newest first) the caps keep, each whole: big runs take the byte budget first,
-/// newest first; then small runs, newest first, while bytes are left, until one more would make
-/// the small runs' files more than `max_files` (the newest is kept whatever its number). Returns,
-/// in the input order, `None` for a run kept or why it is dropped. shortcut: the plan comes before
-/// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
-/// and may have pushed out one that would have fitted; it is deleted, so the next run plans
-/// without it.
+/// newest first; then the others, newest first, while bytes are left, those under
+/// [`COLD_RUN_BYTES`] only until one more would make their files more than `max_files` (the newest
+/// is kept whatever its number). Returns, in the input order, `None` for a run kept or why it is
+/// dropped. shortcut: the plan comes before loading, so a file Metal then refuses (another GPU or
+/// OS) still took its share of the bytes and may have pushed out one that would have fitted; it is
+/// deleted, so the next run plans without it.
 fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
     let mut out = vec![None; runs.len()];
     let mut total = 0u64;
@@ -120,11 +127,12 @@ fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropp
     }
     let (mut small, mut full) = (0usize, false);
     for (run, out) in runs.iter().zip(&mut out).filter(|(run, _)| !run.big) {
-        full |= small > 0 && small + run.files > max_files;
-        if full {
+        let counted = if run.bytes >= COLD_RUN_BYTES { 0 } else { run.files };
+        full |= small > 0 && small + counted > max_files;
+        if full && counted > 0 {
             *out = Some(Dropped::Count);
         } else if fits(run.bytes) {
-            small += run.files;
+            small += counted;
         } else {
             *out = Some(Dropped::Bytes);
         }
@@ -1841,9 +1849,9 @@ mod tests {
         for (name, run) in [("-100-7-0", "-100-7-0"), ("-100-7-0-1", "-100-7-0"), ("-100-7-0-12", "-100-7-0"), ("-100-7-1-1", "-100-7-1"), ("-100-70-1", "-100-70-1"), ("", "")] {
             assert_eq!(run_of(&format!("{p}{name}.metalarchive"), p), format!("{p}{run}"), "{name}");
         }
-        // Newest first: two runs of three and two files, then one of four files of 100 MiB.
+        // Newest first: two runs of three and two files, then one of four files of 10 MiB.
         let mut files = vec![file("-300-9-0-2", 2), file("-200-8-0-1", 2), file("-300-9-0-1", 2), file("-300-9-0", 2), file("-200-8-0", 2)];
-        files.extend((0..4).map(|n| file(&if n == 0 { "-100-7-0".into() } else { format!("-100-7-0-{n}") }, 100)));
+        files.extend((0..4).map(|n| file(&if n == 0 { "-100-7-0".into() } else { format!("-100-7-0-{n}") }, 10)));
         let (none, count, bytes) = (None, Some(Dropped::Count), Some(Dropped::Bytes));
         assert_eq!(keep_files(&files, p, 2048 * MIB, 9), vec![none; 9], "nine files in all");
         assert_eq!(keep_files(&files, p, 2048 * MIB, 8), [vec![none; 5], vec![count; 4]].concat(), "the oldest run goes whole");
@@ -1851,7 +1859,7 @@ mod tests {
         // than two of its.
         assert_eq!(keep_files(&files, p, 2048 * MIB, 4), [vec![none, count, none, none, count], vec![count; 4]].concat());
         // Bytes for the two newest runs only: none of the third's files stays.
-        assert_eq!(keep_files(&files, p, 406 * MIB, 64), [vec![none; 5], vec![bytes; 4]].concat());
+        assert_eq!(keep_files(&files, p, 46 * MIB, 64), [vec![none; 5], vec![bytes; 4]].concat());
     }
 
     /// Review of #275: a cold run's parts add up to more than [`BIG_ARCHIVE_BYTES`], but none is
@@ -1870,13 +1878,30 @@ mod tests {
         assert!(kept[18..27].iter().all(|k| *k == Some(Dropped::Bytes)), "the oldest goes whole");
     }
 
+    /// A cold run's files stay when newer small runs fill the count: before, the 17th run of three
+    /// files after it dropped all 14, and the next start compiled their pipelines again.
+    #[test]
+    fn a_cold_run_outlives_newer_small_runs() {
+        const MIB: u64 = 1 << 20;
+        let p = "pipelines-0123abcd";
+        let file = |run: u32, part: u32, mib: u64| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), mib * MIB);
+        let mut files: Vec<_> = (101..=125).rev().flat_map(|run| (0..3).map(move |part| (run, part))).map(|(run, part)| file(run, part, 2)).collect();
+        files.extend((0..14).map(|part| file(100, part, 35)));
+        let kept = keep_files(&files, p, 2048 * MIB, 64);
+        assert!(kept[..63].iter().all(Option::is_none), "21 small runs of three files");
+        assert!(kept[63..75].iter().all(|k| *k == Some(Dropped::Count)), "the older small runs go");
+        assert!(kept[75..].iter().all(Option::is_none), "the cold run stays, whole");
+        let kept = keep_files(&files, p, 512 * MIB, 64);
+        assert!(kept[75..].iter().all(|k| *k == Some(Dropped::Bytes)), "490 MiB do not fit beside 126");
+    }
+
     /// Review of #275: the count cap bounds the files a run opens and searches, not the runs. Whole
     /// runs go, oldest first; the newest stays whatever its number.
     #[test]
     fn the_count_cap_counts_files() {
         let p = "pipelines-0123abcd";
         let runs = |counts: &[usize]| -> Vec<_> {
-            counts.iter().zip((1..=counts.len()).rev()).flat_map(|(&n, run)| (0..n).map(move |part| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), 1 << 20))).collect()
+            counts.iter().zip((1..=counts.len()).rev()).flat_map(|(&n, run)| (0..n).map(move |part| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), 1 << 10))).collect()
         };
         let kept = |counts: &[usize]| keep_files(&runs(counts), p, u64::MAX, 64).iter().filter(|k| k.is_none()).count();
         assert_eq!(kept(&[30, 30, 10, 2]), 60, "a run that passes the cap goes whole, and so do older ones");
