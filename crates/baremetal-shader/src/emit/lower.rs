@@ -26,6 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod bvh;
 mod bvh_query;
+mod hit_vertex;
 mod lds_prefix;
 mod halves;
 mod lds_bounds;
