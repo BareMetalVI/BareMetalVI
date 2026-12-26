@@ -238,7 +238,7 @@ The script remembers the folder: next time `tools/macos/run-native.sh --hardware
 
 **What to expect:** about 23 to 25 fps on an M5 Pro, measured without a window, at 1280x720 scaled up to 1080p. A smaller chip gives less. The problems we know are listed under [What we are working on now](#what-we-are-working-on-now).
 
-To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 tools/macos/run-native.sh --hardware-rays` runs without the rays.
+To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 BAREMETAL_BVH_BUILDER=0 tools/macos/run-native.sh --hardware-rays` runs without the rays. It needs both switches: with the first one alone the rays are traced in software, which is much slower.
 
 **Tell us how it went.** After you quit, run:
 
