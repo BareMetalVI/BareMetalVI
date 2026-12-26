@@ -74,6 +74,16 @@ impl Plane {
         }
     }
 
+    // SAFETY: the caller must hold the pool read guard used to resolve these addresses.
+    unsafe fn sample(&mut self, addresses: [usize; PROBE_PAGES]) -> (bool, bool) {
+        let mut bytes = [0; BYTES];
+        for (at, dst) in addresses.into_iter().zip(bytes.chunks_exact_mut(PROBE_SAMPLE)) {
+            // SAFETY: resolve checked each window and the guard excludes unmapping.
+            unsafe { copy_volatile(at as *const u8, dst) };
+        }
+        self.compare(&bytes)
+    }
+
     // Reuse the verdict, including a pending write, until the upload probe itself changes.
     fn compare(&mut self, bytes: &[u8; BYTES]) -> (bool, bool) {
         if let Some(changed) = self.verdict && self.last.as_ref() == bytes {
@@ -84,6 +94,66 @@ impl Plane {
         self.verdict = Some(changed);
         (changed, true)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    Raced,
+    Differs,
+}
+
+fn verify<B: ResourceBackend>(
+    plane: &mut Plane, fast: bool, t: &Tracked<B>, memory: &Arc<PoolTable>, scratch: &mut Vec<u8>,
+) -> (bool, Option<Retry>) {
+    let mut probe = |at, size| {
+        let hash = probe_hash(Some(memory), at, size, Some(&t.info.layout), false, t.partial, scratch);
+        t.probe != Some(hash)
+    };
+    let reference = probe(t.info.memory as usize, t.info.size);
+    if fast == reference {
+        return (reference, None);
+    }
+
+    // Retry in the same order. Keep the first original decision for renewal.
+    let mapped = if crate::native::plain_reads() {
+        memory.with_sample_mappings(|generation, mapping| {
+            plane.resolve(memory, generation, mapping);
+            // SAFETY: still under the guard used by resolve.
+            plane.addresses.map(|addresses| unsafe { plane.sample(addresses) })
+        })
+    } else {
+        None
+    };
+    let fast = if let Some((changed, hashed)) = mapped {
+        count(Metric::PlainReads, PROBE_PAGES as u64);
+        count(Metric::FilmsFastFull, u64::from(hashed));
+        changed
+    } else {
+        count(Metric::FilmsFastFull, 1);
+        probe(plane.at, plane.size)
+    };
+    let old = probe(t.info.memory as usize, t.info.size);
+    if fast == old {
+        return (reference, Some(Retry::Raced));
+    }
+
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|when| when.elapsed() >= Duration::from_secs(1)) {
+        let offsets = |size: usize| std::array::from_fn::<_, PROBE_PAGES, _>(|k| {
+            k * size.div_ceil(4096) / PROBE_PAGES * 4096
+        });
+        let desc = &t.info.layout.desc;
+        tracing::warn!(
+            width = desc.width, height = desc.height, size = t.info.size, format = t.info.format,
+            sample_bytes = PROBE_SAMPLE, fast_offsets = ?offsets(plane.size),
+            old_offsets = ?offsets(t.info.size), mapped = mapped.is_some(),
+            fast_changed = fast, old_changed = old, "film probes still disagree on retry"
+        );
+        *last = Some(Instant::now());
+    }
+    (reference, Some(Retry::Differs))
 }
 
 pub(super) fn look<B: PresentBackend + DescriptorBackend>(
@@ -140,13 +210,8 @@ pub(super) fn look<B: PresentBackend + DescriptorBackend>(
                     if let Some(next) = rest.get(j + AHEAD) {
                         next.prefetch();
                     }
-                    let mut bytes = [0; BYTES];
-                    for (at, dst) in addresses.into_iter().zip(bytes.chunks_exact_mut(PROBE_SAMPLE)) {
-                        // SAFETY: resolve checked each window under this pool generation. Its
-                        // read guard excludes unmapping through the last volatile load.
-                        unsafe { copy_volatile(at as *const u8, dst) };
-                    }
-                    let (changed, hashed) = rest[j].compare(&bytes);
+                    // SAFETY: the batch was resolved under this same guard.
+                    let (changed, hashed) = unsafe { rest[j].sample(addresses) };
                     outcomes[start] = changed;
                     full += u64::from(hashed);
                     reads += PROBE_PAGES as u64;
@@ -164,12 +229,15 @@ pub(super) fn look<B: PresentBackend + DescriptorBackend>(
             start += 1;
         }
     }
-    for (plane, mut changed) in batch.iter().zip(outcomes) {
+    for (plane, mut changed) in batch.iter_mut().zip(outcomes) {
         if mode == PrepMode::Verify {
             let t = &textures[&plane.key];
-            let hash = probe_hash(Some(&memory), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, probe_buf);
-            let reference = t.probe != Some(hash);
-            differs += u64::from(changed != reference);
+            let (reference, retry) = verify(plane, changed, t, &memory, probe_buf);
+            match retry {
+                Some(Retry::Raced) => count(Metric::FilmsFastRaced, 1),
+                Some(Retry::Differs) => differs += 1,
+                None => {}
+            }
             changed = reference;
         }
         if changed && dirty.insert(plane.key) {
@@ -223,6 +291,33 @@ mod tests {
         let mut dirty = FastSet::default();
         look(title, &mut dirty, PrepMode::On);
         dirty.contains(&0)
+    }
+
+    #[test]
+    fn write_between_looks_is_raced() {
+        let mut bytes = vec![0; FILM_BYTES];
+        let mut title = setup(&bytes);
+        let fast = changed(&mut title);
+        bytes[0] = 1;
+        let memory = title.host.memory();
+        let result = verify(&mut title.film_samples[0], fast, &title.textures[&0], &memory, &mut title.probe_buf);
+        assert_eq!(result, (true, Some(Retry::Raced)));
+        assert!(changed(&mut title));
+    }
+
+    #[test]
+    fn persistent_fast_miss_differs() {
+        let mut bytes = vec![0; FILM_BYTES];
+        let mut title = setup(&bytes);
+        assert!(!changed(&mut title));
+        bytes[0] = 1;
+        // Simulate caching a new sample with the previous unchanged verdict.
+        title.film_samples[0].last[0] = 1;
+        let fast = changed(&mut title);
+        assert!(!fast);
+        let memory = title.host.memory();
+        let result = verify(&mut title.film_samples[0], fast, &title.textures[&0], &memory, &mut title.probe_buf);
+        assert_eq!(result, (true, Some(Retry::Differs)));
     }
 
     #[test]
