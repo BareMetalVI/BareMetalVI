@@ -773,7 +773,7 @@ test_hardware_rays() {
   line=$(sed -n 's/^# --hardware-rays: //p' "$repo/$log")
   for setting in BAREMETAL_METAL_RT=1 BAREMETAL_METAL_RT_REFIT=0 BAREMETAL_METAL_TEXTURE_BUDGET_MB=8192 \
     BAREMETAL_METAL_RT_LET_GO=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 \
-    BAREMETAL_TABLE_PAGES=1 BAREMETAL_WHOLE_WIRES=1 BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
+    BAREMETAL_TABLE_PAGES=1 BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_WHOLE_WIRES=1 BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
     [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
   done
   for setting in $line; do
@@ -782,6 +782,9 @@ test_hardware_rays() {
   done
   grep -Fxq BAREMETAL_OUTPUT=1920x1080 "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" ||
     fail "the lift was not made for the option's size"
+
+  BAREMETAL_PRESENT_INTERPOLATION=scene run_script run-native.sh "$input"
+  grep -Fxq BAREMETAL_UPSCALE_TO_OUTPUT=1 "$RECORD" || fail "frame generation without the upscaler it reads"
 
   LAUNCH_TEST_CHIP='Apple M10 Max' LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 0 ]] || fail "refused an M10 with 24 GB"

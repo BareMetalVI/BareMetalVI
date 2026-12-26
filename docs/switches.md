@@ -35,7 +35,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Interactive QoS for frame, submit or all (= 1) threads; fixed: submit and encode at priority 45 (#50, until 2027-01-08) |
 | `BAREMETAL_TRACE_WAITS` | string | unset | value | diagnostic | File for every wait, wake-up and timed step of each thread, in 16 of every 64 frames (expires 2027-01-25) (needs `BAREMETAL_TRACE_FRAME_TIME`) |
 
-## Command-line front end (`apps/baremetal`) (22)
+## Command-line front end (`apps/baremetal`) (23)
 
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
@@ -61,6 +61,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_START_POOL_GUARD` | bool | on | unless 0 | kill switch | The loading overlay drawn before the title's pools are set up asks nothing of them; 0: such a start ends in a trap |
 | `BAREMETAL_STATS_HUD` | bool | off | number | stable | Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window |
 | `BAREMETAL_TRAP_TLS` | bool | off | set | diagnostic | Lifted runtime: on a trap (rt_trap), also logs the thread's TLS array, its first two slots and first epoch |
+| `BAREMETAL_UPSCALE_TO_OUTPUT` | bool | off | only 1 | experimental | 1: with Series X the title's own upscaler goes straight to OUTPUT, as on Series S; scene needs it (expires 2027-01-26) |
 
 ## Loader (`baremetal-loader`) (13)
 

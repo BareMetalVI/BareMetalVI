@@ -165,6 +165,8 @@ if [[ -n "$hardware_rays" ]]; then
   settings=(
     # The size, and the title's own upscaler. The lift bakes these in, so they are set before it is looked up.
     BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6
+    # Series X: that upscaler goes straight to 1080p as on Series S, not to 720p and then stretched. Not in the lift.
+    BAREMETAL_UPSCALE_TO_OUTPUT=1
     # Rays. Metal's structures need title memory's residency set too, which is on by itself only from 48 GB.
     BAREMETAL_METAL_RT=1 BAREMETAL_RAY_QUERIES=1 BAREMETAL_METAL_RESIDENCY_SETS=1
     BAREMETAL_BVH_BUILDER=1 BAREMETAL_BVH_BRANCH=1 BAREMETAL_BVH_SKIP=1 BAREMETAL_HIT_SKIP=1
@@ -202,6 +204,8 @@ if [[ -n "$hardware_rays" ]]; then
   (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_VERTEX_STRIDE=1)
   preset "--hardware-rays" "${settings[@]}"
 fi
+# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too.
+[[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
 if [[ -n "$prepare" ]]; then

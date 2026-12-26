@@ -71,6 +71,8 @@ super::switches! {
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
     TRAP_TLS: Bool = "off", App, Diagnostic, Set,
         "Lifted runtime: on a trap (rt_trap), also logs the thread's TLS array, its first two slots and first epoch";
+    UPSCALE_TO_OUTPUT: Bool = "off", App, Experimental, OnlyOne,
+        "1: with Series X the title's own upscaler goes straight to OUTPUT, as on Series S; scene needs it (expires 2027-01-26)";
 
     // Loader
     CROWD_DENSITY: Float = "1", Loader, Stable, Value,

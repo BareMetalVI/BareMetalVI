@@ -24,6 +24,8 @@ mod start_pool;
 mod stream_stop;
 mod translate_native;
 #[cfg(target_os = "macos")]
+mod upscale_to_output;
+#[cfg(target_os = "macos")]
 mod warm;
 #[cfg(target_os = "macos")]
 mod window;
