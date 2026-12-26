@@ -4535,7 +4535,7 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
         let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
         let expected = ViewDesc {
-            format: Format::R32Float, dim: None, mips, slices: (0, usize::MAX), swizzle: [4, 5, 0, 1],
+            format: Format::R32Float, dim: Some(ViewDim::D2), mips, slices: (0, usize::MAX), swizzle: [4, 5, 0, 1],
         };
         assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
     }
@@ -4576,6 +4576,39 @@ fn a_depth_array_written_through_an_array_view_gets_an_array_twin() {
         assert!(matches!(op, BlitOp::CopyDepthPlane { slice, mip: 0, .. } if *slice == n));
     }
     crate::descriptor::forget(key);
+}
+
+/// A lamp's shadow map of one slice: the title views it as 2D for writing, and its copy stores with
+/// a 2D array instruction. Lighting reads the depth texture, which later draws add to.
+#[test]
+fn a_one_slice_shadow_map_is_written_as_an_array_and_read_as_depth() {
+    use crate::descriptor::View;
+    for dimension in [4, 5] {
+        let h = NativeHost::new(Recording::default());
+        h.backend.capture_details.set(true);
+        let records = [0u32; 16];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+        let key = start as usize;
+        let desc = TextureDesc::d2(Format::D16Unorm, 8, 8);
+        let depth = h.texture(&desc).unwrap();
+        h.register_texture(key, &depth);
+        h.register_depth(key, &depth, &desc);
+        // R16_UNORM (56): mip 0, slice 0 of 1 for an array, plane 0.
+        let slices = u32::from(dimension == 5);
+        crate::descriptor::record(start, View::Unordered(key, 0, Some([56, dimension, 0, 0, slices, 0, 0, 0, 0, 0])));
+        crate::descriptor::record(start + 32, View::Shader(key, Some([56, 4, 5768, 0, 0, 1, 0, 0, 0, 0])));
+        assert!(h.mirror(start).unwrap());
+        assert!(h.mirror(start + 32).unwrap());
+        let EntryDetail::Image(Some(view), _) = *h.backend.capture_descriptor(&heap.heap, 0).2.unwrap() else {
+            panic!("a view of the twin");
+        };
+        assert_eq!((view.format, view.dim), (Format::R16Unorm, Some(ViewDim::D2Array)));
+        assert_eq!(heap.twin_uavs.borrow().get(&0), Some(&key));
+        assert_eq!(heap.depth_srvs.borrow().get(&1), Some(&key));
+        assert!(!heap.twin_srvs.borrow().contains_key(&1));
+        crate::descriptor::forget(key);
+    }
 }
 
 #[test]

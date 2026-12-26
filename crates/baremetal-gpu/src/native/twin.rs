@@ -57,14 +57,28 @@ pub(super) fn preserve_view() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::DEPTH_TWIN_VIEWS)
 }
 
-pub(super) fn plane_view(format: Format, mips: Option<(u32, u32)>, swizzle: [u8; 4]) -> ViewDesc {
+/// `dim`: the title view's own dimension. An array view of a depth texture with one slice (a spot
+/// light's shadow map) stays one over the twin, or the shader's writes to it are lost.
+pub(super) fn plane_view(format: Format, dim: Option<ViewDim>, mips: Option<(u32, u32)>, swizzle: [u8; 4]) -> ViewDesc {
     let (mips, swizzle) = if preserve_view() {
         (mips.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)), swizzle)
     } else {
         ((0, 1), ViewDesc::IDENTITY)
     };
     // Every slice: the backend cuts the range to the twin's layers (one for a plain 2D twin).
-    ViewDesc { format, dim: None, mips, slices: (0, usize::MAX), swizzle }
+    ViewDesc { format, dim, mips, slices: (0, usize::MAX), swizzle }
+}
+
+/// The dimension of an unordered view of a twin's plane. The console's copy of a lamp's still
+/// shadows stores through a 2D array instruction whatever the view, and Metal drops a store to a
+/// view of another dimension.
+/// shortcut: every 2D view of 16-bit depth is taken for that copy's, until a title stores to one
+/// with a plain 2D instruction (#853).
+pub(super) fn plane_dim(format: Format, dim: Option<ViewDim>) -> Option<ViewDim> {
+    match (format, dim) {
+        (Format::R16Unorm | Format::R16Uint, Some(ViewDim::D2)) => Some(ViewDim::D2Array),
+        _ => dim,
+    }
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -104,6 +118,12 @@ impl<B: GraphicsBackend> Twin<B> {
             planes.push(Plane { texture: Rc::new(texture), bytes });
         }
         Ok(Twin { depth: depth.clone(), planes, size: [w, h], mips, layers, newer: Cell::new(DEPTH) })
+    }
+
+    /// Whether shaders read this texture's depth side, which a read by heap index needs current
+    /// with no table to say so: 16-bit depth, the shadow maps.
+    pub(super) fn bindless(&self) -> bool {
+        self.planes.iter().all(|p| p.bytes == 2)
     }
 
     /// Width and height.

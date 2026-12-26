@@ -1376,6 +1376,11 @@ pub enum View {
 }
 
 impl Binding {
+    /// Whether a stage of this shader may read any texture of the heap.
+    pub(crate) fn reads_any_texture(&self) -> bool {
+        self.effective_unbounded_textures() || self.ps.as_ref().is_some_and(|ps| ps.effective_unbounded_textures())
+    }
+
     /// Whether this stage has any unbounded texture descriptor-heap accesses.
     #[inline]
     pub fn effective_unbounded_textures(&self) -> bool {
