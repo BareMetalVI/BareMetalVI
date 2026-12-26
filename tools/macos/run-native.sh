@@ -204,6 +204,8 @@ if [[ -n "$hardware_rays" ]]; then
     # The screen: a picture waits for the next refresh, so none is torn. The controls answer about 16 ms later.
     BAREMETAL_DISPLAY_SYNC=1
   )
+  # The sun's shadow for one pixel of each pair, by the title's own means. Below 24 GB not driven yet.
+  (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_SUN_SHADOW_CHECKER=1)
   if (( ram_bytes >= 24 * 1073741824 )); then
     # The map's fade over the whole screen, not half; slots stay read over a submission; a clear is done by the pass that
     # draws next; blank textures share one. Below 24 GB not yet: no drive had them together with the pools in pieces.
