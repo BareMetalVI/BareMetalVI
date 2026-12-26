@@ -31,7 +31,7 @@ use std::sync::Arc;
 use baremetal_backend::resources::*;
 use baremetal_formats::texture::{Dimension, Layout};
 #[cfg(target_os = "macos")]
-use baremetal_metal::{frame_time::{Metric, lap}, gfx::{Why, because}};
+use baremetal_metal::{frame_time::{Metric, lap, sync_prepare}, gfx::{Why, because}};
 
 /// `D3D12_RESOURCE_FLAGS`.
 const RENDER_TARGET: u32 = 1;
@@ -5611,6 +5611,7 @@ impl Title<baremetal_metal::metal::Metal> {
 pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
     let uploads = &pending.uploads;
     let bytes: usize = uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
+    sync_prepare::uploading(uploads.len(), bytes);
     // Waking the helpers costs more than a few small copies.
     if uploads.len() < 2 || bytes < 256 * 1024 {
         for u in uploads {
@@ -5884,6 +5885,8 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     let slots: Vec<std::sync::OnceLock<Ready>> =
         (0..jobs.len()).map(|_| std::sync::OnceLock::new()).collect();
     let read = |mut own: Option<usize>| {
+        #[cfg(target_os = "macos")]
+        let mut reader = sync_prepare::reader();
         TILED_BUF.with(|buf| {
             let mut tiled = buf.borrow_mut();
             let mut first = true;
@@ -5901,12 +5904,16 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
                     first = false;
                 }
                 let ready = job.read(&mut tiled, batch.as_ref().filter(|_| target == Some(i)));
+                #[cfg(target_os = "macos")]
+                reader.read(ready.bytes);
                 let _ = slots[i].set(ready);
             }
             if tiled.capacity() > MAX_HELPER_TILED_CAP {
                 *tiled = Vec::new();
             }
         });
+        #[cfg(target_os = "macos")]
+        reader.joining();
     };
     let work = || read(None);
     // A nested helpers::run would find the pool busy. For a split job keep it
@@ -5922,6 +5929,8 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
             read(target);
         });
     }
+    #[cfg(target_os = "macos")]
+    sync_prepare::joined(jobs.len(), || jobs.iter().map(|j| j.size).sum());
     let ready = slots
         .into_iter()
         .map(|slot| slot.into_inner().expect("job result written once"))

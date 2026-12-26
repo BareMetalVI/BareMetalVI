@@ -72,6 +72,10 @@ atomic load per command buffer and per pump. Test:
 - `submit_busy`: its jobs. Of it, `submit_held` is the title lock held by this thread (every
   `hold_*` of its own, `drain_deferred`, `drain_retired`) and `submit_lock_wait` its waiting for
   that lock; the rest runs without the lock (`sync_probe`, `sync_prepare` and what has no field).
+  With `BAREMETAL_TRACE_STREAMING=1`, `sync_prepare_read` covers the caller's reads and batch overhead,
+  `sync_prepare_wait` the join after its last job, and `sync_prepare_upload` the off-lock upload including
+  its helpers. Each has `_textures` and `_bytes`. Read counts the caller's source jobs, wait counts all
+  helper source jobs (including work overlapping the caller), and upload counts targets and staged texels.
 - `submit_cpu`: the processor time of the thread that writes the line since the last one. Less than
   `submit_busy` is time it did not run in a job: waiting for a lock, or not scheduled.
   `submit_system`: the kernel's part of it, page faults for the most. `submit_slow_core`: its part

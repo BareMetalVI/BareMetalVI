@@ -4,6 +4,7 @@
 
 mod intervals;
 mod laps;
+pub mod sync_prepare;
 
 use self::intervals::{Totals, Tracker, Window};
 pub use self::laps::{Laps, lap, laps, placed_timer};
@@ -288,6 +289,15 @@ metrics! {
     StreamAliases => ("stream_aliases", Ms),
     StreamFinishNames => ("stream_finish_names", Ms),
     StreamPublish => ("stream_publish", Ms),
+    SyncPrepareRead => ("sync_prepare_read", Ms),
+    SyncPrepareReadBytes => ("sync_prepare_read_bytes", Count),
+    SyncPrepareReadTextures => ("sync_prepare_read_textures", Count),
+    SyncPrepareWait => ("sync_prepare_wait", Ms),
+    SyncPrepareWaitBytes => ("sync_prepare_wait_bytes", Count),
+    SyncPrepareWaitTextures => ("sync_prepare_wait_textures", Count),
+    SyncPrepareUpload => ("sync_prepare_upload", Ms),
+    SyncPrepareUploadBytes => ("sync_prepare_upload_bytes", Count),
+    SyncPrepareUploadTextures => ("sync_prepare_upload_textures", Count),
     StreamHolds => ("stream_holds", Count),
     SubmitLockWait => ("submit_lock_wait", Ms),
     // What the thread that writes the line used since the one before: processor time, the kernel's
@@ -1444,7 +1454,8 @@ impl fmt::Display for Snapshot {
                     write!(f, " {name}={:.3}", (value as i64).max(0) as f64 / 1_000_000.0)?;
                 }
                 Unit::Ms if matches!(metric, Metric::StreamSegments | Metric::StreamAliases
-                    | Metric::StreamFinishNames | Metric::StreamPublish) => {
+                    | Metric::StreamFinishNames | Metric::StreamPublish
+                    | Metric::SyncPrepareRead | Metric::SyncPrepareWait | Metric::SyncPrepareUpload) => {
                     write!(f, " {name}={:.3}", value as f64 / 1_000_000.0)?;
                 }
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
@@ -1593,6 +1604,9 @@ impl Timer {
             UNTIL_STEPPED.store(if left == 0 { STEPPED - 1 } else { left - 1 }, Relaxed);
         }
         let on = wants(level, metric);
+        if on && metric == Metric::SyncPrepare && streaming() {
+            sync_prepare::begin();
+        }
         if on && matches!(metric, Metric::SubmitBusy) {
             SUBMITS.set(true);
         }
@@ -1634,6 +1648,9 @@ impl Drop for Timer {
                 return self.add_step(took);
             }
             TOTAL.add(self.metric, nanos(took));
+            if self.metric == Metric::SyncPrepare && streaming() {
+                sync_prepare::finish(nanos(took));
+            }
             let always = matches!(self.metric, Metric::SubmitIdle | Metric::SubmitBusy | Metric::SubmitEnqueue);
             wait_trace::step(FIELDS[self.metric as usize].0, started, took, always);
             if let Some(count) = self.count {
@@ -1968,7 +1985,8 @@ mod tests {
         use Metric::*;
         let counters = Counters::new();
         let parts = [StreamSegments, StreamAliases, StreamFinishNames, StreamPublish,
-            SlotRaw, SlotLookup, SlotMake, SlotWrite, SlotBooks];
+            SlotRaw, SlotLookup, SlotMake, SlotWrite, SlotBooks,
+            SyncPrepareRead, SyncPrepareWait, SyncPrepareUpload];
         for metric in parts {
             counters.add(metric, 37_000);
         }

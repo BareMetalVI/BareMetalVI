@@ -475,7 +475,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | encoders or times (/2: every 2nd frame) names the encoder a failed, slow or stuck buffer is in; 1 or names labels them |
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |
 | `BAREMETAL_TRACE_RESIDENCY` | bool | off | number | diagnostic | Times residency-set calls and commits; logs calls over 50 ms and a summary once a second |
-| `BAREMETAL_TRACE_STREAMING` | bool | off | number | diagnostic | Splits submit_held by lock use and times late loads, texture growth and the slot prepass on the submit thread (needs `BAREMETAL_TRACE_FRAME_TIME`) |
+| `BAREMETAL_TRACE_STREAMING` | bool | off | number | diagnostic | Splits submit_held by lock use and sync_prepare by read, wait and upload. Times late loads, texture growth and the slot prepass on the submit thread (needs `BAREMETAL_TRACE_FRAME_TIME`) |
 
 ## Shader translator (`baremetal-shader`) (22)
 
@@ -1449,6 +1449,10 @@ atomic load per command buffer and per pump. Test:
 - `submit_busy`: its jobs. Of it, `submit_held` is the title lock held by this thread (every
   `hold_*` of its own, `drain_deferred`, `drain_retired`) and `submit_lock_wait` its waiting for
   that lock; the rest runs without the lock (`sync_probe`, `sync_prepare` and what has no field).
+  With `BAREMETAL_TRACE_STREAMING=1`, `sync_prepare_read` covers the caller's reads and batch overhead,
+  `sync_prepare_wait` the join after its last job, and `sync_prepare_upload` the off-lock upload including
+  its helpers. Each has `_textures` and `_bytes`. Read counts the caller's source jobs, wait counts all
+  helper source jobs (including work overlapping the caller), and upload counts targets and staged texels.
 - `submit_cpu`: the processor time of the thread that writes the line since the last one. Less than
   `submit_busy` is time it did not run in a job: waiting for a lock, or not scheduled.
   `submit_system`: the kernel's part of it, page faults for the most. `submit_slow_core`: its part

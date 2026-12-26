@@ -873,7 +873,7 @@ super::switches! {
     TRACE_RESIDENCY: Bool = "off", Metal, Diagnostic, Number,
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
     TRACE_STREAMING: Bool = "off", Metal, Diagnostic, Number,
-        "Splits submit_held, loads, growth and slot prepass (sampled phases, prior slot state and view misses)", requires TRACE_FRAME_TIME;
+        "Splits submit_held, sync_prepare, late loads, texture growth and the slot prepass on the submit thread", requires TRACE_FRAME_TIME;
 
     // Shader
     DEBUG_MISSING: Bool = "off", Shader, Diagnostic, Set,
