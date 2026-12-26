@@ -160,14 +160,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             *len = end;
         }
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, previous| {
+            if next.0 > previous.1 { return false; }
+            previous.1 = previous.1.max(next.1);
+            true
+        });
         let clear = |addr: u64, len: u64| {
             addr.checked_add(len).is_some_and(|end| {
-                !ranges.iter().any(|&(from, to)| addr < to && from < end)
+                let first = ranges.partition_point(|&(_, to)| to <= addr);
+                ranges.get(first).is_none_or(|&(from, _)| from >= end)
             })
         };
         let heaps = self.heaps.borrow();
         let kept = self.slots.kept.borrow();
-        let records = crate::descriptor::view_records();
         for (of, wanted) in wanted.filter(|w| !w.1.list.is_empty()) {
             let Some(heap) = heaps.iter().find(|h| Rc::as_ptr(h).cast() == of) else { return false };
             if heap.kind == HeapKind::Sampler { continue; }
@@ -203,14 +209,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !clear(addr, len) { return false; }
                     continue;
                 }
-                let Ok(view) = records.get(record) else { return false };
+                let Some(view) = crate::descriptor::view_record(record) else { return false };
                 use crate::descriptor::View;
-                match view {
+                match &view {
                     View::Shader(key, _) if keys.contains(key) => return false,
                     View::Unordered(key, counter, _) if keys.contains(key) || keys.contains(counter) => return false,
                     _ => {}
                 }
-                match decode(view, &self.resources.borrow()) {
+                match decode(&view, &self.resources.borrow()) {
                     Some(Decoded::Image { resource, .. }) if !keys.contains(&resource) => {}
                     Some(Decoded::Buffer { addr, size }) if clear(addr, u64::from(size)) => {}
                     _ => return false,
@@ -306,6 +312,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
             return false;
         }
+        let _renew = made.then(|| frame_time::Timer::new(Metric::CoverChangesRenew));
         let first = reach.keeps.is_none();
         let known = reach.keeps.unwrap_or_else(|| {
             let known = self.find_reach(wanted.clone(), &mut reach);
@@ -369,23 +376,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.slots.checking_changes.get() || !self.slots.on.get() {
             return false;
         }
+        let covered = self.clean_tables.covered.get();
         let shown = |heap: &NativeHeap<B>, index| (
             self.backend.argument_words(&heap.heap, index),
             heap.light.borrow().shown(index).map(|v| v.1)
                 .unwrap_or_else(|| heap.images.borrow_mut().of.get(&index).copied()),
             self.will_show(heap, index),
+            Self::verification_rows(heap, index),
         );
+        let typed = TypedReads::of(binding);
         let mut before = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(heap, first)) = r else { continue };
+            let reads = if binding.is_none() { TypedPromote::All } else { typed.table(slot, *first) };
             for index in Self::table_span(heap, slot, *first, binding) {
-                before.push((heap, index, shown(heap, index)));
+                let untyped = !reads.wants(index) || heap.typed_pending.borrow().contains(index);
+                before.push((heap, index, shown(heap, index), heap.is_pure(index), untyped));
             }
         }
         late();
-        let different = before.into_iter().filter(|&(heap, index, was)| shown(heap, index) != was).count();
-        if different != 0 {
-            frame_time::count(Metric::CoverChangesMismatch, different as u64);
+        let mut different = 0;
+        for (heap, index, mut was, plain, untyped) in before {
+            let mut now = shown(heap, index);
+            if was.1.is_none() && now.1.is_none() {
+                self.normalize_texels(&mut was.0, &mut now.0, plain, untyped);
+            }
+            different += u64::from(was != now);
+        }
+        if different != 0 && covered.is_some_and(|deps| self.memory.generation() == deps.memory) {
+            frame_time::count(Metric::CoverChangesMismatch, different);
             self.clean_tables.covered.set(None);
         }
         true
@@ -807,6 +826,77 @@ mod tests {
                 w.host.register_texture(TEXTURES[0], &Rc::new(TEXTURES[2]));
             });
             assert_eq!(keeps(&w), Some(false), "only the last command names the texture");
+        }
+    }
+
+    #[test]
+    fn scheduled_changes_resume_after_an_unrecorded_resource_change() {
+        let mut w = world(On, true);
+        for index in [0, 32, 64] {
+            write_guest_slot(&mut w.records[index], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        }
+        let mut results = Vec::new();
+        crate::native::ab::with_schedule("COVER_CHANGES=1/COVER_CHANGES=0/COVER_CHANGES=1;2s", || {
+            let index = results.len() * 32;
+            prepare(&w, &[(index, 1, None); 2], |_| {
+                w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+            });
+            results.push((w.host.slots.changes(), keeps(&w), w.heap.is_pure(index)));
+        });
+        assert_eq!(results, [(On, Some(true), true), (PrepMode::Off, None, false), (On, Some(true), true)]);
+    }
+
+    #[test]
+    fn verify_detects_only_a_corrupt_stride() {
+        let mut w = world(On, true);
+        write_guest_slot(&mut w.records[1], u32::MAX, 1, struct_vsharp(0x7001_0400, 32, 8));
+        w.host.slots.changes = Verify;
+        let list = w.list(&[(1, 1, None)]);
+        let _tables = w.host.clean_tables.begin(true);
+        w.host.take_slots(&[&list]);
+        let expected = w.shown(1);
+        assert_eq!(expected.0.2, 8);
+        let stride = w.heap.strides.borrow().as_ref().unwrap().ptr().cast::<u32>();
+        // SAFETY: slot one belongs to this test and has no GPU writer.
+        unsafe { stride.add(1).write(expected.0.2 ^ 1) };
+        w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+        let mut check = w.host.batch_tables(&[&list]);
+        for (root, binding) in w.host.table_commands(&[&list]) {
+            check.sync_tables(&w.host, root, binding);
+        }
+        assert_eq!(keeps(&w), Some(true));
+        assert!(w.host.clean_tables.covered.get().is_none());
+        assert_eq!(w.shown(1), expected);
+    }
+
+    #[test]
+    fn verify_accepts_equivalent_texels_but_checks_images_and_mapping_generation() {
+        for (gpu, texture, remap, same) in [
+            (4096, 22, false, true), (4096, 0, false, true),
+            (0, 22, false, false), (0, 22, true, true),
+        ] {
+            let mut w = world(On, true);
+            w.host.slots.changes = Verify;
+            w.host.slots.wide = On;
+            let index = 0;
+            let view = if gpu == 0 { texture_view(TEXTURES[0], false) } else { typed_view(0x7003_0000, 64) };
+            w.record(index, &view);
+            let list = w.list(&[(index, 1, Some(1))]);
+            let _tables = w.host.clean_tables.begin(true);
+            w.host.take_slots(&[&list]);
+            w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+            assert!(w.host.keep_cover());
+            let (entries, _) = w.host.direct_pool_slots(&w.heap).unwrap();
+            for (root, binding) in w.host.table_commands(&[&list]) {
+                // SAFETY: only this test writes these heap entries.
+                unsafe { entries.add(index).write([gpu, 11, 256]) };
+                assert!(w.host.check_changes(root, binding, || {
+                    // SAFETY: the simulated late scan owns the same entry.
+                    unsafe { entries.add(index).write([gpu, texture, 256]) };
+                    if remap { map(&w, ELSEWHERE, 3); }
+                }));
+            }
+            assert_eq!(w.host.clean_tables.covered.get().is_some(), same);
         }
     }
 

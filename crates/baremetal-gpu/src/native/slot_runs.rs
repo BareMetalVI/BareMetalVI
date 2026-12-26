@@ -921,6 +921,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 };
                 if let Some(bytes) = &mut captured {
+                    let _capture = frame_time::Timer::new(Metric::CoverChangesCapture);
                     // Reuse the scan's loads. Only checked slots have a payload.
                     let mut bits = slots;
                     while bits != 0 {
@@ -1045,6 +1046,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
         bytes
     }
 
+    fn verification_rows(heap: &NativeHeap<B>, index: usize) -> (Option<[u32; 8]>, Option<[u32; 2]>) {
+        if heap.guest.borrow().claims(index) || heap.handed.borrow().unfinished(index) {
+            return (None, None);
+        }
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        // SAFETY: the slot has an address row and, below HEAP_VIEWS, two stride words.
+        unsafe {
+            let address = heap.addresses.borrow().as_ref().map(|p| p.ptr().cast::<[u32; 8]>().add(index).read_volatile());
+            let stride = heap.strides.borrow().as_ref().filter(|_| index < views).map(|p| {
+                [index, views + index].map(|at| p.ptr().cast::<u32>().add(at).read_volatile())
+            });
+            (address, stride)
+        }
+    }
+
+    // A rebuilt texel view can have a different texture ID. A plain buffer lacks
+    // the upper metadata bits until promotion. Keep the GPU address and byte count.
+    fn normalize_texels(
+        &self, ours: &mut Option<[u64; 3]>, today: &mut Option<[u64; 3]>, plain: bool, untyped: bool,
+    ) -> (Option<[u64; 3]>, bool) {
+        let mut texels = ours.filter(|entry| entry[1] != 0 && (plain || entry[0] != 0));
+        let others = texels.is_none() && untyped && self.typed_once.stay.on()
+            && ours.is_some_and(|entry| entry[0] != 0) && today.is_some_and(|entry| entry[1] != 0);
+        if others { texels = *ours; }
+        if texels.is_some() {
+            let size = if !plain && !others && today.is_some_and(|entry| entry[1] != 0) { !0 } else { 0xffff_ffff };
+            for entry in [ours, today] { *entry = entry.map(|[gpu, _, words]| [gpu, 0, words & size]); }
+        }
+        (texels, others)
+    }
+
     /// `verify`: today's scan of the slots just read must change nothing but to stamp the plain buffers. Those stamps go
     /// again, so that the next submission starts from what the switch leaves; where the two differ today's result stays.
     /// Ours read each slot as `before` has it, today's reads the heap, where the title can have written it since.
@@ -1057,18 +1089,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         self.meanwhile();
         let shown = |index: usize, slot: &Option<GuestSlot>| {
-            let views = baremetal_shader::emit::HEAP_VIEWS as usize;
             let state = heap.guest.borrow();
-            let (guest, claimed) = (state.word(index / 64) >> (index % 64) & 1 != 0, state.claims(index));
+            let guest = state.word(index / 64) >> (index % 64) & 1 != 0;
+            let (address, stride) = Self::verification_rows(heap, index);
             let late = heap.handed.borrow().unfinished(index);
             // SAFETY: `index` is a slot of the heap, whose entries and two tables hold a row for each.
             unsafe {
                 Shown {
                     entry: (!guest && !late).then(|| entries.add(index).read_volatile()),
-                    address: heap.addresses.borrow().as_ref().filter(|_| !claimed && !late).map(|p| p.ptr().cast::<[u32; 8]>().add(index).read_volatile()),
-                    stride: heap.strides.borrow().as_ref().filter(|_| !claimed && !late && index < views).map(|p| {
-                        [index, views + index].map(|at| p.ptr().cast::<u32>().add(at).read_volatile())
-                    }),
+                    address, stride,
                     range: heap.title_views.borrow().get(&index).copied(),
                     image: heap.images.borrow_mut().of.get(&index).copied(),
                     stamp: heap.mirrored.borrow().get(&index).map(|s| (s.record, s.direct_pool.is_some())),
@@ -1145,16 +1174,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // `BAREMETAL_TYPED_ONCE` compares the rest of a texel buffer at the first command that reads it. That of a cached view
             // is what such a command would take, where today's scan has made a plain one. Where it has made the view again, it can
             // have another texture of the same texels: the backend lets go of those not asked for. (An image has no address.)
-            let mut texels = ours.entry.filter(|entry| entry[1] != 0 && (plain || entry[0] != 0));
             // With `BAREMETAL_TEXELS_STAY` a slot that shows texels and is read again gives them to each slot of the same view that
             // is read after it, and today's scan reads all of them again. Ours may stay plain.
-            let others = texels.is_none() && untyped && self.typed_once.stay.on()
-                && ours.entry.is_some_and(|entry| entry[0] != 0) && todays.entry.is_some_and(|entry| entry[1] != 0);
-            if others { texels = ours.entry; }
-            if texels.is_some() {
-                let size = if !plain && !others && todays.entry.is_some_and(|entry| entry[1] != 0) { !0 } else { 0xffff_ffff };
-                for shown in [&mut ours, &mut todays] { shown.entry = shown.entry.map(|[gpu, _, words]| [gpu, 0, words & size]); }
-            }
+            let (texels, others) = self.normalize_texels(&mut ours.entry, &mut todays.entry, plain, untyped);
             // Today's scan gives a named buffer the stamp and the owner of one.
             let named = plain && slot.is_some_and(|s| s[12..16] == [0; 4]);
             // Any plain stamp will do: a slot whose writer is not done keeps the one it had.

@@ -239,6 +239,27 @@ const WORDS: usize = Switch::ALL.len().div_ceil(32);
 type Overrides = [u64; WORDS];
 static OVERRIDES: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
 
+#[cfg(test)]
+pub(super) fn with_schedule(spec: &str, mut turn: impl FnMut()) {
+    struct Restore(Overrides);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (word, old) in OVERRIDES.iter().zip(self.0) { word.store(old, Relaxed); }
+        }
+    }
+    let schedule = Schedule::parse(spec).unwrap();
+    let _restore = Restore(std::array::from_fn(|i| OVERRIDES[i].load(Relaxed)));
+    let mut phase = None;
+    let mut now = Instant::now();
+    for _ in &schedule.sets {
+        phase = schedule.next(phase, now);
+        let set = schedule.overrides(phase.unwrap());
+        for (word, value) in OVERRIDES.iter().zip(set) { word.store(value, Relaxed); }
+        turn();
+        now += schedule.interval;
+    }
+}
+
 /// The programs whose second form (`BAREMETAL_SHADER_OPT_B`) a phase runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Pick {

@@ -466,6 +466,8 @@ metrics! {
     CoverLostChanged => ("cover_lost_changed", Count),
     CoverChangesOverflow => ("cover_changes_overflow", Count),
     CoverChangesMismatch => ("cover_changes_mismatch", Count),
+    CoverChangesCapture => ("cover_changes_capture", Ms),
+    CoverChangesRenew => ("cover_changes_renew", Ms),
     // KEEP_COVER_LOCAL: commands by first loss, then clean candidates and verification differences.
     LateWritten => ("late_written", Count),
     LateIncomplete => ("late_incomplete", Count),
@@ -1264,6 +1266,7 @@ impl Metric {
                     | Self::CoverLostChanged
                     | Self::CoverChangesOverflow
                     | Self::CoverChangesMismatch
+                    | Self::CoverChangesCapture | Self::CoverChangesRenew
                     | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::CacheEvictions | Self::CacheKept | Self::MirrorIndexTrims | Self::MirrorIndexWrong
