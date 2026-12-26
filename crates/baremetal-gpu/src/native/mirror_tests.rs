@@ -26,7 +26,9 @@ pub(in crate::native) struct Recording {
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
     pub(super) capture_details: Cell<bool>,
-    wraps: RefCell<Vec<(usize, usize)>>,
+    pub(in crate::native) wraps: RefCell<Vec<(usize, usize)>>,
+    /// The GPU sees title memory at another address in each buffer over it: that of the nth is `n << 32` above the host's.
+    pub(in crate::native) apart: Cell<bool>,
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
@@ -123,6 +125,8 @@ impl Drop for ReleaseToken {
 pub(in crate::native) struct RecordedBuffer {
     _memory: Option<Box<[u32]>>,
     release: Option<Rc<ReleaseToken>>,
+    /// What the GPU's addresses in it are above the host's, with [`Recording::apart`].
+    above: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::native) enum EntryDetail {
@@ -253,7 +257,8 @@ impl ComputeBackend for Recording {
             remap();
         }
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: None })
+        let above = if self.apart.get() { (self.wraps.borrow().len() as u64) << 32 } else { 0 };
+        Ok(RecordedBuffer { _memory: None, release: None, above })
     }
     fn wrap_title_memory_tracked(
         &self,
@@ -262,7 +267,7 @@ impl ComputeBackend for Recording {
         released: Arc<AtomicBool>,
     ) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))) })
+        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))), above: 0 })
     }
     fn reclaim_completed(&self) {
         self.reclaims.set(self.reclaims.get() + 1);
@@ -292,12 +297,13 @@ impl ComputeBackend for Recording {
             RecordedBuffer {
                 _memory: Some(memory),
                 release: None,
+                above: 0,
             },
             ptr,
         ))
     }
-    fn gpu_address(&self, _: &RecordedBuffer, p: *const u8) -> u64 {
-        p as u64
+    fn gpu_address(&self, b: &RecordedBuffer, p: *const u8) -> u64 {
+        p as u64 + b.above
     }
     fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
         unreachable!()
@@ -800,7 +806,7 @@ fn dense_table_workloads_benchmark() {
     // What the recording backend's own entry write (a hash map insert) costs in these numbers.
     let mut alone = Vec::new();
     for _ in 0..7 {
-        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None });
+        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None, above: 0 });
         let now = Instant::now();
         for i in 0..TABLES * 16 {
             backend.write_buffer(black_box(&heap), i, &buffer, (0x3000_0000 + i * 32) as *const u8, 32);

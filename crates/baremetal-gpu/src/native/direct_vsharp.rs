@@ -444,7 +444,7 @@ pub(super) mod tests {
 
     pub(in super::super) struct DirectHeap {
         slots: Box<[[u64; 3]]>,
-        entries: RefCell<HashMap<usize, (usize, u32)>>,
+        pub(in super::super) entries: RefCell<HashMap<usize, (usize, u32)>>,
         released: RefCell<Vec<usize>>,
         cleared_guest_active: RefCell<Vec<usize>>,
     }
@@ -505,7 +505,7 @@ pub(super) mod tests {
 
     #[derive(Default)]
     pub(in super::super) struct DirectRecording {
-        inner: Recording,
+        pub(in super::super) inner: Recording,
         compact_calls: Cell<usize>,
         guest_calls: Cell<usize>,
         /// `Some`: a GPU that takes its translation jobs. These have not run yet.

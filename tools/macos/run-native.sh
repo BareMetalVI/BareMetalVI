@@ -203,8 +203,10 @@ if [[ -n "$hardware_rays" ]]; then
   )
   # The map's fade over the whole screen, not half. Below 24 GB not yet: no drive had it together with the pools in pieces.
   (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_VERTEX_STRIDE=1)
+  # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
+  (( ram_bytes >= 24 * 1073741824 )) || settings+=(BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1)
   # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
-  # tester's report. The pools stay whole and full size: in pieces they switch SLOT_RUNS off, and a smaller one costs time.
+  # tester's report. The pools stay whole and full size: a smaller one costs time.
   # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
   if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
     settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2
