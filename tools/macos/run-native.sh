@@ -16,6 +16,7 @@
 # Without a lift, the run first lifts the title with tools/macos/lift-all.sh: about 40 minutes, once per game build
 # and BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG/MAX_FRAME_DELTA/INTERFACE_PLANE values, which the lift bakes in.
 # Below 24 GB of memory every start gets settings that save memory, and two traces for your report.
+# From 24 to below 32 GB --hardware-rays gets some of them, and the traces.
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
@@ -54,7 +55,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$lifted" == /* ]] || lifted="$initial_directory/$lifted"
       shift 2 ;;
     --relift) relift=1; shift ;;
-    -h|--help) sed -n 2,21p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,22p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -62,7 +63,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,21p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,22p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
 # What the person (or the launcher) set, for the log. A restart from the settings panel inherits the first start's exports.
@@ -202,6 +203,13 @@ if [[ -n "$hardware_rays" ]]; then
   )
   # The map's fade over the whole screen, not half. Below 24 GB not yet: no drive had it together with the pools in pieces.
   (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_VERTEX_STRIDE=1)
+  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
+  # tester's report. The pools stay whole and full size: in pieces they switch SLOT_RUNS off, and a smaller one costs time.
+  # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
+  if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
+    settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2
+      BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3)
+  fi
   preset "--hardware-rays" "${settings[@]}"
 fi
 # Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too.

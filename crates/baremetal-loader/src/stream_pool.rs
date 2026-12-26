@@ -10,7 +10,8 @@
 // crates/winmac-game/src/pager.rs, which name the budgets and the pager's own data.
 
 use crate::resolution::{Patched, Place, matches};
-use baremetal_core::switches::{STREAM_POOL_GO_ON, STREAM_POOL_MB};
+use baremetal_core::switches::STREAM_POOL_GO_ON;
+use baremetal_core::switches::STREAM_POOL_MB;
 
 /// The title's functions that name the places in [`Books`].
 const CODE: [Place; 7] = [

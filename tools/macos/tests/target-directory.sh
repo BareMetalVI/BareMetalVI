@@ -752,7 +752,7 @@ test_lift_settings_key() {
 
 # --hardware-rays sets its settings but none that the person set. Without it nothing is set.
 test_hardware_rays() {
-  local log line setting
+  local log line setting small bytes
   lift_stub
   fixture "$default"
   printf '#!/bin/bash\n{ echo "$*"; env; } > "$RECORD"\n' > "$default/release/baremetal"
@@ -790,6 +790,26 @@ test_hardware_rays() {
   [[ "$rc" == 0 ]] || fail "refused an M10 with 24 GB"
   contains 'with 24 GB of memory the Mac may swap'
   grep -Fxq BAREMETAL_METAL_TEXTURE_BUDGET_MB=4096 "$RECORD" || fail "24 GB got the texture limit of 48 GB"
+
+  # From 24 GB to one byte below 32 it gives back what nothing uses, with whole pools. Neither other sizes nor a plain start.
+  small='BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3'
+  for bytes in 25769803776 34359738367; do
+    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
+    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
+    for setting in $small BAREMETAL_SLOT_RUNS=1; do
+      grep -Fxq -- "$setting" "$RECORD" || fail "$bytes bytes did not get $setting"
+    done
+    ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS)=' "$RECORD" || fail "$bytes bytes got the small pools"
+  done
+  LAUNCH_TEST_RAM_BYTES=25769803776 BAREMETAL_TARGETS_LET_GO=0 run_script run-native.sh --hardware-rays "$input"
+  grep -Fxq BAREMETAL_TARGETS_LET_GO=0 "$RECORD" || fail "a value set by hand was lost with 24 GB"
+  for bytes in 34359738368 51539607552; do
+    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
+    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
+    for setting in $small; do
+      ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}"
+    done
+  done
 
   rm "$RECORD"
   LAUNCH_TEST_CHIP='Apple M2 Ultra' run_script run-native.sh --hardware-rays "$input"

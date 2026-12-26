@@ -14,7 +14,7 @@ A whole number of GB (1 to 1024): `16`, `24`. Anything else: off.
 
 Everything that asks how large the Mac is:
 
-- `run-native.sh` and the program: Series X becomes Series S below 24 GB unless `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1`; every start gets the settings that save memory below 24 GB; `--hardware-rays` refuses below 16 GB and takes the smaller texture limit below 32.
+- `run-native.sh` and the program: Series X becomes Series S below 24 GB unless `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1`; every start gets the settings that save memory below 24 GB; `--hardware-rays` refuses below 16 GB and takes the smaller texture limit below 32, where it also gives back what nothing uses (`LOST_WRAPS`, `TARGETS_LET_GO`, `MALLOC_FLUSH_S`).
 - `BAREMETAL_METAL_RESIDENCY_SETS`: the title's pools in a set of their own only from 48 GB, above 16 with `1`, on any with `pool`.
 - What Metal recommends to hold at once (`recommendedMaxWorkingSetSize`): 74 % of the pretended memory, as on Macs with 16 GB (12,124 MiB) and 24 GB (18,186 MiB), never more than this Mac's own. The sweep of the heaps' residency sets and the suggested texture budget follow it.
 - `BAREMETAL_COMPUTE_AHEAD` stops as if this process alone filled the pretended Mac, which keeps 5 GB for macOS and other programs.
