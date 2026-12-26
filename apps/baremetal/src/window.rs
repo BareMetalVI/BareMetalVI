@@ -46,6 +46,7 @@ unsafe extern "C" {
 }
 
 use anyhow::{Context, Result};
+use baremetal_hle::modules::gameinput::ControllerSnapshot;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send};
@@ -114,6 +115,7 @@ pub fn run<T: Send + 'static>(
     let mute_override = mute_switch.is_set().then(|| mute_switch.on());
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
+    crate::hidpad::start();
     if mute_override.is_none() {
         baremetal_hle::posix::set_windowed_mute(silent_preference.saved);
     }
@@ -632,8 +634,7 @@ unsafe fn has_touchpad(gamepad: *mut AnyObject) -> bool {
 /// Reads a `GCExtendedGamepad` (Xbox, DualShock 4, DualSense or MFi) into a
 /// snapshot in the Xbox layout. On a DualShock 4, Cross/Circle/Square/Triangle
 /// are A/B/X/Y, Options is Menu, and Share and the touchpad click are View.
-unsafe fn snapshot_of(gp: *mut AnyObject) -> baremetal_hle::modules::gameinput::ControllerSnapshot {
-    use baremetal_hle::modules::gameinput::ControllerSnapshot;
+unsafe fn snapshot_of(gp: *mut AnyObject) -> ControllerSnapshot {
     // SAFETY: documented GameController getters on a live extended gamepad;
     // every element is checked for null before use.
     unsafe {
@@ -733,13 +734,32 @@ unsafe fn poll_controller() {
     // SAFETY: GameController queries on the main thread.
     unsafe {
         let ctrl = active_controller();
-        note_controller(ctrl);
-        if ctrl.is_null() {
-            baremetal_hle::modules::gameinput::release_live_pad();
+        let gamepad = (!ctrl.is_null()).then(|| {
+            let gp: *mut AnyObject = msg_send![ctrl, extendedGamepad];
+            snapshot_of(gp)
+        });
+        // A Steam Link virtual pad has a GameController profile that never
+        // reports a value; its HID state drives the pad instead (#1114).
+        if gamepad.is_none_or(|snapshot| snapshot == ControllerSnapshot::default())
+            && let Some(hid) = crate::hidpad::snapshot()
+        {
+            note_hid_pad();
+            baremetal_hle::modules::gameinput::set_live_pad(hid);
             return;
         }
-        let gp: *mut AnyObject = msg_send![ctrl, extendedGamepad];
-        baremetal_hle::modules::gameinput::set_live_pad(snapshot_of(gp));
+        note_controller(ctrl);
+        match gamepad {
+            Some(snapshot) => baremetal_hle::modules::gameinput::set_live_pad(snapshot),
+            None => baremetal_hle::modules::gameinput::release_live_pad(),
+        }
+    }
+}
+
+/// Logs once when the virtual pad (read through HID) drives the pad.
+fn note_hid_pad() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("controller: virtual pad drives the pad, read through HID (Steam Link)");
     }
 }
 
