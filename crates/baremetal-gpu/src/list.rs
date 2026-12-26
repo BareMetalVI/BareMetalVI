@@ -542,7 +542,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, orders));
             }
             // One that orders nothing may make an indirect argument all the same.
-            crate::native::glue::barrier_of(this, if orders { BarrierBefore::Title } else { BarrierBefore::Arguments });
+            // shortcut: `BAREMETAL_EXACT_ORDER=verify` is not told what these name, until the title
+            // makes more than one in 250 of its barriers this way.
+            crate::native::glue::barrier_of(this, if orders { BarrierBefore::Title } else { BarrierBefore::Arguments }, None);
         }
     }
     0
@@ -1517,6 +1519,13 @@ struct BufferBarrierHeader {
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<BufferBarrierHeader>() == 40);
 
+#[cfg(target_os = "macos")]
+impl BufferBarrierHeader {
+    fn resource(&self) -> usize {
+        usize::from_ne_bytes(*self._rest.first_chunk().expect("24 bytes"))
+    }
+}
+
 /// Pure read-only `D3D12_BARRIER_ACCESS` bits (excludes `COMMON = 0`, `NO_ACCESS`, and all writes:
 /// of a copy and a resolve only the sources, 0x800 and 0x2000, not the targets, 0x400 and 0x1000).
 #[cfg(target_os = "macos")]
@@ -1545,6 +1554,7 @@ fn enhanced_access_orders(sync_before: u32, access_before: u32, access_after: u3
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
     if count > 0 && !_groups.is_null() {
+        use crate::native::list::Named;
         use baremetal_backend::backend::BarrierBefore;
         use baremetal_metal::frame_time::{self, Metric};
         frame_time::count(Metric::BarrierEnhancedCalls, 1);
@@ -1563,6 +1573,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             return;
         };
         let ownership = crate::native::textures::barrier_ownership();
+        let mut names = crate::native::host::exact_order::names().then(Vec::new);
         let mut kind = BarrierBefore::None;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
@@ -1576,6 +1587,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         kind = BarrierBefore::Title;
                         continue;
                     };
+                    if let Some(names) = &mut names {
+                        names.extend(bbs.iter().map(|b| Named {
+                            resource: b.resource(),
+                            before: b.access_before,
+                            after: b.access_after,
+                            orders: enhanced_access_orders(b.sync_before, b.access_before, b.access_after),
+                        }));
+                    }
                     if bbs.iter().any(|b| enhanced_access_orders(b.sync_before, b.access_before, b.access_after)) {
                         kind = kind.and(BarrierBefore::PlainBuffers);
                     }
@@ -1590,6 +1609,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         kind = BarrierBefore::Title;
                         continue;
                     };
+                    if let Some(names) = &mut names {
+                        names.extend(tbs.iter().map(|t| Named {
+                            resource: t.resource as usize,
+                            before: t.access_before,
+                            after: t.access_after,
+                            orders: enhanced_access_orders(t.sync_before, t.access_before, t.access_after),
+                        }));
+                    }
                     for tb in tbs {
                         if enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
                             || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
@@ -1607,8 +1634,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         if crate::native::pass_on() || crate::native::textures::notes_barriers() {
             crate::native::glue::pass_note_barrier(this, &describe_groups(groups, kind.is_set()));
         }
-        if kind != BarrierBefore::None {
-            crate::native::glue::barrier_of(this, kind);
+        let names = names.filter(|names| !names.is_empty()).map(std::sync::Arc::from);
+        if kind != BarrierBefore::None || names.is_some() {
+            crate::native::glue::barrier_of(this, kind, names);
         }
     }
     let _ = (this, count);

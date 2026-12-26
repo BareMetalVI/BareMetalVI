@@ -2872,6 +2872,17 @@ impl<B: GraphicsBackend> Targets<B> {
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
+/// A resource a title barrier names.
+#[derive(Clone, Copy, Debug)]
+pub struct Named {
+    pub resource: usize,
+    /// Its `D3D12_BARRIER_ACCESS` before and after.
+    pub before: u32,
+    pub after: u32,
+    /// Whether the host orders on it.
+    pub orders: bool,
+}
+
 pub enum Cmd<B: GraphicsBackend> {
     Dispatch {
         pso: Rc<ComputePso<B>>,
@@ -2957,8 +2968,9 @@ pub enum Cmd<B: GraphicsBackend> {
         /// As [`Cmd::Dispatch`]'s: the records of one `ExecuteIndirect`, each its own draw.
         records: (u32, u32),
     },
-    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
-    Barrier(BarrierBefore),
+    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title, with what
+    /// it names where that is asked for (`BAREMETAL_EXACT_ORDER=verify`).
+    Barrier(BarrierBefore, Option<std::sync::Arc<[Named]>>),
     #[cfg(target_os = "macos")]
     Ambient {
         request: super::ambient::Request,
@@ -2981,7 +2993,7 @@ pub enum Cmd<B: GraphicsBackend> {
 impl<B: GraphicsBackend> Cmd<B> {
     /// Counts marker visits in queue order and returns the barrier kind (`None` for non-barriers).
     pub(super) fn submit_barrier_kind(&self) -> Option<BarrierBefore> {
-        let &Self::Barrier(kind) = self else { return None };
+        let &Self::Barrier(kind, _) = self else { return None };
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
         Some(kind)
@@ -3117,7 +3129,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 count: *count,
                 records: *records,
             },
-            Cmd::Barrier(kind) => Cmd::Barrier(*kind),
+            Cmd::Barrier(kind, names) => Cmd::Barrier(*kind, names.clone()),
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
@@ -3549,7 +3561,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier(_)))
+        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier(..)))
     }
 
     pub fn barrier(&mut self) {
@@ -3557,7 +3569,11 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub(super) fn barrier_of(&mut self, kind: BarrierBefore) {
-        self.cmds.push(Cmd::Barrier(kind));
+        self.barrier_naming(kind, None);
+    }
+
+    pub(super) fn barrier_naming(&mut self, kind: BarrierBefore, names: Option<std::sync::Arc<[Named]>>) {
+        self.cmds.push(Cmd::Barrier(kind, names));
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
@@ -3566,7 +3582,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn ends_with_barrier(&self) -> BarrierBefore {
         match self.cmds.last() {
-            Some(&Cmd::Barrier(kind)) => kind,
+            Some(&Cmd::Barrier(kind, _)) => kind,
             _ => BarrierBefore::None,
         }
     }

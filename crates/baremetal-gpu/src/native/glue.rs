@@ -4614,14 +4614,14 @@ pub(crate) fn pass_note_barrier(this: This, what: &str) {
 }
 
 pub(crate) fn barrier(this: This) {
-    barrier_of(this, BarrierBefore::Title);
+    barrier_of(this, BarrierBefore::Title, None);
 }
 
-pub(crate) fn barrier_of(this: This, kind: BarrierBefore) {
+pub(crate) fn barrier_of(this: This, kind: BarrierBefore, names: Option<Arc<[super::list::Named]>>) {
     with_plain_list(this, |l| {
         let last = l.list.ends_with_barrier();
-        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || last.and(kind) != last {
-            l.list.barrier_of(kind);
+        if names.is_some() || l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || last.and(kind) != last {
+            l.list.barrier_naming(kind, names);
         }
     });
 }

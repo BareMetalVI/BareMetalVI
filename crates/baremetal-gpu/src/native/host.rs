@@ -320,6 +320,10 @@ mod arena;
 mod held;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
+#[path = "exact_fences.rs"]
+pub(crate) mod exact_fences;
+#[path = "exact_order.rs"]
+pub(crate) mod exact_order;
 #[path = "fold_clears.rs"]
 pub(super) mod fold_clears;
 #[path = "note_written.rs"]
@@ -453,6 +457,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     submit_arena: RefCell<arena::SubmitArena<B>>,
+    exact_order: RefCell<exact_order::ExactOrder>,
+    exact_fences: RefCell<exact_fences::ExactFences>,
     held: RefCell<held::HeldSubmissions<B>>,
     /// What `prep` made of the submission's `Cmd::Structures`, for its passes.
     #[cfg(target_os = "macos")]
@@ -1250,6 +1256,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
             submit_arena: RefCell::default(),
+            exact_order: RefCell::default(),
+            exact_fences: RefCell::default(),
             held: RefCell::default(),
             #[cfg(target_os = "macos")]
             structures: RefCell::default(),
@@ -7253,7 +7261,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(..) => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -7382,7 +7390,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Structures(_) => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(..) => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -7845,7 +7853,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let made = self.backend.prepare_structures(ops, &mut |at, len| self.resolve_build_input(at, len).ok());
                 self.structures.borrow_mut().push_back(made);
             }
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier(_) => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier(..) => {}
         }
         Ok(())
     }
@@ -7971,6 +7979,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.held.borrow_mut().let_go();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
+        let mut named = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
@@ -8007,6 +8016,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
             if let Some(kind) = c.submit_barrier_kind() {
                 pending_barrier = pending_barrier.and(kind);
+                if let Cmd::Barrier(_, Some(names)) = c { named.push((cmds.len(), names)); }
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -8137,7 +8147,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Upscale { .. } => "upscale",
                             #[cfg(target_os = "macos")]
                             Cmd::Structures(_) => "structures",
-                            Cmd::Barrier(_) => "barrier",
+                            Cmd::Barrier(..) => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -8227,12 +8237,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Upscale { .. } => Group::Upscale(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Structures(_) => Group::Structures(i),
-                    Cmd::Barrier(_) => unreachable!(),
+                    Cmd::Barrier(..) => unreachable!(),
                 });
                 i = j;
             }
         }
 
+        self.exact_order(&mut cmds, &mut arena.prep, &named);
         let arena::SubmitArena { prep: prep_arena, pass: pass_slabs, .. } = arena;
         let arena::PrepArena {
             prep_bufs,
@@ -8315,6 +8326,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let folds = self.fold_clears(&cmds, groups, &pre, cmd_barriers);
+        let order = self.exact_fences(exact_fences::Cut { cmds: &cmds, slots, barriers: cmd_barriers, groups, pre: &pre, named: &named });
+        let mut first_pass = Vec::with_capacity(groups.len());
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
         compute_spans.reserve(groups.len());
@@ -8496,6 +8509,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
         for (n, g) in groups.iter().enumerate() {
             let first = g.span().0;
+            first_pass.push(passes.len());
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 copy_passes.push((passes.len(), first));
                 let mut ops = pass_slabs.take_blits::<B>();
@@ -8712,6 +8726,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             passes: &passes,
             signals,
         };
+        self.order_passes(order, &first_pass, passes.len());
         let held = owned.map(|_| held::Held::default());
         let reader = held.as_ref().map(|held| &held.reader);
         // SAFETY: `held` keeps the draws, the dispatches, the targets and all they borrow until nobody else has the

@@ -56,6 +56,7 @@ impl Moved {
             pool_cursor: Cell::default(),
             prev_wave: RefCell::default(),
             curr_wave: RefCell::default(),
+            exact: None,
         });
         let order = order.as_ref();
         let (at, records) = collect_render_gate_records(rp);

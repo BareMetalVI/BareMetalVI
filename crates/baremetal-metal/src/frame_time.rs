@@ -639,6 +639,20 @@ metrics! {
     // that check indirect records ahead of a render pass (#526).
     ClearsFolded => ("clears_folded", Count),
     GateEncoders => ("gate_encoders", Count),
+    // `BAREMETAL_EXACT_ORDER`: ordering the compute passes, and the waits it left out of them.
+    ExactOrder => ("exact_order", Ms),
+    ExactOrderLeft => ("exact_order_left", Count),
+    // `verify`: title barriers not kept, uses the title says there were and the host did not see, and
+    // descriptors that show another address than the one noted for them.
+    ExactOrderMissing => ("exact_order_missing", Count),
+    ExactOrderUnseen => ("exact_order_unseen", Count),
+    ExactOrderStale => ("exact_order_stale", Count),
+    // `BAREMETAL_EXACT_FENCES`: ordering the passes, those that no longer wait for the one before
+    // them, and as above for `verify`.
+    ExactFences => ("exact_fences", Ms),
+    ExactFencesLeft => ("exact_fences_left", Count),
+    ExactFencesMissing => ("exact_fences_missing", Count),
+    ExactFencesUnseen => ("exact_fences_unseen", Count),
     Dispatches => ("dispatches", Count),
     // `BAREMETAL_HIT_SKIP`: hit-shading dispatches left out; `verify`: records checked on the GPU,
     // and those that asked for groups.
@@ -1304,6 +1318,9 @@ impl Metric {
                     | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
                     | Self::FreshPagesMb
+                    | Self::ExactOrder | Self::ExactOrderLeft | Self::ExactOrderMissing | Self::ExactOrderUnseen
+                    | Self::ExactOrderStale
+                    | Self::ExactFences | Self::ExactFencesLeft | Self::ExactFencesMissing | Self::ExactFencesUnseen
             )
     }
 

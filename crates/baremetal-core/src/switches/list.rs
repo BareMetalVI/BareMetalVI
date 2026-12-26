@@ -330,6 +330,10 @@ super::switches! {
         "1: buffer views carry their console descriptor in the heap slot; 0: CPU mirror only; verify: compare both (#46, #173)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    EXACT_FENCES: Enum = "0", Gpu, Experimental, Value,
+        "1: a pass waits only for the passes whose memory it shares; verify: today's order, checked (exp. 2027-01-25)";
+    EXACT_ORDER: Enum = "0", Gpu, Experimental, Value,
+        "1: a compute wave waits only for the waves whose memory it shares; verify: today's order, checked (exp. 2027-01-25)";
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
         "Steps the auto-exposure shader by the recent present interval (#627)";
     GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
