@@ -147,6 +147,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _grow = baremetal_metal::frame_time::stream_timer(Metric::StreamGrow);
         for (key, first) in self.host.take_finer() {
+            if !is_placed_key(key) {
+                if self.pending.contains_key(&key) && self.realize(key) {
+                    #[cfg(target_os = "macos")]
+                    count(Metric::PendingNamed, 1);
+                }
+                continue;
+            }
             if let Some(info) = self.pending.get(&key).cloned() {
                 self.seen(info.memory as u64, key);
                 if !self.alias_placed(info.memory as u64, key, &info) {
@@ -354,6 +361,26 @@ mod tests {
         assert_eq!(f.title.uploads_of(key), 1, "read again, with its level 0");
         f.title.texture_released(object);
         f.title.host.release_resource(object);
+    }
+
+    /// A view makes the texture of its object. One that waits still, though an entry names it, is made at the
+    /// next sync, and the entry shows it then.
+    #[test]
+    fn an_object_left_waiting_is_made_once_an_entry_names_it() {
+        let mut f = CoveredCopies::new();
+        let (_, _, info) = f.placed(0, 64, 1);
+        let object = 0x1000;
+        f.title.texture_created(object, info);
+        for on in [false, true] {
+            let _switch = if on { switch::force(switch::CREATIONS_FIRST) } else { switch::force_off(switch::CREATIONS_FIRST) };
+            assert!(!f.show_from(object, 0, 1).shows_texture(object));
+            f.title.sync_dirty();
+            assert_eq!((f.title.host.knows(object), f.title.uploads_of(object)), (on, u64::from(on)));
+        }
+        f.show(object);
+        f.title.texture_released(object);
+        f.title.host.release_resource(object);
+        crate::descriptor::forget(object);
     }
 
     /// A copy given up is made again of what its view shows then.

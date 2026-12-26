@@ -266,6 +266,8 @@ super::switches! {
         "Makes a covered texture copy again before a submission whose tables name it";
     COVERED_UNDER_WAY: Enum = "off", Gpu, Experimental, Value,
         "1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under it";
+    CREATIONS_FIRST: Bool = "off", Gpu, Experimental, Number,
+        "Textures made while a submission takes the queued views come before them, so none stays unmade (exp. 2027-01-27)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,

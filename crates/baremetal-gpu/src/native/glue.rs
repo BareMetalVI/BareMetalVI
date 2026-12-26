@@ -15,6 +15,7 @@ use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::textures::bake::named_offlock::{self, Early, Prepared, Taken};
+use super::textures::switch;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -283,17 +284,19 @@ fn enqueue_resource_op(op: ResourceOp) {
     RESOURCE_HANDOFF_ANY.store(true, Ordering::Release);
 }
 
-fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) {
+/// Returns how many textures the title had made.
+fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) -> u64 {
     buf.clear();
     {
         let mut q = RESOURCE_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
         if q.is_empty() {
             RESOURCE_HANDOFF_ANY.store(false, Ordering::Release);
-            return;
+            return 0;
         }
         std::mem::swap(&mut *q, buf);
         RESOURCE_HANDOFF_ANY.store(false, Ordering::Release);
     }
+    let mut textures = 0;
     for op in buf.drain(..) {
         match op {
             ResourceOp::BufferCreated { key, addr, len, own } => {
@@ -305,6 +308,7 @@ fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) {
             }
             ResourceOp::TextureCreated { key, info } => {
                 t.texture_created(key, *info);
+                textures += 1;
             }
             ResourceOp::CreatedGpuOwned { key } => {
                 t.gpu_owned_by_barrier(key);
@@ -327,6 +331,18 @@ fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) {
                 t.cpu_wrote_texture(key, unmapped);
             }
         }
+    }
+    textures
+}
+
+/// Counts a view of texture object `r` applied while the object's creation still waits in
+/// [`RESOURCE_HANDOFF`]: a view makes its texture when it is applied, so this one stays unmade until
+/// something else names it.
+fn count_view_ahead(t: &MetalTitle, r: usize) {
+    if RESOURCE_HANDOFF_ANY.load(Ordering::Acquire) && !t.host.knows(r) {
+        let waiting = RESOURCE_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
+        let ahead = waiting.iter().any(|op| matches!(op, ResourceOp::TextureCreated { key, .. } if *key == r));
+        frame_time::count(Metric::ViewsAhead, ahead.into());
     }
 }
 
@@ -779,6 +795,7 @@ fn apply_realize_fast(
         crate::descriptor::CreatedRealize::Nothing => {}
         crate::descriptor::CreatedRealize::Object(r) => {
             if !t.has_pending_texture(r) {
+                count_view_ahead(t, r);
                 return;
             }
             let _realize = Timer::new(Metric::Realize);
@@ -949,6 +966,12 @@ fn drain_deferred_in(t: &mut MetalTitle, scratch: &mut TitleDeferScratch) {
     take_deferred_into(&mut scratch.coalesce.queued);
     if scratch.coalesce.queued.is_empty() {
         return;
+    }
+    // `lock` took the new resources before the title queued these views: a texture made since is in the
+    // other queue. Its view would find none and leave it unmade (letters were missing in a whole menu).
+    if RESOURCE_HANDOFF_ANY.load(Ordering::Acquire) && switch::on(switch::CREATIONS_FIRST) {
+        let textures = drain_resource_handoff(t, &mut scratch.resource_buf);
+        frame_time::count(Metric::CreationsFirst, textures);
     }
     if !drain_deferred_fast_on() {
         let queued = std::mem::take(&mut scratch.coalesce.queued);
@@ -3573,6 +3596,66 @@ fn concurrent_resource_lifecycle_and_recording_do_not_stall_during_submission() 
     drop(region);
 }
 
+/// A submission takes the lock, which takes in the new resources; the title makes a texture and its view;
+/// the submission takes the views queued since. The view finds its texture. Without the switch it does not,
+/// and the next lock leaves the texture waiting.
+#[cfg(test)]
+#[test]
+fn a_texture_made_while_a_submission_takes_the_views_is_there_for_its_view() {
+    use super::memory::{PoolInfo, PoolObserver};
+    use baremetal_formats::texture::Swizzle;
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_info = PoolInfo { id: usize::MAX - 0x1227, base, len: 0x10000, memory_entry: None };
+    let slots = Box::new([0u32; 8 * 2]);
+    let start = slots.as_ptr() as u64;
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
+    heap_created(start, false, 2, false);
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
+    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    for (slot, on) in [(0, false), (1, true)] {
+        let _switch = if on { switch::force(switch::CREATIONS_FIRST) } else { switch::force_off(switch::CREATIONS_FIRST) };
+        let handle = start + slot * 32;
+        let mut prepared = prepare_deferred_offlock();
+        let mut submission = lock(Metric::HoldSubmit);
+        let key = std::thread::scope(|s| {
+            let made = s.spawn(|| {
+                let _defer = TestDeferGuard::enter();
+                let texture = crate::resource::test_texture_at(base as u64 + slot * 0x1000, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+                crate::descriptor::create_srv(std::ptr::null(), texture, &srv, handle);
+                texture as usize
+            });
+            made.join().unwrap()
+        });
+        cleanup.keys.push(key);
+        submission.drain_deferred(Some(&mut prepared));
+        let host = &submission.as_ref().expect("the host's state").0.host;
+        assert_eq!((host.knows(key), host.mirrored_record(handle).is_some()), (on, on));
+        drop(submission);
+        recycle_prepared(prepared);
+        with_title(|t| assert_eq!(t.has_pending_texture(key), !on));
+        assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(key as This, 0x10)(key as This), 0);
+    }
+    drop(cleanup);
+    drop(region);
+}
+
 #[cfg(test)]
 #[test]
 fn concurrent_deferred_drains_preserve_strict_fifo_across_offlock_prepare_and_heap_release() {
@@ -4570,7 +4653,9 @@ fn apply_realize(
         // A view of a texture object that no list has used yet.
         crate::descriptor::CreatedRealize::Object(r) => {
             let _realize = Timer::new(Metric::Realize);
-            t.realize(r);
+            if !t.realize(r) {
+                count_view_ahead(t, r);
+            }
         }
         crate::descriptor::CreatedRealize::Nothing => {}
     }

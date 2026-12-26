@@ -221,6 +221,12 @@ metrics! {
     ResourceRegistryMismatch => ("resource_registry_mismatch", Count),
     DrainDeferredFastOps => ("drain_deferred_fast_ops", Count),
     DrainDeferredFastSkipped => ("drain_deferred_fast_skipped", Count),
+    // Views applied while the creation of their texture still waited in its queue: they do not make it.
+    ViewsAhead => ("views_ahead", Count),
+    // `BAREMETAL_CREATIONS_FIRST`: textures taken in just before the views queued with them, and waiting ones made
+    // because an entry named them.
+    CreationsFirst => ("creations_first", Count),
+    PendingNamed => ("pending_named", Count),
     ArgPlanStages => ("arg_plan_stages", Count),
     ArgPlanMismatch => ("arg_plan_mismatch", Count),
     TwinFastHits => ("twin_fast_hits", Count),
@@ -1194,6 +1200,7 @@ impl Metric {
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
                     | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
                     | Self::PipeShared | Self::FormsLate | Self::FirstDrive | Self::FilmsFirst
+                    | Self::ViewsAhead | Self::CreationsFirst | Self::PendingNamed
                     | Self::CompileAgainAsked | Self::CompileAgainMade | Self::CompileRefusedOpen
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch

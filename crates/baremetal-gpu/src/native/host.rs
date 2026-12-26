@@ -581,7 +581,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     picked: RefCell<Option<(CacheSet<usize>, bool)>>,
     /// Placed textures that entries name since the last [`Self::take_finer`] and that have no host
-    /// texture or lack a level: with the finest level named (`textures/shown.rs`).
+    /// texture or lack a level: with the finest level named (`textures/shown.rs`). With
+    /// `BAREMETAL_CREATIONS_FIRST` texture objects without a host texture too.
     finer: RefCell<Vec<(usize, u32)>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
@@ -5104,7 +5105,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         return Ok(true);
                     }
-                    self.ask_finer(resource, mips.map_or(0, |(first, _)| first));
+                    let first = mips.map_or(0, |(first, _)| first);
+                    self.ask_finer(resource, first);
+                    // The view of a texture object makes it. One that waits still is made at the next sync
+                    // (`Title::grow_shown`).
+                    use super::textures::{is_placed_key, switch};
+                    if !is_placed_key(resource) && switch::on(switch::CREATIONS_FIRST) {
+                        self.finer.borrow_mut().push((resource, first));
+                    }
                     return Ok(false);
                 };
                 stamp.memory_independent = true;

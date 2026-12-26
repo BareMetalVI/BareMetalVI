@@ -156,7 +156,10 @@ pub(super) mod switch {
     /// `BAREMETAL_BLANK_FILMS_FIRST=1`: each round of blank probes begins with the newest blank movie
     /// planes (`Title::probe_jobs_for_frame`).
     pub const BLANK_FILMS_FIRST: u32 = 131072;
-    const NAMES: [(&str, u32); 17] = [
+    /// `BAREMETAL_CREATIONS_FIRST=1`: no texture object stays unmade because its view was applied before
+    /// its creation (`glue::drain_deferred_in`, `Title::grow_shown`).
+    pub const CREATIONS_FIRST: u32 = 524288;
+    const NAMES: [(&str, u32); 18] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
@@ -174,6 +177,7 @@ pub(super) mod switch {
         ("BAREMETAL_LOADED_ENTRIES", LOADED_ENTRIES),
         ("BAREMETAL_UNSEEN_WAITS", UNSEEN_WAITS),
         ("BAREMETAL_BLANK_FILMS_FIRST", BLANK_FILMS_FIRST),
+        ("BAREMETAL_CREATIONS_FIRST", CREATIONS_FIRST),
     ];
 
     #[cfg(test)]
