@@ -100,11 +100,13 @@ pub(super) enum Switch {
     PlacedIndex,
     CoverChanges,
     ResidencyDeadList,
+    ExactOrder,
+    ExactFences,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 86] = [
+    const ALL: [(Self, switches::Switch); 88] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -191,6 +193,8 @@ impl Switch {
         (Self::PlacedIndex, switches::PLACED_INDEX),
         (Self::CoverChanges, switches::COVER_CHANGES),
         (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
+        (Self::ExactOrder, switches::EXACT_ORDER),
+        (Self::ExactFences, switches::EXACT_FENCES),
     ];
 
     /// The switch whose full name is `name`.

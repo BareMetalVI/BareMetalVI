@@ -82,6 +82,7 @@ pub(crate) fn settled() -> bool {
 mod tests {
     use super::super::{hold_encode_thread, set_encode_thread};
     use super::*;
+    use super::super::encode_draws::tests::Switched;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -98,6 +99,8 @@ mod tests {
     /// its memory is told so. Off, the submission frees it.
     #[test]
     fn the_encode_thread_frees_what_finished_command_buffers_held() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_residency_sets(true);
         let q = m.create_queue().unwrap();

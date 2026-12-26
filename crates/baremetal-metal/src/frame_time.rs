@@ -48,6 +48,7 @@ fn level() -> Level {
     *LEVEL.get_or_init(|| {
         let trace = &baremetal_core::switches::TRACE_FRAME_TIME;
         let on = trace.on()
+            || vertex_wait()
             || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
         if !on {
             return Level::Off;
@@ -676,6 +677,35 @@ metrics! {
     // that check indirect records ahead of a render pass (#526).
     ClearsFolded => ("clears_folded", Count),
     GateEncoders => ("gate_encoders", Count),
+    // `BAREMETAL_EXACT_ORDER`: ordering the compute passes, and the waits it left out of them.
+    ExactOrder => ("exact_order", Ms),
+    ExactOrderLeft => ("exact_order_left", Count),
+    // `verify`: title barriers not kept, uses the title says there were and the host did not see, and
+    // descriptors that show another address than the one noted for them.
+    ExactOrderMissing => ("exact_order_missing", Count),
+    ExactOrderUnseen => ("exact_order_unseen", Count),
+    ExactOrderStale => ("exact_order_stale", Count),
+    // `BAREMETAL_EXACT_FENCES`: ordering the passes, those that no longer wait for the one before
+    // them, and as above for `verify`.
+    ExactFences => ("exact_fences", Ms),
+    ExactFencesLeft => ("exact_fences_left", Count),
+    ExactFencesMissing => ("exact_fences_missing", Count),
+    ExactFencesUnseen => ("exact_fences_unseen", Count),
+    VertexWaitNeeded => ("vertex_wait_needed", Count),
+    VertexWaitFree => ("vertex_wait_free", Count),
+    VertexWaitUnknown => ("vertex_wait_unknown", Count),
+    VertexWaitFreeDraws => ("vertex_wait_free_draws", Count),
+    VertexWaitFreeCompute => ("vertex_wait_free_compute", Count),
+    VertexWaitFreeRender => ("vertex_wait_free_render", Count),
+    VertexWaitFreeCopy => ("vertex_wait_free_copy", Count),
+    VertexWaitBindlessTextures => ("vertex_wait_bindless_textures", Count),
+    VertexWaitBindlessBuffers => ("vertex_wait_bindless_buffers", Count),
+    VertexWaitPairs => ("vertex_wait_pairs", Count),
+    VertexWaitRootPair => ("vertex_wait_root_pair", Count),
+    VertexWaitTable => ("vertex_wait_table", Count),
+    VertexWaitFixed => ("vertex_wait_fixed", Count),
+    VertexWaitViewAddresses => ("vertex_wait_view_addresses", Count),
+    VertexWaitSamplerWords => ("vertex_wait_sampler_words", Count),
     Dispatches => ("dispatches", Count),
     // `BAREMETAL_HIT_SKIP`: hit-shading dispatches left out; `verify`: records checked on the GPU,
     // and those that asked for groups.
@@ -1356,6 +1386,23 @@ impl Metric {
                     | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
                     | Self::FreshPagesMb
+                    | Self::ExactOrder | Self::ExactOrderLeft | Self::ExactOrderMissing | Self::ExactOrderUnseen
+                    | Self::ExactOrderStale
+                    | Self::ExactFences | Self::ExactFencesLeft | Self::ExactFencesMissing | Self::ExactFencesUnseen
+                    | Self::VertexWaitNeeded
+                    | Self::VertexWaitFree
+                    | Self::VertexWaitUnknown
+                    | Self::VertexWaitFreeDraws
+                    | Self::VertexWaitFreeCompute
+                    | Self::VertexWaitFreeRender
+                    | Self::VertexWaitFreeCopy
+                    | Self::VertexWaitBindlessTextures
+                    | Self::VertexWaitBindlessBuffers
+                    | Self::VertexWaitPairs
+                    | Self::VertexWaitRootPair
+                    | Self::VertexWaitTable
+                    | Self::VertexWaitFixed
+                    | Self::VertexWaitViewAddresses | Self::VertexWaitSamplerWords
             )
     }
 
@@ -1441,9 +1488,16 @@ struct Snapshot {
     gpu_span: u64,
 }
 
+pub fn vertex_wait() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::TRACE_VERTEX_WAIT)
+}
+
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
+            if name.starts_with("vertex_wait_") && !vertex_wait() {
+                continue;
+            }
             if streaming_field(*metric) && !streaming() {
                 continue;
             }

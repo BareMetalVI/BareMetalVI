@@ -383,6 +383,8 @@ pub(super) mod tests {
     /// have made, and lets go of them before the GPU is done.
     #[test]
     fn draws_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
@@ -435,6 +437,8 @@ pub(super) mod tests {
     /// gates of its indirect draws may be on their way to the encode thread by then.
     #[test]
     fn a_pass_the_loop_refuses_stays_with_the_submitting_thread() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);

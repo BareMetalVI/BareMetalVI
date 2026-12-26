@@ -24,6 +24,7 @@ pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 pub(crate) mod compute_hazards;
 pub(crate) mod own_barriers;
+pub(crate) mod exact_fences;
 pub use own_barriers::{log_barrier_pairs, set_barrier_after};
 pub(crate) mod ends;
 pub(crate) mod frame_pace;
@@ -219,6 +220,7 @@ pub(crate) struct Order<'a> {
     pool_cursor: Cell<usize>,
     prev_wave: RefCell<Vec<MtlFence>>,
     curr_wave: RefCell<Vec<MtlFence>>,
+    exact: Option<exact_fences::Exact>,
 }
 
 impl<'a> Order<'a> {
@@ -230,6 +232,7 @@ impl<'a> Order<'a> {
             pool_cursor: Cell::new(0),
             prev_wave: RefCell::new(Vec::new()),
             curr_wave: RefCell::new(Vec::new()),
+            exact: None,
         }
     }
 
@@ -314,6 +317,7 @@ impl<'a> Order<'a> {
         }
         self.prev_wave.borrow_mut().clear();
         self.curr_wave.borrow_mut().clear();
+        self.forget_ends();
         self.pool_cursor.set(0);
     }
 
@@ -3406,6 +3410,10 @@ impl GraphicsBackend for Metal {
         self.top_level_header(title)
     }
 
+    fn order_passes(&self, waits: Vec<Vec<usize>>) {
+        self.exact.set(Some(waits));
+    }
+
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // SAFETY: without a reader nothing is read after the call.
         unsafe { self.submit_passes_kept(queue, work, None) }
@@ -3421,6 +3429,7 @@ impl GraphicsBackend for Metal {
         let _pool = SubmitPool::push();
         self.submitting_structures(queue);
         let mut guest = self.guest.pending.take();
+        let exact = self.exact.take().filter(|waits| waits.len() == work.passes.len());
         let done = self.done_for_encode_thread();
         self.log_gate_stats();
         if self.trace_fails {
@@ -3485,7 +3494,7 @@ impl GraphicsBackend for Metal {
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| Order::on_queue(&self.dev, fence_on_barrier, &queue.4));
+        let order = ordered.then(|| Order::on_queue(&self.dev, fence_on_barrier || exact.is_some(), &queue.4).exact(exact));
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {
@@ -3553,6 +3562,7 @@ impl GraphicsBackend for Metal {
         let mut wave_has_render = false;
         for (n, pass) in work.passes.iter().enumerate() {
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            if let Some(o) = order { o.start_pass(n) }
             if matches!(pass, Pass::Upscale(_) | Pass::Ambient(_))
                 && let Some(s) = self.samples.borrow_mut().as_mut()
             {
@@ -3592,6 +3602,7 @@ impl GraphicsBackend for Metal {
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
             };
+            if let Some(o) = order { o.end_pass(n == 0 && fuse_guest) }
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
@@ -3619,7 +3630,7 @@ impl GraphicsBackend for Metal {
                 // This piece's refused fills first, then its piece event (#80, GPU order); fills
                 // Metal will not re-encode hold it for the piece's completion (#478).
                 let held = !refused_fills.is_empty()
-                    && self.encode_blit(&cb, &refused_fills, order).is_err();
+                    && self.encode_refused_fills(&cb, &refused_fills, order).is_err();
                 let owed = if held {
                     let owed = Owed::of(Vec::new(), &work.passes[first..=n], 0);
                     owed.attach_refund(
@@ -3697,7 +3708,7 @@ impl GraphicsBackend for Metal {
         // refuses the re-encode, fills and events are held for the completion handler (`Owed`'s
         // refund), none signalled on the GPU.
         let held =
-            !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
+            !refused_fills.is_empty() && self.encode_refused_fills(&cb, &refused_fills, order).is_err();
         if ordered && !held {
             fast_order::signal(&cb, &queue.2, queue.3.get());
         }

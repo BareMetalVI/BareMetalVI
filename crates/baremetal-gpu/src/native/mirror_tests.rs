@@ -5,6 +5,10 @@ use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 use baremetal_backend::guest_descriptor::GuestEntry;
 
+#[cfg(target_os = "macos")]
+#[path = "exact_order_tests.rs"]
+mod exact_order_tests;
+
 #[derive(Default)]
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
@@ -63,6 +67,8 @@ pub(in crate::native) struct Recording {
     /// Captured full pass sequences when `capture_passes` is enabled (for arena parity tests).
     capture_passes: Cell<bool>,
     captured_passes: RefCell<Vec<CapturedPass>>,
+    /// What the passes of the next submission wait for, where the host says it.
+    waits: RefCell<Option<Vec<Vec<usize>>>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedPass {
@@ -406,6 +412,13 @@ impl ResourceBackend for Recording {
         self.textures.set(self.textures.get() + 1);
         Ok(self.textures.get())
     }
+    fn texture_id(&self, t: &usize) -> Option<usize> {
+        let view = t.checked_sub(1usize << 63);
+        Some(view.map_or(*t, |view| self.views.borrow()[view - 1].0))
+    }
+    fn entry_texture_id(&self, h: &Heap, i: usize) -> Option<usize> {
+        h.borrow().get(&i).filter(|entry| entry.1 == u32::MAX).map(|entry| entry.0)
+    }
     fn create_texture_view(&self, t: &usize, view: &ViewDesc) -> Result<usize, String> {
         let mut views = self.views.borrow_mut();
         let key = (*t, *view);
@@ -439,6 +452,9 @@ impl GraphicsBackend for Recording {
     type RenderPipeline = ();
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
         unreachable!()
+    }
+    fn order_passes(&self, waits: Vec<Vec<usize>>) {
+        self.waits.replace(Some(waits));
     }
     fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         if self.refuse_submits.get() {

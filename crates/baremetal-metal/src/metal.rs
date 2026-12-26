@@ -89,6 +89,8 @@ pub struct Metal {
     pub(crate) msc: Result<std::sync::Arc<Msc>, String>,
     /// Heap residency by `MTLResidencySet` (macOS 15+); off = `useResource` per encoder.
     pub(crate) residency_sets: bool,
+    /// What each pass of the next submission waits for (`gfx/exact_fences.rs`).
+    pub(crate) exact: std::cell::Cell<Option<crate::gfx::exact_fences::Waits>>,
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
@@ -824,7 +826,7 @@ impl Metal {
         let _ = gates.set(pre_gates);
         let ambient = crate::gfx::ambient::Ambient::precompile(&dev);
         crate::detile::precompile(&dev);
-        let gate_ring_opts = if trace_fails {
+        let gate_ring_opts = crate::gfx::exact_fences::tracking(pool_sets) | if trace_fails {
             MTLResourceOptions::StorageModeShared
         } else {
             MTLResourceOptions::StorageModePrivate
@@ -833,6 +835,7 @@ impl Metal {
             dev,
             msc,
             residency_sets,
+            exact: Default::default(),
             pool_sets,
             top_refits: crate::gfx::structures::top_refits(),
             pool_set: Default::default(),
@@ -1518,7 +1521,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    MTLResourceOptions::StorageModeShared | crate::gfx::exact_fences::tracking(self.pool_sets),
                     None,
                 )
         }

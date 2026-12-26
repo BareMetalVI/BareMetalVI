@@ -394,6 +394,8 @@ mod tests {
     /// would have made, and lets go of them before the GPU is done.
     #[test]
     fn dispatches_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         /// More records behind one barrier than a table that goes inline has.
         const MANY: usize = 150;
         // With `verify` in the environment the loop would stay with the submitting thread.
@@ -456,6 +458,8 @@ mod tests {
     /// The same of the gates of a render pass, whose draws stay here.
     #[test]
     fn gates_of_draws_are_made_by_the_encode_thread() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);

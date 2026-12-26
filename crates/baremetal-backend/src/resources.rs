@@ -1204,6 +1204,9 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// Which passes before it each pass of the next submission waits for; without this, and in a
+    /// backend that takes no notice, each waits until the one before it has ended.
+    fn order_passes(&self, _waits: Vec<Vec<usize>>) {}
     /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws,
     /// dispatches and targets on another thread, as long as it holds a clone of `reader`; without one
     /// it may not.

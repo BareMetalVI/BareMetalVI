@@ -414,6 +414,11 @@ impl GuestHeap {
         self.active.contains(index) && !self.promoted_bits.contains(index)
     }
 
+    /// The title addresses slot `index` names (start, length), if it does ([`Self::claims`]).
+    pub(super) fn claimed_range(&self, index: usize) -> Option<(u64, u64)> {
+        self.claims(index).then(|| view_range(&self.last[&index].0))
+    }
+
     /// Whether entry `index` was claimed or promoted with these bytes in its slot.
     pub(super) fn holds(&self, index: usize, slot: &Slot) -> bool {
         if self.promoted(index) { self.promoted_slots.get(&index) == Some(slot) } else { self.last.get(&index).is_some_and(|(last, _)| last == slot) }

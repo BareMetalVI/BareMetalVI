@@ -32,6 +32,8 @@ mod f16_round_tests;
 mod f16_fma_tests;
 #[path = "half_load_tests.rs"]
 mod half_load_tests;
+#[path = "exact_order_metal_tests.rs"]
+mod exact_order_metal_tests;
 #[path = "fold_clears_tests.rs"]
 mod fold_clears_tests;
 #[path = "heap_tests.rs"]
