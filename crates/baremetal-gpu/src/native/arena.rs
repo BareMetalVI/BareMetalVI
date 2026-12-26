@@ -239,7 +239,7 @@ impl PassSlabs {
 /// Owned flat bump slabs for `NativeHost::prep` and `NativeHost::execute`.
 pub(super) struct PrepArena<B: GraphicsBackend> {
     pub(super) prep_bufs: Vec<Rc<B::Buffer>>,
-    pub(super) prep_vertex: Vec<(usize, Rc<B::Buffer>, *const u8)>,
+    pub(super) prep_vertex: Vec<(usize, Rc<B::Buffer>, *const u8, Option<u32>)>,
     pub(super) prep_blit: Vec<(Rc<B::Buffer>, *const u8)>,
     pub(super) preps: Vec<Prep<B>>,
     /// The argument blocks of `preps`, one behind the other.

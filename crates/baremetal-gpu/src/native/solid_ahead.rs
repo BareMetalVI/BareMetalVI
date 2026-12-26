@@ -58,14 +58,27 @@ fn file() -> Option<PathBuf> {
 /// are the same to Metal ([`compiled`]). A failed write is not fatal: the next run notes what is
 /// missing.
 pub(crate) fn note(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) {
-    static KNOWN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    if first_stage(state).is_none() {
-        return;
+    if first_stage(state).is_some() && let Some(line) = line(stream, shaders, state) {
+        add(line);
     }
+}
+
+/// [`note`] for a pipeline read from the player's own copy (`first_drive`), whose first program (a `mesh` program or a vertex
+/// program) and pixel program have these short hashes. Returns whether it is of the two kinds.
+///
+/// # Safety
+/// `stream` is a creation stream whose pointers to input elements are valid. Those to programs are not read.
+pub unsafe fn note_copy(stream: &[u8], mesh: bool, first: &str, pixel: &str) -> bool {
+    let state = pipeline::state_of(stream);
+    let line = (first_stage(&state) == Some(if mesh { "mesh" } else { "vertex" }))
+        .then(|| line_of(stream, first, Some(pixel), &state))
+        .flatten();
+    line.map(add).is_some()
+}
+
+fn add(line: String) {
+    static KNOWN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let Some(file) = file() else { return };
-    let Some(line) = line(stream, shaders, state) else {
-        return;
-    };
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_with(|| {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -80,8 +93,7 @@ pub(crate) fn note(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) {
     }
 }
 
-/// `<first> <pixel or none> <state in hex>`. `None` for a pipeline of other stages or with state
-/// behind a pointer (a vertex program's inputs): its first draw makes it.
+/// [`line_of`] a pipeline of these `shaders`; `None` for other stages.
 fn line(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) -> Option<String> {
     let stage = |name| {
         shaders
@@ -90,8 +102,17 @@ fn line(stream: &[u8], shaders: &[Arc<Shader>], state: &Graphics) -> Option<Stri
             .map(|s| s.hash.as_str())
     };
     let (first, pixel) = (stage(first_stage(state)?)?, stage("pixel"));
+    if shaders.len() != 1 + usize::from(pixel.is_some()) {
+        return None;
+    }
+    line_of(stream, first, pixel, state)
+}
+
+/// `<first> <pixel or none> <state in hex>`. `None` with state behind a pointer (a vertex program's
+/// inputs): its first draw makes it.
+fn line_of(stream: &[u8], first: &str, pixel: Option<&str>, state: &Graphics) -> Option<String> {
     let plain = pipeline::plain_state(stream);
-    if shaders.len() != 1 + usize::from(pixel.is_some()) || pipeline::state_of(&plain) != *state {
+    if pipeline::state_of(&plain) != *state {
         return None;
     }
     let hex: String = plain.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -149,7 +170,7 @@ pub fn prepare(list: Vec<Solid>, limit: Duration, done: &AtomicUsize) -> Prepare
         let linked = programs.flatten().and_then(|(_, linked)| linked);
         (solid, linked)
     });
-    glue::in_rounds(items, done, round)
+    glue::in_rounds(items, done, Duration::from_millis(50), round)
 }
 
 type Open = (Solid, Option<Linked>);
@@ -287,6 +308,9 @@ mod tests {
             let first = stream(stage, &mesh, &pixel, targets, topology, 0);
             let (shaders, state) = created(&first);
             let kept = line(&first, &shaders, &state).expect(name);
+            let hashes = [&shaders[0].hash, &shaders[1].hash];
+            let copied = line_of(&first, hashes[0], Some(hashes[1]), &pipeline::state_of(&first));
+            assert_eq!(copied.as_ref(), Some(&kept), "the player's copy gives the same line");
             let read = parse(&kept).expect("a whole line");
             assert_eq!((read.stage, &read.first), (name, &shaders[0].hash));
             assert_eq!(read.pixel.as_deref(), Some(shaders[1].hash.as_str()));

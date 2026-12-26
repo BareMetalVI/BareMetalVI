@@ -3,7 +3,8 @@
 //! copies whose last upload was blank, and the descriptor view table. The switch page says what
 //! each line means. Called from `Title::trace_memory`.
 
-use super::super::host::{DescriptorBackend, NativeHost};
+use super::super::host::DescriptorBackend;
+use super::super::memory::PoolInfo;
 use super::super::title::Title;
 use crate::descriptor::View;
 use baremetal_backend::resources::PresentBackend;
@@ -15,7 +16,8 @@ fn mib(b: u64) -> u64 {
 }
 
 pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
-    tracing::info!("memory by kind: pools: {}", pools(&title.host));
+    let mappings = title.host.memory().mappings().1;
+    baremetal_metal::memory_trace::later(move || tracing::info!("memory by kind: pools: {}", pools(&mappings)));
     let (spans, bytes) = super::super::host::span_pruning::retired_totals();
     tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
     tracing::info!("memory by kind: blank textures: {}", blank(title));
@@ -24,15 +26,19 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
         crate::descriptor::with_views(census)
     );
     growth(title);
+    super::copy_census::report(title);
     let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
     let back = crate::pipeline::read_backs();
+    let mapped = baremetal_metal::mem::FILES_MAPPED.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
-        "memory by kind: shader containers held: graphics {gc} ({} MiB), compute {cc} ({} MiB); read back from disk {}, title memory {}, failed {}",
+        "memory by kind: shader containers held: graphics {gc} ({} MiB), compute {cc} ({} MiB); read back from disk {}, title memory {}, failed {}; translated programs in their mapped cache files {} ({} MiB)",
         mib(gb as u64),
         mib(cb as u64),
         back[0],
         back[1],
         back[2],
+        mapped[0],
+        mib(mapped[1] as u64),
     );
 }
 
@@ -57,26 +63,27 @@ fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
 
 /// The title's pools: their bytes, the bytes the title shows the host now (each once), and their
 /// pages in memory now.
-fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
-    let tables = host.memory().mappings().1;
+fn pools(mappings: &[(usize, usize, PoolInfo, usize)]) -> String {
     let mut shown: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     let mut bases: HashMap<usize, (usize, usize)> = HashMap::new();
-    for (_, len, p, offset) in &tables {
+    for (_, len, p, offset) in mappings {
         shown.entry(p.id).or_default().push((*offset, offset + len));
-        bases.insert(p.id, (p.base, p.len));
+        // A range with a pool of its own shows pages of these pools once more.
+        if !crate::native::memory::own_range::is_own(p.id) {
+            bases.insert(p.id, (p.base, p.len));
+        }
     }
     let pool_bytes: u64 = bases.values().map(|&(_, len)| len as u64).sum();
     let shown_bytes: u64 = shown.into_values().map(|r| union_bytes(r) as u64).sum();
-    let resident: u64 = bases
-        .values()
-        .map(|&(base, len)| resident_bytes(base, len))
-        .sum();
+    let held = bases.values().map(|&(base, len)| held_bytes(base, len));
+    let (resident, swapped) = held.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     format!(
-        "{} mapped ({} MiB), {} MiB shown by the title, {} MiB in memory",
+        "{} mapped ({} MiB), {} MiB shown by the title, {} MiB in memory, {} MiB compressed or swapped",
         bases.len(),
         mib(pool_bytes),
         mib(shown_bytes),
         mib(resident),
+        mib(swapped),
     )
 }
 
@@ -101,12 +108,14 @@ fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
 /// The view table's entries by kind, the free ones, and of the views of memory (`Placed`, kept
 /// for the run) how many distinct addresses and descriptions without the address they hold, and
 /// per word of the resource and view descriptions how many distinct values (what makes them
-/// distinct).
+/// distinct). The table is locked meanwhile and may have a million entries, so it looks at about
+/// 8,000 of them, evenly spread; the kinds are scaled up, the distinct ones are of those looked at.
 fn census(list: &[(View, u32)], free: usize) -> String {
+    let step = list.len().div_ceil(8192).max(1);
     let mut kinds = [0usize; 6];
     let (mut addresses, mut shapes) = (HashSet::new(), HashSet::new());
     let mut words: Vec<HashSet<u32>> = vec![HashSet::new(); 30];
-    for (view, _) in list {
+    for (view, _) in list.iter().step_by(step) {
         let k = match view {
             View::DirectBuffer(..) => continue,
             View::Constant(..) => 0,
@@ -125,7 +134,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
                 5
             }
         };
-        kinds[k] += 1;
+        kinds[k] += step;
     }
     let spread: Vec<String> = words
         .iter()
@@ -141,7 +150,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
         })
         .collect();
     format!(
-        "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; placed: {} addresses, {} without the address; distinct values per word: {}",
+        "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; of one in {step}: placed: {} addresses, {} without the address; distinct values per word: {}",
         list.len(),
         kinds[0],
         kinds[1],
@@ -169,23 +178,25 @@ fn union_bytes(mut ranges: Vec<(usize, usize)>) -> usize {
     total
 }
 
-/// Bytes of `[base, base + len)` in memory now (`mincore`, 4 KiB pages as a Rosetta process sees
-/// them); 0 where it cannot tell.
-fn resident_bytes(base: usize, len: usize) -> u64 {
+/// Bytes of `[base, base + len)` in memory now, and those the compressor or swap holds (`mincore`, one answer a page
+/// of this process: 4 KiB under Rosetta, 16 natively); 0 where it cannot tell.
+fn held_bytes(base: usize, len: usize) -> (u64, u64) {
     unsafe extern "C" {
         fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut std::ffi::c_char) -> i32;
     }
-    const PAGE: usize = 4096;
     if base == 0 || len == 0 {
-        return 0;
+        return (0, 0);
     }
-    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(PAGE)];
+    let page = baremetal_platform::mem::page_size();
+    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(page)];
     // SAFETY: the pool's own mapping, which stays while the host holds the pool; vec has one byte
     // per page.
     if unsafe { mincore(base as *const _, len, vec.as_mut_ptr()) } != 0 {
-        return 0;
+        return (0, 0);
     }
-    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * PAGE as u64
+    // `MINCORE_INCORE` and `MINCORE_PAGED_OUT`.
+    let count = |state| vec.iter().filter(|&&v| v & 0x21 == state).count() as u64 * page as u64;
+    (count(1) + count(0x21), count(0x20))
 }
 
 #[cfg(test)]

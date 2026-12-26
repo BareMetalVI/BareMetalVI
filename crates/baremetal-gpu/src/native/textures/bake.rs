@@ -1,6 +1,6 @@
 //! Textures a draw takes from the resource heap at indices in its constants or material buffers
 //! (`BAREMETAL_BAKE_SOURCES`, on unless `0`; `docs/outfit-notes.md`, `docs/native-host-2.md`,
-//! #230). Both the decoration bakes (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`) and world
+//! #230). Both the decoration bakes and world
 //! G-buffer / ped material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, character skin/cloth)
 //! load texture views from the shader-visible resource heap at 32-bit indices stored in root
 //! constants, root constant buffers, bound-table constant buffers (`t1.*`, `t2.*`), or small
@@ -22,9 +22,9 @@
 //! the texture budget gives them up meanwhile.
 //!
 //! Compute dispatches whose shader indexes the heap are scanned the same way from their compute
-//! root parameters (#696): with `BAREMETAL_COLD_HEAP_EVICT` the budget clears entries that only a
-//! dispatch may read. Their indices are made after the draws', so [`BAKE_DISPATCH`] counts the
-//! entries no draw named.
+//! root parameters (#696): with `cold_heap_evict` (tests only, #1070) the budget clears entries
+//! that only a dispatch may read. Their indices are made after the draws', so [`BAKE_DISPATCH`]
+//! counts the entries no draw named.
 
 use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
@@ -33,7 +33,7 @@ use crate::native::list::{
 };
 use crate::native::memory::{PoolTable, PoolTlb};
 use crate::native::title::Title;
-use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
+use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend, ResourceBackend};
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use baremetal_metal::frame_time::{self as ft, Metric};
 use std::rc::Rc;
@@ -1395,6 +1395,32 @@ fn view_buf_cache_is_static(view: &View) -> bool {
     }
 }
 
+/// What a scan makes of `view`, which a record names.
+fn decode_view<B: PresentBackend + DescriptorBackend>(view: &View, resources: &Resources<B>) -> CachedViewBuf {
+    match view {
+        View::Constant(at, size) if *at != 0 && *size != 0 => CachedViewBuf::Constant(*at, *size),
+        _ => match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, resources) {
+            Some((addr, size)) => {
+                CachedViewBuf::Buffer { addr, size, srv: matches!(view, View::Shader(..) | View::Placed(false, ..)) }
+            }
+            None => CachedViewBuf::Neither,
+        },
+    }
+}
+
+/// [`NativeHost::resources_borrow`].
+type Resources<B> = HashMap<usize, crate::native::descriptors::Res<Rc<<B as ResourceBackend>::Texture>>>;
+
+/// Empties `kept`, the views of registered buffers that a scan decoded for the scans after it, once the epoch they were
+/// decoded `at` has gone by ([`crate::resource::object_epoch`]).
+fn drop_old_views(kept: &mut HashMap<u64, CachedViewBuf>, at: &mut u64) {
+    let now = crate::resource::object_epoch();
+    if *at != now || kept.len() > 32_768 {
+        kept.clear();
+        *at = now;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CachedRawView {
     resolved: Option<(u64, u32)>,
@@ -2131,11 +2157,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.records.clear();
         self.vvie_records.clear();
         self.raw_view_cache.clear();
-        let epoch = crate::resource::object_epoch();
-        if self.record_buf_cache_epoch != epoch || self.record_buf_cache.len() > 32_768 {
-            self.record_buf_cache.clear();
-            self.record_buf_cache_epoch = epoch;
-        }
+        drop_old_views(&mut self.record_buf_cache, &mut self.record_buf_cache_epoch);
         if self.static_record_buf_cache.len() > 65_536 {
             self.static_record_buf_cache.clear();
         }
@@ -2164,17 +2186,19 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.fast = fast;
         self.prepare_tex_idx = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         self.has_trace_spec = heap_draw_trace_spec().is_some();
-        let epoch = crate::resource::object_epoch();
-        if self.record_buf_cache_epoch != epoch || self.record_buf_cache.len() > 32_768 {
-            self.record_buf_cache.clear();
-            self.record_buf_cache_epoch = epoch;
-        }
+        drop_old_views(&mut self.record_buf_cache, &mut self.record_buf_cache_epoch);
         if self.static_record_buf_cache.len() > 65_536 {
             self.static_record_buf_cache.clear();
         }
         if self.guest_buf_cache.len() > 32_768 {
             self.guest_buf_cache.clear();
         }
+    }
+
+    /// Drops the views of buffers kept from earlier submissions ([`GuestBufCache`]): they are known again by the first
+    /// half of their slot alone, also where the title has written over the second since.
+    pub(crate) fn forget_guest_bufs(&mut self) {
+        self.guest_buf_cache.clear();
     }
 
     fn flush_counts(&mut self) {
@@ -3469,13 +3493,12 @@ impl<B: GraphicsBackend> BindlessHints<B> {
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn take_bake_scan_scratch(&mut self, fast: bool) -> HeapDrawScan<B> {
-        let memory = self.host.memory();
         match self.bake_scan_scratch.take() {
             Some(mut s) => {
-                s.prepare_reused(memory, fast);
+                s.prepare_reused(self.host.memory(), fast);
                 s
             }
-            None => HeapDrawScan::new_fast(memory, fast),
+            None => HeapDrawScan::new_fast(self.host.memory(), fast),
         }
     }
 
@@ -4258,9 +4281,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
                 self.make_for_heap_read(key, placed);
-                let now = self.host.mirror_index(heap, index) && self.host.shows_at(heap, index) == Some(key);
+                let held = self.hold_entry(key, heap.start + index as u64 * crate::native::host::NativeHost::<B>::step_bytes(heap.kind));
+                ft::count(Metric::EntriesHeldNamed, u64::from(held));
+                let now = !held && self.host.mirror_index(heap, index) && self.host.shows_at(heap, index) == Some(key);
                 found.made += usize::from(now);
-                found.still_null += usize::from(!now);
+                found.still_null += usize::from(!now && !held);
                 let n = bake[2].fetch_add(1, Relaxed);
                 if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
                     tracing::warn!(
@@ -4429,6 +4454,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let rv_epoch_now = self.host.resources_epoch();
         let has_covered = !self.covered.is_empty();
         let cold_heap_evict = self.cold_heap_evict;
+        let by_index = super::at_use::by_index();
         let mut slow = std::mem::take(&mut self.ensure_slow_scratch);
         slow.clear();
         let mut touch_covered = std::mem::take(&mut self.budget.ensure_touch_scratch);
@@ -4514,6 +4540,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             if (has_covered && self.covered.contains_key(key)) || cold_heap_evict {
                                 touch_covered.push(*key);
                             }
+                            by_index.iter().for_each(|named| named(*key));
                             found.memo_hits += 1;
                             found.textures += 1;
                         } else {
@@ -4604,6 +4631,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
             for (index, record, key, placed) in tex_slow.drain(..) {
+                by_index.iter().for_each(|named| named(key));
                 found.textures += 1;
                 let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
                 let shown = self.host.shows_at(heap, index) == Some(key)
@@ -4614,9 +4642,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
                     self.make_for_heap_read(key, placed);
-                    let now = self.host.mirror_index(heap, index) && self.host.shows_at(heap, index) == Some(key);
+                    let held = self.hold_entry(key, heap.start + index as u64 * crate::native::host::NativeHost::<B>::step_bytes(heap.kind));
+                    ft::count(Metric::EntriesHeldNamed, u64::from(held));
+                    let now = !held && self.host.mirror_index(heap, index) && self.host.shows_at(heap, index) == Some(key);
                     found.made += usize::from(now);
-                    found.still_null += usize::from(!now);
+                    found.still_null += usize::from(!now && !held);
                     let n = bake[2].fetch_add(1, Relaxed);
                     if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
                         tracing::warn!(
@@ -4764,8 +4794,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 };
                 // Released with its pool like any placement, unless another owns the address now
                 // (then it goes as a covered copy once no heap-indexed draw names it).
+                self.seen(address, key);
                 let owner = *self.placed.entry(address).or_insert((key, pool.id));
-                self.placed_reach = self.placed_reach.max(info.size as u64);
+                self.note_placed_size(address, info.size as u64);
                 if owner.0 != key {
                     self.covered.insert(key, owner.0);
                 }

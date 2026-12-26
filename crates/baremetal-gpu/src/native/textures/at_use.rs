@@ -17,23 +17,34 @@
 //! What was not written for a while and never often, each frame's first call looks at alone. So all of them can
 //! stay listed, thousands on a road, and the picture of a car that has just come near is not lost for them.
 //!
-//! `verify` leaves the copies as they are without the switch and logs those a submission's tables name that
-//! are not what memory holds, and those whose memory changed between their submission and the next frame.
-//! `check` does both: it must log no listed texture for a program that reads it. (Both go by the range a
-//! table declares, and a program may read less of it.)
+//! With `BAREMETAL_TEXTURE_AT_USE_FAST` a look reads the same textures at the same moment, for less. Without it each one is
+//! looked up in four maps and twice in the title's mappings, and then waits for memory alone. `1`: the list itself holds
+//! what a look needs to know, and the textures are looked up and fetched from memory in pieces of 64. `2`: a few threads
+//! share the pieces as well, and the call goes on when all are read. `3`: also what does not lie in one mapping is read with
+//! its piece, in a town 8,000 looks a picture, most of them at textures whose memory the title has taken back. `verify`: `3`,
+//! and then a look as without it, which must find nothing that one with it cannot find.
+//!
+//! `verify` leaves the copies as they are without the switch and logs those a submission names, by a table or
+//! by a heap index of its constants, that are not what memory holds, and those whose memory changed between
+//! their submission and the next frame. `check` does both: it must log no listed texture for a program that
+//! reads it. (Both go by the range a table declares, and a program may read less of it.)
 
 use std::cell::RefCell;
-use std::sync::{Mutex, OnceLock};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use baremetal_backend::resources::ResourceBackend;
 use baremetal_core::fast_hash::HashMap;
 use baremetal_formats::texture::Swizzle;
-use baremetal_metal::frame_time::{Metric, count};
+use baremetal_metal::frame_time::{Metric, Timer, count};
 use baremetal_metal::metal::Metal;
+use baremetal_platform::mem::{Protect, next_region};
 
-use super::super::content_hash::Hash;
+use super::super::content_hash::{self, Hash};
 use super::super::glue::{Lists, presents};
-use super::{FastMap, Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, probe_hash, watch, watch_in};
+use super::super::memory::PoolTable;
+use super::{FastMap, Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, probe_hash, visit_plain_l1, watch, watch_in};
 
 /// Guess: what a CPU draws every frame is linear and small. (All the title's linear textures are.)
 const SMALL: usize = 64 << 10;
@@ -41,9 +52,17 @@ const SMALL: usize = 64 << 10;
 const OFTEN: u64 = 64;
 /// Guess: the frames after its last upload in which every call looks at a texture.
 const LATELY: u64 = 64;
-/// Bytes listed at most, which a frame reads once: 0.6 ms from the cache. shortcut: what a full list loses is left
-/// to the scanner again, to be raised when `texture_at_use_out` counts.
-const MOST: usize = 16 << 20;
+/// Bytes listed at most, which a frame reads once: some 6 ms for a road's 14,000 textures of 17 MiB.
+/// shortcut: what a full list loses is left to the scanner again, to be raised when `texture_at_use_out` counts.
+const MOST: usize = 64 << 20;
+/// Textures whose entries are looked up at once: the submit thread wants the same lock while it syncs.
+const PIECE: usize = 64;
+/// How many threads of our own look at a long list, and from how many textures each on one more helps.
+const THREADS: usize = 4;
+const SHARE: usize = 1000;
+/// To verify: how often both ways look by turns before a change counts as missed. What flips back and forth meanwhile
+/// passes one turn at most every fourth time.
+const TURNS: usize = 16;
 
 /// Whether the textures are compared and renewed, and whether old copies read are logged.
 fn mode() -> (bool, bool) {
@@ -54,6 +73,41 @@ fn mode() -> (bool, bool) {
         "check" => (true, true),
         _ => (false, false),
     })
+}
+
+/// The level of `BAREMETAL_TEXTURE_AT_USE_FAST`, and whether it is to be verified.
+fn fast() -> (u8, bool) {
+    use super::super::ab::Switch::{TextureAtUseFast, TextureAtUseRest, TextureAtUseShared};
+    static LAUNCH: OnceLock<(u8, bool)> = OnceLock::new();
+    match *LAUNCH.get_or_init(|| match &*baremetal_core::switches::TEXTURE_AT_USE_FAST.value() {
+        "1" => (1, false),
+        "2" => (2, false),
+        "3" => (3, false),
+        "verify" => (3, true),
+        _ => (0, false),
+    }) {
+        (level, false) => {
+            let levels = (1..).zip([TextureAtUseFast, TextureAtUseShared, TextureAtUseRest]);
+            (levels.take_while(|&(n, switch)| switch.enabled(level >= n)).count() as u8, false)
+        }
+        verify => verify,
+    }
+}
+
+/// As in [`Watch::entries`].
+type Entry = (usize, usize, bool, u64);
+
+/// A texture the looks go over.
+#[derive(Clone, Copy)]
+pub(super) struct Listed {
+    entry: Entry,
+    /// The address of the table in [`Watch::pools`].
+    pools: usize,
+    /// At all times what [`Watch::seen`] has ([`saw`]).
+    seen: Option<Hash>,
+    uploads: u64,
+    /// The frame of the last one.
+    written: u64,
 }
 
 fn small_linear<B: ResourceBackend>(t: &Tracked<B>) -> bool {
@@ -72,17 +126,37 @@ pub(super) fn uploaded<B: ResourceBackend>(key: usize, t: &Tracked<B>) {
 /// Lists `t` if its memory was written again since its first upload.
 fn list<B: ResourceBackend>(w: &mut Watch, now: u64, key: usize, t: &Tracked<B>) {
     if t.uploads >= 2 && small_linear(t) {
-        w.rewritten.insert(key, (t.info.size, t.uploads, now));
+        enter(w, key, (t.info.memory as usize, t.info.size, false, t.serial), t.uploads, now);
+    }
+}
+
+fn enter(w: &mut Watch, key: usize, entry: Entry, uploads: u64, written: u64) {
+    // The table's own, if it has one: a look marks nothing under another. A sync that is half done when a texture goes puts its
+    // entry back, and the same texture placed again later has another number.
+    let entry = w.entries.get(&key).copied().unwrap_or(entry);
+    w.rewritten.insert(key, Listed { entry, pools: table_of(&w.pools, key), seen: w.seen.get(&key).copied(), uploads, written });
+}
+
+/// The address of the table that shows `key`'s memory, 0 before it is known.
+fn table_of(pools: &FastMap<usize, Arc<PoolTable>>, key: usize) -> usize {
+    pools.get(&key).map_or(0, |pools| Arc::as_ptr(pools) as usize)
+}
+
+/// `key`'s memory was read whole and holds `hash`.
+pub(super) fn saw(w: &mut Watch, key: usize, hash: Hash) {
+    if let Some(listed) = w.rewritten.get_mut(&key) {
+        (listed.pools, listed.seen) = (table_of(&w.pools, key), Some(hash));
     }
 }
 
 /// A full list loses what was written longest ago.
-fn trim(listed: &mut FastMap<usize, (usize, u64, u64)>) {
-    let mut bytes: usize = listed.values().map(|r| r.0).sum();
+fn trim(listed: &mut FastMap<usize, Listed>) {
+    let mut bytes: usize = listed.values().map(|l| l.entry.1).sum();
+    count(Metric::TextureAtUseListed, bytes as u64 >> 10);
     if bytes <= MOST {
         return;
     }
-    let mut oldest: Vec<_> = listed.iter().map(|(&key, r)| (r.2, key, r.0)).collect();
+    let mut oldest: Vec<_> = listed.iter().map(|(&key, l)| (l.written, key, l.entry.1)).collect();
     oldest.sort_unstable();
     for (_, key, size) in oldest {
         if bytes <= MOST {
@@ -96,46 +170,224 @@ fn trim(listed: &mut FastMap<usize, (usize, u64, u64)>) {
 
 /// The title is about to submit work.
 pub(in crate::native) fn submitting() {
-    thread_local!(static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
-    let (renew, look) = mode();
-    if renew || look {
-        let [compared, bytes, renewed] = BUF.with_borrow_mut(|buf| compare(&WATCH, presents(), renew, buf));
-        count(Metric::TextureAtUse, compared);
-        count(Metric::TextureAtUseKib, bytes >> 10);
-        count(Metric::TextureRenewed, renewed);
+    if mode() == (false, false) {
+        return;
+    }
+    let now = presents();
+    let (level, verify) = fast();
+    let keys = verify.then(|| keys_due(&WATCH, now));
+    look(now, level);
+    if let Some(keys) = keys {
+        let [raced, missed] = raced_and_missed(&WATCH, &keys, || ());
+        count(Metric::TextureAtUseRaced, raced);
+        count(Metric::TextureAtUseMissed, missed);
     }
 }
 
+fn look(now: u64, level: u8) {
+    let _time = Timer::new(Metric::TextureAtUseTime);
+    let threads = if level >= 2 { THREADS } else { 1 };
+    let level = if super::super::plain_reads() { level } else { 0 };
+    let [compared, bytes, renewed, together, shared, gone] = compare(&WATCH, now, mode().0, threads, level);
+    count(Metric::TextureAtUse, compared);
+    count(Metric::TextureAtUseKib, bytes >> 10);
+    count(Metric::TextureRenewed, renewed);
+    count(Metric::TextureAtUseTogether, together);
+    count(Metric::TextureAtUseShared, shared);
+    count(Metric::TextureAtUseGone, gone);
+}
+
+/// The textures to look at in frame `now`.
+fn due(w: &Watch, now: u64) -> impl Iterator<Item = (usize, Listed)> {
+    let due = move |l: &Listed| w.looked != now || l.uploads >= OFTEN || l.written + LATELY >= now;
+    w.rewritten.iter().filter(move |(_, l)| due(l)).map(|(&key, &l)| (key, l))
+}
+
+fn keys_due(watched: &Watched, now: u64) -> Vec<usize> {
+    watch_in(watched, |w| due(w, now).map(|(key, _)| key).collect())
+}
+
+/// Gives `found` what memory holds of each of `keys`, beside its entry and what was last read of it.
+fn read(watched: &Watched, keys: &[usize], mut found: impl FnMut(usize, Entry, Option<Hash>, Hash)) {
+    thread_local!(static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
+    let listed: Vec<_> = watch_in(watched, |w| keys.iter().filter_map(|&key| {
+        Some((key, *w.entries.get(&key)?, w.pools.get(&key).cloned(), w.partial.contains(&key), w.seen.get(&key).copied()))
+    }).collect());
+    BUF.with_borrow_mut(|buf| for (key, entry, pool, partial, seen) in listed {
+        found(key, entry, seen, probe_hash(pool.as_deref(), entry.0, entry.1, None, true, partial, buf));
+    });
+}
+
+/// What one call of a look has learned of textures without memory.
+#[derive(Default)]
+struct Gone {
+    /// Whether the kernel lets nobody read a page of 64 KiB, the title's unit of mapping.
+    pages: FastMap<usize, bool>,
+    looks: u64,
+}
+
+/// What `size` bytes at `at` that do not lie in one mapping hold, as [`read`] finds it: what the mappings they touch show, or
+/// zeros where the title has no memory any more. Thousands of textures of a town have none, but they lie in few pages, and
+/// the kernel is asked once for each. `None` if there is something else that only the kernel can read.
+fn read_rest(pools: &PoolTable, (at, size): (usize, usize), gone: &mut Gone, buf: &mut Vec<u8>) -> Option<Hash> {
+    const PAGE: usize = 64 << 10;
+    static ZEROS: [u8; SMALL] = [0; SMALL];
+    let mut hasher = content_hash::Hasher::new();
+    if visit_plain_l1(pools, at, size, buf, |bytes| {
+        hasher.update(bytes);
+        ControlFlow::Continue(())
+    }) {
+        return Some(hasher.finalize());
+    }
+    let zeros = ZEROS.get(..size)?;
+    let mut pages = at / PAGE..=(at + size - 1) / PAGE;
+    if !pages.all(|page| *gone.pages.entry(page).or_insert_with(|| unreadable(page * PAGE, PAGE))) {
+        return None;
+    }
+    gone.looks += 1;
+    Some(content_hash::hash(zeros))
+}
+
+/// Whether none of the `len` bytes at `at` can be read.
+fn unreadable(at: usize, len: usize) -> bool {
+    let mut next = at;
+    while let Some(region) = next_region(next).filter(|region| region.base < at + len) {
+        if region.protect.0 & Protect::READ.0 != 0 {
+            return false;
+        }
+        next = region.base + region.len;
+    }
+    true
+}
+
+/// As [`read`], by what the list knows and all at once, if `pools` shows the memory of the whole `piece`. The keys of
+/// those that are left to [`read`]: without `gone` all that do not lie in one mapping, with it hardly any.
+fn read_together(
+    pools: Option<&PoolTable>, piece: &[(usize, Listed)], gone: Option<&mut Gone>,
+    mut found: impl FnMut(usize, Entry, Option<Hash>, Hash),
+) -> Vec<usize> {
+    thread_local!(static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
+    let mut held = [None; PIECE];
+    if let Some(pools) = pools.filter(|&pools| piece.iter().all(|(_, l)| l.pools == std::ptr::from_ref(pools) as usize)) {
+        let ranges = piece.iter().map(|(_, l)| (l.entry.0, l.entry.1));
+        BUF.with_borrow_mut(|buf| {
+            pools.read_each(ranges.clone(), buf, |i, bytes| held[i] = Some(content_hash::hash(bytes)));
+            if let Some(gone) = gone {
+                for (held, range) in held.iter_mut().zip(ranges).filter(|(held, _)| held.is_none()) {
+                    *held = read_rest(pools, range, gone, buf);
+                }
+            }
+        });
+    }
+    let mut left = Vec::new();
+    for (&(key, l), held) in piece.iter().zip(held) {
+        match held {
+            Some(hash) => found(key, l.entry, l.seen, hash),
+            None => left.push(key),
+        }
+    }
+    left
+}
+
+/// To verify: the textures `keys` that a look has just gone over, looked at once more as today. How many have changed since,
+/// and how many have changed that a look the new way would not mark: none.
+///
+/// What the title writes in between is no miss, and to look a second time the new way does not tell the two apart: a picture
+/// that is cleared and drawn again as it was is caught half drawn by the old look, and is what it was for the new one after
+/// it. So both look by turns (`between` before each new one), and missed is what the old look finds changed each time and the
+/// new one never.
+fn raced_and_missed(watched: &Watched, keys: &[usize], mut between: impl FnMut()) -> [u64; 2] {
+    let [mut raced, mut missed] = [0; 2];
+    for keys in keys.chunks(PIECE) {
+        let mut left = changed(watched, keys);
+        raced += left.len() as u64;
+        for _ in 0..TURNS {
+            if left.is_empty() {
+                break;
+            }
+            between();
+            left = changed(watched, &unmarked(watched, &left));
+        }
+        raced -= left.len() as u64;
+        missed += left.len() as u64;
+        for key in left {
+            let (at, bytes, ..) = watch_in(watched, |w| w.entries.get(&key).copied()).unwrap_or_default();
+            tracing::warn!("a look at the textures the CPU draws missed {key:#x}: {bytes} bytes at {at:#x}");
+        }
+    }
+    [raced, missed]
+}
+
+/// Those of `keys` that a look as today finds changed.
+fn changed(watched: &Watched, keys: &[usize]) -> Vec<usize> {
+    let mut changed = Vec::new();
+    read(watched, keys, |key, _, seen, hash| if seen != Some(hash) { changed.push(key) });
+    changed
+}
+
+/// Those of `keys`, a piece at most, that a look the new way would not mark.
+fn unmarked(watched: &Watched, keys: &[usize]) -> Vec<usize> {
+    let (piece, pools) = watch_in(watched, |w| {
+        let piece: Vec<_> = keys.iter().filter_map(|&key| Some((key, *w.rewritten.get(&key)?))).collect();
+        let pools = piece.first().and_then(|(key, _)| w.pools.get(key).cloned());
+        (piece, pools)
+    });
+    let mut unmarked = Vec::new();
+    read_together(pools.as_deref(), &piece, Some(&mut Gone::default()), |key, entry, seen, hash| {
+        if seen == Some(hash) || watch_in(watched, |w| w.entries.get(&key) != Some(&entry)) {
+            unmarked.push(key);
+        }
+    });
+    unmarked
+}
+
 /// Reads the listed textures, in the first call of frame `now` all of them and then those written lately or often.
-/// To `renew` them, marks those that are not what was last read of them. How many were read, their bytes, and how
-/// many were marked.
+/// To `renew` them, marks those that are not what was last read of them. How many were read, their bytes, how many were
+/// marked, how many were read together ([`fast`]'s `level`), how many by other threads: up to `threads` share a long list,
+/// and how many have no memory.
 ///
 /// Unlike the scanner it does not ask whether a submission has read one meanwhile: that may have been before
 /// the title was done writing, and what is read here is what the work about to be submitted has to see.
-fn compare(watched: &Watched, now: u64, renew: bool, buf: &mut Vec<u8>) -> [u64; 3] {
-    let listed: Vec<_> = watch_in(watched, |w| {
-        let all = std::mem::replace(&mut w.looked, now) != now;
-        if all {
+fn compare(watched: &Watched, now: u64, renew: bool, threads: usize, level: u8) -> [u64; 6] {
+    let (listed, pools) = watch_in(watched, |w| {
+        if w.looked != now {
             trim(&mut w.rewritten);
         }
-        w.rewritten.iter().filter_map(|(&key, &(_, uploads, written))| {
-            if !all && uploads < OFTEN && written + LATELY < now {
-                return None;
-            }
-            Some((key, *w.entries.get(&key)?, w.pools.get(&key).cloned(), w.partial.contains(&key), w.seen.get(&key).copied()))
-        }).collect()
+        let listed: Vec<_> = due(w, now).collect();
+        w.looked = now;
+        // There is one title memory. (Tests have more.)
+        let pools = if level > 0 { listed.iter().find_map(|(key, _)| w.pools.get(key).cloned()) } else { None };
+        (listed, pools)
     });
-    let mut done = [0; 3];
-    for (key, entry, pool, partial, seen) in listed {
-        let (at, size, ..) = entry;
-        let hash = probe_hash(pool.as_deref(), at, size, None, true, partial, buf);
-        done[0] += 1;
-        done[1] += size as u64;
-        done[2] += u64::from(renew && seen != Some(hash) && watch_in(watched, |w| {
-            w.entries.get(&key) == Some(&entry) && w.seen.insert(key, hash) != Some(hash) && w.dirty.insert(key)
-        }));
-    }
-    done
+    let (next, done) = (AtomicUsize::new(0), [const { AtomicU64::new(0) }; 6]);
+    let look = |aside: bool| {
+        let (mut mine, mut gone) = ([0; 6], Gone::default());
+        while let Some(piece) = listed.chunks(PIECE).nth(next.fetch_add(1, Relaxed)) {
+            let mut found = |key, entry: Entry, seen, hash| {
+                mine[0] += 1;
+                mine[1] += entry.1 as u64;
+                mine[2] += u64::from(renew && seen != Some(hash) && watch_in(watched, |w| {
+                    w.entries.get(&key) == Some(&entry) && w.saw(key, hash) != Some(hash) && w.dirty.insert(key)
+                }));
+            };
+            let left = read_together(pools.as_deref(), piece, (level >= 3).then_some(&mut gone), &mut found);
+            if !left.is_empty() {
+                read(watched, &left, found);
+            }
+            mine[3] += (piece.len() - left.len()) as u64;
+        }
+        mine[4] = if aside { mine[0] } else { 0 };
+        mine[5] = gone.looks;
+        done.iter().zip(mine).for_each(|(sum, n)| { sum.fetch_add(n, Relaxed); });
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads.min(listed.len() / SHARE) {
+            // Without the thread, the others (this one at least) look at its share.
+            let _ = std::thread::Builder::new().name("baremetal at use".into()).spawn_scoped(s, || look(true));
+        }
+        look(false);
+    });
+    done.map(AtomicU64::into_inner)
 }
 
 /// To verify.
@@ -146,6 +398,27 @@ struct Look {
     read: HashMap<usize, Hash>,
     /// The uploads of each texture when last looked at, and since which present they are that many.
     copied: HashMap<usize, (u64, u64)>,
+}
+
+thread_local! {
+    /// To verify: the textures that the submission this thread puts together names by a heap index.
+    static BY_INDEX: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// To verify and to trace: takes in textures a submission names by a heap index, where that is asked for.
+pub(super) fn by_index() -> Option<impl Fn(usize)> {
+    let (verify, trace, census) = (mode().1, super::empty_trace::on(), super::copy_census::on());
+    (verify || trace || census).then_some(move |key| {
+        if census {
+            super::copy_census::named([key]);
+        }
+        if verify {
+            BY_INDEX.with_borrow_mut(|keys| keys.push(key));
+        }
+        if trace {
+            super::empty_trace::named(key);
+        }
+    })
 }
 
 impl Title<Metal> {
@@ -172,7 +445,12 @@ impl Title<Metal> {
                 }
             }
         }
-        for (key, programs) in super::super::list_local::placed_readers(self, lists) {
+        let mut readers = super::super::list_local::placed_readers(self, lists);
+        for key in BY_INDEX.take() {
+            readers.entry(key).or_default().insert("a heap index".into());
+        }
+        let mut named = 0;
+        for (key, programs) in readers {
             let key = self.owner_of(key);
             let Some(t) = self.textures.get(&key).filter(|t| t.last.is_some() && small_linear(t)) else { continue };
             let copied = look.copied.entry(key).or_insert((t.uploads, present));
@@ -180,6 +458,7 @@ impl Title<Metal> {
                 *copied = (t.uploads, present);
             }
             let hash = now(t);
+            named += t.info.size as u64;
             let first = look.read.insert(key, hash).is_none();
             if t.last != Some(hash) {
                 count(Metric::TextureOldRead, 1);
@@ -189,14 +468,14 @@ impl Title<Metal> {
                 }
             }
         }
+        count(Metric::TextureAtUseNamed, named >> 10);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::content_hash;
     use super::super::super::memory::{PoolInfo, PoolObserver};
-    use super::super::{TextureInfo, placed_key};
+    use super::super::{TextureInfo, placed_key, scan_round};
     use super::*;
     use crate::native::host::mirror_tests::CoveredCopies;
     use baremetal_formats::texture::{Desc, Dimension, Layout};
@@ -205,6 +484,11 @@ mod tests {
     /// the work of the next frames reads the last view's without the comparison, and its own with it.
     #[test]
     fn three_pictures_drawn_in_turns_are_new_after_a_cut() {
+        [0, 3].into_iter().for_each(three_pictures);
+    }
+
+    fn three_pictures(level: u8) {
+        let compare = |now, renew, threads| super::compare(&WATCH, now, renew, threads, level);
         const WORDS: usize = SMALL / 4;
         let mut memory = vec![7u32; 3 * WORDS];
         let mut f = CoveredCopies::new();
@@ -254,7 +538,6 @@ mod tests {
             w.dirty.clear();
             keys.map(|k| w.entries.remove(&k).unwrap())
         });
-        let mut buf = Vec::new();
         for i in 0..3 {
             let drawn = draw(i, 100);
             f.title.sync_dirty();
@@ -263,10 +546,22 @@ mod tests {
         for i in 0..3 {
             let drawn = draw(i, 200);
             watch(|w| w.entries.insert(keys[i], entries[i]));
-            assert_eq!(compare(&WATCH, 1, false, &mut buf), [i as u64 + 1, (i as u64 + 1) * size as u64, 0], "to look only");
-            compare(&WATCH, 1, true, &mut buf);
+            // By its list a look reads also what has lost its entry here, unless the scanner of the process has begun
+            // a round since and dropped the tables of those.
+            let [looked, bytes, marked, ..] = compare(1, false, 1);
+            assert!(looked == i as u64 + 1 || level > 0 && looked == 3, "{looked} in frame {i}");
+            assert_eq!([bytes, marked], [looked * size as u64, 0], "to look only");
+            compare(1, true, 1);
             f.title.sync_dirty();
             assert_eq!(f.title.textures[&keys[i]].last, Some(drawn), "frame {i} reads its own");
+        }
+
+        // Two submissions of one frame, the picture drawn again in between.
+        for depth in [400, 401] {
+            let drawn = draw(0, depth);
+            compare(1, true, THREADS);
+            f.title.sync_dirty();
+            assert_eq!(f.title.textures[&keys[0]].last, Some(drawn), "each reads its own");
         }
 
         // At rest a frame's first call looks at them, and every call at one written again.
@@ -274,7 +569,7 @@ mod tests {
             watch(|w| list(w, 0, key, &f.title.textures[&key])); // with the switch on, an upload listed it at a frame of its own
         }
         let rest = LATELY + 1;
-        let mut looks = |now| [(); 2].map(|()| compare(&WATCH, now, false, &mut buf)[0]);
+        let looks = |now| [(); 2].map(|()| compare(now, false, 1)[0]);
         assert_eq!([looks(rest - 1), looks(rest)], [[3, 3], [3, 0]]);
         watch(|w| list(w, rest, keys[0], &f.title.textures[&keys[0]]));
         assert_eq!(looks(rest + 1), [3, 1]);
@@ -284,13 +579,14 @@ mod tests {
         let other = |n: usize| usize::MAX - n;
         watch(|w| {
             w.rewritten.clear();
-            w.rewritten.extend((0..MOST / SMALL).map(|n| (other(n), (SMALL, u64::MAX, n as u64))));
+            (0..MOST / SMALL).for_each(|n| enter(w, other(n), (0, SMALL, false, 0), u64::MAX, n as u64));
         });
         let now = (MOST / SMALL) as u64;
         f.title.textures.get_mut(&keys[1]).unwrap().uploads = 2;
         watch(|w| list(w, now, keys[1], &f.title.textures[&keys[1]]));
         let drawn = draw(1, 300);
-        assert_eq!(compare(&WATCH, now + 1, true, &mut buf), [1, size as u64, 1]);
+        // The scanner of the process may have seen it first.
+        assert_eq!(compare(now + 1, true, 1)[..2], [1, size as u64]);
         f.title.sync_dirty();
         assert_eq!(f.title.textures[&keys[1]].last, Some(drawn));
         assert_eq!([other(0), other(1), keys[1]].map(listed), [false, true, true]);
@@ -298,5 +594,182 @@ mod tests {
         watch(|w| w.released(keys[1]));
         assert!(!listed(keys[1]));
         watch(|w| w.rewritten.clear());
+    }
+
+    /// Textures whose memory the title has taken back stay listed, thousands in a town, and some lie over the border of two
+    /// mappings. The third level reads those with the others, and finds what the old way does.
+    #[test]
+    fn what_has_no_memory_or_lies_over_a_border_goes_along() {
+        use baremetal_platform::mem;
+        const PAGE: usize = 1 << 16;
+        const SIZE: usize = 256;
+        // SAFETY: nobody else has this memory, and nobody may read it.
+        let held = unsafe { mem::reserve(None, 5 * PAGE) }.unwrap();
+        let va = (held as usize).next_multiple_of(PAGE);
+        let mut backing: Vec<u8> = (0..3 * PAGE).map(|i| (i * 31 ^ i >> 8) as u8).collect();
+        let own = vec![5u8; SIZE];
+        let pool = PoolInfo { id: 2, base: backing.as_ptr() as usize, len: backing.len(), memory_entry: None };
+        let border = |page: usize| va + page * PAGE - 100;
+        // In one mapping, over two, into the hole behind them, in it, from one of its pages into the next, and not in a pool.
+        let places = [va + 8, border(1), border(2), va + 2 * PAGE, border(3), own.as_ptr() as usize];
+        for (level, together, gone) in [(0, 0, 0), (2, 1, 0), (3, 5, 2)] {
+            let table = Arc::new(PoolTable::default());
+            table.pool_created(&pool);
+            table.mapped(va, PAGE, &pool, 2 * PAGE);
+            table.mapped(va + PAGE, PAGE, &pool, 0);
+            let watched = Watched::new(None);
+            watch_in(&watched, |w| for (key, at) in places.into_iter().enumerate() {
+                w.entries.insert(key, (at, SIZE, false, 1));
+                w.pools.insert(key, table.clone());
+                enter(w, key, (at, SIZE, false, 1), OFTEN, 0);
+            });
+            let look = || {
+                let [looked, .., with_others, _, without] = compare(&watched, 1, true, 1, level);
+                assert_eq!([looked, with_others, without], [6, together, gone], "level {level}");
+                let mut marked: Vec<_> = watch_in(&watched, |w| w.dirty.drain().collect());
+                marked.sort_unstable();
+                marked
+            };
+            assert_eq!(look(), [0, 1, 2, 3, 4, 5]);
+            let part = |from: usize, len| &backing[from..from + len];
+            let holds = [
+                part(2 * PAGE + 8, SIZE).to_vec(), [part(3 * PAGE - 100, 100), part(0, SIZE - 100)].concat(),
+                [part(PAGE - 100, 100), &[0; SIZE - 100]].concat(), vec![0; SIZE], vec![0; SIZE], own.clone(),
+            ];
+            assert_eq!((0..6).map(|key| watch_in(&watched, |w| w.seen[&key])).collect::<Vec<_>>(), holds.map(|bytes| content_hash::hash(&bytes)));
+            assert_eq!(look(), []);
+            backing[10] ^= 1;
+            assert_eq!(look(), [1]);
+        }
+        // SAFETY: as reserved above.
+        unsafe { mem::release(held, 5 * PAGE) }.unwrap();
+    }
+
+    /// Threads that share a long list read each texture once and mark what was written again, one at a time or in pieces.
+    #[test]
+    fn a_long_list_is_shared() {
+        [0, 3].into_iter().for_each(long_list);
+    }
+
+    fn long_list(level: u8) {
+        const COUNT: usize = 3 * SHARE + 7;
+        const WORDS: usize = 16;
+        let mut memory = vec![7u32; COUNT * WORDS];
+        let size = WORDS * 4;
+        let pool = PoolInfo { id: 2, base: memory.as_ptr() as usize, len: COUNT * size, memory_entry: None };
+        let table = Arc::new(PoolTable::default());
+        table.pool_created(&pool);
+        table.mapped(pool.base, pool.len, &pool, 0);
+        let watched = Watched::new(None);
+        watch_in(&watched, |w| for i in 0..COUNT {
+            let entry = (pool.base + i * size, size, false, 1);
+            w.entries.insert(i, entry);
+            w.pools.insert(i, table.clone());
+            w.seen.insert(i, content_hash::hash(&[7, 0, 0, 0].repeat(WORDS)));
+            // Every other one was placed again after a sync, half done when the one before it went, had put that one's entry back.
+            enter(w, i, (entry.0, size, false, 1 + i as u64 % 2), 2, 0);
+        });
+        let marked = || {
+            let mut marked: Vec<_> = watch_in(&watched, |w| w.dirty.drain().collect());
+            marked.sort_unstable();
+            marked
+        };
+        let written: Vec<_> = (0..COUNT).step_by(101).collect();
+        written.iter().for_each(|i| memory[i * WORDS] = 8);
+        let all = [COUNT, COUNT * size].map(|n| n as u64);
+        let read = compare(&watched, 1, true, THREADS, level);
+        assert_eq!(read[..4], [all[0], all[1], written.len() as u64, if level > 0 { all[0] } else { 0 }]);
+        assert!(read[4] < all[0], "this thread works along");
+        assert_eq!(marked(), written);
+        assert_eq!(compare(&watched, 2, true, THREADS, level)[..3], [all[0], all[1], 0]);
+
+        // The scanner reads what was written next, and then the title writes back what the last look read.
+        memory[0] = 9;
+        scan_round(&watched, &mut [0; 256], false);
+        assert_eq!(marked(), [0]);
+        memory[0] = 8;
+        let keys = keys_due(&watched, 3);
+        assert_eq!(compare(&watched, 3, true, 1, level)[2], 1);
+        assert_eq!((marked(), raced_and_missed(&watched, &keys, || ())), (vec![0], [0, 0]));
+
+        // Written after the look: the next one finds it.
+        memory[0] = 9;
+        assert_eq!(raced_and_missed(&watched, &keys, || ()), [1, 0]);
+        // Cleared after the look, and drawn again as it was before the new way looks once more: no miss either.
+        assert_eq!(raced_and_missed(&watched, &keys, || memory[0] = 8), [1, 0]);
+        // A look marks nothing that the table has under another entry, and by a list that did not follow it finds nothing.
+        memory[0] = 9;
+        let serial = |n| watch_in(&watched, |w| w.entries.get_mut(&0).unwrap().3 = n);
+        serial(3);
+        assert_eq!(raced_and_missed(&watched, &keys, || ()), [0, 1]);
+        serial(1);
+        assert_eq!(raced_and_missed(&watched, &keys, || ()), [1, 0]);
+        watch_in(&watched, |w| w.rewritten.get_mut(&0).unwrap().seen = Some(content_hash::hash(&memory[..WORDS].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>())));
+        assert_eq!(raced_and_missed(&watched, &keys, || ()), [0, 1]);
+    }
+
+    /// What the looks of one picture cost in a town by car: the first at 26,000 textures of 1.3 KiB on average among 130,000
+    /// watched ones, in 1 GiB of memory that scattered 64 KiB mappings show, seven more at 3,500 of them, and nothing of it in the caches.
+    /// One in 20 lies over two mappings, and 5,600 that only the first looks at are in 250 pages without memory.
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn times_the_looks_of_a_picture() {
+        const PAGE: usize = 1 << 16;
+        const PAGES: usize = 1 << 14;
+        const VA: usize = 0x70_0000_0000;
+        let backing = vec![1u8; PAGE * PAGES];
+        let mut random = 1u64;
+        let mut next = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random % n as u64) as usize
+        };
+        let pool = PoolInfo { id: 2, base: backing.as_ptr() as usize, len: backing.len(), memory_entry: None };
+        let table = Arc::new(PoolTable::default());
+        table.pool_created(&pool);
+        // 7,919 is odd: each page has a place of its own.
+        (0..PAGES).for_each(|i| table.mapped(VA + i * PAGE, PAGE, &pool, i * 7919 % PAGES * PAGE));
+        let watched = Watched::new(None);
+        watch_in(&watched, |w| for i in 0..130_000 {
+            let size = [256, 512, 512, 1024, 1024, 2048, 4096][next(7)];
+            let (page, within) = (next(PAGES), next((PAGE - size) / 256) * 256);
+            let (at, holds) = match i % 20 {
+                0 => (VA + page.max(1) * PAGE - size / 2, 1),
+                1..=5 if i >= 3_500 => (VA + (PAGES + page % 250) * PAGE + within, 0),
+                _ => (VA + page * PAGE + within, 1),
+            };
+            let (key, entry) = (placed_key(at as u64, &[i; 14]), (at, size, false, 1));
+            w.entries.insert(key, entry);
+            w.pools.insert(key, table.clone());
+            w.seen.insert(key, content_hash::hash(&vec![holds; size]));
+            if i < 26_000 {
+                enter(w, key, entry, if i < 3_500 { OFTEN } else { 2 }, 0);
+            }
+        });
+        let mut cold = vec![0u64; 16 << 20];
+        let (mut now, mut took, mut left) = (LATELY, [const { Vec::new() }; 4], [0; 4]);
+        for _ in 0..15 {
+            for (level, took) in took.iter_mut().enumerate() {
+                now += 1;
+                took.push([(); 8].map(|()| {
+                    cold.iter_mut().for_each(|w| *w += 1);
+                    let start = std::time::Instant::now();
+                    let looked = compare(&watched, now, true, if level >= 2 { THREADS } else { 1 }, level as u8);
+                    let took = start.elapsed().as_secs_f64() * 1e3;
+                    assert_eq!(looked[2], 0);
+                    left[level] += looked[0] - looked[3];
+                    took
+                }));
+            }
+        }
+        for (level, took) in took.iter_mut().enumerate() {
+            took.sort_by(|a, b| a.iter().sum::<f64>().total_cmp(&b.iter().sum()));
+            let picture = took[took.len() / 2];
+            println!(
+                "level {level}: {:.2} ms a picture, {:.2} of them the first look; {} looks one by one",
+                picture.iter().sum::<f64>(), picture[0], left[level] / 15,
+            );
+        }
     }
 }

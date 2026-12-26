@@ -43,9 +43,11 @@ pub(crate) mod descriptor_trace;
 mod fast_trace;
 pub mod descriptors;
 pub(crate) mod dropped_work;
+mod frame_inputs;
 mod span_mru;
 pub mod freed;
 mod entries;
+mod packed;
 mod fence_access;
 pub(super) mod exposure;
 #[cfg(target_os = "macos")]
@@ -69,6 +71,8 @@ mod metalfx;
 pub mod prep_error;
 #[cfg(target_os = "macos")]
 mod root_words;
+#[cfg(target_os = "macos")]
+mod draw_corners;
 mod hold_trace;
 pub mod host;
 pub(super) mod interval_index;
@@ -107,8 +111,13 @@ pub mod title_async;
 #[cfg(target_os = "macos")]
 pub mod title_scales;
 pub(crate) mod twin;
+pub mod vertex_stride;
+#[cfg(target_os = "macos")]
+mod whole_wires;
 #[cfg(target_os = "macos")]
 pub mod compute_ahead;
+#[cfg(target_os = "macos")]
+pub mod first_drive;
 #[cfg(target_os = "macos")]
 pub mod solid_ahead;
 #[cfg(target_os = "macos")]

@@ -29,6 +29,14 @@ final class QuickTests: XCTestCase {
         }
     }
 
+    func testLeanMemorySetsTheTextureBudgetAlone() {
+        var quick = QuickSettings()
+        quick.memory = .lean
+        // Not BAREMETAL_COLD_HEAP_EVICT: it panicked the graphics driver (#1070).
+        XCTAssertEqual(quick.switches(), ["BAREMETAL_METAL_TEXTURE_BUDGET_MB": "3072"])
+        XCTAssertEqual(QuickHelp.memory.switchNames, ["BAREMETAL_METAL_TEXTURE_BUDGET_MB"])
+    }
+
     func testSettingsAndRunsFromRosettaLauncherBuildsStillLoad() throws {
         // Launcher builds before #196 saved a runtime choice; it is ignored now.
         let settings = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"runtime":"rosetta","buildJobs":4}"#.utf8))

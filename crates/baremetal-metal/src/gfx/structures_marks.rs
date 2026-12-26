@@ -1,0 +1,154 @@
+//! Whether the title still has a level. Its frees are not seen, but its own builder runs beside
+//! ours, and what it built stands at the level's address with a header that says how large it is
+//! and more. Those words are read once the GPU has finished with the call that built it. Other
+//! words there later mean that the title has given the memory to something else, and that no ray
+//! will ask for the level again.
+
+use super::*;
+
+/// Calls for which a structure stays after it was built or named, whatever is held: some tens of
+/// frames.
+pub(super) const KEEP: u64 = 128;
+/// Calls within which a level was named that the GPU has still to read: less than a frame's.
+const IN_USE: u64 = 4;
+/// Levels a call looks at: it has seen all of them after some seconds.
+const LOOKS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct Mark {
+    /// The call that built the level or copied it there.
+    call: u64,
+    words: Option<[u32; 4]>,
+    /// The title has copied it elsewhere, so that its last use may be the copy's.
+    copied: bool,
+    /// Ours was let go though the title still has its own.
+    gone: bool,
+}
+
+/// Those of the bottom levels, by title address.
+#[derive(Default)]
+pub(super) struct Marks {
+    of: FastMap<u64, Mark>,
+    /// Where one went as the title had given it up, and none was built since.
+    given_up: FastSet<u64>,
+    /// The builds the GPU has finished with since the last call, by address and call.
+    pub(super) settled: Vec<(u64, u64)>,
+    /// What the round under way has yet to look at.
+    round: Vec<u64>,
+}
+
+fn first_words(at: u64, resolve: &mut Resolve<'_>) -> Option<[u32; 4]> {
+    let (_buffer, ptr) = resolve(at, 16)?;
+    // SAFETY: 16 mapped bytes; the title or the GPU may be writing them, and any value will do.
+    Some(unsafe { ptr.cast::<[u32; 4]>().read_unaligned() })
+}
+
+impl Marks {
+    /// A level stands at `at` since `call`, or none any more.
+    pub(super) fn put(&mut self, at: u64, call: Option<u64>) -> Option<Left> {
+        let mark = call.map(|call| Mark {
+            call,
+            words: None,
+            copied: false,
+            gone: false,
+        });
+        match mark {
+            Some(mark) => self.of.insert(at, mark),
+            None => self.of.remove(&at),
+        };
+        self.given_up.remove(&at);
+        call.map(|call| Left::Mark(at, call))
+    }
+
+    pub(super) fn copied(&mut self, at: u64) {
+        if let Some(mark) = self.of.get_mut(&at) {
+            mark.copied = true;
+        }
+    }
+
+    /// Whether the level at `at` was let go and is still away, and whether that was because the
+    /// title seemed to have given it up.
+    pub(super) fn gone(&self, at: u64) -> (bool, bool) {
+        let misread = self.given_up.contains(&at);
+        (
+            misread || self.of.get(&at).is_some_and(|mark| mark.gone),
+            misread,
+        )
+    }
+
+    /// Whether the title has something else at `at` by now.
+    pub(super) fn given_up(&self, at: u64, resolve: &mut Resolve<'_>) -> bool {
+        let words = self.of.get(&at).and_then(|mark| mark.words);
+        words.is_some() && first_words(at, resolve) != words
+    }
+}
+
+impl Structures {
+    /// Whether the title has given up a few of the levels, which then go once three quarters of
+    /// what may be held is.
+    pub(super) fn look(&mut self, resolve: &mut Resolve<'_>) {
+        let _cpu = Timer::new(Metric::RtAgainCpu);
+        for (at, call) in std::mem::take(&mut self.marks.settled) {
+            if let Some(mark) = self.marks.of.get_mut(&at).filter(|m| m.call == call) {
+                mark.words = first_words(at, resolve);
+            }
+        }
+        if self.marks.round.is_empty() {
+            self.marks.round.extend(self.marks.of.keys());
+        }
+        for _ in 0..LOOKS {
+            let Some(at) = self.marks.round.pop() else {
+                break;
+            };
+            let Some(&Mark { copied, .. }) = self.marks.of.get(&at) else {
+                continue;
+            };
+            let rests = self.map.get(&at).map(|b| self.calls - b.used.get());
+            let in_use = rests.is_some_and(|calls| calls < IN_USE) && !copied;
+            let rests = rests.is_none_or(|calls| calls >= KEEP) || copied;
+            if !in_use && !rests || !self.marks.given_up(at, resolve) {
+                continue;
+            }
+            if in_use {
+                // The title's own, whatever they are: its words can change while it has the level, or
+                // an instance that no ray meets names one it has given up.
+                self.counts.words_changed += 1;
+                frame_time::count(Metric::RtWordsChanged, 1);
+                let words = first_words(at, resolve);
+                self.marks
+                    .of
+                    .entry(at)
+                    .and_modify(|mark| mark.words = words);
+            } else if self.held() > self.most / 4 * 3 || !self.map.contains_key(&at) {
+                self.give_up(at);
+            }
+        }
+    }
+
+    /// Bytes held that have not been let go yet.
+    pub(super) fn held(&self) -> u64 {
+        self.held.get().saturating_sub(self.going)
+    }
+
+    /// The level at `at` goes for good.
+    pub(super) fn give_up(&mut self, at: u64) {
+        // Another address may share it.
+        let last = |b: &&Rc<Built>| Rc::strong_count(b) == 1;
+        let bytes = self.map.get(&at).filter(last).map(|b| b.object.bytes);
+        self.put(at, None);
+        self.marks.given_up.insert(at);
+        self.going += bytes.unwrap_or(0);
+        self.leaving.extend(bytes.map(Left::Evicted));
+        self.counts.given_up += 1;
+        frame_time::count(Metric::RtGivenUp, 1);
+    }
+
+    /// The level at `at` goes, though the title still has its own.
+    pub(super) fn lose(&mut self, at: u64) {
+        let mark = self.marks.of.get(&at).copied();
+        self.put(at, None);
+        if let Some(mark) = mark {
+            self.marks.of.insert(at, Mark { gone: true, ..mark });
+        }
+    }
+}

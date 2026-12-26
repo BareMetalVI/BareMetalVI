@@ -299,6 +299,14 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Diagnostics: how many command buffers from one [`Self::work_mark`] to another have not finished.
+    fn unfinished(&self, _marks: std::ops::Range<u64>) -> usize {
+        0
+    }
+    /// Diagnostics: when the GPU ended the last of those that have, in host seconds, if that is known.
+    fn last_end(&self, _marks: std::ops::Range<u64>) -> Option<f64> {
+        None
+    }
     /// Lets go of backend objects retained for command buffers that have since finished, so their
     /// deallocators can run even when no new submission is made.
     fn reclaim_completed(&self) {}

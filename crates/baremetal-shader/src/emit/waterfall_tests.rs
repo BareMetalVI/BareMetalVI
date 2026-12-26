@@ -89,7 +89,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
-        dxil: lowered.dxil,
+        dxil: lowered.dxil.into(),
         user_data: lowered.user_data,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
@@ -104,7 +104,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         view_marks: lowered.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     } else {
         eprintln!("no dxil.dll; validation skipped");

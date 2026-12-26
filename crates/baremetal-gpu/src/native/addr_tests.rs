@@ -1647,6 +1647,54 @@ fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
     check_computed(&f, 0x2_0000, 0x6_0000);
 }
 
+/// `BAREMETAL_TABLE_PAGES`: the title maps a page and sends work that reads it while the GPU still runs
+/// work that reads the entries beside its. All find their pages, and all through one table.
+#[test]
+fn a_page_mapped_while_the_gpu_reads_the_table_is_there_for_the_next_work() {
+    const ROUNDS: usize = 64;
+    const GROUPS: u32 = 2048;
+    let Some(mut t) = title() else { return };
+    t.host.table_pages = crate::native::command_verify::PrepMode::Verify;
+    let f = Fixture::new(&t);
+    let cs = shader(COMPUTED, 4);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "addr") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let value = |k: usize, i: u32| i * 3 + 1 + 1000 * (k % 4) as u32;
+    let (from, to) = (|k: usize| 0x2_0000 + k % 4 * 0x1_0000, |k: usize| 0x6_0000 + k * 0x1000);
+    for k in 0..ROUNDS {
+        prepare_computed(&f, from(k), to(k));
+        f.put(from(k), &std::array::from_fn::<u32, 64, _>(|i| value(k, i as u32)));
+    }
+    use baremetal_metal::backend::ComputeBackend;
+    let table = |t: &Title<Metal>| t.host.memory_table(&t.host.host_heap().unwrap()).unwrap();
+    let first = table(&t);
+    let (q, done) = (t.host.backend.create_queue().unwrap(), t.host.backend.create_fence(0).unwrap());
+    let mut busy = 0;
+    for k in 0..ROUNDS {
+        let page = VA_A + 0x10_0000 + k as u64 * 0x1_0000;
+        f.show(&t, page, 0x1_0000, from(k));
+        table(&t); // Writes the entry.
+        busy += usize::from(t.host.backend.completed(&done) < k as u64);
+        let ([a, b], [c, d]) = (halves(page), halves(VA_A + to(k) as u64 - 0x2_0000));
+        let mut list = NativeList::default();
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_constants(0, &[a, b, c, d]);
+        list.dispatch(GROUPS, 1, 1).unwrap();
+        t.host.execute(&q, &[&list], &[], &[(&done, k as u64 + 1)]).unwrap();
+    }
+    assert!(std::rc::Rc::ptr_eq(&first, &table(&t)), "a new page needs no other table");
+    assert!(t.host.backend.wait(&done, ROUNDS as u64, 10_000), "GPU did not finish");
+    println!("{busy} of {ROUNDS} entries were written while the GPU was still at work"); // With 0 it proved nothing.
+    for k in 0..ROUNDS {
+        let want: Vec<u32> = (0..64).map(|i| value(k, i) + 0xBEEF).collect();
+        assert_eq!(f.get(to(k), 64), want, "page {k}");
+        assert_eq!(f.get(to(k) + 1024, 64), want, "page {k}");
+        assert_eq!(f.get(to(k) + 2040, 1), [64 * GROUPS], "page {k}: the atomic");
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 /// A described pipeline (a stream's: not a guessed one, not a mesh one) whose vertex and pixel
 /// programs of `baremetal_shader::native::synthetic::memory_pair`, translated as the host
 /// translates, both read title memory through the page table, and its picture when the address in

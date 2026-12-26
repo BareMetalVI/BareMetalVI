@@ -34,7 +34,8 @@ impl ConsoleRequest {
             use baremetal_core::switches::ALLOW_SERIES_X_LOW_MEMORY;
 
             // Foundation reads the Mac's physical memory (hw.memsize), including under Rosetta.
-            let bytes = objc2_foundation::NSProcessInfo::processInfo().physicalMemory();
+            let bytes = baremetal_core::pretend::memory()
+                .unwrap_or_else(|| objc2_foundation::NSProcessInfo::processInfo().physicalMemory());
             let mut name = [0u8; 128];
             // The bridge writes at most name.len() bytes and always supplies a trailing NUL.
             let cores = unsafe { bm_console_gpu(name.as_mut_ptr().cast(), name.len()) };

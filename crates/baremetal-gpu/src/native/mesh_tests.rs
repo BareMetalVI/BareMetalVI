@@ -82,7 +82,9 @@ fn an_over_limit_mesh_keeps_its_dispatch_refusal_reason() {
         let c = baremetal_shader::Container::parse(&ms.dxil).unwrap();
         c.part(baremetal_shader::FourCC::PSV0).unwrap().data.as_ptr() as usize - ms.dxil.as_ptr() as usize
     };
-    ms.dxil[offset + 16..offset + 18].copy_from_slice(&4096u16.to_le_bytes());
+    let mut dxil = ms.dxil.to_vec();
+    dxil[offset + 16..offset + 18].copy_from_slice(&4096u16.to_le_bytes());
+    ms.dxil = dxil.into();
     assert!(shaders::metal_mesh_bytes(&ms.dxil).unwrap() > baremetal_shader::emit::METAL_MESH_OUTPUT_BYTES);
     let Some(mut t) = title() else { return };
     let guessed = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);

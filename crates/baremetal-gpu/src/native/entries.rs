@@ -154,6 +154,28 @@ impl<T> Entries<T> {
         old
     }
 
+    /// The 64 dense slots from `64 * word` on, for another thread to write. [`Self::returned`] must hear of it before anything
+    /// else looks at them.
+    pub fn lend(&mut self, word: usize) -> Option<*mut Option<T>> {
+        // A word is in one page.
+        self.dense.as_mut()?.rest_of_page(64 * word, true).map(<[_]>::as_mut_ptr)
+    }
+
+    /// Of the slots that [`Self::lend`] gave, `added` were empty and hold something now, and `removed` the other way round,
+    /// after `writes` calls of what would have been [`Self::insert`] and [`Self::remove`] of a present entry.
+    pub fn returned(&mut self, word: usize, added: u64, removed: u64, writes: u32) {
+        self.slot_bits[word] = (self.slot_bits[word] | added) & !removed;
+        let (more, less) = (added.count_ones(), removed.count_ones());
+        self.occupied = self.occupied + more as usize - less as usize;
+        self.version = self.version.wrapping_add(writes.into());
+        let p = 64 * word / PAGE;
+        if let Some(live) = self.page_live.get_mut(p) {
+            *live = *live + more as u16 - less as u16;
+            let bit = 1u64 << (p & 63);
+            self.page_bits[p >> 6] = self.page_bits[p >> 6] & !bit | if *live == 0 { 0 } else { bit };
+        }
+    }
+
     /// Empties the table in place. Only tests do this; heap teardown drops the table.
     #[cfg(test)]
     pub fn clear(&mut self) {

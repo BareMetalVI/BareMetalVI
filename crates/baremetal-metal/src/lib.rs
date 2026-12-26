@@ -7,7 +7,7 @@ pub use baremetal_backend::{backend, resources};
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
-pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, save_pipeline_archives};
+pub use archive::{PATIENT, archive_counts, compile_cpu_time, compiles_past_limit, is_compiler_crash, save_pipeline_archives};
 #[cfg(any(target_os = "macos", test))]
 mod residency;
 #[cfg(any(target_os = "macos", test))]
@@ -33,6 +33,8 @@ pub mod metalfx_temporal;
 #[cfg(target_os = "macos")]
 pub mod metalfx_interpolate;
 #[cfg(target_os = "macos")]
+pub mod memory_owners;
+#[cfg(target_os = "macos")]
 pub mod memory_trace;
 #[cfg(target_os = "macos")]
 pub mod msc;
@@ -46,3 +48,5 @@ mod present_cut;
 mod present_defer;
 #[cfg(target_os = "macos")]
 mod present_interp;
+#[cfg(target_os = "macos")]
+mod present_sync;

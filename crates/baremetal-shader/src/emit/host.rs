@@ -764,7 +764,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
-        dxil: lowered.dxil,
+        dxil: lowered.dxil.into(),
         user_data: lowered.user_data,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
@@ -865,7 +865,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         } else {
             crate::native::HwStage::Vs
         },
-        dxil: s.finish(),
+        dxil: s.finish().into(),
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

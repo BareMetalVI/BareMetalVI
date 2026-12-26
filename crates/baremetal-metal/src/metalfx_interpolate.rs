@@ -46,8 +46,9 @@ pub struct InterpolateFrame<'a> {
     /// The picture passed as `color` the time before; ignored on a reset, but still required.
     pub prev_color: &'a ProtocolObject<dyn MTLTexture>,
     pub depth: &'a ProtocolObject<dyn MTLTexture>,
-    /// Per pixel of this frame, where it was in the previous one, times `motion_scale` in
-    /// pixels: a thing that moved 16 pixels right has -16 (the tests measure it).
+    /// Per pixel of this frame, where it was in the previous one, times `motion_scale` in pixels
+    /// of this texture, not of the picture: a thing that moved 16 of them right has -16 (the tests
+    /// measure both).
     pub motion: &'a ProtocolObject<dyn MTLTexture>,
     /// Written by MetalFX; it must be private storage.
     pub output: &'a ProtocolObject<dyn MTLTexture>,

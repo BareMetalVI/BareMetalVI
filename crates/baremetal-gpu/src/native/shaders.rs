@@ -13,6 +13,7 @@
 //! pipelines are given the page table as compute ones are, for the vertex and the pixel stage
 //! ([`gfx_page_table`]). See docs/metal-backend.md.
 
+use super::frame_inputs::Role;
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
 use super::title::{why, MeshRefusal, Pipe, Title};
@@ -697,10 +698,11 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
     // words, which it binds (`Binding::atomic_locks`) when the locks are on, or the counts of the
-    // first-lane check or of compute's rays (`Options::ray_count`), in the same buffer.
+    // first-lane check, of compute's rays (`Options::ray_count`) or of missed writes, in the same buffer.
     if shader.view_marks
         && !options().atomic_locks
         && !baremetal_shader::emit::check_same_lanes()
+        && !baremetal_shader::emit::count_outside()
         && shader.stage != baremetal_shader::HwStage::Cs
     {
         return Some("needs write marks");
@@ -848,10 +850,33 @@ fn compute_key(name: &str, shader: &HostShader) -> [u8; 32] {
 
 /// What the host binds compute program `name` by; `bits` are the [`second_bits`].
 pub(super) fn compute_binding(name: &str, shader: &HostShader, bits: u32) -> Binding {
-    let mut binding = Binding { name: name.into(), ..Binding::of(shader) };
-    // (A program with fixed reads makes its other checks itself, and `SecondForm::fits` looks at those.)
-    binding.typed_unchecked |= name.ends_with(SECOND) && (bits & SECOND_UNCHECKED != 0 || binding.fixed_reads.is_some());
+    let mut binding = Binding { name: name.into(), role: Role::of(name, &[]), ..Binding::of(shader) };
+    // (A program with fixed reads makes its other checks itself, those of its atomics too, and `SecondForm::fits` looks
+    // at the fixed ones.)
+    let second = name.ends_with(SECOND);
+    let own = second && binding.fixed_reads.is_some();
+    binding.typed_unchecked |= own || second && bits & SECOND_UNCHECKED != 0;
+    binding.has_buffer_uav &= !own;
     binding
+}
+
+/// A compute program (name, translation) to be made before the title runs and, if the host can run
+/// it, its key, its group size and what the host binds it by. All that is read from the DXIL, 1.4 ms
+/// a program: once and on all cores, not in each round of [`Title::prepare_compute_round`], whose
+/// compile threads waited for it five sixths of the time.
+pub struct ToMake<'a>(&'a (String, HostShader), Option<([u8; 32], [usize; 3], Binding)>);
+
+// SAFETY: the `Rc`s of a binding just read (its name; no pixel stage) are its alone and move with it.
+unsafe impl Send for ToMake<'_> {}
+
+impl<'a> ToMake<'a> {
+    pub fn all(programs: &'a [(String, HostShader)]) -> Vec<Self> {
+        baremetal_platform::thread::on_all_cores(programs, |program| {
+            let (name, shader) = program;
+            let threads = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none());
+            Self(program, threads.map(|threads| (compute_key(name, shader), threads, compute_binding(name, shader, second_bits()))))
+        })
+    }
 }
 
 /// The pipelines made, by the content of their DXIL (and, for compute, their binding; for
@@ -931,41 +956,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    /// One round of making the compute pipelines of `shaders` (name, translation) before the title
+    /// One round of making the compute pipelines of `open` ([`ToMake`]) before the title
     /// runs (`glue::prepare_compute`), into the library [`Self::compute_pipe`] looks in. The first
     /// round starts every compile on the `pipeline-compile` threads; later rounds pick up those
     /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
     /// what the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
-    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
-        let (mut made, mut failed) = (0, 0);
-        let left = shaders
-            .into_iter()
-            .filter(|(name, shader)| {
-                let key = compute_key(name, shader);
-                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
-                    return false;
-                };
-                let binding = compute_binding(name, shader, second_bits());
-                match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
-                    Ok(None) => true,
-                    Ok(Some(pso)) => {
-                        made += 1;
-                        self.host.backend.name_pipeline(&pso, name);
-                        self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
-                        false
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        // Read at each failure: they are few (`failed=` of the warm-up line).
-                        if baremetal_core::env_on("BAREMETAL_TRACE_WARM_FAILS") {
-                            tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
-                        }
-                        false
+    pub fn prepare_compute_round<'a>(&mut self, open: Vec<ToMake<'a>>) -> (Vec<ToMake<'a>>, usize, usize) {
+        let (mut left, mut made, mut failed) = (Vec::new(), 0, 0);
+        for ToMake(program, how) in open {
+            let Some((key, threads, binding)) = how.filter(|(key, ..)| !self.libraries.compute.contains_key(key)) else { continue };
+            let (name, shader) = program;
+            match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
+                Ok(None) => left.push(ToMake(program, Some((key, threads, binding)))),
+                Ok(Some(pso)) => {
+                    made += 1;
+                    self.host.backend.name_pipeline(&pso, name);
+                    self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
+                }
+                Err(e) => {
+                    failed += 1;
+                    // Read at each failure: they are few (`failed=` of the warm-up line).
+                    if baremetal_core::env_on("BAREMETAL_TRACE_WARM_FAILS") {
+                        tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
                     }
                 }
-            })
-            .collect();
+            }
+        }
         (left, made, failed)
     }
 
@@ -1119,7 +1136,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         let mut rect_strip = false;
-        let (attributes, streams) = if mesh { (Vec::new(), Vec::new()) } else {
+        let (attributes, mut streams) = if mesh { (Vec::new(), Vec::new()) } else {
             let Some(reads) = state::vertex_inputs(&vs.dxil) else {
                 self.shaders.refuse(name, "no input signature".into());
                 return failed(why::STATE);
@@ -1148,6 +1165,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             (attributes, streams)
         };
+        // A guessed pipeline is made for the strides bound.
+        let layout_streams = if self.draw_strides && !g.is_guessed() {
+            super::vertex_stride::layout_streams(&attributes, &mut streams, rect_strip, g.open_strides)
+        } else {
+            Vec::new()
+        };
         // Resolve colour and depth formats, reporting unknown formats as refusals.
         let (color, depth) = match (g.color_formats(), g.depth_format()) {
             (Ok(c), Ok(d)) => (c, d),
@@ -1175,7 +1198,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, rect_strip, page_table = vs.memory || ps.is_some_and(|p| p.memory), "guessed pipeline state");
         }
         let ps_full = ps.map(|ps| Binding { name: name.into(), ..Binding::of(ps) });
-        let mut vs_binding = Binding { name: name.into(), ..Binding::of(vs) };
+        let mut vs_binding = Binding { name: name.into(), role: Role::of(name, &color_state), ..Binding::of(vs) };
         if let Some(p) = &ps_full {
             vs_binding.typed_buffers |= p.typed_buffers;
             vs_binding.heap_typed_buffers |= p.heap_typed_buffers;
@@ -1207,7 +1230,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let ps_binding = ps_full
             .filter(|b| b.memory || b.view_addresses || b.sampler_words || b.atomic_locks || b.dwords > 0 || !b.views.is_empty());
-        let more_dxil: Vec<Vec<u8>> = more.iter().map(|pass| pass.dxil.clone()).collect();
+        let more_dxil: Vec<Vec<u8>> = more.iter().map(|pass| pass.dxil.to_vec()).collect();
         let desc = RenderPipelineDesc {
             vs: if mesh { &[] } else { &vs.dxil },
             mesh: mesh.then_some(MeshPipelineDesc { mesh: &vs.dxil, layout: vs_layout.as_ref(), amplification: None, amplification_layout: None, more: &more_dxil }),
@@ -1248,6 +1271,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     rect_strip,
+                    streams: layout_streams,
                     split_mesh: !more.is_empty(),
                     writes: super::host::fold_clears::writes(&desc, &targets),
                     ..vs_binding

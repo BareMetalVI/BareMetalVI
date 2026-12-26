@@ -1,130 +1,164 @@
-//! The real picture of an interpolated pair presented by the drawable worker
-//! (`BAREMETAL_PRESENT_INTERPOLATION=on`, #153).
+//! The pictures of `BAREMETAL_PRESENT_INTERPOLATION=on` on their way to the screen (#153).
 //!
-//! `on` shows two pictures per real frame: the generated one at once and the real one half an
-//! interval later, each on a drawable of its own. A layer has at most three drawables; in a window
-//! the compositor holds the one on screen and the one queued behind it, so the second of the two
-//! often is not back yet when the title presents (20 to 40 of 64 midpoints were skipped in a 1080p
-//! window, almost none headless). Waiting for it would hold the title's present.
+//! The title's queue draws both pictures of a real frame, the generated one and the real one, into
+//! textures of our own ([`Pair`]). The GPU may finish them a whole frame after the title's present
+//! call, so they are timed from there: the completion handler hands the pair to the drawable
+//! worker, which puts the generated picture on screen at once and the real one half a measured
+//! frame later ([`crate::present_pair::Spacing`]). Timed from the present call, the real picture
+//! was due before the generated one existed, and the two came up back to back.
 //!
-//! So when only one drawable is there, the generated picture goes on it at once, the real picture
-//! (with its planes) is drawn into a spare texture, and a [`Deferred`] job asks the drawable worker
-//! to put that texture on the next drawable it gets and present it at the real picture's time.
-//! The worker serves such jobs before the drawables asked for by the presents
-//! ([`Inbox::deliver`]): a drawable it was already waiting for when the job came goes to the job,
-//! and the request it was for is served by the next one. The submit thread never waits.
+//! A drawable is taken only when its picture is due: a layer has at most three, and the compositor
+//! of a window holds up to two of them. The copies run on a queue of their own; on the title's
+//! they would wait for the frames behind the pair.
 
+use crate::frame_time::{Metric, count};
+use crate::present_interp::{SHOWN, dump, present_lag, when_done};
+use crate::present_pair::Evenness;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use objc2_quartz_core::CAMetalDrawable;
-use std::collections::VecDeque;
+use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
+type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 
-/// Spare textures for deferred real pictures made at most: one in the worker, one queued behind
-/// it, one being drawn.
+/// Pairs of textures made at most: one the GPU draws, one that waits for its time, and one for the
+/// next frame. With all in use the title's present waits.
 pub(crate) const SPARES: usize = 3;
 
 /// What the presents ask of the drawable worker.
-pub(crate) enum Request<J> {
+pub(crate) enum Request {
     /// A drawable of this colour mode (HDR or not), handed back through the results channel.
     Acquire(bool),
-    /// A job that takes the next drawable of this colour mode itself.
-    Present(bool, J),
+    /// The GPU finished drawing this pair at this time (`GPUEndTime`): show it.
+    Show(Arc<Pair>, f64),
 }
 
-/// Where a drawable the worker acquired goes.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Delivery<J> {
-    /// To the oldest job of its colour mode.
-    Job(J),
-    /// To the presents, for the oldest acquire request (of the mode given).
-    Caller(bool),
+/// The instant of a `GPUEndTime`, which is past.
+pub(crate) fn instant(end: f64) -> Instant {
+    let ago = Duration::from_secs_f64((CACurrentMediaTime() - end).max(0.0));
+    let now = Instant::now();
+    now.checked_sub(ago).unwrap_or(now)
 }
 
-/// The worker's requests not served yet. Jobs come before acquire requests.
-pub(crate) struct Inbox<J> {
-    acquires: VecDeque<bool>,
-    jobs: VecDeque<(bool, J)>,
+/// What the worker put on screen for a surface, for the log line of [`crate::present_interp`].
+#[derive(Default)]
+pub(crate) struct OnScreen {
+    /// Generated pictures shown.
+    pub(crate) shown: AtomicU64,
+    /// Generated pictures left out ([`crate::present_pair::Spacing`]).
+    pub(crate) left_out: AtomicU64,
+    /// By when the GPU had drawn the pictures on their drawables.
+    drawn: Mutex<Evenness>,
+    /// By when the screen showed them: a layer with no window on a lit screen has no such times.
+    seen: Mutex<Evenness>,
 }
 
-impl<J> Default for Inbox<J> {
-    fn default() -> Self {
-        Self {
-            acquires: VecDeque::new(),
-            jobs: VecDeque::new(),
+impl OnScreen {
+    /// The means since the last call, for the log line; empty without a shown pair.
+    pub(crate) fn take(&self) -> String {
+        let [drawn, seen] =
+            [&self.drawn, &self.seen].map(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let mut line = String::new();
+        if let Some(m) = drawn {
+            line += &format!(
+                " lag_ms={:.1} gap_ms={:.1} late={}",
+                m.lag_ms, m.gap_ms, m.late
+            );
         }
+        if let Some(m) = seen {
+            line += &format!(
+                " screen_lag_ms={:.1} screen_gap_ms={:.1} screen_late={} unseen={}",
+                m.lag_ms, m.gap_ms, m.late, m.unseen
+            );
+        }
+        line
     }
 }
 
-impl<J> Inbox<J> {
-    pub(crate) fn push(&mut self, r: Request<J>) {
-        match r {
-            Request::Acquire(hdr) => self.acquires.push_back(hdr),
-            Request::Present(hdr, job) => self.jobs.push_back((hdr, job)),
-        }
-    }
+/// Two textures of [`Spares`], which go back there when dropped.
+pub(crate) struct Spare {
+    /// For the generated picture and for the real one.
+    pub(crate) pictures: [Tex; 2],
+    back: Sender<[Tex; 2]>,
+}
 
-    pub(crate) fn extend(&mut self, rs: impl IntoIterator<Item = Request<J>>) {
-        for r in rs {
-            self.push(r);
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.acquires.is_empty() && self.jobs.is_empty()
-    }
-
-    /// The colour mode to acquire the next drawable in: the oldest job's, else the oldest
-    /// request's.
-    pub(crate) fn wanted(&self) -> Option<bool> {
-        self.jobs
-            .front()
-            .map(|(hdr, _)| *hdr)
-            .or(self.acquires.front().copied())
-    }
-
-    /// A drawable of mode `hdr` was acquired: the oldest job of that mode takes it, else the
-    /// oldest acquire request. `None` (nothing wants it) drops it.
-    pub(crate) fn deliver(&mut self, hdr: bool) -> Option<Delivery<J>> {
-        if let Some(i) = self.jobs.iter().position(|(h, _)| *h == hdr) {
-            return self.jobs.remove(i).map(|(_, job)| Delivery::Job(job));
-        }
-        self.acquires.pop_front().map(Delivery::Caller)
+impl Drop for Spare {
+    fn drop(&mut self) {
+        let _ = self.back.send(self.pictures.clone());
     }
 }
 
-/// A real picture drawn into `picture`, to be put on the next drawable and presented at `at`
-/// (`CACurrentMediaTime` seconds; a time already past presents at once).
-pub(crate) struct Deferred {
-    pub(crate) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// The present copy pipeline for the drawable's format, without blending.
+/// The pictures of one real frame and how the worker shows them.
+pub(crate) struct Pair {
+    pub(crate) spare: Spare,
+    /// The number of the real frame, from 1.
+    pub(crate) frame: u64,
+    /// Whether there is a generated picture.
+    pub(crate) generated: bool,
+    /// The colour mode of the drawables (HDR or not).
+    pub(crate) hdr: bool,
+    /// The present copy pipeline for the drawables' format, without blending.
     pub(crate) pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pub(crate) picture: Tex,
-    pub(crate) at: f64,
-    /// Where the picture goes back to once its copy is committed.
-    pub(crate) back: Sender<Tex>,
+    pub(crate) queue: CommandQueue,
+    /// When the title first asked for the present (`CACurrentMediaTime` seconds).
+    pub(crate) called: f64,
+    pub(crate) screen: Arc<OnScreen>,
 }
 
-// SAFETY: command queues, pipeline states and textures may be used from any thread; the job is
-// moved to the worker once and used only there.
-unsafe impl Send for Deferred {}
+// SAFETY: command queues, pipeline states and textures may be used from any thread; nothing else in
+// a pair is bound to one.
+unsafe impl Send for Pair {}
+// SAFETY: as above; a shared pair is only read.
+unsafe impl Sync for Pair {}
 
-impl Deferred {
-    /// Draws the picture over `drawable` (any size: the copy samples it) and presents it at
-    /// `at`, in a command buffer committed after the one that drew the picture (one queue: in
-    /// order). Without a drawable the picture is not shown. The picture goes back either way.
-    pub(crate) fn present(self, drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>) {
-        let done = drawable.and_then(|d| self.encode(d));
-        if done.is_none() {
-            tracing::warn!("present interpolation: a deferred real picture was not shown");
+/// `BAREMETAL_DUMP_SHOWN`: the folder where the pictures are saved as they come on screen,
+/// `<frame>.created.ppm` and `<frame>.real.ppm`, while it holds a file called `on`. In `scene` the
+/// title's depth and motion of the frame lie beside them, `<frame>.depth.bin` and `.motion.bin`.
+pub(crate) fn dump_shown() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        baremetal_core::switches::DUMP_SHOWN
+            .var()
+            .ok()
+            .map(PathBuf::from)
+    });
+    dir.as_deref().filter(|dir| dir.join("on").exists())
+}
+
+impl Pair {
+    /// Puts one of the pictures on `drawable` (any size: the copy samples it) and presents it at
+    /// once: the generated one, which is to stand for `stands`, or the real one (`None`). Without a
+    /// drawable it is not shown.
+    pub(crate) fn show(
+        self: &Arc<Self>,
+        drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>,
+        stands: Option<Duration>,
+    ) {
+        let drawn = objc2::rc::autoreleasepool(|_| {
+            drawable.and_then(|drawable| self.draw(drawable, stands))
+        });
+        if drawn.is_none() {
+            tracing::warn!("present interpolation: a picture was not shown");
+        } else if stands.is_some() {
+            count(Metric::InterpShown, 1);
+            SHOWN.fetch_add(1, Relaxed);
+            self.screen.shown.fetch_add(1, Relaxed);
         }
-        let _ = self.back.send(self.picture);
     }
 
-    fn encode(&self, drawable: &ProtocolObject<dyn CAMetalDrawable>) -> Option<()> {
+    fn draw(
+        self: &Arc<Self>,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        stands: Option<Duration>,
+    ) -> Option<()> {
         let cb = self.queue.commandBuffer()?;
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: colour attachment 0 always exists.
@@ -134,24 +168,74 @@ impl Deferred {
         a.setStoreAction(MTLStoreAction::Store);
         let e = cb.renderCommandEncoderWithDescriptor(&pass)?;
         e.setRenderPipelineState(&self.pipeline);
+        let picture = &self.spare.pictures[usize::from(stands.is_none())];
         // SAFETY: slot 0 of the fragment stage takes the source texture.
-        unsafe { e.setFragmentTexture_atIndex(Some(&self.picture), 0) };
+        unsafe { e.setFragmentTexture_atIndex(Some(picture), 0) };
         // SAFETY: three vertices, no buffers.
         unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         e.endEncoding();
-        cb.presentDrawable_atTime(ProtocolObject::from_ref(drawable), self.at);
+        let generated = stands.map(|stands| (self.called, stands.as_secs_f64()));
+        let shown = move |e: &Mutex<Evenness>, at| {
+            e.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shown(at, generated);
+        };
+        let (screen, called) = (self.screen.clone(), self.called);
+        let presented = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            // SAFETY: Metal gives the callback the drawable it just presented.
+            let at = unsafe { d.as_ref() }.presentedTime();
+            shown(&screen.seen, at);
+            crate::present_sync::seen(at, generated.is_none().then_some(called));
+            if at > 0.0 {
+                crate::present::reached_window();
+            }
+        });
+        let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(drawable);
+        // SAFETY: Metal copies the block before returning.
+        unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
+        cb.presentDrawable(presentable);
+        let saved = dump_shown();
+        let pair = Cell::new(Some(self.clone()));
+        when_done(&cb, move |_, end| {
+            // Taken out: the textures are free now, not when Metal drops the block.
+            if let Some(pair) = pair.take() {
+                if saved.is_some() {
+                    // The line may come late, behind the writing of other pictures; `at` does not.
+                    tracing::info!(
+                        frame = pair.frame,
+                        created = generated.is_some(),
+                        at = end,
+                        "picture shown"
+                    );
+                }
+                shown(&pair.screen.drawn, end);
+                if generated.is_none() {
+                    present_lag(pair.called, end);
+                }
+            }
+        });
+        if let Some(dir) = saved {
+            let name = if stands.is_some() { "created" } else { "real" };
+            dump(
+                &cb,
+                &[(name, &**picture)],
+                &dir.join(self.frame.to_string()),
+            );
+        }
         cb.commit();
         Some(())
     }
 }
 
-/// The spare textures real pictures are drawn into, and the channel they come back through.
+/// The textures the pairs are drawn into, the channel they come back through, and the queue of the
+/// copies.
 pub(crate) struct Spares {
-    back: Sender<Tex>,
-    returned: Receiver<Tex>,
-    free: Vec<Tex>,
-    /// Made and not dropped (free, or out in a job).
+    back: Sender<[Tex; 2]>,
+    returned: Receiver<[Tex; 2]>,
+    free: Vec<[Tex; 2]>,
+    /// Made and not dropped (free, or out in a pair).
     made: usize,
+    queue: Option<CommandQueue>,
 }
 
 impl Default for Spares {
@@ -162,47 +246,58 @@ impl Default for Spares {
             returned,
             free: Vec::new(),
             made: 0,
+            queue: None,
         }
     }
 }
 
 impl Spares {
-    /// A spare texture of this size and format (render target, readable), or `None` when
-    /// [`SPARES`] are out in jobs. Returned ones of another size or format are dropped.
+    /// Two textures of this size and format (render targets, readable), or `None` when [`SPARES`]
+    /// pairs are out. Returned ones of another size or format are dropped.
     pub(crate) fn take(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         [w, h]: [usize; 2],
         format: MTLPixelFormat,
-    ) -> Option<Tex> {
+    ) -> Option<Spare> {
         self.free.extend(self.returned.try_iter());
         let before = self.free.len();
         self.free
-            .retain(|t| t.width() == w && t.height() == h && t.pixelFormat() == format);
+            .retain(|[t, _]| t.width() == w && t.height() == h && t.pixelFormat() == format);
         self.made -= before - self.free.len();
-        if let Some(t) = self.free.pop() {
-            return Some(t);
-        }
-        if self.made >= SPARES {
-            return None;
-        }
-        // SAFETY: the drawable's size and format; Metal validates them at creation.
-        let td = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                format, w, h, false,
-            )
+        let pictures = match self.free.pop() {
+            Some(pictures) => pictures,
+            None if self.made >= SPARES => return None,
+            None => {
+                // SAFETY: the drawables' size and format; Metal validates them at creation.
+                let td = unsafe {
+                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                        format, w, h, false,
+                    )
+                };
+                // Shared: `read_last` (the frame dump) reads the real picture back from it.
+                td.setStorageMode(MTLStorageMode::Shared);
+                td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+                let pictures = [
+                    dev.newTextureWithDescriptor(&td)?,
+                    dev.newTextureWithDescriptor(&td)?,
+                ];
+                self.made += 1;
+                pictures
+            }
         };
-        // Shared: `read_last` (the frame dump) reads the real picture back from it.
-        td.setStorageMode(MTLStorageMode::Shared);
-        td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        let t = dev.newTextureWithDescriptor(&td)?;
-        self.made += 1;
-        Some(t)
+        Some(Spare {
+            pictures,
+            back: self.back.clone(),
+        })
     }
 
-    /// Where a job sends its texture back.
-    pub(crate) fn back(&self) -> Sender<Tex> {
-        self.back.clone()
+    /// The queue the pictures are copied to the drawables on.
+    pub(crate) fn queue(&mut self, dev: &ProtocolObject<dyn MTLDevice>) -> Option<CommandQueue> {
+        if self.queue.is_none() {
+            self.queue = dev.newCommandQueue();
+        }
+        self.queue.clone()
     }
 }
 

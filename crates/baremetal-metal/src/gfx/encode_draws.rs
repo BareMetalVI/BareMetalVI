@@ -356,10 +356,12 @@ pub(super) mod tests {
         changed(&draws, "the blend factor");
         draws[1].pipeline = &other;
         changed(&draws, "the pipeline");
-        draws[1].vertex_buffers = vec![(0, &buf, at.cast_const())].leak();
+        draws[1].vertex_buffers = vec![(0, &buf, at.cast_const(), None)].leak();
         changed(&draws, "a vertex buffer");
-        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const())].leak();
+        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const(), None)].leak();
         changed(&draws, "its offset");
+        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const(), Some(24))].leak();
+        changed(&draws, "its stride");
         draws[1].index_buffer = Some((&buf, at));
         draws[1].call = INDEXED;
         changed(&draws, "the call");
@@ -397,7 +399,7 @@ pub(super) mod tests {
                 }],
                 depth: None,
                 draws: &[left],
-                barrier_before: crate::backend::BarrierBefore::Title,
+                barrier_before: true,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),
@@ -454,7 +456,7 @@ pub(super) mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: crate::backend::BarrierBefore::Title,
+                barrier_before: true,
             })];
             let work = PassSubmission {
                 waits: &[],

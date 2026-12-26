@@ -128,9 +128,56 @@ mod tests {
                     assert!(together == verified && (together == each || cleared || waits), "seed {seed}, step {step}, slot {index}: {each:x?}, {together:x?}, {verified:x?}");
                 }
                 assert_eq!(worlds[2].host.slots.differs.get(), 0, "seed {seed}, step {step}: {}", worlds[2].host.slots.last.borrow());
+                assert_eq!(worlds[2].host.slots.rewritten.get(), 0, "nobody writes between the scans: seed {seed}, step {step}");
             }
         }
         eprintln!("{light:?} copies were light at once; {found} views of a texture showed it; {waited} of 600,000 entries are of a released one and differed");
         assert!(light[0] == 0 && light[1] > 3_000 && found > 10_000 && waited < 3_000);
+    }
+
+    /// The title writes slots while the read at the drain and that of the tables are checked.
+    #[test]
+    fn slots_written_during_the_check_are_no_differences() {
+        let mut rewritten = 0;
+        for seed in 1..=60 {
+            let (mut random, mut during) = (random(seed), random(1000 + seed));
+            let mut world = World::new((Verify, true));
+            if seed % 4 < 2 { world = world.names(); }
+            world.host.slots.copies = true;
+            if seed % 2 == 0 { world.host.mirror_cache_limit = 4; }
+            for key in TEXTURES { world.host.register_texture(key, &Rc::new(key)); }
+            let start = world.heap.start;
+            let write = move |index: u64, kind: u64, few: u64| {
+                let at = start + index * 32;
+                let direct = |v| {
+                    // SAFETY: a slot of the test's heap, which only this thread uses.
+                    write_guest_slot(unsafe { &mut *(at as *mut [u32; 8]) }, u32::MAX, crate::descriptor::direct_guest_gen(v), v);
+                };
+                match kind {
+                    0 | 1 => direct(NULL_VSHARP),
+                    2 | 3 => direct(struct_vsharp(0x7000_0000 + few * 2048, 1, 2044)),
+                    4 => direct(cbv_vsharp(0x7001_0000 + few * 256, 256)),
+                    5 if few == 0 => crate::descriptor::record(at, View::Constant(0x7000_0400, 256)),
+                    5 => crate::descriptor::record(at, typed_view(0x7000_0000 + few * 0x1_8000, 64)),
+                    6 | 7 => crate::descriptor::record(at, texture_view(TEXTURES[few as usize], false)),
+                    // SAFETY: as above. The first leaves the slot as one whose writer is not done, if it holds a buffer.
+                    8 => unsafe { (at as *mut u32).add(3).write(0) },
+                    _ => unsafe { (at as *mut [u32; 8]).write([0; 8]) },
+                }
+            };
+            world.host.slots.meanwhile.replace(Some(Box::new(move || for _ in 0..during(12) { write(during(40), during(10), during(3)); })));
+            for step in 0..50 {
+                let copies: Vec<_> = (0..random(24)).map(|_| {
+                    let index = random(40);
+                    write(index, random(8), random(3));
+                    (world.heap.clone(), index as usize, start + index * 32, true, record_at(start + index * 32))
+                }).collect();
+                world.host.mirror_expected_batch(&copies);
+                world.submit(&[(random(30) as usize, 1 + random(10) as usize, None)]);
+                assert_eq!(world.host.slots.differs.get(), 0, "seed {seed}, step {step}: {}", world.host.slots.last.borrow());
+            }
+            rewritten += world.host.slots.rewritten.get();
+        }
+        assert!(rewritten > 1_000, "{rewritten}");
     }
 }

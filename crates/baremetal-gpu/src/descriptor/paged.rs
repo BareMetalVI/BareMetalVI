@@ -78,6 +78,12 @@ impl<T> Paged<T> {
     /// `make` (the write is of something): with no page the slot is empty,
     /// and writing nothing there is no change, so none is returned.
     pub(crate) fn slot(&mut self, index: usize, make: bool) -> Option<&mut Option<T>> {
+        self.rest_of_page(index, make).map(|slots| &mut slots[0])
+    }
+
+    /// [`Self::slot`] and those after it in its page.
+    #[inline]
+    pub(crate) fn rest_of_page(&mut self, index: usize, make: bool) -> Option<&mut [Option<T>]> {
         if index >= self.len {
             return None;
         }
@@ -91,7 +97,7 @@ impl<T> Paged<T> {
                 .take(PAGE.min(self.len - first))
                 .collect()
         });
-        Some(&mut page[index % PAGE])
+        Some(&mut page[index % PAGE..])
     }
 }
 

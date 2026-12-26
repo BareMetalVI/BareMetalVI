@@ -160,13 +160,13 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     }
 
     /// The entry of the backend's heap that owns the texture entry `index` shows: of a light entry, its view's.
-    pub(super) fn owner(&self, index: usize) -> usize {
+    pub(in crate::native) fn owner(&self, index: usize) -> usize {
         let light = self.light.borrow();
         if light.holds(index) { self.pin(light.of[index]).expect("made with one") } else { index }
     }
 
     /// The entry past those of the title and of the pools that owns what view `id` shows.
-    fn pin(&self, id: u32) -> Option<usize> {
+    pub(super) fn pin(&self, id: u32) -> Option<usize> {
         let pin = self.count + addr::active_reserved() + id as usize;
         (addr::fits(self.count) && pin + 1 < baremetal_shader::emit::NULL_BUFFER_VIEW as usize).then_some(pin)
     }
@@ -203,6 +203,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let c = cache.get(record).filter(|c| c.kind == heap.kind).ok_or(Long::Uncached)?;
         if c.has_aux { return Err(Long::More); }
         if !self.cached_entry_current(c, deps.memory, deps.resources) { return Err(Long::Other); }
+        self.observe_cached_record(c, *record);
         let (entry, typed) = match c.typed.get() {
             Some((entry, _)) if typed => (entry, true),
             _ if c.pending == (false, false) => (&c.entry, false),
@@ -220,7 +221,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let id = light.free.last().copied().unwrap_or(light.views.len() as u32);
         let pin = heap.pin(id).ok_or(Long::Other)?;
         if light.free.pop().is_none() { light.views.push(None); }
-        self.backend.write_descriptor(&heap.heap, pin, entry);
+        {
+            // Its words are read below, and copied.
+            #[cfg(target_os = "macos")]
+            let _why = because(Why::Aside);
+            self.backend.write_descriptor(&heap.heap, pin, entry);
+        }
         light.views[id as usize] = Some(LightView {
             record: *record, stamp: c.stamp.clone(), checked: deps,
             // SAFETY: `pin` is an entry of this heap, written just now.

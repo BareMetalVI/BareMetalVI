@@ -1483,7 +1483,19 @@ fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
             if let Some([before, after]) = layouts {
                 out.push_str(&format!(" l{before:#x}>{after:#x}"));
             }
-            out.push_str(&format!(" {res:#x};"));
+            out.push_str(&format!(" {res:#x}"));
+            if g.kind == 1 {
+                // SAFETY: as above; a texture barrier ends with the part it is for (all of it: the
+                // first word is -1) and its flags.
+                let end: [u32; 7] = unsafe { std::ptr::read_unaligned(g.barriers.add(i * stride + 32).cast()) };
+                if end[0] != u32::MAX {
+                    out.push_str(&format!(" part{:?}", &end[..6]));
+                }
+                if end[6] & 1 != 0 {
+                    out.push_str(" discard");
+                }
+            }
+            out.push(';');
         }
         out.push_str("} ");
     }
@@ -1592,7 +1604,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                 _ => kind = BarrierBefore::Title,
             }
         }
-        if crate::native::pass_on() {
+        if crate::native::pass_on() || crate::native::textures::notes_barriers() {
             crate::native::glue::pass_note_barrier(this, &describe_groups(groups, kind.is_set()));
         }
         if kind != BarrierBefore::None {
@@ -2494,13 +2506,28 @@ mod tests {
         buffer[..16].copy_from_slice(&[0x10u32, 0x10, 0x8, 0x8].map(u32::to_le_bytes).concat());
         buffer[16..24].copy_from_slice(&0x2000usize.to_le_bytes());
         let global = [0u32, 0x10, 0, 0x8];
+        let begin = |subresources, flags| TextureBarrier {
+            sync_before: 0,
+            sync_after: 0x10,
+            access_before: 1 << 31,
+            access_after: 0x10,
+            layout_before: u32::MAX,
+            layout_after: 3,
+            resource: 0x3000 as This,
+            subresources,
+            flags,
+        };
+        let textures = [begin([u32::MAX, 0, 0, 0, 0, 0], 1), begin([1, 2, 0, 1, 0, 1], 0)];
         let groups = [
             BarrierGroup { kind: 2, count: 1, barriers: buffer.as_ptr() },
             BarrierGroup { kind: 0, count: 1, barriers: global.as_ptr().cast() },
+            BarrierGroup { kind: 1, count: 2, barriers: textures.as_ptr().cast() },
         ];
         assert_eq!(
             describe_groups(&groups, true),
-            "api=Barrier kept=true g=[buffer:1{s0x10>0x10 a0x8>0x8 0x2000;} global:1{s0x0>0x10 a0x0>0x8 0x0;} ]"
+            "api=Barrier kept=true g=[buffer:1{s0x10>0x10 a0x8>0x8 0x2000;} global:1{s0x0>0x10 a0x0>0x8 0x0;} \
+             texture:2{s0x0>0x10 a0x80000000>0x10 l0xffffffff>0x3 0x3000 discard;\
+             s0x0>0x10 a0x80000000>0x10 l0xffffffff>0x3 0x3000 part[1, 2, 0, 1, 0, 1];} ]"
         );
     }
 

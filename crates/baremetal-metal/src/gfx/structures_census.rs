@@ -138,6 +138,17 @@ fn mix(hash: u64, word: u64) -> u64 {
         .rotate_left(29)
 }
 
+/// `hash` with the title's `len` bytes at `at` as the CPU sees them now; `None` if they are not mapped.
+pub(super) fn bytes(hash: u64, at: u64, len: u64, resolve: &mut Resolve<'_>) -> Option<u64> {
+    let (_, ptr) = resolve(at, len)?;
+    let words = (0..len as usize / 8).map(|word| {
+        // SAFETY: inside the `len` mapped bytes `resolve` found; the GPU may be writing them, and any
+        // value will do.
+        unsafe { ptr.cast::<u64>().add(word).read_unaligned() }
+    });
+    Some(words.fold(hash, mix))
+}
+
 impl Census {
     pub(super) fn new() -> Option<Census> {
         baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_CENSUS).then(Census::default)
@@ -192,16 +203,7 @@ impl Census {
                 if n == 0 || len == 0 {
                     continue;
                 }
-                let Some((_, ptr)) = resolve(at, len) else {
-                    continue;
-                };
-                for word in 0..len as usize / 8 {
-                    // SAFETY: inside the `len` mapped bytes `resolve` found; the GPU may be writing
-                    // them, and any value will do.
-                    parts[part] = mix(parts[part], unsafe {
-                        ptr.cast::<u64>().add(word).read_unaligned()
-                    });
-                }
+                parts[part] = bytes(parts[part], at, len, resolve).unwrap_or(parts[part]);
             }
         }
         let corner = geometries

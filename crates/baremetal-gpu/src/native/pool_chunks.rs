@@ -4,16 +4,20 @@ use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 
 use baremetal_core::fast_hash::{HashMap as CacheMap, HashSet};
+use baremetal_metal::frame_time::{Metric, Timer};
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::host::{DescriptorBackend, NativeHost, PoolWay, TableSlot, span_may_go};
 use super::list::NativeHeap;
+use super::memory::own_range::is_own;
 
 pub(super) struct PoolChunks<Buf> {
     chunk_bytes: u64,
     buffers: RefCell<CacheMap<(usize, usize, usize), Rc<Buf>>>,
     touched: RefCell<HashSet<(usize, u64)>>,
     touched_pools: RefCell<HashSet<usize>>,
+    /// The touched ones as they came ([`addr::Pieces::order`]).
+    order: RefCell<Vec<(usize, u64)>>,
     generation: Cell<u64>,
 }
 
@@ -41,7 +45,7 @@ impl<Buf> PoolChunks<Buf> {
             Some("3") => 8 << 20,
             _ => 0,
         };
-        Self { chunk_bytes, buffers: RefCell::default(), touched: RefCell::default(), touched_pools: RefCell::default(), generation: Cell::new(0) }
+        Self { chunk_bytes, buffers: RefCell::default(), touched: RefCell::default(), touched_pools: RefCell::default(), order: RefCell::default(), generation: Cell::new(0) }
     }
 
     #[cfg(test)]
@@ -60,16 +64,34 @@ impl<Buf> PoolChunks<Buf> {
     pub(super) fn note_touched(&self, pool_id: usize, pool_len: usize, off: usize, len: usize) {
         if self.chunk_bytes == 0 || pool_len == 0 { return; }
         let cb = self.chunk_bytes as usize;
-        let off = off.min(pool_len - 1);
-        let end = off.saturating_add(len.max(1)).min(pool_len);
-        let (c0, c1) = (off / cb, end.saturating_sub(1) / cb);
         let mut touched = self.touched.borrow_mut();
+        let pieces = if is_own(pool_id) {
+            // One buffer holds it, so all of it shows at once. A range over its edge comes with a shorter `pool_len`.
+            let last = (pool_len - 1) / cb;
+            if touched.contains(&(pool_id, last as u64)) { return; }
+            0..=last
+        } else {
+            let off = off.min(pool_len - 1);
+            let end = off.saturating_add(len.max(1)).min(pool_len);
+            off / cb..=end.saturating_sub(1) / cb
+        };
         let mut added = false;
-        for c in c0..=c1 { added |= touched.insert((pool_id, c as u64)); }
+        for c in pieces {
+            if touched.insert((pool_id, c as u64)) {
+                self.order.borrow_mut().push((pool_id, c as u64));
+                added = true;
+            }
+        }
         if added {
             self.touched_pools.borrow_mut().insert(pool_id);
             self.generation.set(self.generation.get().wrapping_add(1));
         }
+    }
+
+    /// Gives `use_` the pieces named so far, or `None` where pools are wrapped whole.
+    pub(super) fn with_pieces<T>(&self, use_: impl FnOnce(Option<&addr::Pieces>) -> T) -> T {
+        let (named, pools, order) = (self.touched.borrow(), self.touched_pools.borrow(), self.order.borrow());
+        use_(self.enabled().then_some(&addr::Pieces { bytes: self.chunk_bytes, named: &named, pools: &pools, order: &order }))
     }
 
     #[inline]
@@ -101,11 +123,18 @@ impl<Buf> PoolChunks<Buf> {
         if touched.len() != prev { self.generation.set(self.generation.get().wrapping_add(1)); }
     }
 
-    pub(super) fn summary(&self) -> String {
+    /// `own`: bytes of the ranges with a pool of their own, whose buffers are whole.
+    pub(super) fn summary(&self, own: u64) -> String {
         if !self.enabled() { return String::new(); }
         let chunks = self.buffers.borrow();
-        let bytes: u64 = chunks.keys().map(|&(_, _, len)| len as u64).sum();
-        format!(" (+ {} chunks / {} touched, {} MiB)", chunks.len(), self.touched.borrow().len(), bytes >> 20)
+        let bytes: u64 = own + chunks.keys().map(|&(_, _, len)| len as u64).sum::<u64>();
+        // The chip sees their pages at two addresses: in the piece, too.
+        let one = self.chunk_bytes as usize;
+        let across: Vec<u64> = chunks.keys().filter(|&&(_, start, len)| !start.is_multiple_of(one) || len > one + addr::PAGE as usize).map(|&(_, _, len)| len as u64).collect();
+        format!(
+            " (+ {} chunks / {} touched, {} MiB; {} across a border, {} MiB)",
+            chunks.len(), self.touched.borrow().len(), bytes >> 20, across.len(), across.iter().sum::<u64>() >> 20
+        )
     }
 
     pub(super) fn record_pool_hit(hits: &mut [Option<PoolWay<Buf>>], ways: usize, hit: PoolWay<Buf>) {
@@ -144,18 +173,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn pool_buffer_span_raw(&self, id: usize, base: usize, pool_len: usize, off: usize, len: usize) -> Result<(Rc<B::Buffer>, usize, usize), String> {
-        let Some((start, end, cache_end)) = chunk_span(self.pool_chunks.chunk_bytes() as usize, pool_len, off, len) else {
+        // A long range has a pool of its own so that each of its pages has one address (`BAREMETAL_OWN_RANGE`).
+        let piece = chunk_span(self.pool_chunks.chunk_bytes() as usize, pool_len, off, len).filter(|_| !is_own(id));
+        let Some((start, end, cache_end)) = piece else {
             return Ok((self.pool_buffer(id, base, pool_len)?, base, base + pool_len));
         };
         let mut chunks = self.pool_chunks.buffers.borrow_mut();
         let buf = match chunks.entry((id, start, end - start)) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(Rc::new(self.backend.wrap_title_memory((base + start) as *mut u8, end - start)?)).clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let _time = Timer::counted(Metric::PieceWrap, Metric::PiecesWrapped);
+                e.insert(Rc::new(self.backend.wrap_title_memory((base + start) as *mut u8, end - start)?)).clone()
+            }
         };
         Ok((buf, base + start, base + cache_end))
     }
 
     pub(super) fn pool_buffer_span(&self, id: usize, base: usize, pool_len: usize, off: usize, len: usize) -> Result<(Rc<B::Buffer>, usize, usize), String> {
+        #[cfg(target_os = "macos")]
+        self.check_own_ranges(id, off);
         if !self.pool_chunks.enabled() || pool_len == 0 || off >= pool_len {
             return Ok((self.pool_buffer(id, base, pool_len)?, base, base + pool_len));
         }
@@ -180,7 +216,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn mapped_root_view_for(&self, heap: &NativeHeap<B>, mapping: Option<&Mapping>, a: u64) -> (u32, u32) {
         if self.pool_chunks.enabled() {
-            if let Some(m) = mapping { self.pool_chunks.note_mapping_addr(m, a); }
+            if let Some(m) = mapping {
+                self.pool_chunks.note_mapping_addr(m, a);
+                if let Some(view) = self.long_root_view(heap, m, a) { return view; }
+            }
             addr::mapped_root_view_chunked(mapping, &mut self.contract.borrow_mut().pairs, heap.count as u32, a, self.pool_chunks.chunk_bytes())
         } else {
             addr::mapped_root_view(mapping, &mut self.contract.borrow_mut().pairs, heap.count as u32, a)

@@ -65,7 +65,12 @@ fn all_usage() -> MTLTextureUsage {
 
 /// A private texture holding `bytes` (rows of `row` bytes).
 fn filled(m: &Metal, q: &Queue, format: MTLPixelFormat, size: [usize; 2], bytes: &[u8]) -> Tex {
-    let t = texture(m, format, size, all_usage(), MTLStorageMode::Private);
+    let usage = match format {
+        // No shader writes a depth texture.
+        MTLPixelFormat::Depth32Float => all_usage() - MTLTextureUsage::ShaderWrite,
+        _ => all_usage(),
+    };
+    let t = texture(m, format, size, usage, MTLStorageMode::Private);
     let row = bytes.len() / size[1];
     let ptr = std::ptr::NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap();
     // SAFETY: the bytes outlive the call, which copies them into a new shared buffer.
@@ -105,7 +110,7 @@ pub(crate) fn picture(m: &Metal, q: &Queue, size: [usize; 2], grey: impl Fn(usiz
 }
 
 /// An RG16Float motion texture from `v(x, y)`, in pixels.
-fn motion(m: &Metal, q: &Queue, size: [usize; 2], v: impl Fn(usize, usize) -> [f32; 2]) -> Tex {
+pub(crate) fn motion(m: &Metal, q: &Queue, size: [usize; 2], v: impl Fn(usize, usize) -> [f32; 2]) -> Tex {
     let px: Vec<u8> = (0..size[1])
         .flat_map(|y| (0..size[0]).map(move |x| (x, y)))
         .flat_map(|(x, y)| v(x, y))
@@ -157,6 +162,11 @@ fn half(v: f32) -> u16 {
 
 /// The red channel of RGBA8 texture `t`, row by row.
 pub(crate) fn read(m: &Metal, q: &Queue, t: &Tex) -> Vec<u8> {
+    read_rgb(m, q, t).chunks(3).map(|p| p[0]).collect()
+}
+
+/// The colours of RGBA8 texture `t`, row by row.
+fn read_rgb(m: &Metal, q: &Queue, t: &Tex) -> Vec<u8> {
     let (w, h) = (t.width(), t.height());
     let dst = m
         .dev
@@ -176,7 +186,7 @@ pub(crate) fn read(m: &Metal, q: &Queue, t: &Tex) -> Vec<u8> {
     cb.waitUntilCompleted();
     // SAFETY: a completed shared buffer of w * h RGBA8 pixels.
     let px = unsafe { std::slice::from_raw_parts(dst.contents().as_ptr().cast::<u8>(), w * h * 4) };
-    px.chunks(4).map(|p| p[0]).collect()
+    px.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
 }
 
 /// The camera of the tests unless one says otherwise: near 0.1, far 1000, 60 degrees.
@@ -269,10 +279,10 @@ fn the_gpu_supports_frame_interpolation() {
 
 /// The title's sizes (1280x720 depth and motion, 1920x1080 colour and output) and formats, with
 /// no temporal scaler attached: which colour formats MetalFX makes an interpolator for, with the
-/// title's Depth32Float_Stencil8 and plain Depth32Float depth and RG16Float motion.
+/// title's Depth32Float_Stencil8, plain Depth32Float and R32Float depth and RG16Float motion.
 ///
 /// Measured on an M5 Max (macOS 27.2): every one of them, 8-bit, sRGB, 10-bit and half float,
-/// with either depth. MetalFX asks for shader read of colour, depth and motion, and only render
+/// with either true depth. MetalFX asks for shader read of colour, depth and motion, and only render
 /// target of the output.
 #[test]
 fn the_title_formats_and_sizes_make_an_interpolator() {
@@ -291,6 +301,7 @@ fn the_title_formats_and_sizes_make_an_interpolator() {
         for depth in [
             MTLPixelFormat::Depth32Float_Stencil8,
             MTLPixelFormat::Depth32Float,
+            MTLPixelFormat::R32Float,
         ] {
             let title = InterpolateDesc {
                 input: [1280, 720],
@@ -315,6 +326,7 @@ fn the_title_formats_and_sizes_make_an_interpolator() {
             [
                 (c, MTLPixelFormat::Depth32Float_Stencil8),
                 (c, MTLPixelFormat::Depth32Float),
+                (c, MTLPixelFormat::R32Float),
             ]
         })
         .collect();
@@ -643,4 +655,339 @@ fn one_frame_costs_this_long() {
         ms[ms.len() - 1]
     );
     assert!(median < 16.0, "median {median} ms");
+}
+
+/// A road sign going past in front of ground that moves too, under black bars, as the title's
+/// frames are: 1920x1080 pictures, 1120x630 depth and motion. The lettering repeats about every
+/// 18 pixels and moves 24 a frame, so its motion cannot be guessed from the two pictures.
+mod passing {
+    pub const OUT: [usize; 2] = [1920, 1080];
+    pub const IN: [usize; 2] = [1120, 630];
+    /// Output pixels a frame.
+    pub const SIGN: [i32; 2] = [24, -8];
+    pub const GROUND: [i32; 2] = [12, -4];
+    /// The rows of a bar in the depth and motion, and what stands there: the title writes neither.
+    pub const BAR: usize = 19;
+    pub const UNWRITTEN: f32 = -10000.0;
+
+    fn hash(x: i32, y: i32) -> u32 {
+        let h = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77);
+        let h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
+        h ^ (h >> 13)
+    }
+
+    /// The sign's left, top, width and height at `half` half frames.
+    pub fn sign(half: i32) -> [i32; 4] {
+        [700 + SIGN[0] * half / 2, 500 + SIGN[1] * half / 2, 240, 260]
+    }
+
+    pub fn on_sign(x: i32, y: i32, half: i32) -> bool {
+        let [left, top, w, h] = sign(half);
+        (left..left + w).contains(&x) && (top..top + h).contains(&y)
+    }
+
+    pub fn in_bar(y: i32) -> bool {
+        let bar = (BAR * OUT[1] / IN[1] + 1) as i32;
+        !(bar..OUT[1] as i32 - bar).contains(&y)
+    }
+
+    /// The picture's grey at `half` half frames.
+    pub fn grey(x: usize, y: usize, half: i32) -> u8 {
+        let (x, y) = (x as i32, y as i32);
+        if in_bar(y) {
+            return 0;
+        }
+        if on_sign(x, y, half) {
+            // Letters of 5 by 7 dots of 3 pixels, 3 pixels apart.
+            let [left, top, ..] = sign(half);
+            let (x, y) = (x - left, y - top);
+            let dot = x % 18 < 15 && y % 24 < 21 && hash(x / 3, y / 3) % 2 == 0;
+            return if dot { 235 } else { 50 };
+        }
+        // Leaves of 4 pixels on hills of 48.
+        let (x, y) = (x - GROUND[0] * half / 2 + 4096, y - GROUND[1] * half / 2 + 4096);
+        let hill = |x: i32, y: i32| (hash(x, y) % 80) as i32;
+        let (cx, cy, fx, fy) = (x / 48, y / 48, x % 48, y % 48);
+        let row = |y| (hill(cx, y) * (48 - fx) + hill(cx + 1, y) * fx) / 48;
+        let leaf = (hash(x / 4, y / 4) % 40) as i32;
+        (70 + (row(cy) * (48 - fy) + row(cy + 1) * fy) / 48 + leaf) as u8
+    }
+
+    /// Where input pixel `x`, `y` lies in the picture.
+    fn at(x: usize, y: usize) -> (i32, i32) {
+        let to = |n: usize, i: usize| ((2 * n + 1) * OUT[i] / (2 * IN[i])) as i32;
+        (to(x, 0), to(y, 1))
+    }
+
+    /// The title's motion at `half`: last position minus this one, in input pixels.
+    pub fn motion(x: usize, y: usize, half: i32, bar: f32) -> [f32; 2] {
+        if !(BAR..IN[1] - BAR).contains(&y) {
+            return [bar; 2];
+        }
+        let (px, py) = at(x, y);
+        let by = if on_sign(px, py, half) { SIGN } else { GROUND };
+        [0, 1].map(|i| -by[i] as f32 * IN[i] as f32 / OUT[i] as f32)
+    }
+
+    /// Its depth, 1 near: the bars nearest, the sign before the ground.
+    pub fn depth(x: usize, y: usize, half: i32) -> f32 {
+        let (px, py) = at(x, y);
+        if !(BAR..IN[1] - BAR).contains(&y) {
+            1.0
+        } else if on_sign(px, py, half) {
+            0.03
+        } else {
+            0.002 + 0.006 * y as f32 / IN[1] as f32
+        }
+    }
+}
+
+/// [`passing::motion`] leads from each pixel to where it was a frame before (no GPU).
+#[test]
+fn the_passing_sign_was_where_its_motion_says() {
+    use passing::{IN, OUT, grey, motion, sign};
+    let [left, top, w, h] = sign(8).map(|n| n as usize);
+    let on_sign = (0..w * h / 97).map(|i| (left + 97 * i % w, top + 97 * i / w));
+    let on_ground = (0..5000).map(|i| (300 + 7 * i % 300, 100 + 7 * i / 300));
+    for (x, y) in on_sign.chain(on_ground) {
+        let v = motion(x * IN[0] / OUT[0], y * IN[1] / OUT[1], 8, 0.0);
+        let was = [0, 1].map(|i| ([x, y][i] as f32 + v[i] * OUT[i] as f32 / IN[i] as f32).round() as usize);
+        assert_eq!(grey(was[0], was[1], 6), grey(x, y, 8), "{x},{y} by {v:?}");
+    }
+}
+
+/// The title's motion, in pixels of its own texture, keeps a passing sign's lettering. Prints the mean
+/// difference (of 255) between the generated picture and the true one halfway: on the sign, on a
+/// ring of 24 pixels around it, in the bars, in the 12 columns where new ground comes in, and
+/// everywhere else.
+///
+/// Measured on an M5 Pro (macOS 27.2.1), sign / ring / bars / edge / rest: without motion, on flat
+/// depth 39.6 / 7.6 / 0 / 6.5 / 3.2; with the title's motion 0 / 1.6 / 2.0 / 3.7 / 0.3; with that
+/// scaled to the picture's pixels 25.0 / 9.6 / 9.9 / 6.8 / 3.6, with the other sign 30.5 on the
+/// sign. The 2.0 in the bars come from the motion the title does not write there. Other camera
+/// values and a jitter changed nothing.
+#[test]
+fn a_passing_sign_keeps_its_lettering_by_the_titles_motion() {
+    use passing::{GROUND, IN, OUT, UNWRITTEN};
+    let Some((m, q)) = gpu() else { return };
+    let last = 5usize;
+    let half = 2 * last as i32 - 1;
+    let pictures: Vec<Tex> = (0..=last)
+        .map(|n| picture(&m, &q, OUT, |x, y| passing::grey(x, y, 2 * n as i32)))
+        .collect();
+    let area = |x: i32, y: i32| {
+        let [left, top, w, h] = passing::sign(half);
+        let near = (left - 24..left + w + 24).contains(&x) && (top - 24..top + h + 24).contains(&y);
+        if passing::in_bar(y) {
+            2
+        } else if passing::on_sign(x, y, half) {
+            0
+        } else if near {
+            1
+        } else if x < GROUND[0] {
+            3
+        } else {
+            4
+        }
+    };
+    let truth: Vec<(usize, f64)> = (0..OUT[0] * OUT[1])
+        .map(|i| (i % OUT[0], i / OUT[0]))
+        .map(|(x, y)| (area(x as i32, y as i32), passing::grey(x, y, half).into()))
+        .collect();
+    let written = crate::present_cut::CutDetector::new(&m.dev).unwrap();
+    // Whether the title's motion is given, its depth and in which format, and whether the unwritten
+    // motion is taken out.
+    let made = |name: &str, moves: bool, deep: Option<MTLPixelFormat>, clean: bool| {
+        let depth = deep.unwrap_or(MTLPixelFormat::Depth32Float);
+        let it = Interpolator::new(
+            &m.dev,
+            InterpolateDesc { input: IN, output: OUT, depth, ..desc(MTLPixelFormat::RGBA8Unorm) },
+        )
+        .expect("interpolator");
+        let mut f = fixed(&m, &q, IN, OUT);
+        for n in 1..=last {
+            let now = 2 * n as i32;
+            let title = motion(&m, &q, IN, |x, y| match moves {
+                true => passing::motion(x, y, now, UNWRITTEN),
+                false => [0.0; 2],
+            });
+            let mv = motion(&m, &q, IN, |_, _| [0.0; 2]);
+            let cb = q.commandBuffer().unwrap();
+            if clean {
+                written.motion(&cb, &title, &mv).unwrap();
+            }
+            if deep.is_some() {
+                let px: Vec<u8> = (0..IN[0] * IN[1])
+                    .flat_map(|i| passing::depth(i % IN[0], i / IN[0], now).to_le_bytes())
+                    .collect();
+                f.depth = filled(&m, &q, depth, IN, &px);
+            }
+            let mv = if clean { &mv } else { &title };
+            it.encode(&cb, &f.frame(&pictures[n], &pictures[n - 1], mv, CAMERA, n == 1))
+                .expect("a fitting frame encodes");
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+        }
+        let out = read(&m, &q, &f.output);
+        let mut sums = [(0.0, 0u32); 5];
+        for ((area, grey), &got) in truth.iter().zip(&out) {
+            sums[*area].0 += (f64::from(got) - grey).abs();
+            sums[*area].1 += 1;
+        }
+        let e = sums.map(|(sum, n)| sum / f64::from(n));
+        eprintln!(
+            "passing sign: {name:<32} sign {:6.2} ring {:6.2} bars {:6.2} edge {:6.2} rest {:6.2}",
+            e[0], e[1], e[2], e[3], e[4]
+        );
+        e
+    };
+    let none = made("no motion, flat depth", false, None, false);
+    made("the title's", true, Some(MTLPixelFormat::Depth32Float), false);
+    made("its motion, flat depth", true, None, true);
+    // The host gives the title's depth in this format.
+    let ours = made("the title's, none in the bars", true, Some(MTLPixelFormat::R32Float), true);
+    for (i, most) in [1.0, 3.0, 0.1, 5.0, 1.0].into_iter().enumerate() {
+        assert!(ours[i] <= most, "{ours:?}");
+    }
+    assert!(ours[0] < none[0] / 10.0, "{ours:?} against {none:?} without motion");
+}
+
+/// How well the forms the game has make a real picture again: of five frames in a row that
+/// `BAREMETAL_DUMP_PRESENTS` saved in `scene`, the picture between the third and the fifth, against
+/// the real fourth. `INTERP_FRAMES` is the folder. For each form the mean difference (of 255), that
+/// of the worst hundredth of the 40 by 40 squares, and the time on the GPU; the pictures are
+/// written there as `middle_<frame>.<form>.ppm`.
+///
+/// The steps are twice as long as the game's, so everything moves twice as far.
+#[test]
+#[ignore = "takes a folder of frames saved in a run (INTERP_FRAMES)"]
+fn saved_frames_are_made_again() {
+    let dir = std::path::PathBuf::from(std::env::var("INTERP_FRAMES").expect("INTERP_FRAMES"));
+    let Some((m, q)) = gpu() else { return };
+    let file = |n: u64, name: &str| dir.join(format!("generated_{n}.{name}"));
+    let mut frames: Vec<u64> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|f| f.ok()?.file_name().to_str()?.strip_prefix("generated_")?.strip_suffix(".motion.bin")?.parse().ok())
+        .collect();
+    frames.sort_unstable();
+    let written = crate::present_cut::CutDetector::new(&m.dev).unwrap();
+    let mut groups = 0;
+    // `first` is the second frame of the five: the picture before it is saved beside it.
+    for first in frames.iter().copied().filter(|n| (1..4).all(|k| frames.binary_search(&(n + k)).is_ok())) {
+        let ppm = |n, name| crate::present_interp::tests::ppm_file(&file(n, name));
+        let (w, h, _) = ppm(first, "interp-prev.ppm");
+        let real: Vec<Vec<u8>> = std::iter::once(ppm(first, "interp-prev.ppm"))
+            .chain((0..4).map(|k| ppm(first + k, "interp-next.ppm")))
+            .map(|p| p.2)
+            .collect();
+        let vectors = |n| -> Vec<[f32; 2]> {
+            let px = std::fs::read(file(n, "motion.bin")).unwrap();
+            let read = |b: &[u8]| from_half(u16::from_le_bytes([b[0], b[1]]));
+            px.chunks_exact(4).map(|p| [read(&p[..2]), read(&p[2..])]).collect()
+        };
+        let texels = vectors(first).len();
+        // The title renders at the picture's shape.
+        let iw = ((texels * w) as f64 / h as f64).sqrt().round() as usize;
+        let input = [iw, texels / iw];
+        assert_eq!(input[0] * input[1], texels);
+        // Where each pixel of frame `n` was two frames before.
+        let two_back = |n: u64| -> Vec<u8> {
+            let (now, before) = (vectors(n), vectors(n - 1));
+            let known = |v: [f32; 2]| if v[0] < -5000.0 { [0.0; 2] } else { v };
+            (0..texels)
+                .flat_map(|i| {
+                    let v = known(now[i]);
+                    let was = [(i % iw) as f32 + v[0], (i / iw) as f32 + v[1]];
+                    let was = [0, 1].map(|k| was[k].round().clamp(0.0, input[k] as f32 - 1.0) as usize);
+                    let u = known(before[was[1] * iw + was[0]]);
+                    [v[0] + u[0], v[1] + u[1]]
+                })
+                .flat_map(|c| to_half(c).to_le_bytes())
+                .collect()
+        };
+        let upload = |rgb: &[u8]| {
+            let px: Vec<u8> = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+            filled(&m, &q, MTLPixelFormat::RGBA8Unorm, [w, h], &px)
+        };
+        let pictures = [0, 2, 4].map(|k| upload(&real[k]));
+        let truth = &real[3];
+        let say = |form: &str, rgb: &[u8], ms: f64| {
+            let mut squares = vec![(0u64, 0u64); w.div_ceil(40) * h.div_ceil(40)];
+            for (i, (a, b)) in rgb.chunks_exact(3).zip(truth.chunks_exact(3)).enumerate() {
+                let s = &mut squares[i / w / 40 * w.div_ceil(40) + i % w / 40];
+                s.0 += a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+                s.1 += 3;
+            }
+            let all = squares.iter().fold((0, 0), |a, s| (a.0 + s.0, a.1 + s.1));
+            let mut worst: Vec<f64> = squares.iter().map(|s| s.0 as f64 / s.1 as f64).collect();
+            worst.sort_by(|a, b| b.total_cmp(a));
+            worst.truncate(worst.len().div_ceil(100));
+            eprintln!(
+                "saved frame {}: {form:<8} all {:6.2} worst squares {:6.2}  {ms:.2} ms",
+                first + 2,
+                all.0 as f64 / all.1 as f64,
+                worst.iter().sum::<f64>() / worst.len() as f64
+            );
+        };
+        let mixed: Vec<u8> = real[2].iter().zip(&real[4]).map(|(a, b)| a.midpoint(*b)).collect();
+        say("mixed", &mixed, 0.0);
+        for (form, depth) in [("on", MTLPixelFormat::Depth32Float), ("scene", MTLPixelFormat::R32Float)] {
+            let wants = InterpolateDesc { input, output: [w, h], depth, ..desc(MTLPixelFormat::RGBA8Unorm) };
+            let it = Interpolator::new(&m.dev, wants).expect("interpolator");
+            let mut f = fixed(&m, &q, input, [w, h]);
+            let mut ms = 0.0;
+            // The first step twice: MetalFX shows nothing new in the first two after a reset.
+            for (step, (n, now)) in [(first + 1, 1), (first + 1, 1), (first + 3, 2)].into_iter().enumerate() {
+                let mv = if form == "scene" {
+                    f.depth = filled(&m, &q, depth, input, &std::fs::read(file(n, "depth.bin")).unwrap());
+                    let title = filled(&m, &q, MTLPixelFormat::RG16Float, input, &two_back(n));
+                    let mv = motion(&m, &q, input, |_, _| [0.0; 2]);
+                    let cb = q.commandBuffer().unwrap();
+                    written.motion(&cb, &title, &mv).unwrap();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    mv
+                } else {
+                    motion(&m, &q, input, |_, _| [0.0; 2])
+                };
+                let cb = q.commandBuffer().unwrap();
+                it.encode(&cb, &f.frame(&pictures[now], &pictures[now - 1], &mv, CAMERA, step == 0))
+                    .expect("a fitting frame encodes");
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+                ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+            }
+            let rgb = read_rgb(&m, &q, &f.output);
+            say(form, &rgb, ms);
+            let ppm = [format!("P6\n{w} {h}\n255\n").into_bytes(), rgb].concat();
+            std::fs::write(dir.join(format!("middle_{}.{form}.ppm", first + 2)), ppm).unwrap();
+        }
+        groups += 1;
+    }
+    assert!(groups > 0, "no five frames in a row in {dir:?}");
+}
+
+/// The value of half-float bits.
+fn from_half(bits: u16) -> f32 {
+    let sign = if bits >> 15 == 0 { 1.0 } else { -1.0 };
+    let (exp, frac) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023) / 1024.0);
+    match exp {
+        0 => sign * frac * 2f32.powi(-14),
+        _ => sign * (1.0 + frac) * 2f32.powi(exp - 15),
+    }
+}
+
+/// [`half`] for any value: small ones are 0, large ones the largest.
+fn to_half(v: f32) -> u16 {
+    if v.abs() < 1.0 / 16384.0 { 0 } else { half(v.clamp(-65504.0, 65504.0)) }
+}
+
+#[test]
+fn halves_go_there_and_back() {
+    for v in [0.0, 1.0, -1.0, 0.5, -10000.0, 13.375, -0.0625, 65504.0] {
+        assert_eq!(from_half(to_half(v)), v);
+    }
+    assert_eq!(to_half(1e-7), 0);
 }

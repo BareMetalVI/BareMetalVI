@@ -15,23 +15,29 @@
 //! whose state a run notes (`solid_ahead`).
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use baremetal_gpu::native::{compute_ahead, shaders, solid_ahead};
+use baremetal_gpu::native::{compute_ahead, first_drive, shaders, solid_ahead};
 use baremetal_shader::HwStage;
 use baremetal_shader::emit::HostShader;
 
+use crate::own_copy;
+
 /// Returns whether [`pipelines`] is to make every compute program's (`BAREMETAL_COMPUTE_AHEAD`).
 pub fn native(jobs: Option<usize>) -> anyhow::Result<bool> {
-    let dir = baremetal_core::Config::load()?.cache_subdir("native-shaders")?;
+    let config = baremetal_core::Config::load()?;
+    let dir = config.cache_subdir("native-shaders")?;
     let every = compute_ahead::every(&dir).map_err(anyhow::Error::msg)?;
     let Some(cache) = baremetal_gpu::shader_cache::use_native_cache(dir.clone()) else {
         anyhow::bail!("no native shader cache in {}", dir.display());
     };
+    if let (Some(_), Some(title)) = (first_drive::due(), &config.game_dir) {
+        keep_copy(title);
+    }
     let files = shaders::kept();
     anyhow::ensure!(
         !files.is_empty(),
@@ -97,7 +103,7 @@ fn each<T: Sync>(
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         let work = || {
-            while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)).filter(|_| !first_drive::skipped()) {
                 let k = match make(item) {
                     Some((true, _)) => 0,
                     Some((false, true)) => 1,
@@ -310,9 +316,11 @@ impl TranslationEta {
 }
 
 /// Where the prewarm before the title is, for the window: the step (0 none, 1 translating, 2
-/// compiling compute pipelines, 3 those of solid objects), how many of how many are done, how many
-/// were refused, since when.
+/// compiling compute pipelines, 3 those of solid objects, 4 translating for those), how many of how
+/// many are done, how many were refused, since when.
 pub struct Progress {
+    /// This is the one-time work of a first start (`first_drive`).
+    once: AtomicBool,
     step: AtomicUsize,
     total: AtomicUsize,
     done: AtomicUsize,
@@ -333,6 +341,7 @@ pub static PROGRESS: Progress = Progress::new();
 impl Progress {
     const fn new() -> Self {
         Progress {
+            once: AtomicBool::new(false),
             step: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
@@ -356,6 +365,12 @@ impl Progress {
 
     /// What to show, and how far along the bar is (0 to 1); `None` when nothing is being prepared.
     pub fn shown(&self) -> Option<(String, f64)> {
+        let (text, bar) = self.shown_step()?;
+        let once = self.once.load(Ordering::Relaxed);
+        Some((if once { once_text(self.step.load(Ordering::Relaxed), &text) } else { text }, bar))
+    }
+
+    fn shown_step(&self) -> Option<(String, f64)> {
         let since = self.since.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = (*since)?.elapsed();
         let [step, done, total, refused] =
@@ -395,6 +410,13 @@ impl Progress {
     }
 }
 
+/// The `text` of a `step` while a first start does its one-time work, which goes through the steps 1, 2, 4 and 3.
+fn once_text(step: usize, text: &str) -> String {
+    let part = [1, 2, 4, 3].iter().position(|&s| s == step).map_or(0, |at| at + 1);
+    let count = text.split_once(": ").map_or(text, |(_, count)| count);
+    format!("Only this once, part {part} of 4: {count}. Esc: play now")
+}
+
 fn compute_eta(
     done: usize,
     total: usize,
@@ -420,6 +442,7 @@ fn progress_text(
         1 => "Preparing shaders",
         2 => "Compiling compute pipelines",
         3 => "Preparing pipelines of solid objects",
+        4 => "Preparing shaders of solid objects",
         _ => return None,
     };
     let done = done.min(total);
@@ -476,16 +499,61 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
 /// are made into the host's library, while the window shows [`PROGRESS`]. The title's own timers
 /// start with it, and it trips its watchdog after 30 s without a frame, so this cannot wait inside
 /// the title. A warm cache makes it a few seconds of reading. Refusals are counted and shown, never fatal.
-pub fn before_title() {
-    prepare(false);
-}
-
-/// [`before_title`]; with `every`, also the compute pipelines no run bound yet.
-fn prepare(every: bool) {
+/// The first start makes everything ([`first_drive`]) from the title in `title_dir`.
+pub fn before_title(title_dir: &Path) {
     if !baremetal_core::switches::PREWARM_FIRST.on() {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
     }
+    let Some(work) = first_drive::due() else {
+        prepare(false);
+        return;
+    };
+    keep_copy(title_dir);
+    PROGRESS.once.store(true, Ordering::Relaxed);
+    make_all(work);
+    PROGRESS.once.store(false, Ordering::Relaxed);
+}
+
+/// The one-time `work`: every program is made and in the archive, unless the player skips it.
+fn make_all(work: first_drive::Due) {
+    let started = Instant::now();
+    let made = prepare(true);
+    let compiled = started.elapsed().as_secs();
+    while !first_drive::skipped() && baremetal_gpu::save_pipeline_archives(Duration::from_secs(60)) > 0 {}
+    work.done(made);
+    tracing::info!(
+        made,
+        skipped = first_drive::skipped(),
+        compiled_secs = compiled,
+        secs = started.elapsed().as_secs(),
+        "all programs made before the title"
+    );
+}
+
+/// Keeps the containers and pipelines of the player's own copy, as a run keeps those the title creates.
+fn keep_copy(title_dir: &Path) {
+    let started = Instant::now();
+    match own_copy::keep(&title_dir.join("shaders.rpf")) {
+        Some([containers, pipelines]) => tracing::info!(
+            containers,
+            pipelines,
+            ms = started.elapsed().as_millis() as u64,
+            "programs of the player's copy"
+        ),
+        None => tracing::warn!("no programs to read in the player's copy: only those of earlier runs are made"),
+    }
+}
+
+/// Esc during the one-time work of a first start: the title starts now and makes the rest as it needs it.
+pub fn skip() {
+    if PROGRESS.once.load(Ordering::Relaxed) {
+        first_drive::skip();
+    }
+}
+
+/// [`before_title`]; with `every`, also the compute pipelines no run bound yet. Returns how many it made.
+fn prepare(every: bool) -> usize {
     let dated = shaders::kept().into_iter().filter_map(|p| {
         let metadata = std::fs::metadata(&p).ok()?;
         Some((p, metadata.modified().ok()?, metadata.len()))
@@ -496,7 +564,7 @@ fn prepare(every: bool) {
     let first: Vec<&str> = first.lines().map(str::trim).collect();
     let (files, sizes): (Vec<_>, Vec<_>) = select(dated.collect(), &first).into_iter().unzip();
     if files.is_empty() {
-        return;
+        return 0;
     }
     let started = Instant::now();
     let workers = cores().min(files.len());
@@ -511,8 +579,9 @@ fn prepare(every: bool) {
     } else {
         first.iter().copied().collect()
     };
-    let ([cached_ok, translated, refused, damaged, cached_refused], compute, unbound) =
+    let ([cached_ok, translated, refused, damaged, cached_refused], compute, mut unbound) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
+    let names: HashSet<String> = compute.iter().map(|(name, _)| name.replace("compute ", "")).collect();
     tracing::info!(
         containers = files.len(),
         cached = cached_ok + cached_refused,
@@ -528,8 +597,10 @@ fn prepare(every: bool) {
     PROGRESS.start(2, shaders, None);
     let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
     let secs = compiling.elapsed().as_secs();
-    if every {
-        solid(true);
+    let solids = if every { solid(true) } else { 0 };
+    if first_drive::skipped() {
+        let left = |file: &PathBuf| file.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(n));
+        unbound = files.into_iter().filter(left).collect();
     }
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
@@ -551,14 +622,23 @@ fn prepare(every: bool) {
     if let Some(places) = shaders::second_forms_by_place() {
         tracing::info!("second forms by place: {places}");
     }
+    p.made + solids
 }
 
 /// The pipelines that `solid_ahead` keeps: with `every` all are compiled. A start
 /// reads them while the title loads: that takes 10 to 30 s, and the first world more.
-fn solid(every: bool) {
+fn solid(every: bool) -> usize {
     let list = solid_ahead::list();
     if list.is_empty() {
-        return;
+        return 0;
+    }
+    if PROGRESS.once.load(Ordering::Relaxed) {
+        PROGRESS.start(4, list.len(), None);
+        each(&list, cores(), "noted pipelines", |solid| {
+            let made = solid.translate();
+            PROGRESS.done.fetch_add(1, Ordering::Relaxed);
+            made
+        });
     }
     let (began, pipelines) = (Instant::now(), list.len());
     let unseen = AtomicUsize::new(0);
@@ -579,6 +659,7 @@ fn solid(every: bool) {
         secs = began.elapsed().as_secs(),
         "pipelines of solid objects made ahead"
     );
+    p.made
 }
 
 /// `translate --cache --pipelines`: what [`before_title`] makes, into the archive the next run reads. For a new
@@ -594,6 +675,11 @@ pub fn pipelines(every: bool) {
             }
         }
     });
+    if let Some(work) = first_drive::due() {
+        return make_all(work);
+    }
+    // What still compiles when the command ends is lost, so here too the slowest get their time.
+    baremetal_gpu::PATIENT.store(baremetal_core::switches::COMPILE_AGAIN.on(), Ordering::Relaxed);
     prepare(every);
     while baremetal_gpu::save_pipeline_archives(Duration::from_secs(60)) > 0 {}
 }
@@ -621,9 +707,8 @@ fn translate(
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let job = jobs.get(index);
-                        let Some(file) = files.get(job.map_or(index, |job| job.index)) else {
-                            break;
-                        };
+                        let file = files.get(job.map_or(index, |job| job.index)).filter(|_| !first_drive::skipped());
+                        let Some(file) = file else { break };
                         let measurement = job.map(|job| (*job, Instant::now()));
                         let k = match shaders::read_kept(file) {
                             None => 3,
@@ -689,6 +774,12 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_start_says_that_it_is_once_and_how_to_leave_it() {
+        let (text, _) = progress_text(4, 512, 3844, 0, Some(70)).unwrap();
+        assert_eq!(once_text(4, &text), "Only this once, part 3 of 4: 512 / 3844, about 1 min 10 s left. Esc: play now");
+    }
 
     /// A container a run kept is, after the warm-up, where the run looks for
     /// its translation; a second warm-up finds it there, and a damaged file

@@ -258,7 +258,7 @@ const CS_CASES: &[(&str, &str)] = &[
         }"#,
     ),
     // Each side of a per-group branch leaves a compare in VCC; the select
-    // after the join reads the joined mask (as `postfx_splines` does).
+    // after the join reads the joined mask (as one of the title's programs does).
     (
         "select on joined compares",
         r#"CS {
@@ -906,7 +906,7 @@ fn translated_shaders_draw_as_pc_ones() {
             super::validator::Validator::default_path().as_deref(),
         ) {
             for s in [&vs_c, &ps_c] {
-                v.validate(&mut s.dxil.clone())
+                v.validate(&mut s.dxil.to_vec())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
             }
         }
@@ -1022,7 +1022,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut ms_c.dxil.clone())
+            v.validate(&mut ms_c.dxil.to_vec())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         let (root_t, pso_t) = host.mesh_pipeline(&ms_c, &ps_c).unwrap();
@@ -1220,7 +1220,7 @@ fn cube_gradients_pick_the_level() {
     if let Ok(mut v) =
         super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
     {
-        v.validate(&mut cs_c.dxil.clone()).unwrap();
+        v.validate(&mut cs_c.dxil.to_vec()).unwrap();
     }
     let cs_p = compile(&pc, &dir, src, "cs", "cs_6_5");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1471,7 +1471,7 @@ fn translated_compute_matches_pc() {
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut cs_c.dxil.clone())
+            v.validate(&mut cs_c.dxil.to_vec())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         let (root_t, pso_t) = match host.compute_pipeline(&cs_c) {

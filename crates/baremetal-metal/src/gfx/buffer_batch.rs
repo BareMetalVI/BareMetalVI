@@ -8,7 +8,8 @@ impl Heap {
         assert!(index < self.count);
         // SAFETY: the checked slot is live inside coherent `StorageModeShared` memory and the
         // caller excludes concurrent GPU writes during host reads.
-        unsafe { self.contents_ptr().add(index).read() }
+        let words = unsafe { self.contents_ptr().add(index).read() };
+        self.marks.as_ref().map_or(words, |marks| marks.under(index, words))
     }
 
     #[inline]

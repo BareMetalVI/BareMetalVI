@@ -227,6 +227,12 @@ impl<R, V> Dense<R, V> {
         })
     }
 
+    /// Whether the residency set holds what entry `index` names, as of the last reconciliation.
+    pub fn is_committed(&self, index: usize) -> bool {
+        let id = self.slot(index).map_or(0, |slot| slot.allocation);
+        self.allocations[id as usize].as_ref().is_some_and(|a| a.committed)
+    }
+
     #[inline]
     pub fn is_read_only(&self, index: usize) -> bool {
         self.slot(index).is_some_and(|slot| slot.read_only())

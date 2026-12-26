@@ -30,6 +30,7 @@ pub mod native;
 pub mod prepare;
 pub mod resolve;
 pub mod resolution;
+pub mod stream_pool;
 pub mod title_async;
 pub mod world_detail;
 

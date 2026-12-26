@@ -891,6 +891,7 @@ fn apply_prepared_deferred(
                 apply_realize_fast(t, scratch, realize, placed_key, true, unseen);
                 if mirror
                     && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
+                    && !t.hold_entry(placed_key, handle)
                 {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
@@ -915,7 +916,9 @@ fn apply_prepared_deferred(
                     }
                 }
                 apply_realize_fast(t, scratch, realize, placed_key, false, false);
-                if let Some((heap, index, readable)) = resolved {
+                if let Some((heap, index, readable)) = resolved
+                    && !t.hold_entry(placed_key, handle)
+                {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
             }
@@ -2088,6 +2091,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
+        super::textures::bake::list_split::wake_ahead(lists);
         // Coalesce deferred descriptor mirrors and look up view records off `TITLE` before sync.
         let mut prepared_sync = prepare_deferred_offlock();
         let mut jobs = with_title_draining_kind(Metric::HoldSync, &mut prepared_sync, |t| {
@@ -2192,6 +2196,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     let mut prepared_submit = prepare_deferred_offlock();
     handoff.arm();
     with_title_draining_kind(Metric::HoldSubmit, &mut prepared_submit, |t| {
+        t.show_loaded();
         let asked = t.show_grown();
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
@@ -2424,7 +2429,9 @@ pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
         drain_barrier_owned(t);
     }
     if super::textures::barrier_ownership() || super::textures::written_before_sync() {
-        for key in t.host.take_gpu_written() {
+        let written = t.host.take_gpu_written();
+        frame_time::count(Metric::WrittenBefore, written.len() as u64);
+        for key in written {
             t.gpu_written(key);
         }
     }
@@ -2911,6 +2918,8 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With it the drain leaves the entry of a texture that is not loaded yet to the submission.
+    let _off = super::textures::switch::force_off(super::textures::switch::LOADED_ENTRIES);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3076,8 +3085,9 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // With it `old`, whose entry goes to another view at once, has no texture to cover.
-    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
+    // With the first `old`, whose entry goes to another view at once, has no texture to cover; with the second the drain
+    // leaves its entry to the submission.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS | super::textures::switch::LOADED_ENTRIES);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3199,8 +3209,9 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // With it `old`, whose entry goes to another view at once, has no texture to cover.
-    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
+    // With the first `old`, whose entry goes to another view at once, has no texture to cover; with the second the drain
+    // leaves its entry to the submission.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS | super::textures::switch::LOADED_ENTRIES);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3868,6 +3879,7 @@ fn present_now(queue: usize, keys: &[usize]) {
     fence_access::prepare_queue(queue);
     let mut prepared = prepare_deferred_offlock();
     let shown = with_title_draining_kind(Metric::HoldOther, &mut prepared, |t| {
+        super::vertex_stride::again(t);
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
@@ -3891,8 +3903,18 @@ fn present_now(queue: usize, keys: &[usize]) {
     );
 }
 
-/// `BAREMETAL_FRAME_PACE_TARGET`, read once: the in-flight command buffers a present waits down to.
+/// The in-flight command buffers a present waits down to: `BAREMETAL_FRAME_PACE_TARGET`, or the
+/// default in a phase of an A/B run without it.
 fn frame_pace_target() -> u64 {
+    if super::ab::Switch::FramePace.enabled(true) {
+        frame_pace_at_launch()
+    } else {
+        baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS
+    }
+}
+
+/// `BAREMETAL_FRAME_PACE_TARGET`, read once.
+pub(super) fn frame_pace_at_launch() -> u64 {
     static TARGET: OnceLock<u64> = OnceLock::new();
     *TARGET.get_or_init(|| {
         let default = baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS;
@@ -5576,7 +5598,11 @@ fn make_host_pipe(
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
-            (Some(g), Ok(linked)) => linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash)),
+            (Some(g), Ok(linked)) => {
+                let made = linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash));
+                super::whole_wires::pair(t, mesh, pixel, &linked, g, &made);
+                made
+            }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
                 Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -5658,6 +5684,7 @@ fn make_host_pipe(
             Some(vs) => {
                 let made = t.render_pipe(vs, find("pixel"), &g, &name);
                 super::light_layers::pair(t, &stages, vs, find("pixel"), &g, &made);
+                super::vertex_stride::pair(t, vs, find("pixel"), &g, &name, &made);
                 made
             }
             None => {
@@ -5701,7 +5728,8 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
-    let prepared = in_rounds(&shaders, done, |t, open| t.prepare_compute_round(open));
+    // No title yet: nobody waits for the lock between the rounds.
+    let prepared = in_rounds(super::shaders::ToMake::all(&shaders), done, std::time::Duration::from_millis(5), |t, open| t.prepare_compute_round(open));
     with_title(|t| t.pair_second_forms(&shaders));
     if super::shaders::second_bits() != 0 {
         let programs = with_title(|t| t.host.second_forms.borrow().len());
@@ -5710,11 +5738,12 @@ pub fn prepare_compute(
     prepared
 }
 
-/// The rounds of [`prepare_compute`]: `round` gets what is open and returns what still is, how many
-/// it made and how many failed.
+/// The rounds of [`prepare_compute`], `pause` apart: `round` gets what is open and returns what still
+/// is, how many it made and how many failed.
 pub(super) fn in_rounds<T>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     done: &std::sync::atomic::AtomicUsize,
+    pause: std::time::Duration,
     mut round: impl FnMut(&mut MetalTitle, Vec<T>) -> (Vec<T>, usize, usize),
 ) -> PreparedCompute {
     // A queued Metal compile owns a copy of its DXIL (#8), so only so many are open. The next one
@@ -5726,15 +5755,18 @@ pub(super) fn in_rounds<T>(
     let mut waiting = items.into_iter();
     let total = waiting.len();
     let mut open = Vec::new();
-    loop {
+    while !super::first_drive::skipped() {
         open.extend(waiting.by_ref().take(OPEN - open.len()));
         let Some((still, m, f)) = with_title(|t| round(t, std::mem::take(&mut open))) else { break };
         (open, made, failed) = (still, made + m, failed + f);
         done.store(total - waiting.len() - open.len(), Ordering::Relaxed);
-        if !open.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        } else if waiting.len() == 0 {
+        // The title takes those past the compile limit when they are made: its start does not wait for them.
+        // shortcut: told by their number, so as many others can be left to it too, by name if a start leaves many.
+        if waiting.len() == 0 && open.len() <= baremetal_metal::compiles_past_limit() {
             break;
+        }
+        if !open.is_empty() {
+            std::thread::sleep(pause);
         }
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
@@ -7483,9 +7515,9 @@ pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[Vertex
                 _ => (0, 0, 0),
             };
             if fast_vb {
-                super::list_local::set_vertex_buffer(l, slot, address, size);
+                super::list_local::set_vertex_buffer(l, slot, address, size, stride);
             } else {
-                l.list.set_vertex_buffer_sized(slot, address, size);
+                l.list.set_vertex_buffer_sized(slot, address, size, stride);
             }
             if l.strides.len() <= slot {
                 l.strides.resize(slot + 1, 0);
@@ -8041,6 +8073,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    super::draw_corners::note(this, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()], false);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
     }
@@ -8113,6 +8146,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    super::draw_corners::note(this, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()], true);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
     }
@@ -8180,6 +8214,9 @@ pub(crate) fn execute_indirect(
     count: Option<u64>,
 ) -> bool {
     use crate::signature::Command;
+    if matches!(command, Command::Draw | Command::DrawIndexed) {
+        super::draw_corners::note_record(this, records, command == Command::DrawIndexed);
+    }
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
         Command::DispatchMesh => {

@@ -147,8 +147,9 @@ const TURNS: [u128; 3] = [
     0x0b84_27ec_8564_17a6_bdd9_772e_dcbe_3f3c,
     0xb593_bec9_a8d4_8b25_ac23_9ba2_7fe2_d849,
 ];
-/// No made-up input takes these through, so no GPU has run them on their own branches.
-const UNTESTED: [u128; 14] = [
+/// Nothing has compared these with the form in step: most have no made-up input that takes them
+/// through. Behind an entry: the program's hash in the shader corpus.
+const UNTESTED: [u128; 32] = [
     0xa51f_6592_e986_e8dd_0b8d_1d76_5ca8_2c94,
     0x7e6b_2547_5365_ef46_c75d_8437_b848_3677,
     0xaf87_d979_c9dd_f5d4_b5e5_08d2_16e8_7294,
@@ -163,6 +164,24 @@ const UNTESTED: [u128; 14] = [
     0x7fef_4016_1083_5ca4_9911_7575_e05a_79c6,
     0x3169_3f40_34c6_3f82_178d_76df_baff_51a6,
     0xb564_debf_3b49_1bcc_bdd6_1571_742c_e0d7,
+    0x3c7b_0d8b_ae98_feb9_977e_38a6_94a4_77f9, // 0ea6fac38d096770
+    0xa4e7_a079_1e44_b15a_a69d_c47f_b2d5_228b, // 11eeb27c2d15980d
+    0x6238_3a3a_4e3b_1500_54c3_a1d6_abfb_20a1, // 2620618869072a85
+    0x5459_70a3_f4dd_c0ee_6a35_2ef0_703d_4131, // 2b4d837bac705f57
+    0xbe10_eccf_6f94_ed51_0990_ad3d_9c91_a962, // 2cfa4a6ad9ef005a
+    0xa630_4345_bd27_5fed_c3ff_cb8e_4c4f_ae26, // 3e28ebd6128bd351
+    0x6e64_c814_99e6_30aa_469d_faa8_edc2_3948, // 98fef92f7a6d825e
+    0xdabf_278b_0ef2_c6db_0ddf_93a0_26c4_0e4b, // 9fe711566bec0d0a
+    0x213b_7f86_a325_16d5_6a3d_8635_3488_9364, // a09f0c1fae2b5ca3
+    0xc093_53ec_53aa_888e_bf4d_6b46_2fc0_a95a, // a4cb3ce527ad8569
+    0x68ef_4759_0f6a_0e1c_6ba7_c768_df76_39b3, // a7ea75e2653e54d1
+    0xe506_6bc6_47fe_3dac_1bdd_e190_a6e0_2acf, // aeac9d880daff3ba
+    0xcb69_d57a_31d1_c3f5_2fc4_f4fe_9d7f_76f9, // b1eb5db361c10621
+    0xc705_2818_abe0_7aec_e85d_d0f5_404e_31b4, // c07823591d4c66c0
+    0xa12e_e4ea_92fc_623d_3df4_2af3_ae3f_25bd, // c4183d3cbee28e8e
+    0x0d3e_5fd0_314a_21ce_ce9d_edbc_3cf4_f78d, // c82b690ff676472a
+    0xfad7_4ab2_d74d_1488_bc51_a331_9b88_35c0, // cf0742ec8079a6eb
+    0x2785_ae44_35d9_9d6f_88d9_884e_b838_cb7f, // ffa3a7645374474b
 ];
 
 pub(super) fn stays_in_step(code: &[u8]) -> bool {

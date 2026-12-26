@@ -645,6 +645,26 @@ define_class!(
                 },
             );
         }
+        #[unsafe(method(setVertexBuffer:offset:attributeStride:atIndex:))]
+        fn vertex_buffer_stride(&self, buf: Option<&Buf>, offset: usize, stride: usize, index: usize) {
+            let buf = buf.map(Message::retain);
+            self.render(
+                [
+                    buf.as_deref().map_or(0, at),
+                    offset as u64,
+                    stride as u64,
+                    index as u64,
+                ],
+                move |e, _| unsafe {
+                    e.setVertexBuffer_offset_attributeStride_atIndex(
+                        buf.as_deref(),
+                        offset,
+                        stride,
+                        index,
+                    )
+                },
+            );
+        }
         #[unsafe(method(setFragmentBuffer:offset:atIndex:))]
         fn fragment_buffer(&self, buf: Option<&Buf>, offset: usize, index: usize) {
             let buf = buf.map(Message::retain);

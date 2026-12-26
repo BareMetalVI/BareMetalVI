@@ -72,6 +72,15 @@ impl CleanTables {
     #[cfg(target_os = "macos")]
     pub fn cover(&self, dependencies: Dependencies) { self.covered.set(self.active.get().then_some(dependencies)); }
 
+    /// The cover and what was found clean under `was` hold under `now` too.
+    #[cfg(target_os = "macos")]
+    pub fn renew(&self, was: Dependencies, now: Dependencies) {
+        self.covered.set(Some(now));
+        for clean in self.entries.borrow_mut().values_mut().filter(|clean| clean.dependencies == Some(was)) {
+            clean.dependencies = Some(now);
+        }
+    }
+
     #[inline]
     pub fn covered(&self, dependencies: impl FnOnce() -> Dependencies) -> bool {
         self.covered.get().is_some_and(|c| c == dependencies())
@@ -295,6 +304,11 @@ mod tests {
             assert!(clean.covered(|| deps) && !clean.covered(|| Dependencies { spans: 4, ..deps }));
             clean.invalidate(100, 40, 41);
             assert!(!clean.covered(|| deps));
+            let next = Dependencies { memory: 2, ..deps };
+            clean.renew(deps, next);
+            assert!(clean.covered(|| next) && clean.contains(table, next) && !clean.contains(table, deps));
+            clean.renew(deps, Dependencies { memory: 3, ..deps });
+            assert!(clean.contains(table, next), "not what was found under others");
             clean.cover(deps);
             clean.mark_partial(table, deps, 2..3);
             assert!(!clean.covered(|| deps));

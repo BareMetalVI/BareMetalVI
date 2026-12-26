@@ -89,7 +89,7 @@ fn vertex_id_rectangles_complete_position_and_interpolants() {
     if let Ok(mut v) =
         super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
     {
-        v.validate(&mut translated.dxil.clone()).unwrap();
+        v.validate(&mut translated.dxil.to_vec()).unwrap();
     }
 }
 
@@ -126,7 +126,7 @@ fn stage_in_rectangles_declare_three_corners_and_complete_their_outputs() {
     if let Ok(mut v) =
         super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
     {
-        v.validate(&mut rect.dxil.clone()).unwrap();
+        v.validate(&mut rect.dxil.to_vec()).unwrap();
     }
 }
 

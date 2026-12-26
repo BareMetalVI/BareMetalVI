@@ -1,7 +1,7 @@
 //! Descriptor heaps, textures, samplers and render passes: the second slice of the seam (`backend`
 //! has queues, fences and compute). Platform neutral, no Metal types.
 
-use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
+use crate::backend::{ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
 
 /// Which descriptor heap type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -441,6 +441,9 @@ pub trait ResourceBackend: ComputeBackend {
     /// be bound in another submission), so cleared entries can be released once in-flight work
     /// completes.
     fn flush_heap(&self, _heap: &Self::Heap) {}
+    /// What the entries of `heap` name is resident from now on, for work under way as well. Unlike
+    /// [`Self::flush_heap`] it takes nothing away that still lives.
+    fn join_heap(&self, _heap: &Self::Heap) {}
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0
@@ -620,6 +623,10 @@ pub struct VertexAttr {
     pub slot: usize,
     pub offset: usize,
 }
+
+/// The [`VertexStream::stride`] of a pipeline that leaves it to each draw ([`Draw::vertex_buffers`]):
+/// Metal's `MTLBufferLayoutStrideDynamic`.
+pub const STRIDE_OF_DRAW: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct VertexStream {
@@ -914,8 +921,9 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
     pub resources: &'a [&'a B::Buffer],
-    /// `(input slot, buffer, title address)` for each bound vertex stream.
-    pub vertex_buffers: &'a [(usize, &'a B::Buffer, *const u8)],
+    /// `(input slot, buffer, title address, stride)` for each bound vertex stream; the stride only where
+    /// the pipeline leaves it to the draw ([`STRIDE_OF_DRAW`]).
+    pub vertex_buffers: &'a [(usize, &'a B::Buffer, *const u8, Option<u32>)],
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,
     pub call: DrawCall,
     /// `ExecuteIndirect`: the call's counts are read on the GPU from this title address (the
@@ -930,9 +938,8 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
     pub draws: &'a [Draw<'a, B>],
-    /// The barrier or pipeline sync the title recorded before this pass. One between its draws orders
-    /// nothing here, but counts in `makes_arguments`.
-    pub barrier_before: BarrierBefore,
+    /// True when the title recorded a barrier or pipeline sync before this pass.
+    pub barrier_before: bool,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.
@@ -1060,6 +1067,22 @@ pub struct UpscalePass<T> {
     pub replace: bool,
     /// FidelityFX's own dispatches were left out this frame: only MetalFX writes the output.
     pub left_out: bool,
+}
+
+/// What a frame interpolation takes of a frame besides the picture presented
+/// (`BAREMETAL_PRESENT_INTERPOLATION=scene`).
+#[derive(Clone)]
+pub struct FrameInputs<T> {
+    /// The finished picture without the title's interface.
+    pub scene: T,
+    /// The interface: a layer that goes over `scene` by its alpha, and whether its colours are
+    /// multiplied by that already. `None`: the title presents it as a plane of its own.
+    pub interface: Option<(T, bool)>,
+    /// The texture both were drawn on: the presented one, or `scene` is not what is presented.
+    pub drawn_on: T,
+    pub depth: T,
+    /// Where each pixel was the frame before minus where it is, in pixels of this texture.
+    pub motion: T,
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
@@ -1194,6 +1217,9 @@ pub trait PresentBackend: GraphicsBackend {
     /// A surface over the app's drawable layer (`CAMetalLayer` on Metal), passed by address; the
     /// layer must stay alive while the surface does.
     fn create_surface(&self, layer: *mut std::ffi::c_void) -> Result<Self::Surface, String>;
+    /// What the frame whose present is tried next was made from, for an interpolation of it; `None`
+    /// if that is not known. The default does nothing.
+    fn frame_inputs(&self, _surface: &Self::Surface, _inputs: Option<FrameInputs<std::rc::Rc<Self::Texture>>>) {}
     /// Attempts presentation without blocking drawable acquisition. False keeps the FIFO head
     /// pending; callers must retry before submitting later work on this queue.
     fn try_present(&self, queue: &Self::Queue, surface: &Self::Surface, sources: &[&Self::Texture]) -> Result<bool, String> {

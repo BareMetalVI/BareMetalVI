@@ -31,6 +31,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use baremetal_platform::mem::{self, PagePool, Protect, Window};
 
+pub mod pool_census;
+pub mod stream_pool;
+
 pub(super) const PAGE: usize = 64 << 10;
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -219,6 +222,8 @@ struct Physical {
     shown: HashMap<(usize, usize), Addresses>,
     /// Who made each view, by address (`BAREMETAL_TRACE_OWNERS` only).
     owners: BTreeMap<usize, Owner>,
+    /// The title's page numbers without memory (`BAREMETAL_STREAM_POOL_MB`).
+    rest: Option<stream_pool::Rest>,
 }
 
 enum Addresses {
@@ -609,10 +614,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let _call = enter("XMemAllocatePhysicalPages");
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return 0;
-    };
-    let pool = match Pool::new(size) {
+    }
+    let backed = stream_pool::pages(n);
+    let pool = match Pool::new(backed * PAGE) {
         Ok(pool) => Arc::new(pool),
         Err(error) => {
             tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -627,7 +633,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages"
     );
     let mut physical = physical();
-    let numbers = physical.number(&pool, n);
+    let mut numbers = physical.number(&pool, backed);
+    if backed < n {
+        numbers.extend(stream_pool::number(&mut physical, backed, n - backed));
+    }
     if tracing_owners()
         && let Some((index, number, kept)) = numbers
             .iter()
@@ -835,7 +844,8 @@ impl View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let physical = physical();
+    let mut physical = physical();
+    stream_pool::reach(&mut physical, None, pages);
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
         let slice = physical.pages.get(page)?;
@@ -941,9 +951,11 @@ pub extern "system" fn XMemMapPhysicalPages(
         return std::ptr::null_mut();
     }
     let mut physical = physical();
+    let mut shown = n;
     if !pages.is_null() {
         // SAFETY: the title passes `n` page numbers.
         let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+        shown = stream_pool::reach(&mut physical, Some(base), pages);
         if pages.iter().zip((base..).step_by(PAGE)).all(|(page, at)| {
             physical
                 .pages
@@ -961,9 +973,9 @@ pub extern "system" fn XMemMapPhysicalPages(
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    let pages = unsafe { std::slice::from_raw_parts(pages, shown) };
     let mut i = 0;
-    while i < n {
+    while i < shown {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
@@ -998,6 +1010,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     let _call = enter("XMemMapPhysicalPagesScatter");
+    if !pages.is_null() {
+        stream_pool::lower();
+    }
     let mut i = 0;
     while i < n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` page numbers.
@@ -1134,6 +1149,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _call = enter("map_alias");
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
+    stream_pool::reach_view(&mut physical, from, len);
     if from != 0
         && (0..len).step_by(PAGE).all(|k| {
             slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))
@@ -1359,7 +1375,7 @@ mod tests {
 
     /// A reservation of `n` 64 KiB pages, as titles make them for mapping (a region of ours, so
     /// physical pages may be mapped there).
-    fn reserve(n: usize) -> *mut c_void {
+    pub(super) fn reserve(n: usize) -> *mut c_void {
         reserve_at(std::ptr::null_mut(), n)
     }
 
@@ -1377,16 +1393,16 @@ mod tests {
     }
 
     /// Whether a page is mapped (a placeholder, or a reservation, is not).
-    fn mapped(p: *mut c_void) -> bool {
+    pub(super) fn mapped(p: *mut c_void) -> bool {
         mem::query(p as usize).is_some_and(|r| r.protect == Protect::READ_WRITE)
     }
 
-    fn at(p: *mut c_void, page: usize) -> *mut c_void {
+    pub(super) fn at(p: *mut c_void, page: usize) -> *mut c_void {
         p.wrapping_byte_add(page * PAGE)
     }
 
     /// `n` pages of one new allocation.
-    fn allocate(n: usize) -> Vec<usize> {
+    pub(super) fn allocate(n: usize) -> Vec<usize> {
         let (mut pages, mut given) = (vec![0; n], n);
         assert_eq!(
             XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()),

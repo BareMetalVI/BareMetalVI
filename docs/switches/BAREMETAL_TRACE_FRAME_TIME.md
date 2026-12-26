@@ -159,6 +159,17 @@ Lines logged once:
 Off, these read no clock: the frame-line ones are `frame_time` timers, the others
 `baremetal_core::trace_counters::Totals`.
 
+## Ray structures that go (#1152)
+
+- `rt_let_go`: structures let go with `BAREMETAL_METAL_RT_LET_GO`. `rt_again`: levels built again as a
+  top level named them. `rt_copied_mb`: megabytes of the copies they are built from.
+- `rt_given_up`: levels that went as the title has something else at their address by now, with the
+  switch or without. `rt_misread`: instances that name one of these all the same; a fault.
+  `rt_words_changed`: levels in use whose first words changed; no fault by itself.
+- `rt_forced`: levels that went past the last limit though they cannot be built again.
+- `rt_out_gone`, `rt_out_lost`, `rt_out_none`: instances that rays should meet and do not, as their
+  level was let go, its command buffer failed, or nothing was built at its address; each a fault.
+
 ## Locked recording (#16)
 
 While on, the log also names the switches that send list recording through the title lock

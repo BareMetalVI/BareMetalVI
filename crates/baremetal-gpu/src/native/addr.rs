@@ -185,10 +185,15 @@ impl Pairs {
         (from, (key.len - from).min(CHUNK + PAGE) as u32)
     }
 
-    /// The bytes of the pool a chunked pair shows: from `chunk * chunk_bytes`, `chunk_bytes + PAGE` long.
+    /// The bytes of the pool a chunked pair shows: from `chunk * chunk_bytes`, `chunk_bytes + PAGE` long, or
+    /// those of a [`long_root_view`].
     pub fn span_with_chunk(key: &PairKey, chunk_bytes: u64) -> (u64, u32) {
-        let from = key.chunk * chunk_bytes;
-        (from, key.len.saturating_sub(from).min(chunk_bytes + PAGE) as u32)
+        let (from, size) = if key.chunk & LONG == 0 {
+            (key.chunk * chunk_bytes, chunk_bytes + PAGE)
+        } else {
+            ((key.chunk & 0xffff_ffff) * PAGE, ((key.chunk & !LONG) >> 32) * PAGE)
+        };
+        (from, key.len.saturating_sub(from).min(size) as u32)
     }
 }
 
@@ -421,6 +426,16 @@ pub fn build_fast_chunked_into(
     }
 }
 
+/// The pieces that pools are wrapped in, and those that work has named (`BAREMETAL_POOL_CHUNKS`): a page of any other
+/// shows nothing.
+pub struct Pieces<'a> {
+    pub bytes: u64,
+    pub named: &'a baremetal_core::fast_hash::HashSet<(usize, u64)>,
+    pub pools: &'a baremetal_core::fast_hash::HashSet<usize>,
+    /// The named ones as they came: a cache knows how many of them it has seen.
+    pub order: &'a [(usize, u64)],
+}
+
 /// Dword ranges in [`PageTableCache::words`] modified by [`PageTableCache::patch_from`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirtyL2Runs {
@@ -437,6 +452,9 @@ pub struct DirtyL2Runs {
     pub dword_runs: Vec<std::ops::Range<usize>>,
     /// Sorted L1 block indices (`0..4096`) whose 32 KiB L2 blocks were updated.
     pub dirty_l1_blocks: Vec<u16>,
+    /// [`PageTableCache::patch_pages`]: every entry that changed was null before, and no directory
+    /// entry or pair is new. Work under way that reads the table misses nothing by the change.
+    pub only_new: bool,
 }
 
 impl DirtyL2Runs {
@@ -457,6 +475,8 @@ pub struct PageTableCache {
     first: u32,
     pairs_epoch: u64,
     last_gen: u64,
+    /// How many of [`Pieces::order`] it shows.
+    pieces: usize,
     initialized: bool,
 }
 
@@ -483,12 +503,12 @@ impl PageTableCache {
         since_gen: u64,
     ) -> DirtyL2Runs {
         if !self.initialized || self.first != first || self.pairs_epoch != pairs.epoch {
-            return self.rebuild_full(memory, pairs, first);
+            return self.rebuild_full(memory, pairs, first, None);
         }
         let effective_since = since_gen.min(self.last_gen);
         let (generation, diff) = memory.l2_diff_since(effective_since);
         let Some(dirty_blocks) = diff else {
-            return self.rebuild_full(memory, pairs, first);
+            return self.rebuild_full(memory, pairs, first, None);
         };
         if dirty_blocks.is_empty() {
             self.last_gen = generation;
@@ -498,6 +518,7 @@ impl PageTableCache {
                 l1_dirty: false,
                 dword_runs: Vec::new(),
                 dirty_l1_blocks: Vec::new(),
+                only_new: false,
             };
         }
 
@@ -507,8 +528,9 @@ impl PageTableCache {
         let mut last_pair: Option<(PairKey, Option<u32>)> = None;
 
         for (l1, maps) in dirty_blocks {
+            let block = u64::from(l1) << 28;
             let (block_changed, l1_changed, block_run) =
-                self.patch_l2_block(l1 as usize, &maps, pairs, first, &mut last_pair);
+                self.patch_l2_block(block..block + (1 << 28), &maps, pairs, first, &mut last_pair, None);
             if l1_changed {
                 l1_dirty = true;
                 dword_runs.push(l1 as usize..l1 as usize + 1);
@@ -533,7 +555,92 @@ impl PageTableCache {
             l1_dirty,
             dword_runs,
             dirty_l1_blocks,
+            only_new: false,
         }
+    }
+
+    /// [`Self::patch_from`], but it makes the entries of the changed 64 KiB pages alone and names
+    /// those that differ. shortcut: a block that shows nothing any more keeps its place until the
+    /// next full build, for as long as the title maps no more than some hundred of them.
+    pub fn patch_pages(
+        &mut self,
+        memory: &super::memory::PoolTable,
+        pairs: &mut Pairs,
+        first: u32,
+        since_gen: u64,
+    ) -> DirtyL2Runs {
+        self.patch_pieces(memory, pairs, first, since_gen, None)
+    }
+
+    /// [`Self::patch_pages`] where only `pieces` of the pools show: the pages of those named since are made too.
+    pub fn patch_pieces(
+        &mut self,
+        memory: &super::memory::PoolTable,
+        pairs: &mut Pairs,
+        first: u32,
+        since_gen: u64,
+        pieces: Option<&Pieces>,
+    ) -> DirtyL2Runs {
+        if !self.initialized || self.first != first || self.pairs_epoch != pairs.epoch {
+            return self.rebuild_full(memory, pairs, first, pieces);
+        }
+        let (generation, changed) = memory.page_diff_since(since_gen.min(self.last_gen));
+        let Some(mut changed) = changed else {
+            return self.rebuild_full(memory, pairs, first, pieces);
+        };
+        let mut only_new = true;
+        if let Some(p) = pieces
+            && self.pieces < p.order.len()
+        {
+            changed.extend(memory.pages_of(&p.order[self.pieces..], p.bytes));
+            self.pieces = p.order.len();
+            // Unlike one mapped just now, a page of theirs may be looked up by work under way, which does not hold the piece.
+            only_new = false;
+        }
+        let null = [pair_index(first, 0), 0];
+        let had = pairs.keys.len();
+        let mut dirty = DirtyL2Runs { generation, only_new, ..DirtyL2Runs::default() };
+        let mut last_pair: Option<(PairKey, Option<u32>)> = None;
+        let mut before: Vec<u32> = Vec::new();
+        for (pages, maps) in changed {
+            let l1 = (pages.start >> 28) as usize;
+            before.clear();
+            if self.words[l1] != 0 {
+                before.extend_from_slice(&self.words[Self::entries_of(self.words[l1], &pages)]);
+            }
+            let (_, l1_changed, run) = self.patch_l2_block(pages, &maps, pairs, first, &mut last_pair, pieces);
+            let runs = dirty.dword_runs.len();
+            if l1_changed {
+                (dirty.l1_dirty, dirty.only_new) = (true, false);
+                dirty.dword_runs.push(l1..l1 + 1);
+                dirty.dword_runs.extend(run);
+            } else if let Some(run) = run {
+                for (at, was) in run.step_by(2).zip(before.chunks_exact(2)) {
+                    if self.words[at..at + 2] == *was {
+                        continue;
+                    }
+                    dirty.only_new &= *was == null;
+                    match dirty.dword_runs[runs..].last_mut() {
+                        Some(last) if last.end == at => last.end += 2,
+                        _ => dirty.dword_runs.push(at..at + 2),
+                    }
+                }
+            }
+            if dirty.dword_runs.len() > runs && dirty.dirty_l1_blocks.last() != Some(&(l1 as u16)) {
+                dirty.dirty_l1_blocks.push(l1 as u16);
+            }
+        }
+        dirty.only_new &= pairs.keys.len() == had && pairs.epoch == self.pairs_epoch;
+        Self::coalesce_runs(&mut dirty.dword_runs);
+        self.last_gen = generation;
+        self.pairs_epoch = pairs.epoch; // As in `patch_from`.
+        dirty
+    }
+
+    /// Where the entries of `pages`, which lie in one L1 block, are in L2 block `slot`.
+    fn entries_of(slot: u32, pages: &std::ops::Range<u64>) -> std::ops::Range<usize> {
+        let from = LEVEL_1 + slot as usize * BLOCK + 2 * ((pages.start >> 16) as usize & 0xFFF);
+        from..from + 2 * ((pages.end - pages.start) >> 16) as usize
     }
 
     fn rebuild_full(
@@ -541,9 +648,14 @@ impl PageTableCache {
         memory: &super::memory::PoolTable,
         pairs: &mut Pairs,
         first: u32,
+        pieces: Option<&Pieces>,
     ) -> DirtyL2Runs {
         let (generation, maps) = memory.mappings_addr();
-        build_into(&maps, pairs, first, &mut self.words);
+        match pieces {
+            Some(p) => build_fast_chunked_into(&maps, pairs, first, &mut self.words, p.bytes, p.named, p.pools),
+            None => build_into(&maps, pairs, first, &mut self.words),
+        }
+        self.pieces = pieces.map_or(0, |p| p.order.len());
         self.free_blocks.clear();
         self.first = first;
         self.pairs_epoch = pairs.epoch;
@@ -560,24 +672,27 @@ impl PageTableCache {
             l1_dirty: true,
             dword_runs: std::iter::once(0..self.words.len()).collect(),
             dirty_l1_blocks,
+            only_new: false,
         }
     }
 
-    /// Patches a single 32 KiB L2 block (`l1` in `0..LEVEL_1`) in place from the mappings that
-    /// overlap `[l1 << 28, (l1 + 1) << 28)`.
-    /// Returns `(block_modified, l1_entry_modified, optional_block_dword_range)`.
+    /// Patches the entries of `pages`, whole 64 KiB pages of one L1 block or all of it, in place
+    /// from the mappings that overlap them.
+    /// Returns `(block_modified, l1_entry_modified, optional_dword_range)`: the range of the
+    /// pages, or of the whole block where it is new.
     fn patch_l2_block(
         &mut self,
-        l1: usize,
+        pages: std::ops::Range<u64>,
         maps: &[Mapping],
         pairs: &mut Pairs,
         first: u32,
         last_pair: &mut Option<(PairKey, Option<u32>)>,
+        pieces: Option<&Pieces>,
     ) -> (bool, bool, Option<std::ops::Range<usize>>) {
-        const LIMIT_40BIT: u64 = 1u64 << 40;
         const L1_SPAN: u64 = 1u64 << 28;
-        let block_start = (l1 as u64) << 28;
-        let block_end = (block_start + L1_SPAN).min(LIMIT_40BIT);
+        let chunk_bytes = pieces.map_or(CHUNK, |p| p.bytes);
+        let l1 = (pages.start >> 28) as usize;
+        let (block_start, block_end) = (pages.start, pages.end);
         let null = pair_index(first, 0);
         let null_packed = u64::from(null);
 
@@ -587,8 +702,7 @@ impl PageTableCache {
         let mut wrote_any = false;
 
         if block_slot != 0 {
-            let off = LEVEL_1 + block_slot as usize * BLOCK;
-            splat_u64_pairs(&mut self.words[off..off + BLOCK], null_packed);
+            splat_u64_pairs(&mut self.words[Self::entries_of(block_slot, &pages)], null_packed);
             block_initialized = true;
         }
 
@@ -605,7 +719,7 @@ impl PageTableCache {
             let mut page = from;
             while page < end {
                 let pool_at = m.offset + (page - m.at);
-                let chunk = pool_at / CHUNK;
+                let chunk = pool_at / chunk_bytes;
                 let key = PairKey {
                     pool: m.pool,
                     base: m.base,
@@ -615,12 +729,13 @@ impl PageTableCache {
                 let pair = match *last_pair {
                     Some((k, pair)) if k == key => pair,
                     _ => {
-                        let pair = pairs.pair(key);
+                        let named = pieces.is_none_or(|p| p.named.contains(&(m.pool, chunk)));
+                        let pair = named.then(|| pairs.pair(key)).flatten();
                         *last_pair = Some((key, pair));
                         pair
                     }
                 };
-                let next_chunk_pool = (chunk + 1).saturating_mul(CHUNK);
+                let next_chunk_pool = (chunk + 1).saturating_mul(chunk_bytes);
                 let next_chunk_page = page.saturating_add(
                     next_chunk_pool
                         .saturating_sub(pool_at)
@@ -646,7 +761,7 @@ impl PageTableCache {
                         splat_u64_pairs(&mut self.words[off..off + BLOCK], null_packed);
                         block_initialized = true;
                     }
-                    let in_view = pool_at - chunk * CHUNK;
+                    let in_view = pool_at - chunk * chunk_bytes;
                     let start_word = (page as u32).wrapping_sub(in_view as u32);
                     let packed =
                         u64::from(pair_index(first, pair)) | (u64::from(start_word) << 32);
@@ -661,6 +776,9 @@ impl PageTableCache {
         }
 
         if !wrote_any {
+            if block_slot != 0 && block_end - block_start < L1_SPAN {
+                return (true, false, Some(Self::entries_of(block_slot, &pages)));
+            }
             if block_slot != 0 {
                 // Recycle the now-empty L2 block slot and point L1 back to null block 0.
                 self.words[l1] = 0;
@@ -671,7 +789,8 @@ impl PageTableCache {
         }
 
         let off = LEVEL_1 + block_slot as usize * BLOCK;
-        (true, l1_changed, Some(off..off + BLOCK))
+        let run = if l1_changed { off..off + BLOCK } else { Self::entries_of(block_slot, &pages) };
+        (true, l1_changed, Some(run))
     }
 
     fn coalesce_runs(runs: &mut Vec<std::ops::Range<usize>>) {
@@ -732,6 +851,32 @@ pub(super) fn mapped_root_view_chunked(
     }
 }
 
+/// In [`PairKey::chunk`]: a view as long as it needs to be, with its count of pages (from bit 32) and its first page.
+const LONG: u64 = 1 << 63;
+
+/// The root view for `address` where its piece does not show all of `data`, the title range around it that lies in one
+/// run in the pool: a view of that range alone, the same for each address in it.
+/// shortcut: at most half of the pairs, as they go back only with their pool; then the piece's view again.
+pub(super) fn long_root_view(
+    m: &Mapping,
+    pairs: &mut Pairs,
+    first: u32,
+    address: u64,
+    data: &std::ops::Range<u64>,
+    chunk_bytes: u64,
+) -> Option<(u32, u32)> {
+    let pool_at = m.offset + (address - m.at);
+    let from = pool_at.checked_sub(address - data.start)? & !(PAGE - 1);
+    let end = (pool_at + (data.end - address)).min(m.pool_len);
+    let piece = pool_at / chunk_bytes * chunk_bytes;
+    if piece <= from && end <= piece + chunk_bytes + PAGE || pairs.keys.len() > pairs.limit / 2 {
+        return None;
+    }
+    let chunk = LONG | (end - from).div_ceil(PAGE) << 32 | from / PAGE;
+    let pair = pairs.pair(PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk })?;
+    Some((pair_index(first, pair), (pool_at - from) as u32))
+}
+
 /// `BAREMETAL_TRACE_ROOT_SPAN`: how far from `address` the title's range stays linear in the pool the
 /// mapping holding it shows (the next mappings start where the last ended, in the same pool, at the
 /// pool offset that follows), up to `limit` bytes; the mapping holding `address`, and the one the
@@ -768,6 +913,15 @@ pub fn lookup(words: &[u32], va: u64) -> Option<(u32, u32)> {
     let at = LEVEL_1 + block * BLOCK + 2 * ((va >> 16) as usize & 0xFFF);
     let (view, start) = (words[at], words[at + 1]);
     (view != words[LEVEL_1]).then(|| (view, (va as u32).wrapping_sub(start)))
+}
+
+/// The title pages that tables `a` and `b` show at different places.
+pub fn pages_that_differ<'a>(a: &'a [u32], b: &'a [u32]) -> impl Iterator<Item = u64> + 'a {
+    let block = |words: &'a [u32], l1: usize| &words[LEVEL_1 + words[l1] as usize * BLOCK..][..BLOCK];
+    (0..LEVEL_1)
+        .filter(move |&l1| (a[l1] != 0 || b[l1] != 0) && block(a, l1) != block(b, l1))
+        .flat_map(|l1| (0..BLOCK as u64 / 2).map(move |page| ((l1 as u64) << 28) + page * PAGE))
+        .filter(move |&va| lookup(a, va) != lookup(b, va))
 }
 
 /// A zeroed GPU buffer of the host's own: the table, the null view. The backend owns its memory,
@@ -1178,6 +1332,21 @@ mod tests {
 
     #[test]
     fn incremental_patch_from_matches_full_build_over_1000_random_mutations() {
+        assert_eq!(random_mutations(PageTableCache::patch_from), 0);
+    }
+
+    /// The same with the changed pages alone; what counts as new to the table showed nothing before.
+    #[test]
+    fn patched_pages_match_full_build_over_1000_random_mutations() {
+        let only_new = random_mutations(PageTableCache::patch_pages);
+        assert!(only_new > 100, "{only_new}");
+    }
+
+    type Patch =
+        fn(&mut PageTableCache, &super::super::memory::PoolTable, &mut Pairs, u32, u64) -> DirtyL2Runs;
+
+    /// Returns how many patches had [`DirtyL2Runs::only_new`].
+    fn random_mutations(patch: Patch) -> usize {
         use super::super::memory::{PoolInfo, PoolObserver, PoolTable};
 
         struct Rng(u64);
@@ -1244,6 +1413,7 @@ mod tests {
 
         let mut incremental_patches = 0usize;
         let mut alias_steps = 0usize;
+        let mut only_new = 0usize;
 
         for step in 0..1000usize {
             let op = rng.usize(100);
@@ -1324,7 +1494,7 @@ mod tests {
                 pools[idx] = fresh;
             }
 
-            let dirty = cache.patch_from(&memory, &mut pairs, FIRST, prev_gen);
+            let dirty = patch(&mut cache, &memory, &mut pairs, FIRST, prev_gen);
             prev_gen = dirty.generation;
 
             // Assert dword_runs are strictly sorted and non-overlapping/coalesced.
@@ -1339,6 +1509,11 @@ mod tests {
                 incremental_patches += 1;
                 if gpu_shadow.len() < cache.words().len() {
                     gpu_shadow.resize(cache.words().len(), 0);
+                }
+                if dirty.only_new && !dirty.is_empty() {
+                    only_new += 1;
+                    let mut entries = dirty.dword_runs.iter().flat_map(|run| gpu_shadow[run.clone()].chunks(2));
+                    assert!(entries.all(|entry| *entry == [pair_index(FIRST, 0), 0]), "step {step}: not new");
                 }
                 for run in &dirty.dword_runs {
                     gpu_shadow[run.clone()].copy_from_slice(&cache.words()[run.clone()]);
@@ -1363,6 +1538,7 @@ mod tests {
                 assert_eq!(lookup(cache.words(), va), expected, "step {step}: cache mismatch at {va:#x}");
                 assert_eq!(lookup(&gpu_shadow, va), expected, "step {step}: gpu_shadow mismatch at {va:#x}");
             }
+            assert_eq!(pages_that_differ(&gpu_shadow, &full).next(), None, "step {step}");
             for extra_va in [0u64, 0x0FFF_0000, 0x1000_0000, (1u64 << 40) + 0x1000] {
                 let expected = lookup(&full, extra_va);
                 assert_eq!(lookup(cache.words(), extra_va), expected, "step {step}: extra {extra_va:#x}");
@@ -1384,6 +1560,7 @@ mod tests {
 
         assert!(incremental_patches > 900, "expected >900 incremental patches, got {incremental_patches}");
         assert!(alias_steps > 50, "expected >50 steps with active VA aliases, got {alias_steps}");
+        only_new
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::backend::{ComputeBackend, RootLayout, Submission};
 use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
+use baremetal_core::pretend;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
@@ -68,6 +69,7 @@ pub struct Metal {
     /// With `BAREMETAL_COMPUTE_AHEAD`, what they made, for pipelines that differ only in what a draw sets.
     pub(crate) compiled_render: std::cell::RefCell<std::collections::HashMap<[u8; 32], crate::gfx::Compiled>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
+    /// Not for the values of the watch, which leaves both as they are (`pass_timing/watch.rs`).
     pub(crate) trace_fails: bool,
     /// Whether traced command buffers are also made with encoder execution status: not with
     /// `BAREMETAL_TRACE_GPU_FAILS=names`, which keeps the labels and reports without changing how
@@ -565,6 +567,22 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
+    /// A shared buffer that is not title memory.
+    pub(crate) fn shared(buf: Retained<ProtocolObject<dyn MTLBuffer>>) -> Buffer {
+        Buffer {
+            base: buf.contents().as_ptr().cast(),
+            len: buf.length(),
+            buf,
+            pool: false,
+            _compute_pool_range: None,
+            gpu: Default::default(),
+            is_resident: Default::default(),
+            alive: Alive::new(),
+            resident: Default::default(),
+            views: Default::default(),
+        }
+    }
+
     #[inline]
     pub(crate) fn is_resident(&self) -> bool {
         self.is_resident.load(Ordering::Relaxed)
@@ -577,7 +595,24 @@ impl Buffer {
             gpu = self.buf.gpuAddress();
             self.gpu.store(gpu, Ordering::Relaxed);
         }
-        gpu + (title as usize - self.base as usize) as u64
+        gpu + self.offset(title) as u64
+    }
+
+    /// Where `title` lies in the buffer. In a buffer that does not hold it Metal reads nothing and says nothing.
+    #[inline]
+    pub(crate) fn offset(&self, title: *const u8) -> usize {
+        let at = (title as usize).wrapping_sub(self.base as usize);
+        if at >= self.len {
+            crate::frame_time::count(crate::frame_time::Metric::OutsideBuffer, 1);
+        }
+        at
+    }
+}
+
+/// With the `gpu watch` on, where the GPU sees a large buffer: its own report of a fault gives only the address.
+pub(crate) fn note_address(buf: &ProtocolObject<dyn MTLBuffer>, what: &str) {
+    if buf.length() >= 16 << 20 && crate::pass_timing::watch::asked().is_some() {
+        tracing::info!("gpu watch: {what} at {:#x}, {} MB", buf.gpuAddress(), buf.length() >> 20);
     }
 }
 
@@ -601,8 +636,12 @@ fn sets_supported(dev: &Dev) -> bool {
     dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:))
 }
 
-/// The Mac's memory in bytes (`hw.memsize`), 0 if it cannot be read.
-fn physical_memory() -> u64 {
+/// The Mac's memory in bytes (`hw.memsize`), 0 if it cannot be read, or what
+/// `BAREMETAL_PRETEND_MEMORY_GB` says.
+pub fn physical_memory() -> u64 {
+    if let Some(memory) = pretend::memory() {
+        return memory;
+    }
     let (mut bytes, mut len) = (0u64, size_of::<u64>());
     // SAFETY: `hw.memsize` is a 64-bit value, written into `bytes`.
     let read = unsafe {
@@ -611,8 +650,13 @@ fn physical_memory() -> u64 {
     if read == 0 { bytes } else { 0 }
 }
 
-/// Percent of the Mac's memory macOS counts as free, as `memory_pressure -Q` prints it.
+/// Percent of the Mac's memory macOS counts as free, as `memory_pressure -Q` prints it; of a pretended
+/// one what this process leaves of its share.
 pub fn free_memory() -> Option<u32> {
+    if let Some(memory) = pretend::memory() {
+        let [need, _] = crate::memory_trace::used()?;
+        return Some((pretend::for_the_title(memory).saturating_sub(need) * 100 / memory) as u32);
+    }
     let (mut percent, mut len) = (0u32, size_of::<u32>());
     // SAFETY: the value is a 32-bit integer, written into `percent`.
     let read = unsafe {
@@ -638,12 +682,14 @@ pub fn free_disk(path: &std::path::Path) -> Option<u64> {
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
 /// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in the title's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
-/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced.
+/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced (`pool` forces theirs).
 /// Adding a pool set to each queue pins title memory alongside the descriptor heaps.
 ///
-/// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
-/// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
-/// `useResource` unless `heap` asks for the sets.
+/// The heaps' sets are the default on every Mac. Below 24 GiB it was naming until 26 December 2026, on the
+/// guess that a set of 17 to 18 GB cannot be held there. What a Mac must hold is the same either way, as a
+/// bindless pass names the whole heap: the one 16 GB Mac that ran both ran out of GPU memory after 260 s with
+/// the sets and after 242 s without (#8). A Series S picture outdoors took 4,356 ms with naming and 88 with the
+/// sets (M5 Pro, 14.2 GB of GPU memory either way).
 ///
 /// From 48 GiB the pool's queue set is the default too (#530): named per encoder, the pool's
 /// no-copy buffers over title memory are wired again for each command buffer, and once the
@@ -656,8 +702,10 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
+        // Hardware rays need the pool's set: a small Mac tries them with this.
+        Some("pool") => (supported, supported),
         Some(_) => (supported, supported && memory > 16 << 30),
-        None => (supported && memory >= 24 << 30, supported && memory >= 48 << 30),
+        None => (supported, supported && memory >= 48 << 30),
     }
 }
 
@@ -682,6 +730,7 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        crate::memory_owners::follow_device((*dev).as_ref());
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
@@ -698,7 +747,7 @@ impl Metal {
                 memory_gb = memory >> 30,
                 switch = asked.as_deref().unwrap_or("unset"),
                 request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
-                "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"
+                "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap, pool or 1)"
             );
         });
         // Pipelines put off past a frame's budget compile side by side (`within`); Metal's
@@ -723,7 +772,7 @@ impl Metal {
         );
         let trace_fails = {
             since_start();
-            std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
+            std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some() && crate::pass_timing::watch::asked().is_none()
         };
         let (pre_gate, pre_gates) = crate::gfx::precompile_gate(&dev);
         let gate = std::cell::OnceCell::new();
@@ -856,9 +905,14 @@ impl Metal {
         self
     }
 
+    /// Whether passes are timed for a report (`BAREMETAL_PASS_TIMING`), not only watched.
+    pub(crate) fn reports_passes(&self) -> bool {
+        self.pass_timing.as_ref().is_some_and(|t| t.reports())
+    }
+
     pub(crate) fn passes_per_buffer(&self, passes: usize) -> usize {
         let overlap = self.frame_overlap
-            && self.pass_timing.is_none()
+            && !self.reports_passes()
             && crate::gfx::current_in_flight() < crate::gfx::PARALLEL_SPLIT_MAX_FLIGHTS;
         pass_limit(self.passes_per_buffer, overlap, passes)
     }
@@ -896,9 +950,10 @@ impl Metal {
     }
 
     /// Metal's own estimate of how much GPU memory this device can keep
-    /// resident at once, in bytes (`recommendedMaxWorkingSetSize`).
+    /// resident at once, in bytes (`recommendedMaxWorkingSetSize`), or a pretended Mac's.
     pub fn recommended_working_set(&self) -> u64 {
-        self.dev.recommendedMaxWorkingSetSize()
+        let real = self.dev.recommendedMaxWorkingSetSize();
+        pretend::memory().map_or(real, |memory| pretend::working_set(memory).min(real))
     }
 }
 
@@ -940,6 +995,67 @@ pub fn compiles_open() -> usize {
     std::sync::Arc::strong_count(&OPEN) - 1
 }
 
+thread_local! {
+    /// What the running job of this `pipeline-compile` thread gives up when it leaves the pool.
+    static IN_POOL: std::cell::RefCell<Vec<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn when_leaving(give_up: impl FnOnce() + 'static) {
+    IN_POOL.with_borrow_mut(|held| held.push(Box::new(give_up)));
+}
+
+/// Called by a compile that goes on past its limit, on the thread that waits for it: no frame waits for its pipeline from
+/// here on, it is none of [`compiles_open`], and a new thread takes this one's place in the pool.
+pub(crate) fn leave_pool() {
+    IN_POOL.take().into_iter().for_each(|give_up| give_up());
+}
+
+/// Starts a thread that runs [`JOBS`]; those nobody waits for only while `all` says so of their number.
+fn compile_thread(all: impl Fn(usize) -> bool + Clone + Send + 'static) {
+    let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(move || {
+        baremetal_platform::thread::lower_priority();
+        loop {
+            let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
+            let job = loop {
+                let all = all(jobs[1].len());
+                match next_job(&mut jobs, all) {
+                    Some(job) => break job,
+                    None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
+                }
+            };
+            drop(jobs);
+            let next = all.clone();
+            when_leaving(move || compile_thread(next));
+            objc2::rc::autoreleasepool(|_| job());
+            if IN_POOL.take().is_empty() {
+                return; // it left, and the next has its place
+            }
+        }
+    });
+}
+
+/// For a first start, once: as many threads that compile as make `threads` in all. The cores that [`compile_later`] leaves
+/// to the title are free before it runs, and it can only wait while the first world asks for hundreds of pipelines. In
+/// between these threads make only what a frame waits for ([`far_behind`]).
+pub fn more_compilers(threads: usize) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let more = baremetal_platform::thread::pool_size(cores)..threads;
+    STARTED.call_once(|| more.for_each(|_| {
+        compile_thread(|waiting| {
+            let behind = far_behind(BEHIND.load(Ordering::Relaxed), waiting);
+            BEHIND.store(behind, Ordering::Relaxed); // under the lock of the jobs
+            behind
+        });
+    }));
+}
+
+/// From more than 32 waiting on (new places of a drive ask for fewer, and its frames need the cores) until none is.
+fn far_behind(behind: bool, waiting: usize) -> bool {
+    waiting > 32 || behind && waiting > 0
+}
+
 /// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
 /// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
 /// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
@@ -950,7 +1066,7 @@ pub fn compiles_open() -> usize {
 fn compile_later(job: Job, awaited: bool) {
     let open = OPEN.clone();
     let job: Job = Box::new(move || {
-        let _open = open;
+        when_leaving(move || drop(open));
         job();
     });
     static THREADS: std::sync::Once = std::sync::Once::new();
@@ -958,28 +1074,15 @@ fn compile_later(job: Job, awaited: bool) {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let pool = baremetal_platform::thread::pool_size(cores);
         for n in 0..pool + usize::from(graphics_budget().is_some()) {
-            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(move || {
-                baremetal_platform::thread::lower_priority();
-                loop {
-                    let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
-                    let job = loop {
-                        match next_job(&mut jobs, n < pool) {
-                            Some(job) => break job,
-                            None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
-                        }
-                    };
-                    drop(jobs);
-                    objc2::rc::autoreleasepool(|_| job());
-                }
-            });
+            compile_thread(move |_| n < pool);
         }
     });
     JOBS.0.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!awaited)].push(job);
     JOBS.1.notify_all(); // the one thread woken could be the one that does not take it
 }
 
-/// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
-/// wait on it, which a receiver (taken by one lookup) cannot do.
+/// Set when a compile job ends, however it ends, or leaves the pool ([`leave_pool`]). Any number of
+/// lookups of the same pipeline can wait on it, which a receiver (taken by one lookup) cannot do.
 #[derive(Default)]
 pub(crate) struct CompileDone {
     done: std::sync::Mutex<bool>,
@@ -1113,6 +1216,8 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             let awaited = graphics_budget().is_none_or(|budget| wait > budget);
             compile_later(
                 Box::new(move || {
+                    let waited_for = finish.0.clone();
+                    when_leaving(move || waited_for.finish());
                     let _finish = finish;
                     let _ = tx.send(crate::archive::Sendable(job()));
                 }),
@@ -1315,6 +1420,14 @@ impl ComputeBackend for Metal {
         crate::gfx::work_done(mark)
     }
 
+    fn unfinished(&self, marks: std::ops::Range<u64>) -> usize {
+        crate::gfx::ends::unfinished(marks)
+    }
+
+    fn last_end(&self, marks: std::ops::Range<u64>) -> Option<f64> {
+        crate::gfx::ends::last(marks)
+    }
+
     fn queue_in_flight(&self, queue: &Self::Queue) -> u64 {
         queue.in_flight_cbs()
     }
@@ -1366,6 +1479,7 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        note_address(&buf, "title memory");
         let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
             buf,
@@ -1477,6 +1591,7 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        note_address(&buf, "title memory under another address");
         Ok(Buffer {
             buf,
             base: ptr,
@@ -1498,20 +1613,9 @@ impl ComputeBackend for Metal {
             .dev
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or("no host buffer")?;
+        note_address(&buf, "a host buffer");
         let base = buf.contents().as_ptr().cast::<u8>();
-        let buffer = Buffer {
-            buf,
-            base,
-            len,
-            pool: false,
-            _compute_pool_range: None,
-            gpu: Default::default(),
-            is_resident: Default::default(),
-            alive: Alive::new(),
-            resident: Default::default(),
-            views: Default::default(),
-        };
-        Ok((buffer, base))
+        Ok((Buffer::shared(buf), base))
     }
 
     fn make_resident(&self, queue: &Queue, buffers: &[&Buffer]) -> Result<(), String> {
@@ -1987,14 +2091,13 @@ mod tests {
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
     }
 
-    /// The heaps' sets are the default from 24 GiB (a Series S world run holds ~12.5 GB in its
-    /// heap sets) and the pool's queue set from 48 GiB; `heap` forces the heaps' sets alone on any
-    /// Mac, `0` names everything per encoder and `1` adds the pool's queue set above 16 GiB.
+    /// The heaps' sets are the default on every Mac and the pool's queue set from 48 GiB; `heap` asks for the
+    /// heaps' sets alone, `0` names everything per encoder and `1` adds the pool's queue set above 16 GiB.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
-        assert_eq!(residency_mode(None, true, 24 * GIB), (true, false));
+        assert_eq!(residency_mode(None, true, 8 * GIB), (true, false));
+        assert_eq!(residency_mode(None, true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
         assert_eq!(residency_mode(None, true, 48 * GIB), (true, true));
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
@@ -2002,6 +2105,7 @@ mod tests {
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("pool"), true, 16 * GIB), (true, true));
         assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
     }
@@ -2058,6 +2162,12 @@ mod tests {
         assert_eq!(next_job(&mut jobs, false), Some(2));
         assert_eq!([next_job(&mut jobs, true), next_job(&mut jobs, false)], [Some(1), None]);
         assert_eq!(next_job(&mut jobs, true), Some(4));
+    }
+
+    #[test]
+    fn a_far_behind_pool_gets_help_until_it_has_caught_up() {
+        assert!(!far_behind(false, 32) && far_behind(false, 33));
+        assert!(far_behind(true, 1) && !far_behind(true, 0));
     }
 
     /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new

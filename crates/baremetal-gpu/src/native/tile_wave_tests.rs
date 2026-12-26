@@ -1,5 +1,5 @@
 //! The cross-lane work of a tile classifier, on the GPU, in dispatches of many groups: the
-//! title's `tiled_lighting` compute shaders run 8 x 8 threads a group (one console wave of 64
+//! title's compute shaders for it run 8 x 8 threads a group (one console wave of 64
 //! lanes, two host waves) over 54 x 30 groups and gather each tile's material bits through LDS
 //! with no barrier, pick lanes by prefix counts, read named lanes across the halves and switch on
 //! a per-lane number by narrowing EXEC. Programs of our own (assembled with `llvm-mc -arch=amdgcn

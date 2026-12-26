@@ -8,7 +8,7 @@
 //! Each site is compared first and left alone, said so, if it differs, as in
 //! [`crate::resolution`].
 
-use crate::resolution::Site;
+use crate::resolution::{Place, Site};
 
 /// A step clamp the title holds as a constant: what to type, its value, and
 /// where it is (image offset).
@@ -77,8 +77,8 @@ pub static SITES: [Site; 3] = [
 ];
 
 /// `sites`, each retargeted to load from `to`, written together.
-pub fn group(sites: &[&'static Site], to: usize) -> Vec<(&'static Site, Vec<u8>)> {
-    sites.iter().map(|s| (*s, retarget_code(s, to))).collect()
+pub fn group(sites: &[&'static Site], to: usize) -> Vec<(Place, Vec<u8>)> {
+    sites.iter().map(|s| (Place::from(*s), retarget_code(s, to))).collect()
 }
 
 /// `BAREMETAL_MAX_FRAME_DELTA`: the constant to load instead of the title's,
@@ -192,7 +192,7 @@ mod tests {
         image[0x33] = 0x00; // B differs
         let before = image;
         let group = group(&[&A, &B], 0x20);
-        let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
+        let parts: Vec<(Place, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         let base = image.as_mut_ptr() as usize;
         // SAFETY: a writable byte array, with no executing code.
         unsafe {

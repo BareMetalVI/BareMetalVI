@@ -24,12 +24,6 @@ pub const OFF_PEB: usize = 0x60;
 pub const OFF_LAST_ERROR: usize = 0x68;
 pub const OFF_TLS_SLOTS: usize = 0x1480;
 pub const TLS_SLOT_COUNT: usize = 64;
-/// Ours, in the part of the block Windows leaves unused: the emergency exception-dispatch
-/// stack `[OFF_EMERGENCY_LIMIT, OFF_EMERGENCY_BASE)` used when a title fault occurs with
-/// `rsp` outside `[OFF_STACK_LIMIT, OFF_STACK_BASE)`.
-pub const OFF_EMERGENCY_BASE: usize = 0x1F30;
-pub const OFF_EMERGENCY_LIMIT: usize = 0x1F38;
-const EMERGENCY_STACK_SIZE: usize = 256 << 10;
 /// Modules with static TLS one thread can hold (the array's length).
 pub const MAX_TLS_MODULES: usize = 64;
 const PEB_SIZE: usize = 0x800;
@@ -114,7 +108,6 @@ pub fn set_image_base(base: usize) {
 
 struct ThreadTeb {
     teb: *mut u8,
-    emergency_stack: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
     /// Initial TLS blocks and, on the lifted path, the guest stack.
     blocks: Vec<(*mut u8, Layout)>,
@@ -127,11 +120,6 @@ impl ThreadTeb {
         // SAFETY: a non-zero layout.
         let teb = unsafe { alloc_zeroed(layout) };
         assert!(!teb.is_null(), "out of memory for a TEB");
-        let emerg_layout =
-            Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
-        // SAFETY: a non-zero layout.
-        let emergency_stack = unsafe { alloc_zeroed(emerg_layout) };
-        assert!(!emergency_stack.is_null(), "out of memory for an SEH emergency stack");
         let tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]> =
             Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
         let mut blocks = Vec::new();
@@ -156,8 +144,6 @@ impl ThreadTeb {
         );
         put(OFF_TLS_ARRAY, tls_array.as_ptr() as usize);
         put(OFF_PEB, peb());
-        put(OFF_EMERGENCY_BASE, emergency_stack as usize + EMERGENCY_STACK_SIZE);
-        put(OFF_EMERGENCY_LIMIT, emergency_stack as usize);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(LiveThread {
@@ -168,7 +154,6 @@ impl ThreadTeb {
         drop(modules);
         ThreadTeb {
             teb,
-            emergency_stack,
             tls_array,
             blocks,
         }
@@ -199,10 +184,6 @@ impl Drop for ThreadTeb {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
         }
-        let emerg_layout =
-            Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
-        // SAFETY: allocated in `new` with `emerg_layout`.
-        unsafe { dealloc(self.emergency_stack, emerg_layout) };
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: allocated in `new`.
         unsafe { dealloc(self.teb, layout) };
@@ -260,10 +241,12 @@ pub fn tls_slots() -> *mut usize {
 /// Lifted code uses a separate stack, owned by the thread along with its TEB.
 fn alloc_guest_stack(blocks: &mut Vec<(*mut u8, Layout)>) -> (usize, usize) {
     const GUEST_STACK: usize = 16 << 20;
-    let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
+    // Over the allocator's own alignment Rust zeroes the pages itself, and so touches all of them.
+    let layout = Layout::from_size_align(GUEST_STACK, 16).expect("layout");
     // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
     let lo = unsafe { alloc_zeroed(layout) };
     assert!(!lo.is_null(), "out of memory for a guest stack");
+    assert!(lo.addr().is_multiple_of(0x4000), "a guest stack off its page");
     blocks.push((lo, layout));
     (lo as usize + GUEST_STACK, GUEST_STACK)
 }
@@ -299,6 +282,28 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(block, 16) };
         assert_eq!(&bytes[..8], &INIT);
         assert_eq!(&bytes[8..16], &[0u8; 8]);
+    }
+
+    #[test]
+    fn a_guest_stack_takes_memory_only_where_it_is_used() {
+        unsafe extern "C" {
+            fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+        }
+        let mut blocks = Vec::new();
+        // The best of four: a block that another test's thread has just freed is zeroed by hand.
+        let held = (0..4).map(|_| {
+            let (top, size) = alloc_guest_stack(&mut blocks);
+            let mut pages = vec![0; size / 0x4000];
+            // SAFETY: the stack's own pages, and a byte for each.
+            assert_eq!(unsafe { mincore((top - size) as *const _, size, pages.as_mut_ptr()) }, 0);
+            // SAFETY: inside the stack, which is zeroed and still allocated.
+            assert_eq!(unsafe { ((top - 8) as *const u64).read() }, 0);
+            pages.iter().filter(|p| **p & 1 != 0).count()
+        });
+        let held = held.min().expect("four stacks");
+        assert!(held <= 1, "{held} of 1024 pages");
+        // SAFETY: allocated with this layout above, and not used again.
+        blocks.into_iter().for_each(|(at, layout)| unsafe { dealloc(at, layout) });
     }
 
     #[test]

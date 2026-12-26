@@ -18,9 +18,7 @@ use std::time::Instant;
 /// GPU nanoseconds past which a command buffer that traces rays pauses refits (in the world one takes
 /// 1 to 2 ms on average, while it loads one was seen to take 130). A test lowers it.
 pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
-/// Seconds without a slow one that such a pause takes, and how many a session has before the next
-/// takes the rest of it.
-const PAUSE: u64 = 60;
+/// How many pauses a session has before the next takes the rest of it.
 pub(super) const PAUSES: u32 = 8;
 
 /// Whether this session has made a refit, until which of its seconds it makes none, and its pauses.
@@ -28,9 +26,23 @@ pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
 pub(super) static OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
 pub(super) static PAUSED: AtomicU32 = AtomicU32::new(0);
 
-/// Refits of bottom and of top levels, the bunching and [`holds`], held back by an A/B phase
-/// ([`hold_refits`]).
-static HELD: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+/// Refits of bottom and of top levels, the bunching, [`holds`] and [`tiny`], held back by an A/B
+/// phase ([`hold_refits`]).
+static HELD: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+
+/// `BAREMETAL_METAL_RT_REFIT_PAUSE`: the seconds without a slow command buffer that a pause takes;
+/// 0: no pause, and refits go on even after a failed one.
+fn pause() -> u64 {
+    #[cfg(test)]
+    if let Some(seconds) = TEST_PAUSE.get() {
+        return seconds;
+    }
+    static SECONDS: OnceLock<u64> = OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        let set = baremetal_core::switches::METAL_RT_REFIT_PAUSE.value();
+        set.trim().parse().unwrap_or(60)
+    })
+}
 
 /// Full builds a level has before its first refit.
 const FIRST: u32 = 4;
@@ -40,16 +52,17 @@ const MOST: u32 = 7;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static TEST_ON: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
     pub(super) static TEST_HOLDS: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TEST_TINY: Cell<Option<bool>> = const { Cell::new(None) };
+    pub(super) static TEST_PAUSE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 pub(super) fn on() -> bool {
+    let on = baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT);
     #[cfg(test)]
-    if TEST_ON.get() {
-        return true;
-    }
-    baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_REFIT)
+    let on = TEST_ON.get().unwrap_or(on);
+    on
 }
 
 /// `BAREMETAL_METAL_RT_TOP_REFIT`: how many refits in a row a top level has at most; 0: each is a
@@ -63,9 +76,10 @@ pub fn top_refits() -> u32 {
 }
 
 /// Holds refits back from now on, for an A/B phase: every build is a full one, as with the switch
-/// off. `bunch` holds back `BAREMETAL_METAL_RT_REFIT_BUNCH`, `hold` `BAREMETAL_METAL_RT_HOLD`.
-pub fn hold_refits(bottoms: bool, tops: bool, bunch: bool, hold: bool) {
-    for (held, now) in HELD.iter().zip([bottoms, tops, bunch, hold]) {
+/// off. `bunch` holds back `BAREMETAL_METAL_RT_REFIT_BUNCH`, `hold` `BAREMETAL_METAL_RT_HOLD`,
+/// `tiny` `BAREMETAL_METAL_RT_ZERO_TINY`.
+pub fn hold_refits(bottoms: bool, tops: bool, bunch: bool, hold: bool, tiny: bool) {
+    for (held, now) in HELD.iter().zip([bottoms, tops, bunch, hold, tiny]) {
         held.store(now, Relaxed);
     }
 }
@@ -87,6 +101,17 @@ pub(super) fn holds() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_HOLD) && !HELD[3].load(Relaxed)
 }
 
+/// With `BAREMETAL_METAL_RT_ZERO_TINY` the bits of 1e-30: the decode kernels turn what is under it
+/// into 0. Such numbers are another job's words, read where corners should be. Metal's first refit of
+/// a tree with triangles that small makes one that costs a ray thousands of times its time.
+pub(super) fn tiny() -> u32 {
+    let on = baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_ZERO_TINY);
+    let on = on && !HELD[4].load(Relaxed);
+    #[cfg(test)]
+    let on = TEST_TINY.get().unwrap_or(on);
+    if on { 0x0DA2_4260 } else { 0 }
+}
+
 /// Whether levels may be refitted at this time.
 pub(super) fn may(top: bool) -> bool {
     let until = OFF_UNTIL.load(Relaxed);
@@ -101,17 +126,17 @@ fn second() -> u64 {
 
 /// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
 /// structures has failed. A refit may be why: after a slow one they pause, after a failed one there
-/// are no more.
+/// are no more, but for [`pause`].
 pub(super) fn ended(nanos: u64, failed: bool) {
     if !(failed || nanos > SLOW.load(Relaxed)) || !BEGUN.load(Relaxed) {
         return;
     }
-    let now = second();
+    let (now, pause) = (second(), pause());
     // One that ends in a pause only makes that longer.
     let begins = OFF_UNTIL.load(Relaxed) <= now;
     let paused = PAUSED.fetch_add(u32::from(begins), Relaxed) + u32::from(begins);
-    let for_good = failed || paused > PAUSES;
-    let until = if for_good { u64::MAX } else { now + PAUSE };
+    let for_good = pause > 0 && (failed || paused > PAUSES);
+    let until = if for_good { u64::MAX } else { now + pause };
     let was = OFF_UNTIL.fetch_max(until, Relaxed);
     if begins || (for_good && was != u64::MAX) {
         tracing::warn!(
@@ -227,6 +252,8 @@ impl Spare {
         // SAFETY: inside the shared buffer, checked above, whose command buffer has ended.
         let words =
             unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<[u32; 2]>(), n) };
+        let tiny = words.iter().map(|[_, dropped]| u64::from(dropped >> 20));
+        frame_time::count(Metric::RtTiny, tiny.sum());
         let _ = report.set(words.into());
         let mut spare = self.0.lock().unwrap();
         if spare.len() < SPARE_MOST {
@@ -296,7 +323,7 @@ impl Tree {
             let sum = words
                 .iter()
                 .fold(0u32, |all, [i, _]| all.rotate_left(5) ^ i);
-            let kept = words.iter().all(|[_, dropped]| *dropped == 0);
+            let kept = words.iter().all(|[_, dropped]| dropped & 0xF_FFFF == 0);
             counts.landed += 1;
             counts.dropped += u64::from(!kept);
             counts.dropped_first += u64::from(w.full && !kept && w.of == 1);

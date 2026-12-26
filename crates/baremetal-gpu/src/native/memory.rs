@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+#[path = "own_range.rs"]
+pub(super) mod own_range;
+
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolvedPrefix {
@@ -176,6 +179,8 @@ struct Inner {
     /// from which the log is whole.
     changes: std::collections::VecDeque<(u64, usize, usize)>,
     changes_floor: u64,
+    /// The parts of the title ranges shown as pools of their own (`BAREMETAL_OWN_RANGE`).
+    own: Vec<own_range::Move>,
 }
 
 const CHANGES_KEPT: usize = 16_384;
@@ -240,18 +245,17 @@ impl Inner {
         Some(out)
     }
 
-    fn mappings_in_l2_block(&self, l1: u16) -> Vec<super::addr::Mapping> {
-        let block_start = (l1 as usize) << L1_SHIFT;
-        let block_end = block_start.saturating_add(L1_SPAN);
+    /// The mappings with a part in `[start, end)`.
+    fn mappings_in(&self, start: usize, end: usize) -> Vec<super::addr::Mapping> {
         let first = self
             .maps
-            .range(..block_start)
+            .range(..start)
             .next_back()
-            .filter(|&(&a, m)| a.saturating_add(m.len) > block_start)
+            .filter(|&(&a, m)| a.saturating_add(m.len) > start)
             .map(|(&a, _)| a)
-            .unwrap_or(block_start);
+            .unwrap_or(start);
         self.maps
-            .range(first..block_end)
+            .range(first..end)
             .filter_map(|(&at, m)| {
                 let pool = self.pools.get(&m.pool)?;
                 Some(super::addr::Mapping {
@@ -264,6 +268,37 @@ impl Inner {
                 })
             })
             .collect()
+    }
+
+    /// The 64 KiB pages with a part in `ranges`: runs of them, none across the border of a 256 MiB block, each with the
+    /// mappings that have a part in it.
+    fn page_runs(&self, mut ranges: Vec<(usize, usize)>) -> PageRuns {
+        const PAGE: usize = super::addr::PAGE as usize;
+        for (start, end) in &mut ranges {
+            *start &= !(PAGE - 1);
+            *end = (*end).min(LIMIT_40BIT).next_multiple_of(PAGE);
+        }
+        ranges.retain(|(start, end)| start < end);
+        coalesce_ranges(&mut ranges);
+        let mut runs = Vec::with_capacity(ranges.len());
+        for (mut start, end) in ranges {
+            while start < end {
+                let to = end.min((start | (L1_SPAN - 1)) + 1);
+                runs.push((start as u64..to as u64, self.mappings_in(start, to)));
+                start = to;
+            }
+        }
+        runs
+    }
+
+    /// The title ranges changed after generation `since`, as they were noted, or `None` when the log
+    /// no longer reaches back that far.
+    fn changes_after(&self, since: u64) -> Option<Vec<(usize, usize)>> {
+        if since < self.changes_floor {
+            return None;
+        }
+        let first = self.changes.partition_point(|c| c.0 <= since);
+        Some(self.changes.range(first..).map(|c| (c.1, c.2)).collect())
     }
 
     fn note_change(&mut self, start: usize, end: usize) {
@@ -318,6 +353,9 @@ impl Inner {
         }
     }
 }
+
+/// Runs of 64 KiB pages, each with the mappings that have a part in it.
+type PageRuns = Vec<(std::ops::Range<u64>, Vec<super::addr::Mapping>)>;
 
 static NEXT_POOL_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -422,9 +460,39 @@ impl PoolTable {
         };
         let entries = blocks
             .into_iter()
-            .map(|l1| (l1, g.mappings_in_l2_block(l1)))
+            .map(|l1| {
+                let start = usize::from(l1) << L1_SHIFT;
+                (l1, g.mappings_in(start, start + L1_SPAN))
+            })
             .collect();
         (generation, Some(entries))
+    }
+
+    /// [`Self::l2_diff_since`] for the changed 64 KiB pages alone: runs of them, none across the
+    /// border of a 256 MiB block, each with the mappings that have a part in it.
+    pub(super) fn page_diff_since(&self, since_gen: u64) -> (u64, Option<PageRuns>) {
+        if since_gen == self.generation_published() {
+            return (since_gen, Some(Vec::new()));
+        }
+        let g = self.read();
+        (g.generation, g.changes_after(since_gen).map(|changed| g.page_runs(changed)))
+    }
+
+    /// The pages that show some of `pieces`, each `(pool, n)` the `n`th `bytes` of a pool, as [`Self::page_diff_since`]
+    /// gives the changed ones.
+    pub(super) fn pages_of(&self, pieces: &[(usize, u64)], bytes: u64) -> PageRuns {
+        let g = self.read();
+        let mut shown = Vec::new();
+        for (&at, m) in &g.maps {
+            for &(_, n) in pieces.iter().filter(|(pool, _)| *pool == m.pool) {
+                let from = (n * bytes) as usize;
+                let (from, to) = (from.max(m.offset), (from + bytes as usize).min(m.offset + m.len));
+                if from < to {
+                    shown.push((at + from - m.offset, at + to - m.offset));
+                }
+            }
+        }
+        g.page_runs(shown)
     }
 
     /// Snapshot of `(generation, mappings)` in [`super::addr::Mapping`] form without cloning
@@ -697,13 +765,7 @@ impl PoolTable {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
-        let g = self.read();
-        if since < g.changes_floor {
-            return None;
-        }
-        let first = g.changes.partition_point(|c| c.0 <= since);
-        let mut r: Vec<(usize, usize)> = g.changes.range(first..).map(|c| (c.1, c.2)).collect();
-        drop(g);
+        let mut r = self.read().changes_after(since)?;
         coalesce_ranges(&mut r);
         Some(r)
     }
@@ -1313,6 +1375,66 @@ impl PoolTable {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl PoolTable {
+    /// Hands `seen` the bytes of each of `ranges` (address and length) that lies in one mapping, with its number, read as
+    /// [`Self::read_mapped_plain`] does. The others it leaves out. All are looked up under one lock and fetched before
+    /// the first is read: ranges far from each other would each wait for memory in their turn.
+    ///
+    /// `seen` runs under the table's lock and must take no other.
+    pub(super) fn read_each(
+        &self,
+        ranges: impl Iterator<Item = (usize, usize)>,
+        scratch: &mut Vec<u8>,
+        mut seen: impl FnMut(usize, &[u8]),
+    ) {
+        let g = self.read();
+        // The mapping of the last range, which is often the next one's too: its start and end, and where its pool shows the start.
+        let mut last = (0, 0, 0);
+        let places: Vec<_> = ranges
+            .map(|(at, len)| {
+                let end = at.checked_add(len)?;
+                if at < last.0 || end > last.1 {
+                    let (&start, m) = g.maps.range(..=at).next_back()?;
+                    let pool = g.pools.get(&m.pool).filter(|p| p.base != 0)?;
+                    let shown = m.len.min(pool.len.checked_sub(m.offset)?);
+                    last = (start, start.saturating_add(shown), pool.base + m.offset);
+                }
+                (end <= last.1).then(|| (last.2 + (at - last.0), len))
+            })
+            .inspect(|place| {
+                if let &Some((from, len)) = place {
+                    fetch_ahead(from, len);
+                }
+            })
+            .collect();
+        let mut plain = 0;
+        for (i, place) in places.into_iter().enumerate() {
+            let Some((from, len)) = place else { continue };
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            // SAFETY: the range lies inside its pool's live read-write mapping, held stable while `g` is held.
+            unsafe { copy_volatile(from as *const u8, &mut scratch[..len]) };
+            seen(i, &scratch[..len]);
+            plain += 1;
+        }
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::PlainReads, plain);
+    }
+}
+
+/// Asks memory for the first 4 KiB of `len` bytes at `from`; what is longer the processor fetches ahead by itself.
+#[cfg(target_os = "macos")]
+fn fetch_ahead(from: usize, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    for line in (from & !127..from + len.min(4 << 10)).step_by(128) {
+        // SAFETY: a hint, which reads nothing and cannot fault.
+        unsafe { std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line, options(nostack, preserves_flags, readonly)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (from, len);
+}
+
 /// The longest read [`PoolTable::read_plain`] serves. It copies while holding the pool table's
 /// lock, which title threads take to map and unmap memory: 64 KiB is a few microseconds. Longer
 /// reads (whole textures, in 1 MiB chunks) pay one kernel call per chunk, which is little next to
@@ -1591,6 +1713,7 @@ impl PoolObserver for PoolTable {
 
     fn pool_released(&self, pool: &PoolInfo) {
         let mut g = self.write();
+        self.give_back(&mut g, |v| v.from.0 == pool.id);
         g.generation += 1;
         g.pools.remove(&pool.id);
         let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
@@ -1617,10 +1740,12 @@ impl PoolObserver for PoolTable {
         }
         let mut g = self.write();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
+        self.give_back(&mut g, |v| v.touches(at, len));
         g.cut(at, len);
         g.note_change(at, at.saturating_add(len));
-        let mapped_at = g.generation;
-        g.maps.insert(
+        let (mapped_at, own) = (g.generation, g.own.clone());
+        g.show(
+            &own,
             at,
             Map {
                 len,
@@ -1629,15 +1754,13 @@ impl PoolObserver for PoolTable {
                 mapped_at,
             },
         );
-        if len > 0 {
-            g.phys_add(pool.id, offset, offset.saturating_add(len));
-        }
         self.has_va_aliases.store(g.total_aliased_spans > 0, Ordering::Release);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
         let mut g = self.write();
+        self.give_back(&mut g, |v| v.touches(at, len));
         g.cut(at, len);
         g.note_change(at, at.saturating_add(len));
         self.has_va_aliases.store(g.total_aliased_spans > 0, Ordering::Release);
@@ -2364,6 +2487,33 @@ mod plain_read_tests {
             tlb.resolve_linear(&t, 0x2001_0080, 256),
             Some((1, (p1_moved.base + 0x5_0080) as *const u8))
         );
+    }
+
+    /// What lies in one mapping is read as a plain read has it; what crosses into another or a hole, or has no address here, is left out.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_each_reads_what_lies_in_one_mapping() {
+        const PAGE: usize = 1 << 16;
+        let backing: Vec<u8> = (0..4 * PAGE).map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        let pool = PoolInfo { id: 1, base: backing.as_ptr() as usize, len: backing.len(), memory_entry: None };
+        let bare = PoolInfo { id: 2, base: 0, len: PAGE, memory_entry: None };
+        let (t, va) = (PoolTable::default(), 0x5000_0000);
+        t.pool_created(&pool);
+        t.pool_created(&bare);
+        t.mapped(va, PAGE, &pool, 2 * PAGE);
+        t.mapped(va + PAGE, PAGE, &pool, 0);
+        t.mapped(va + 3 * PAGE, PAGE, &pool, 3 * PAGE);
+        t.mapped(va + 4 * PAGE, PAGE, &bare, 0);
+        let whole = [(va + 8, 64), (va + 100, 5000), (va + PAGE, PAGE), (va + 4 * PAGE - 256, 256)];
+        let not = [(va + PAGE - 8, 16), (va + 2 * PAGE - 8, 16), (va + 2 * PAGE, 8), (va + 4 * PAGE, 64), (va - 8, 16), (usize::MAX - 4, 16)];
+        let mut read = Vec::new();
+        t.read_each(not.into_iter().chain(whole).chain(not), &mut Vec::new(), |i, bytes| read.push((i, bytes.to_vec())));
+        let plain = |(i, (at, len)): (usize, (usize, usize))| {
+            let mut out = vec![0; len];
+            assert_eq!(t.read_mapped_plain(at, &mut out, |_, _| unreachable!()), Some(true));
+            (not.len() + i, out)
+        };
+        assert_eq!(read, whole.into_iter().enumerate().map(plain).collect::<Vec<_>>());
     }
 
     #[test]

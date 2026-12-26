@@ -227,7 +227,7 @@ fn lowered(
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
-        dxil: l.dxil,
+        dxil: l.dxil.into(),
         user_data: l.user_data,
         samplers: l.samplers,
         static_samplers: Vec::new(),
@@ -242,7 +242,7 @@ fn lowered(
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.to_vec()).expect("DXIL validation failed");
     }
     (shader, memory)
 }
@@ -477,7 +477,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
-        dxil: l.dxil,
+        dxil: l.dxil.into(),
         user_data: l.user_data,
         samplers: l.samplers,
         static_samplers: Vec::new(),
@@ -492,7 +492,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.to_vec()).expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -624,7 +624,7 @@ fn writes_through_views_mark_their_pages() {
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
-        dxil: l.dxil,
+        dxil: l.dxil.into(),
         user_data: l.user_data,
         samplers: l.samplers,
         static_samplers: Vec::new(),
@@ -639,7 +639,7 @@ fn writes_through_views_mark_their_pages() {
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.to_vec()).expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -769,7 +769,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         splits: Vec::new(),
         table_entries: l.table_entries,
         stage: HwStage::Cs,
-        dxil: l.dxil,
+        dxil: l.dxil.into(),
         user_data: l.user_data,
         samplers: l.samplers,
         static_samplers: Vec::new(),
@@ -784,7 +784,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        v.validate(&mut shader.dxil.to_vec()).expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -874,7 +874,7 @@ fn computed_buffer_subword_loads_preserve_values_and_bounds() {
             for bounds in 0..4 {
                 let shader = super::gfx_refusal_tests::computed_subword_test_shader(op, bounds);
                 if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-                    v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+                    v.validate(&mut shader.dxil.to_vec()).expect("DXIL validation failed");
                 }
                 let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
                 for (base, stride, records, index, offset, scalar, byte_modes, half_modes) in cases {

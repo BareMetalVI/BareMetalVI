@@ -641,10 +641,11 @@ enum FastTargets<B: GraphicsBackend> {
 }
 
 struct InlineVertexSlots {
-    slots: [(u64, u32); MAX_VERTEX_SLOTS],
+    /// Address, size and stride.
+    slots: [(u64, u32, u32); MAX_VERTEX_SLOTS],
     mask: u32,
     synced_mask: u32,
-    overflow: BTreeMap<usize, (u64, u32)>,
+    overflow: BTreeMap<usize, (u64, u32, u32)>,
     synced_overflow: bool,
     epoch: u64,
     list_gen: u64,
@@ -654,7 +655,7 @@ struct InlineVertexSlots {
 impl Default for InlineVertexSlots {
     fn default() -> Self {
         Self {
-            slots: [(0, 0); MAX_VERTEX_SLOTS],
+            slots: [(0, 0, 0); MAX_VERTEX_SLOTS],
             mask: 0,
             synced_mask: 0,
             overflow: BTreeMap::new(),
@@ -671,19 +672,19 @@ impl InlineVertexSlots {
         self.mask == 0 && self.overflow.is_empty()
     }
 
-    fn set(&mut self, slot: usize, address: u64, size: u32) {
+    fn set(&mut self, slot: usize, address: u64, size: u32, stride: u32) {
         if slot < MAX_VERTEX_SLOTS {
             let bit = 1u32 << slot;
             if address == 0 || size == 0 {
                 if self.mask & bit != 0 {
                     self.mask &= !bit;
-                    self.slots[slot] = (0, 0);
+                    self.slots[slot] = (0, 0, 0);
                     self.epoch += 1;
                     self.dirty_list = true;
                 }
-            } else if self.mask & bit == 0 || self.slots[slot] != (address, size) {
+            } else if self.mask & bit == 0 || self.slots[slot] != (address, size, stride) {
                 self.mask |= bit;
-                self.slots[slot] = (address, size);
+                self.slots[slot] = (address, size, stride);
                 self.epoch += 1;
                 self.dirty_list = true;
             }
@@ -692,7 +693,7 @@ impl InlineVertexSlots {
         let changed = if address == 0 || size == 0 {
             self.overflow.remove(&slot).is_some()
         } else {
-            self.overflow.insert(slot, (address, size)) != Some((address, size))
+            self.overflow.insert(slot, (address, size, stride)) != Some((address, size, stride))
         };
         if changed {
             self.epoch += 1;
@@ -700,17 +701,17 @@ impl InlineVertexSlots {
         }
     }
 
-    fn push_into(&self, out: &mut Vec<(usize, u64, u32)>) -> usize {
+    fn push_into(&self, out: &mut Vec<(usize, u64, u32, u32)>) -> usize {
         let before = out.len();
         let mut bits = self.mask;
         while bits != 0 {
             let slot = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let (addr, size) = self.slots[slot];
-            out.push((slot, addr, size));
+            let (addr, size, stride) = self.slots[slot];
+            out.push((slot, addr, size, stride));
         }
         if !self.overflow.is_empty() {
-            out.extend(self.overflow.iter().map(|(&slot, &(addr, size))| (slot, addr, size)));
+            out.extend(self.overflow.iter().map(|(&slot, &(addr, size, stride))| (slot, addr, size, stride)));
         }
         out.len() - before
     }
@@ -724,10 +725,10 @@ impl InlineVertexSlots {
             let slot = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             if self.mask & (1u32 << slot) != 0 {
-                let (addr, size) = self.slots[slot];
-                list.set_vertex_buffer_sized(slot, addr, size);
+                let (addr, size, stride) = self.slots[slot];
+                list.set_vertex_buffer_sized(slot, addr, size, stride);
             } else {
-                list.set_vertex_buffer_sized(slot, 0, 0);
+                list.set_vertex_buffer_sized(slot, 0, 0, 0);
             }
         }
         self.synced_mask = self.mask;
@@ -740,10 +741,10 @@ impl InlineVertexSlots {
                 .filter(|&slot| slot >= MAX_VERTEX_SLOTS && !self.overflow.contains_key(&slot))
                 .collect();
             for slot in stale {
-                list.set_vertex_buffer_sized(slot, 0, 0);
+                list.set_vertex_buffer_sized(slot, 0, 0, 0);
             }
-            for (&slot, &(addr, size)) in &self.overflow {
-                list.set_vertex_buffer_sized(slot, addr, size);
+            for (&slot, &(addr, size, stride)) in &self.overflow {
+                list.set_vertex_buffer_sized(slot, addr, size, stride);
             }
             self.synced_overflow = !self.overflow.is_empty();
         }
@@ -757,14 +758,14 @@ impl InlineVertexSlots {
             return;
         }
         self.mask = 0;
-        self.slots = [(0, 0); MAX_VERTEX_SLOTS];
+        self.slots = [(0, 0, 0); MAX_VERTEX_SLOTS];
         self.overflow.clear();
-        for (&slot, &(addr, size)) in v_map {
+        for (&slot, &view) in v_map {
             if slot < MAX_VERTEX_SLOTS {
                 self.mask |= 1u32 << slot;
-                self.slots[slot] = (addr, size);
+                self.slots[slot] = view;
             } else {
-                self.overflow.insert(slot, (addr, size));
+                self.overflow.insert(slot, view);
             }
         }
         self.synced_mask = self.mask;
@@ -840,7 +841,7 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     graphics_tables_gen: u64,
     root_entries: Vec<FastRootEntry>,
     root_words: Vec<u32>,
-    vertex_entries: Vec<(usize, u64, u32)>,
+    vertex_entries: Vec<(usize, u64, u32, u32)>,
     clear_rects: Vec<crate::list::Rect>,
     vertex_slots: InlineVertexSlots,
     last_compute_roots: Option<(u64, u64, Span)>,
@@ -1239,7 +1240,7 @@ impl FastState<Metal> {
         out
     }
 
-    fn resolve_vertex_span(&self, span: Span) -> Vec<(usize, u64, u32)> {
+    fn resolve_vertex_span(&self, span: Span) -> Vec<(usize, u64, u32, u32)> {
         if span.len == 0 {
             Vec::new()
         } else {
@@ -1444,8 +1445,8 @@ fn record_draw_roots_and_vertex(l: &mut MetalList, mesh: bool) -> (Span, Span, O
     (roots, vertex, index, state)
 }
 
-pub(super) fn set_vertex_buffer(l: &mut MetalList, slot: usize, address: u64, size: u32) {
-    l.fast.vertex_slots.set(slot, address, size);
+pub(super) fn set_vertex_buffer(l: &mut MetalList, slot: usize, address: u64, size: u32, stride: u32) {
+    l.fast.vertex_slots.set(slot, address, size, stride);
 }
 
 fn ambient_compute(l: &mut MetalList, pso: u32) {
@@ -1836,6 +1837,10 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             baremetal_core::fast_hash::HashSet::default();
         let split = list_split::wanted(lists, fast_mode);
         let first = split.filter(|(_, m)| m.verify).map(|(lists, m)| list_split::found(t, lists, m.threads));
+        if first.is_some() {
+            // The scan on several threads keeps no such views: what only an old one names would look like its fault.
+            scan.forget_guest_bufs();
+        }
         lists.each(|l| {
             for (seg_list, _) in &l.done {
                 scan.visit_native_list(t, seg_list);
@@ -1932,7 +1937,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             }
         });
         match (split, first) {
-            (Some((lists, m)), Some(first)) => list_split::compare(t, lists, m.threads, &first, &scan),
+            (Some((lists, m)), Some(first)) => {
+                list_split::compare(t, lists, m.threads, &first, &scan);
+            }
             (Some((lists, m)), None) => list_split::scan(t, lists, &mut scan, m.threads),
             _ => {}
         }
@@ -3925,31 +3932,38 @@ mod tests {
             return;
         };
         let mut fast = FastState::<Metal>::default();
-        fast.vertex_slots.set(0, 0x1000, 64);
-        fast.vertex_slots.set(3, 0x3000, 128);
-        fast.vertex_slots.set(34, 0x9000, 256);
+        fast.vertex_slots.set(0, 0x1000, 64, 16);
+        fast.vertex_slots.set(3, 0x3000, 128, 32);
+        fast.vertex_slots.set(34, 0x9000, 256, 8);
 
         let span1 = fast.record_vertex(false);
         let span2 = fast.record_vertex(false);
         assert_eq!(span1, span2, "unchanged vertex slots reuse arena span");
         assert_eq!(
             fast.resolve_vertex_span(span1),
-            vec![(0, 0x1000, 64), (3, 0x3000, 128), (34, 0x9000, 256)]
+            vec![(0, 0x1000, 64, 16), (3, 0x3000, 128, 32), (34, 0x9000, 256, 8)]
         );
 
-        fast.vertex_slots.set(3, 0, 0);
+        // The same buffers with other strides are other bindings.
+        fast.vertex_slots.set(3, 0, 0, 0);
+        fast.vertex_slots.set(0, 0x1000, 64, 24);
+        fast.vertex_slots.set(34, 0x9000, 256, 12);
         let span3 = fast.record_vertex(false);
         assert_ne!(span1, span3);
         assert_eq!(
             fast.resolve_vertex_span(span3),
-            vec![(0, 0x1000, 64), (34, 0x9000, 256)]
+            vec![(0, 0x1000, 64, 24), (34, 0x9000, 256, 12)]
         );
 
         let mut list = crate::native::list::NativeList::<Metal>::default();
         fast.vertex_slots.sync_to_list(&mut list);
-        assert_eq!(list.vertex_buffer_address(0), Some(0x1000));
         assert_eq!(list.vertex_buffer_address(3), None);
-        assert_eq!(list.vertex_buffer_address(34), Some(0x9000));
+        let bound = [(0, (0x1000, 64, 24)), (34, (0x9000, 256, 12))];
+        assert!(list.vertex_state().0.iter().map(|(&slot, &view)| (slot, view)).eq(bound));
+        list.set_vertex_buffer_sized(0, 0x1000, 64, 28);
+        fast.vertex_slots.sync_from_list(&list);
+        let back = fast.record_vertex(false);
+        assert_eq!(fast.resolve_vertex_span(back)[0], (0, 0x1000, 64, 28));
     }
 
     #[test]
@@ -4076,7 +4090,7 @@ mod tests {
                         l.list.write_value(0x4000, i.into(), 4);
                         l.list.notes.push((l.list.cmds_len(), i.to_string()));
                     }
-                    set_vertex_buffer(l, 0, 0x5000 + u64::from(i), 64);
+                    set_vertex_buffer(l, 0, 0x5000 + u64::from(i), 64, 16);
                 });
                 let dispatch = i % 3 == 0;
                 glue::set_pipeline(list, if dispatch { compute } else { graphics } as This);

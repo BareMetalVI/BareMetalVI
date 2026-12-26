@@ -335,11 +335,17 @@ fn os_build() -> String {
 /// The OS build (`kern.osversion`), empty if it cannot be read.
 #[cfg(target_os = "macos")]
 fn os_build() -> String {
+    system_text(c"kern.osversion")
+}
+
+/// The `sysctl` value `name`, a text of at most 63 bytes; empty if it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn system_text(name: &std::ffi::CStr) -> String {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: the name is NUL-terminated and `buf` holds `len` bytes.
     let ok = unsafe {
-        libc::sysctlbyname(c"kern.osversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
     } == 0;
     let s = if ok { &buf[..len.min(buf.len())] } else { &[][..] };
     String::from_utf8_lossy(s).trim_end_matches('\0').to_string()

@@ -1097,7 +1097,7 @@ of querying them (`Lower::descriptor_data`), came from the same query and read 0
 read as 16383).
 
 Under Wine the same answer from D3DMetal gave the title's sun-shadow min/max program
-(`cascadeshadows_processing:CS_ComputeMinMax`, `07f451a14b13fecb`) a 0x0 image, so its tile
+(`07f451a14b13fecb`) a 0x0 image, so its tile
 classifier lit or shadowed whole 16x16 tiles ([halfwave50/VIctory-macOS-halfwave50
 0f3ed38](https://github.com/halfwave50/VIctory-macOS-halfwave50/commit/0f3ed38), opt-in per program
 there).
@@ -1343,8 +1343,8 @@ sighting. Six 853x480 views are described with another tile mode and size than t
 (object 1,835,008 bytes, swizzle 0x1b; view 1,658,880 bytes, swizzle 0x5): they got a copy of
 their own, which only title memory fills and the GPU never writes, and read zero. Among them the
 view the tiled lighting's pixel shaders read for indirect diffuse and the history its temporal
-resolve reads back (`indirect_diffuse_lighting` `CS_ScreenProbes_TemporalResolve`,
-`sr_denoising`), so the room had no bounced light. Now a view shares an object of the same
+resolve reads back (`2fc5d11ece80c884`, `5053352ac4370ca1`), so the room had no bounced light.
+Now a view shares an object of the same
 memory and extent (`TextureInfo::shows_placed`: dimension, width, height, layers, samples)
 whatever levels or tile mode the descriptions give (the texture is the GPU's either way, and a
 view's levels are cut to the object's); the newest object wins; and a view met before its object
@@ -1403,19 +1403,20 @@ Tests: `mirror_tests`
 `textures::tests::covered_clear_history_is_bounded_and_keeps_exemptions`.
 
 **3. Draws with no render target were dropped: no local light was ever found.** Older than the
-merge. `deferred_tiled:TiledPixelTechnique` rasterizes the light volumes (point, spot, capsule
-and quad proxies; the title picks the `_conservative` pair when the device reports conservative
+merge. One of the title's passes rasterizes the light volumes (point, spot, capsule
+and quad proxies; the title picks another pair of programs when the device reports conservative
 rasterization) with no colour and no depth target, into a viewport of the lighting's tile grid
-(27x15 at 853x480). The pixel shader (`ps_light_proxy_conservative`) ORs each light's bit into the
+(27x15 at 853x480). The pixel shader (`5ad3a82b1c3cc63a`) ORs each light's bit into the
 light cluster buffer with `buffer_atomic_or` (27x15 tiles, 32 depth slices, 13 words a cluster)
-and keeps screen bounds with atomic minima and maxima. `CS_ComputeDerivedLightClusters` and
-`CS_PrescalarizeLightLoop` read that buffer, and every tiled lighting pixel shader reads the
+and keeps screen bounds with atomic minima and maxima. `7c90a988167650a1` and
+`11eeb27c2d15980d` read that buffer, and every tiled lighting pixel shader reads the
 prescalarized mask. The host dropped a draw without a target at submission, and Metal's
 `encode_render` skipped a pass without attachments as writing nothing, so the buffer stayed as
-`CS_ResetTilesMask` left it and the mask said "no lights" (0xffffffff in slice 0) for every tile.
-Now a draw whose pipeline was made for no target (`GraphicsBackend::render_pipeline_targetless`)
-is kept (`NativeHost` submission), and Metal encodes its pass without attachments: the extent is
-what the draws' viewports cover (D3D12 has no other bound either), and a draw whose pipeline and
+the reset pass (`a7eeed0646be1ab7`) left it and the mask said "no lights" (0xffffffff in slice 0)
+for every tile. Now a draw whose pipeline was made for no target
+(`GraphicsBackend::render_pipeline_targetless`) is kept (`NativeHost` submission), and Metal encodes
+its pass without attachments: the extent is what the draws' viewports cover (D3D12 has no other
+bound either), and a draw whose pipeline and
 pass disagree about having targets is dropped alone. A draw with no target of a pipeline that has
 target formats (targets the host cannot represent) is dropped as before.
 Metal has no conservative rasterization. Such pipelines and passes use four raster samples
@@ -1573,9 +1574,9 @@ with known hits, misses, an extent before the boxes and a slanted ray, walked tw
 ### `BAREMETAL_TRACE_IC`: what the irradiance cache's verify pass checks (#54)
 
 Indoors, indirect light comes from a world-space irradiance cache. Its shading
-(`CS_IrradianceCache_Shade` `a53a7977`) and integration (`IntegrateIrradianceSH` `0a5d4f90`)
+(`a53a7977`) and integration (`0a5d4f90`)
 take their group counts from counters 18 and 20 of a typed counter buffer, and only
-`CS_IrradianceCache_ShadeVerify` (`5a51983c`) raises counter 18. Read from its machine code:
+the verify pass (`5a51983c`) raises counter 18. Read from its machine code:
 one lane per scheduled probe (lane < counter 19); the item `(x, y)` (entry 0 of the table in
 user SGPR 5) names record A (entry 22 of the table in s4, element x) and record B (entry 2,
 element y), which must both not be `0xffffffff` and have bit 29 clear, and the dword at +0x54 of
@@ -1587,12 +1588,12 @@ writes its item to the shade list (entry 14 of s5) and `0xffffffff` to entry 13 
 lane. Which of these fails in a run is not known.
 
 `BAREMETAL_TRACE_IC[=<every>]` (default 16; unset or `0`: off, one `OnceLock` load per compute
-dispatch; `native::ic_trace`): in one frame of every `<every>` that runs ShadeVerify, right
-after its dispatch and after `CS_IrradianceCache_GatherCopy` (`c519f7a7`, which copies the ray
-records ShadeVerify reads), the first 64 KiB of the views those conditions read are copied on
+dispatch; `native::ic_trace`): in one frame of every `<every>` that runs the verify pass, right
+after its dispatch and after the copying pass (`c519f7a7`, which copies the ray
+records the verify pass reads), the first 64 KiB of the views those conditions read are copied on
 the GPU, in queue order, into a texture of the host's own (counters 13-20, the scheduled list,
-the shade list and the marks, the constant buffers, GatherCopy's source rays), and the exposure
-image into another. Two presents later they are read back with the probes' records and ray
+the shade list and the marks, the constant buffers, the copying pass's source rays), and the
+exposure image into another. Two presents later they are read back with the probes' records and ray
 records in title memory, and one line is written to stderr a snapshot: `BAREMETAL_TRACE_IC verify
 ... c19 c18 c18_before ... A_ff B_ff bit29 valid rays_by_B[zero,bit0,other] cb54 cb21c exposure
 marked shade_head` and `BAREMETAL_TRACE_IC gathercopy ... src_zero dst_zero src_eq_dst`, with

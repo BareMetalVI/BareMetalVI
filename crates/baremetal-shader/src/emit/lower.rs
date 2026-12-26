@@ -26,6 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod bvh;
 mod bvh_query;
+mod cube_address;
 mod hit_vertex;
 mod lds_prefix;
 mod halves;
@@ -51,7 +52,7 @@ mod early_depth_tests;
 mod shader_opt;
 mod builder;
 pub(in crate::emit) use shader_opt::{every_way, lockstep_first};
-pub use shader_opt::check_same_lanes;
+pub use shader_opt::{check_same_lanes, count_outside};
 mod native32;
 #[cfg(test)]
 pub(crate) use shader_opt::{BITS as SHADER_OPT_BITS, in_both_forms};
@@ -1201,9 +1202,13 @@ const LANE_ELSEWHERE: &str = "a lane mask holding lanes elsewhere read as data";
 /// bytes (red first) of the 32-bit FNV-1a hash of its console code (a container's `ACCC` code
 /// piece, as the `disasm` example takes it), so a target dump tells which program drew a pixel.
 pub(crate) fn debug_id_colour(code: &[u8]) -> [u8; 3] {
-    let h = code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-    let [r, g, b, _] = h.to_le_bytes();
+    let [r, g, b, _] = code_number(code).to_le_bytes();
     [r, g, b]
+}
+
+/// The 32-bit FNV-1a hash of a program's console code.
+fn code_number(code: &[u8]) -> u32 {
+    code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
 /// `1 / (2^w - 1)` as its first `24 - w` bits, which times any code of `w` bits is exact, and the
@@ -2267,6 +2272,9 @@ impl<'a> Lower<'a> {
                     return Err("a per-lane dword read of the resource heap not 4-byte aligned");
                 }
                 self.heap_words_held(inst, &a, bytes, (b, i))?;
+                if a.dynamic.is_some() && shader_opt::on(shader_opt::HELD_ROWS) {
+                    off = self.held(off, 32 * (super::HEAP_VIEWS - 1));
+                }
                 (Some(self.s.view_addresses_handle()), off)
             } else {
                 let src = Source::Built {
@@ -9822,7 +9830,7 @@ impl<'a> Lower<'a> {
         let smem = matches!(self.x.p.blocks[at.0].insts[at.1].fields, Fields::Smem { .. });
         if self.table_words && (used.is_some_and(|u| u.kind == ResourceType::Cbv) || (smem && used.is_none())) {
             let views = self.s.view_addresses_handle();
-            let index = self.heap_index(site, first, false)?;
+            let index = self.table_index(site, first)?;
             let c = self.cur;
             let five = self.s.m.i32(5);
             let base = self.s.m.bin(c, Bin::Shl, index, five);
@@ -9904,7 +9912,7 @@ impl<'a> Lower<'a> {
         let mut words: Vec<(u32, V)> = Vec::new();
         if d0 || d1 {
             let views = self.s.view_addresses_handle();
-            let index = self.heap_index(site, first, false)?;
+            let index = self.table_index(site, first)?;
             let c0 = self.cur;
             let five = self.s.m.i32(5);
             let at = self.s.m.bin(c0, Bin::Shl, index, five);
@@ -10352,7 +10360,7 @@ impl<'a> Lower<'a> {
         if (a.offset / 4 + u32::from(first)) % 8 != 0 {
             return size;
         }
-        let Ok(index) = self.heap_index(site, first, false) else {
+        let Ok(index) = self.table_index(site, first) else {
             return size;
         };
         let views = self.s.view_addresses_handle();
@@ -10503,10 +10511,76 @@ impl<'a> Lower<'a> {
     /// "past the end") would wrap to the element just before the view, another object's bytes,
     /// and a store there overwrite them. The console drops such a store and reads 0.
     fn typed_index(&mut self, index: V) -> V {
+        self.held(index, 0x7FFF_FFFF)
+    }
+
+    /// The row a store or atomic writes in a structured view of rows of `stride` bytes (bit 16384
+    /// of `BAREMETAL_SHADER_OPT`, #745): one whose bytes start in the last 64 KiB below 4 GiB, or
+    /// past them, is held at the last that starts before, still past the end of every view. The
+    /// converter works out the dword of the view, row and offset together, in 32 bits, and the
+    /// console compares the row itself: a row such as 0x40000000 comes round to a dword inside the
+    /// view and passes. A store then lands in another row. An atomic lands 4 or 8 GiB beside the
+    /// view, because its test shifts the dword to a byte offset in 32 bits too, and its address
+    /// does not.
+    fn written_row(&mut self, row: V, stride: u32) -> V {
+        let last = 0xFFFF_0000 / stride;
+        let known = self.s.m.int_value(row).is_some_and(|row| row as u32 <= last);
+        if known || !shader_opt::on(shader_opt::HELD_ROWS) { row } else { self.held(row, last) }
+    }
+
+    /// Bit 256 of `BAREMETAL_SHADER_OPT`: counts the lanes in `guard` that write row (or byte) `at`
+    /// of a `view` that ends before it ([`Self::note_past`], `super::OUTSIDE_AT`).
+    fn note_outside(&mut self, view: V, at: V, guard: Option<V>) {
+        if !count_outside() {
+            return;
+        }
         let c = self.cur;
-        let top = self.s.m.i32(0x7FFF_FFFF);
-        let past = self.s.m.cmp(c, pred::IUGT, index, top);
-        self.s.m.select(c, past, top, index)
+        let (i32t, unused) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let size = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[view, unused]);
+        let size = self.s.m.extract(c, size, 0);
+        self.note_past(at, size, guard);
+    }
+
+    /// Bit 256: counts the lanes in `guard` whose `at` is not below `size`, in this program's slot.
+    fn note_past(&mut self, at: V, size: V, guard: Option<V>) {
+        let c = self.cur;
+        let (i32t, unused) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        let past = self.s.m.cmp(c, pred::IUGE, at, size);
+        let past = guard.map_or(past, |g| self.s.m.bin(c, Bin::And, past, g));
+        let words = self.s.view_writes_handle();
+        let end = self.begin_guarded(Some(past));
+        let program = code_number(&self.x.native.code);
+        let slot = super::OUTSIDE_AT + 16 * (program % super::OUTSIDE_SLOTS);
+        let (one, program) = (self.s.m.i32(1), self.s.m.i32(program));
+        // Operation 8 exchanges, 0 adds; the count comes last.
+        for (k, op, x) in [(4, 8, program), (8, 8, at), (12, 8, size), (0, 0, one)] {
+            let (op, to) = (self.s.m.i32(op), self.s.m.i32(slot + k));
+            let args = [words, op, to, unused, unused, x];
+            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        }
+        self.end_guarded(end, &[]);
+    }
+
+    /// [`Self::heap_index`] of a view, to read one of the host's own tables at. They end with the
+    /// heap: a computed index past it is held at the last slot (a null one), as
+    /// `Shader::heap_handle` does, or the read could fault the device (bit 16384, #745).
+    fn table_index(&mut self, load: Site, first: u8) -> Result<V, Why> {
+        let index = self.heap_index(load, first, false)?;
+        let fixed = self.entry_address(load).is_some();
+        Ok(if fixed { index } else { self.held_slot(index) })
+    }
+
+    fn held_slot(&mut self, index: V) -> V {
+        if shader_opt::on(shader_opt::HELD_ROWS) { self.held(index, super::HEAP_VIEWS - 1) } else { index }
+    }
+
+    /// `x`, or `top` where `x` is more.
+    fn held(&mut self, x: V, top: u32) -> V {
+        let c = self.cur;
+        let top = self.s.m.i32(top);
+        let past = self.s.m.cmp(c, pred::IUGT, x, top);
+        self.s.m.select(c, past, top, x)
     }
 
     /// Whether the typed buffer view a handle names has an integer format,
@@ -10904,7 +10978,7 @@ impl<'a> Lower<'a> {
             let mut vals = Vec::with_capacity(count as usize);
             for k in 0..count {
                 let word = (first + k) % 8;
-                let index = self.heap_index(site, k as u8, false)?;
+                let index = self.table_index(site, k as u8)?;
                 let c = self.cur;
                 let five = self.s.m.i32(5);
                 let at = self.s.m.bin(c, Bin::Shl, index, five);
@@ -10945,7 +11019,7 @@ impl<'a> Lower<'a> {
             let val = match known.get(word as usize) {
                 // Dword 1 only null-tested or read for its width bits: rebuilt below.
                 Some(_) if word == 1 && count == 8 && written.is_some_and(|v| self.width_bits_or_null_test(v)) => {
-                    let index = self.heap_index(site, k as u8, false)?;
+                    let index = self.table_index(site, k as u8)?;
                     let c = self.cur;
                     let five = self.s.m.i32(5);
                     let at = self.s.m.bin(c, Bin::Shl, index, five);
@@ -10969,7 +11043,7 @@ impl<'a> Lower<'a> {
                     Val::Missing(why)
                 }
                 Some(_) => {
-                    let index = self.heap_index(site, k as u8, false)?;
+                    let index = self.table_index(site, k as u8)?;
                     let c = self.cur;
                     let five = self.s.m.i32(5);
                     let at = self.s.m.bin(c, Bin::Shl, index, five);
@@ -11853,10 +11927,16 @@ impl<'a> Lower<'a> {
             return Err(WHY);
         }
         let index = match src {
-            Source::Loaded { load, first } => self.heap_index(*load, *first, false)?,
             Source::Phi { .. } => return Err(WHY),
             _ => self.lane_heap_index(src, false)?,
         };
+        let fixed = matches!(src, Source::Loaded { load, .. } if self.entry_address(*load).is_some());
+        // (Compute only: a write would cost a pixel program its early depth test.)
+        if count_outside() && !fixed && self.x.native.stage == HwStage::Cs {
+            let slots = self.s.m.i32(super::HEAP_VIEWS);
+            self.note_past(index, slots, None);
+        }
+        let index = if fixed { index } else { self.held_slot(index) };
         let c = self.cur;
         let four = self.s.m.i32(4);
         let at = self.s.m.bin(c, Bin::Mul, index, four);
@@ -12476,10 +12556,12 @@ impl<'a> Lower<'a> {
         // A pixel program's first lane read under a guard: the guard, lowered only if used (#147).
         self.first_lane_inside =
             self.x.st.guards[b][i].filter(|_| self.s.pixel && name == "v_readfirstlane_b32");
-        // A scalar result (`v_readlane`, `v_readfirstlane`) is written
-        // whatever EXEC holds.
+        // Scalar results ignore EXEC. V_WRITELANE_B32 (RDNA 2 ISA, opcode
+        // 865) writes its selected VGPR lane even if that lane is inactive.
+        // Keep the predicate for whether the wave reached this instruction.
         let mut guard = match v.dst {
             Some(Operand::Scalar { .. }) => None,
+            _ if name == "v_writelane_b32" => self.predicate_guard(None),
             _ => self.guard(b, i)?,
         };
         if let Some(d) = v.dpp {
@@ -17008,6 +17090,16 @@ impl<'a> Lower<'a> {
             }
         });
         let whole = extra + gradients;
+        // Work from the unpacked address list so offsets, explicit gradients
+        // and non-sequential VGPRs are handled by the same logic as the sample.
+        let cube_array = !*a16
+            && !*unorm
+            && matches!(kind, 5 | 7)
+            && (name.starts_with("image_sample") || name.starts_with("image_gather4"))
+            && regs.get(whole + 2)
+                .and_then(|&r| inst.read(Reg::V(r)))
+                .is_some_and(|v| self.packed_cube(v));
+        let kind = if cube_array { 5 } else { kind };
         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> {
             let packed = *a16 && k >= whole;
             let r = *regs
@@ -17041,7 +17133,9 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        // DXIL ResourceKind::TextureCubeArray = 9. The address still consumes three VGPRs.
+        let view_kind = if cube_array { 9 } else { kind };
+        let props = (view_kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // DXIL's atomic operations on a 32-bit integer texture UAV; the
             // old value returns with glc. Sub is the add of the negation.
@@ -17406,7 +17500,7 @@ impl<'a> Lower<'a> {
                 if *unorm || op == 81 {
                     return Err("a cube sample with texel coordinates or a level query");
                 }
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+                let dir = self.cube_direction(cs[0], cs[1], cs[2], cube_array.then_some(&mut cs[3]));
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {
@@ -17792,9 +17886,7 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    fn cube_direction(&mut self, s: V, t: V, face: V, slice: Option<&mut V>) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -17809,6 +17901,15 @@ impl<'a> Lower<'a> {
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
         let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let f = if let Some(out) = slice {
+            let shift = self.s.m.i32(3);
+            let layer = self.s.m.bin(c, Bin::LShr, f, shift);
+            *out = self.s.m.cast(c, Cast::UiToFp, layer, self.s.t.f32);
+            let mask = self.s.m.i32(7);
+            self.s.m.bin(c, Bin::And, f, mask)
+        } else {
+            f
+        };
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
@@ -18546,12 +18647,14 @@ impl<'a> Lower<'a> {
         let index = match index {
             Some(i) if used.is_none_or(|u| u.stride == 0) && !typed => {
                 let stride = self.view_stride(src)?;
-                let rows = self.s.m.bin(c, Bin::Mul, i, stride);
-                off = self.s.m.bin(c, Bin::Add, rows, off);
+                let rows = self.s.m.bin(self.cur, Bin::Mul, i, stride);
+                off = self.s.m.bin(self.cur, Bin::Add, rows, off);
                 None
             }
             index => index,
         };
+        // (Bit 256 ends the block to count a slot.)
+        let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         let iu = self.s.m.undef(self.s.t.i32);
@@ -18565,6 +18668,8 @@ impl<'a> Lower<'a> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
+                    self.note_outside(h, index, guard);
+                    let index = self.written_row(index, stride);
                     let s = self.s.m.i32(stride);
                     let row = self.s.m.bin(self.cur, Bin::Mul, index, s);
                     let byte = self.s.m.bin(self.cur, Bin::Add, row, off);
@@ -18572,6 +18677,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let (h, off) = self.raw_view(site, src, off, 4, (11 | u, 0), true, guard)?;
+                    self.note_outside(h, off, guard);
                     (h, [off, iu, iu], off)
                 }
             };
@@ -18645,6 +18751,7 @@ impl<'a> Lower<'a> {
             let tail = if half { self.raw_view_tail(src, at, 8, true) } else { None };
             let span = if half { 8 } else { 4 };
             let (h, at) = self.raw_view(site, src, at, span, (11 | 0x1000, 0), true, guard)?;
+            self.note_outside(h, at, guard);
             let c = self.cur;
             // The next dword's AND and OR: its low byte gets the half's high byte where the
             // half straddles, nothing changes elsewhere.
@@ -18790,6 +18897,8 @@ impl<'a> Lower<'a> {
                             return Err("a structured buffer of unknown stride");
                         }
                         args.push(self.handle(site, src, false, (12 | u, stride))?);
+                        self.note_outside(args[0], index, guard);
+                        let index = self.written_row(index, stride);
                         args.extend([index, off]);
                         let s = self.s.m.i32(stride);
                         let row = self.s.m.bin(self.cur, Bin::Mul, index, s);
@@ -18800,6 +18909,7 @@ impl<'a> Lower<'a> {
                         tail = self.raw_view_tail(src, off, n, true);
                         let (h, off) =
                             self.raw_view(site, src, off, n, (11 | u, 0), true, guard)?;
+                        self.note_outside(h, off, guard);
                         args.extend([h, off, iu]);
                         (byte, bytes) = (off, n);
                     }
@@ -24019,7 +24129,7 @@ fn split_wave_barriers_by(
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, packed_half};
+    use super::{Lowered, Numeric, Parts, buffer_format, code_number, half_shift, lower, packed_half, shader_opt};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -24181,6 +24291,106 @@ mod tests {
             builder_fenced: false,
             view_marks: false,
         })
+    }
+
+    /// With bit 16384 an atomic asks for no row whose bytes start past 4 GiB, which the console drops:
+    /// the converter's check lets some through, and they land outside the view.
+    #[test]
+    fn no_atomic_leaves_its_view() {
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0x3402_009E, // v_lshlrev_b32 v1, 30, v0
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xE0C8_2004,
+            0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 idxen offset:4
+            S_ENDPGM,
+        ];
+        for stride in [4, 8, 12, 16, 20] {
+            let used = vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }];
+            let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+            let places = [0, shader_opt::HELD_ROWS].map(|bits| {
+                shader_opt::BITS.set(Some(bits));
+                let l = lower_wave_on_host(&words, layout.clone(), used.clone(), false, 4, false);
+                shader_opt::BITS.set(None);
+                let mut program = l.unwrap().values.unwrap();
+                (program.views, program.checked) = (vec![(0, 256)], true);
+                let atomics = program.run(4, &[], false).atomics;
+                atomics.iter().map(|a| a.0).collect::<Vec<_>>()
+            });
+            // Lanes 1 to 3 ask for rows 1 to 3 times 2^30: only lane 0's is in the view.
+            assert_eq!(places[1], [1], "{stride} bytes");
+            assert_eq!(places[0].len(), 4, "{stride} bytes: the check lets them through");
+
+            // Bit 256 on top counts those three, with the program, a row and the view's rows.
+            shader_opt::BITS.set(Some(shader_opt::HELD_ROWS | 256));
+            let l = lower_wave_on_host(&words, layout, used, false, 4, false);
+            shader_opt::BITS.set(None);
+            let mut program = l.unwrap().values.unwrap();
+            (program.views, program.checked) = (vec![(1 << 20, 256)], true);
+            let memory = program.run(4, &[], false).memory;
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let number = code_number(&code);
+            let slot = crate::emit::OUTSIDE_AT as usize / 4 + 4 * (number % crate::emit::OUTSIDE_SLOTS) as usize;
+            let [times, program, row, rows] = [0, 1, 2, 3].map(|k| memory[&(slot + k)]);
+            assert_eq!((times, program, row.trailing_zeros(), rows), (3, number, 30, 256 / stride));
+        }
+    }
+
+    /// And a heap index past the heap's end reads no stride past the end of the host's table.
+    #[test]
+    fn no_stride_is_read_past_the_table() {
+        let words = [
+            0x8F04_8500, // s_lshl_b32 s4, s0, 5
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+            0xBE8C_0302, // s_mov_b32 s12, s2
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF408_0406,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+            0xE030_2004,
+            0x8002_0200, // buffer_load_dword v2, v0, s[8:11], 0 idxen offset:4
+            0xE070_0000,
+            0x8004_0200, // buffer_store_dword v2, off, s[16:19], 0
+            S_ENDPGM,
+        ];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot: 2,
+        }];
+        let layout = vec![root(RootType::Constants, 0, 0), root(RootType::ResourceHeap, 1, 1), root(RootType::Table, 2, 2)];
+        let (wild, last) = (1 << 26, crate::emit::HEAP_VIEWS - 1);
+        for (bits, slot) in [(0, wild), (shader_opt::HELD_ROWS, last), (shader_opt::HELD_ROWS | 256, last)] {
+            shader_opt::BITS.set(Some(bits));
+            let l = lower_wave_on_host(&words, layout.clone(), used.clone(), false, 4, false);
+            let program = l.unwrap().values.unwrap();
+            for (asked, read) in [(3, 3), (wild, slot)] {
+                let ran = program.run_with_user_data(4, &[], false, &[asked, 0, 0]);
+                assert!(ran.reads.contains(&(read as usize)), "{bits}: slot {asked} at {read}, not {:?}", ran.reads);
+                let told = ran.memory.values().any(|&x| x == wild);
+                assert_eq!(told, bits & 256 != 0 && asked == wild, "{bits}: slot {asked}");
+            }
+            shader_opt::BITS.set(None);
+        }
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.
@@ -24349,7 +24559,7 @@ mod tests {
         // s20 holds a compare's mask; in a region some lanes take the compiler reuses it for a
         // constant-buffer dword or a descriptor-table dword (`s_buffer_load_dword`,
         // `s_load_dword`), and after the join reads it as a mask: the ray-traced shadows' BVH
-        // walks (`CS_RTShadowTrace32HQ_TiledFarOnly` 534b3645dd344ab2). Port of VIctory-macOS
+        // walks (534b3645dd344ab2). Port of VIctory-macOS
         // 6f8fe556.
         let body = |load: [u32; 2]| {
             let mut w = vec![
@@ -24412,7 +24622,7 @@ mod tests {
         // of masks, and after the outer one a join of that with the data the skipping lanes
         // bring. Every mask joined there was made inside the region, so no lane that skipped it
         // is in any: s20 reads 0 for them (the ray-traced shadows' BVH walks,
-        // `CS_RTShadowTrace32HQ_TiledFarOnly` 534b3645dd344ab2). Port of VIctory-macOS 6f8fe556.
+        // 534b3645dd344ab2). Port of VIctory-macOS 6f8fe556.
         let body = [
             0xBE94_0385, // s_mov_b32 s20, 5
             0x7D8A_0480, // v_cmp_ne_u32 vcc_lo, 0, v2
@@ -25441,7 +25651,7 @@ mod tests {
 
     #[test]
     fn an_address_half_set_where_only_lanes_that_never_run_skip_is_known() {
-        // As `indirect_light_probes:CS_Alpha_Schedule` after its texture: a
+        // As the title's `aab1b3c7248ee5de` after its texture: a
         // table address whose high half (s25 = 0) is set inside the region
         // that only a skip no lane takes bypasses; the skip edge would bring
         // the stale input s25.
@@ -25470,7 +25680,7 @@ mod tests {
 
     #[test]
     fn a_descriptor_skipped_only_by_lanes_that_never_run_needs_no_source() {
-        // As `indirect_light_probes:CS_Alpha_Schedule`: the texture is
+        // As the title's `aab1b3c7248ee5de`: the texture is
         // loaded under the lanes that ran before `s_wqm`, skipped when there
         // are none, and sampled with the helper lanes after the join. With
         // every lane running from the start nothing takes the skip, so the
@@ -25969,7 +26179,7 @@ mod tests {
         // s6 is 0 where every lane skips and the saved EXEC where some run:
         // no lane mask at the per-lane join. EXEC taken from it guards only
         // a `v_readlane` (written whatever EXEC holds) before it is restored
-        // (`CS_IrradianceCache_Shade`).
+        // (`a53a7977fe762268`).
         let words = [
             0xBE86_0380, // s_mov_b32 s6, 0
             0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0

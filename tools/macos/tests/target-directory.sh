@@ -742,6 +742,12 @@ test_lift_settings_key() {
   [[ "$a" != "$b" ]] || fail "two frame deltas shared a lift folder"
   b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=.2 default_lift_dir "$input")
   [[ "$a" == "$b" ]] || fail "0.2 and .2 got different lift folders"
+  # The interface's own plane: only 1 patches.
+  a=$(source "$repo/tools/macos/native-binary.sh" && default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_INTERFACE_PLANE=0 default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "an interface plane that is off changed the lift folder"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_INTERFACE_PLANE=1 default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "the interface plane reused the lift folder"
 }
 
 # --hardware-rays sets its settings but none that the person set. Without it nothing is set.
@@ -760,14 +766,14 @@ test_hardware_rays() {
   run_script run-native.sh "$input"
   [[ "$rc" == 0 ]] || fail "plain launch failed"
   mv "$RECORD" "$root/plain"
-
   BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B= run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 0 ]] || fail "launch with --hardware-rays failed"
   ! grep -q Warning "$root/output" || fail "warned on a Mac with 32 GB"
   log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
   line=$(sed -n 's/^# --hardware-rays: //p' "$repo/$log")
   for setting in BAREMETAL_METAL_RT=1 BAREMETAL_METAL_RT_REFIT=0 BAREMETAL_METAL_TEXTURE_BUDGET_MB=8192 \
-    BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
+    BAREMETAL_METAL_RT_LET_GO=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 \
+    BAREMETAL_TABLE_PAGES=1 BAREMETAL_WHOLE_WIRES=1 BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
     [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
   done
   for setting in $line; do
@@ -785,9 +791,38 @@ test_hardware_rays() {
   rm "$RECORD"
   LAUNCH_TEST_CHIP='Apple M2 Ultra' run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started on an M2"
-  contains 'needs an M3 or newer with at least 24 GB of memory. This Mac: Apple M2 Ultra, 32 GB.'
-  LAUNCH_TEST_RAM_BYTES=19327352832 run_script run-native.sh --hardware-rays "$input"
-  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started with 18 GB"
+  contains 'needs an M3 or newer with at least 16 GB of memory. This Mac: Apple M2 Ultra, 32 GB.'
+  LAUNCH_TEST_RAM_BYTES=8589934592 run_script run-native.sh --hardware-rays "$input"
+  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started with 8 GB"
+}
+
+# Below 24 GB every start gets the settings that save memory, and they win over the option's. From 24 GB on: none.
+test_low_memory_settings() {
+  local log line setting arguments
+  lift_stub
+  fixture "$default"
+  printf '#!/bin/bash\nenv > "$RECORD"\n' > "$default/release/baremetal"
+  for arguments in '' --hardware-rays; do
+    rm -rf "$repo/runs"
+    LAUNCH_TEST_CHIP='Apple M3' LAUNCH_TEST_RAM_BYTES=17179869184 BAREMETAL_MALLOC_FLUSH_S=7 run_script run-native.sh $arguments "$input"
+    [[ "$rc" == 0 ]] || fail "start with 16 GB failed: $arguments"
+    log=("$repo"/runs/*/baremetal.log)
+    grep -Fxq '# set by hand: BAREMETAL_MALLOC_FLUSH_S=7' "${log[0]}" || fail "the log does not have what was set by hand"
+    line=$(sed -n 's/^# below 24 GB: //p' "${log[0]}")
+    for setting in BAREMETAL_STREAM_POOL_MB=2000-2600 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
+      BAREMETAL_METAL_TEXTURE_BUDGET_MB=3584 BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_TRACE_MEMORY=30; do
+      [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
+    done
+    for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
+      grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting: $arguments"
+    done
+    [[ $(grep -c '^BAREMETAL_METAL_RT=1$' "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong rays: $arguments"
+    # The interface's plane reaches the title only: a lift made for it would be a second one.
+    ! grep -q INTERFACE_PLANE "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" || fail "the plane asked for a lift of its own"
+  done
+  LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
+  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|POOL_CHUNKS|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
@@ -798,7 +833,7 @@ if [[ $# == 0 ]]; then
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
     launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
     lift_when_missing lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
-    lift_migration_interrupted lift_settings_key hardware_rays
+    lift_migration_interrupted lift_settings_key hardware_rays low_memory_settings
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

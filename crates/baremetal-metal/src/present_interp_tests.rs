@@ -28,8 +28,8 @@ fn check_encodes_every_frame_and_the_output_lands_halfway() {
     let frames: Vec<Tex> = (0..FRAMES).map(|n| square(&m, &q, square_x(n))).collect();
     let mut centres = Vec::new();
     for (n, frame) in frames.iter().enumerate() {
-        let shown = fi.real_frame(&m.dev, &q, frame, start + ms(100 * n as u64));
-        assert_eq!(shown, None, "check never shows a generated picture");
+        let shown = fi.real_frame(&m.dev, &q, frame, None, start + ms(100 * n as u64));
+        assert!(!shown, "check never shows a generated picture");
         finish(&q);
         if n > 0 {
             centres.push(centre(&read(&m, &q, fi.output().expect("an output"))));
@@ -48,20 +48,20 @@ fn check_encodes_every_frame_and_the_output_lands_halfway() {
     );
 }
 
-/// `on` returns the half interval once the output is a real midpoint.
+/// `on` shows the output once it is a real midpoint.
 #[test]
-fn on_returns_the_half_interval_once_warm() {
+fn on_shows_the_output_once_warm() {
     let Some((m, q)) = gpu() else { return };
     let mut fi = FrameInterp::new(Mode::On);
     let start = Instant::now();
-    let shown: Vec<Option<Duration>> = (0..5)
+    let shown: Vec<bool> = (0..5)
         .map(|n| {
             let frame = square(&m, &q, square_x(n));
-            fi.real_frame(&m.dev, &q, &frame, start + ms(100 * n as u64))
+            fi.real_frame(&m.dev, &q, &frame, None, start + ms(100 * n as u64))
         })
         .collect();
     finish(&q);
-    assert_eq!(shown, vec![None, None, None, Some(ms(50)), Some(ms(50))]);
+    assert_eq!(shown, [false, false, false, true, true]);
 }
 
 /// A picture of a new size makes a new interpolator and drops the history.
@@ -73,7 +73,7 @@ fn a_new_size_makes_a_new_interpolator() {
     let big = picture(&m, &q, SIZE, |x, _| x as u8);
     let small = picture(&m, &q, [128, 72], |x, _| x as u8);
     for (n, frame) in [&big, &big, &small, &small].into_iter().enumerate() {
-        fi.real_frame(&m.dev, &q, frame, start + ms(100 * n as u64));
+        fi.real_frame(&m.dev, &q, frame, None, start + ms(100 * n as u64));
     }
     finish(&q);
     let out = fi.output().expect("an output");
@@ -101,7 +101,7 @@ fn an_unmeasured_format_is_counted_and_not_encoded() {
     let odd = m.dev.newTextureWithDescriptor(&td).unwrap();
     let start = Instant::now();
     for n in 0..4 {
-        assert_eq!(fi.real_frame(&m.dev, &q, &odd, start + ms(100 * n)), None);
+        assert!(!fi.real_frame(&m.dev, &q, &odd, None, start + ms(100 * n)));
     }
     finish(&q);
     let c = fi.counters();
@@ -117,19 +117,19 @@ fn a_hard_cut_shows_the_real_picture_and_resets() {
     let mut fi = FrameInterp::new(Mode::On);
     let start = Instant::now();
     for n in 0..4 {
-        fi.real_frame(&m.dev, &q, &square(&m, &q, square_x(n)), start + ms(100 * n as u64));
+        fi.real_frame(&m.dev, &q, &square(&m, &q, square_x(n)), None, start + ms(100 * n as u64));
         finish(&q);
     }
     assert_eq!(fi.counters().cuts, 0, "a moving square is no cut");
     let other = picture(&m, &q, SIZE, |x, y| if (x / 20 + y / 15) % 2 == 0 { 30 } else { 230 });
-    let shown = fi.real_frame(&m.dev, &q, &other, start + ms(400));
+    let shown = fi.real_frame(&m.dev, &q, &other, None, start + ms(400));
     finish(&q);
-    assert!(shown.is_some(), "ready as before: the GPU decides");
+    assert!(shown, "ready as before: the GPU decides");
     assert_eq!(read(&m, &q, fi.output().unwrap()), read(&m, &q, &other), "the real picture");
     let resets = fi.counters().resets;
-    let shown = fi.real_frame(&m.dev, &q, &other, start + ms(500));
+    let shown = fi.real_frame(&m.dev, &q, &other, None, start + ms(500));
     finish(&q);
-    assert_eq!(shown, None, "the history was dropped");
+    assert!(!shown, "the history was dropped");
     let c = fi.counters();
     assert_eq!((c.cuts, c.resets), (1, resets + 1));
 }
@@ -143,8 +143,7 @@ fn the_log_line_says_real_and_presented_fps() {
         shown: 56,
         warm_up: 2,
         resets: 1,
-        skipped_no_drawable: 4,
-        deferred: 30,
+        no_pair: 4,
         cuts: 1,
         ..Default::default()
     };
@@ -153,7 +152,7 @@ fn the_log_line_says_real_and_presented_fps() {
         line,
         "present interpolation: mode=On real=64 real_fps=8.0 shown=56 presented=120 \
          presented_fps=15.0 encodes=64 ready=60 warm_up=2 resets=1 stalls=0 cuts=1 \
-         cut_diff_max=0.041 skipped_pace=0 skipped_no_drawable=4 deferred=30 failed=0 \
+         cut_diff_max=0.041 skipped_pace=0 no_pair=4 no_inputs=0 failed=0 \
          interp_gpu_ms=0.84"
     );
     let line = log_line(Mode::Check, &Counters::default(), 1.0, None, 0.0);
@@ -181,7 +180,7 @@ fn counters_subtract_field_by_field() {
 }
 
 /// Reads a P6 PPM: width, height, RGB bytes.
-fn ppm_file(path: &std::path::Path) -> (usize, usize, Vec<u8>) {
+pub(crate) fn ppm_file(path: &std::path::Path) -> (usize, usize, Vec<u8>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !path.exists() && Instant::now() < deadline {
         std::thread::sleep(ms(10));
@@ -201,17 +200,19 @@ fn rgb_centre(rgb: &[u8]) -> f32 {
 }
 
 /// A dump asked for (by `BAREMETAL_FRAME_DUMP`) writes the next real midpoint with the two
-/// pictures it lies between, beside the frame dump's file.
+/// pictures it lies between, beside the frame dump's file; one asked for by number (by
+/// `BAREMETAL_DUMP_PRESENTS`) the midpoint before that real frame.
 #[test]
 fn a_requested_dump_writes_the_generated_picture_and_its_neighbours() {
     let Some((m, q)) = gpu() else { return };
     let dir = tempfile::tempdir().unwrap();
     dump_next_generated(dir.path().join("frame.ppm"));
+    dump_generated_before(dir.path().into(), [5].into());
     let mut fi = FrameInterp::new(Mode::Check);
     let start = Instant::now();
     for n in 0..5 {
         let frame = square(&m, &q, square_x(n));
-        fi.real_frame(&m.dev, &q, &frame, start + ms(100 * n as u64));
+        fi.real_frame(&m.dev, &q, &frame, None, start + ms(100 * n as u64));
     }
     finish(&q);
     // The first midpoint is the third encode: between frames 2 and 3.
@@ -222,6 +223,9 @@ fn a_requested_dump_writes_the_generated_picture_and_its_neighbours() {
     assert_eq!(rgb_centre(&prev), square_x(2) as f32 + 8.0);
     let (_, _, next) = ppm_file(&dir.path().join("frame.interp-next.ppm"));
     assert_eq!(rgb_centre(&next), square_x(3) as f32 + 8.0);
+    // The fifth real frame is number 4 here, counted from 0.
+    let (_, _, before) = ppm_file(&dir.path().join("generated_5.interp.ppm"));
+    assert_eq!(rgb_centre(&before), square_x(4) as f32);
 }
 
 #[test]

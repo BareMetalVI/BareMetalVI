@@ -25,6 +25,7 @@
 //! With `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` they list every program.
 
 mod summary;
+pub(crate) mod watch;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -107,6 +108,8 @@ impl Frames {
 pub(crate) fn frame_ended(draws: u64) {
     if let Some(every) = every() {
         FRAMES.lock().unwrap_or_else(PoisonError::into_inner).end(every, draws);
+    } else if watch::asked().is_some_and(|watch| watch.every > 1) {
+        FRAMES.lock().unwrap_or_else(PoisonError::into_inner).ended += 1;
     }
 }
 
@@ -130,10 +133,12 @@ pub(crate) fn committing(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
 /// The pipelines' names by address, for the summary's list: its lines are made where the device's
 /// own (`pipe_names`) cannot be read.
 static NAMES: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
+/// Whether anything reads [`NAMES`]: the summary or the watch.
+static NAMED: AtomicBool = AtomicBool::new(false);
 
 /// The pipeline at `address` is called `name`.
 pub(crate) fn name(address: usize, name: &str) {
-    if SUMMARY.load(Ordering::Relaxed) {
+    if NAMED.load(Ordering::Relaxed) {
         NAMES.lock().unwrap_or_else(PoisonError::into_inner).insert(address, name.to_string());
     }
 }
@@ -194,8 +199,12 @@ pub(crate) struct PassTiming {
     totals: Arc<Mutex<Totals>>,
     /// The device's CPU (ns) and GPU clocks when timing started.
     start: (u64, u64),
-    /// One frame in this many is sampled, for the summary.
+    /// One frame in this many is sampled, for the summary or the watch.
     every: Option<u64>,
+    /// `BAREMETAL_TRACE_GPU_FAILS=encoders` or `=times` ([`watch`]).
+    watch: Option<watch::Asked>,
+    /// Only the watch wants the samples: nothing is added up, and passes go the way they go untimed.
+    quiet: bool,
     /// The sample buffer in use and how many of its samples are taken.
     pool: RefCell<Option<(SampleBuffer, usize)>>,
 }
@@ -215,13 +224,37 @@ impl PassTiming {
     /// boundaries; otherwise `None` (logged once when the switch is on).
     pub(crate) fn new(dev: &ProtocolObject<dyn MTLDevice>) -> Option<PassTiming> {
         if !asked() {
-            return None;
+            return Self::watching(dev, watch::asked()?);
         }
-        Self::on(dev, every())
+        let timing = Self::on(dev, every())?;
+        // The watch reads what the summary samples; the other mode does not keep what each pass was.
+        let watch = watch::asked().filter(|_| timing.every.is_some());
+        Some(PassTiming { watch, ..timing })
+    }
+
+    /// Samples for the watch alone, as `BAREMETAL_TRACE_GPU_FAILS` asks when nothing else is timed.
+    pub(crate) fn watching(dev: &ProtocolObject<dyn MTLDevice>, watch: watch::Asked) -> Option<PassTiming> {
+        let set = Self::timestamps(dev)?;
+        tracing::info!("gpu watch: on (BAREMETAL_TRACE_GPU_FAILS): {watch:?}");
+        NAMED.store(true, Ordering::Relaxed);
+        let every = Some(watch.every);
+        Some(PassTiming { set, totals: Arc::default(), start: (0, 0), every, watch: Some(watch), quiet: true, pool: RefCell::default() })
     }
 
     /// [`Self::new`] whatever the switch says, with the summary of one frame in `every`, if any.
     pub(crate) fn on(dev: &ProtocolObject<dyn MTLDevice>, every: Option<u64>) -> Option<PassTiming> {
+        let set = Self::timestamps(dev)?;
+        tracing::info!("pass timing: on (BAREMETAL_PASS_TIMING); a line about every {}s", EVERY.as_secs());
+        if every.is_some() && !crate::frame_time::enabled() {
+            tracing::warn!("pass timing: the summary counts frames at the frame time line; set BAREMETAL_TRACE_FRAME_TIME");
+        }
+        SUMMARY.store(every.is_some(), Ordering::Relaxed);
+        NAMED.store(every.is_some(), Ordering::Relaxed);
+        Some(PassTiming { set, totals: Arc::default(), start: clocks(dev), every, watch: None, quiet: false, pool: RefCell::default() })
+    }
+
+    /// The counters both need, if the device can sample them at stage boundaries.
+    fn timestamps(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Retained<ProtocolObject<dyn MTLCounterSet>>> {
         if !dev.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
             tracing::warn!("pass timing: this GPU samples no counters at stage boundaries; nothing is timed");
             return None;
@@ -230,16 +263,22 @@ impl PassTiming {
         let wanted = unsafe { MTLCommonCounterSetTimestamp };
         let sets = dev.counterSets()?;
         let set = (0..sets.count()).map(|i| sets.objectAtIndex(i)).find(|s| s.name().to_string() == wanted.to_string());
-        let Some(set) = set else {
+        if set.is_none() {
             tracing::warn!("pass timing: this GPU has no timestamp counter set; nothing is timed");
-            return None;
-        };
-        tracing::info!("pass timing: on (BAREMETAL_PASS_TIMING); a line about every {}s", EVERY.as_secs());
-        if every.is_some() && !crate::frame_time::enabled() {
-            tracing::warn!("pass timing: the summary counts frames at the frame time line; set BAREMETAL_TRACE_FRAME_TIME");
         }
-        SUMMARY.store(every.is_some(), Ordering::Relaxed);
-        Some(PassTiming { set, totals: Arc::default(), start: clocks(dev), every, pool: RefCell::default() })
+        set
+    }
+
+    /// Whether passes are timed for a report, and so must go the ways that take samples. The watch
+    /// leaves every pass its way.
+    pub(crate) fn reports(&self) -> bool {
+        !self.quiet
+    }
+
+    /// Whether the next command buffer asks Metal for a report on each encoder.
+    pub(crate) fn asks_status(&self) -> bool {
+        self.watch.is_some_and(|watch| watch.status)
+            && self.every.is_some_and(|every| FRAMES.lock().unwrap_or_else(PoisonError::into_inner).now(every).is_some())
     }
 
     /// Whether passes may be recorded for the encode thread, which then makes the encoders.
@@ -281,7 +320,7 @@ impl PassTiming {
             }
         }
         *pool = bufs.last().map(|buf| (buf.clone(), end - (bufs.len() - 1) * SAMPLES));
-        Some(Samples { bufs, base, filed, cap: passes })
+        Some(Samples { bufs, base, filed, cap: passes, ends: self.quiet })
     }
 
     /// Counts a command buffer not sampled (a submission split into pieces, say).
@@ -309,10 +348,20 @@ impl PassTiming {
         })
     }
 
-    /// What to move into the completed handler of a command buffer of `queue` with so many passes.
-    pub(crate) fn sink(&self, dev: &Retained<ProtocolObject<dyn MTLDevice>>, queue: usize, passes: usize) -> Sink {
-        let scene = self.every.map(|_| scene(FRAMES.lock().unwrap_or_else(PoisonError::into_inner).draws));
-        Sink { totals: self.totals.clone(), dev: dev.clone(), start: self.start, queue, empty: passes == 0, scene }
+    /// What to move into the completed handler of command buffer `serial` of `queue` with so many
+    /// passes and these `samples` of them.
+    pub(crate) fn sink(
+        &self,
+        dev: &Retained<ProtocolObject<dyn MTLDevice>>,
+        (queue, serial): (usize, u64),
+        passes: usize,
+        samples: Option<Samples>,
+    ) -> Sink {
+        let samples = samples.map(Arc::new);
+        let watched = samples.clone().filter(|_| self.watch.is_some()).map(|samples| watch::Watched::new(serial, samples));
+        let scene = self.every.filter(|_| !self.quiet).map(|_| scene(FRAMES.lock().unwrap_or_else(PoisonError::into_inner).draws));
+        let samples = samples.filter(|_| !self.quiet);
+        Sink { totals: self.totals.clone(), dev: dev.clone(), start: self.start, queue, empty: passes == 0, scene, samples, watched }
     }
 }
 
@@ -330,7 +379,15 @@ pub(crate) struct Samples {
     base: usize,
     filed: Filed,
     cap: usize,
+    /// Keep of a pass's programs only the first and the last, found without a walk over its jobs.
+    ends: bool,
 }
+
+// SAFETY: the sample buffers may be used from any thread, and nothing changes the rest once the
+// command buffer is committed.
+unsafe impl Send for Samples {}
+// SAFETY: as above.
+unsafe impl Sync for Samples {}
 
 impl Samples {
     /// The buffer of sample `i`, and its index there.
@@ -358,6 +415,19 @@ impl Samples {
         }
     }
 
+    /// What to keep of the next pass's programs, whose jobs run `ids`.
+    fn programs(&self, mut ids: impl DoubleEndedIterator<Item = usize>) -> Programs {
+        if self.ends {
+            return ids.next().into_iter().chain(ids.next_back()).map(|id| (id, 1)).collect();
+        }
+        tally(ids)
+    }
+
+    /// Of a compute pass's jobs, `count` of them: all the summary adds up, or for the watch how many.
+    pub(crate) fn facts(&self, count: usize, all: impl FnOnce() -> Facts) -> Facts {
+        if self.ends { Facts::jobs(count) } else { all() }
+    }
+
     /// Counts an encoder that takes no sample.
     pub(crate) fn miss(&mut self) {
         if let Filed::Classed { missed, .. } = &mut self.filed {
@@ -370,12 +440,13 @@ impl Samples {
     pub(crate) fn compute(
         &mut self,
         dispatch_type: MTLDispatchType,
-        programs: impl Iterator<Item = usize>,
+        programs: impl DoubleEndedIterator<Item = usize>,
         name: impl Fn(usize) -> String,
         facts: Facts,
     ) -> Option<Retained<MTLComputePassDescriptor>> {
         let key = |p: &Programs| key("compute", "dispatches", facts.jobs, &named(p, name));
-        let a = self.next(key, Class::compute(facts.jobs), facts, tally(programs))?;
+        let programs = self.programs(programs);
+        let a = self.next(key, Class::compute(facts.jobs), facts, programs)?;
         Some(self.compute_at(a, dispatch_type))
     }
 
@@ -424,11 +495,11 @@ impl Samples {
         Some(self.compute_at(a, MTLDispatchType::Concurrent))
     }
 
-    /// A pass descriptor that samples the next pass, of `builds` ray-tracing structures; `what` says
-    /// whether some of them are refits.
-    pub(crate) fn structures(&mut self, what: &str, builds: usize) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
-        let key = |_: &Programs| key("structures", what, builds, &[]);
-        let a = self.next(key, Class::Structures, Facts::jobs(builds), Vec::new())?;
+    /// A pass descriptor that samples the next pass, of `builds` ray-tracing structures, `refits` of
+    /// them refits.
+    pub(crate) fn structures(&mut self, builds: usize, refits: usize) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
+        let key = |_: &Programs| key("structures", if refits > 0 { "refits" } else { "builds" }, builds, &[]);
+        let a = self.next(key, Class::Structures, Facts { refits: Some(refits), ..Facts::jobs(builds) }, Vec::new())?;
         let (buf, a) = self.at(a);
         let d = MTLAccelerationStructurePassDescriptor::accelerationStructurePassDescriptor();
         // SAFETY: as for `compute`.
@@ -447,12 +518,13 @@ impl Samples {
     pub(crate) fn render(
         &mut self,
         d: &MTLRenderPassDescriptor,
-        programs: impl Iterator<Item = usize>,
+        programs: impl DoubleEndedIterator<Item = usize>,
         name: impl Fn(usize) -> String,
         (class, facts): (Class, Facts),
     ) {
         let key = |p: &Programs| key("render", "draws", facts.jobs, &named(p, name));
-        let Some(a) = self.next(key, class, facts, tally(programs)) else { return };
+        let programs = self.programs(programs);
+        let Some(a) = self.next(key, class, facts, programs) else { return };
         let (buf, a) = self.at(a);
         let (vertex_end, fragment_start, end) = match self.filed {
             Filed::Named(_) => (MTLCounterDontSample, MTLCounterDontSample, a + 1),
@@ -469,13 +541,14 @@ impl Samples {
         }
     }
 
-    /// The first `n` samples, from the completed command buffer.
+    /// The first `n` samples: all of a completed command buffer's, 0 for what a running one has not
+    /// come to yet.
     fn ticks(&self, n: usize) -> Vec<u64> {
         let mut all = Vec::with_capacity(n);
         while all.len() < n {
             let (from, (buf, at)) = (all.len(), self.at(all.len()));
             let len = (SAMPLES - at).min(n - from);
-            // SAFETY: the range is inside the buffer, and the completed command buffer wrote it.
+            // SAFETY: the range is inside the buffer; the GPU writes a sample whole.
             let data = unsafe { buf.resolveCounterRange(NSRange::new(at, len)) };
             let data = data.map_or_else(Vec::new, |d| d.to_vec());
             all.extend(data.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
@@ -518,11 +591,17 @@ pub(crate) struct Sink {
     totals: Arc<Mutex<Totals>>,
     dev: Retained<ProtocolObject<dyn MTLDevice>>,
     start: (u64, u64),
+    /// Its samples, if any of its passes were sampled, and the watch over them.
+    samples: Option<Arc<Samples>>,
+    watched: Option<watch::Watched>,
 }
 
 impl Sink {
-    /// The command buffer `done` has completed: with `samples` if any of its passes were sampled.
-    pub(crate) fn done(&self, done: &ProtocolObject<dyn MTLCommandBuffer>, samples: Option<&Samples>) {
+    /// The command buffer `done` has completed.
+    pub(crate) fn done(&self, done: &ProtocolObject<dyn MTLCommandBuffer>) {
+        if let Some(watched) = &self.watched {
+            watched.landed(done);
+        }
         let (start, end, failed) = (done.GPUStartTime(), done.GPUEndTime(), done.error().is_some());
         if let Some(scene) = self.scene {
             let mut all = COMMITTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -539,7 +618,7 @@ impl Sink {
                 t.counts[scene][1] += usize::from(self.empty);
             }
         }
-        match samples {
+        match &self.samples {
             Some(_) if failed => self.unsampled(),
             Some(samples) => self.add(samples, start, end),
             None => {}

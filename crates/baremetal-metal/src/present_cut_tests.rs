@@ -1,9 +1,10 @@
 //! The difference metric on synthetic pictures: the same picture, a small pan, another scene;
-//! and the hold, which puts the real picture over the output only at a cut.
+//! the hold, which puts the real picture over the output only at a cut; and what stands still at
+//! the lower edge.
 
 use super::*;
 use crate::metal::Metal;
-use crate::metalfx_interpolate::tests::{Tex, gpu, picture, read};
+use crate::metalfx_interpolate::tests::{Tex, gpu, motion, picture, read};
 use crate::present_pair::CUT;
 
 type Queue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
@@ -32,7 +33,7 @@ fn difference(m: &Metal, q: &Queue, det: &mut CutDetector, prev: &Tex, cur: &Tex
     det.luma(&cb, prev, 1).unwrap();
     det.luma(&cb, cur, 0).unwrap();
     det.compare(&cb, 0).unwrap();
-    det.hold(&cb, cur, output).unwrap();
+    det.hold(&cb, cur, output, None).unwrap();
     cb.commit();
     cb.waitUntilCompleted();
     assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
@@ -109,11 +110,61 @@ fn each_slot_keeps_its_own_difference() {
     det.luma(&cb, &a, 0).unwrap();
     det.luma(&cb, &b, 1).unwrap();
     det.compare(&cb, 1).unwrap();
-    det.hold(&cb, &b, &out).unwrap();
+    det.hold(&cb, &b, &out, None).unwrap();
     det.luma(&cb, &b, 0).unwrap();
     det.compare(&cb, 0).unwrap();
-    det.hold(&cb, &b, &out).unwrap();
+    det.hold(&cb, &b, &out, None).unwrap();
     cb.commit();
     cb.waitUntilCompleted();
     assert!(det.diff(1) > CUT && det.diff(0) < 0.002, "{} {}", det.diff(1), det.diff(0));
+}
+
+/// How far the road goes down in half a frame: the height of the strip that has left the newer
+/// picture.
+const DOWN: i64 = 10;
+
+/// Picture `k` (the older, the one between, the newer) of a road that goes down with a line lying
+/// slanted on it, under a shadow with a slanted edge that stands still.
+fn road(x: usize, y: usize, k: i64) -> u8 {
+    let (x, y) = (x as i64, y as i64);
+    let light = if (x - 460 + y - DOWN * k).abs() < 5 { 230 } else { 150 };
+    let shadow = x > 20 && x - 60 < y - 100;
+    (if shadow { light * 3 / 10 } else { light }) as u8
+}
+
+/// The interpolator's picture is made here as it was seen to be: below the newer picture's edge it
+/// is the older one, moved with the road.
+#[test]
+fn a_standing_shadow_has_no_second_edge_at_the_bottom() {
+    let Some((m, q)) = gpu() else { return };
+    let mut det = CutDetector::new(&m.dev).unwrap();
+    let [older, between, newer] = [0, 1, 2].map(|k| picture(&m, &q, SIZE, |x, y| road(x, y, k)));
+    let strip = SIZE[1] - DOWN as usize;
+    let made = |x: usize, y: usize| if y < strip { road(x, y, 1) } else { road(x, y - DOWN as usize, 0) };
+    // The title's motion is smaller than its picture: ten of its pixels are twenty here.
+    let down = motion(&m, &q, SIZE.map(|n| n / 2), |_, _| [0.0, -(DOWN as f32)]);
+    let still = motion(&m, &q, SIZE.map(|n| n / 2), |_, _| [0.0; 2]);
+    let mut kept = |older: &Tex, motion: &Tex, slot: usize| {
+        let out = picture(&m, &q, SIZE, made);
+        let cb = q.commandBuffer().unwrap();
+        det.hold(&cb, &newer, &out, Some(LowerEdge { older, motion, slot })).unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+        (read(&m, &q, &out), changed(&det.kept, slot))
+    };
+    let before = read(&m, &q, &picture(&m, &q, SIZE, made));
+    let right = read(&m, &q, &between);
+    let (after, changed) = kept(&older, &down, 0);
+    let wrong = |px: &[u8]| px.iter().zip(&right).filter(|(a, b)| a.abs_diff(**b) > 12).count();
+    eprintln!("wrong before {} after {}, {changed} changed", wrong(&before), wrong(&after));
+    assert!(wrong(&before) >= 90 && wrong(&after) * 10 <= wrong(&before));
+    assert!((90..600).contains(&changed), "{changed}");
+    let split = before.len() / SIZE[1] * strip;
+    assert_eq!(after[..split], before[..split], "above the strip nothing changes");
+    let line = |px: &[u8]| px[split..].iter().filter(|&&p| p > 200).count();
+    assert_eq!(line(&after), line(&before), "the line goes with the road");
+    // Without motion nothing has left the picture.
+    let (after, changed) = kept(&older, &still, 1);
+    assert_eq!((after == before, changed), (true, 0));
 }

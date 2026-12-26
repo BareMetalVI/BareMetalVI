@@ -32,7 +32,7 @@ fn title() -> Option<Title<Metal>> {
 fn host_shader(stage: HwStage, dxil: Vec<u8>) -> HostShader {
     HostShader {
         stage,
-        dxil,
+        dxil: dxil.into(),
         user_data: vec![],
         samplers: vec![],
         static_samplers: vec![],
@@ -184,7 +184,8 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     let cs = ("compute a".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
     let mut paged = ("compute b".to_owned(), host_shader(HwStage::Cs, read("tests/affine.dxil")));
     paged.1.memory_writes = true;
-    let (mut left, mut rounds, mut made) = (vec![&cs, &paged], 0, 0);
+    let programs = [cs.clone(), paged];
+    let (mut left, mut rounds, mut made) = (shaders::ToMake::all(&programs), 0, 0);
     while !left.is_empty() {
         let (still, m, failed) = t.prepare_compute_round(left);
         (left, made) = (still, made + m);
@@ -198,7 +199,7 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
     t.compile_wait = std::time::Duration::ZERO;
     assert!(matches!(t.compute_pipe(&cs.1, "compute a"), Pipe::Compute(_)), "made at once, with no wait");
     assert_eq!((t.shaders.cached, t.shaders.put_off), (1, 0));
-    assert!(t.prepare_compute_round(vec![&cs]).0.is_empty(), "made once");
+    assert!(t.prepare_compute_round(shaders::ToMake::all(&programs[..1])).0.is_empty(), "made once");
 }
 
 /// `BAREMETAL_SHADER_OPT_B`: the second form of a program is found by the pipeline the title gets, and
@@ -207,7 +208,7 @@ fn compute_pipelines_made_before_the_title_serve_its_first_dispatch() {
 fn the_second_form_of_a_program_is_found_by_its_first() {
     if super::ran_without_shader_opt("shader_tests::the_second_form_of_a_program_is_found_by_its_first") { return; }
     let first = host_shader(HwStage::Cs, read("tests/affine.dxil"));
-    let with = |dxil| HostShader { dxil: read(dxil), ..first.clone() };
+    let with = |dxil| HostShader { dxil: read(dxil).into(), ..first.clone() };
     let second = with("tests/fixtures/heap_rw.dxil");
     assert!(shaders::binds_alike(&first, &second));
     assert!(!shaders::binds_alike(&first, &HostShader { memory: true, ..second.clone() }), "another argument");
@@ -250,6 +251,18 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     assert!(today.needs_bounds_check() && today.fixed_reads.is_none() && !own.needs_bounds_check());
     let reads: Vec<_> = own.fixed_reads.iter().flatten().map(|read| (read.entry, read.bytes)).collect();
     assert_eq!(reads, [(1, 2052)]);
+
+    // One that adds to a raw buffer there instead of reading it checks that itself too; the host has nothing to look at.
+    let mut add = load_and_store;
+    add[8] = 0xE0C8_4800; // buffer_atomic_add v1, off, s[16:19], 0 offset:2048 glc
+    let mut raw = uav;
+    raw[8] = 8;
+    let container = crate::pipeline::test_compute_container(&add, &[uav, raw], 7);
+    let options = baremetal_shader::emit::Options { shader_opt: 8192, ..shaders::options() };
+    let add = baremetal_shader::emit::translate_with(&container, options).unwrap();
+    let [today, own] = ["compute e", "compute e second"].map(|name| shaders::compute_binding(name, &add, 8192));
+    assert!(today.has_buffer_uav && today.needs_bounds_check() && !own.needs_bounds_check());
+    assert_eq!(own.fixed_reads, Some(Vec::new()));
 
     let Some(mut t) = title() else { return };
     let [a, b, c] = ["compute aaaaaaaa", "compute cccccccc", "compute bbbbbbbb"].map(str::to_owned);

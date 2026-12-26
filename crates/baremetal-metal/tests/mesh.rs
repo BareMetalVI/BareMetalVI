@@ -95,7 +95,7 @@ fn triangle_direct_and_indirect(amplified: bool) {
                 }],
                 depth: None,
                 draws: vec![draw].leak(),
-                barrier_before: baremetal_metal::backend::BarrierBefore::Title,
+                barrier_before: true,
             }));
             let q = m.create_queue().unwrap();
             m.make_resident(&q, &[&arena.buf]).unwrap();
@@ -179,7 +179,7 @@ fn submit_mesh<'a>(
         }],
         depth: None,
         draws: vec![draw].leak(),
-        barrier_before: baremetal_metal::backend::BarrierBefore::Title,
+        barrier_before: true,
     }));
     let f = m.create_fence(0).unwrap();
     m.submit_passes(

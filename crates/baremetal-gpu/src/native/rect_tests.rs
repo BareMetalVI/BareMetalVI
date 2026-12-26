@@ -19,13 +19,18 @@ const AT: usize = 0x2_0000;
 /// A described state: `POSITION` and `TEXCOORD`, two floats each, 16 bytes a vertex in slot 0;
 /// one RGBA8 target; D3D12's defaults (back faces culled, clockwise is front).
 fn state() -> Graphics {
-    let names = [c"POSITION", c"TEXCOORD"];
+    // R32G32_FLOAT.
+    described(&[(c"POSITION", 16, 0), (c"TEXCOORD", 16, 8)]).with_targets(vec![Format::Rgba8Unorm], None)
+}
+
+/// A described state whose input layout has these elements, a name, DXGI format and offset each, in slot 0.
+pub(super) fn described(layout: &[(&std::ffi::CStr, u32, u32)]) -> Graphics {
     let mut elements = Vec::new();
-    for (n, offset) in [(0, 0u32), (1, 8)] {
+    for &(name, format, offset) in layout {
         let mut e = [0u8; 32];
-        e[..8].copy_from_slice(&(names[n].as_ptr() as u64).to_le_bytes());
-        // Semantic index 0, R32G32_FLOAT, slot 0, the offset, per vertex.
-        for (k, w) in [0, 16, 0, offset, 0, 0].into_iter().enumerate() {
+        e[..8].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
+        // Semantic index 0, the format, slot 0, the offset, per vertex.
+        for (k, w) in [0, format, 0, offset, 0, 0].into_iter().enumerate() {
             e[8 + 4 * k..12 + 4 * k].copy_from_slice(&u32::to_le_bytes(w));
         }
         elements.extend(e);
@@ -33,12 +38,12 @@ fn state() -> Graphics {
     let mut s = 12u32.to_le_bytes().to_vec();
     s.extend([0; 4]);
     s.extend((elements.as_ptr() as u64).to_le_bytes());
-    s.extend(2u32.to_le_bytes());
+    s.extend((layout.len() as u32).to_le_bytes());
     s.extend([0; 4]);
     let mut g = Graphics::default();
     // SAFETY: a whole input layout subobject over live elements and names.
     unsafe { g.read(12, s.as_ptr()) };
-    g.with_targets(vec![Format::Rgba8Unorm], None)
+    g
 }
 
 type Vertex = [f32; 4];
@@ -298,4 +303,50 @@ fn quad_sample_mask_selects_pixels_and_complementary_draws_cover_the_quad() {
         }
     }
     assert_eq!(kept, 8);
+}
+
+/// `BAREMETAL_VERTEX_STRIDE`: from corners that lie further apart than the layout ends, the first form
+/// of a pipeline draws no whole rectangle and its open form does, a command buffer a step.
+#[test]
+fn the_open_form_draws_whole_rectangles_from_buffers_of_other_strides() {
+    use std::time::{Duration, Instant};
+    let Some(mut r) = Rig::new() else { return };
+    // The rig's own pipelines have not noted the strides of their layout.
+    r.t.libraries = Default::default();
+    r.t.draw_strides = true;
+    r.t.host.met_strides.borrow_mut().repair = true;
+    let vs = shaders::translate(&synthetic::rect_vertex()).unwrap();
+    let ps = shaders::translate(&synthetic::rect_pixel()).unwrap();
+    let made = r.t.render_pipe(&vs, Some(&ps), &state(), "strides");
+    let Pipe::Render(pso, binding) = &made else { panic!("{:?}", r.t.shaders) };
+    let first = (pso.clone(), binding.clone());
+    let whole = |r: &Rig, stride: usize| {
+        println!("corners {stride} bytes apart");
+        let mut memory = vec![0f32; stride];
+        let c = corners(0);
+        for (to, corner) in memory.chunks_mut(stride / 4).zip([c[0], c[1], c[3], c[2]]) {
+            to[..4].copy_from_slice(&corner);
+        }
+        r.f.put(AT, &memory);
+        let out = r.picture_of(&first, true, |l| {
+            l.set_vertex_buffer_sized(0, VA_A, 4 * stride as u32, stride as u32);
+            l.draw_instanced(4, 1, 0, 0).unwrap();
+        });
+        // Blue apart: it is made of the vertex ID.
+        (0..W * W).all(|n| {
+            let ([red, green, _, alpha], want) = (px(&out, n % W, n / W), expected(n % W, n / W, &[0], 0));
+            near([red, green, 0, alpha], want)
+        })
+    };
+    assert!(whole(&r, 16), "the layout's stride");
+    assert!(!whole(&r, 24), "the first form steps by 16");
+    let start = Instant::now();
+    while !r.t.host.met_strides.borrow().asked.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(30), "the open form did not compile");
+        crate::native::vertex_stride::pair(&mut r.t, &vs, Some(&ps), &state(), "strides", &made);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for stride in [24, 32, 16] {
+        assert!(whole(&r, stride), "with the open form made, corners {stride} bytes apart");
+    }
 }

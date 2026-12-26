@@ -14,6 +14,7 @@ home="$root/Users/$user"
 host=fakehost.local
 computer="Fake's MacBook Pro"
 local_host=Fakes-MacBook-Pro
+old_host=fakes-old-name.lan # what the title was told in another network
 mkdir -p "$home" "$root/bin"
 stub() { printf '#!/bin/bash\n%s\n' "$2" > "$root/bin/$1"; chmod +x "$root/bin/$1"; }
 stub hostname "echo $host"
@@ -22,10 +23,10 @@ stub scutil "case \$2 in ComputerName) echo \"$computer\" ;; LocalHostName) echo
 stub sysctl 'case $2 in machdep.cpu.brand_string) echo "Apple M9 Test" ;; hw.memsize) echo 17179869184 ;; esac'
 stub sw_vers 'case $1 in -productName) echo macOS ;; -productVersion) echo 99.1 ;; esac'
 
-# Synthetic log in the shape run-native.sh writes, with the logger's colours (@ESC@).
+# Synthetic log in the shape run-native.sh writes, with the logger's colours (@ESC@), which stand round each field's name too.
 log="$root/baremetal.log"
-sed -e "s/@ESC@/$(printf '\033')/g" -e "s|@HOME@|$home|g" -e "s/@HOST@/$host/g" \
-  -e "s/@COMPUTER@/$computer/g" -e "s/@LOCAL@/$local_host/g" -e "s/@USER@/$user/g" > "$log" <<'LOG'
+sed -e '/INFO/s/ \([a-z]*\)=/ @ESC@[3m\1@ESC@[0m@ESC@[2m=@ESC@[0m/g' -e "s/@ESC@/$(printf '\033')/g" -e "s|@HOME@|$home|g" -e "s/@HOST@/$host/g" \
+  -e "s/@COMPUTER@/$computer/g" -e "s/@LOCAL@/$local_host/g" -e "s/@USER@/$user/g" -e "s/@OLD@/$old_host/g" > "$log" <<'LOG'
 # macOS 99.1, Apple M9 Test, 16 GB, console=series-x
 # commit 0000000
 console        Xbox Series S
@@ -33,6 +34,8 @@ console        Xbox Series S
 @ESC@[2m2026-01-01T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_metal::msc: metal: shader converter 3.0.4 (from BAREMETAL_MSC_DYLIB)
 @ESC@[2m2026-01-01T00:00:00.100100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_metal::msc: metal: the shader converter is not /usr/local/lib/libmetalirconverter.dylib; a copy other than Apple's package may convert shaders differently
 @ESC@[2m2026-01-01T00:00:01.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host: host=@HOST@ name="@COMPUTER@" bonjour=@LOCAL@.local release build
+@ESC@[2m2026-01-01T00:00:01.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::winsock: network name lookup blocked name=@HOST@
+@ESC@[2m2026-01-01T00:00:01.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::winsock: network name lookup blocked name=@OLD@
 @ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
 @ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=128 recorded=1
 LOG
@@ -51,13 +54,14 @@ case "$gz" in "$home/baremetal-reports/"*) ;; *) fail "report not in ~/baremetal
 gzip -dc "$gz" > "$root/scrubbed"
 sed '1,/^----- issue body -----$/d' "$root/output" > "$root/body"
 
-for secret in "$home" "$user" "$host" "$computer" "$local_host"; do
+for secret in "$home" "$user" "$host" "$computer" "$local_host" "$old_host"; do
   for f in scrubbed body; do
     if grep -F -- "$secret" "$root/$f" >/dev/null; then fail "'$secret' survived in the $f"; fi
   done
 done
 grep -F 'path=<home>/Games/title.exe user=<user>' "$root/scrubbed" >/dev/null || fail "home or user placeholder missing"
 grep -F 'host=<host> name="<host>" bonjour=<host>.local release build' "$root/scrubbed" >/dev/null || fail "host placeholders or word boundaries wrong"
+[ "$(grep -c 'network name lookup blocked name=<host>$' "$root/scrubbed")" = 2 ] || fail "a looked-up name is not a placeholder"
 
 # Every template section, and the facts the maintainer asks for.
 labels=$(sed -n 's/^ *label: *//p' "$repo/.github/ISSUE_TEMPLATE/tester-report.yml")
