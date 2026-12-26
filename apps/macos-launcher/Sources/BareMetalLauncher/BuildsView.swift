@@ -133,7 +133,8 @@ struct BuildsView: View {
             source,
             repository: settings.repository,
             worktreeRoot: settings.worktreeRoot,
-            jobs: settings.data.buildJobs
+            jobs: settings.data.buildJobs,
+            converter: settings.data.switchValues["BAREMETAL_MSC_DYLIB"]
         ) {
             model.loadSwitches()
         }

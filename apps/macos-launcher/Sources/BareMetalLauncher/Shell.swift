@@ -10,6 +10,34 @@ enum Shell {
         return url
     }()
 
+    static let projectAddress = "https://github.com/BareMetalVI/BareMetalVI.git"
+
+    /// The launcher's own clone, made when a version is first chosen: a downloaded app has none beside it.
+    static var ownRepository: URL { supportDirectory.appendingPathComponent("repository", isDirectory: true) }
+
+    static func isRepository(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path)
+    }
+
+    /// The launcher's own clone is not here yet. Paths, not URLs: a folder's URL may or may not end in a slash.
+    static func needsDownload(_ repository: URL) -> Bool {
+        repository.path == ownRepository.path && !isRepository(repository)
+    }
+
+    /// What a build needs and this Mac lacks, in words for the player; nil when all is there.
+    static func missingTool(converter: String?) async -> String? {
+        if await run("/usr/bin/xcode-select", ["-p"]).status != 0 {
+            return "Apple's command line tools are missing. Run xcode-select --install in Terminal, then try again."
+        }
+        if await run("/usr/bin/env", ["rustup", "--version"]).status != 0 {
+            return "Rust is missing. Install it from https://rustup.rs, then try again."
+        }
+        if !FileManager.default.fileExists(atPath: converter ?? "/usr/local/lib/libmetalirconverter.dylib") {
+            return "Apple's Metal Shader Converter is missing. Install it from https://developer.apple.com/metal/shader-converter/, then try again."
+        }
+        return nil
+    }
+
     static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
     /// The launcher's own folder: settings, presets, run history, worktrees, lifts, shots.

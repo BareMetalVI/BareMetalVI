@@ -15,7 +15,7 @@ open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 
 On first launch, click **Select Game Folder…**. Choose the folder containing the game executable to unlock Settings and **Play**. The runtime checks compatibility when you start the game. To change the folder later, open **Settings → General**. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder. The launcher keeps the game folder read-only during runs by default.
 
-Choose **Main** or **Beta** above Play. The launcher fetches and builds the one you choose when it is not on your Mac yet, and **Get the newest** updates it. For another branch, a pull request or a local worktree use **Settings → Builds**. Runtime builds need the prerequisites in the [repository setup guide](../../README.md#get-it-running).
+Choose **Main** or **Beta** above Play. The launcher fetches and builds the one you choose when it is not on your Mac yet, and **Get the newest** updates it. The downloaded app first clones the repository into its own folder, once. For another branch, a pull request or a local worktree use **Settings → Builds**. Runtime builds need the prerequisites in the [repository setup guide](../../README.md#get-it-running).
 
 ## The main screen
 
@@ -43,7 +43,7 @@ The Wine route is not offered: the game no longer runs under Wine (`tools/macos/
 
 ## Where it keeps things
 
-`~/Library/Application Support/BareMetalVI Launcher/`: `settings.json`, `runs.json`, `worktrees/` (branch and pull request checkouts), `lift/` (the translated title, one folder for each game build and size, made by `run-native.sh`: game-derived, never share it) and `shots/`. The window mode is written to the runtime's own settings folder (`~/Library/Application Support/BareMetalVI/WindowMode`), as `run-native.sh --settings` does.
+`~/Library/Application Support/BareMetalVI Launcher/`: `settings.json`, `runs.json`, `repository/` (its own clone, when it was not built from one), `worktrees/` (branch and pull request checkouts), `lift/` (the translated title, one folder for each game build and size, made by `run-native.sh`: game-derived, never share it) and `shots/`. The window mode is written to the runtime's own settings folder (`~/Library/Application Support/BareMetalVI/WindowMode`), as `run-native.sh --settings` does.
 
 ## Test hooks
 
