@@ -8,6 +8,10 @@ use super::super::list::Named;
 use super::exact_order::{Access, Reach, Uses, stages, unnamed};
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[path = "vertex_wait_trace.rs"]
+pub(in crate::native) mod vertex_wait_trace;
+
 /// A pass that uses more than this waits for all before it and holds back all behind it: to name so
 /// much takes the submit thread longer than the chip gains by it.
 const MOST: usize = 256;
@@ -60,7 +64,7 @@ pub(super) struct Cut<'a, B: GraphicsBackend> {
 
 impl<B: DescriptorBackend> NativeHost<B> {
     /// The groups each group waits for; `None` where each is to wait for the one before it.
-    pub(super) fn exact_fences(&self, cut: Cut<'_, B>) -> Option<Vec<Vec<usize>>> {
+    pub(super) fn exact_fences(&self, cut: &Cut<'_, B>) -> Option<Vec<Vec<usize>>> {
         let mode = mode();
         if mode == PrepMode::Off {
             return None;
@@ -82,7 +86,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ahead = bit - 1;
             }
             accesses.clear();
-            let alone = after.len() == 127 || !self.group_uses(&cut, a, b, aliases, accesses);
+            let alone = after.len() == 127 || !self.group_uses(cut, a, b, aliases, accesses);
             let mut before = ahead;
             if alone || signals(&cut.cmds[a..b]) {
                 before = bit - 1;
@@ -216,10 +220,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         waits: Option<Vec<Vec<usize>>>,
         first: &[usize],
-        passes: usize,
+        passes: &[Pass<'_, B>],
+        _cut: &Cut<'_, B>,
     ) {
+        #[cfg(target_os = "macos")]
+        if vertex_wait_trace::enabled() {
+            self.trace_vertex_wait(_cut, first, passes);
+        }
         let Some(waits) = waits else { return };
-        let waits = by_pass(&waits, first, passes);
+        let waits = by_pass(&waits, first, passes.len());
         #[cfg(target_os = "macos")]
         frame_time::count(Metric::ExactFencesLeft, left_out(&waits) as u64);
         #[cfg(all(test, target_os = "macos"))]

@@ -418,6 +418,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Adds what command `cmd` reads and writes to `out`, but for a draw's targets. `aliases`:
     /// title memory may be mapped at more than one address.
     pub(super) fn uses_of(&self, cmd: &Cmd<B>, aliases: bool, out: &mut Vec<Access>) {
+        self.command_uses::<false>(cmd, aliases, out, None);
+    }
+
+    /// With a table observer, stop before the pixel stage and report unresolved entries.
+    pub(super) fn command_uses<const TRACE: bool>(
+        &self,
+        cmd: &Cmd<B>,
+        aliases: bool,
+        out: &mut Vec<Access>,
+        mut early: Option<&mut dyn FnMut(&StageHeapElem)>,
+    ) {
         let bytes = |at: u64, len: usize, writes: bool| {
             self.bytes(at, len as u64, aliases).map(|r| (r, writes))
         };
@@ -512,7 +523,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         match stages(cmd) {
             Some(stages) => {
                 for (b, access) in stages.into_iter().flatten() {
-                    self.stage_uses(b, access, root, heaps, aliases, out);
+                    self.stage_uses::<TRACE>((b, access), root, heaps, aliases, out, &mut early);
+                    if early.is_some() {
+                        break;
+                    }
                 }
             }
             None => out.extend(ANYWHERE),
@@ -529,14 +543,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Adds what a stage uses by its root arguments and the heaps.
-    fn stage_uses(
+    fn stage_uses<const TRACE: bool>(
         &self,
-        b: Option<&Binding>,
-        access: &StageHeapAccess,
+        (b, access): Stage<'_>,
         root: &[Option<Root<B>>],
         heaps: &HeapPair<B>,
         aliases: bool,
         out: &mut Vec<Access>,
+        early: &mut Option<&mut dyn FnMut(&StageHeapElem)>,
     ) {
         let unnamed = unnamed((b, access));
         let kinds = [Reach::AnyTexture, Reach::AnyBuffer];
@@ -546,7 +560,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .zip(unnamed)
                 .filter_map(|(r, w)| Some((r, w?))),
         );
-        if unnamed == [Some(true); 2] {
+        if unnamed == [Some(true); 2] && early.is_none() {
             return;
         }
         for &(slot, view) in b.map_or(&[][..], |b| &b.views) {
@@ -569,6 +583,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for elem in &access.bounded {
             let (entry, writes) = match *elem {
                 StageHeapElem::Pairs { writes } | StageHeapElem::RootPair { writes, .. } => {
+                    if let Some(report) = early {
+                        report(elem);
+                    }
                     out.push((Reach::AnyBuffer, writes));
                     continue;
                 }
@@ -586,7 +603,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (heaps.0.as_ref().map(|h| (h, index as usize)), writes)
                 }
             };
-            match entry.map(|(h, index)| self.shown(h, index, aliases)) {
+            let shown = entry.map(|(h, index)| self.shown(h, index, aliases, !TRACE));
+            if let Some(report) = early
+                && !matches!(
+                    shown,
+                    Some(Shows::Nothing | Shows::This(Reach::Texture(_) | Reach::Bytes(..)))
+                )
+            {
+                report(elem);
+            }
+            match shown {
                 Some(Shows::Nothing) => {}
                 Some(Shows::This(reach)) => out.push((reach, writes)),
                 Some(Shows::Unknown) | None => out.extend(ANYWHERE.map(|(r, _)| (r, writes))),
@@ -595,7 +621,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What entry `index` of a resource heap shows the shaders of this submission.
-    fn shown(&self, h: &NativeHeap<B>, index: usize, aliases: bool) -> Shows {
+    fn shown(&self, h: &NativeHeap<B>, index: usize, aliases: bool, check: bool) -> Shows {
         if index >= h.count {
             return Shows::Unknown;
         }
@@ -621,7 +647,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Shows::Nothing;
         }
         let titled = h.title_views.borrow().get(&index).map(|v| (v.0, v.1));
-        if names()
+        if check && names()
             && let Some((at, len)) = titled
         {
             self.check_noted(at, len, gpu);

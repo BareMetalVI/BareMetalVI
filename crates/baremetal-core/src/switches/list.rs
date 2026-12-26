@@ -712,6 +712,8 @@ super::switches! {
         "Logs each twin copy and the kind of command it precedes";
     TRACE_UNMAPPED_LEVELS: Bool = "off", Gpu, Diagnostic, Set,
         "Every 64 submissions logs the bytes of texture mip levels whose title pages are all unmapped";
+    TRACE_VERTEX_WAIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Counts render passes needing a vertex wait, free draws and unresolved tables on the frame time line";
     TRACE_WARM_FAILS: Bool = "off", Gpu, Diagnostic, Number,
         "Logs the name and Metal error of each compute pipeline that fails in the warm-up before the title";
     TRACE_WATCH: Bool = "off", Gpu, Diagnostic, Set,

@@ -339,3 +339,58 @@ fn the_titles_barriers_tell_which_pass_does_not_wait() {
     let twice = [(0, &other[0]), (3, &other[1])];
     assert_eq!(check([0b1, 0b10, 0b101], &twice), [0, 1]);
 }
+
+#[test]
+fn vertex_wait_separates_early_accesses_from_pixel_reads_without_changing_passes() {
+    use super::super::super::exact_fences::vertex_wait_trace::CAPTURE;
+    use baremetal_metal::frame_time::Metric::*;
+
+    let s = Scene::new();
+    let target = Rc::new(7usize);
+    let trace = |l: &List| {
+        let off = submit(&s, PrepMode::Off, &[l]);
+        CAPTURE.set(Some(Vec::new()));
+        assert_eq!(submit(&s, PrepMode::Off, &[l]), off);
+        CAPTURE.take().unwrap()
+    };
+
+    let mut l = List::default();
+    s.copy(&mut l, 0, 1);
+    l.set_heaps(Some(&s.heap), None);
+    let pixel = bounded(vec![StageHeapElem::Fixed {
+        index: 0,
+        writes: false,
+    }]);
+    draw(
+        &mut l,
+        &target,
+        Some(Binding {
+            ps_heap_access: Some(pixel.heap_access),
+            ..bounded(Vec::new())
+        }),
+    );
+    assert_eq!(
+        trace(&l),
+        [VertexWaitFree, VertexWaitFreeDraws, VertexWaitFreeCompute]
+    );
+    l.draw_indirect(at(0), false).unwrap();
+    assert_eq!(trace(&l), [VertexWaitNeeded]);
+
+    let mut l = List::default();
+    l.clear_depth(&target, 1.0);
+    l.copy_buffer_region(at(2), at(3), 64);
+    l.set_render_targets(&[], Some(&target));
+    l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    l.set_graphics_binding(blind().map(Rc::new));
+    l.draw_instanced(3, 1, 0, 0).unwrap();
+    assert_eq!(trace(&l), [VertexWaitUnknown, VertexWaitNeeded]);
+
+    let mut l = List::default();
+    l.copy_buffer_region(at(2), at(3), 64);
+    let mut binding = bounded(Vec::new());
+    binding.heap_access.unbounded = true;
+    binding.unbounded_buffers = false;
+    binding.unbounded_textures = true;
+    draw(&mut l, &target, Some(binding));
+    assert_eq!(trace(&l), [VertexWaitBindlessTextures, VertexWaitUnknown]);
+}
