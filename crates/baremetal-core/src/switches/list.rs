@@ -316,6 +316,8 @@ super::switches! {
         "Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31)";
     FILMS_EACH_SUBMISSION: Bool = "off", Gpu, Experimental, Number,
         "Each submission looks at all movie planes before its work: no movie shows green or old bytes (exp. 2027-01-27)";
+    FILMS_FAST_LOOK: Enum = "off", Gpu, Experimental, Value,
+        "1 batches movie plane samples under one pool lock, verify checks against the original probes (exp. 2027-01-10)", requires FILMS_EACH_SUBMISSION;
     FIRST_DRIVE: Int = "unset", Gpu, Experimental, Value,
         "First start: all programs of the player's copy are made before the title, by <n> threads (1: what fits; exp. 2027-01-26)", requires COMPUTE_AHEAD;
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,

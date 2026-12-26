@@ -18,6 +18,7 @@ fn tracked(memory: &[u8], key: usize) -> Tracked<Recording> {
     Tracked {
         #[cfg(target_os = "macos")]
         write_watch: Default::default(),
+        film_token: None,
         texture: Rc::new(key),
         info: TextureInfo {
             dimension: Dimension::Tex2d,

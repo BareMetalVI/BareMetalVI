@@ -102,11 +102,12 @@ pub(super) enum Switch {
     ResidencyDeadList,
     ExactOrder,
     ExactFences,
+    FilmsFastLook,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 88] = [
+    const ALL: [(Self, switches::Switch); 89] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -195,6 +196,7 @@ impl Switch {
         (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
         (Self::ExactOrder, switches::EXACT_ORDER),
         (Self::ExactFences, switches::EXACT_FENCES),
+        (Self::FilmsFastLook, switches::FILMS_FAST_LOOK),
     ];
 
     /// The switch whose full name is `name`.

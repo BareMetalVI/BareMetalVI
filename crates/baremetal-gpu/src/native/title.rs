@@ -793,6 +793,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Keys of what may be a movie's planes (`BAREMETAL_FILMS_EACH_SUBMISSION`), the next to look at first.
     #[cfg(target_os = "macos")]
     pub(super) film_keys: Vec<usize>,
+    #[cfg(target_os = "macos")]
+    pub(super) film_samples: Vec<super::textures::films::Plane>,
     pub(super) glyph_cursor: usize,
     pub(super) glyph_probe_frame: u64,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
@@ -1042,6 +1044,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             glyph_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             film_keys: Vec::new(),
+            #[cfg(target_os = "macos")]
+            film_samples: Vec::new(),
             glyph_cursor: 0,
             glyph_probe_frame: u64::MAX,
             probe_buf: Vec::new(),

@@ -356,6 +356,9 @@ metrics! {
     // `BAREMETAL_FILMS_EACH_SUBMISSION`: movie planes looked at before a submission's work, and those found written.
     FilmsLooked => ("films_looked", Count),
     FilmsRenewed => ("films_renewed", Count),
+    FilmsFastLooks => ("films_fast_looks", Count),
+    FilmsFastFull => ("films_fast_full", Count),
+    FilmsFastDiffers => ("films_fast_differs", Count),
     SyncPrepare => ("sync_prepare", Ms),
     SyncHashReusedBytes => ("sync_hash_reused_bytes", Count),
     SyncHashDiffs => ("sync_hash_diffs", Count),
@@ -1273,6 +1276,7 @@ impl Metric {
                     | Self::PipeShared | Self::FormsLate | Self::FirstDrive | Self::FilmsFirst
                     | Self::ViewsAhead | Self::CreationsFirst | Self::PendingNamed
                     | Self::FilmsLooked | Self::FilmsRenewed
+                    | Self::FilmsFastLooks | Self::FilmsFastFull | Self::FilmsFastDiffers
                     | Self::CompileAgainAsked | Self::CompileAgainMade | Self::CompileRefusedOpen
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch

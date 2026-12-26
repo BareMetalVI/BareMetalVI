@@ -542,7 +542,24 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
+        Self::linear(&self.read(), addr, len, use_mapping)
+    }
+
+    /// Cached addresses are valid only inside this call and for this generation.
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_sample_mappings<T>(
+        &self,
+        visit: impl FnOnce(u64, &dyn Fn(usize, usize) -> Option<usize>) -> T,
+    ) -> T {
         let g = self.read();
+        visit(g.generation, &|at, len| {
+            Self::linear(&g, at, len, |pool, ptr, _| (pool.base != 0).then_some(ptr as usize))?
+        })
+    }
+
+    fn linear<T>(
+        g: &Inner, addr: usize, len: usize, use_mapping: impl FnOnce(&PoolInfo, *const u8, u64) -> T,
+    ) -> Option<T> {
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
