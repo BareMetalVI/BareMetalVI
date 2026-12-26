@@ -23,7 +23,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if same_record(&now, &record) { wanted.add(index..index + 1, TypedPromote::None); }
         }
         wanted.sort();
-        self.read_heap(heap, &wanted, false);
+        self.read_heap(heap, &wanted, None);
         wanted.clear();
         self.slots.copied.replace(wanted);
         frame_time::count(Metric::SlotCopies, written.len() as u64);
@@ -38,6 +38,30 @@ mod tests {
     use super::*;
     use crate::descriptor::View;
     use PrepMode::{On, Verify};
+
+    /// What the title copies after a submission's slots were read is no part of its cover, and ends it.
+    #[test]
+    fn copies_read_later_do_not_stand_for_the_read_of_the_cover() {
+        let mut w = World::new((On, true));
+        w.host.slots.copies = true;
+        w.host.slots.keep = true;
+        w.host.slots.changes = On;
+        w.host.slots.threads = slot_threads::Threads::new(2, false, 1);
+        write_guest_slot(&mut w.records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+        let list = w.list(&[(0, 192, None)]);
+        let _tables = w.host.clean_tables.begin(true);
+        w.host.take_slots(&[&list]);
+        assert!(w.host.slots.deferred.get().is_some() && w.host.clean_tables.covered.get().is_some());
+        write_guest_slot(&mut w.records[0], u32::MAX, 1, cbv_vsharp(0x7001_0400, 256));
+        let copies: Vec<_> = (0..192).map(|index| {
+            let handle = w.heap.start + index as u64 * 32;
+            (w.heap.clone(), index, handle, true, record_at(handle))
+        }).collect();
+        assert!(w.host.read_copies(&w.heap, &copies));
+        assert!(w.host.slots.kept.borrow().is_empty());
+        w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+        assert!(!w.host.keep_cover());
+    }
 
     /// Views of every kind written at random: read at the drain, every entry shows after the next submission what it does
     /// when each was mirrored, whether a table reaches it or not.

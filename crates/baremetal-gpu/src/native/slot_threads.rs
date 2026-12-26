@@ -604,7 +604,7 @@ mod tests {
                 }
             }
             let start = Instant::now();
-            assert!(host.read_heap(&heap, &wanted, false));
+            assert!(host.read_heap(&heap, &wanted, None));
             times[way].push(start.elapsed());
             others[way] += host.slots.threads.used.get();
             at = if at + 2 * READ > records.len() {

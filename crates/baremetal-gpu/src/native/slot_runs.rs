@@ -974,18 +974,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let deps = self.batch_dependencies();
             let mut clean = true;
             self.slots.kept.borrow_mut().clear();
+            self.slots.deferred.set(None);
             let changes = self.slots.changes() != PrepMode::Off;
             let last = if changes {
                 heaps.iter().rposition(|h| h.1 && self.slots.threads.now(&h.2.list).0)
             } else {
                 None
             };
-            if changes {
-                self.slots.deferred.set(None);
-                self.slots.aliases.set(self.cover_aliases());
-            }
+            if changes { self.slots.aliases.set(self.cover_aliases()); }
             for (i, (heap, reads, wanted)) in heaps.iter().enumerate() {
-                clean &= if *reads { self.read_heap(heap, wanted, last == Some(i)) } else { self.read_tables(heap, wanted) };
+                clean &= if *reads { self.read_heap(heap, wanted, Some(last == Some(i))) } else { self.read_tables(heap, wanted) };
             }
             if let Some(rounds) = &mut rounds { self.note_round(rounds, &heaps, deps); }
             self.make_picked_again(&picks);
@@ -1022,7 +1020,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Reads the wanted slots of a heap that [`Self::reads_heap`] allows. Whether all are clean now.
-    fn read_heap(&self, heap: &Rc<NativeHeap<B>>, wanted: &Wanted, last: bool) -> bool {
+    /// `cover`: they are of a submission's cover, and whether no later heap uses the threads' looks.
+    fn read_heap(&self, heap: &Rc<NativeHeap<B>>, wanted: &Wanted, cover: Option<bool>) -> bool {
         // The pages looked up for one heap give addresses for all, but each needs its own pool pairs.
         if !self.ensure_pairs_written(heap) { return self.read_tables(heap, wanted); }
         let Some((entries, _)) = self.direct_pool_slots(heap) else { return false };
@@ -1030,9 +1029,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let first = self.slots.trace_word.get();
         if trace { self.slots.trace_word.set(first.wrapping_add(wanted.list.len())); }
         let (threads, compare) = self.slots.threads.now(&wanted.list);
-        let changes = self.slots.changes() != PrepMode::Off;
+        let changes = cover.is_some() && self.slots.changes() != PrepMode::Off;
         let before = (compare || self.slots.mode == PrepMode::Verify).then(|| self.slot_bytes(heap, wanted));
-        let defer = changes && last && threads && before.is_none();
+        let defer = changes && cover == Some(true) && threads && before.is_none();
         if defer { self.slots.deferred.set(Some(Rc::as_ptr(heap).cast())); }
         let mut captured = (changes && before.is_none() && !defer).then(Vec::new);
         #[cfg(test)]
