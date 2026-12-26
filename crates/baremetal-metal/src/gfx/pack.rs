@@ -208,7 +208,7 @@ pub fn unpack_texture(packed: &Packed, texture: &Texture) -> bool {
             .into_iter()
             .all(|fits| fits)
     };
-    if ok { texture_layout::uploaded(&to.tex, to.format); }
+    if ok { texture_layout::uploaded(&to.tex); }
     ok
 }
 

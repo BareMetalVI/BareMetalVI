@@ -370,6 +370,17 @@ metrics! {
     FilmsFastFull => ("films_fast_full", Count),
     FilmsFastRaced => ("films_fast_raced", Count),
     FilmsFastDiffers => ("films_fast_differs", Count),
+    // `BAREMETAL_TRACE_TEXTURE_PLAIN`: textures the processor filled that a picture's work names. Without a word: uncompressed colour.
+    TexPlainMb => ("tex_plain_mb", Count),
+    TexPlainCount => ("tex_plain_count", Count),
+    TexPlainViewed => ("tex_plain_viewed", Count),
+    TexPlainAskedMb => ("tex_plain_asked_mb", Count),
+    TexPlainBlockMb => ("tex_plain_block_mb", Count),
+    TexPlainDepthMb => ("tex_plain_depth_mb", Count),
+    // `BAREMETAL_TEXTURE_GPU_LAYOUT`: textures asked for, and what the submission waited for them.
+    TexGpuLayout => ("tex_gpu_layout", Count),
+    TexGpuLayoutKib => ("tex_gpu_layout_kib", Count),
+    TexGpuLayoutWait => ("tex_gpu_layout_wait", Ms),
     SyncPrepare => ("sync_prepare", Ms),
     SyncHashReusedBytes => ("sync_hash_reused_bytes", Count),
     SyncHashDiffs => ("sync_hash_diffs", Count),
@@ -1284,6 +1295,9 @@ impl Metric {
                     | Self::ViewsAhead | Self::CreationsFirst | Self::PendingNamed
                     | Self::FilmsLooked | Self::FilmsRenewed
                     | Self::FilmsFastLooks | Self::FilmsFastFull | Self::FilmsFastRaced | Self::FilmsFastDiffers
+                    | Self::TexPlainMb | Self::TexPlainCount | Self::TexPlainViewed | Self::TexPlainAskedMb
+                    | Self::TexPlainBlockMb | Self::TexPlainDepthMb
+                    | Self::TexGpuLayout | Self::TexGpuLayoutKib | Self::TexGpuLayoutWait
                     | Self::CompileAgainAsked | Self::CompileAgainMade | Self::CompileRefusedOpen
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch

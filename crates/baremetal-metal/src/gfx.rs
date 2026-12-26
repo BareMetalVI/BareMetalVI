@@ -1157,7 +1157,7 @@ fn upload_texture_raw(
             if is_1d { 0 } else { slice_pitch },
         )
     };
-    texture_layout::uploaded(tex, format);
+    texture_layout::uploaded(tex);
 }
 
 fn upload_texture_rows_raw(
@@ -1194,7 +1194,7 @@ fn upload_texture_rows_raw(
             data.len(),
         )
     };
-    texture_layout::uploaded(tex, format);
+    texture_layout::uploaded(tex);
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -4011,7 +4011,6 @@ impl Metal {
         crate::metal::queue_made();
         let cb = queue.commandBuffer()?;
         let e = cb.blitCommandEncoder()?;
-        texture_layout::encode(&e);
         // SAFETY: the region is level 0 of the texture, and its rows fit the buffer.
         unsafe {
             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -5758,7 +5757,6 @@ fn encode_blit_core(
             }
         }
     }
-    texture_layout::encode(&e);
     if let Some(o) = order {
         o.update_blit(&e);
         o.barrier();

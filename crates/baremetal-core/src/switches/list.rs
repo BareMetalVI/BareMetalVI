@@ -581,7 +581,7 @@ super::switches! {
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_GPU_LAYOUT: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Request GPU layout on existing blits for large, infrequently CPU-uploaded colour textures (#14, expires 2027-01-10)";
+        "After the first upload of a large colour texture, asks for the GPU's own layout and waits (#14, expires 2027-01-10)";
     TEXTURE_HASH_REUSE: Enum = "off", Gpu, Experimental, Value,
         "1 reuses hashes for blank textures and whole-span parts. verify checks against fresh hashes (#14, expires 2027-01-10)";
     TEXTURE_HELPERS: Bool = "on", Gpu, KillSwitch, Number,

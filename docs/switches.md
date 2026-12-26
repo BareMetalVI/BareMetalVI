@@ -326,7 +326,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_BACK` | enum | water | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
 | `BAREMETAL_TEXTURE_BACK_WATER_ALIGNED` | bool | off | number | experimental | Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16) |
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
-| `BAREMETAL_TEXTURE_GPU_LAYOUT` | bool | off | only 1 | experimental | Request GPU layout on existing blits for large, infrequently CPU-uploaded colour textures (#14, expires 2027-01-10) |
+| `BAREMETAL_TEXTURE_GPU_LAYOUT` | bool | off | only 1 | experimental | After the first upload of a large colour texture, asks for the GPU's own layout and waits (#14, expires 2027-01-10) |
 | `BAREMETAL_TEXTURE_HASH_REUSE` | enum | off | value | experimental | 1 reuses hashes for blank textures and whole-span parts. verify checks against fresh hashes (#14, expires 2027-01-10) |
 | `BAREMETAL_TEXTURE_HELPERS` | bool | on | number | kill switch | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
 | `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |

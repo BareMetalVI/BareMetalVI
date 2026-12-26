@@ -435,11 +435,6 @@ define_class!(
 
     /// The blit encoder.
     impl Recorder {
-        #[unsafe(method(optimizeContentsForGPUAccess:))]
-        fn optimize_texture(&self, texture: &Tex) {
-            let texture = texture.retain();
-            self.blit(move |e| super::texture_layout::request(e, &texture));
-        }
         #[unsafe(method(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:))]
         fn copy_buffer(
             &self,
