@@ -1233,6 +1233,7 @@ impl Metric {
                     | Self::RootAcross | Self::RootLong | Self::RootScattered | Self::RootUnknown | Self::RootStretch
                     | Self::OwnRange | Self::OwnRangeMade | Self::OwnRangeBack | Self::OwnRangeLeft | Self::OwnRangeOld | Self::WrittenBefore
                     | Self::PlacedSearches | Self::PlacedLooked | Self::PlacedSizesMismatch
+                    | Self::PlacedIndexed | Self::PlacedIndexEmptyRange | Self::PlacedIndexMismatch
                     | Self::PlacedOps | Self::PlacedQueue | Self::PlacedOfflock | Self::PlacedRecord | Self::PlacedTables | Self::PlacedSearch
                     | Self::PlacedReplaced | Self::PlacedMade | Self::PlacedEntry | Self::PlacedOther
                     | Self::PlacedFind | Self::PlacedAlloc | Self::PlacedView | Self::PlacedSet
@@ -1906,6 +1907,19 @@ mod tests {
             }
         }
         assert!(line.contains(" submit_held="));
+    }
+
+    #[test]
+    fn light_frames_name_the_counters_of_the_placed_index() {
+        use Metric::*;
+        let counters = Counters::new();
+        for metric in [PlacedIndexed, PlacedIndexEmptyRange, PlacedIndexMismatch] {
+            counters.add(metric, 7);
+        }
+        let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
+        for name in ["placed_indexed", "placed_index_empty_range", "placed_index_mismatch"] {
+            assert!(line.contains(&format!(" {name}=7")), "{name}");
+        }
     }
 
     #[test]
