@@ -880,6 +880,8 @@ super::switches! {
         "encoders or times (/2: every 2nd frame) names the encoder a failed, slow or stuck buffer is in; 1 or names labels them";
     TRACE_INDIRECT_GPU: List = "unset", Metal, Diagnostic, Value,
         "Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all";
+    TRACE_PIPELINE: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Frame time with three simulated submit splits, queue readiness and time holding the title lock after residency";
     TRACE_RESIDENCY: Bool = "off", Metal, Diagnostic, Number,
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
     TRACE_STREAMING: Bool = "off", Metal, Diagnostic, Number,

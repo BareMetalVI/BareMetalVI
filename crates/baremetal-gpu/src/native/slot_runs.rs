@@ -899,9 +899,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && heap_set_trace().is_none();
         self.slots.on.set(on);
         self.begin_typed_once(on);
-        if on { return self.read_slots(lists); }
-        self.claim_queued_guest_views();
-        self.read_picked(lists);
+        if on {
+            self.read_slots(lists);
+        } else {
+            self.claim_queued_guest_views();
+            self.read_picked(lists);
+        }
+        frame_time::pipeline::slots_done();
     }
 
     /// Whether [`Self::read_heap`] can read `heap`; the slots of any other are read run by run as tables.
