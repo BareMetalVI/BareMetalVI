@@ -127,6 +127,7 @@ pub struct Metal {
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
     pub(crate) compute_pool_ranges: crate::gfx::compute_dependencies::PoolRanges,
+    pub(crate) native_bias: crate::gfx::sampler_bias::NativeBias,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -830,6 +831,7 @@ impl Metal {
             kept_until_done: Default::default(),
             compute_pool_ranges: Default::default(),
             samplers: Default::default(),
+            native_bias: Default::default(),
             default_depth,
             texbuf_window,
             texbuf_alignments: Box::new([const { std::cell::Cell::new(0) }; 256]),

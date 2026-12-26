@@ -5,6 +5,8 @@
 #![cfg(target_os = "macos")]
 
 mod common;
+#[path = "render/gradient_bias.rs"]
+mod gradient_bias;
 
 use common::*;
 use baremetal_metal::backend::{BarrierBefore, ComputeBackend, Dispatch, Heaps, RootArgs};
@@ -39,6 +41,15 @@ impl<'a> Scene<'a> {
         depth_test: Option<(bool, Compare)>,
         stride: usize,
     ) -> <Metal as GraphicsBackend>::RenderPipeline {
+        Self::pipeline_with_pixel(m, depth_test, &fixture("tri_ps"), None)
+    }
+
+    fn pipeline_with_pixel(
+        m: &Metal,
+        depth_test: Option<(bool, Compare)>,
+        pixel: &[u8],
+        layout: Option<&baremetal_metal::backend::RootLayout>,
+    ) -> <Metal as GraphicsBackend>::RenderPipeline {
         let attrs = [
             VertexAttr {
                 format: VertexFormat::Float2,
@@ -58,9 +69,9 @@ impl<'a> Scene<'a> {
         ];
         m.create_render_pipeline(&RenderPipelineDesc {
             vs: &fixture("tri_vs"),
-            ps: Some(&fixture("tri_ps")),
+            ps: Some(pixel),
             vs_layout: None,
-            ps_layout: None,
+            ps_layout: layout,
             attributes: &attrs,
             streams: &[VertexStream {
                 slot: 0,

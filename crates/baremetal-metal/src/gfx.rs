@@ -35,6 +35,7 @@ pub use frame_pace::{
 };
 pub(crate) mod guest;
 mod heap_batch;
+pub(crate) mod sampler_bias;
 pub use heap_batch::HeapWriteBatch;
 mod marks;
 pub use marks::{Why, because};
@@ -2769,7 +2770,7 @@ impl ResourceBackend for Metal {
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
         debug_assert_eq!(heap.kind, HeapKind::Sampler);
-        let id = resource_id(s.0.gpuResourceID());
+        let (id, lod_bias) = self.sampler_entry(s, lod_bias);
         // IRDescriptorTableSetSampler(entry, sampler, lodBias): samplers need no residency.
         self.heap_entry(heap, index, [id, 0, lod_bias.to_bits() as u64], None, Metric::MirrorSampler, true);
     }
@@ -3290,17 +3291,7 @@ impl ResourceBackend for Metal {
         if let Some((_, s)) = self.samplers.borrow().iter().find(|(k, _)| k == d) {
             return Ok(Sampler(s.clone()));
         }
-        let sd = dynamic_sampler_descriptor(d);
-        if baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION)
-            && d.reduction != SamplerReduction::WeightedAverage
-            && self.dev.supportsFamily(MTLGPUFamily::Apple10)
-        {
-            set_sampler_reduction(&sd, d);
-        }
-        let s = self
-            .dev
-            .newSamplerStateWithDescriptor(&sd)
-            .ok_or("newSamplerState failed")?;
+        let s = self.make_sampler(d, 0.0).ok_or("newSamplerState failed")?;
         self.samplers.borrow_mut().push((*d, s.clone()));
         Ok(Sampler(s))
     }
