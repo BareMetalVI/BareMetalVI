@@ -519,6 +519,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// until the work submitted before it was replaced has finished (where the backend cannot tell,
     /// for [`SPAN_GRACE`] submissions more).
     retired_spans: RefCell<std::collections::VecDeque<RetiredSpan<B::Buffer>>>,
+    /// `BAREMETAL_LOST_WRAPS`: entries to clear once the work submitted before has finished
+    /// ([`Self::clear_lost_wraps`]).
+    lost_wraps: Option<RefCell<std::collections::VecDeque<span_pruning::Lost<B>>>>,
     /// The pool-table generation [`Self::refresh_spans`] last ran for.
     span_generation: std::cell::Cell<u64>,
     /// Span buffers made so far (each gets the next number as its version).
@@ -563,6 +566,14 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<CacheSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Evicted render targets that held nothing, as they are made again ([`Self::make_let_go_again`]), and whether an
+    /// entry ever showed them for unordered access.
+    #[cfg(target_os = "macos")]
+    let_go: RefCell<CacheMap<usize, (TextureDesc, bool)>>,
+    /// What programs picked to write ([`Binding::picks_written`]) since [`Self::take_picked`], and whether one is not known.
+    /// `None`: nobody asks.
+    #[cfg(target_os = "macos")]
+    picked: RefCell<Option<(CacheSet<usize>, bool)>>,
     /// Placed textures that entries name since the last [`Self::take_finer`] and that have no host
     /// texture or lack a level: with the finest level named (`textures/shown.rs`).
     finer: RefCell<Vec<(usize, u32)>>,
@@ -1264,6 +1275,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             contract: RefCell::new(Contract { pairs: Pairs::with_limit(pairs_limit), ..Contract::default() }),
             spans: RefCell::default(),
             retired_spans: RefCell::default(),
+            lost_wraps: baremetal_core::switches::LOST_WRAPS.on().then(RefCell::default),
             // Not a generation the table has: the first submission checks.
             span_generation: std::cell::Cell::new(u64::MAX),
             spans_made: std::cell::Cell::new(0),
@@ -1287,6 +1299,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            #[cfg(target_os = "macos")]
+            let_go: Default::default(),
+            #[cfg(target_os = "macos")]
+            picked: Default::default(),
             finer: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
@@ -1323,6 +1339,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.depths.borrow_mut().insert(key, (texture.clone(), *desc));
             self.resources_changed(key);
         }
+    }
+
+    /// Registers `texture`, made as `desc` says, for views and as the attachment it can be.
+    pub(super) fn register_made(&self, key: usize, texture: &Rc<B::Texture>, desc: &TextureDesc) {
+        self.register_texture(key, texture);
+        if desc.format.is_depth() {
+            self.register_depth(key, texture, desc);
+        } else if desc.render_target {
+            self.register_attachable(key);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_depth(&self, key: usize) -> bool {
+        self.depths.borrow().contains_key(&key)
     }
 
     /// Plane `plane` of the twin of depth texture `key`, if it has one (tests read it back).
@@ -1800,6 +1831,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _refresh = Timer::new(Metric::RefreshSpans);
         let now = self.submissions.get();
+        self.clear_lost_wraps(now);
         {
             let mut retired = self.retired_spans.borrow_mut();
             // Marks only grow, so the oldest goes first.
@@ -2946,6 +2978,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
         self.evicted.borrow_mut().remove(&key);
+        #[cfg(target_os = "macos")]
+        self.let_go.borrow_mut().remove(&key);
         self.resources
             .borrow_mut()
             .insert(key, Res::Texture(texture.clone()));
@@ -3005,7 +3039,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
             images: super::list::Images::new(count, self.dense_entries),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, false)),
-            spanned: RefCell::new(super::list::SpannedEntries::new(count, false)),
+            spanned: RefCell::new(super::list::SpannedEntries::new(count, false, self.lost_wraps.is_some())),
             unmapped: Default::default(),
             // `BAREMETAL_TWIN_BITS` asks these for single entries, which costs more than the index in the ordered form.
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.twin_bits != PrepMode::Off)),
@@ -3474,6 +3508,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// address starts afresh).
     fn forget_marks(&self, key: usize) {
         self.evicted.borrow_mut().remove(&key);
+        #[cfg(target_os = "macos")]
+        self.let_go.borrow_mut().remove(&key);
         self.covered.borrow_mut().remove(&key);
         self.unordered.borrow_mut().remove(&key);
     }
@@ -4054,6 +4090,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         match decode(view, resources) {
             // Its address words may be a texture's, read from the title's object: left to
             // `mirror_quick`, outside the lock.
+            // Without a description it can be of a target that was let go.
+            None if matches!(view, crate::descriptor::View::Shader(_, None)) => Quick::General,
             None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
             Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(view, resources).is_none() => {
                 let words = Some((super::descriptors::buffer_words(view, |r| super::descriptors::registered_buffer(resources, r)).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]), super::descriptors::stride_word(view, resources)));
@@ -4825,6 +4863,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 || typed_buffer(&view, &resources).is_some());
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
         let Some(decoded) = decoded else {
+            // Without a description it does not say what the view shows: a target that was let go, to be made again.
+            #[cfg(target_os = "macos")]
+            if let crate::descriptor::View::Shader(r, None) = view && self.let_go.borrow().contains_key(&r) {
+                self.wanted.borrow_mut().push(r);
+            }
             self.count_again(nothing, heap.pending_mirror.borrow().get(&index).copied(), &record);
             return Ok(false);
         };
@@ -5340,6 +5383,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        #[cfg(target_os = "macos")]
+        let wanted = self.wanted.borrow().len();
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
@@ -5601,6 +5646,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if scanned_told == Some(false) { frame_time::count(Metric::ToldDrawsSkipped, 1); }
         views.clear();
         self.quick_views.replace(views);
+        // A table names a target that was let go: with it made again the tables are read once more.
+        #[cfg(target_os = "macos")]
+        if self.wanted.borrow().len() > wanted && self.make_let_go_again() { self.remirror_tables_with_batch(root, binding, batch); }
     }
 
     /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
@@ -6426,7 +6474,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
             images: super::list::Images::new(0, self.dense_entries),
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
-            spanned: RefCell::new(super::list::SpannedEntries::new(0, false)),
+            spanned: RefCell::new(super::list::SpannedEntries::new(0, false, false)),
             unmapped: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

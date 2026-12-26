@@ -260,6 +260,8 @@ pub fn run(
         image.info().image_base
     );
     // NativeImage is writable until bind() finalizes it. Nothing has run yet.
+    // SAFETY: as said, and the image stays mapped.
+    unsafe { crate::start_pool::install(image.base(), image.info().size_of_image as usize)? };
     if let Some(resolution) = resolution {
         use baremetal_loader::resolution::{Patched, Site};
         if baremetal_core::switches::NO_HANG_WATCHDOG.on() {

@@ -33,6 +33,8 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) work: Cell<Option<(u64, u64)>>,
     /// The entries of a heap at each [`GraphicsBackend::join_heap`], with the host textures they name.
     pub(in crate::native) joins: RefCell<Vec<Vec<(usize, usize)>>>,
+    /// The host textures that do not hold only zeros.
+    pub(in crate::native) filled: RefCell<std::collections::HashSet<usize>>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
@@ -214,6 +216,11 @@ impl DescriptorBackend for Recording {
         let detail = self.capture_details.get().then(|| Rc::new(self.details.borrow()[&(heap as *const _ as usize, index)]));
         RecordedEntry(a, b, detail)
     }
+    fn look_for_zeros<'a>(&self, textures: impl Iterator<Item = &'a usize>) -> std::sync::mpsc::Receiver<Vec<bool>> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        answer.send(textures.map(|t| !self.filled.borrow().contains(t)).collect()).unwrap();
+        answered
+    }
     fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Self::Descriptor) {
         self.writes.set(self.writes.get() + 1);
         self.replays.set(self.replays.get() + 1);
@@ -266,7 +273,10 @@ impl ComputeBackend for Recording {
     }
     fn wrap_title_span(&self, n: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(RecordedBuffer, *mut u8), String> {
         self.spans.borrow_mut().push(pieces.iter().map(|&(at, p, len)| (at, p as usize, len)).collect());
-        self.host_buffer(n)
+        let (mut buf, ptr) = self.host_buffer(n)?;
+        // An entry holds this, as Metal's heap holds the buffer.
+        buf.release = Some(Rc::new(ReleaseToken(Arc::default())));
+        Ok((buf, ptr))
     }
     fn work_mark(&self) -> Option<u64> {
         self.work.get().map(|(mark, _)| mark)
@@ -5484,6 +5494,62 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.submissions.set(3);
     h.refresh_spans();
     assert!(span1_weak.upgrade().is_none(), "retired span and mirror_cache entry are released after work completes");
+}
+
+/// `BAREMETAL_LOST_WRAPS`: the entry of a slot the title emptied keeps its span buffer alive without the switch. With it the
+/// entry is cleared, but only once the work submitted before has finished, and not if the title has a view there again.
+#[test]
+fn an_emptied_slot_lets_its_span_go_after_the_work_before_it() {
+    const VA: u64 = 0x5_0000_0000;
+    const PAGE: usize = 0x1_0000;
+    for on in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.lost_wraps = on.then(Default::default);
+        let pools = [1, 2].map(|id| PoolInfo { id, base: id as usize * 0x1000_0000, len: PAGE, memory_entry: None });
+        for i in 0..5 {
+            for (p, pool) in pools.iter().enumerate() { h.memory.mapped(VA as usize + (2 * i + p) * PAGE, PAGE, pool, 0); }
+        }
+        let mut records = vec![0u32; 8 * 5];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 5).unwrap();
+        let slot = |i: usize| start + 32 * i as u64;
+        let show = |i: usize| {
+            crate::descriptor::record(slot(i), crate::descriptor::View::Constant(VA + (2 * i * PAGE) as u64, 2 * PAGE as u32));
+            assert!(h.mirror(slot(i)).unwrap());
+            Rc::downgrade(h.spans.borrow()[&((VA as usize) + 2 * i * PAGE, 2 * PAGE)].buf.release.as_ref().unwrap())
+        };
+        let write = |i: usize, link: u32| unsafe { (slot(i) as *mut [u32; 3]).write_volatile([link, 0, 0]) };
+        let submit = |n: u64, work: (u64, u64)| {
+            h.submissions.set(n);
+            h.backend.work.set(Some(work));
+            h.refresh_spans();
+            for heap in h.heaps.borrow().iter() { h.backend.flush_heap(&heap.heap); }
+            h.backend.reclaim_completed();
+        };
+        let spans: Vec<_> = (0..5).map(show).collect();
+        // Zeros, a free-list link and one that gets a view again; the last two are not read by any table.
+        for (i, link) in [(0, 0), (1, 3), (2, u32::MAX)] {
+            write(i, link);
+            assert!(!h.mirror(slot(i)).unwrap());
+        }
+        write(3, 4);
+        // As the idle spans' limit does.
+        for i in 0..4 { h.spans.borrow_mut().remove(&((VA as usize) + 2 * i * PAGE, 2 * PAGE)); }
+        let alive = || spans.iter().map(|s| s.upgrade().is_some()).collect::<Vec<_>>();
+        submit(super::span_pruning::LOOK, (7, 6));
+        submit(super::span_pruning::LOOK + 1, (8, 6));
+        assert_eq!(alive(), [true; 5], "work that may read the entries is not done");
+        assert!(show(2).upgrade().is_some());
+        submit(super::span_pruning::LOOK + 2, (9, 8));
+        submit(super::span_pruning::LOOK + 3, (10, 9));
+        submit(super::span_pruning::LOOK + 4, (11, 10));
+        assert_eq!(alive(), if on { [false, false, false, false, true] } else { [true, true, false, true, true] }, "on: {on}");
+        assert_eq!([0, 1, 3].map(|i| heap.heap.borrow()[&i] == (0, 0)), [on; 3]);
+        for i in [2, 4] {
+            assert!(heap.spanned.borrow().contains_key(&i));
+            assert_eq!(heap.heap.borrow()[&i].1, 2 * PAGE as u32, "an entry with a view stays");
+        }
+    }
 }
 
 #[test]

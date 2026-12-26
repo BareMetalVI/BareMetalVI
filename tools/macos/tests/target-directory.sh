@@ -809,8 +809,8 @@ test_low_memory_settings() {
     log=("$repo"/runs/*/baremetal.log)
     grep -Fxq '# set by hand: BAREMETAL_MALLOC_FLUSH_S=7' "${log[0]}" || fail "the log does not have what was set by hand"
     line=$(sed -n 's/^# below 24 GB: //p' "${log[0]}")
-    for setting in BAREMETAL_STREAM_POOL_MB=2000-2600 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
-      BAREMETAL_METAL_TEXTURE_BUDGET_MB=3584 BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_TRACE_MEMORY=30; do
+    for setting in BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
+      BAREMETAL_METAL_TEXTURE_BUDGET_MB=3584 BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_TRACE_MEMORY=30; do
       [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
     done
     for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
@@ -822,7 +822,7 @@ test_low_memory_settings() {
   done
   LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
   [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
-  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|POOL_CHUNKS|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
+  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
 }
 
 # Optional names allow the central regression to be checked against old scripts.

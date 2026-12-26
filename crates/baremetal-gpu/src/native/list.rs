@@ -758,14 +758,17 @@ pub struct SpannedEntries {
     of: Entries<super::host::SpanRef>,
     counts: baremetal_core::fast_hash::HashMap<(usize, usize), usize>,
     by_ref: baremetal_core::fast_hash::HashMap<super::host::SpanRef, Vec<usize>>,
+    /// `BAREMETAL_LOST_WRAPS`: the entries whose note went since the host last looked (`NativeHost::clear_lost_wraps`).
+    pub(super) dropped: Option<Vec<usize>>,
 }
 
 impl SpannedEntries {
-    pub fn new(count: usize, dense: bool) -> Self {
+    pub fn new(count: usize, dense: bool, note_drops: bool) -> Self {
         Self {
             of: Entries::new(count, dense),
             counts: Default::default(),
             by_ref: Default::default(),
+            dropped: note_drops.then(Vec::new),
         }
     }
 
@@ -786,6 +789,7 @@ impl SpannedEntries {
         let old = self.of.remove(index);
         if let Some((old_key, _)) = old {
             self.dec_count(old_key);
+            if let Some(dropped) = &mut self.dropped { dropped.push(*index); }
         }
         old
     }
@@ -1022,6 +1026,9 @@ pub struct Binding {
     /// Whether unbounded resource-heap accesses in this stage may reach buffer descriptors
     /// (propagated from `HostShader::stage_heap_access`, conservative `true` by default).
     pub unbounded_buffers: bool,
+    /// Where a stage writes a texture that it takes from the heap at an index of its own, so that no table names it: the
+    /// buffer words that are these indices, as in [`Self::index_words`]. `None`: an index is no such word.
+    pub picks_written: Option<Vec<(u8, u32, Option<u32>)>>,
     /// This compute stage uses only raw/structured buffers, CBVs and samplers.
     pub buffer_only: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
@@ -1090,6 +1097,7 @@ impl Default for Binding {
             heap_access: StageHeapAccess::default(),
             unbounded_textures: true,
             unbounded_buffers: true,
+            picks_written: Some(Vec::new()),
             buffer_only: false,
             texture_indices: Vec::new(),
             ps_heap_access: None,
@@ -1448,6 +1456,11 @@ impl Binding {
             heap_access: info.heap_access,
             unbounded_textures,
             unbounded_buffers,
+            picks_written: if shader_access.unbounded_texture_writes {
+                info.picks_written.filter(|words| !words.is_empty())
+            } else {
+                Some(Vec::new())
+            },
             buffer_only: info.buffer_only,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
@@ -1578,6 +1591,7 @@ struct DxilInfo {
     has_typed_buffer_uav: bool,
     bake_buf_masks: Option<[u64; 16]>,
     index_words: Option<Vec<(u8, u32, Option<u32>)>>,
+    picks_written: Option<Vec<(u8, u32, Option<u32>)>>,
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -1608,6 +1622,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             has_typed_buffer_uav: true,
             bake_buf_masks: None,
             index_words: None,
+            picks_written: None,
         })
 }
 
@@ -1689,6 +1704,8 @@ fn scan_dxil_info(
         index: u32,
         annotated: bool,
         writes: bool,
+        /// It is, or may be, a texture that the stage writes.
+        writes_texture: bool,
         sampled: bool,
         typed_buffer: bool,
         texture_or_sampler: bool,
@@ -1743,6 +1760,7 @@ fn scan_dxil_info(
     let mut bake_buf_unbounded = false;
     let mut texture_indices = Vec::new();
     let mut index_words = Some(Vec::new());
+    let mut picks_written = Some(Vec::new());
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
 
@@ -2138,6 +2156,7 @@ fn scan_dxil_info(
                                                     of = Some(handle.index);
                                                     handle.annotated = true;
                                                     handle.writes |= is_uav;
+                                                    handle.writes_texture |= is_uav && matches!(kind, None | Some(1..=9));
                                                     handle.typed_buffer |= may_be_typed_kind;
                                                     if !is_uav && matches!(kind, Some(1..=9 | 14)) {
                                                         handle.texture_or_sampler = true;
@@ -2189,6 +2208,7 @@ fn scan_dxil_info(
                                                             index: idx_val,
                                                             annotated: false,
                                                             writes: false,
+                                                            writes_texture: false,
                                                             sampled: false,
                                                             texture_or_sampler: false,
                                                             other_kind: false,
@@ -2203,6 +2223,7 @@ fn scan_dxil_info(
                                                             index: idx_val,
                                                             annotated: true,
                                                             writes: true,
+                                                            writes_texture: true,
                                                             sampled: false,
                                                             texture_or_sampler: false,
                                                             other_kind: true,
@@ -2550,15 +2571,23 @@ fn scan_dxil_info(
                             let wide = picked || base_view.is_some() || stride != 0;
                             Some(StageTextureIndex { table, entry, constants, dword, mask, byte_offset, base_view, stride, wide })
                         };
-                        // Recognize the translated 32-byte resource-heap index of a loaded word,
-                        // or of each of the words a lane picks from (a material slot's, #230).
+                        // The word that this translated 32-byte resource-heap index is.
+                        let indexed = |index| -> Option<u32> {
+                            let Node::LShr(address, shift) = node_of(index)? else { return None };
+                            let (shifted, add) = strip_adds(address, node_of, constant)?;
+                            let Node::Shl(word, up) = node_of(shifted)? else { return None };
+                            (add == 0 && constant(shift) == Some(5) && constant(up) == Some(5)).then_some(word)
+                        };
+                        // As [`Binding::picks_written`] names one.
+                        let table_word = |index| -> Option<(u8, u32, Option<u32>)> {
+                            let Node::RawBits { index: view, offset } = node_of(indexed(index)?)? else { return None };
+                            let (table, entry) = raw_view(view)?;
+                            Some((table, entry, constant(offset)))
+                        };
+                        // Recognize the index of a loaded word, or of each of the words a lane picks
+                        // from (a material slot's, #230).
                         let loaded_textures = |index, out: &mut Vec<StageTextureIndex>| {
-                            let Some(Node::LShr(address, shift)) = node_of(index) else { return };
-                            let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return };
-                            let Some(Node::Shl(word, up)) = node_of(shifted) else { return };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
-                                return;
-                            }
+                            let Some(word) = indexed(index) else { return };
                             let mut words = vec![(word, false)];
                             for _ in 0..TEXTURE_INDEX_WORDS {
                                 let Some((w, picked)) = words.pop() else { return };
@@ -2630,6 +2659,12 @@ fn scan_dxil_info(
                                     }
                                 }
                             } else {
+                                if !handle.annotated || handle.writes_texture {
+                                    match (&mut picks_written, table_word(idx_id)) {
+                                        (Some(words), Some(word)) => words.push(word),
+                                        _ => picks_written = None,
+                                    }
+                                }
                                 computed.push(idx_id);
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
@@ -2708,6 +2743,7 @@ fn scan_dxil_info(
         has_typed_buffer_uav,
         bake_buf_masks: (!bake_buf_unbounded && complete).then_some(bake_buf_masks),
         index_words: index_words.filter(|_| complete),
+        picks_written: picks_written.filter(|_| complete),
     })
 }
 
@@ -4582,7 +4618,7 @@ mod title_view_cost {
 
     #[test]
     fn spanned_entries_tracks_live_keys_and_collects_only_stale_buckets() {
-        let mut s = super::SpannedEntries::new(64, false);
+        let mut s = super::SpannedEntries::new(64, false, false);
         let k1 = (0x1000, 0x2000);
         let k2 = (0x4000, 0x8000);
         s.insert(0, (k1, 1));

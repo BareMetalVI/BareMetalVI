@@ -321,6 +321,11 @@ pub(crate) fn frames() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// Pictures presented and draws recorded so far, counted with every trace off.
+pub fn drawn() -> [u64; 2] {
+    [FRAMES.load(Ordering::Relaxed), crate::native::glue::draw_counts().0]
+}
+
 /// Bytes of this process's memory, false if they cannot be read.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_bytes(at: usize, out: &mut [u8]) -> bool {

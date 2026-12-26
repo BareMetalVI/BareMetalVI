@@ -213,6 +213,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.join(mark, &new, before)
     }
 
+    /// Entries that show nothing are about to show the texture of `key`, which had been let go. Returns the slots to free
+    /// once they do.
+    pub(super) fn make_again_resident(&mut self, key: usize) -> Vec<usize> {
+        let Some(mark) = self.work_to_spare(Mode::On, 1, [Metric::GrownResident, Metric::GrownEarly]) else {
+            return Vec::new();
+        };
+        let _join = Timer::new(Metric::GrownJoin);
+        let texture = self.textures[&key].texture.clone();
+        self.join(mark, &[texture], Vec::new())
+    }
+
     /// The entries `held` back ([`Title::hold_entry`]) are about to show the textures of their keys. Returns the slots to
     /// free once they do.
     pub(super) fn make_held_resident(&mut self, held: &HashMap<u64, (usize, u64)>) -> Vec<usize> {

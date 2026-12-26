@@ -42,6 +42,8 @@ mod parallel_submit;
 pub(crate) mod rec;
 pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, hold_encode_thread, set_encode_thread};
 pub mod structures;
+mod zeros;
+pub use zeros::look_for_zeros;
 use parallel_submit::{
     ComputeGateOp, ComputePass, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,

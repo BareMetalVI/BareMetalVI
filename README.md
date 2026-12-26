@@ -49,10 +49,10 @@ Known problems with the option on:
 - Every picture waits for the screen's refresh, so that none is torn. The controls answer about 16 ms later for it; `BAREMETAL_DISPLAY_SYNC=0` in front turns the wait off.
 - Updating the ray tracing structure of a moving object in place can make the GPU hang. Most hangs pass in under half a second, some end the run. We found two causes and the option has a repair for each, but it keeps these updates off until drives have shown that they are safe. That costs 0.5 to 1.5 ms a frame. With them off we saw no hang in about 100,000 frames in the world, about 90 minutes in 24 runs. The longest run was 20 minutes there.
 - In about 1 of 60 starts some near plants are missing. In some sessions plants are stretched by metres; please send the log.
-- At the first start the picture mostly stands still for about three minutes after the world appears, while the shaders are made. A first drive stutters for the same reason: a tester's picture stood still for 13 of 53 seconds.
+- **The first start can take 10 minutes or more, after the build and the 40 minutes for the code. A dark window and stand-stills of over a minute are normal then: do not quit.** On our M5 Pro, set up like a 16 GB Mac, busy with other work and without `--hardware-rays`, it took 4 minutes to the first picture, then the start screen, and after more than 4 further minutes of loading the world did not run yet when we ended the test. With `--hardware-rays` the picture mostly stood still for about three minutes after the world appeared. The shaders are made in that time and kept, so later starts are much faster. A first drive stutters for the same reason: a tester's picture stood still for 13 of 53 seconds.
 - With Series S, which Automatic picks for base chips and below 32 GB, a man's shirt had wrong colours.
-- About one start in 30 ends after about 20 seconds. Start it again. We have not found the cause yet.
-- **16 and 18 GB of memory: a first test.** The title still needs more memory than such a Mac has free, so expect swapping, stutters and pauses. See [Try the new version](#try-the-new-version).
+- About one start in 40 ended after about 20 seconds. We found the cause: the title drew its loading picture before its own memory for it was set up. This version steps around that. So far we have shown it only in a test outside the title, not yet on a real start that would have ended. If yours still ends that way, start it again and send the log.
+- **16 and 18 GB of memory: a first test.** The title needs about 12.6 GB after 20 minutes, more than such a Mac has free, and this still grows slowly. So expect swapping, stutters and pauses. Our advice, not tested: after a long session, quit and start again. See [Try the new version](#try-the-new-version).
 - All of it was tested on one Mac, an M5 Pro with 48 GB. On a tester's M4 Pro with 24 GB the first version ran out of GPU memory after 8 minutes ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). The memory repair has not run on such a Mac yet.
 
 ### Progress
@@ -120,8 +120,8 @@ The work is planned in the roadmap issue, [#1023](https://github.com/BareMetalVI
 3. **Light:** indoors is still dark in a plain start; bounced light comes only with `--hardware-rays`.
 4. **Crashes, freezes and GPU time-outs** in the world. Updating the ray tracing structures of moving objects in place can make the GPU hang, so `--hardware-rays` keeps that off.
 5. **Dropped work:** some world draws have no pipeline.
-6. **Slow loading:** minutes to the first world frame.
-7. **16 GB Macs:** the title needs more memory than they have. The start script now sets what saves the most, and `--hardware-rays` starts there from an M3 on. Both are a first test.
+6. **Slow loading:** minutes to the first world frame, at the first start 10 minutes or more.
+7. **16 GB Macs:** the title needs more memory than they have free, about 12.6 GB after 20 minutes, and it still grows slowly. The start script now sets what saves the most, and `--hardware-rays` starts there from an M3 on. Both are a first test.
 8. **Input prompts:** the on-screen controls still show controller buttons.
 
 ## How it is built
@@ -181,7 +181,7 @@ To get the same frame rate as the reference Mac:
 - **Lift with the same display settings you run with.** The lift bakes in `BAREMETAL_OUTPUT`, `BAREMETAL_RENDER_SCALE` and `BAREMETAL_UPSCALER`; a lift made with other values runs slower or looks wrong. `run-native.sh` keeps one lift per game build and set of those values, shared by every checkout and worktree, so the command above lifts for its own values the first time. A folder given with `--lifted` or `BAREMETAL_LIFT_DIR` that was made with other values gets a warning; `--relift` lifts it again for the run's values.
 - **Series X** needs 32 GB and a Pro, Max or Ultra GPU (see above). On Series S, or on a smaller GPU, expect a lower frame rate.
 - **Build in release** (`native-setup.sh` does) and keep the toolchain pinned in `rust-toolchain.toml`.
-- **Let the shader cache fill.** Expect a black or slow window for the first minutes of the first run while shaders compile; later runs reuse the cache and reach full speed sooner.
+- **Let the shader cache fill.** The first run can take 10 minutes or more until you can play, with a dark window and stand-stills of over a minute while shaders compile. That is normal: do not quit. Later runs reuse the cache and reach full speed sooner.
 - Close other GPU-heavy apps; headless runs are a little faster than windowed ones.
 
 **4. Read the run.**
@@ -190,7 +190,7 @@ To get the same frame rate as the reference Mac:
 tools/macos/run-summary.sh
 ```
 
-It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+It summarises the newest log: the run in short, frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
 
 ### Try the new version
 
@@ -198,7 +198,7 @@ It summarises the newest log: frame rate over time, refused shaders, dropped wor
 
 **Who can:** a Mac with an M3 or newer and at least 16 GB of memory; 32 GB or more is better. With 24 to 31 GB it starts with a warning: a tester's Mac ran out of memory there ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). This version has a repair for that; please tell us whether it holds. On an M1 or M2 the option stops with a message; use the plain start from step 2. We test it on one Mac only, an M5 Pro with 48 GB and macOS 27.
 
-**With 16 or 18 GB this is a first test, and we need your reports.** Below 24 GB the script starts Series S and sets by itself what saves the most memory, in a plain start too. We have no such Mac. We could only tell the title on our M5 Pro that it has 16 GB: the picture was right, but the title took 11 to 14 GB on our drives, and macOS needs some of the 16 too. So your Mac will swap: expect stutters, pauses and a slow desktop. Close all other programs first, and quit the title if the Mac gets too slow.
+**With 16 or 18 GB this is a first test, and we need your reports.** Below 24 GB the script starts Series S and sets by itself what saves the most memory, in a plain start too. We have no such Mac. We could only tell the title on our M5 Pro that it has 16 GB: the picture was right, but the title needed up to 12.6 GB in a drive of 20 minutes (14 GB before this version) and still grew by about 0.03 GB a minute in the second half, and macOS needs some of the 16 too. So your Mac will swap: expect stutters, pauses and a slow desktop. Close all other programs first, and quit the title if the Mac gets too slow. Our advice, which we have not tested: quit and start again after a long session, as the memory grows with the time. The part of memory that the title loads its world into is kept small there, with a small reserve. A menu or map left open for minutes may use that up; if the screen then stays half dark, quit, start again and send a report.
 
 First get what is on [the list above](#get-it-running). Then, from a fresh clone:
 
@@ -223,7 +223,7 @@ The script remembers the folder: next time `tools/macos/run-native.sh --hardware
 
 1. The build takes a few minutes.
 2. The title's code is translated: about 40 minutes, once. If you have run the command from step 3 before, that work is there already and is used again.
-3. The shaders are made. On our M5 Pro, with a saved game, the first picture of the world came after about a minute. For about three minutes after that the picture mostly stood still, with a new one only every 10 to 16 seconds. It has not hung: close other programs and leave it running. Then it ran at about 24 fps. A smaller or a busy Mac takes longer. The next starts do not have this, but a place where you have not been can still stop the picture for some seconds (7 s once in that run).
+3. The shaders are made. **This can take 10 minutes or more. A dark window, with no more than a progress line, and stand-stills of over a minute are normal: do not quit.** On our M5 Pro, with a saved game, the first picture of the world came after about a minute. For about three minutes after that the picture mostly stood still, with a new one only every 10 to 16 seconds. It has not hung: close other programs and leave it running. Then it ran at about 24 fps. A smaller or a busy Mac takes longer. The next starts do not have this, but a place where you have not been can still stop the picture for some seconds (7 s once in that run).
 
    If you quit early, the next start goes on with the shaders that are missing. Close the window or press Cmd-Q; a forced quit loses the newest ones.
 
@@ -231,7 +231,7 @@ The script remembers the folder: next time `tools/macos/run-native.sh --hardware
 
 **What to expect:** 23 to 26 fps on an M5 Pro, measured without a window, at 1280x720 scaled up to 1080p, and about 19 fps in the city. A smaller chip gives less. It took up to 25 GB of memory on a drive into another district, so close other programs first. The problems we know are listed under [What we are working on now](#what-we-are-working-on-now).
 
-To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 tools/macos/run-native.sh --hardware-rays` runs without the rays. In the same way `BAREMETAL_PRESENT_INTERPOLATION=scene` adds generated pictures.
+To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 BAREMETAL_BVH_BUILDER=0 tools/macos/run-native.sh --hardware-rays` runs without the rays. It needs both switches: with the first one alone the rays are traced in software, which is much slower. In the same way `BAREMETAL_PRESENT_INTERPOLATION=scene` adds generated pictures.
 
 **Tell us how it went.** After you quit, run:
 
@@ -239,7 +239,7 @@ To leave one part out, set its switch in front. `BAREMETAL_METAL_RT=0 tools/maco
 tools/macos/tester-report.sh
 ```
 
-It copies the newest log, takes your user and computer name out, packs the copy into `~/baremetal-reports` and prints the text for the [Tester report](https://github.com/BareMetalVI/BareMetalVI/issues/new?template=tester-report.yml) form. It uploads nothing: you paste the text and attach the file. The log holds the option's settings and no files of the title. Please add the fps from the window's title bar, in the house and on the street, and what looked wrong.
+It copies the newest log, takes your user and computer name out, packs the copy into `~/baremetal-reports` and prints the text for the [Tester report](https://github.com/BareMetalVI/BareMetalVI/issues/new?template=tester-report.yml) form. On top stands the run in short: your Mac, the settings, the minutes in the world, picture times, the highest memory, pauses, GPU errors and how it ended. It uploads nothing: you paste the text and attach the file. The log holds the option's settings and no files of the title. Please add the fps from the window's title bar, in the house and on the street, and what looked wrong.
 
 ### The launcher app
 

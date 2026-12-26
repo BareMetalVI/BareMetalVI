@@ -66,6 +66,18 @@ printf '# commit cccc333\n# exit code 139\n' > "$dir/segv.log"
 cat > "$dir/expected" <<'OUT'
 lines 14, log span 16.0s, last frame 256
 
+-- in short (times in minutes count from the start)
+  Mac:             macOS 26.1, Apple M5, 24 GB
+  commit:          aaaa111
+  console:         Series S
+  option:          none
+  set by hand:     none in the log
+  in the world:    never reached
+  highest memory:  not in the log
+  stood still over 1 s: -
+  GPU errors:      Timeout=2, the first at 0.1 min
+  ended:           fault at 0x1423cf683
+
 -- startup / warm-up
   first frame counter:    +0.0s (frame 64)
 
@@ -109,6 +121,18 @@ diff "$dir/expected" "$dir/out" > "$dir/diff" || { cat "$dir/diff" >&2; fail "pl
 /bin/bash "$script" "$dir/after.log" | sed 1d > "$dir/out"
 cat > "$dir/expected" <<'OUT'
 lines 15, log span 12.0s, last frame 384
+
+-- in short (times in minutes count from the start)
+  Mac:             macOS 26.1, Apple M5, 24 GB
+  commit:          bbbb222
+  console:         Series S
+  option:          none
+  set by hand:     none in the log
+  in the world:    reached, no picture times in this log
+  highest memory:  not in the log
+  stood still over 1 s: -
+  GPU errors:      none
+  ended:           time limit
 
 -- startup / warm-up
   first frame counter:    +0.0s (frame 64)

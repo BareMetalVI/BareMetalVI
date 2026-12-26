@@ -3,7 +3,7 @@
 # Usage: tester-report.sh [--out DIR] [runs/<date>/baremetal.log]   (default: newest log under runs/)
 # Copies the log without its colours, and with your home folder, user name and host names replaced by
 # placeholders (the original is not changed), gzips the copy into DIR (default ~/baremetal-reports), and prints its
-# path, its sha256 and a body for the "Tester report" issue template. It never uploads anything:
+# path, its sha256 and a body for the "Tester report" issue template, the run in short on top. It never uploads anything:
 # read the body, then attach the .gz file to the issue yourself.
 set -u
 export LC_ALL=C # match non-ASCII host names byte for byte
@@ -97,9 +97,13 @@ else commit="$log_commit (from the log; the checkout is now at $head)"; fi
 mac="$(sysctl -n machdep.cpu.brand_string), $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, $(sw_vers -productName) $(sw_vers -productVersion)"
 options=$(awk '/options:/{o = 1; next} o && /^ *- /{sub(/^ *- /, ""); printf "%s%s", s, $0; s = " / "; next} o{exit}' \
   "$root/.github/ISSUE_TEMPLATE/tester-report.yml" 2>/dev/null)
+/bin/bash "$root/tools/macos/run-summary.sh" "$tmp/baremetal.log" | sed 1d > "$tmp/summary"
 vars=$(for v in $(compgen -e); do case "$v" in (BAREMETAL_*) printf '%s=%s\n' "$v" "${!v}" ;; esac; done)
 
 {
+  printf '```\n'
+  awk '/^-- in short/ {on = 1} on && /^$/ {exit} on' "$tmp/summary"
+  printf '```\n\n'
   printf '### Mac\n\n%s\n\n' "$mac"
   printf '### Commit\n\n%s\n\n' "$commit"
   printf '### How far did it get?\n\n<pick one: %s>\n\n' "$options"
@@ -108,7 +112,7 @@ vars=$(for v in $(compgen -e); do case "$v" in (BAREMETAL_*) printf '%s=%s\n' "$
   printf 'Console: %s\nShader converter: %s\n' "${console:-not in the log}" "${converter:-not in the log}"
   printf 'BAREMETAL_* variables in this shell: %s\n\n' "${vars:-none}"
   printf '<details><summary>run-summary.sh</summary>\n\n```\n'
-  /bin/bash "$root/tools/macos/run-summary.sh" "$tmp/baremetal.log" | sed 1d
+  awk '/^-- in short/ {on = 1} !on; /^$/ {on = 0}' "$tmp/summary"
   printf '```\n\n</details>\n\n'
   printf '### Log\n\n%s (sha256 %s), scrubbed by tools/macos/tester-report.sh\n' "$name" "$sha"
 } | scrub > "$tmp/body"

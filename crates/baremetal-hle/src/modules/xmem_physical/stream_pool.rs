@@ -12,12 +12,17 @@
 //! With two sizes the pool has memory for the larger one and hands out the smaller. While the title loads and drops
 //! things in circles, as what it needs now does not fit, it gets more, bit by bit ([`Growth`]). A page that was never
 //! handed out has no memory yet, but Metal wires it with its pool: `BAREMETAL_POOL_CHUNKS` keeps it out of that.
+//!
+//! A title that waits for something too large does not load in circles, it stands still: the map never came up in a
+//! full pool, as nothing makes room while the world is not drawn. A thread of ours looks for that ([`Watch`]) and
+//! hands out more, a little beyond the larger size too (`BAREMETAL_STREAM_POOL_STARVED`).
 
 use super::{FRAMES, PAGE, Physical, Pool, Slice, map, physical};
+use baremetal_core::switches::STREAM_POOL_STARVED;
 use baremetal_gpu::frame_time::{Metric, count, maximum};
 use baremetal_loader::stream_pool::{Books, CATEGORIES};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +32,8 @@ static ASKED: OnceLock<([usize; 2], Books)> = OnceLock::new();
 static GROWTH: Mutex<Option<Growth>> = Mutex::new(None);
 /// The pool is made smaller and the title's books do not know yet.
 static DUE: AtomicBool = AtomicBool::new(false);
+/// The title's calls that map streamed pages.
+static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Page numbers the title has and no memory stands behind.
 pub(super) struct Rest {
@@ -48,7 +55,17 @@ impl Rest {
 /// # Safety
 /// `books` are those of the title, which writes and runs them for as long as the process lives.
 pub unsafe fn hold(mb: [usize; 2], books: Books) {
-    let _ = ASKED.set((mb.map(|mb| mb * (1 << 20) / PAGE), books));
+    let first = ASKED
+        .set((mb.map(|mb| mb * (1 << 20) / PAGE), books))
+        .is_ok();
+    if first && STREAM_POOL_STARVED.on() {
+        let watching = std::thread::Builder::new()
+            .name("stream pool".into())
+            .spawn(watch);
+        if let Err(error) = watching {
+            tracing::warn!(%error, "stream pool: nobody looks whether the title starves");
+        }
+    }
 }
 
 /// # Safety
@@ -128,22 +145,32 @@ pub(super) fn reach_view(physical: &mut Physical, at: usize, len: usize) {
 
 /// Memory after all for the pages without: the title's books could not be shortened, or one was reached.
 fn give_memory(physical: &mut Physical) {
-    let Some(rest) = physical.rest.take() else {
+    let Some(n) = physical.rest.as_ref().map(Rest::len) else {
         return;
     };
-    let n = rest.len();
     tracing::warn!(
         "stream pool: a page without memory is needed; {} MiB made for all of them",
         n >> 4
     );
     count(Metric::StreamPoolUnforeseen, n as u64);
+    give(physical, n);
+    physical.rest = None;
+}
+
+/// Memory for the first `n` of the pages without; whether they have it.
+fn give(physical: &mut Physical, n: usize) -> bool {
+    let Some(mut rest) = physical.rest.take() else {
+        return true;
+    };
     let pool = match Pool::new(n * PAGE) {
         Ok(pool) => Arc::new(pool),
         Err(error) => {
-            return tracing::error!(n, %error, "stream pool: no memory for the pages without");
+            tracing::error!(n, %error, "stream pool: no memory for the pages without");
+            physical.rest = Some(rest);
+            return false;
         }
     };
-    for (index, number) in rest.numbers.step_by(FRAMES).enumerate() {
+    for (index, number) in rest.numbers.clone().step_by(FRAMES).take(n).enumerate() {
         physical.pages.insert(
             number,
             Slice {
@@ -152,14 +179,11 @@ fn give_memory(physical: &mut Physical) {
             },
         );
     }
-    if let Some(view) = rest.view {
-        map(
-            physical,
-            view + rest.first * PAGE,
-            n * PAGE,
-            Slice { pool, index: 0 },
-        );
-    }
+    let at = rest.view.map(|view| view + rest.first * PAGE);
+    rest.numbers.start += n * FRAMES;
+    rest.first += n;
+    physical.rest = (rest.len() > 0).then_some(rest);
+    at.is_none_or(|at| map(physical, at, n * PAGE, Slice { pool, index: 0 }))
 }
 
 /// As the title maps streamed pages, on its own thread and with no lock of ours held: shortens its books, once.
@@ -167,6 +191,7 @@ pub(super) fn lower() {
     let Some(([first, most], books)) = ASKED.get() else {
         return;
     };
+    CALLS.fetch_add(1, Relaxed);
     // SAFETY: `hold`'s promise. The title sets this once its list of free pages is whole.
     if DUE.load(Acquire) && unsafe { read::<usize>(books.ready) } != 0 && DUE.swap(false, AcqRel) {
         let Some(all) = physical().rest.as_ref().map(|rest| rest.first + rest.len()) else {
@@ -202,6 +227,7 @@ pub(super) fn lower() {
                         all,
                         pages: *first,
                         most: *most,
+                        limit: all.min(*most + Growth::EXTRA * Growth::STEP),
                         since: Instant::now(),
                         vain: 0,
                     });
@@ -243,6 +269,77 @@ pub(super) fn lower() {
     }
 }
 
+/// Whether the title starves, from one look to the next.
+struct Watch {
+    /// All was as in a title that starves since then.
+    since: Instant,
+    /// At the last look: its mapping calls, pictures and draws so far.
+    seen: [u64; 3],
+}
+
+impl Watch {
+    const LOOK: Duration = Duration::from_millis(500);
+    const LONG: Duration = Duration::from_secs(2);
+    /// Draws a picture while a map or menu is up and no world: 173 with the map stuck, 220 to 420 with it open. The
+    /// world takes 3,500 to 11,000, the title's start and a black loading screen less than 40.
+    const NO_WORLD: Range<u64> = 50..2000;
+    /// Pages free in a pool in which a request does not fit because the pool is full: fewer than 128 MiB. With more,
+    /// what was refused is no longer asked for: the title takes the mark back only as it updates the world.
+    const FULL: usize = 2 * Growth::STEP;
+
+    /// A look at `seen`, while a request is `refused` in a full pool or not: whether the title has starved for long
+    /// enough. It maps nothing then and does not draw the world; a player who stands still in it needs nothing.
+    fn starved(&mut self, now: Instant, seen: [u64; 3], refused: bool) -> bool {
+        let [calls, pictures, draws] = std::array::from_fn(|i| seen[i] - self.seen[i]);
+        self.seen = seen;
+        let waits = refused && calls == 0 && Self::NO_WORLD.contains(&(draws / pictures.max(1)));
+        let starved = waits && now.duration_since(self.since) >= Self::LONG;
+        if starved || !waits {
+            self.since = now;
+        }
+        starved
+    }
+}
+
+/// Our own thread: more pages for a title that starves, until it has all it may have.
+fn watch() {
+    let Some((_, books)) = ASKED.get() else {
+        return;
+    };
+    let mut watch = Watch {
+        since: Instant::now(),
+        seen: [0; 3],
+    };
+    loop {
+        std::thread::sleep(Watch::LOOK);
+        let Ok(mut growth) = GROWTH.lock() else {
+            return;
+        };
+        let Some(growth) = &mut *growth else { continue };
+        // SAFETY: `hold`'s promise.
+        let (refused, used) = unsafe { (read::<u8>(books.refused) != 0, read::<u64>(books.used)) };
+        let free = growth.pages.saturating_sub(used as usize / PAGE);
+        let [pictures, draws] = baremetal_gpu::queue::drawn();
+        let seen = [CALLS.load(Relaxed), pictures, draws];
+        if !watch.starved(Instant::now(), seen, refused && free < Watch::FULL) {
+            continue;
+        }
+        let why = "a request does not fit, nothing was loaded for 2 s and the world is not drawn";
+        // SAFETY: as above; this thread does not have the title's lock.
+        let Some(to) = (unsafe { growth.feed(books) }) else {
+            tracing::warn!(
+                "stream pool: the title starves ({why}), but it has all it may have: {} MiB",
+                growth.pages >> 4
+            );
+            return;
+        };
+        tracing::warn!(
+            "stream pool: the title starves ({why}); it may have {} MiB now",
+            to >> 4
+        );
+    }
+}
+
 /// What the pool hands out while the title needs more than that.
 struct Growth {
     /// The title's own budgets, for `all` pages.
@@ -251,6 +348,8 @@ struct Growth {
     /// How many pages it may have now, and at most.
     pages: usize,
     most: usize,
+    /// The same for a title that starves.
+    limit: usize,
     /// The mapping calls while a request was refused, since then.
     since: Instant,
     vain: u32,
@@ -262,6 +361,8 @@ impl Growth {
     const CIRCLES: f64 = 200.0;
     /// What the pool gets in each such second: 64 MiB.
     const STEP: usize = 1024;
+    /// So many steps beyond the most, in a whole run, for a title that starves.
+    const EXTRA: usize = 4;
 
     /// A mapping call came while a request was refused: how many pages the title is to have, if more than now.
     fn due(&mut self, now: Instant) -> Option<usize> {
@@ -273,6 +374,32 @@ impl Growth {
         let circles = f64::from(self.vain) >= Self::CIRCLES * passed.as_secs_f64();
         (self.since, self.vain) = (now, 0);
         (circles && self.pages < self.most).then(|| self.most.min(self.pages + Self::STEP))
+    }
+
+    /// One step for a title that starves: how many pages it has then, `None` if it may have no more. Those beyond the
+    /// most get their memory before the title hears of them.
+    ///
+    /// # Safety
+    /// `hold`'s promise, and the calling thread does not have the title's lock.
+    unsafe fn feed(&mut self, books: &Books) -> Option<usize> {
+        let end = if self.pages < self.most {
+            self.most
+        } else {
+            self.limit
+        };
+        let to = end.min(self.pages + Self::STEP);
+        if to == self.pages || to > self.most && !give(&mut physical(), to - self.most) {
+            return None;
+        }
+        self.most = self.most.max(to);
+        // SAFETY: the caller's promise.
+        unsafe {
+            crate::title::call(books.lock, &[books.guard as u64]);
+            self.lengthen_books(books, to);
+            crate::title::call(books.unlock, &[books.guard as u64]);
+        }
+        count(Metric::StreamPoolStarved, 1);
+        Some(to)
     }
 
     /// Puts the pages up to `to` on the title's list of free ones, and raises its budgets.
@@ -495,6 +622,7 @@ mod tests {
             all: 9000,
             pages: 5000,
             most: 6500,
+            limit: 9000,
             since: start,
             vain: 0,
         };
@@ -514,6 +642,54 @@ mod tests {
         assert_eq!(calls(60_900, 61_100, 1), Some(6024));
         assert_eq!(calls(61_100, 63_500, 4000), Some(6500));
         assert_eq!(calls(63_500, 66_000, 4000), None);
+    }
+
+    /// Whether a look finds a starving title, in `seconds` of which each has so many mapping calls, pictures and draws.
+    fn starved(seconds: u64, each: [u64; 3], refused: bool) -> bool {
+        let start = Instant::now();
+        let mut watch = Watch {
+            since: start,
+            seen: [0; 3],
+        };
+        (1..=seconds * 2).any(|look| {
+            let now = start + Watch::LOOK * look as u32;
+            watch.starved(now, each.map(|n| n * look / 2), refused)
+        })
+    }
+
+    #[test]
+    fn only_a_title_that_waits_without_a_world_starves() {
+        // The map stuck in its fade, as measured: 30 pictures a second of 173 draws.
+        assert!(starved(3, [0, 30, 30 * 173], true));
+        assert!(!starved(1, [0, 30, 30 * 173], true));
+        // A player who stands still for a minute, with something refused, and one long picture of the world.
+        assert!(!starved(60, [0, 12, 12 * 6000], true));
+        assert!(!starved(60, [0, 0, 6000], true));
+        // A map that loads, and a menu in which nothing is refused or the pool has room.
+        assert!(!starved(60, [20, 30, 30 * 248], true));
+        assert!(!starved(60, [0, 30, 30 * 173], false));
+        // The title's start, a black loading screen, and a program that was stopped.
+        assert!(!starved(60, [0, 30, 30 * 8], true));
+        assert!(!starved(60, [0, 0, 0], true));
+
+        // The world and then black, blended in one look: that alone is not long enough.
+        let start = Instant::now();
+        let mut watch = Watch {
+            since: start,
+            seen: [0; 3],
+        };
+        let draws = [
+            6000, 1000, 8, 8, 8, 173, 173, 173, 173, 173, 173, 173, 173, 173,
+        ];
+        let mut seen = [0; 3];
+        let looks: Vec<usize> = (0..draws.len())
+            .filter(|&i| {
+                seen = [0, seen[1] + 15, seen[2] + 15 * draws[i]];
+                watch.starved(start + Watch::LOOK * (i as u32 + 1), seen, true)
+            })
+            .collect();
+        // Two seconds after the last black picture, and again two seconds later.
+        assert_eq!(looks, [8, 12]);
     }
 
     #[test]
@@ -592,6 +768,7 @@ mod tests {
     const ALL: usize = 53;
     const KEPT: usize = 16;
     const MOST: usize = 32;
+    const LIMIT: usize = 40;
 
     #[test]
     fn the_title_gets_every_number_and_lives_with_fewer_pages() {
@@ -671,13 +848,38 @@ mod tests {
         assert_eq!(without(), Some(ALL - MOST));
         assert_eq!(in_use().unwrap().1, [[24, 5]; 10]);
 
+        // It starves: one step beyond the most, with memory in the title's view too, and none beyond the limit.
+        {
+            let mut growth = GROWTH.lock().unwrap();
+            let growth = growth.as_mut().unwrap();
+            assert_eq!(growth.limit, ALL);
+            growth.limit = LIMIT;
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(growth.feed(&books), Some(LIMIT));
+                assert_eq!((*title).budgets[0], (LIMIT * PAGE) as u64);
+                assert_eq!((*title).free, [2, 39, 38]);
+                assert_eq!((*title).locked.load(Acquire), 6);
+                assert_eq!(growth.feed(&books), None);
+                assert_eq!((*title).locked.load(Acquire), 6);
+            }
+        }
+        assert!(mapped(at(view, LIMIT - 1)) && !mapped(at(view, LIMIT)));
+        assert_eq!(scatter(at(own, 3), pages[LIMIT - 1]), 1);
+        assert_eq!(without(), Some(ALL - LIMIT));
+        // SAFETY: both just mapped.
+        unsafe {
+            at(own, 3).cast::<u32>().write(76);
+            assert_eq!(at(view, LIMIT - 1).cast::<u32>().read(), 76);
+        }
+
         // A page without memory after all: they all get some, the same through every view.
-        assert_eq!(scatter(at(own, 3), pages[MOST + 4]), 1);
+        assert_eq!(scatter(at(own, 3), pages[LIMIT + 4]), 1);
         assert_eq!(without(), None);
         // SAFETY: both just mapped.
         unsafe {
             at(own, 3).cast::<u32>().write(77);
-            assert_eq!(at(view, MOST + 4).cast::<u32>().read(), 77);
+            assert_eq!(at(view, LIMIT + 4).cast::<u32>().read(), 77);
         }
 
         // The same if the title's list has a page of them in use already, and through its own view.
