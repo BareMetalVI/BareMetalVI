@@ -19,6 +19,8 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 > **Development is open to everyone again (2026-12-10).** The code freeze is over: `main` now carries the core team's stable build, and pull requests are welcome. Every pull request goes to `beta` first. Read [How we work](#how-we-work) before you start. The one open issue is the roadmap, [#1023](https://github.com/BareMetalVI/BareMetalVI/issues/1023), and its top priority is the CPU bottleneck.
 >
 > **Work has restarted (2026-12-24)** after a pause that began on 2026-12-12. Hardware ray tracing is in `main` since 2026-12-25. It is off by default; with one option the world runs at about 23 to 25 fps on an M5 Pro. The goal is 30 fps with the console's picture. [Try it](#try-the-new-version), and see [What we are working on now](#what-we-are-working-on-now).
+>
+> **Newest version: the [`beta`](https://github.com/BareMetalVI/BareMetalVI/tree/beta#try-the-new-version) branch (2026-12-26).** It needs less memory, repairs many picture faults, and is the first version for Macs with 16 and 18 GB. We are looking for testers: see [New on `beta`](#new-on-beta).
 
 ## Where we are
 
@@ -27,6 +29,22 @@ The title boots, plays its opening movie, shows its start screen and every setup
 Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
+
+### New on `beta`
+
+`beta` is ahead of this branch since 26 December. What follows is not in `main` yet. All numbers are from our own test runs on one Mac, an M5 Pro with 48 GB, with `--hardware-rays`.
+
+| Work | So far |
+| --- | --- |
+| Memory on 16 and 18 GB Macs | A drive of 20 minutes into the city needed 12.6 GB at most, before that 14.0 GB, with the M5 Pro told that it has 16 GB. It grew by 30 MB a minute in the second half instead of 95. Our goal is 11.3 GB. We have no real 16 GB Mac, so expect swapping, stutters and pauses |
+| Memory that grew without end | The ray tracing kept memory for as long as the title ran ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). Repaired in our runs; a tester's report on a 24 GB Mac is still open |
+| Picture | Repaired: shade that turned nearly black after driving into another district, missing far trees, a car's paint that was black for one picture, most thin cables that fell apart into dashes, and torn pictures. Single objects are still black or missing for one picture now and then |
+| Starts that ended after about 20 seconds | About 1 in 40. The cause is found and a repair is in, but it has not met a real case yet |
+| Frame rate in the city | Our newest test build, not on `beta` yet, runs at 21 to 25 fps there. The GPU is the limit. The goal is 30 fps |
+
+What comes next: more memory repairs and a speed repair for 16 GB Macs, then more GPU time saved for the 30 fps.
+
+**To try it**, follow [Try the new version on `beta`](https://github.com/BareMetalVI/BareMetalVI/tree/beta#try-the-new-version). The first start can take 10 minutes or more, with a dark window at times: do not quit. Then send a [Tester report](https://github.com/BareMetalVI/BareMetalVI/issues/new?template=tester-report.yml), also if all went well.
 
 ### What we are working on now
 
@@ -52,7 +70,7 @@ Known problems with the option on:
 
 ### Progress
 
-The percentages are our own estimates, not measurements. Last update: 25 December 2026. They describe `main` with `--hardware-rays`. For a plain start our last figures are from 8 December: about 65% overall and about 12 fps.
+The percentages are our own estimates, not measurements. Last update: 25 December 2026. They describe `main` with `--hardware-rays`, not `beta`. For a plain start our last figures are from 8 December: about 65% overall and about 12 fps.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -116,7 +134,7 @@ The work is planned in the roadmap issue, [#1023](https://github.com/BareMetalVI
 4. **Crashes, freezes and GPU time-outs** in the world. Updating the ray tracing structures of moving objects in place can make the GPU hang, so `--hardware-rays` keeps that off.
 5. **Dropped work:** some world draws have no pipeline.
 6. **Slow loading:** minutes to the first world frame.
-7. **16 GB Macs** run out of GPU memory in the world and cannot use `--hardware-rays`.
+7. **16 GB Macs** run out of GPU memory in the world and cannot use `--hardware-rays`. [`beta`](#new-on-beta) has a first version for them.
 8. **Input prompts:** the on-screen controls still show controller buttons.
 
 ## How it is built
