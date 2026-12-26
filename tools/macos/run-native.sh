@@ -186,7 +186,7 @@ if [[ -n "$hardware_rays" ]]; then
     # Textures. The first three belong together: they keep only the levels that are shown, under a limit.
     BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$texture_budget
     BAREMETAL_UNSEEN_WAITS=1
-    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 BAREMETAL_TEXTURE_HASH_REUSE=1
+    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2
     # A table entry keeps what the GPU still reads through it: else things are black or missing for one picture.
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_LOADED_BATCH=1
     # A texture made while the views are taken comes before its view: else it was never made (the small letters of the menus).
@@ -207,7 +207,11 @@ if [[ -n "$hardware_rays" ]]; then
     # The CPU's work for a frame.
     BAREMETAL_ENCODE_THREAD=1 BAREMETAL_ENCODE_DRAWS=1 BAREMETAL_FRAME_PACE_TARGET=24 BAREMETAL_TITLE_QOS=fixed
     BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_SPAN_INDEX=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
-    BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1 BAREMETAL_TEXTURE_SPLIT=1
+    BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1
+    # Whole passes on the encode thread; lists in place of walks for memory that is gone and for placed textures.
+    BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1
+    # Made pictures on a queue of their own. Without frame generation it does nothing.
+    BAREMETAL_PRESENT_BESIDE=2
     # The screen: a picture waits for the next refresh, so none is torn. The controls answer about 16 ms later.
     BAREMETAL_DISPLAY_SYNC=1
   )
