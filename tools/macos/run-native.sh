@@ -213,12 +213,14 @@ if [[ -n "$hardware_rays" ]]; then
   else
     # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
     settings+=(BAREMETAL_SLOT_PIECES=1)
+    settings+=(BAREMETAL_BLANK_SHARE=1) # as from 24 GB on
     # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
     settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256)
     # More that goes back when nothing uses it, and guest stacks in pages of their own.
     settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
     # After a slow picture the updates in place stop for 5 s at first, not for 60.
     settings+=(BAREMETAL_METAL_RT_REFIT_PAUSE=grow)
+    settings+=(BAREMETAL_MIRROR_INDEX_TRIM=1) # that index stays as small as its cache
   fi
   # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
   # tester's report. The pools stay whole and full size: a smaller one costs time.
