@@ -414,7 +414,7 @@ impl Progress {
 fn once_text(step: usize, text: &str) -> String {
     let part = [4, 3, 1, 2].iter().position(|&s| s == step).map_or(0, |at| at + 1);
     let count = text.split_once(": ").map_or(text, |(_, count)| count);
-    format!("Only this once, part {part} of 4: {count}. Esc: play now")
+    format!("Only this once, part {part} of 4: {count}. Esc: play now, with freezes")
 }
 
 fn compute_eta(
@@ -581,7 +581,7 @@ fn prepare(every: bool) -> usize {
     } else {
         first.iter().copied().collect()
     };
-    let ([cached_ok, translated, refused, damaged, cached_refused], compute, mut unbound) =
+    let ([cached_ok, translated, refused, damaged, cached_refused], mut compute, mut unbound) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
     let names: HashSet<String> = compute.iter().map(|(name, _)| name.replace("compute ", "")).collect();
     tracing::info!(
@@ -594,6 +594,12 @@ fn prepare(every: bool) -> usize {
         secs = started.elapsed().as_secs(),
         "shaders translated before the title"
     );
+    if every {
+        let known: HashSet<&str> = first.iter().copied().collect();
+        compute = slowest_first(compute, |(name, _)| name.ends_with(shaders::SECOND), |(name, shader)| {
+            (known.contains(&name["compute ".len()..]), shader.dxil.len())
+        });
+    }
     let compiling = Instant::now();
     let shaders = compute.len();
     PROGRESS.start(2, shaders, None);
@@ -624,6 +630,20 @@ fn prepare(every: bool) -> usize {
         tracing::info!("second forms by place: {places}");
     }
     p.made + solids
+}
+
+/// `made`, where a program's second form comes right after it and stays there: first those with the greatest `weight`, that is
+/// those that a run bound, and of each kind the largest, which hold a picture longest (up to 10 s) if the player skips the rest.
+fn slowest_first<T, W: Ord>(made: Vec<T>, second: impl Fn(&T) -> bool, weight: impl Fn(&T) -> W) -> Vec<T> {
+    let mut programs: Vec<Vec<T>> = Vec::new();
+    for item in made {
+        match programs.last_mut() {
+            Some(program) if second(&item) => program.push(item),
+            _ => programs.push(vec![item]),
+        }
+    }
+    programs.sort_by_cached_key(|program| std::cmp::Reverse(weight(&program[0])));
+    programs.into_iter().flatten().collect()
 }
 
 /// The pipelines that `solid_ahead` keeps: with `every` all are compiled. A start
@@ -779,7 +799,15 @@ mod tests {
     #[test]
     fn a_first_start_says_that_it_is_once_and_how_to_leave_it() {
         let (text, _) = progress_text(4, 512, 3844, 0, Some(70)).unwrap();
-        assert_eq!(once_text(4, &text), "Only this once, part 1 of 4: 512 / 3844, about 1 min 10 s left. Esc: play now");
+        assert_eq!(once_text(4, &text), "Only this once, part 1 of 4: 512 / 3844, about 1 min 10 s left. Esc: play now, with freezes");
+    }
+
+    #[test]
+    fn known_programs_come_first_then_the_largest_each_with_its_second_form() {
+        let made = vec![("a", 1), ("b", 9), ("b second", 2), ("c", 5), ("known", 3), ("known second", 1)];
+        let order = slowest_first(made, |(n, _)| n.contains("second"), |&(n, size)| (n == "known", size));
+        let order: Vec<&str> = order.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(order, ["known", "known second", "b", "b second", "c", "a"]);
     }
 
     /// A container a run kept is, after the warm-up, where the run looks for

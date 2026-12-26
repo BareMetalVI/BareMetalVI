@@ -521,7 +521,7 @@ pub(super) fn second_bits() -> u32 {
 pub(super) const SECOND_UNCHECKED: u32 = 1 << 31;
 
 /// What a second form's name ends in, for the pass timing to tell it from the first.
-pub(super) const SECOND: &str = " second";
+pub const SECOND: &str = " second";
 
 /// Before it in the name of a title's own walk that is dispatched together with the queries.
 const SAME_RAYS: &str = " same rays";
