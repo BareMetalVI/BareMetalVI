@@ -98,6 +98,8 @@ final class BuildStore {
     var compiled = 0
     var expectedCrates = 0
     var jobFailed = false
+    /// Why the last job failed, where the player can do something about it.
+    var jobProblem: String?
     private var process: StreamingProcess?
     private var cancelled = false
 
@@ -106,6 +108,11 @@ final class BuildStore {
     func refresh(repository: URL, worktreeRoot: URL) async {
         loading = true
         defer { loading = false }
+        guard !Shell.needsDownload(repository) else {
+            builds = []
+            message = nil
+            return
+        }
         let list = await Shell.git(["worktree", "list", "--porcelain"], in: repository)
         guard list.status == 0 else {
             builds = []
@@ -158,6 +165,11 @@ final class BuildStore {
     func loadBranches(repository: URL) async {
         loading = true
         defer { loading = false }
+        guard !Shell.needsDownload(repository) else {
+            // Before the first download the two versions are what there is to choose.
+            branches = Channel.allCases.map { RemoteBranch(name: $0.rawValue, date: "", subject: "Downloaded when you build it") }
+            return
+        }
         let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
                                     in: repository, environment: Shell.fetchEnvironment())
         if fetch.status == 0 {
@@ -205,16 +217,19 @@ final class BuildStore {
 
     /// Fetches the source, creates or moves its worktree, then builds the arm64 host. The first start translates the title.
     func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-               jobs: Int, done: @escaping @MainActor () -> Void) {
+               jobs: Int, converter: String?, done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
         job = "Building \(source.title)"
         jobLog = []
         jobFailed = false
+        jobProblem = nil
         cancelled = false
         compiled = 0
         Task {
-            let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
-                                  jobs: max(1, jobs))
+            jobProblem = await Shell.missingTool(converter: converter)
+            if let jobProblem { note(jobProblem) }
+            let ok = jobProblem == nil
+                ? await runJob(source, repository: repository, worktreeRoot: worktreeRoot, jobs: max(1, jobs)) : false
             jobFailed = !ok
             jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
             job = nil
@@ -238,6 +253,13 @@ final class BuildStore {
         case .worktree(let url):
             worktree = url
         case .branch, .pullRequest:
+            if Shell.needsDownload(repository) {
+                jobStep = "Downloading the project, once"
+                guard await clone(Shell.projectAddress, into: repository) else {
+                    if !cancelled { jobProblem = "The project could not be downloaded. Check the internet connection, then try again." }
+                    return false
+                }
+            }
             jobStep = "Fetching"
             let ref: String
             if case .pullRequest(let number) = source {
@@ -273,6 +295,20 @@ final class BuildStore {
         jobStep = "Compiling (arm64)"
         return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
                           in: worktree, env: env, counting: true)
+    }
+
+    /// Clones beside the target and moves it there when complete: a stopped download is never taken for a clone.
+    func clone(_ address: String, into repository: URL) async -> Bool {
+        let part = repository.deletingLastPathComponent().appendingPathComponent(repository.lastPathComponent + ".part")
+        try? FileManager.default.removeItem(at: part)
+        guard await step(["/usr/bin/git", "clone", "--no-checkout", address, part.path], env: Shell.fetchEnvironment()) else { return false }
+        do {
+            try FileManager.default.moveItem(at: part, to: repository)
+            return true
+        } catch {
+            note(error.localizedDescription)
+            return false
+        }
     }
 
     private func fetch(_ arguments: [String], in repository: URL) async -> Bool {

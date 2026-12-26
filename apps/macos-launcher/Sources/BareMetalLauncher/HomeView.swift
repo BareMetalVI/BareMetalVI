@@ -163,7 +163,7 @@ struct VersionPicker: View {
             HStack(spacing: 7) {
                 if busy { ProgressView().controlSize(.mini) }
                 Text(busy ? "\(store.job ?? ""): \(store.jobStep)\(store.compiled > 0 ? ", \(store.compiled) of about \(store.expectedCrates) parts" : "")"
-                     : store.jobFailed ? "That did not work. Settings, Builds shows why."
+                     : store.jobFailed ? store.jobProblem ?? "That did not work. Settings, Builds shows why."
                      : model.channel?.gives ?? (model.selectedBuild == nil ? "Choose one: it is fetched and built in a few minutes." : "Your own build is chosen."))
                     .fixedSize(horizontal: false, vertical: true)
             }

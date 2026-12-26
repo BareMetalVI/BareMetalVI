@@ -185,7 +185,8 @@ final class SettingsStore {
     }
 
     var repository: URL {
-        data.repository.map { URL(fileURLWithPath: $0) } ?? Shell.builtFromRepository
+        data.repository.map { URL(fileURLWithPath: $0) }
+            ?? (Shell.isRepository(Shell.builtFromRepository) ? Shell.builtFromRepository : Shell.ownRepository)
     }
     var worktreeRoot: URL {
         data.worktreeRoot.map { URL(fileURLWithPath: $0) } ?? Shell.supportDirectory.appendingPathComponent("worktrees")

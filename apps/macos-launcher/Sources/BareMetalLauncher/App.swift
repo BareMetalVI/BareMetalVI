@@ -77,7 +77,7 @@ final class AppModel {
         guard builds.job == nil, !runner.isActive, !firstRunDemo else { return }
         gettingChannel = channel
         builds.build(channel.source, repository: settings.repository, worktreeRoot: settings.worktreeRoot,
-                     jobs: settings.data.buildJobs) { [weak self] in
+                     jobs: settings.data.buildJobs, converter: settings.data.switchValues["BAREMETAL_MSC_DYLIB"]) { [weak self] in
             guard let self else { return }
             // After a failure the build that was chosen stays.
             if !builds.jobFailed, let build = build(for: channel) { settings.data.selectedBuild = build.id }

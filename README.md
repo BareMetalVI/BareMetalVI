@@ -261,7 +261,7 @@ apps/macos-launcher/build-app.sh
 open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 ```
 
-The launcher builds and runs the runtime from a checkout of this repository: in **Settings → Builds** point it at your clone (or let it make one).
+The launcher builds and runs the runtime from a checkout of this repository: the downloaded app makes its own the first time you choose a version. To use your own clone, choose it in **Settings → Builds**. It needs the same tools as a build by hand (see [Get it running](#get-it-running)) and names the one that is missing.
 
 On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
 
