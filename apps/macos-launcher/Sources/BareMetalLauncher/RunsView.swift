@@ -97,13 +97,13 @@ struct RunsView: View {
                                 }
                             }
                             GridRow {
-                                Text("Switches")
+                                Text("Set")
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(.secondary)
                                     .gridCellAnchor(.topTrailing)
-                                Text(run.switches.isEmpty
+                                Text(run.switches.isEmpty && (run.arguments ?? []).isEmpty
                                     ? "None (\(run.preset))"
-                                    : run.switches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+                                    : ((run.arguments ?? []) + run.switches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }).joined(separator: " "))
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)

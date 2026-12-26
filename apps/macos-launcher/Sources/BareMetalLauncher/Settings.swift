@@ -3,14 +3,9 @@ import IOKit
 import Metal
 import Observation
 
-enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
-    case automatic, seriesS = "series-s", seriesX = "series-x"
+enum ConsoleModel: String {
+    case seriesS = "series-s", seriesX = "series-x"
     static let lowMemoryOverride = "BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY"
-    static let seriesXUnavailableReason = "Series X needs at least 24 GB of RAM."
-
-    static func seriesXUnavailable(physicalMemory: UInt64, override: String?) -> Bool {
-        physicalMemory < 24 * (1 << 30) && override != "1"
-    }
 
     // Read the same accelerator property as the runtime. An unknown count selects Series S.
     static let appleGPUCores: Int? = {
@@ -25,33 +20,9 @@ enum ConsoleModel: String, Codable, CaseIterable, Identifiable {
         return count.intValue
     }()
 
-    static func automaticProfile(physicalMemory: UInt64, gpuCores: Int?) -> (console: Self, label: String) {
-        guard physicalMemory >= 32 * (1 << 30) else {
-            return (.seriesS, "Automatic: Series S (less than 32 GB RAM)")
-        }
-        guard let gpuCores else {
-            return (.seriesS, "Automatic: Series S (GPU core count unknown)")
-        }
-        guard gpuCores >= 14 else {
-            return (.seriesS, "Automatic: Series S (fewer than 14 GPU cores)")
-        }
-        return (.seriesX, "Automatic: Series X (\(gpuCores) GPU cores, \(physicalMemory >> 30) GB RAM)")
-    }
-
-    func launchArgument(automatic: Self, supportsMemoryPolicy: Bool, seriesXUnavailable: Bool) -> String {
-        // Pass the displayed profile explicitly so older builds also use the new Automatic rule.
-        if self == .automatic { return automatic.rawValue }
-        if !supportsMemoryPolicy && seriesXUnavailable { return Self.seriesS.rawValue }
-        return rawValue
-    }
-
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .automatic: "Automatic"
-        case .seriesS: "Series S"
-        case .seriesX: "Series X"
-        }
+    /// The profile that fits the Mac: the runtime's own rule, passed on so that older builds follow it too.
+    static func automaticProfile(physicalMemory: UInt64, gpuCores: Int?) -> Self {
+        physicalMemory >= 32 * (1 << 30) && (gpuCores ?? 0) >= 14 ? .seriesX : .seriesS
     }
 }
 
@@ -76,7 +47,6 @@ struct SettingsData: Codable {
     var repository: String?
     var worktreeRoot: String?
     var selectedBuild: String?
-    var console: ConsoleModel = .automatic
     var protectGameFolder = true
     var captureWindow = false
     var captureEvery = 15
@@ -85,17 +55,16 @@ struct SettingsData: Codable {
     var saveProfiles: [SaveProfile] = []
     var selectedSaveID: UUID?
     var cacheDirectory: String?
-    /// The chosen preset's id, or "custom" once a setting or switch is changed by hand.
-    var presetID = "play"
-    var quick = QuickSettings()
-    /// Switches beyond the simple settings: the preset's own and those set on the Switches page.
+    /// nil until the player chooses one: then the one recommended for the Mac is used.
+    var preset: Preset?
+    /// The player's own picks: all of them with Custom, else only window, sound and fps.
+    var picks: [Choice.ID: String] = [:]
+    /// Switches set on the Switches page; they win over the choices.
     var switchValues: [String: String] = [:]
-    var pinnedSwitches: [String] = []
-    var userPresets: [LauncherPreset] = []
+    /// Saved sets of such switches. The key is the one of older launchers, whose own presets still load.
+    var userPresets: [SwitchSet] = []
     /// "neonSunset" (the default), "oceanDrive" or "midnightChrome".
     var theme = "neonSunset"
-    /// "dark" (the default), "light" or "system".
-    var appearance = "dark"
     /// Home backdrop source: game splash (`xbs_splash.png`), theme gradient, or custom picture.
     var backgroundStyle: BackdropStyle = .gameSplash
     /// A custom picture of the tester's choosing when `backgroundStyle == .custom`.
@@ -103,24 +72,18 @@ struct SettingsData: Codable {
 
     init() {}
 
-    var launchSwitches: [String: String] {
-        var values = quick.switches()
-        // An omitted switch lets the runtime use its saved HUD preference.
-        values["BAREMETAL_STATS_HUD"] = quick.hud ? "1" : "0"
-        return values.merging(switchValues) { _, own in own }
-    }
-
-    private enum LegacySaveKeys: String, CodingKey { case saveDirectory }
+    private enum LegacyKeys: String, CodingKey { case saveDirectory, presetID, quick }
+    private struct LegacyQuick: Decodable { var mute: Bool?; var hud: Bool?; var windowMode: String? }
 
     // Settings files from older launcher builds lack the newer keys: take the defaults for them.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let old = try decoder.container(keyedBy: LegacyKeys.self)
         let d = SettingsData()
         gameFolder = try c.decodeIfPresent(String.self, forKey: .gameFolder)
         repository = try c.decodeIfPresent(String.self, forKey: .repository)
         worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot)
         selectedBuild = try c.decodeIfPresent(String.self, forKey: .selectedBuild)
-        console = try c.decodeIfPresent(ConsoleModel.self, forKey: .console) ?? d.console
         protectGameFolder = try c.decodeIfPresent(Bool.self, forKey: .protectGameFolder) ?? d.protectGameFolder
         captureWindow = try c.decodeIfPresent(Bool.self, forKey: .captureWindow) ?? d.captureWindow
         captureEvery = try c.decodeIfPresent(Int.self, forKey: .captureEvery) ?? d.captureEvery
@@ -129,23 +92,27 @@ struct SettingsData: Codable {
         saveProfiles = try c.decodeIfPresent([SaveProfile].self, forKey: .saveProfiles) ?? []
         selectedSaveID = try c.decodeIfPresent(UUID.self, forKey: .selectedSaveID)
         if !c.contains(.saveProfiles),
-           let path = try decoder.container(keyedBy: LegacySaveKeys.self)
-               .decodeIfPresent(String.self, forKey: .saveDirectory), !path.isEmpty {
+           let path = try old.decodeIfPresent(String.self, forKey: .saveDirectory), !path.isEmpty {
             let folder = URL(fileURLWithPath: path, isDirectory: true)
             let profile = SaveProfile(name: folder.lastPathComponent, path: path)
             saveProfiles = [profile]
             selectedSaveID = profile.id
         }
         cacheDirectory = try c.decodeIfPresent(String.self, forKey: .cacheDirectory)
-        presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? d.presetID
+        preset = (try? c.decodeIfPresent(Preset.self, forKey: .preset)) ?? nil
+        picks = (try? c.decodeIfPresent([Choice.ID: String].self, forKey: .picks)) ?? [:]
         switchValues = try c.decodeIfPresent([String: String].self, forKey: .switchValues) ?? [:]
-        var seenPins = Set<String>()
-        pinnedSwitches = (try c.decodeIfPresent([String].self, forKey: .pinnedSwitches) ?? [])
-            .filter { seenPins.insert($0).inserted }
-        userPresets = (try? c.decodeIfPresent([LauncherPreset].self, forKey: .userPresets)) ?? []
-        quick = (try? c.decodeIfPresent(QuickSettings.self, forKey: .quick)) ?? d.quick
+        userPresets = (try? c.decodeIfPresent([SwitchSet].self, forKey: .userPresets)) ?? []
+        // Launchers up to 0.1.1. Their quality, ray tracing and memory settings are out of date and stay behind.
+        if let presetID = try? old.decodeIfPresent(String.self, forKey: .presetID) {
+            // The switches of a preset that came with the launcher go; the ones set by hand stay.
+            if presetID != "custom", !userPresets.contains(where: { $0.id == presetID }) { switchValues = [:] }
+            let quick = (try? old.decodeIfPresent(LegacyQuick.self, forKey: .quick)) ?? nil
+            if quick?.mute == true { picks[.sound] = "muted" }
+            if quick?.hud == true { picks[.fps] = "on" }
+            if quick?.windowMode == "fullscreen" { picks[.window] = "fullscreen" }
+        }
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? d.theme
-        appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
         backgroundImage = try c.decodeIfPresent(String.self, forKey: .backgroundImage)
         if let decodedStyle = try c.decodeIfPresent(BackdropStyle.self, forKey: .backgroundStyle) {
             backgroundStyle = decodedStyle
@@ -153,6 +120,13 @@ struct SettingsData: Codable {
             backgroundStyle = backgroundImage != nil ? .custom : d.backgroundStyle
         }
     }
+}
+
+/// Switches saved under a name on the Switches page.
+struct SwitchSet: Codable, Identifiable, Hashable {
+    var id = UUID().uuidString
+    var name: String
+    var switches: [String: String]
 }
 
 /// One finished or running game session, kept for the Runs page.
@@ -170,6 +144,10 @@ struct RunRecord: Codable, Identifiable, Hashable {
     var logPath: String?
     var shotsPath: String
     var switches: [String: String]
+    /// Options of run-native.sh, such as --hardware-rays; nil in runs of older launchers.
+    var arguments: [String]?
+    /// The world came on the screen: the next start with these settings is not a first one.
+    var reachedWorld: Bool?
 
     var endedWell: Bool { exitCode == 0 || (stopped == true && exitCode == 130) }
 }
@@ -217,85 +195,12 @@ final class SettingsStore {
     var dataDirectory: URL { data.dataDirectory.map { URL(fileURLWithPath: $0) } ?? Shell.defaultDataDirectory }
     var selectedSaveProfile: SaveProfile? { data.saveProfiles.first { $0.id == data.selectedSaveID } }
 
-    var shippedPresets: [LauncherPreset] = []
-
-    func loadPresets() {
-        shippedPresets = LauncherPreset.shipped(repository: repository)
-        // A saved built-in selection follows the shipped definition after an update.
-        if let preset = activePreset, preset.builtIn,
-           data.quick != preset.quick || data.switchValues != preset.switches {
-            var updated = data
-            updated.quick = preset.quick
-            updated.switchValues = preset.switches
-            data = updated
-        }
-    }
-
-    var presets: [LauncherPreset] { shippedPresets + data.userPresets }
-    var activePreset: LauncherPreset? { presets.first { $0.id == data.presetID } }
-
-    /// What the run gets: the simple settings' switches, then the further ones on top.
-    var effectiveSwitches: [String: String] {
-        data.launchSwitches
-    }
-
-    func apply(_ preset: LauncherPreset) {
-        data.presetID = preset.id
-        data.quick = preset.quick
-        data.switchValues = preset.switches
-        if let console = preset.console { data.console = console }
-        data.captureWindow = preset.captureEvery != nil
-        if let every = preset.captureEvery { data.captureEvery = every }
-    }
-
-    /// A setting or switch changed by hand: the run is no longer a preset's.
-    func markCustom() {
-        if data.presetID != "custom" { data.presetID = "custom" }
-    }
-
-    func updateQuick(_ change: (inout QuickSettings) -> Void) {
-        var quick = data.quick
-        change(&quick)
-        guard quick != data.quick else { return }
-        data.quick = quick
-        markCustom()
-    }
-
-    func saveCurrentAsPreset(named name: String) {
-        var preset = LauncherPreset(id: UUID().uuidString, name: name, symbol: "star.fill",
-                                    summary: "Saved \(Date().formatted(date: .abbreviated, time: .shortened)).",
-                                    quick: data.quick, switches: data.switchValues)
-        preset.captureEvery = data.captureWindow ? data.captureEvery : nil
-        data.userPresets.append(preset)
-        data.presetID = preset.id
-    }
-
-    func deletePreset(_ preset: LauncherPreset) {
-        guard !preset.builtIn else { return }
-        data.userPresets.removeAll { $0.id == preset.id }
-        if data.presetID == preset.id { data.presetID = "custom" }
+    func saveSwitches(named name: String) {
+        data.userPresets.append(SwitchSet(name: name, switches: data.switchValues))
     }
 
     func setSwitch(_ name: String, _ value: String?) {
-        if let value { data.switchValues[name] = value } else { data.switchValues.removeValue(forKey: name) }
-        markCustom()
-    }
-
-    func isSwitchPinned(_ name: String) -> Bool {
-        data.pinnedSwitches.contains(name)
-    }
-
-    func pinSwitch(_ name: String) {
-        guard !data.pinnedSwitches.contains(name) else { return }
-        data.pinnedSwitches.append(name)
-    }
-
-    func unpinSwitch(_ name: String) {
-        data.pinnedSwitches.removeAll { $0 == name }
-    }
-
-    func togglePinSwitch(_ name: String) {
-        if isSwitchPinned(name) { unpinSwitch(name) } else { pinSwitch(name) }
+        data.switchValues[name] = value
     }
 
     private func save() {

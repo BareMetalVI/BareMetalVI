@@ -11,9 +11,11 @@ struct BuildInfo: Identifiable, Hashable {
     var commitDate: Date?
     /// Modification time of target/release/baremetal (the native arm64 host).
     var arm64Built: Date?
-    /// run-native.sh of this checkout takes --lifted and it has tools/macos/lift-all.sh.
-    /// Older checkouts ran only under Rosetta, which the launcher no longer runs.
+    /// run-native.sh of this checkout keeps and makes the translated title by itself (one folder per
+    /// game build and size). Older checkouts do not start from this launcher.
     var sourceSupportsArm64: Bool
+    /// run-native.sh of this checkout knows `--hardware-rays`.
+    var hasHardwareRays = false
     var managed: Bool
 
     var name: String { path.lastPathComponent }
@@ -25,16 +27,6 @@ struct BuildInfo: Identifiable, Hashable {
 
     /// The checkout has the arm64 path and its host is built.
     var isRunnable: Bool { arm64Built != nil && sourceSupportsArm64 }
-
-    /// The lift folder the launcher keeps for this checkout (game-derived: outside every repository).
-    var liftDirectory: URL {
-        let key = path.path.replacingOccurrences(of: "/", with: "_")
-        return Shell.supportDirectory.appendingPathComponent("lift/\(key)", isDirectory: true)
-    }
-
-    var liftReady: Bool {
-        FileManager.default.fileExists(atPath: liftDirectory.appendingPathComponent(".inputs").path)
-    }
 }
 
 struct RemoteBranch: Identifiable, Hashable {
@@ -53,6 +45,20 @@ struct PullRequest: Identifiable, Hashable, Decodable {
     var isDraft: Bool
     var updatedAt: String
     var id: Int { number }
+}
+
+/// The two versions the main screen offers. Each is a branch of the repository.
+enum Channel: String, CaseIterable, Identifiable {
+    case main, beta
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var gives: String {
+        switch self {
+        case .main: "The calmer version. New things come here last."
+        case .beta: "The newest fixes and settings. Less tested."
+        }
+    }
+    var source: BuildSource { .branch(rawValue) }
 }
 
 enum BuildSource: Hashable {
@@ -139,15 +145,14 @@ final class BuildStore {
             (try? FileManager.default.attributesOfItem(atPath: url.appendingPathComponent(relative).path))?[.modificationDate] as? Date
         }
         let runNative = (try? String(contentsOf: url.appendingPathComponent("tools/macos/run-native.sh"), encoding: .utf8)) ?? ""
-        let arm64Source = runNative.contains("--lifted")
-            && FileManager.default.fileExists(atPath: url.appendingPathComponent("tools/macos/lift-all.sh").path)
         return BuildInfo(
             path: url, branch: branch,
             commit: parts.first ?? "?",
             subject: parts.count > 2 ? parts[2] : "",
             commitDate: parts.count > 1 ? ISO8601DateFormatter().date(from: parts[1]) : nil,
             arm64Built: mtime("target/release/baremetal"),
-            sourceSupportsArm64: arm64Source, managed: managed)
+            sourceSupportsArm64: runNative.contains("default_lift_dir"),
+            hasHardwareRays: runNative.contains("--hardware-rays"), managed: managed)
     }
 
     func loadBranches(repository: URL) async {
@@ -198,9 +203,9 @@ final class BuildStore {
         return slug
     }
 
-    /// Fetches the source, creates or moves its worktree, lifts the title, then builds the arm64 host.
+    /// Fetches the source, creates or moves its worktree, then builds the arm64 host. The first start translates the title.
     func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-               gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
+               jobs: Int, done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
         job = "Building \(source.title)"
         jobLog = []
@@ -209,7 +214,7 @@ final class BuildStore {
         compiled = 0
         Task {
             let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
-                                  gameFolder: gameFolder, jobs: max(1, jobs))
+                                  jobs: max(1, jobs))
             jobFailed = !ok
             jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
             job = nil
@@ -227,7 +232,7 @@ final class BuildStore {
     private func note(_ line: String) { jobLog.append(line); if jobLog.count > 4000 { jobLog.removeFirst(500) } }
 
     private func runJob(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-                        gameFolder: URL?, jobs: Int) async -> Bool {
+                        jobs: Int) async -> Bool {
         var worktree: URL
         switch source {
         case .worktree(let url):
@@ -261,16 +266,10 @@ final class BuildStore {
         let env = Shell.environment(extraPath: bin.map { [$0] } ?? [])
         let lock = (try? String(contentsOf: worktree.appendingPathComponent("Cargo.lock"), encoding: .utf8)) ?? ""
         expectedCrates = lock.components(separatedBy: "\nname = ").count - 1
-        guard let gameFolder else { note("A build lifts the title from your game folder: choose it on the Play page first."); return false }
-        let info = await Self.inspect(worktree, branch: nil, managed: false)
-        guard info?.sourceSupportsArm64 == true, let info else {
-            note("This checkout predates the arm64 path (tools/macos/lift-all.sh and run-native.sh --lifted) and ran only under Rosetta, which the launcher no longer runs.")
+        guard await Self.inspect(worktree, branch: nil, managed: false)?.sourceSupportsArm64 == true else {
+            note("This version is too old for this launcher: its run-native.sh does not translate the game by itself. Choose a newer one.")
             return false
         }
-        jobStep = "Lifting the title (the first lift takes about 40 minutes)"
-        try? FileManager.default.createDirectory(at: info.liftDirectory, withIntermediateDirectories: true)
-        guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path, "3"],
-                         in: worktree, env: env) else { return false }
         jobStep = "Compiling (arm64)"
         return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
                           in: worktree, env: env, counting: true)

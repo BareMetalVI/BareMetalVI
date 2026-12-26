@@ -9,7 +9,8 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "BareMetalLauncher",
-            path: "Sources/BareMetalLauncher"
+            path: "Sources/BareMetalLauncher",
+            swiftSettings: [.enableUpcomingFeature("BareSlashRegexLiterals")]
         ),
         .testTarget(name: "BareMetalLauncherTests", dependencies: ["BareMetalLauncher"])
     ]

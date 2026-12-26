@@ -23,16 +23,16 @@ struct SwitchesView: View {
         }
         .sheet(isPresented: $naming) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Save switches as a preset")
+                Text("Save these switches as a set")
                     .font(.system(size: 15, weight: .semibold))
-                TextField("Preset name", text: $newName)
+                TextField("Name", text: $newName)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 310)
                 HStack {
                     Spacer()
                     Button("Cancel", role: .cancel) { naming = false }
                     Button("Save") {
-                        settings.saveCurrentAsPreset(named: newName.trimmingCharacters(in: .whitespaces))
+                        settings.saveSwitches(named: newName.trimmingCharacters(in: .whitespaces))
                         naming = false
                     }
                     .buttonStyle(.borderedProminent)
@@ -47,26 +47,34 @@ struct SwitchesView: View {
         let settings = model.settings
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                PresetPicker().fixedSize()
+                Menu("Saved sets") {
+                    ForEach(settings.data.userPresets) { set in
+                        Button(set.name) { settings.data.switchValues = set.switches }
+                    }
+                    Divider()
+                    Menu("Delete") {
+                        ForEach(settings.data.userPresets) { set in
+                            Button(set.name, role: .destructive) { settings.data.userPresets.removeAll { $0.id == set.id } }
+                        }
+                    }
+                }
+                .fixedSize()
+                .disabled(settings.data.userPresets.isEmpty)
                 Spacer()
-                Button("Save as preset…", systemImage: "square.and.arrow.down") { newName = ""; naming = true }
-                if let preset = settings.activePreset, !preset.builtIn {
-                    Button("Delete preset", systemImage: "trash", role: .destructive) { settings.deletePreset(preset) }
-                }
-                Button("Clear extra switches", systemImage: "eraser") {
-                    settings.data.switchValues = [:]
-                    settings.markCustom()
-                }
-                .disabled(settings.data.switchValues.isEmpty)
+                Button("Save as a set…", systemImage: "square.and.arrow.down") { newName = ""; naming = true }
+                    .disabled(settings.data.switchValues.isEmpty)
+                Button("Clear all", systemImage: "eraser") { settings.data.switchValues = [:] }
+                    .disabled(settings.data.switchValues.isEmpty)
             }
 
-            Text(model.activePreset?.summary ?? "Custom settings and switch overrides.")
+            Text("For testers. A value set here wins over the choices on the main screen. The next start gets:")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            let all = model.effectiveSwitches
+            let plan = model.launchPlan
+            let all = plan.arguments + plan.switches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             if !all.isEmpty {
-                let formatted = all.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "  ")
+                let formatted = all.joined(separator: "  ")
                 let fill: Color = colorScheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.04)
                 let border: Color = colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
                 let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -81,10 +89,6 @@ struct SwitchesView: View {
                     .background(fill, in: shape)
                     .overlay(shape.strokeBorder(border, lineWidth: 1))
             }
-
-            Text("Quick settings on the main screen set some switches themselves; a value set here takes precedence.")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
@@ -130,6 +134,7 @@ struct SwitchesView: View {
                 systemImage: "switch.2",
                 description: Text("docs/switches.md was not found in the selected build's checkout.")
             )
+            .frame(maxHeight: .infinity)
         } else {
             let groups = Dictionary(grouping: filtered, by: \.section)
             let order = model.switches.map(\.section).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
@@ -184,18 +189,6 @@ struct SwitchRow: View {
             Spacer(minLength: 12)
             HStack(spacing: 8) {
                 control(value: value).frame(width: 220, alignment: .trailing)
-                let pinned = model.settings.isSwitchPinned(info.name)
-                Button {
-                    model.settings.togglePinSwitch(info.name)
-                } label: {
-                    Image(systemName: pinned ? "pin.fill" : "pin")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(pinned ? (colorScheme == .dark ? theme.accentSoft : theme.accent) : .secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(pinned ? "Remove from Quick settings" : "Add to Quick settings")
             }
         }
         .padding(.vertical, 4)
