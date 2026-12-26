@@ -73,6 +73,10 @@ pub(super) struct SlotRuns<F> {
     wide: PrepMode,
     /// `BAREMETAL_KEEP_COVER_LOCAL` at the start ([`Self::local`]).
     local: PrepMode,
+    changes: PrepMode,
+    history: RefCell<keep_cover::History>,
+    checking_changes: Cell<bool>,
+    aliases: Cell<(u64, u64, usize)>,
     loss: Cell<Option<Metric>>,
     reach: RefCell<keep_cover::Reach>,
     /// Whether this submission goes the new way.
@@ -92,7 +96,7 @@ pub(super) struct SlotRuns<F> {
     /// Runs before each of the two scans.
     #[cfg(test)]
     meanwhile: RefCell<Option<Box<dyn FnMut()>>>,
-    /// `verify`: the slots of each heap as this submission read them, and which of them a command has reached.
+    /// Original records for cover changes. In verify mode also track which slots a command reached.
     kept: RefCell<Vec<(*const (), SlotBytes, Vec<bool>)>>,
     /// `verify`: the slots the shaders of this submission say they read of each table.
     declared: RefCell<Vec<(*const (), Range<usize>)>>,
@@ -118,6 +122,8 @@ impl<F> SlotRuns<F> {
             copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
             threads: slot_threads::Threads::launch(), pieces: baremetal_core::switches::SLOT_PIECES.on(),
             keep: baremetal_core::switches::KEEP_COVER.on(),
+            changes: PrepMode::read(&baremetal_core::switches::COVER_CHANGES),
+            history: RefCell::default(), checking_changes: Cell::new(false), aliases: Cell::default(),
             local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None),
             wide: PrepMode::read(&baremetal_core::switches::KEEP_COVER_WIDE), reach: RefCell::default(),
             on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
@@ -785,6 +791,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare };
         self.slots.declared.borrow_mut().clear();
         self.slots.reach.borrow_mut().forget();
+        self.slots.checking_changes.set(false);
         if self.slots.local() != PrepMode::Off { self.clean_tables.uncovered.set(None); }
         self.claim_queued_guest_views_unless(|heap, slots| {
             let (_, reads, wanted) = gathered.of(self, heap);
@@ -818,6 +825,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let deps = self.batch_dependencies();
             let mut clean = true;
             self.slots.kept.borrow_mut().clear();
+            if self.slots.changes() != PrepMode::Off {
+                self.slots.aliases.set(self.cover_aliases());
+            }
             for (heap, reads, wanted) in &heaps {
                 clean &= if *reads { self.read_heap(heap, wanted) } else { self.read_tables(heap, wanted) };
             }
@@ -861,7 +871,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.ensure_pairs_written(heap) { return self.read_tables(heap, wanted); }
         let Some((entries, _)) = self.direct_pool_slots(heap) else { return false };
         let (threads, compare) = self.slots.threads.now(&wanted.list);
+        let changes = self.slots.changes() != PrepMode::Off;
         let before = (compare || self.slots.mode == PrepMode::Verify).then(|| self.slot_bytes(heap, wanted));
+        let mut captured = (changes && before.is_none()).then(Vec::new);
         #[cfg(test)]
         self.meanwhile();
         let deps = self.batch_dependencies();
@@ -908,6 +920,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &own
                     }
                 };
+                if let Some(bytes) = &mut captured {
+                    let _capture = frame_time::Timer::new(Metric::CoverChangesCapture);
+                    // Reuse the scan's loads. Only checked slots have a payload.
+                    let mut bits = slots;
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut slot = [0; 32];
+                        slot[..16].copy_from_slice(&look.heads[i]);
+                        if look.checked & (1 << i) != 0 {
+                            slot[16..].copy_from_slice(&look.tails[i]);
+                        }
+                        bytes.push((word * 64 + i, Some(slot)));
+                    }
+                }
                 scan.read(word, slots, typed, look);
             }
             if let (Some(looks), Some(twice), Some(before)) = (&looks, &twice, &before) { scan.compare(looks, &wanted.list, before, twice); }
@@ -947,9 +974,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         ] {
             frame_time::count(metric, n);
         }
-        if let Some(before) = before.filter(|_| self.slots.mode == PrepMode::Verify) {
-            self.verify_heap(heap, wanted, entries, &before, &failed, deps);
-            let reached = vec![false; before.len()];
+        if let Some(before) = before.or(captured).filter(|_| changes || self.slots.mode == PrepMode::Verify) {
+            if self.slots.mode == PrepMode::Verify {
+                self.verify_heap(heap, wanted, entries, &before, &failed, deps);
+            }
+            let reached = if self.slots.mode == PrepMode::Verify { vec![false; before.len()] } else { Vec::new() };
             self.slots.kept.borrow_mut().push((Rc::as_ptr(heap).cast(), before, reached));
         }
         failed.is_empty()
@@ -1017,6 +1046,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
         bytes
     }
 
+    fn verification_rows(heap: &NativeHeap<B>, index: usize) -> (Option<[u32; 8]>, Option<[u32; 2]>) {
+        if heap.guest.borrow().claims(index) || heap.handed.borrow().unfinished(index) {
+            return (None, None);
+        }
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        // SAFETY: the slot has an address row and, below HEAP_VIEWS, two stride words.
+        unsafe {
+            let address = heap.addresses.borrow().as_ref().map(|p| p.ptr().cast::<[u32; 8]>().add(index).read_volatile());
+            let stride = heap.strides.borrow().as_ref().filter(|_| index < views).map(|p| {
+                [index, views + index].map(|at| p.ptr().cast::<u32>().add(at).read_volatile())
+            });
+            (address, stride)
+        }
+    }
+
+    // A rebuilt texel view can have a different texture ID. A plain buffer lacks
+    // the upper metadata bits until promotion. Keep the GPU address and byte count.
+    fn normalize_texels(
+        &self, ours: &mut Option<[u64; 3]>, today: &mut Option<[u64; 3]>, plain: bool, untyped: bool,
+    ) -> (Option<[u64; 3]>, bool) {
+        let mut texels = ours.filter(|entry| entry[1] != 0 && (plain || entry[0] != 0));
+        let others = texels.is_none() && untyped && self.typed_once.stay.on()
+            && ours.is_some_and(|entry| entry[0] != 0) && today.is_some_and(|entry| entry[1] != 0);
+        if others { texels = *ours; }
+        if texels.is_some() {
+            let size = if !plain && !others && today.is_some_and(|entry| entry[1] != 0) { !0 } else { 0xffff_ffff };
+            for entry in [ours, today] { *entry = entry.map(|[gpu, _, words]| [gpu, 0, words & size]); }
+        }
+        (texels, others)
+    }
+
     /// `verify`: today's scan of the slots just read must change nothing but to stamp the plain buffers. Those stamps go
     /// again, so that the next submission starts from what the switch leaves; where the two differ today's result stays.
     /// Ours read each slot as `before` has it, today's reads the heap, where the title can have written it since.
@@ -1029,18 +1089,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         self.meanwhile();
         let shown = |index: usize, slot: &Option<GuestSlot>| {
-            let views = baremetal_shader::emit::HEAP_VIEWS as usize;
             let state = heap.guest.borrow();
-            let (guest, claimed) = (state.word(index / 64) >> (index % 64) & 1 != 0, state.claims(index));
+            let guest = state.word(index / 64) >> (index % 64) & 1 != 0;
+            let (address, stride) = Self::verification_rows(heap, index);
             let late = heap.handed.borrow().unfinished(index);
             // SAFETY: `index` is a slot of the heap, whose entries and two tables hold a row for each.
             unsafe {
                 Shown {
                     entry: (!guest && !late).then(|| entries.add(index).read_volatile()),
-                    address: heap.addresses.borrow().as_ref().filter(|_| !claimed && !late).map(|p| p.ptr().cast::<[u32; 8]>().add(index).read_volatile()),
-                    stride: heap.strides.borrow().as_ref().filter(|_| !claimed && !late && index < views).map(|p| {
-                        [index, views + index].map(|at| p.ptr().cast::<u32>().add(at).read_volatile())
-                    }),
+                    address, stride,
                     range: heap.title_views.borrow().get(&index).copied(),
                     image: heap.images.borrow_mut().of.get(&index).copied(),
                     stamp: heap.mirrored.borrow().get(&index).map(|s| (s.record, s.direct_pool.is_some())),
@@ -1117,16 +1174,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // `BAREMETAL_TYPED_ONCE` compares the rest of a texel buffer at the first command that reads it. That of a cached view
             // is what such a command would take, where today's scan has made a plain one. Where it has made the view again, it can
             // have another texture of the same texels: the backend lets go of those not asked for. (An image has no address.)
-            let mut texels = ours.entry.filter(|entry| entry[1] != 0 && (plain || entry[0] != 0));
             // With `BAREMETAL_TEXELS_STAY` a slot that shows texels and is read again gives them to each slot of the same view that
             // is read after it, and today's scan reads all of them again. Ours may stay plain.
-            let others = texels.is_none() && untyped && self.typed_once.stay.on()
-                && ours.entry.is_some_and(|entry| entry[0] != 0) && todays.entry.is_some_and(|entry| entry[1] != 0);
-            if others { texels = ours.entry; }
-            if texels.is_some() {
-                let size = if !plain && !others && todays.entry.is_some_and(|entry| entry[1] != 0) { !0 } else { 0xffff_ffff };
-                for shown in [&mut ours, &mut todays] { shown.entry = shown.entry.map(|[gpu, _, words]| [gpu, 0, words & size]); }
-            }
+            let (texels, others) = self.normalize_texels(&mut ours.entry, &mut todays.entry, plain, untyped);
             // Today's scan gives a named buffer the stamp and the owner of one.
             let named = plain && slot.is_some_and(|s| s[12..16] == [0; 4]);
             // Any plain stamp will do: a slot whose writer is not done keeps the one it had.

@@ -212,6 +212,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_HOLD_LIMIT` | int | unset | value | experimental | Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never |
 | `BAREMETAL_IMAGE_FORMATS` | bool | on | unless 0 | kill switch | 0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge) |
 | `BAREMETAL_KEEP_COVER` | bool | off | only 1 | experimental | With SLOT_RUNS, a submission's slots stay read if the title maps pages that none of them shows (expires 2027-01-25) (needs `BAREMETAL_SLOT_RUNS`) |
+| `BAREMETAL_COVER_CHANGES` | enum | off | value | experimental | 1 keeps submission cover across unrelated span and resource changes. verify compares late reads (#15, expires 2027-01-10) (needs `BAREMETAL_KEEP_COVER`) |
 | `BAREMETAL_KEEP_COVER_LOCAL` | enum | off | value | experimental | 1 skips late commands with clean tables and counts causes of lost cover; verify compares gaps (#15, expires 2027-01-10) (needs `BAREMETAL_KEEP_COVER`) |
 | `BAREMETAL_KEEP_COVER_WIDE` | enum | off | value | experimental | 1: also over slots of memory not noted and maps during the read; verify compares each slot (exp. 2027-01-26) (needs `BAREMETAL_KEEP_COVER`) |
 | `BAREMETAL_KEEP_TYPED_VIEWS` | bool | on | unless 0 | kill switch | 0: a table read again can make a typed view that an earlier command reads a plain buffer (expires 14 days after merge) |
@@ -572,7 +573,7 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_SYNC_NAMED_OFFLOCK`, `BAREMETAL_VALUE_EVENTS`, `BAREMETAL_DRAW_DISTANCE`,
 `BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, `BAREMETAL_TITLE_ASYNC`,
 `BAREMETAL_SUN_SHADOW_CHECKER`,
-`BAREMETAL_PLACED_LET_GO`, `BAREMETAL_LOADED_BATCH`, `BAREMETAL_KEEP_COVER_LOCAL`, `BAREMETAL_TEXTURE_HASH_REUSE`,
+`BAREMETAL_PLACED_LET_GO`, `BAREMETAL_LOADED_BATCH`, `BAREMETAL_KEEP_COVER_LOCAL`, `BAREMETAL_COVER_CHANGES`, `BAREMETAL_TEXTURE_HASH_REUSE`,
 `BAREMETAL_TEXTURE_SPLIT`, `BAREMETAL_PLACED_INDEX`,
 `BAREMETAL_FRAME_PACE_TARGET`, `BAREMETAL_PRESENT_INTERPOLATION`, `BAREMETAL_WRITTEN_BEFORE_SYNC`, `BAREMETAL_DISPLAY_SYNC`,
 `BAREMETAL_PRESENT_LOWER_EDGE`, and `BAREMETAL_PRESENT_ROAD_EDGE`. Started helpers wait idle while off.

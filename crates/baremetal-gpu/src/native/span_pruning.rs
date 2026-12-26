@@ -117,6 +117,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pruned_bytes = 0;
         for (_, key) in idle.into_iter().take(excess) {
             if let Some(old) = spans.remove(&key) {
+                #[cfg(target_os = "macos")]
+                self.span_removed(key);
                 self.retired_spans
                     .borrow_mut()
                     .push_back((now, self.backend.work_mark(), old.buf));

@@ -96,11 +96,12 @@ pub(super) enum Switch {
     TextureSplit,
     RoadEdge,
     PlacedIndex,
+    CoverChanges,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 82] = [
+    const ALL: [(Self, switches::Switch); 83] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -183,6 +184,7 @@ impl Switch {
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
         (Self::PlacedIndex, switches::PLACED_INDEX),
+        (Self::CoverChanges, switches::COVER_CHANGES),
     ];
 
     /// The switch whose full name is `name`.
@@ -236,6 +238,27 @@ impl Switch {
 const WORDS: usize = Switch::ALL.len().div_ceil(32);
 type Overrides = [u64; WORDS];
 static OVERRIDES: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+
+#[cfg(test)]
+pub(super) fn with_schedule(spec: &str, mut turn: impl FnMut()) {
+    struct Restore(Overrides);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (word, old) in OVERRIDES.iter().zip(self.0) { word.store(old, Relaxed); }
+        }
+    }
+    let schedule = Schedule::parse(spec).unwrap();
+    let _restore = Restore(std::array::from_fn(|i| OVERRIDES[i].load(Relaxed)));
+    let mut phase = None;
+    let mut now = Instant::now();
+    for _ in &schedule.sets {
+        phase = schedule.next(phase, now);
+        let set = schedule.overrides(phase.unwrap());
+        for (word, value) in OVERRIDES.iter().zip(set) { word.store(value, Relaxed); }
+        turn();
+        now += schedule.interval;
+    }
+}
 
 /// The programs whose second form (`BAREMETAL_SHADER_OPT_B`) a phase runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
