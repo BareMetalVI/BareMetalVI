@@ -442,6 +442,8 @@ super::switches! {
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
     PLACED_AGAIN: Bool = "off", Gpu, Experimental, OnlyOne,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
+    PLACED_CHEAP: Enum = "off", Gpu, Experimental, Value,
+        "1: finds a released placed texture's sharers by owner; verify: compares with the full scan (expires 2027-01-10)";
     PLACED_INDEX: Enum = "off", Gpu, Experimental, Value,
         "1: finds overlapping placed textures with an interval index; verify: compares with the full search (expires 2027-01-10)";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
