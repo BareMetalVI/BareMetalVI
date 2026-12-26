@@ -102,14 +102,15 @@ impl Threads {
     pub(super) fn lend(
         &self,
         list: &[(u32, u64)],
-        mut lent: impl FnMut(usize) -> (u64, LentTitles),
+        mut lent: impl FnMut(usize, u64) -> (u64, LentTitles, bool),
     ) {
         let mut looks = self.looks.borrow_mut();
         if looks.len() < list.len() {
             looks.resize_with(list.len(), Look::default);
         }
-        for (look, &(word, _)) in looks.iter_mut().zip(list) {
-            let (held, titles) = lent(word as usize);
+        for (look, &(word, bits)) in looks.iter_mut().zip(list) {
+            let (held, titles, sample) = lent(word as usize, bits);
+            look.sample = sample;
             (look.held, look.titles) = (held, Some(titles));
         }
     }
@@ -181,6 +182,7 @@ pub(super) struct Shared<'a, B: DescriptorBackend> {
     pub(super) light: bool,
     /// Whether a buffer of small strides can stay the texel buffer it is ([`Rows::unread`]).
     pub(super) once: bool,
+    pub(super) trace: bool,
 }
 
 // SAFETY: the threads read what this refers to, which stays as it is while they do, and write no rows but those of the slots in
@@ -192,7 +194,14 @@ impl<B: DescriptorBackend> Shared<'_, B> {
     /// buffer that asks for more: whose page is not looked up yet, that a job of the GPU may still write, or that is or
     /// becomes a texel buffer.
     fn read(&self, word: usize, wanted: u64, look: &mut Look) {
+        let mut clock = SlotClock::default();
+        clock.start(look.sample);
         look.read(self.start, self.before, word, wanted);
+        clock.end(RAW);
+        if self.trace {
+            look.same_pure = self.rows.same_buffers(word, self.pure[word], look);
+            clock.resume();
+        }
         let (typed, all_pure) = (self.typed[word], self.pure[word]);
         let titles = look.titles.as_mut().expect("lent before");
         let mut bits = look.valid;
@@ -220,10 +229,14 @@ impl<B: DescriptorBackend> Shared<'_, B> {
                 (self.light && !self.rows.texels(index, tail)).then_some(plain)
             };
             let Some(entry) = entry else { continue };
+            clock.end(MAKE);
             titles.insert(self.title, i, (addr, size, None));
+            clock.end(BOOKS);
             self.rows.write_buffer(index, v, entry, stride);
+            clock.end(WRITE);
             look.written |= bit;
         }
+        clock.end(MAKE);
         if self.light {
             look.emptied = wanted & !look.tagged & (look.held | all_pure);
             bits = look.emptied;
@@ -231,9 +244,12 @@ impl<B: DescriptorBackend> Shared<'_, B> {
                 let i = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 titles.remove(i);
+                clock.end(BOOKS);
                 self.rows.write(word * 64 + i, [0; 3], &[0; 8], [0; 2]);
+                clock.end(WRITE);
             }
         }
+        if look.sample { clock.report(); }
     }
 }
 

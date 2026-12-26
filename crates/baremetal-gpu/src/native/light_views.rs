@@ -78,6 +78,10 @@ impl LightViews {
 
     pub(super) fn view(&self, id: u32) -> &LightView { self.views[id as usize].as_ref().expect("a view in use") }
 
+    pub(super) fn shows_record(&self, index: usize, record: &[u8]) -> bool {
+        self.holds(index) && self.view(self.of[index]).record == record
+    }
+
     /// Entry `index` shows view `id`.
     #[inline]
     pub(super) fn put(&mut self, index: usize, id: u32) {

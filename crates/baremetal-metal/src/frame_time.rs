@@ -265,6 +265,18 @@ metrics! {
     StreamGrown => ("stream_grown", Ms),
     StreamGrow => ("stream_grow", Ms),
     StreamSlots => ("stream_slots", Ms),
+    SlotRaw => ("slot_raw", Ms),
+    SlotLookup => ("slot_lookup", Ms),
+    SlotMake => ("slot_make", Ms),
+    SlotWrite => ("slot_write", Ms),
+    SlotBooks => ("slot_books", Ms),
+    SlotSamples => ("slot_samples", Count),
+    SlotClocks => ("slot_clocks", Count),
+    SlotClipped => ("slot_clipped", Count),
+    SlotEmptyBefore => ("slot_empty_before", Count),
+    SlotUnchanged => ("slot_unchanged", Count),
+    SlotChanged => ("slot_changed", Count),
+    SlotNeedView => ("slot_need_view", Count),
     StreamTextureHit => ("stream_texture_hit", Count),
     StreamTextureMiss => ("stream_texture_miss", Count),
     StreamTextureBusy => ("stream_texture_busy", Count),
@@ -613,6 +625,9 @@ metrics! {
     SetAdds => ("set_adds", Count),
     SetRemoves => ("set_removes", Count),
     SetCommit => ("set_commit", Ms),
+    ResidencyDeadListed => ("residency_dead_listed", Count),
+    ResidencyWalkSkipped => ("residency_walk_skipped", Count),
+    ResidencyDeadMismatch => ("residency_dead_mismatch", Count),
     SafeReads => ("safe_reads", Count),
     SafeRead => ("safe_read", Ms),
     PlainReads => ("plain_reads", Count),
@@ -1222,6 +1237,7 @@ impl Metric {
                     | Self::EncodePasses | Self::EncodePassesMoved
                     | Self::EncRender | Self::EncCompute | Self::EncBlit
                     | Self::HeapSets | Self::SetCommit | Self::SetAdds | Self::SetRemoves
+                    | Self::ResidencyDeadListed | Self::ResidencyWalkSkipped | Self::ResidencyDeadMismatch
                     | Self::EncodePassesChecked | Self::EncodePassesDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
                     | Self::LightLayersPasses | Self::LightLayers | Self::WholeWires
@@ -1368,6 +1384,16 @@ impl Counters {
         self.values[metric as usize].fetch_add(value, Relaxed);
     }
 
+    fn reserve_slot_clocks(&self, reads: u64) -> bool {
+        let used = &self.values[Metric::SlotClocks as usize];
+        if used.fetch_update(Relaxed, Relaxed, |n| n.checked_add(reads).filter(|&sum| sum <= 2048)).is_ok() {
+            true
+        } else {
+            self.add(Metric::SlotClipped, 1);
+            false
+        }
+    }
+
     fn max(&self, metric: Metric, value: u64) {
         self.values[metric as usize].fetch_max(value, Relaxed);
     }
@@ -1401,6 +1427,11 @@ impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
             if streaming_field(*metric) && !streaming() {
+                continue;
+            }
+            if matches!(metric, Metric::ResidencyDeadListed | Metric::ResidencyWalkSkipped | Metric::ResidencyDeadMismatch)
+                && crate::metal::dead_list().is_none()
+            {
                 continue;
             }
             // Left out, not zero: the light level did not measure it.
@@ -1515,8 +1546,20 @@ pub(crate) fn streaming() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::TRACE_STREAMING.on())
 }
 
+pub fn streaming_submit() -> bool { SUBMITS.get() && streaming() }
+
+// Allow 48 ns per read within 0.1 ms. Reserve a whole word before any helper
+// starts it so clipping never splits a word. The frame snapshot resets the budget.
+pub fn slot_budget(reads: u64) -> bool {
+    TOTAL.reserve_slot_clocks(reads)
+}
+
+pub fn slot_timer(metric: Metric) -> Option<Timer> {
+    (streaming_submit() && slot_budget(2)).then(|| Timer::new(metric))
+}
+
 pub fn stream_timer(metric: Metric) -> Option<Timer> {
-    (SUBMITS.get() && streaming()).then(|| Timer::new(metric))
+    streaming_submit().then(|| Timer::new(metric))
 }
 
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
@@ -1909,10 +1952,23 @@ mod tests {
     }
 
     #[test]
+    fn slot_clock_budget_is_per_frame_and_refuses_whole_samples() {
+        let counters = Counters::new();
+        assert!(counters.reserve_slot_clocks(2046));
+        assert!(!counters.reserve_slot_clocks(4));
+        assert!(counters.reserve_slot_clocks(2));
+        let frame = counters.snapshot();
+        assert_eq!(frame.values[Metric::SlotClocks as usize], 2048);
+        assert_eq!(frame.values[Metric::SlotClipped as usize], 1);
+        assert!(counters.reserve_slot_clocks(2048));
+    }
+
+    #[test]
     fn streaming_fields_are_available_in_light_frames_only_when_requested() {
         use Metric::*;
         let counters = Counters::new();
-        let parts = [StreamSegments, StreamAliases, StreamFinishNames, StreamPublish];
+        let parts = [StreamSegments, StreamAliases, StreamFinishNames, StreamPublish,
+            SlotRaw, SlotLookup, SlotMake, SlotWrite, SlotBooks];
         for metric in parts {
             counters.add(metric, 37_000);
         }
