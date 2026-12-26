@@ -53,7 +53,7 @@ Known problems with the option on:
 - With Series S, which Automatic picks for base chips and below 32 GB, a man's shirt had wrong colours.
 - About one start in 40 ended after about 20 seconds. We found the cause: the title drew its loading picture before its own memory for it was set up. This version steps around that. So far we have shown it only in a test outside the title, not yet on a real start that would have ended. If yours still ends that way, start it again and send the log.
 - **16 and 18 GB of memory: a first test.** The title needs about 12.6 GB after 20 minutes, more than such a Mac has free, and this still grows slowly. So expect swapping, stutters and pauses. Our advice, not tested: after a long session, quit and start again. See [Try the new version](#try-the-new-version).
-- All of it was tested on one Mac, an M5 Pro with 48 GB. On a tester's M4 Pro with 24 GB the first version ran out of GPU memory after 8 minutes ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). The memory repair has not run on such a Mac yet.
+- All of it was tested on one Mac, an M5 Pro with 48 GB. On a tester's M4 Pro with 24 GB the first version ran out of GPU memory after 8 minutes ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). A tester has since run the repaired version on such a Mac: much better, but still tight.
 
 ### Progress
 
@@ -196,7 +196,7 @@ It summarises the newest log: the run in short, frame rate over time, refused sh
 
 `--hardware-rays` starts the title with ray tracing on the graphics chip and with everything we tested together with it. It is off by default.
 
-**Who can:** a Mac with an M3 or newer and at least 16 GB of memory; 32 GB or more is better. With 24 to 31 GB it starts with a warning: a tester's Mac ran out of memory there ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). This version has a repair for that; please tell us whether it holds. On an M1 or M2 the option stops with a message; use the plain start from step 2. We test it on one Mac only, an M5 Pro with 48 GB and macOS 27.
+**Who can:** a Mac with an M3 or newer and at least 16 GB of memory; 32 GB or more is better. With 24 to 31 GB it starts with a warning: a tester's Mac ran out of memory there ([#1152](https://github.com/BareMetalVI/BareMetalVI/issues/1152)). A tester found the repaired version much better there, but memory is still tight; please tell us how yours does. On an M1 or M2 the option stops with a message; use the plain start from step 2. We test it on one Mac only, an M5 Pro with 48 GB and macOS 27.
 
 **With 16 or 18 GB this is a first test, and we need your reports.** Below 24 GB the script starts Series S and sets by itself what saves the most memory, in a plain start too. We have no such Mac. We could only tell the title on our M5 Pro that it has 16 GB: the picture was right, but the title needed up to 12.6 GB in a drive of 20 minutes (14 GB before this version) and still grew by about 0.03 GB a minute in the second half, and macOS needs some of the 16 too. So your Mac will swap: expect stutters, pauses and a slow desktop. Close all other programs first, and quit the title if the Mac gets too slow. Our advice, which we have not tested: quit and start again after a long session, as the memory grows with the time. The part of memory that the title loads its world into is kept small there, with a small reserve. A menu or map left open for minutes may use that up; if the screen then stays half dark, quit, start again and send a report.
 
