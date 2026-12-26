@@ -23,6 +23,18 @@ const TABLE: &str = "crates/baremetal-core/src/switches/";
 /// invent names too; the check does not read the registry's files.)
 const NOT_SWITCHES: &[(&str, &str)] = &[
     (
+        "BAREMETAL_DISPLAY_SYNC",
+        "a switch of beta that the launcher offers with a beta build; drop this line when it reaches main",
+    ),
+    (
+        "BAREMETAL_PRESENT_LOWER_EDGE",
+        "a switch of beta that the launcher offers with a beta build; drop this line when it reaches main",
+    ),
+    (
+        "BAREMETAL_UPSCALE_TO_OUTPUT",
+        "a switch of beta that the launcher offers with a beta build; drop this line when it reaches main",
+    ),
+    (
         "BAREMETAL_GIT_COMMIT",
         "build.rs passes it to env! at compile time",
     ),

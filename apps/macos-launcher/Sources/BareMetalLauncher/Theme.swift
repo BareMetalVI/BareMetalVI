@@ -15,8 +15,6 @@ struct Theme: Identifiable, Equatable {
     var scrimTint: Color
 
     // Stage surfaces & typography (always on dark canvas)
-    var inspectorSurface: Color
-    var controlSurface: Color
     var inkPrimary: Color
     var inkSecondary: Color
 
@@ -44,8 +42,6 @@ struct Theme: Identifiable, Equatable {
         canvasMid: Color(hex: 0x39193D),
         canvasBottom: Color(hex: 0x120B1D),
         scrimTint: Color(hex: 0x4C1D42),
-        inspectorSurface: Color(hex: 0x171322),
-        controlSurface: Color(hex: 0x251E34),
         inkPrimary: Color(hex: 0xF7F4F1),
         inkSecondary: Color(hex: 0xC2B8CC),
         sheetDark: Color(hex: 0x181522),
@@ -68,8 +64,6 @@ struct Theme: Identifiable, Equatable {
         canvasMid: Color(hex: 0x0F3E4E),
         canvasBottom: Color(hex: 0x07131B),
         scrimTint: Color(hex: 0x0D4B59),
-        inspectorSurface: Color(hex: 0x101E26),
-        controlSurface: Color(hex: 0x182C38),
         inkPrimary: Color(hex: 0xF1F7F8),
         inkSecondary: Color(hex: 0xA8C0CA),
         sheetDark: Color(hex: 0x121C23),
@@ -92,8 +86,6 @@ struct Theme: Identifiable, Equatable {
         canvasMid: Color(hex: 0x222836),
         canvasBottom: Color(hex: 0x0E1016),
         scrimTint: Color(hex: 0x2A3242),
-        inspectorSurface: Color(hex: 0x171A20),
-        controlSurface: Color(hex: 0x232730),
         inkPrimary: Color(hex: 0xF4F5F7),
         inkSecondary: Color(hex: 0xACB3C0),
         sheetDark: Color(hex: 0x181B21),
@@ -249,51 +241,6 @@ struct LaunchButtonStyle: ButtonStyle {
     }
 }
 
-/// Flow layout for chips and token strips so user-created presets wrap cleanly instead of clipping.
-struct WrapLayout: Layout {
-    var spacing: CGFloat = 8
-    var rowSpacing: CGFloat = 8
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var totalWidth: CGFloat = 0
-
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                x = 0
-                y += rowHeight + rowSpacing
-                rowHeight = 0
-            }
-            rowHeight = max(rowHeight, size.height)
-            x += size.width + spacing
-            totalWidth = max(totalWidth, min(maxWidth, x - spacing))
-        }
-        return CGSize(width: totalWidth, height: y + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + rowSpacing
-                rowHeight = 0
-            }
-            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            rowHeight = max(rowHeight, size.height)
-            x += size.width + spacing
-        }
-    }
-}
-
 /// Adaptive grouped container modeled on native macOS Settings sections.
 struct SettingsSection<HeaderAccessory: View, Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -373,12 +320,11 @@ extension SettingsSection where HeaderAccessory == EmptyView {
 
 /// Quiet 1pt hairline divider that adapts cleanly on dark stage and Settings surfaces.
 struct Hairline: View {
-    var darkStage = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Rectangle()
-            .fill(darkStage || colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
+            .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
             .frame(height: 1)
     }
 }
@@ -386,12 +332,11 @@ struct Hairline: View {
 /// Recessed monospace badge for genuine technical tokens (commits, counts, flags).
 struct MonoBadge: View {
     var text: String
-    var darkStage = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let isDark = darkStage || colorScheme == .dark
-        let ink: Color = darkStage ? Color.white.opacity(0.84) : Color.primary.opacity(0.82)
+        let isDark = colorScheme == .dark
+        let ink: Color = Color.primary.opacity(0.82)
         let surface: Color = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
         let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
         Text(text)

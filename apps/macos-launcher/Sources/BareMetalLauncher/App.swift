@@ -55,8 +55,38 @@ final class AppModel {
         return built.first { $0.id == settings.data.selectedBuild } ?? built.first
     }
 
+    /// The version being fetched and built from the main screen.
+    var gettingChannel: Channel?
+
+    /// The launcher's own checkout of the branch, else a clone of the player that stands on it.
+    func build(for channel: Channel) -> BuildInfo? {
+        let own = settings.worktreeRoot.appendingPathComponent(channel.source.slug).standardizedFileURL.path
+        let built = builds.builtBuilds
+        return built.first { $0.path.standardizedFileURL.path == own } ?? built.first { $0.branch == channel.rawValue }
+    }
+
+    /// The version that Play starts; nil for any other build.
+    var channel: Channel? { Channel.allCases.first { channel in selectedBuild.map { $0.id == build(for: channel)?.id } ?? false } }
+
+    /// Switches to the version, and gets it first when it is not on this Mac.
+    func use(_ channel: Channel) {
+        if let build = build(for: channel) { settings.data.selectedBuild = build.id } else { getNewest(channel) }
+    }
+
+    func getNewest(_ channel: Channel) {
+        guard builds.job == nil, !runner.isActive, !firstRunDemo else { return }
+        gettingChannel = channel
+        builds.build(channel.source, repository: settings.repository, worktreeRoot: settings.worktreeRoot,
+                     jobs: settings.data.buildJobs) { [weak self] in
+            guard let self else { return }
+            // After a failure the build that was chosen stays.
+            if !builds.jobFailed, let build = build(for: channel) { settings.data.selectedBuild = build.id }
+            gettingChannel = nil
+            loadSwitches()
+        }
+    }
+
     func refreshBuilds() async {
-        settings.loadPresets()
         await builds.refresh(repository: settings.repository, worktreeRoot: settings.worktreeRoot)
         loadSwitches()
     }
@@ -67,24 +97,8 @@ final class AppModel {
         switches = SwitchCatalog.load(from: source)
     }
 
-    var buildHasMute: Bool { missingSwitches(["BAREMETAL_MUTE"]).isEmpty }
-
-    var seriesXUnavailable: Bool {
-        ConsoleModel.seriesXUnavailable(physicalMemory: ProcessInfo.processInfo.physicalMemory,
-                                        override: effectiveSwitches[ConsoleModel.lowMemoryOverride])
-    }
-
-    var automaticConsole: (console: ConsoleModel, label: String) {
-        ConsoleModel.automaticProfile(physicalMemory: ProcessInfo.processInfo.physicalMemory,
-                                      gpuCores: ConsoleModel.appleGPUCores)
-    }
-
-    var consoleLaunchArgument: String {
-        let supportsMemoryPolicy = switches.contains { $0.name == ConsoleModel.lowMemoryOverride }
-        return settings.data.console.launchArgument(automatic: automaticConsole.console,
-                                                    supportsMemoryPolicy: supportsMemoryPolicy,
-                                                    seriesXUnavailable: seriesXUnavailable)
-    }
+    /// Replaced in tests and pictures, to show another Mac.
+    var mac = Mac.current
 
     /// The names the selected build's registry lacks (none when its list could not be read).
     func missingSwitches<S: Sequence>(_ names: S) -> [String] where S.Element == String {
@@ -93,19 +107,63 @@ final class AppModel {
         return names.filter { !known.contains($0) }.sorted()
     }
 
-    var availablePresets: [LauncherPreset] {
-        settings.presets.filter { missingSwitches($0.allSwitches().keys).isEmpty }
+    var recommended: (preset: Preset, reason: String) { Preset.recommended(for: mac) }
+    var preset: Preset { settings.data.preset ?? recommended.preset }
+
+    /// The context without picks: `Choices.resolve` fills those in.
+    var choiceContext: ChoiceContext {
+        ChoiceContext(mac: mac, hasHardwareRays: selectedBuild?.hasHardwareRays ?? true,
+                      allowsSeriesX: settings.data.switchValues[ConsoleModel.lowMemoryOverride] == "1",
+                      knownSwitches: Set(switches.map(\.name)))
     }
 
-    var activePreset: LauncherPreset? {
-        availablePresets.first { $0.id == settings.data.presetID }
+    /// What a start uses now.
+    var picks: [Choice.ID: String] {
+        var wanted = settings.data.picks
+        if preset != .custom { wanted.merge(preset.picks(for: mac)) { _, own in own } }
+        return Choices.resolve(wanted, choiceContext)
     }
 
-    var effectiveSwitches: [String: String] {
-        let values = settings.effectiveSwitches
-        let missing = Set(missingSwitches(values.keys))
-        return values.filter { !missing.contains($0.key) }
+    func blocked(_ option: ChoiceOption) -> String? {
+        var context = choiceContext
+        context.picks = picks
+        return Choices.blocked(option, context)
     }
+
+    func choose(_ preset: Preset) {
+        // Custom starts from what is on the screen.
+        if preset == .custom { settings.data.picks = picks }
+        settings.data.preset = preset
+    }
+
+    func pick(_ option: String, for choice: Choice) {
+        guard picks[choice.id] != option else { return }
+        if choice.inPreset { choose(.custom) }
+        settings.data.picks[choice.id] = option
+    }
+
+    /// Options and switches of the next start; the Switches page wins over the choices.
+    var launchPlan: (arguments: [String], switches: [String: String]) {
+        var plan = Choices.launch(picks, choiceContext)
+        plan.switches.merge(settings.data.switchValues) { _, own in own }
+        for name in missingSwitches(plan.switches.keys) { plan.switches[name] = nil }
+        return plan
+    }
+
+    /// Why the next start takes long; nil when it does not.
+    var longStart: LongStart? {
+        guard let build = selectedBuild, !firstRunDemo else { return nil }
+        let plan = launchPlan
+        let translate = !LongStart.isTranslated(switches: plan.switches, rays: plan.arguments.contains("--hardware-rays"),
+                                                root: Shell.supportDirectory.appendingPathComponent("lift"))
+        let seen = settings.history.contains {
+            $0.reachedWorld == true && $0.commit == build.commit
+                && ($0.arguments ?? []).contains("--hardware-rays") == plan.arguments.contains("--hardware-rays")
+                && $0.switches["BAREMETAL_BVH_BUILDER"] == plan.switches["BAREMETAL_BVH_BUILDER"] // other shaders without rays
+        }
+        return translate || !seen ? LongStart(translate: translate, shaders: !seen) : nil
+    }
+    var showingLongStart = false
 
     var theme: Theme { Theme.named(LaunchOptions.value("--theme") ?? settings.data.theme) }
 
@@ -183,15 +241,12 @@ final class AppModel {
         if firstRunDemo { return nil }
         guard !needsGameFolder else { return nil }
         guard let build = selectedBuild else {
-            return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
+            return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No version on this Mac yet. Choose Main or Beta above.", page: builds.loading ? nil : .builds)
         }
         if !build.isRunnable {
             return LaunchProblem(text: build.sourceSupportsArm64 ? "This build has no arm64 binary." :
                                     "This checkout predates the arm64 path: choose a newer build.",
                                  page: .builds)
-        }
-        if !build.liftReady {
-            return LaunchProblem(text: "The lifted title is missing: build this checkout.", page: .builds)
         }
         return nil
     }
@@ -238,6 +293,11 @@ final class AppModel {
         saveMessage = nil
     }
 
+    /// Play: a long start is explained first.
+    func play() {
+        if launchProblem == nil, !needsGameFolder, !runner.isActive, longStart != nil { showingLongStart = true } else { launch() }
+    }
+
     func launch() {
         guard !needsGameFolder, !runner.isActive else { return }
         if firstRunDemo {
@@ -253,13 +313,14 @@ final class AppModel {
         }
         saveMessage = nil
         let data = settings.data
+        let plan = launchPlan
         // The window mode lives in the runtime's own settings, which run-native.sh reads.
         let runtimeSettings = Shell.runtimeSettingsDirectory
         try? FileManager.default.createDirectory(at: runtimeSettings, withIntermediateDirectories: true)
-        try? data.quick.windowMode.rawValue.write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
+        try? (picks[.window] ?? "windowed").write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
         runner.launch(.init(
-            build: build, gameFolder: folder, console: consoleLaunchArgument,
-            switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
+            build: build, gameFolder: folder, arguments: plan.arguments,
+            switches: plan.switches, presetName: preset.title,
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
             dataDirectory: data.dataDirectory.map { URL(fileURLWithPath: $0) },
@@ -278,11 +339,10 @@ final class AppModel {
     }
 
     func applyAppearance() {
-        let choice = LaunchOptions.value("--appearance") ?? settings.data.appearance
-        switch choice {
+        switch LaunchOptions.value("--appearance") {
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        case "system": NSApp.appearance = nil
-        default: NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp.appearance = nil // as the Mac is set
         }
     }
 }
@@ -299,9 +359,7 @@ struct LauncherApp: App {
                 .frame(minWidth: 1100, minHeight: 700)
                 .task {
                     model.applyAppearance()
-                    if model.firstRunDemo {
-                        model.settings.loadPresets()
-                    } else {
+                    if !model.firstRunDemo {
                         if let page = LaunchOptions.value("--page") {
                             await model.checkGameFolder()
                             if !model.needsGameFolder {
@@ -330,7 +388,7 @@ struct LauncherApp: App {
 }
 
 /// Test hooks: `--page <name>` opens a Settings page, `--theme <id>` and `--appearance
-/// light|dark|system` force the look (for screenshots), `--autoplay <seconds>` runs once.
+/// light|dark` force the look (for screenshots), `--autoplay <seconds>` runs once.
 enum LaunchOptions {
     static func value(_ flag: String) -> String? {
         let arguments = CommandLine.arguments
@@ -378,6 +436,13 @@ struct RootView: View {
                     .environment(model)
                     .tint(model.theme.accent)
             }
+            .sheet(isPresented: $model.showingLongStart) {
+                if let start = model.longStart {
+                    LongStartView(start: start) { model.showingLongStart = false; model.launch() } cancel: { model.showingLongStart = false }
+                        .environment(\.theme, model.theme)
+                        .tint(model.theme.accent)
+                }
+            }
             .alert("Setup complete", isPresented: $model.demoSetupComplete) {
                 Button("OK", role: .cancel) {}
             } message: {
@@ -393,7 +458,6 @@ struct RootView: View {
             )) {
                 await model.loadArt()
             }
-            .onChange(of: model.settings.data.appearance) { model.applyAppearance() }
             .onChange(of: model.settings.data.selectedBuild) { model.loadSwitches() }
     }
 }
@@ -504,10 +568,10 @@ struct RunBadge: View {
                     .fill(runner.state == .stopping ? Color(hex: 0xE89B42) : Color(hex: 0x45C47A))
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(runner.phase)
+                    Text(runner.stageTitle)
                         .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
-                    Text(runner.fps.map { String(format: "%.1f fps", $0) } ?? "Waiting for frames")
+                    Text(runner.fpsText ?? "No frames yet")
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }

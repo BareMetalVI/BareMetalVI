@@ -250,9 +250,11 @@ It copies the newest log, takes your user and computer name out, packs the copy 
 
 ### The launcher app
 
-The launcher gets a new `main` only when you press **Fetch and build** in **Settings → Builds**, and it cannot start `--hardware-rays` yet. For that use the command from [Try the new version](#try-the-new-version).
+A Mac app that starts the title with the choices you make: Speed, Balanced or Quality, or your own mix of ray tracing, sharpness, frame generation, console profile and screen sync. It says what each one costs, and which preset fits your Mac. Choose **Main** or **Beta** above Play: the launcher fetches and builds the version you choose, and **Get the newest** updates it.
 
-**Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
+**The download is still the older launcher 0.1.1**, without what is described here. For 0.2.0 build it yourself, as shown below.
+
+**Download (0.1.1):** get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
 
 **Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
 
@@ -265,7 +267,7 @@ The launcher builds and runs the runtime from a checkout of this repository: in 
 
 On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
 
-Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
+Choose **Main** or **Beta**, then a preset, and press **Play**. The first start takes long; the launcher says how long before it begins. See the [launcher guide](apps/macos-launcher/README.md) for every choice and for tester reports.
 
 ### Controls
 

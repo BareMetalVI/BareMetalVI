@@ -34,51 +34,11 @@ struct GeneralView: View {
                                 .gridColumnAlignment(.trailing)
                             buildPicker
                         }
-                        GridRow {
-                            Text("Console")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .gridCellAnchor(.topTrailing)
-                            VStack(alignment: .leading, spacing: 4) {
-                                ConsolePicker(selection: $settings.data.console)
-                                    .labelsHidden()
-                                    .fixedSize()
-                                Text(model.automaticConsole.label)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if model.seriesXUnavailable {
-                                    Text(ConsoleModel.seriesXUnavailableReason)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        GridRow {
-                            Text("Switches")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 10) {
-                                PresetPicker().fixedSize()
-                                let count = model.effectiveSwitches.count
-                                Text("\(count) \(count == 1 ? "switch" : "switches") set")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                Button("Edit…") { model.settingsPage = .switches }
-                            }
-                        }
                     }
                 }
 
                 SettingsSection("Run options", padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        if model.buildHasMute {
-                            Toggle("Mute audio", isOn: Binding(
-                                get: { settings.data.quick.mute },
-                                set: { value in settings.updateQuick { $0.mute = value } }
-                            ))
-                            .help("Sets BAREMETAL_MUTE=1: the title's sound is mixed and dropped.")
-                        }
                         Toggle("Keep the game folder read-only during the run", isOn: $settings.data.protectGameFolder)
                             .help("Runs the script under sandbox-exec with writes to the game folder denied.")
                         HStack(spacing: 8) {
@@ -281,23 +241,6 @@ private struct ThemeSwatch: View {
     }
 }
 
-struct PresetPicker: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        Picker("Preset", selection: Binding(
-            get: { model.activePreset?.id ?? "custom" },
-            set: { id in
-                if let preset = model.availablePresets.first(where: { $0.id == id }) { model.settings.apply(preset) }
-            }
-        )) {
-            ForEach(model.availablePresets) { Text($0.name).tag($0.id) }
-            if model.activePreset == nil { Text("Custom").tag("custom") }
-        }
-        .labelsHidden()
-    }
-}
-
 struct Metric: View {
     var title: String
     var value: String
@@ -314,33 +257,15 @@ struct Metric: View {
     }
 }
 
-/// What a checkout needs before it runs: its arm64 host and the lifted title.
+/// Whether a checkout can start, and whether it has ray tracing.
 struct BuildBadges: View {
-    @Environment(\.theme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     var build: BuildInfo
 
     var body: some View {
-        let parts: [(title: String, ready: Bool, help: String)] = [
-            ("arm64", build.isRunnable, build.sourceSupportsArm64 ? "The arm64 host" : "This checkout predates the arm64 path"),
-            ("lift", build.liftReady, "The lifted title (tools/macos/lift-all.sh)"),
-        ]
-        HStack(spacing: 5) {
-            ForEach(parts, id: \.title) { part in
-                let ready = part.ready
-                Text(part.title)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .foregroundStyle(ready ? (colorScheme == .dark ? theme.accentSoft : theme.accent) : .secondary)
-                    .background(
-                        ready
-                            ? theme.accent.opacity(colorScheme == .dark ? 0.16 : 0.11)
-                            : Color.primary.opacity(0.05),
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-                    .help(ready ? "\(part.help): ready" : "\(part.help): missing")
-            }
+        if !build.isRunnable {
+            Tag(text: build.sourceSupportsArm64 ? "not built" : "too old", tone: .amber)
+        } else if build.hasHardwareRays {
+            Tag(text: "ray tracing", tone: .accent)
         }
     }
 }
@@ -379,20 +304,6 @@ struct ScreenshotStrip: View {
                     .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
                     .help("Double-click to open")
                 }
-            }
-        }
-    }
-}
-
-struct ConsolePicker: View {
-    @Environment(AppModel.self) private var model
-    @Binding var selection: ConsoleModel
-
-    var body: some View {
-        Picker("Console", selection: $selection) {
-            ForEach(ConsoleModel.allCases) { console in
-                Text(console.title).tag(console)
-                    .selectionDisabled(console == .seriesX && model.seriesXUnavailable)
             }
         }
     }
