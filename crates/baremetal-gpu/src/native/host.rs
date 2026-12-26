@@ -1356,7 +1356,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.twins_version.set(self.twins_version.get().wrapping_add(1));
             }
             self.depths.borrow_mut().insert(key, (texture.clone(), *desc));
-            self.resources_changed(key, None);
+            self.resources_changed(key);
         }
     }
 
@@ -1613,7 +1613,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // outside any bound table (#230).
             for (&key, res) in self.resources.borrow().iter() {
                 if matches!(res, Res::Texture(t) if Rc::ptr_eq(t, depth)) {
-                    self.resources_changed(key, None);
+                    self.resources_changed(key);
                     self.twin_remirror.borrow_mut().push(key);
                 }
             }
@@ -1958,8 +1958,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if spans.get(k).is_some_and(|s| s.generation != generation && self.memory.covering(k.0, k.0 + k.1) != s.layout)
                 && let Some(old) = spans.remove(k)
             {
-                #[cfg(target_os = "macos")]
-                self.span_removed(*k);
                 dropped += 1;
                 self.retired_spans.borrow_mut().push_back((now, self.backend.work_mark(), old.buf));
             }
@@ -2053,8 +2051,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pools.dedup();
         let made = self.spans_made.get() + 1;
         self.spans_made.set(made);
-        #[cfg(target_os = "macos")]
-        self.slots.note_span(made, (start, size));
         if made <= 64 || made.is_power_of_two() {
             tracing::info!(
                 start = format!("{start:#x}"),
@@ -2722,8 +2718,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Names a buffer resource object `key` (what `CreateShaderResourceView` is passed) at title memory.
     pub fn register_buffer(&self, key: usize, addr: u64, len: u64) {
-        let old = self.resources.borrow_mut().insert(key, Res::Buffer(addr, len));
-        self.resources_changed(key, old.as_ref());
+        self.resources
+            .borrow_mut()
+            .insert(key, Res::Buffer(addr, len));
+        self.resources_changed(key);
     }
 
     /// Besides [`Self::register_buffer`]: the buffer's memory is the host's own, not a pool's, and
@@ -2763,7 +2761,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             map.insert(key, (dropped, host_mips));
         }
         drop(map);
-        self.resources_changed(key, None);
+        self.resources_changed(key);
     }
 
     /// Top title levels left off `key`'s host texture (0: it has them all).
@@ -3000,8 +2998,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.evicted.borrow_mut().remove(&key);
         #[cfg(target_os = "macos")]
         self.let_go.borrow_mut().remove(&key);
-        let old = self.resources.borrow_mut().insert(key, Res::Texture(texture.clone()));
-        self.resources_changed(key, old.as_ref());
+        self.resources
+            .borrow_mut()
+            .insert(key, Res::Texture(texture.clone()));
+        self.resources_changed(key);
         // A new texture at this key: the old one's twin goes ([`Self::register_depth`] follows
         // for a depth texture).
         self.depths.borrow_mut().remove(&key);
@@ -3176,8 +3176,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn forget_resource(&self, key: usize) {
         self.forget_cached_resource(key);
         self.forget_marks(key);
-        let old = self.resources.borrow_mut().remove(&key);
-        self.resources_changed(key, old.as_ref());
+        self.resources.borrow_mut().remove(&key);
+        self.resources_changed(key);
         self.depths.borrow_mut().remove(&key);
         if self.twins.borrow_mut().remove(&key).is_some() {
             self.twins_version.set(self.twins_version.get().wrapping_add(1));
@@ -3185,18 +3185,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.clearable.borrow_mut().remove(&key);
     }
 
-    fn resources_changed(&self, key: usize, _old: Option<&Res<Rc<B::Texture>>>) {
+    fn resources_changed(&self, key: usize) {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
-        #[cfg(target_os = "macos")]
-        if self.slots.changes() != PrepMode::Off {
-            let old = match _old {
-                Some(Res::Buffer(addr, len)) => Some((*addr, *len)),
-                _ => None,
-            };
-            let new = super::descriptors::registered_buffer(&self.resources.borrow(), key);
-            self.slots.note_resource(epoch, key, old, new);
-        }
         if self.pool_chunks.enabled() {
             let place = super::descriptors::registered_buffer(&self.resources.borrow(), key);
             self.root_buffers.borrow_mut().set(key, place);
@@ -3360,7 +3351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.forget_marks(key);
         let removed = self.resources.borrow_mut().remove(&key);
         if removed.is_some() {
-            self.resources_changed(key, removed.as_ref());
+            self.resources_changed(key);
         }
         let retired_own = if let Some(Res::Buffer(addr, _)) = removed {
             self.own

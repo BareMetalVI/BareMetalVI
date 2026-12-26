@@ -358,8 +358,6 @@ super::switches! {
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     KEEP_COVER: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SLOT_RUNS, a submission's slots stay read if the title maps pages that none of them shows (expires 2027-01-25)", requires SLOT_RUNS;
-    COVER_CHANGES: Enum = "off", Gpu, Experimental, Value,
-        "1 keeps the submission cover over unrelated span and resource changes; verify compares late reads (expires 2027-01-10)", requires KEEP_COVER;
     KEEP_COVER_LOCAL: Enum = "off", Gpu, Experimental, Value,
         "1 skips late commands with clean tables and counts causes of lost cover; verify compares gaps (#15, expires 2027-01-10)", requires KEEP_COVER;
     KEEP_COVER_WIDE: Enum = "off", Gpu, Experimental, Value,
@@ -442,8 +440,6 @@ super::switches! {
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
     PLACED_AGAIN: Bool = "off", Gpu, Experimental, OnlyOne,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
-    PLACED_CHEAP: Enum = "off", Gpu, Experimental, Value,
-        "1: finds a released placed texture's sharers by owner; verify: compares with the full scan (expires 2027-01-10)";
     PLACED_INDEX: Enum = "off", Gpu, Experimental, Value,
         "1: finds overlapping placed textures with an interval index; verify: compares with the full search (expires 2027-01-10)";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,

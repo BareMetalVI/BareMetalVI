@@ -508,16 +508,6 @@ metrics! {
     CoverChecked => ("cover_checked", Count),
     // `BAREMETAL_KEEP_COVER`: commands that found a span or a resource made or gone since their slots were read, and readings.
     CoverMade => ("cover_made", Count),
-    CoverKeptChanged => ("cover_kept_changed", Count),
-    CoverLostChanged => ("cover_lost_changed", Count),
-    CoverChangesOverflow => ("cover_changes_overflow", Count),
-    CoverChangesByMemory => ("cover_changes_by_memory", Count),
-    CoverChangesByResource => ("cover_changes_by_resource", Count),
-    CoverChangesBySpan => ("cover_changes_by_span", Count),
-    CoverChangesByDependency => ("cover_changes_by_dependency", Count),
-    CoverChangesMismatch => ("cover_changes_mismatch", Count),
-    CoverChangesCapture => ("cover_changes_capture", Ms),
-    CoverChangesRenew => ("cover_changes_renew", Ms),
     // KEEP_COVER_LOCAL: commands by first loss, then clean candidates and verification differences.
     LateWritten => ("late_written", Count),
     LateIncomplete => ("late_incomplete", Count),
@@ -891,8 +881,6 @@ metrics! {
     PlacedSearches => ("placed_searches", Count),
     PlacedLooked => ("placed_looked", Count),
     PlacedSizesMismatch => ("placed_sizes_mismatch", Count),
-    PlacedCheap => ("placed_cheap", Count),
-    PlacedCheapDiffers => ("placed_cheap_differs", Count),
     PlacedIndexed => ("placed_indexed", Count),
     PlacedIndexEmptyRange => ("placed_index_empty_range", Count),
     PlacedIndexMismatch => ("placed_index_mismatch", Count),
@@ -1338,7 +1326,6 @@ impl Metric {
                     | Self::RootAcross | Self::RootLong | Self::RootScattered | Self::RootUnknown | Self::RootStretch
                     | Self::OwnRange | Self::OwnRangeMade | Self::OwnRangeBack | Self::OwnRangeLeft | Self::OwnRangeOld | Self::WrittenBefore
                     | Self::PlacedSearches | Self::PlacedLooked | Self::PlacedSizesMismatch
-                    | Self::PlacedCheap | Self::PlacedCheapDiffers
                     | Self::PlacedIndexed | Self::PlacedIndexEmptyRange | Self::PlacedIndexMismatch
                     | Self::PlacedOps | Self::PlacedQueue | Self::PlacedOfflock | Self::PlacedRecord | Self::PlacedTables | Self::PlacedSearch
                     | Self::PlacedReplaced | Self::PlacedMade | Self::PlacedEntry | Self::PlacedOther
@@ -1360,13 +1347,6 @@ impl Metric {
                     | Self::Spans | Self::SpanLooks | Self::SpanDiffers | Self::SpanOther
                     | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
                     | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
-                    | Self::CoverKeptChanged
-                    | Self::CoverLostChanged
-                    | Self::CoverChangesOverflow
-                    | Self::CoverChangesByMemory | Self::CoverChangesByResource
-                    | Self::CoverChangesBySpan | Self::CoverChangesByDependency
-                    | Self::CoverChangesMismatch
-                    | Self::CoverChangesCapture | Self::CoverChangesRenew
                     | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::CacheEvictions | Self::CacheKept | Self::MirrorIndexTrims | Self::MirrorIndexWrong
@@ -2116,11 +2096,11 @@ mod tests {
     fn light_frames_name_the_counters_of_the_placed_index() {
         use Metric::*;
         let counters = Counters::new();
-        for metric in [PlacedCheap, PlacedCheapDiffers, PlacedIndexed, PlacedIndexEmptyRange, PlacedIndexMismatch] {
+        for metric in [PlacedIndexed, PlacedIndexEmptyRange, PlacedIndexMismatch] {
             counters.add(metric, 7);
         }
         let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
-        for name in ["placed_cheap", "placed_cheap_differs", "placed_indexed", "placed_index_empty_range", "placed_index_mismatch"] {
+        for name in ["placed_indexed", "placed_index_empty_range", "placed_index_mismatch"] {
             assert!(line.contains(&format!(" {name}=7")), "{name}");
         }
     }

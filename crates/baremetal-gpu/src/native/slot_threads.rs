@@ -29,7 +29,7 @@ pub(super) struct Threads {
     turn: Cell<bool>,
     /// How many words of 64 slots a thread takes at a time.
     share: usize,
-    pub(super) looks: RefCell<Vec<Look>>,
+    looks: RefCell<Vec<Look>>,
     /// Slots that the helpers read, and those that `verify` found different.
     pub(super) used: Cell<u64>,
     pub(super) differs: Cell<u64>,
@@ -604,7 +604,7 @@ mod tests {
                 }
             }
             let start = Instant::now();
-            assert!(host.read_heap(&heap, &wanted, None));
+            assert!(host.read_heap(&heap, &wanted));
             times[way].push(start.elapsed());
             others[way] += host.slots.threads.used.get();
             at = if at + 2 * READ > records.len() {

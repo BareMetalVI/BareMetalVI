@@ -71,8 +71,6 @@ impl Check {
         let covered = covered || host.keep_cover();
         if covered {
             #[cfg(target_os = "macos")]
-            if host.check_changes(root, binding, || self.sync_late(host, root, binding)) { return; }
-            #[cfg(target_os = "macos")]
             if host.slots.mode == PrepMode::Verify { host.verify_covered(root, binding); }
             #[cfg(target_os = "macos")]
             if let Some(late) = &mut self.late { late.covered(host, binding); }

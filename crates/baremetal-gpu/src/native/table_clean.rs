@@ -61,12 +61,6 @@ impl Drop for Preparation<'_> {
 }
 
 impl CleanTables {
-    /// A previous command's verification scan may already have marked this table.
-    #[cfg(target_os = "macos")]
-    pub fn reread_for_verification(&self) {
-        self.entries.borrow_mut().clear();
-    }
-
     pub fn begin(&self, enabled: bool) -> Preparation<'_> {
         self.entries.borrow_mut().clear();
         self.partial.borrow_mut().clear();
