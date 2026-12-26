@@ -83,6 +83,40 @@ fn mode() -> PrepMode {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    pub(super) fn released_sharers(&self, key: usize) -> Vec<usize> {
+        static MODE: OnceLock<PrepMode> = OnceLock::new();
+        let mode = if super::is_placed_key(key) {
+            *MODE.get_or_init(|| PrepMode::read(&switches::PLACED_CHEAP))
+        } else {
+            PrepMode::Off
+        };
+        self.find_sharers(key, mode)
+    }
+
+    fn find_sharers(&self, key: usize, mode: PrepMode) -> Vec<usize> {
+        let scan = || {
+            let mut keys: Vec<_> = self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&k, _)| k).collect();
+            keys.sort_unstable();
+            keys
+        };
+        if mode == PrepMode::Off {
+            return scan();
+        }
+        // remove_owner only removed the spatial entry. The reverse list stays
+        // until the lowest key takes over and rebind_owner moves the rest.
+        let mut keys = self.budget.alias_index.sharers_of(key).to_vec();
+        keys.sort_unstable();
+        #[cfg(target_os = "macos")]
+        count(Metric::PlacedCheap, 1);
+        if mode == PrepMode::Verify {
+            let expected = scan();
+            #[cfg(target_os = "macos")]
+            count(Metric::PlacedCheapDiffers, u64::from(keys != expected));
+            return expected;
+        }
+        keys
+    }
+
     pub(super) fn sweep_covered(&mut self) {
         #[cfg(target_os = "macos")]
         let _time = baremetal_metal::frame_time::Timer::new(Metric::CoveredSweep);
@@ -211,8 +245,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use super::PrepMode;
     use crate::native::host::mirror_tests::CoveredCopies;
     use crate::native::textures::switch;
+
+    #[test]
+    fn released_sharers_keep_the_lowest_key_first_and_verify_uses_the_scan() {
+        let mut f = CoveredCopies::new();
+        let (_, owner, _) = f.placed(0, 8, 3);
+        for key in [9, 3, 7] {
+            let (_, _, info) = f.placed(0, 8, 3);
+            f.title.copies_of.insert(key, (owner, info));
+            f.title.budget.alias_index.insert_sharer(key, owner, 4096, 64, Some((4096, 64)));
+        }
+        f.title.budget.alias_index.remove_owner(owner);
+        assert_eq!(f.title.find_sharers(owner, PrepMode::On), [3, 7, 9]);
+        assert!(f.title.find_sharers(owner + 1, PrepMode::On).is_empty());
+        f.title.budget.alias_index.remove_sharer(3, owner);
+        assert_eq!(f.title.find_sharers(owner, PrepMode::On), [7, 9]);
+        assert_eq!(f.title.find_sharers(owner, PrepMode::Verify), [3, 7, 9]);
+    }
 
     #[test]
     fn crossing_a_bucket_counts_once_and_reuse_forgets_the_old_extent() {

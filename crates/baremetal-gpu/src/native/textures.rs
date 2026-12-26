@@ -3566,8 +3566,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             // The copy stays with those that shared it: the first takes it over (their entries
             // show it, so it is neither made nor uploaded again), the others share its.
-            let mut sharing: Vec<usize> = self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&k, _)| k).collect();
-            sharing.sort_unstable();
+            let sharing = self.released_sharers(key);
             if let Some((&first, rest)) = sharing.split_first() {
                 let (_, info) = self.copies_of.remove(&first).expect("listed");
                 self.budget.forget_layout(first);

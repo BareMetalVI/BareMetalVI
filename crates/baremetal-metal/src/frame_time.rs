@@ -870,6 +870,8 @@ metrics! {
     PlacedSearches => ("placed_searches", Count),
     PlacedLooked => ("placed_looked", Count),
     PlacedSizesMismatch => ("placed_sizes_mismatch", Count),
+    PlacedCheap => ("placed_cheap", Count),
+    PlacedCheapDiffers => ("placed_cheap_differs", Count),
     PlacedIndexed => ("placed_indexed", Count),
     PlacedIndexEmptyRange => ("placed_index_empty_range", Count),
     PlacedIndexMismatch => ("placed_index_mismatch", Count),
@@ -1313,6 +1315,7 @@ impl Metric {
                     | Self::RootAcross | Self::RootLong | Self::RootScattered | Self::RootUnknown | Self::RootStretch
                     | Self::OwnRange | Self::OwnRangeMade | Self::OwnRangeBack | Self::OwnRangeLeft | Self::OwnRangeOld | Self::WrittenBefore
                     | Self::PlacedSearches | Self::PlacedLooked | Self::PlacedSizesMismatch
+                    | Self::PlacedCheap | Self::PlacedCheapDiffers
                     | Self::PlacedIndexed | Self::PlacedIndexEmptyRange | Self::PlacedIndexMismatch
                     | Self::PlacedOps | Self::PlacedQueue | Self::PlacedOfflock | Self::PlacedRecord | Self::PlacedTables | Self::PlacedSearch
                     | Self::PlacedReplaced | Self::PlacedMade | Self::PlacedEntry | Self::PlacedOther
@@ -2068,11 +2071,11 @@ mod tests {
     fn light_frames_name_the_counters_of_the_placed_index() {
         use Metric::*;
         let counters = Counters::new();
-        for metric in [PlacedIndexed, PlacedIndexEmptyRange, PlacedIndexMismatch] {
+        for metric in [PlacedCheap, PlacedCheapDiffers, PlacedIndexed, PlacedIndexEmptyRange, PlacedIndexMismatch] {
             counters.add(metric, 7);
         }
         let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
-        for name in ["placed_indexed", "placed_index_empty_range", "placed_index_mismatch"] {
+        for name in ["placed_cheap", "placed_cheap_differs", "placed_indexed", "placed_index_empty_range", "placed_index_mismatch"] {
             assert!(line.contains(&format!(" {name}=7")), "{name}");
         }
     }
