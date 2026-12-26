@@ -186,7 +186,7 @@ if [[ -n "$hardware_rays" ]]; then
     # Textures. The first three belong together: they keep only the levels that are shown, under a limit.
     BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$texture_budget
     BAREMETAL_UNSEEN_WAITS=1
-    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2
+    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 BAREMETAL_TEXTURE_HASH_REUSE=1
     # A table entry keeps what the GPU still reads through it: else things are black or missing for one picture.
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_LOADED_BATCH=1
     # Thin cables as whole lines: at 720 lines they fall apart into dashes.
