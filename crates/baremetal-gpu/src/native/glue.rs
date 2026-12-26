@@ -1662,11 +1662,8 @@ thread_local! {
     static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(Default::default()));
 }
 
-struct Queued(Job);
-// SAFETY: the `Rc`s and Objective-C objects inside a queued recording are moved by value, never
-// cloned or dropped off `TITLE`: the thread that runs the job builds its segments under `TITLE`
-// and retires the recording (`retire_list`) like a `Reset` list.
-unsafe impl Send for Queued {}
+mod queued;
+use queued::Queued;
 
 thread_local! {
     /// Set on the submit thread, which is not a title thread: it must not run `XMemFree`.
@@ -1857,14 +1854,14 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             // shortcut: 1024 jobs, a stop for a load that never presents; raise it if a frame has more.
             let wide = lookahead_frame() || super::ab::scheduled() || submit_lead() != 0;
             let capacity = if wide { 1024 } else { SUBMIT_QUEUE };
-            Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
+            Fifo::spawn("baremetal submit", capacity, |job: Queued| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 baremetal_platform::thread::promote_submit_thread();
                 let _busy = Timer::new(Metric::SubmitBusy);
-                let kind = job.kind();
+                let kind = job.0.kind();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
                 // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).is_err() {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
@@ -1882,11 +1879,11 @@ fn enqueue(w: &Fifo<Queued>, job: Job) {
     if submit_lead() != 0 {
         take_place(&PENDING_WORK, &job, || if lead_on() { submit_lead() } else { usize::MAX });
     }
-    let pushed = w.push(Queued(job));
+    let pushed = w.push(Queued::new(job));
     drop((presenter, timer));
     // The thread is gone: run it here.
-    if let Err(Queued(job)) = pushed {
-        run_job(job);
+    if let Err(job) = pushed {
+        run_job(job.0);
     }
 }
 
@@ -1901,7 +1898,7 @@ fn send(job: Job) {
 /// Returns once every job queued so far has run.
 fn flush(w: &Fifo<Queued>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    if w.push(Queued(Job::Flush(tx))).is_ok() {
+    if w.push(Queued::new(Job::Flush(tx))).is_ok() {
         let _ = rx.recv();
     }
 }

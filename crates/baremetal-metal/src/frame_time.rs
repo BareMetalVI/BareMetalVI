@@ -4,6 +4,7 @@
 
 mod intervals;
 mod laps;
+pub mod pipeline;
 pub mod sync_prepare;
 
 use self::intervals::{Totals, Tracker, Window};
@@ -48,6 +49,7 @@ fn level() -> Level {
     *LEVEL.get_or_init(|| {
         let trace = &baremetal_core::switches::TRACE_FRAME_TIME;
         let on = trace.on()
+            || pipeline::enabled()
             || vertex_wait()
             || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
         if !on {
@@ -326,6 +328,14 @@ metrics! {
     // Due refreshes a sync or submit hold left to the next lock drop (`BAREMETAL_LIST_TARGETS_LOCAL`).
     RefreshesLeft => ("refreshes_left", Count),
     Submits => ("submits", Count),
+    PipeNow => ("pipe_now", Ms),
+    PipeCutSync => ("pipe_cut_sync", Ms),
+    PipeCutSlots => ("pipe_cut_slots", Ms),
+    PipeCutExecute => ("pipe_cut_execute", Ms),
+    PipeBack => ("pipe_back", Ms),
+    PipeBackHeld => ("pipe_back_held", Ms),
+    PipeReady => ("pipe_ready", Count),
+    PipeSubmits => ("pipe_submits", Count),
     SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
@@ -1255,6 +1265,8 @@ impl Metric {
                     | Self::SyncSplitPieces | Self::SyncSplitDiffs
                     | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::SubmitLeadResets | Self::Submits | Self::SubmitReexec | Self::OrderWait
+                    | Self::PipeNow | Self::PipeCutSync | Self::PipeCutSlots | Self::PipeCutExecute
+                    | Self::PipeBack | Self::PipeBackHeld | Self::PipeReady | Self::PipeSubmits
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
                     | Self::SyncNamed | Self::SyncNamedListScan | Self::SyncNamedScanHeld | Self::SyncNamedEnsure
                     | Self::BakeHeldScanned | Self::BakeHeldSkipped | Self::BakeHeldKept
@@ -1492,6 +1504,12 @@ pub fn vertex_wait() -> bool {
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
+            if matches!(metric, Metric::PipeNow | Metric::PipeCutSync | Metric::PipeCutSlots
+                | Metric::PipeCutExecute | Metric::PipeBack | Metric::PipeBackHeld | Metric::PipeReady | Metric::PipeSubmits)
+                && !pipeline::enabled()
+            {
+                continue;
+            }
             if name.starts_with("vertex_wait_") && !vertex_wait() {
                 continue;
             }
@@ -1704,6 +1722,9 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(started) = self.started {
             let took = started.elapsed();
+            if matches!(self.metric, Metric::SyncJobs | Metric::Resident) && pipeline::enabled() {
+                pipeline::stage(self.metric, started, took);
+            }
             if self.metric.step() && level() == Level::Light {
                 return self.add_step(took);
             }
@@ -1731,6 +1752,9 @@ pub struct LockTiming {
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
+    if kind == Metric::HoldSubmit && SUBMITS.get() && pipeline::enabled() {
+        pipeline::submitting();
+    }
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
     if SUBMITS.get() {
         TOTAL.add(Metric::SubmitLockWait, nanos(held.duration_since(waiting)));
@@ -1760,6 +1784,9 @@ pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     TOTAL.add(Metric::LockHeld, ns);
     if SUBMITS.get() {
         TOTAL.add(Metric::SubmitHeld, ns);
+        if pipeline::enabled() {
+            pipeline::released(kind, timing.held, held);
+        }
         if streaming() {
             stream_hold(&TOTAL, kind, ns, drained);
         }
