@@ -497,6 +497,10 @@ metrics! {
     CoverKeptChanged => ("cover_kept_changed", Count),
     CoverLostChanged => ("cover_lost_changed", Count),
     CoverChangesOverflow => ("cover_changes_overflow", Count),
+    CoverChangesByMemory => ("cover_changes_by_memory", Count),
+    CoverChangesByResource => ("cover_changes_by_resource", Count),
+    CoverChangesBySpan => ("cover_changes_by_span", Count),
+    CoverChangesByDependency => ("cover_changes_by_dependency", Count),
     CoverChangesMismatch => ("cover_changes_mismatch", Count),
     CoverChangesCapture => ("cover_changes_capture", Ms),
     CoverChangesRenew => ("cover_changes_renew", Ms),
@@ -1339,6 +1343,8 @@ impl Metric {
                     | Self::CoverKeptChanged
                     | Self::CoverLostChanged
                     | Self::CoverChangesOverflow
+                    | Self::CoverChangesByMemory | Self::CoverChangesByResource
+                    | Self::CoverChangesBySpan | Self::CoverChangesByDependency
                     | Self::CoverChangesMismatch
                     | Self::CoverChangesCapture | Self::CoverChangesRenew
                     | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers

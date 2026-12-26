@@ -133,30 +133,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
         reach: &Reach,
         was: Dependencies,
         now: Dependencies,
-    ) -> bool {
+    ) -> Result<(), Metric> {
+        let dependency = Metric::CoverChangesByDependency;
+        let resource_change = Metric::CoverChangesByResource;
         let history = self.slots.history.borrow();
         let (Some(spans), Some(resources)) = (
             since(&history.spans, was.spans, now.spans),
             since(&history.resources, was.resources, now.resources),
         ) else {
             frame_time::count(Metric::CoverChangesOverflow, 1);
-            return false;
+            return Err(dependency);
         };
         if self.slots.aliases.get() != self.cover_aliases() {
-            return false;
+            return Err(dependency);
         }
         let mut keys = baremetal_core::fast_hash::HashSet::default();
         let mut ranges = Vec::new();
         ranges.extend(spans.copied());
+        let span_count = ranges.len();
         for &(key, old, new) in resources {
             keys.insert(key);
             ranges.extend(old);
             ranges.extend(new);
         }
-        for (start, len) in &mut ranges {
-            let Some(end) = start.checked_add(*len) else { return false };
+        for (i, (start, len)) in ranges.iter_mut().enumerate() {
+            let cause = if i < span_count { Metric::CoverChangesBySpan } else { resource_change };
+            let end = start.checked_add(*len).ok_or(cause)?;
             if *len == 0 || reach.shows(*start as usize, end as usize) {
-                return false;
+                return Err(cause);
             }
             *len = end;
         }
@@ -166,64 +170,91 @@ impl<B: DescriptorBackend> NativeHost<B> {
             previous.1 = previous.1.max(next.1);
             true
         });
-        let clear = |addr: u64, len: u64| {
-            addr.checked_add(len).is_some_and(|end| {
-                let first = ranges.partition_point(|&(_, to)| to <= addr);
-                ranges.get(first).is_none_or(|&(from, _)| from >= end)
-            })
+        let check_range = |addr: u64, len: u64| {
+            let end = addr.checked_add(len).ok_or(dependency)?;
+            let first = ranges.partition_point(|&(_, to)| to <= addr);
+            if ranges.get(first).is_none_or(|&(from, _)| from >= end) {
+                return Ok(());
+            }
+            // The merged ranges lost their source. Recover it only on refusal.
+            let span = history.spans.iter().rev().take(span_count)
+                .any(|&(_, (from, size))| from < end && addr < from + size);
+            Err(if span { Metric::CoverChangesBySpan } else { resource_change })
         };
         let heaps = self.heaps.borrow();
-        let kept = self.slots.kept.borrow();
+        let mut kept = self.slots.kept.borrow_mut();
         for (of, wanted) in wanted.filter(|w| !w.1.list.is_empty()) {
-            let Some(heap) = heaps.iter().find(|h| Rc::as_ptr(h).cast() == of) else { return false };
+            let heap = heaps.iter().find(|h| Rc::as_ptr(h).cast() == of).ok_or(dependency)?;
             if heap.kind == HeapKind::Sampler { continue; }
-            let Some((_, slots, _)) = kept.iter().find(|k| k.0 == of) else { return false };
+            if self.slots.deferred.get() == Some(of) {
+                let _capture = frame_time::Timer::new(Metric::CoverChangesCapture);
+                let mut bytes = Vec::new();
+                for (look, &(word, bits)) in self.slots.threads.looks.borrow().iter().zip(&wanted.list) {
+                    look.capture(word as usize, bits, &mut bytes);
+                }
+                kept.push((of, bytes, Vec::new()));
+                self.slots.deferred.set(None);
+            }
+            let (_, slots, _) = kept.iter().find(|k| k.0 == of).ok_or(dependency)?;
             if !self.reads_heap(heap) || matches!(heap.records.get(), crate::native::list::Records::Released)
                 || slots.len() != wanted.list.iter().map(|w| w.1.count_ones() as usize).sum::<usize>()
             {
-                return false;
+                return Err(dependency);
             }
             let pending = heap.pending_mirror.borrow();
+            let stamps = heap.mirrored.borrow();
             let handed = heap.handed.borrow();
             let images = heap.images.borrow_mut();
             let light = heap.light.borrow();
             let own = heap.own_buffers.borrow();
             for &(index, slot) in slots {
-                let Some(slot) = slot else { return false };
-                if pending.contains_key(&index) || handed.unfinished(index)
-                    || images.of.get(&index).is_some_and(|key| keys.contains(key))
+                let slot = slot.ok_or(dependency)?;
+                let tagged = slot[..4] == VIEW_TAG.to_le_bytes();
+                if handed.unfinished(index) || self.read_guest_slot(heap, index, true).is_none_or(|current| {
+                    current[..16] != slot[..16] || tagged && slot[12..16] != [0; 4] && current != slot
+                }) {
+                    return Err(dependency);
+                }
+                if images.of.get(&index).is_some_and(|key| keys.contains(key))
                     || light.shown(index).and_then(|v| v.1).is_some_and(|key| keys.contains(&key))
                     || own.of.get(&index).is_some_and(|key| keys.contains(key))
-                    || self.read_guest_slot(heap, index, true).is_none_or(|current| {
-                        current[..16] != slot[..16] || slot[12..16] != [0; 4] && current != slot
-                    })
                 {
-                    return false;
+                    return Err(resource_change);
                 }
                 let record = slot[..12].try_into().expect("12 bytes");
+                // As in the late scan, a pending non-view without a stamp has no
+                // resource or mapping dependency. Its tail was never loaded.
+                if let Some((prev, _, _)) = pending.get(&index) {
+                    if !tagged && *prev == record && !stamps.contains_key(&index)
+                        && heap.guest.borrow().word(index / 64) & (1 << (index % 64)) == 0 {
+                        continue;
+                    }
+                    return Err(dependency);
+                }
                 if record == [0; 12] || is_freelist_slot(&record, heap.count) { continue; }
                 let direct = guest_descriptors::direct_record(&record);
-                if (direct || slot[12..16] != [0; 4]) && !valid_slot(&slot) { return false; }
+                if (direct || slot[12..16] != [0; 4]) && !valid_slot(&slot) { return Err(dependency); }
                 if direct {
                     let (addr, len, _) = vsharp_range(words(slot[16..].try_into().expect("16 bytes")));
-                    if !clear(addr, len) { return false; }
+                    check_range(addr, len)?;
                     continue;
                 }
-                let Some(view) = crate::descriptor::view_record(record) else { return false };
+                let view = crate::descriptor::view_record(record).ok_or(dependency)?;
                 use crate::descriptor::View;
                 match &view {
-                    View::Shader(key, _) if keys.contains(key) => return false,
-                    View::Unordered(key, counter, _) if keys.contains(key) || keys.contains(counter) => return false,
+                    View::Shader(key, _) if keys.contains(key) => return Err(resource_change),
+                    View::Unordered(key, counter, _) if keys.contains(key) || keys.contains(counter) => return Err(resource_change),
                     _ => {}
                 }
                 match decode(&view, &self.resources.borrow()) {
                     Some(Decoded::Image { resource, .. }) if !keys.contains(&resource) => {}
-                    Some(Decoded::Buffer { addr, size }) if clear(addr, u64::from(size)) => {}
-                    _ => return false,
+                    Some(Decoded::Buffer { addr, size }) => check_range(addr, u64::from(size))?,
+                    Some(Decoded::Image { .. }) => return Err(resource_change),
+                    _ => return Err(dependency),
                 }
             }
         }
-        true
+        Ok(())
     }
 
     fn lost_cover(&self, cause: Metric) {
@@ -322,11 +353,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let changed = self.memory.changed_since(was.memory).filter(|_| known);
         let clear = changed.as_ref()
             .is_some_and(|changed| !changed.iter().any(|&(from, to)| reach.shows(from, to)));
-        let kept = clear && (!made || (self.changes_clear(wanted, &reach, was, now)
-            && self.batch_dependencies() == now))
+        let refusal = if !clear {
+            Some(Metric::CoverChangesByMemory)
+        } else if made {
+            self.changes_clear(wanted, &reach, was, now).err()
+                .or_else(|| (self.batch_dependencies() != now).then_some(Metric::CoverChangesByDependency))
+        } else {
+            None
+        };
+        let kept = refusal.is_none()
             && (self.slots.wide != PrepMode::Verify || self.shows_present(&reach, now));
         if made {
             frame_time::count(if kept { Metric::CoverKeptChanged } else { Metric::CoverLostChanged }, 1);
+            if !kept {
+                frame_time::count(refusal.unwrap_or(Metric::CoverChangesByDependency), 1);
+            }
             if kept && self.slots.changes() == PrepMode::Verify {
                 self.slots.checking_changes.set(true);
             }
@@ -365,7 +406,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         kept
     }
 
-    // Keep the baseline's marks and writes. Compare actual texture words too:
+    // Keep the baseline's writes. Compare actual texture words too:
     // will_show alone reduces all non-null images to the same value.
     pub(in crate::native) fn check_changes(
         &self,
@@ -395,17 +436,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 before.push((heap, index, shown(heap, index), by_gpu(heap, index), heap.is_pure(index), untyped));
             }
         }
+        self.clean_tables.reread_for_verification();
         late();
         let kept = self.slots.kept.borrow();
         let mut different = 0;
         for (heap, index, mut was, gpu_had, plain, untyped) in before {
-            // As in `verify_kept`: what the title wrote since, and a slot of no view, are not the same to both scans.
+            // Compare unchanged non-views too. Only checked views had their payload read.
             let read = kept.iter().find(|k| k.0 == Rc::as_ptr(heap).cast()).and_then(|k| noted(&k.1, index));
-            let Some(read) = read.filter(|read| read[..4] == VIEW_TAG.to_le_bytes()) else { continue };
-            if self.read_guest_slot(heap, index, true) != Some(*read) { continue; }
+            let Some(read) = read else { continue };
+            let tagged = read[..4] == VIEW_TAG.to_le_bytes();
+            if self.read_guest_slot(heap, index, true).is_none_or(|current| {
+                current[..16] != read[..16] || tagged && read[12..16] != [0; 4] && current != *read
+            }) { continue; }
             let mut now = shown(heap, index);
             let gpu_has = by_gpu(heap, index);
-            if gpu_had || gpu_has {
+            if tagged && (gpu_had || gpu_has) {
                 // The GPU writes the entry and its rows after this. `will_show` says what comes of the entry; the rows
                 // that we wrote must be those it makes of the slot.
                 (was.0, now.0) = (None, None);
@@ -832,6 +877,69 @@ mod tests {
         note(&mut log, last + 2, 42);
         assert!(since(&log, last, last + 2).is_none());
         assert_eq!(since(&log, last + 1, last + 2).unwrap().next(), Some(&42));
+    }
+
+    #[test]
+    fn pending_non_views_ignore_epochs_only_for_the_same_record() {
+        for mode in [On, Verify] {
+            for same in [true, false] {
+                let mut w = world(On, true);
+                w.host.slots.changes = mode;
+                // A non-view with nonzero check and tail words. The scan reads only its head.
+                w.records[0] = [0, 0, 0, 1, 2, 3, 4, 5];
+                prepare(&w, &[(0, 1, None); 2], |_| {
+                    let record = if same { [0; 12] } else { [1; 12] };
+                    w.heap.pending_mirror.borrow_mut().insert(0, (record, 0, 0));
+                    w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+                });
+                assert_eq!(keeps(&w), Some(same));
+            }
+        }
+    }
+
+    #[test]
+    fn verify_rereads_a_previously_clean_non_view() {
+        let mut w = world(On, true);
+        w.host.slots.changes = Verify;
+        let list = w.list(&[(0, 1, None)]);
+        let _tables = w.host.clean_tables.begin(true);
+        w.host.take_slots(&[&list]);
+        w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+        assert!(w.host.keep_cover());
+        let table = (w.heap.start, Rc::as_ptr(&w.heap).cast(), 0, 1);
+        let deps = w.host.batch_dependencies();
+        w.host.clean_tables.mark(table, deps);
+        let (entries, _) = w.host.direct_pool_slots(&w.heap).unwrap();
+        for (root, binding) in w.host.table_commands(&[&list]) {
+            assert!(w.host.check_changes(root, binding, || {
+                assert!(!w.host.clean_tables.contains(table, deps));
+                // SAFETY: only this test writes the simulated late result.
+                unsafe { entries.write([0, 22, 0]) };
+            }));
+        }
+        assert!(w.host.clean_tables.covered.get().is_none());
+    }
+
+    #[test]
+    fn deferred_capture_uses_the_threaded_read_even_after_a_store() {
+        for store in [false, true] {
+            let mut w = world(On, true);
+            w.host.slots.changes = Verify;
+            w.host.slots.threads = slot_threads::Threads::new(2, false, 1);
+            write_guest_slot(&mut w.records[0], u32::MAX, 1, cbv_vsharp(0x7000_0400, 256));
+            let slot = std::ptr::from_mut(&mut w.records[0]);
+            prepare(&w, &[(0, 192, None); 2], |_| {
+                assert!(w.host.slots.deferred.get().is_some());
+                assert!(w.host.slots.kept.borrow().is_empty());
+                if store {
+                    // SAFETY: this test owns the slot and the helpers have finished.
+                    write_guest_slot(unsafe { &mut *slot }, u32::MAX, 1, cbv_vsharp(ELSEWHERE, 256));
+                }
+                w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+            });
+            assert_eq!(keeps(&w), Some(!store));
+            assert!(w.host.slots.deferred.get().is_none());
+        }
     }
 
     #[test]
