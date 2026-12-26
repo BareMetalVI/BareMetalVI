@@ -491,15 +491,15 @@ impl Samples {
     /// As [`Self::compute`] for our own dispatches that decode what structure builds read.
     pub(crate) fn decodes(&mut self, jobs: usize) -> Option<Retained<MTLComputePassDescriptor>> {
         let key = |_: &Programs| key("structures", "decodes", jobs, &[]);
-        let a = self.next(key, Class::Structures, Facts::jobs(jobs), Vec::new())?;
+        let a = self.next(key, Class::Decodes, Facts::jobs(jobs), Vec::new())?;
         Some(self.compute_at(a, MTLDispatchType::Concurrent))
     }
 
     /// A pass descriptor that samples the next pass, of `builds` ray-tracing structures, `refits` of
-    /// them refits.
-    pub(crate) fn structures(&mut self, builds: usize, refits: usize) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
+    /// them refits, all top levels or all bottom ones.
+    pub(crate) fn structures(&mut self, builds: usize, refits: usize, top: bool) -> Option<Retained<MTLAccelerationStructurePassDescriptor>> {
         let key = |_: &Programs| key("structures", if refits > 0 { "refits" } else { "builds" }, builds, &[]);
-        let a = self.next(key, Class::Structures, Facts { refits: Some(refits), ..Facts::jobs(builds) }, Vec::new())?;
+        let a = self.next(key, if top { Class::Tops } else { Class::Bottoms }, Facts { refits: Some(refits), ..Facts::jobs(builds) }, Vec::new())?;
         let (buf, a) = self.at(a);
         let d = MTLAccelerationStructurePassDescriptor::accelerationStructurePassDescriptor();
         // SAFETY: as for `compute`.
