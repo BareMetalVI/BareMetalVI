@@ -23,7 +23,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if same_record(&now, &record) { wanted.add(index..index + 1, TypedPromote::None); }
         }
         wanted.sort();
-        self.read_heap(heap, &wanted);
+        self.read_heap(heap, &wanted, false);
         wanted.clear();
         self.slots.copied.replace(wanted);
         frame_time::count(Metric::SlotCopies, written.len() as u64);
