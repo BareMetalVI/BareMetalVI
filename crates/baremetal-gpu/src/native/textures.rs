@@ -153,7 +153,10 @@ pub(super) mod switch {
     /// `BAREMETAL_UNSEEN_WAITS=1`: a placed view no entry shows leaves its address to the texture there
     /// until one does (`shown.rs`).
     pub const UNSEEN_WAITS: u32 = 65536;
-    const NAMES: [(&str, u32); 16] = [
+    /// `BAREMETAL_BLANK_FILMS_FIRST=1`: each round of blank probes begins with the newest blank movie
+    /// planes (`Title::probe_jobs_for_frame`).
+    pub const BLANK_FILMS_FIRST: u32 = 131072;
+    const NAMES: [(&str, u32); 17] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
@@ -170,6 +173,7 @@ pub(super) mod switch {
         ("BAREMETAL_SHOWN_LEVELS", SHOWN_LEVELS),
         ("BAREMETAL_LOADED_ENTRIES", LOADED_ENTRIES),
         ("BAREMETAL_UNSEEN_WAITS", UNSEEN_WAITS),
+        ("BAREMETAL_BLANK_FILMS_FIRST", BLANK_FILMS_FIRST),
     ];
 
     #[cfg(test)]
@@ -1923,6 +1927,10 @@ const GLYPH_PROBE_BUDGET: usize = 16 << 20;
 const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_micros(400);
 /// Hot textures a submission probes at least, however long the probes take.
 const MIN_SYNC_HOT: usize = 32;
+/// Blank movie planes a round of blank probes begins with (`BAREMETAL_BLANK_FILMS_FIRST`): below
+/// `MIN_SYNC_HOT`, so all are read however short the time, and the others go on behind them. A movie
+/// has nine.
+const FILMS_FIRST: usize = 16;
 /// Pages of a large hot texture's memory a probe reads, spread over it.
 const PROBE_PAGES: usize = 8;
 /// Bytes sampled per page when probing a large hot texture.
@@ -4548,7 +4556,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
             t.hot_until != 0
         });
-        self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
+        let films_first = switch::on(switch::BLANK_FILMS_FIRST);
+        let mut films = Vec::new();
+        self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| {
+            let keep = t.blank && !t.kept_from_memory();
+            if keep && films_first && awaits_first_write(&t.info) { films.push(*key); }
+            keep
+        }));
+        // The newest: a movie's planes are made as it begins, among thousands that a world streams in.
+        films.drain(..films.len().saturating_sub(FILMS_FIRST));
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::FilmsFirst, films.len() as u64);
         retain_glyph_keys(&mut self.textures, &mut self.glyph_keys, &mut self.glyph_cursor, serial);
         let mut glyphs = Vec::new();
         let mut glyph_visited = [0usize; MAX_GLYPH_PROBES];
@@ -4581,11 +4598,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let budget = self.round_probe_budget(frame, PROBE_BUDGET);
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
-        let snapshot = |keys: &[usize], cursor: usize| {
-            keys.iter()
+        let snapshot = |first: &[usize], keys: &[usize], cursor: usize| {
+            let round = keys.iter()
                 .cycle()
                 .skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
                 .take(keys.len())
+                .filter(|key| !first.contains(key));
+            first.iter()
+                .chain(round)
                 .filter(|key| !glyph_visited[..glyph_count].contains(key))
                 .take(cap)
                 .filter_map(|key| {
@@ -4601,8 +4621,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let jobs = ProbeJobs {
             memory: self.host.memory(), serial, frame, budget, glyphs,
             rounds: [
-                snapshot(&self.hot_keys, self.hot_cursor),
-                snapshot(&self.blank_keys, self.blank_cursor),
+                snapshot(&[], &self.hot_keys, self.hot_cursor),
+                snapshot(&films, &self.blank_keys, self.blank_cursor),
             ],
         };
         (initial, jobs)

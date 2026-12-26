@@ -235,6 +235,8 @@ super::switches! {
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
+    BLANK_FILMS_FIRST: Bool = "off", Gpu, Experimental, Number,
+        "Blank-texture probes begin with the newest blank movie planes: no movie starts plain green (exp. 2027-01-27)";
     BLANK_SHARE: Enum = "off", Gpu, Experimental, Value,
         "1: textures whose title memory is still all zero share one; verify: reads those that would (expires 2027-01-26)";
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,

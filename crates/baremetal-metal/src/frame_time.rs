@@ -322,6 +322,8 @@ metrics! {
     FormsLate => ("forms_late", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
+    // `BAREMETAL_BLANK_FILMS_FIRST`: blank movie planes probed ahead of the other blank textures.
+    FilmsFirst => ("films_first", Count),
     SyncPrepare => ("sync_prepare", Ms),
     SyncHashReusedBytes => ("sync_hash_reused_bytes", Count),
     SyncHashDiffs => ("sync_hash_diffs", Count),
@@ -1191,7 +1193,7 @@ impl Metric {
                     | Self::SyncNamedOfflockScan | Self::SyncNamedOfflockWait | Self::SyncNamedOfflockRecheck
                     | Self::SyncNamedOfflockHits | Self::SyncNamedOfflockStale
                     | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
-                    | Self::PipeShared | Self::FormsLate | Self::FirstDrive
+                    | Self::PipeShared | Self::FormsLate | Self::FirstDrive | Self::FilmsFirst
                     | Self::CompileAgainAsked | Self::CompileAgainMade | Self::CompileRefusedOpen
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch

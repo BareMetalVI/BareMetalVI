@@ -479,3 +479,42 @@ fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds
     assert_eq!(next_frame.rounds[0][0].key, t.hot_keys[t.hot_cursor]);
     assert_eq!(next_frame.rounds[1][0].key, t.blank_keys[t.blank_cursor]);
 }
+
+/// `BAREMETAL_BLANK_FILMS_FIRST=1`: a movie's planes made blank among thousands of blank textures are
+/// seen written in the very next round, however short its time; the others keep their turns.
+#[test]
+fn blank_movie_planes_are_probed_ahead_of_the_other_blank_textures() {
+    let memory = [0x42u8; 256];
+    let count = 5000;
+    let mut t = fixture(&memory, count);
+    t.hot_keys.clear();
+    t.blank_keys = (0..count).collect();
+    let plane = count - 1;
+    for key in 0..count {
+        let tr = t.textures.get_mut(&key).unwrap();
+        (tr.blank, tr.hot_until) = (true, 0);
+        if key == plane {
+            tr.info.layout = Layout::new(&Desc { element_bytes: 1, ..tr.info.layout.desc }).unwrap();
+        }
+    }
+    let round = |t: &mut Title<Recording>, frame| {
+        let (_, mut jobs) = t.probe_jobs_for_frame(frame);
+        jobs.budget = std::time::Duration::ZERO;
+        let keys: Vec<usize> = jobs.rounds[1].iter().take(MIN_SYNC_HOT).map(|j| j.key).collect();
+        t.apply_probes(read_probes(jobs));
+        keys
+    };
+    let off = switch::force_off(switch::BLANK_FILMS_FIRST);
+    assert_eq!(round(&mut t, 11), (0..MIN_SYNC_HOT).collect::<Vec<_>>());
+    assert!(t.textures[&plane].blank, "its turn is 150 frames away");
+    drop(off);
+
+    let _on = switch::force(switch::BLANK_FILMS_FIRST);
+    let next = t.blank_keys[t.blank_cursor];
+    let keys = round(&mut t, 12);
+    assert_eq!(keys[..2], [plane, next], "the plane, then the others where they were");
+    assert!(!t.textures[&plane].blank);
+    let next = t.blank_keys[t.blank_cursor];
+    assert_eq!(next, keys[MIN_SYNC_HOT - 1] + 1);
+    assert_eq!(round(&mut t, 13)[0], next);
+}
