@@ -188,7 +188,7 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_UNSEEN_WAITS=1
     BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2
     # A table entry keeps what the GPU still reads through it: else things are black or missing for one picture.
-    BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
+    BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_LOADED_BATCH=1
     # Thin cables as whole lines: at 720 lines they fall apart into dashes.
     BAREMETAL_WHOLE_WIRES=1
     # Shaders. SHADER_OPT_B needs COMPUTE_BARRIER_AFTER=1.
