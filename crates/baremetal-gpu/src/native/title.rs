@@ -790,6 +790,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Keys of UI glyph/alpha atlases (`Tracked::is_glyph_cache` or `is_blank_glyph_cache`),
     /// probed whole at most once per frame (#229).
     pub(super) glyph_keys: Vec<usize>,
+    /// Keys of what may be a movie's planes (`BAREMETAL_FILMS_EACH_SUBMISSION`), the next to look at first.
+    #[cfg(target_os = "macos")]
+    pub(super) film_keys: Vec<usize>,
     pub(super) glyph_cursor: usize,
     pub(super) glyph_probe_frame: u64,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
@@ -1037,6 +1040,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             blank_keys: Vec::new(),
             blank_cursor: 0,
             glyph_keys: Vec::new(),
+            #[cfg(target_os = "macos")]
+            film_keys: Vec::new(),
             glyph_cursor: 0,
             glyph_probe_frame: u64::MAX,
             probe_buf: Vec::new(),
