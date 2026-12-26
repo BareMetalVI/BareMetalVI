@@ -252,9 +252,7 @@ It copies the newest log, takes your user and computer name out, packs the copy 
 
 A Mac app that starts the title with the choices you make: Speed, Balanced or Quality, or your own mix of ray tracing, sharpness, frame generation, console profile and screen sync. It says what each one costs, and which preset fits your Mac. Choose **Main** or **Beta** above Play: the launcher fetches and builds the version you choose, and **Get the newest** updates it.
 
-**The download is still the older launcher 0.1.1**, without what is described here. For 0.2.0 build it yourself, as shown below.
-
-**Download (0.1.1):** get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
+**Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not signed with a developer account, so macOS stops it the first time: try to open it, then choose **Open Anyway** in **System Settings → Privacy & Security** (on macOS 14 a right-click and **Open** also works). Apple Silicon and macOS 14 or newer.
 
 **Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
 
