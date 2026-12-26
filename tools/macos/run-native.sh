@@ -191,6 +191,8 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_LOADED_BATCH=1
     # A texture made while the views are taken comes before its view: else it was never made (the small letters of the menus).
     BAREMETAL_CREATIONS_FIRST=1
+    # A film's picture is read again before each submission: else it stood still or was plain green.
+    BAREMETAL_FILMS_EACH_SUBMISSION=1
     # Thin cables as whole lines: at 720 lines they fall apart into dashes.
     BAREMETAL_WHOLE_WIRES=1
     # Shaders. SHADER_OPT_B needs COMPUTE_BARRIER_AFTER=1.
