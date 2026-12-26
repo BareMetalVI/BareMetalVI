@@ -584,6 +584,8 @@ super::switches! {
         "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_GPU_LAYOUT: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Request GPU layout on existing blits for large, infrequently CPU-uploaded colour textures (#14, expires 2027-01-10)";
     TEXTURE_HASH_REUSE: Enum = "off", Gpu, Experimental, Value,
         "1 reuses hashes for blank textures and whole-span parts. verify checks against fresh hashes (#14, expires 2027-01-10)";
     TEXTURE_HELPERS: Bool = "on", Gpu, KillSwitch, Number,
@@ -714,6 +716,8 @@ super::switches! {
         "Logs per present the textures drawn, cleared and presented, dropped work, and first draws' root data";
     TRACE_TEXTURE_LIFE: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of <w>x<h>[x<DXGI format>]: logs what fills the title's textures of these sizes, and when";
+    TRACE_TEXTURE_PLAIN: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Per picture, count CPU-filled textures named by work, their MiB by class and colour format views (#14)";
     TRACE_TEXTURE_SYNC: Bool = "off", Gpu, Diagnostic, Set,
         "Logs texture sync cost (probes, uploads, hot textures) once a second, and address takeovers";
     TRACE_TITLE_LOCK: Bool = "off", Gpu, Diagnostic, Set,

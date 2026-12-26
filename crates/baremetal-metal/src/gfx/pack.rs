@@ -201,13 +201,15 @@ pub fn unpack_texture(packed: &Packed, texture: &Texture) -> bool {
         };
         true
     };
-    if both.len() < 4 {
+    let ok = if both.len() < 4 {
         both.iter().all(put)
     } else {
         thread::on_all_cores(&both, put)
             .into_iter()
             .all(|fits| fits)
-    }
+    };
+    if ok { texture_layout::uploaded(&to.tex, to.format); }
+    ok
 }
 
 /// Whether `texture`, which no work writes now, still holds what was packed.

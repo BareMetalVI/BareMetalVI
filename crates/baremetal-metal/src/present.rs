@@ -761,6 +761,7 @@ fn probe_pixels(
     };
     let buf = m.dev.newBufferWithLength_options(36, MTLResourceOptions::StorageModeShared)?;
     let blit = cb.blitCommandEncoder()?;
+    crate::gfx::texture_layout::encode(&blit);
     let (w, h) = (src.width(), src.height());
     for (i, (fy, fx)) in [1, 2, 3].iter().flat_map(|y| [1, 2, 3].map(|x| (*y, x))).enumerate() {
         // SAFETY: a 1 by 1 region inside the texture into 4 bytes inside the 36-byte buffer.

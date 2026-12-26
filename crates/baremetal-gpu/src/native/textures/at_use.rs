@@ -405,10 +405,20 @@ thread_local! {
     static BY_INDEX: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    static METER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn meter_names(keys: impl Iterator<Item = usize>) {
+    METER.with_borrow_mut(|v| v.extend(keys));
+}
+
 /// To verify and to trace: takes in textures a submission names by a heap index, where that is asked for.
 pub(super) fn by_index() -> Option<impl Fn(usize)> {
     let (verify, trace, census) = (mode().1, super::empty_trace::on(), super::copy_census::on());
-    (verify || trace || census).then_some(move |key| {
+    let meter = baremetal_metal::gfx::texture_layout::metering();
+    (verify || trace || census || meter).then_some(move |key| {
+        if meter { meter_names(std::iter::once(key)); }
         if census {
             super::copy_census::named([key]);
         }
@@ -424,6 +434,13 @@ pub(super) fn by_index() -> Option<impl Fn(usize)> {
 impl Title<Metal> {
     /// To verify: the submission of `lists` has its textures and is about to get its work.
     pub(in crate::native) fn log_old_copies(&self, lists: &Lists) {
+        if baremetal_metal::gfx::texture_layout::metering() {
+            METER.with_borrow_mut(|keys| {
+                baremetal_metal::gfx::texture_layout::named(keys.drain(..).filter_map(|key| {
+                    self.textures.get(&self.owner_of(key)).map(|t| &*t.texture)
+                }));
+            });
+        }
         static LOOK: Mutex<Option<Look>> = Mutex::new(None);
         if !mode().1 {
             return;
