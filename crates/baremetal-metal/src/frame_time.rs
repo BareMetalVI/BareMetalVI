@@ -1463,6 +1463,7 @@ impl fmt::Display for Snapshot {
                 }
                 Unit::Ms if matches!(metric, Metric::StreamSegments | Metric::StreamAliases
                     | Metric::StreamFinishNames | Metric::StreamPublish
+                    | Metric::SlotRaw | Metric::SlotLookup | Metric::SlotMake | Metric::SlotWrite | Metric::SlotBooks
                     | Metric::SyncPrepareRead | Metric::SyncPrepareWait | Metric::SyncPrepareUpload) => {
                     write!(f, " {name}={:.3}", value as f64 / 1_000_000.0)?;
                 }

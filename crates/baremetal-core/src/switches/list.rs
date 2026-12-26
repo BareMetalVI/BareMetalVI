@@ -351,7 +351,7 @@ super::switches! {
     KEEP_COVER: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SLOT_RUNS, a submission's slots stay read if the title maps pages that none of them shows (expires 2027-01-25)", requires SLOT_RUNS;
     COVER_CHANGES: Enum = "off", Gpu, Experimental, Value,
-        "1 keeps submission cover across unrelated span and resource changes. verify compares late reads (#15, expires 2027-01-10)", requires KEEP_COVER;
+        "1 keeps the submission cover over unrelated span and resource changes; verify compares late reads (expires 2027-01-10)", requires KEEP_COVER;
     KEEP_COVER_LOCAL: Enum = "off", Gpu, Experimental, Value,
         "1 skips late commands with clean tables and counts causes of lost cover; verify compares gaps (#15, expires 2027-01-10)", requires KEEP_COVER;
     KEEP_COVER_WIDE: Enum = "off", Gpu, Experimental, Value,

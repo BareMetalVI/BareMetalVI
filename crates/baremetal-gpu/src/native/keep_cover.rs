@@ -384,6 +384,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.will_show(heap, index),
             Self::verification_rows(heap, index),
         );
+        let by_gpu = |heap: &NativeHeap<B>, index| heap.guest.borrow().claims(index) || heap.handed.borrow().unfinished(index);
         let typed = TypedReads::of(binding);
         let mut before = Vec::new();
         for (slot, r) in root.iter().enumerate() {
@@ -391,18 +392,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let reads = if binding.is_none() { TypedPromote::All } else { typed.table(slot, *first) };
             for index in Self::table_span(heap, slot, *first, binding) {
                 let untyped = !reads.wants(index) || heap.typed_pending.borrow().contains(index);
-                before.push((heap, index, shown(heap, index), heap.is_pure(index), untyped));
+                before.push((heap, index, shown(heap, index), by_gpu(heap, index), heap.is_pure(index), untyped));
             }
         }
         late();
+        let kept = self.slots.kept.borrow();
         let mut different = 0;
-        for (heap, index, mut was, plain, untyped) in before {
+        for (heap, index, mut was, gpu_had, plain, untyped) in before {
+            // As in `verify_kept`: what the title wrote since, and a slot of no view, are not the same to both scans.
+            let read = kept.iter().find(|k| k.0 == Rc::as_ptr(heap).cast()).and_then(|k| noted(&k.1, index));
+            let Some(read) = read.filter(|read| read[..4] == VIEW_TAG.to_le_bytes()) else { continue };
+            if self.read_guest_slot(heap, index, true) != Some(*read) { continue; }
             let mut now = shown(heap, index);
+            let gpu_has = by_gpu(heap, index);
+            if gpu_had || gpu_has {
+                // The GPU writes the entry and its rows after this. `will_show` says what comes of the entry; the rows
+                // that we wrote must be those it makes of the slot.
+                (was.0, now.0) = (None, None);
+                now.3 = if gpu_had { was.3 } else {
+                    let v = words(read[16..].try_into().expect("16 bytes"));
+                    (was.3.0.map(|_| [v[0], v[1], v[2], v[3], 0, 0, 0, 0]), was.3.1.map(|_| [vsharp_range(v).2, 0]))
+                };
+            }
+            if was.2.is_none() || now.2.is_none() { (was.2, now.2) = (None, None); }
             if was.1.is_none() && now.1.is_none() {
                 self.normalize_texels(&mut was.0, &mut now.0, plain, untyped);
             }
-            different += u64::from(was != now);
+            if was != now {
+                different += 1;
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    tracing::warn!("BAREMETAL_COVER_CHANGES: slot {index} of the heap at {:#x}: {read:x?}, kept {was:x?}, today {now:x?}", heap.start);
+                }
+            }
         }
+        drop(kept);
         if different != 0 && covered.is_some_and(|deps| self.memory.generation() == deps.memory) {
             frame_time::count(Metric::CoverChangesMismatch, different);
             self.clean_tables.covered.set(None);
@@ -848,25 +872,27 @@ mod tests {
 
     #[test]
     fn verify_detects_only_a_corrupt_stride() {
-        let mut w = world(On, true);
-        write_guest_slot(&mut w.records[1], u32::MAX, 1, struct_vsharp(0x7001_0400, 32, 8));
-        w.host.slots.changes = Verify;
-        let list = w.list(&[(1, 1, None)]);
-        let _tables = w.host.clean_tables.begin(true);
-        w.host.take_slots(&[&list]);
-        let expected = w.shown(1);
-        assert_eq!(expected.0.2, 8);
-        let stride = w.heap.strides.borrow().as_ref().unwrap().ptr().cast::<u32>();
-        // SAFETY: slot one belongs to this test and has no GPU writer.
-        unsafe { stride.add(1).write(expected.0.2 ^ 1) };
-        w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
-        let mut check = w.host.batch_tables(&[&list]);
-        for (root, binding) in w.host.table_commands(&[&list]) {
-            check.sync_tables(&w.host, root, binding);
+        for corrupt in [false, true] {
+            let mut w = world(On, true);
+            write_guest_slot(&mut w.records[1], u32::MAX, 1, struct_vsharp(0x7001_0400, 32, 8));
+            w.host.slots.changes = Verify;
+            let list = w.list(&[(1, 1, None)]);
+            let _tables = w.host.clean_tables.begin(true);
+            w.host.take_slots(&[&list]);
+            let expected = w.shown(1);
+            assert_eq!((expected.0.2, expected.0.3), (8, false));
+            let stride = w.heap.strides.borrow().as_ref().unwrap().ptr().cast::<u32>();
+            // SAFETY: slot one belongs to this test and has no GPU writer.
+            unsafe { stride.add(1).write(expected.0.2 ^ u32::from(corrupt)) };
+            w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+            let mut check = w.host.batch_tables(&[&list]);
+            for (root, binding) in w.host.table_commands(&[&list]) {
+                check.sync_tables(&w.host, root, binding);
+            }
+            assert_eq!(keeps(&w), Some(true));
+            assert_eq!(w.host.clean_tables.covered.get().is_none(), corrupt);
+            assert!(w.shown(1).0.3, "today's scan leaves the slot to the GPU, which writes its rows");
         }
-        assert_eq!(keeps(&w), Some(true));
-        assert!(w.host.clean_tables.covered.get().is_none());
-        assert_eq!(w.shown(1), expected);
     }
 
     #[test]
