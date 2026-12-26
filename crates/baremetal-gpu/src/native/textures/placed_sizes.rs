@@ -86,7 +86,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(super) fn released_sharers(&self, key: usize) -> Vec<usize> {
         static MODE: OnceLock<PrepMode> = OnceLock::new();
         let mode = if super::is_placed_key(key) {
-            *MODE.get_or_init(|| PrepMode::read(&switches::PLACED_CHEAP))
+            let launch = *MODE.get_or_init(|| PrepMode::read(&switches::PLACED_CHEAP));
+            #[cfg(target_os = "macos")]
+            let launch = super::super::ab::Switch::PlacedCheap.mode(launch);
+            launch
         } else {
             PrepMode::Off
         };

@@ -99,6 +99,7 @@ pub(super) enum Switch {
     RoadEdge,
     PlacedIndex,
     CoverChanges,
+    PlacedCheap,
     ResidencyDeadList,
     ExactOrder,
     ExactFences,
@@ -107,7 +108,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 89] = [
+    const ALL: [(Self, switches::Switch); 90] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -193,6 +194,7 @@ impl Switch {
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
         (Self::PlacedIndex, switches::PLACED_INDEX),
         (Self::CoverChanges, switches::COVER_CHANGES),
+        (Self::PlacedCheap, switches::PLACED_CHEAP),
         (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
         (Self::ExactOrder, switches::EXACT_ORDER),
         (Self::ExactFences, switches::EXACT_FENCES),
