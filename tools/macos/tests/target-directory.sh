@@ -752,7 +752,7 @@ test_lift_settings_key() {
 
 # --hardware-rays sets its settings but none that the person set. Without it nothing is set.
 test_hardware_rays() {
-  local log line setting
+  local log line setting small bytes
   lift_stub
   fixture "$default"
   printf '#!/bin/bash\n{ echo "$*"; env; } > "$RECORD"\n' > "$default/release/baremetal"
@@ -773,7 +773,7 @@ test_hardware_rays() {
   line=$(sed -n 's/^# --hardware-rays: //p' "$repo/$log")
   for setting in BAREMETAL_METAL_RT=1 BAREMETAL_METAL_RT_REFIT=0 BAREMETAL_METAL_TEXTURE_BUDGET_MB=8192 \
     BAREMETAL_METAL_RT_LET_GO=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 \
-    BAREMETAL_TABLE_PAGES=1 BAREMETAL_WHOLE_WIRES=1 BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
+    BAREMETAL_TABLE_PAGES=1 BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_WHOLE_WIRES=1 BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
     [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
   done
   for setting in $line; do
@@ -783,10 +783,33 @@ test_hardware_rays() {
   grep -Fxq BAREMETAL_OUTPUT=1920x1080 "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" ||
     fail "the lift was not made for the option's size"
 
+  BAREMETAL_PRESENT_INTERPOLATION=scene run_script run-native.sh "$input"
+  grep -Fxq BAREMETAL_UPSCALE_TO_OUTPUT=1 "$RECORD" || fail "frame generation without the upscaler it reads"
+
   LAUNCH_TEST_CHIP='Apple M10 Max' LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 0 ]] || fail "refused an M10 with 24 GB"
   contains 'with 24 GB of memory the Mac may swap'
   grep -Fxq BAREMETAL_METAL_TEXTURE_BUDGET_MB=4096 "$RECORD" || fail "24 GB got the texture limit of 48 GB"
+
+  # From 24 GB to one byte below 32 it gives back what nothing uses, with whole pools. Neither other sizes nor a plain start.
+  small='BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3'
+  for bytes in 25769803776 34359738367; do
+    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
+    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
+    for setting in $small BAREMETAL_SLOT_RUNS=1; do
+      grep -Fxq -- "$setting" "$RECORD" || fail "$bytes bytes did not get $setting"
+    done
+    ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS)=' "$RECORD" || fail "$bytes bytes got the small pools"
+  done
+  LAUNCH_TEST_RAM_BYTES=25769803776 BAREMETAL_TARGETS_LET_GO=0 run_script run-native.sh --hardware-rays "$input"
+  grep -Fxq BAREMETAL_TARGETS_LET_GO=0 "$RECORD" || fail "a value set by hand was lost with 24 GB"
+  for bytes in 34359738368 51539607552; do
+    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
+    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
+    for setting in $small; do
+      ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}"
+    done
+  done
 
   rm "$RECORD"
   LAUNCH_TEST_CHIP='Apple M2 Ultra' run_script run-native.sh --hardware-rays "$input"
@@ -809,7 +832,7 @@ test_low_memory_settings() {
     log=("$repo"/runs/*/baremetal.log)
     grep -Fxq '# set by hand: BAREMETAL_MALLOC_FLUSH_S=7' "${log[0]}" || fail "the log does not have what was set by hand"
     line=$(sed -n 's/^# below 24 GB: //p' "${log[0]}")
-    for setting in BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
+    for setting in BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_STREAM_POOL_GO_ON=1 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
       BAREMETAL_METAL_TEXTURE_BUDGET_MB=3584 BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_TRACE_MEMORY=30; do
       [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
     done
@@ -822,7 +845,7 @@ test_low_memory_settings() {
   done
   LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
   [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
-  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
+  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
