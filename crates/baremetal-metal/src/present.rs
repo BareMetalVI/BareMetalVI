@@ -179,8 +179,8 @@ struct GreenCount {
     black: Option<u64>,
 }
 
-/// Whether nine probed pixels (`r, g, b, a` or `b, g, r, a`) are a green frame (five or more pure
-/// green), and how many of them are.
+/// Whether nine probed pixels (`r, g, b, a` or `b, g, r, a`) are a green frame (five or more far
+/// greener than red and blue: zero colour planes, with any brightness), and how many of them are.
 pub(crate) fn green_pixels(px: &[u8], bgra: bool) -> (bool, usize) {
     let n = px
         .as_chunks::<4>()
@@ -188,7 +188,7 @@ pub(crate) fn green_pixels(px: &[u8], bgra: bool) -> (bool, usize) {
         .iter()
         .filter(|p| {
             let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
-            g >= 64 && r < 32 && b < 32
+            g.saturating_sub(r.max(b)) >= 80
         })
         .count();
     (n >= 5, n)
@@ -524,7 +524,7 @@ impl PresentBackend for Metal {
             let target = drawable.texture();
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             self.draw_planes(surface, &cb, &target, &src, &self.overlays(&sources[1..]))?;
-            let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            let probe = if counting_green() { probe_pixels(self, &cb, &target) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             let called = surface.interp.borrow_mut().called.take();
             if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE || present_sync::launched() {
@@ -709,8 +709,8 @@ impl Metal {
                 dump(&cb, &[("shown", &*spare.pictures[0]), ("shown-next", &*spare.pictures[1])], &stem);
             }
         }
-        let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
         let target = spare.pictures[1].clone();
+        let probe = if counting_green() { probe_pixels(self, &cb, &target) } else { None };
         let pair = std::sync::Arc::new(Pair {
             spare,
             frame: interp.counters().real,
@@ -731,12 +731,16 @@ impl Metal {
     }
 }
 
-/// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.
+/// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`. `src` is
+/// the finished picture: a movie can be on the interface's plane, over a first plane that is black.
 fn probe_pixels(
     m: &Metal,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
 ) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, bool)> {
+    if src.isFramebufferOnly() {
+        return None;
+    }
     let bgra = match src.pixelFormat() {
         MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB => false,
         MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => true,
@@ -793,6 +797,14 @@ mod tests {
         assert_eq!(green_pixels(&frame(9), false), (true, 9));
         assert_eq!(green_pixels(&frame(4), false), (false, 4));
         assert_eq!(green_pixels(&frame(0), false), (false, 0));
+        // Measured (27 December): no plane, a bright one without colours, a scene without them, and that scene right.
+        let nine = |c: [u8; 3]| [c[0], c[1], c[2], 255].repeat(9);
+        for c in [[0, 135, 0], [0, 132, 0], [0, 255, 0], [0, 247, 4], [54, 159, 40], [46, 141, 15], [79, 192, 76]] {
+            assert_eq!(green_pixels(&nine(c), false), (true, 9), "{c:?}");
+        }
+        for c in [[112, 118, 140], [56, 46, 36], [60, 130, 60], [0, 0, 0]] {
+            assert_eq!(green_pixels(&nine(c), false), (false, 0), "{c:?}");
+        }
         // BGRA order.
         let bgra: Vec<u8> = (0..9).flat_map(|_| [0u8, 135, 10, 255]).collect();
         assert_eq!(green_pixels(&bgra, true), (true, 9));
