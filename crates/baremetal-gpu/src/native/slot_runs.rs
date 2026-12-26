@@ -1427,7 +1427,9 @@ mod tests {
             let (mut unsure, mut empty, mut texels, mut unread) = ([false; 200], [false; 200], [false; 200], [false; 200]);
             let mut worlds = [(Off, false), (On, true), (Verify, true), (On, false), (On, true)].map(|switches| World::new(switches).names());
             // The last one reads with several threads what the second reads with one: all is the same, also what the rest lets off.
-            worlds[4].host.slots.threads = Threads::new([1, 2, 4, 8][seed as usize % 4], false, 1);
+            let count = [1, 2, 4, 8][seed as usize % 4];
+            worlds[4].host.slots.threads = Threads::new(count, false, 1);
+            worlds[4].host.slots.threads.waits = count > 1;
             if seed % 2 == 0 { worlds[2].host.slots.threads = Threads::new(4, true, 1); }
             // In every other seed the cache of views is soon full. The first world then clears it, the others keep what is in use.
             if seed % 2 == 0 { worlds.iter_mut().for_each(|w| w.host.mirror_cache_limit = 4); }

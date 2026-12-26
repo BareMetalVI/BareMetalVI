@@ -30,6 +30,9 @@ pub(super) struct Threads {
     /// Slots that the helpers read, and those that `verify` found different.
     pub(super) used: Cell<u64>,
     pub(super) differs: Cell<u64>,
+    /// The caller leaves the first share to a helper, if one comes: a few slots are read before any wakes.
+    #[cfg(test)]
+    pub(super) waits: bool,
 }
 
 impl Threads {
@@ -52,6 +55,8 @@ impl Threads {
             looks: RefCell::default(),
             used: Cell::new(0),
             differs: Cell::new(0),
+            #[cfg(test)]
+            waits: false,
         }
     }
 
@@ -93,7 +98,18 @@ impl Threads {
         let mut looks = self.looks.borrow_mut();
         let (own, others) = (std::thread::current().id(), AtomicU64::new(0));
         let shares = Mutex::new(looks.chunks_mut(self.share).zip(list.chunks(self.share)));
+        #[cfg(test)]
+        let (waits, came) = (self.waits, std::sync::atomic::AtomicBool::new(false));
         let work = || {
+            #[cfg(test)]
+            if std::thread::current().id() != own {
+                came.store(true, Ordering::Relaxed);
+            } else if waits {
+                let start = std::time::Instant::now();
+                while !came.load(Ordering::Relaxed) && start.elapsed().as_millis() < 1 {
+                    std::hint::spin_loop();
+                }
+            }
             let mut read = 0;
             loop {
                 let next = shares.lock().unwrap_or_else(|e| e.into_inner()).next();
