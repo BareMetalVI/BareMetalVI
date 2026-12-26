@@ -1,6 +1,6 @@
 //! `BAREMETAL_TARGETS_LET_GO`, the host's part: a render target that was let go (`textures/let_go.rs`) is made again for the
 //! submission that names it, while the slots of its tables are read: for all commands together, or by each command where
-//! `BAREMETAL_SLOT_RUNS` does not act (never with `BAREMETAL_POOL_CHUNKS`, which is there for 16 GB Macs).
+//! `BAREMETAL_SLOT_RUNS` does not act (with `BAREMETAL_POOL_CHUNKS` only under `BAREMETAL_SLOT_PIECES`).
 //!
 //! No table names a texture that a program takes from the heap at an index of its own. For one that is only read, the bake
 //! finds the index (`textures/bake.rs`). 123 of the title's 19,106 programs write one, and with each the index is one word of a

@@ -65,6 +65,8 @@ pub(super) struct SlotRuns<F> {
     copied: RefCell<Wanted>,
     /// `BAREMETAL_SLOT_THREADS`.
     threads: slot_threads::Threads,
+    /// `BAREMETAL_SLOT_PIECES`: also where the title's pools are wrapped in pieces (`BAREMETAL_POOL_CHUNKS`).
+    pub(super) pieces: bool,
     /// `BAREMETAL_KEEP_COVER`.
     pub(super) keep: bool,
     reach: RefCell<keep_cover::Reach>,
@@ -105,7 +107,7 @@ impl<F> SlotRuns<F> {
         Self {
             mode, light, named: baremetal_core::switches::SLOT_NAMED.on(), anew: Cell::new(false),
             copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
-            threads: slot_threads::Threads::launch(),
+            threads: slot_threads::Threads::launch(), pieces: baremetal_core::switches::SLOT_PIECES.on(),
             keep: baremetal_core::switches::KEEP_COVER.on(), reach: RefCell::default(),
             on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
@@ -689,9 +691,10 @@ impl<B: DescriptorBackend> Scan<'_, B> {
         self.views.end(index);
         let (stamp, image) = (self.stamps.remove(&index), self.images.of.contains_key(&index));
         self.found.old_images += u64::from(image && stamp.as_ref().is_none_or(|s| s.quick_buffer));
-        if image || stamp.as_ref().is_some_and(|s| s.direct_pool.is_none()) { self.found.release.push(index); }
+        // An entry whose new view could not be made still holds the buffer of the one before (`BAREMETAL_LOST_WRAPS`).
+        let waited = self.notes.remove(&index).is_some() && self.host.lost_wraps.is_some() && self.host.slots.pieces;
+        if image || stamp.as_ref().map_or(waited, |s| s.direct_pool.is_none()) { self.found.release.push(index); }
         if image || stamp.is_some_and(|s| !s.quick_buffer) { self.found.cleanup.push(index); }
-        self.notes.remove(&index);
         if self.guest.deactivate(index) { self.host.backend.clear_guest_active(&self.heap.heap, index); }
         self.guest.claim_non_guest(index, VIEW_TAG, PrepMode::On);
     }
@@ -743,7 +746,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let on = super::super::ab::Switch::SlotRuns.enabled(self.slots.mode != PrepMode::Off)
             && self.guest_mode == PrepMode::On
             && self.table_clean
-            && !self.pool_chunks.enabled()
+            && (self.slots.pieces || !self.pool_chunks.enabled())
             && super::super::told_slots::mode() == PrepMode::Off
             && !super::super::descriptor_trace::on()
             && !super::super::silent::on()
@@ -1289,6 +1292,12 @@ mod tests {
             self
         }
 
+        /// With the title's pools in pieces of so many title pages, and `BAREMETAL_SLOT_PIECES`.
+        fn cut(&mut self, pages: u64) {
+            self.host.pool_chunks.set_chunk_bytes_for_test(pages << PAGE);
+            self.host.slots.pieces = true;
+        }
+
         pub(super) fn record(&self, index: usize, view: &View) { crate::descriptor::record(self.heap.start + index as u64 * 32, view.clone()); }
 
         /// Whether slot `index` names a view that is no direct record's, and one of a typed buffer.
@@ -1422,7 +1431,8 @@ mod tests {
     #[test]
     fn every_submission_shows_what_the_scan_of_each_table_shows() {
         let (mut plain, mut named, mut light, mut let_off, mut others, mut apart, mut texelled) = (0, 0, 0, 0, 0, 0, 0);
-        for seed in 1..=60 {
+        let mut in_pieces = 0;
+        for seed in 1..=80 {
             let mut random = random(seed);
             let (mut unsure, mut empty, mut texels, mut unread) = ([false; 200], [false; 200], [false; 200], [false; 200]);
             let mut worlds = [(Off, false), (On, true), (Verify, true), (On, false), (On, true)].map(|switches| World::new(switches).names());
@@ -1436,6 +1446,9 @@ mod tests {
             worlds[1..].iter_mut().for_each(|w| w.host.mirror_cache_keep = true);
             // And in every third typed views stay texel buffers.
             for (n, w) in worlds.iter_mut().enumerate() { w.host.typed_once.stay.mode = if seed % 3 == 0 && n > 0 { Verify } else { Off }; }
+            // The last ones have their pools in pieces, of one title page or two.
+            let pieces = seed > 60;
+            if pieces { worlds.iter_mut().for_each(|w| w.cut(1 + seed % 2)); }
             let mut left = [[None; 200]; 4];
             let mut alive = [false; TEXTURES.len()];
             for step in 0..50u32 {
@@ -1557,7 +1570,8 @@ mod tests {
                     let lost = texels[index] && worlds[0].promoted(index) && !worlds.iter().all(|w| w.promoted(index));
                     assert!(!lost, "seed {seed}, step {step}, slot {index} is no texel buffer");
                 }
-                plain += (0..200).filter(|&i| worlds[1].heap.is_pure(i)).count();
+                let pure = (0..200).filter(|&i| worlds[1].heap.is_pure(i)).count();
+                *(if pieces { &mut in_pieces } else { &mut plain }) += pure;
                 named += (0..200).filter(|&i| worlds[1].heap.is_pure(i) && worlds[1].named_view(i).is_some()).count();
                 light += worlds[1].heap.light.borrow().bits().iter().map(|word| word.count_ones()).sum::<u32>();
                 for (world, left) in worlds.iter().zip(&mut left) {
@@ -1579,8 +1593,97 @@ mod tests {
         }
         assert!(
             plain > 70_000 && named > 5_000 && light > 20_000 && let_off < 5_000 && others > 10_000 && apart < 100 && texelled > 100,
-            "of 600,000 slots {plain} were pure, {named} of them named, and {light} light, {let_off} differed and were let off, {others} read by other threads, {apart} otherwise than on one, {texelled} made texel buffers after others by today's scan alone"
+            "of 800,000 slots {plain} were pure, {named} of them named, and {light} light, {let_off} differed and were let off, {others} read by other threads, {apart} otherwise than on one, {texelled} made texel buffers after others by today's scan alone"
         );
+        assert!(in_pieces > 20_000, "of 200,000 slots over pieces only {in_pieces} were pure");
+    }
+
+    /// `BAREMETAL_SLOT_PIECES`: each view lands in a buffer that holds all of it: that of its piece, one of its own across a
+    /// border, one of a piece wrapped later, and none of a pool that was let go.
+    #[test]
+    fn a_view_of_a_pool_in_pieces_lands_in_the_buffer_of_its_piece() {
+        for (mode, pieces) in [(On, false), (On, true), (Verify, true)] {
+            let mut world = World::new((mode, true)).names();
+            world.cut(1);
+            world.host.slots.pieces = pieces;
+            world.host.backend.inner.apart.set(true);
+            let show = |world: &mut World, views: &[(usize, u64, u32)], pure: &[usize]| {
+                for &(index, at, size) in views { write_guest_slot(&mut world.records[index], u32::MAX, index as u32 + 1, cbv_vsharp(at, size)); }
+                world.submit(&[(0, 8, None)]);
+                for &(index, at, size) in views {
+                    let m = world.host.memory.mapping_at(at).unwrap();
+                    let host = m.base + (m.offset + at - m.at) as usize;
+                    let [gpu, _, shown] = world.host.backend.argument_words(&world.heap.heap, index).unwrap();
+                    let wraps = world.host.backend.inner.wraps.borrow();
+                    let (from, len) = wraps[(gpu >> 32) as usize - 1];
+                    assert_eq!((gpu as u32 as usize, shown), (host, u64::from(size)), "slot {index}");
+                    assert!(from <= host && host + size as usize <= from + len, "slot {index}, {host:#x} in {from:#x} + {len:#x}");
+                    assert_eq!(world.heap.is_pure(index), pieces && pure.contains(&index), "slot {index}, {mode:?}");
+                }
+                assert_eq!(world.host.slots.differs.get(), 0, "{}", world.host.slots.last.borrow());
+            };
+            // Pool 2 lies at 0x7002_0000, two pages of its four. The third view ends in the page that a piece shows of the next
+            // one, the fourth beyond.
+            world.host.memory.mapped(0x7010_0000, 0x4_0000, &pool(2), 0);
+            let whole = [(0, 0x7000_0100, 256), (1, 0x7001_0100, 256), (2, 0x7000_ff00, 0x200), (3, 0x7010_8000, 0x1_c000)];
+            show(&mut world, &whole, &[0, 1]);
+            let had = |world: &World, id: usize| world.host.pool_chunks.borrow_buffers().unwrap().keys().filter(|key| key.0 == id).count();
+            assert_eq!(had(&world, 1), 2);
+            let before = had(&world, 2);
+            show(&mut world, &[(4, 0x7013_0100, 256)], &[4]);
+            assert_eq!(had(&world, 2), before + 1, "a piece wrapped later");
+            // A range with a pool of its own is one buffer, whatever piece a view starts in.
+            let own = PoolInfo { id: crate::native::memory::own_range::next_id(), ..pool(4) };
+            world.host.memory.mapped(0x7020_0000, 0x4_0000, &own, 0);
+            show(&mut world, &[(5, 0x7022_0100, 256), (6, 0x7020_ff00, 0x2_0000)], &[5]);
+            assert_eq!(had(&world, own.id), 0);
+            // The title lets pool 1 go and gives its addresses to another.
+            world.host.memory.pool_released(&PoolInfo { id: 1, base: 0x3000_0000, len: 0x2_0000, memory_entry: None });
+            world.host.memory.mapped(0x7000_0000, 0x2_0000, &pool(3), 0x1_0000);
+            show(&mut world, &whole, &[0, 1]);
+            assert_eq!((had(&world, 1), had(&world, 3)), (0, 2));
+            // Not written again by the title, but moved with its pages.
+            world.host.memory.mapped(0x7000_0000, 0x1_0000, &pool(3), 0x3_0000);
+            show(&mut world, &[], &[]);
+            assert_eq!(world.host.backend.argument_words(&world.heap.heap, 0).unwrap()[0] as u32, 0x7003_0100);
+        }
+    }
+
+    /// `BAREMETAL_LOST_WRAPS`: an entry that the read writes itself owns nothing, so the span it showed before must go.
+    #[test]
+    fn an_entry_written_without_a_stamp_lets_its_old_span_go() {
+        for on in [false, true] {
+            for emptied in [false, true] {
+                let mut world = World::new((On, true)).names();
+                world.host.lost_wraps = on.then(Default::default);
+                world.host.slots.pieces = on;
+                world.heap.spanned.borrow_mut().dropped = on.then(Vec::new);
+                world.host.backend.jobs.replace(Some(VecDeque::new()));
+                for (page, id) in [(0x7004_0000, 2), (0x7005_0000, 3)] { world.host.memory.mapped(page, 0x1_0000, &pool(id), 0); }
+                world.record(0, &View::Constant(0x7004_8000, 0x1_0000));
+                write_guest_slot(&mut world.records[1], u32::MAX, 1, struct_vsharp(0x7000_0400, 32, 8));
+                world.submit(&[(0, 2, None)]);
+                let holds = |world: &World| world.heap.heap.entries.borrow().contains_key(&0);
+                assert!(world.heap.spanned.borrow().contains_key(&0) && holds(&world));
+                // The slot loses its view outside a submission, or gets one that cannot be made yet.
+                if emptied {
+                    world.records[0] = [0; 8];
+                    assert!(!world.host.mirror(world.heap.start).unwrap());
+                } else {
+                    world.record(0, &texture_view(TEXTURES[0], false));
+                    world.submit(&[(0, 1, None)]);
+                }
+                world.submit(&[(2, 1, None)]);
+                assert!(holds(&world), "the work before may read it");
+                write_guest_slot(&mut world.records[0], u32::MAX, 2, cbv_vsharp(0x7000_0400, 256));
+                world.submit(&[(0, 1, None)]);
+                assert!(world.heap.is_pure(0));
+                while world.run_job() {}
+                for _ in 0..3 { world.submit(&[(2, 1, None)]); }
+                assert_eq!(holds(&world), !on, "emptied: {emptied}");
+                assert_eq!(world.shown(0).0.0, [0x3000_0400, 0, 256]);
+            }
+        }
     }
 
     #[test]

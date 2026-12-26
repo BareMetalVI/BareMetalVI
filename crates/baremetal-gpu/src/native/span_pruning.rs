@@ -21,21 +21,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn clear_lost_wraps(&self, now: u64) {
         let Some(waiting) = &self.lost_wraps else { return };
         let mut waiting = waiting.borrow_mut();
+        let mut later = Vec::new();
         while waiting.front().is_some_and(|(at, mark, ..)| span_may_go(*at, *mark, now, |m| self.backend.work_done(m))) {
             let Some((_, _, heap, entries)) = waiting.pop_front() else { break };
             let Some(heap) = heap.upgrade() else { continue };
-            for index in entries.into_iter().filter(|&i| self.emptied(&heap, i)) {
-                if heap.spanned.borrow().contains_key(&index) {
+            let mut unread = Vec::new();
+            for index in entries {
+                let emptied = self.emptied(&heap, index);
+                if emptied && heap.spanned.borrow().contains_key(&index) {
                     // As when a table that holds the slot is read; the note goes, and the entry is cleared in the next turn.
                     count(Counted::Unseen);
                     let _ = self.mirror(heap.start + index as u64 * Self::step(heap.kind));
-                } else if !self.shows(&heap, index) {
+                } else if self.slots.pieces && (heap.is_pure(index) || heap.light.borrow().shown(index).is_some()) {
+                    // `BAREMETAL_SLOT_RUNS` wrote it since. Such an entry owns nothing, so what it holds is the old span.
+                    self.backend.release_entries(&heap.heap, &[index]);
+                } else if emptied && !self.shows(&heap, index) {
                     count(Counted::Cleared);
                     self.clean_tables.invalidate(heap.start, index, index + 1);
                     self.clear_guest_entry(&heap, index);
+                } else if self.slots.pieces && !self.shows(&heap, index) {
+                    // A view that no table has read yet: `BAREMETAL_SLOT_RUNS` may write its entry in this submission.
+                    unread.push(index);
                 }
             }
+            if !unread.is_empty() { later.push((now, self.backend.work_mark(), std::rc::Rc::downgrade(&heap), unread)); }
         }
+        waiting.extend(later);
         for heap in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
             let mut found = heap.spanned.borrow_mut().dropped.as_mut().map(std::mem::take).unwrap_or_default();
             found.retain(|&i| {
@@ -59,8 +70,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether the host knows of something that entry `index` shows.
-    /// shortcut: an entry `BAREMETAL_SLOT_RUNS` wrote is left alone, but may still hold its last span; that switch is off
-    /// with pool chunks. Release such an entry's hold if the two are ever used together.
+    /// shortcut: without `BAREMETAL_SLOT_PIECES` an entry `BAREMETAL_SLOT_RUNS` wrote is left alone, but may still hold its
+    /// last span. Let the repair in [`Self::clear_lost_wraps`] act always once that switch is judged.
     fn shows(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         let guest = heap.guest.borrow();
         heap.mirrored.borrow().contains_key(&index) || heap.spanned.borrow().contains_key(&index)

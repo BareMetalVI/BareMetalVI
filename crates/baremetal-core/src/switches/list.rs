@@ -490,6 +490,8 @@ super::switches! {
         "With SLOT_RUNS, views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25)", requires SLOT_RUNS;
     SLOT_NAMED: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SLOT_VIEWS, buffers that a slot names by a view's number are written without a stamp each too (expires 2027-01-25)", requires SLOT_VIEWS;
+    SLOT_PIECES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "SLOT_RUNS, and what needs it, also acts with POOL_CHUNKS; SLOT_RUNS=verify compares there too (expires 2027-01-26)", requires SLOT_RUNS;
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
         "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
     SLOT_THREADS: Enum = "0", Gpu, Experimental, Value,
