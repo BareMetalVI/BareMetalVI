@@ -1205,6 +1205,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             vs_binding.typed_buf_masks =
                 super::list::combine_typed_buf_masks(vs_binding.typed_buf_masks, p.typed_buf_masks);
             vs_binding.ps_heap_access = Some(p.heap_access.clone());
+            vs_binding.picks_written =
+                vs_binding.picks_written.zip(p.picks_written.as_ref()).map(|(vs, ps)| [&vs[..], ps].concat());
             vs_binding.bake_buf_masks = match (vs_binding.bake_buf_masks, p.bake_buf_masks) {
                 (Some(mut vm), Some(pm)) => {
                     for (v, m) in vm.iter_mut().zip(pm) {

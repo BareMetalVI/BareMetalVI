@@ -65,6 +65,8 @@ super::switches! {
         "Set by run-native.sh: file holding the saved remember-window-frame setting";
     SETTINGS_WINDOW_MODE: Enum = "windowed", App, Stable, Value,
         "Set by run-native.sh: fullscreen opens the game window in full screen; anything else is windowed";
+    START_POOL_GUARD: Bool = "on", App, KillSwitch, UnlessZero,
+        "The loading overlay drawn before the title's pools are set up asks nothing of them; 0: such a start ends in a trap";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
     TRAP_TLS: Bool = "off", App, Diagnostic, Set,
@@ -131,6 +133,8 @@ super::switches! {
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
+    STREAM_POOL_STARVED: Bool = "on", Hle, KillSwitch, UnlessZero,
+        "A title stuck without a world in a full STREAM_POOL_MB pool gets up to 256 MB beyond its limit; 0: never", requires STREAM_POOL_MB;
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
         "Logs the first 8 floats of each convolution DSP stream's own impulse response at activation";
     TRACE_DSTORAGE_FILES: Bool = "off", Hle, Diagnostic, Set,
@@ -344,6 +348,8 @@ super::switches! {
         "1: textures of held entries are resident before these show them, old ones for running work; verify (exp. 2027-01-26)";
     LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
+    LOST_WRAPS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: a view slot the title emptied lets go of the buffer made over scattered title pages for it (expires 2027-01-26)";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MAX_FPS: Int = "unset", Gpu, Experimental, Value,
@@ -516,6 +522,8 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
+    TARGETS_LET_GO: Enum = "off", Gpu, Experimental, Value,
+        "Pictures after which a render target that nothing names and that holds only zeros is let go; verify (expires 2027-01-26)";
     TEXELS_STAY: Enum = "off", Gpu, Experimental, Value,
         "1: a typed view read again stays a texel buffer for earlier work; verify: makes each anew too (expires 2027-01-26)";
     TEXTURE_AT_USE: Enum = "off", Gpu, Experimental, Value,

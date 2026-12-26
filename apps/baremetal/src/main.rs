@@ -18,6 +18,8 @@ mod native_run;
 mod own_copy;
 mod run;
 mod shader;
+#[cfg(target_os = "macos")]
+mod start_pool;
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;

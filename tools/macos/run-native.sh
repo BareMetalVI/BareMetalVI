@@ -128,8 +128,8 @@ fi
 if (( ram_bytes < 24 * 1073741824 )); then
   settings=(
     # The title's own memory: a smaller streaming pool, and its pools in pieces of 8 MiB, of which only the used ones count.
-    # The streaming pool must be able to grow: with 2000 fixed the title stayed in its fade to the map for good.
-    BAREMETAL_STREAM_POOL_MB=2000-2600 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_TABLE_PAGES=1 BAREMETAL_OWN_RANGE=1
+    # The streaming pool grows by up to 256 MB more by itself when the title gets stuck in it, as in its fade to the map.
+    BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_TABLE_PAGES=1 BAREMETAL_OWN_RANGE=1
     # By itself the program names title memory to the GPU as one set only from 48 GB on.
     BAREMETAL_METAL_RESIDENCY_SETS=pool
     # Textures: only the levels that are shown, under a limit. Below 3,500 MiB it would throw away what is on the screen.
@@ -137,7 +137,7 @@ if (( ram_bytes < 24 * 1073741824 )); then
     # These belong to the levels: a table entry keeps what the GPU still reads through it.
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
     # What nothing uses any more goes back.
-    BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_MALLOC_FLUSH_S=2
+    BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60
     # For the tester's report: memory by kind (a stutter of 0.1 to 0.2 s each time) and the time of every picture.
     BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3
   )

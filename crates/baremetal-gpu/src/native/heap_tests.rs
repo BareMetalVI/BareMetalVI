@@ -295,6 +295,11 @@ fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
 /// `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a word in entry 20.
 /// `index` makes it the heap index that the shader then samples through.
 fn indexing_through(offset: &[u32], index: &[u32]) -> crate::native::list::Binding {
+    program_through(offset, index, &PS_HEAP[3..])
+}
+
+/// As [`indexing_through`], with what the shader does with the view it loads into `s[4:11]`.
+fn program_through(offset: &[u32], index: &[u32], then: &[u32]) -> crate::native::list::Binding {
     let mut code = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xBE87_0380, // s_mov_b32 s7, 0
@@ -313,7 +318,7 @@ fn indexing_through(offset: &[u32], index: &[u32]) -> crate::native::list::Bindi
         0xBE83_0380, // s_mov_b32 s3, 0
         0xF40C_0101, 0x2A00_0000, // s_load_dwordx8 s[4:11], s[2:3], s21
     ]);
-    code.extend_from_slice(&PS_HEAP[3..]);
+    code.extend_from_slice(then);
     use baremetal_shader::native::{NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource};
     let param = |root, user_data, slot| RootParam {
         root, user_data, slot, sgprs: 1, table_offset_dwords: 0, base_register: 0,
@@ -352,6 +357,30 @@ fn indexing_through(offset: &[u32], index: &[u32]) -> crate::native::list::Bindi
 /// The texture indices [`indexing_through`] finds with no more to an index than its word.
 fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
     indexing_through(offset, &[]).texture_indices
+}
+
+/// Where a program finds the texture it writes, if no table names it.
+#[test]
+fn the_word_that_picks_a_written_texture_is_found() {
+    let store = [
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF020_1108, 0x0001_0000, // image_store v0, v[0:1], s[4:11] dmask:0x1 dim:2D unorm
+        0xF800_180F, 0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let fixed = [0xBE95_0388]; // s_mov_b32 s21, 8
+    let loaded = [
+        0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8015_8814, // s_add_u32 s21, s20, 8
+    ];
+    let next = [0x8015_8115]; // s_add_u32 s21, s21, 1
+    assert_eq!(program_through(&fixed, &[], &store).picks_written, Some(vec![(2, 20, Some(8))]));
+    assert_eq!(program_through(&loaded, &[], &store).picks_written, Some(vec![(2, 20, None)]));
+    assert_eq!(program_through(&fixed, &next, &store).picks_written, None, "no word is this index");
+    assert_eq!(indexing_through(&fixed, &next).picks_written, Some(vec![]), "it only reads one");
 }
 
 /// The words a program takes as heap indices are found through what it computes with them. A word

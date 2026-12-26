@@ -105,6 +105,14 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn typed_texture(&self, _entry: &Self::Descriptor) -> Option<(usize, usize, usize, usize)> {
         None
     }
+
+    /// Whether each of `textures` holds only zeros, once a thread has read them. No answer where that is not known.
+    fn look_for_zeros<'a>(&self, _textures: impl Iterator<Item = &'a Self::Texture>) -> std::sync::mpsc::Receiver<Vec<bool>>
+    where
+        Self::Texture: 'a,
+    {
+        std::sync::mpsc::channel().1
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
 
@@ -184,6 +192,9 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn is_whole_texture(&self, entry: &Self::Descriptor) -> bool {
         entry.is_whole_texture()
+    }
+    fn look_for_zeros<'a>(&self, textures: impl Iterator<Item = &'a Self::Texture>) -> std::sync::mpsc::Receiver<Vec<bool>> {
+        baremetal_metal::gfx::look_for_zeros(textures)
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
