@@ -353,6 +353,9 @@ metrics! {
     ProbeStale => ("probe_stale", Count),
     // `BAREMETAL_BLANK_FILMS_FIRST`: blank movie planes probed ahead of the other blank textures.
     FilmsFirst => ("films_first", Count),
+    // `BAREMETAL_FILMS_EACH_SUBMISSION`: movie planes looked at before a submission's work, and those found written.
+    FilmsLooked => ("films_looked", Count),
+    FilmsRenewed => ("films_renewed", Count),
     SyncPrepare => ("sync_prepare", Ms),
     SyncHashReusedBytes => ("sync_hash_reused_bytes", Count),
     SyncHashDiffs => ("sync_hash_diffs", Count),
@@ -1269,6 +1272,7 @@ impl Metric {
                     | Self::PipeOfflock | Self::PipeOfflocks | Self::ComputeAhead | Self::SolidAhead | Self::SolidLate
                     | Self::PipeShared | Self::FormsLate | Self::FirstDrive | Self::FilmsFirst
                     | Self::ViewsAhead | Self::CreationsFirst | Self::PendingNamed
+                    | Self::FilmsLooked | Self::FilmsRenewed
                     | Self::CompileAgainAsked | Self::CompileAgainMade | Self::CompileRefusedOpen
                     | Self::Pump | Self::Pumps | Self::Executes | Self::Follow | Self::Prep
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch

@@ -159,7 +159,10 @@ pub(super) mod switch {
     /// `BAREMETAL_CREATIONS_FIRST=1`: no texture object stays unmade because its view was applied before
     /// its creation (`glue::drain_deferred_in`, `Title::grow_shown`).
     pub const CREATIONS_FIRST: u32 = 524288;
-    const NAMES: [(&str, u32); 18] = [
+    /// `BAREMETAL_FILMS_EACH_SUBMISSION=1`: each submission looks at all movie planes before its work
+    /// ([`super::Title::look_at_films`]).
+    pub const FILMS_EACH_SUBMISSION: u32 = 262144;
+    const NAMES: [(&str, u32); 19] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
@@ -178,6 +181,7 @@ pub(super) mod switch {
         ("BAREMETAL_UNSEEN_WAITS", UNSEEN_WAITS),
         ("BAREMETAL_BLANK_FILMS_FIRST", BLANK_FILMS_FIRST),
         ("BAREMETAL_CREATIONS_FIRST", CREATIONS_FIRST),
+        ("BAREMETAL_FILMS_EACH_SUBMISSION", FILMS_EACH_SUBMISSION),
     ];
 
     #[cfg(test)]
@@ -1895,6 +1899,14 @@ fn awaits_first_write(info: &TextureInfo) -> bool {
     desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
 }
 
+/// Whether a loaded texture may be a movie's plane, by [`awaits_first_write`] and its size: below
+/// `FILM_BYTES` a world streams many of the kind.
+#[cfg(target_os = "macos")]
+fn film_plane<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+    t.uploads > 0 && t.info.size >= FILM_BYTES && awaits_first_write(&t.info)
+        && !t.info.render_target() && !t.info.is_alpha_atlas() && !t.kept_from_memory()
+}
+
 /// The other format of an sRGB pair.
 #[cfg(target_os = "macos")]
 fn srgb_twin(f: Format) -> Option<Format> {
@@ -1935,6 +1947,13 @@ const MIN_SYNC_HOT: usize = 32;
 /// `MIN_SYNC_HOT`, so all are read however short the time, and the others go on behind them. A movie
 /// has nine.
 const FILMS_FIRST: usize = 16;
+/// Guess: the least bytes of a movie's plane (640x360, a quarter of a 1280x720 picture, has 225 KiB).
+#[cfg(target_os = "macos")]
+const FILM_BYTES: usize = 128 << 10;
+/// Movie planes a submission looks at (2 KiB of each). shortcut: more take turns, submission by submission;
+/// to be raised if `films_looked` a submission stays at it.
+#[cfg(target_os = "macos")]
+const FILMS_LOOKED_AT: usize = 64;
 /// Pages of a large hot texture's memory a probe reads, spread over it.
 const PROBE_PAGES: usize = 8;
 /// Bytes sampled per page when probing a large hot texture.
@@ -4524,9 +4543,34 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let dirty = {
             let mut dirty = dirty;
             self.collect_texture_writes(&mut dirty);
+            self.look_at_films(&mut dirty);
             dirty
         };
         dirty
+    }
+
+    /// Marks the movie planes whose memory is not what their last upload read. The rounds of probes reach a
+    /// plane by turns, among all that streams in, and once a frame: it showed zeros or what its memory
+    /// held before the movie, for seconds. What a submission draws the title has decoded before it.
+    #[cfg(target_os = "macos")]
+    fn look_at_films(&mut self, dirty: &mut FastSet<usize>) {
+        if !switch::on(switch::FILMS_EACH_SUBMISSION) {
+            return;
+        }
+        use baremetal_metal::frame_time::{Metric, count};
+        let memory = self.host.memory();
+        let Title { textures, film_keys, probe_buf, .. } = self;
+        film_keys.retain(|key| textures.get(key).is_some_and(film_plane));
+        let looked = film_keys.len().min(FILMS_LOOKED_AT);
+        for key in &film_keys[..looked] {
+            let t = &textures[key];
+            let sample = probe_hash(Some(&memory), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, probe_buf);
+            if t.probe != Some(sample) && dirty.insert(*key) {
+                count(Metric::FilmsRenewed, 1);
+            }
+        }
+        count(Metric::FilmsLooked, looked as u64);
+        film_keys.rotate_left(looked);
     }
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
@@ -4560,6 +4604,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
             t.hot_until != 0
         });
+        if switch::on(switch::FILMS_EACH_SUBMISSION) {
+            for key in self.hot_keys.iter().chain(&self.blank_keys) {
+                if self.textures.get(key).is_some_and(film_plane) && !self.film_keys.contains(key) {
+                    self.film_keys.push(*key);
+                }
+            }
+        }
         let films_first = switch::on(switch::BLANK_FILMS_FIRST);
         let mut films = Vec::new();
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| {
