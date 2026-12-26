@@ -468,6 +468,8 @@ pub(crate) fn detile_batch(dev: &ProtocolObject<dyn MTLDevice>, inputs: &[Input<
                     );
                 }
             }
+            crate::gfx::texture_layout::replacing(inputs.iter().map(|input| input.2));
+            crate::gfx::texture_layout::encode(&blit);
             blit.endEncoding();
         }
         let commit_gate = crate::gfx::RESIDENCY.changes()?;

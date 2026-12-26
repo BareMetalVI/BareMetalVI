@@ -42,6 +42,7 @@ pub use heap_batch::HeapWriteBatch;
 mod marks;
 pub use marks::{Why, because};
 mod pack;
+pub mod texture_layout;
 pub use pack::{holds_packed, pack_textures, unpack_texture};
 mod parallel_submit;
 pub(crate) mod rec;
@@ -1037,6 +1038,7 @@ impl Drop for Texture {
     fn drop(&mut self) {
         let self_ptr = Retained::as_ptr(&self.tex) as *const u8 as usize;
         if self.root_ptr != 0 && self.root_ptr == self_ptr {
+            texture_layout::dropped(self_ptr);
             self.alive.mark_dead();
         }
     }
@@ -1155,6 +1157,7 @@ fn upload_texture_raw(
             if is_1d { 0 } else { slice_pitch },
         )
     };
+    texture_layout::uploaded(tex, format);
 }
 
 fn upload_texture_rows_raw(
@@ -1191,6 +1194,7 @@ fn upload_texture_rows_raw(
             data.len(),
         )
     };
+    texture_layout::uploaded(tex, format);
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -1237,7 +1241,7 @@ impl Texture {
             _ => return self.tex.clone(),
         };
         self.present_view.get_or_init(|| {
-            self.tex.newTextureViewWithPixelFormat(plain).unwrap_or_else(|| self.tex.clone())
+            self.tex.newTextureViewWithPixelFormat(plain).inspect(|_| texture_layout::view(self, plain)).unwrap_or_else(|| self.tex.clone())
         }).clone()
     }
 }
@@ -2914,6 +2918,7 @@ impl ResourceBackend for Metal {
             is_buffer: false,
             has_parent: false,
         };
+        texture_layout::created(root_ptr, &tex, d);
         Ok(Texture {
             tex,
             gpu_id,
@@ -3098,6 +3103,7 @@ impl ResourceBackend for Metal {
         }
         let tex = t.new_view(format, ty, levels, layers, swizzle)
             .ok_or("newTextureView refused (format not view-compatible)")?;
+        texture_layout::view(t, format);
         frame_time::count(Metric::ViewMade, 1);
         let gpu_id = resource_id(tex.gpuResourceID());
         let can_write = tex.usage().contains(MTLTextureUsage::ShaderWrite);
@@ -3243,9 +3249,11 @@ impl ResourceBackend for Metal {
         tex: &Texture,
         plan: &baremetal_backend::resources::DetilePlan,
     ) -> bool {
-        (title as usize)
+        let ok = (title as usize)
             .checked_sub(buf.base as usize)
-            .is_some_and(|off| crate::detile::detile_from_pool_raw(&self.dev, &buf.buf, off, &tex.tex, plan))
+            .is_some_and(|off| crate::detile::detile_from_pool_raw(&self.dev, &buf.buf, off, &tex.tex, plan));
+        if ok { texture_layout::copied(tex); }
+        ok
     }
 
     fn detile_batch(&self, uploads: &[baremetal_backend::resources::PoolUpload<Buffer, Texture>]) -> bool {
@@ -3254,7 +3262,11 @@ impl ResourceBackend for Metal {
             let Some(offset) = (u.title as usize).checked_sub(u.buffer.base as usize) else { return false };
             inputs.push((&u.buffer.buf, offset, &u.texture.tex, &u.plan));
         }
-        crate::detile::detile_batch(&self.dev, &inputs)
+        let ok = crate::detile::detile_batch(&self.dev, &inputs);
+        if ok {
+            for u in uploads { texture_layout::copied(&u.texture); }
+        }
+        ok
     }
 
     fn read_texture(
@@ -3999,6 +4011,7 @@ impl Metal {
         crate::metal::queue_made();
         let cb = queue.commandBuffer()?;
         let e = cb.blitCommandEncoder()?;
+        texture_layout::encode(&e);
         // SAFETY: the region is level 0 of the texture, and its rows fit the buffer.
         unsafe {
             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -5573,6 +5586,7 @@ fn encode_blit_core(
                     && src.tex.textureType() == dst.tex.textureType()
                 {
                     src.tex.newTextureViewWithPixelFormat(dst.tex.pixelFormat())
+                        .inspect(|_| texture_layout::view(src, dst.tex.pixelFormat()))
                 } else {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -5602,6 +5616,7 @@ fn encode_blit_core(
                         origin(*dst_origin),
                     )
                 };
+                texture_layout::copied(dst);
             }
             BlitOp::CopyDepthPlane {
                 texture,
@@ -5656,6 +5671,7 @@ fn encode_blit_core(
                         scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
                     );
                 };
+                texture_layout::copied(if *to_texture { texture } else { color });
             }
             BlitOp::CopyBufferToTexture {
                 src,
@@ -5697,6 +5713,7 @@ fn encode_blit_core(
                         depth_plane(dst),
                     )
                 };
+                texture_layout::copied(dst);
             }
             BlitOp::CopyTextureToBuffer {
                 src,
@@ -5741,6 +5758,7 @@ fn encode_blit_core(
             }
         }
     }
+    texture_layout::encode(&e);
     if let Some(o) = order {
         o.update_blit(&e);
         o.barrier();

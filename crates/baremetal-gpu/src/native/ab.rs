@@ -522,6 +522,7 @@ impl Controller {
 }
 
 pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
+    if shown { baremetal_metal::gfx::texture_layout::present(); }
     baremetal_metal::gfx::log_barrier_pairs();
     static CONTROLLER: OnceLock<Option<Mutex<Controller>>> = OnceLock::new();
     let controller = CONTROLLER.get_or_init(|| {
