@@ -98,10 +98,8 @@ pub struct Stop {
 }
 
 impl Stop {
-    /// In the regulator, four bytes each: the passes in which it found nothing to throw out, and the things missing at
-    /// the last look.
+    /// In the regulator, four bytes: the passes in which it found nothing to throw out.
     pub const VAIN: usize = 0xdf0;
-    pub const MISSING: usize = 0xdf8;
     pub const PASSES: u32 = 3;
 }
 

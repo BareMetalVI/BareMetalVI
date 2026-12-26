@@ -19,7 +19,8 @@
 //!
 //! And a title that stands still until things have come, in a full pool with nothing left to throw out, gives up: it
 //! ends the program by an `int3`. Just before, it gets a step of the same reserve and waits on ([`go_on`],
-//! `BAREMETAL_STREAM_POOL_GO_ON`).
+//! `BAREMETAL_STREAM_POOL_GO_ON`). With the reserve used up it gets more, up to the size it asked for: too much memory
+//! for a while is better than a picture that stands for ever. No step is taken back: its pages are then in use.
 
 use super::{FRAMES, PAGE, Physical, Pool, Slice, map, physical};
 use baremetal_core::switches::STREAM_POOL_STARVED;
@@ -345,8 +346,8 @@ fn watch() {
     }
 }
 
-/// The regulator whose next pass may end the program, which the calling thread is about to run. The two last conditions
-/// of the title are not looked at: that the things missing have not become fewer, and that none of them loads.
+/// The regulator whose next pass may end the program, which the calling thread is about to run. The title's other
+/// conditions are not looked at, as they are known in the pass only: how many things are missing, and whether one loads.
 ///
 /// # Safety
 /// `hold`'s promise, for `stop` too.
@@ -371,7 +372,7 @@ pub fn about_to_stop(stop: &Stop) -> bool {
         .is_some_and(|(_, books)| unsafe { stopping(books, stop) }.is_some())
 }
 
-/// Lets the title wait on instead, for as long as it takes, and gives it more pages while there are some to give. Before
+/// Lets the title wait on instead, for as long as it takes, and gives it more pages, in the end all it asked for. Before
 /// the pass, on the thread that runs it, with no lock of ours held.
 pub fn go_on(stop: &Stop) {
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -383,30 +384,36 @@ pub fn go_on(stop: &Stop) {
         return;
     };
     count(Metric::StreamPoolStops, 1);
-    // Not waited for, as in `lower`. What a step let in needs time to load before the next one.
+    // Not waited for, as in `lower`.
     let more = GROWTH.try_lock().ok().and_then(|mut growth| {
         let growth = growth.as_mut()?;
-        if growth.fed.is_some_and(|at| at.elapsed() < Watch::LOOK) {
+        let beyond = growth.relief(Instant::now())?;
+        // SAFETY: as above. The title's lock counts how often a thread takes it.
+        if unsafe { growth.feed(books) }.is_none() {
+            // No memory: the next try after the longer wait.
+            growth.limit = growth.pages;
             return None;
         }
-        growth.fed = Some(Instant::now());
-        // SAFETY: as above. The title's lock counts how often a thread takes it.
-        unsafe { growth.feed(books) }
+        count(Metric::StreamPoolBeyond, beyond.into());
+        Some(beyond)
     });
     // SAFETY: as above.
-    let [budget, used, missing, held] = unsafe {
+    let [budget, used, held] = unsafe {
         [
             read::<u64>(books.budget) >> 20,
             read::<u64>(books.used) >> 20,
-            read::<u32>(regulator + Stop::MISSING).into(),
             read::<u8>(stop.held).into(),
         ]
     };
-    if more.is_some() || !SAID.swap(true, Relaxed) {
+    if more == Some(true) {
+        tracing::warn!(
+            "stream pool: the title still stands and the reserve is used up: {budget} MiB now, for the rest of the run"
+        );
+    } else if more.is_some() || !SAID.swap(true, Relaxed) {
         tracing::warn!(
             "stream pool: the title was about to stop itself: it stands still ({held}) until things have come that do not fit, \
-             {missing} missing at its last look, and nothing is left to throw out of {used} MiB in use. It waits on, with \
-             {budget} MiB now: the picture stands until they are there"
+             and nothing is left to throw out of {used} MiB in use. It waits on, with {budget} MiB now: the picture stands \
+             until they are there"
         );
     }
     // The passes in vain count from the start again.
@@ -450,6 +457,21 @@ impl Growth {
         let circles = f64::from(self.vain) >= Self::CIRCLES * passed.as_secs_f64();
         (self.since, self.vain) = (now, 0);
         (circles && self.pages < self.most).then(|| self.most.min(self.pages + Self::STEP))
+    }
+
+    /// Whether a title about to stop itself gets a step at `now`, and if so whether it is one beyond the reserve. What the
+    /// last one let in needs time to load.
+    fn relief(&mut self, now: Instant) -> Option<bool> {
+        let beyond = self.pages >= self.limit;
+        let wait = if beyond { Watch::LONG } else { Watch::LOOK };
+        if self.pages >= self.all || self.fed.is_some_and(|at| now.duration_since(at) < wait) {
+            return None;
+        }
+        self.fed = Some(now);
+        if beyond {
+            self.limit = self.all.min(self.pages + Self::STEP);
+        }
+        Some(beyond)
     }
 
     /// One step for a title that starves: how many pages it has then, `None` if it may have no more. Those beyond the
@@ -819,6 +841,39 @@ mod tests {
         assert_eq!(locked.fetch_add(1, AcqRel) % 2, 1);
     }
 
+    #[test]
+    fn a_title_about_to_stop_gets_the_reserve_and_then_all_it_asked_for() {
+        let start = Instant::now();
+        let mut growth = Growth {
+            own: [0; 11],
+            all: 9000,
+            pages: 4500,
+            most: 4500,
+            limit: 6000,
+            fed: None,
+            since: start,
+            vain: 0,
+        };
+        // It asks every 100 ms: when it got a step, whether beyond the reserve, and how many pages it had then.
+        let mut steps = Vec::new();
+        for ms in (0..20_000).step_by(100) {
+            if let Some(beyond) = growth.relief(start + Duration::from_millis(ms)) {
+                growth.pages = growth.limit.min(growth.pages + Growth::STEP);
+                steps.push((ms, beyond, growth.pages));
+            }
+        }
+        assert_eq!(
+            steps,
+            [
+                (0, false, 5524),
+                (500, false, 6000),
+                (2500, true, 7024),
+                (4500, true, 8048),
+                (6500, true, 9000),
+            ]
+        );
+    }
+
     /// The part of the title's regulator that counts and stops, as far as [`Stop`] names it.
     #[repr(C)]
     struct Regulator {
@@ -834,7 +889,7 @@ mod tests {
         fn pass(&mut self, missing: u32, held: u8) -> bool {
             if self.vain >= Stop::PASSES {
                 let before = std::mem::replace(&mut self.missing, missing);
-                if before != 0 && missing >= before && held >= 2 {
+                if (before != 0 || missing == 0) && missing >= before && held >= 2 {
                     return true;
                 }
             }
@@ -987,7 +1042,9 @@ mod tests {
             (*title).refused = 1;
             assert_eq!((1..=9).find(|_| (*regulator).pass(7, 2)), Some(5));
             ((*regulator).vain, (*regulator).missing) = (0, 0);
-            // With us it waits for ever, gets the last step at once, and nothing beyond the limit.
+            assert_eq!((1..=9).find(|_| (*regulator).pass(0, 2)), Some(4), "nothing counted as missing");
+            ((*regulator).vain, (*regulator).missing) = (0, 0);
+            // With us it waits for ever, gets the last step at once, and the next only after 2 s.
             let mut stops = 0;
             for _ in 0..1000 {
                 if about_to_stop(&stop) {

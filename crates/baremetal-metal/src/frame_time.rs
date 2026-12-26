@@ -882,7 +882,7 @@ metrics! {
     PresentLag => ("present_lag", Ms),
     // `BAREMETAL_STREAM_POOL_MB`: MiB taken out of the title's streaming pool, its mapping calls while a request
     // did not fit in, pages without memory that got some after all, steps for a title that starved, and how often it
-    // was about to stop itself (`BAREMETAL_STREAM_POOL_GO_ON`).
+    // was about to stop itself and the steps beyond the reserve for that (`BAREMETAL_STREAM_POOL_GO_ON`).
     StreamPoolOut => ("stream_pool_out", Count),
     StreamPoolFull => ("stream_pool_full", Count),
     // `BAREMETAL_LOST_WRAPS`: entries of emptied slots cleared, which let go of a span buffer; those left as their slot holds a
@@ -893,6 +893,7 @@ metrics! {
     StreamPoolUnforeseen => ("stream_pool_unforeseen", Count),
     StreamPoolStarved => ("stream_pool_starved", Count),
     StreamPoolStops => ("stream_pool_stops", Count),
+    StreamPoolBeyond => ("stream_pool_beyond", Count),
     // `BAREMETAL_POOL_CHUNKS`: pieces of the title's pools made into Metal buffers, and how long that took.
     PieceWrap => ("piece_wrap", Ms),
     PiecesWrapped => ("pieces_wrapped", Count),
