@@ -79,6 +79,8 @@ pub(super) enum Switch {
     TexelsStay,
     TablePages,
     LowerEdge,
+    PresentBeside,
+    PresentAside,
     GrownResident,
     LoadedResident,
     TextureAtUseFast,
@@ -102,7 +104,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 84] = [
+    const ALL: [(Self, switches::Switch); 86] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -169,6 +171,8 @@ impl Switch {
         (Self::TexelsStay, switches::TEXELS_STAY),
         (Self::TablePages, switches::TABLE_PAGES),
         (Self::LowerEdge, switches::PRESENT_LOWER_EDGE),
+        (Self::PresentBeside, switches::PRESENT_BESIDE),
+        (Self::PresentAside, switches::PRESENT_BESIDE),
         (Self::GrownResident, switches::GROWN_RESIDENT),
         (Self::LoadedResident, switches::LOADED_RESIDENT),
         (Self::TextureAtUseFast, switches::TEXTURE_AT_USE_FAST),
@@ -585,6 +589,9 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_queue_fence(Switch::QueueFence.selected(overrides));
         baremetal_metal::present::set_interpolation(Switch::PresentInterpolation.selected(overrides));
         baremetal_metal::present::set_display_sync(Switch::DisplaySync.selected(overrides));
+        baremetal_metal::present::set_beside(
+            Switch::PresentBeside.selected(overrides).map(|on| u8::from(on) + u8::from(Switch::PresentAside.selected(overrides) == Some(true))),
+        );
         baremetal_metal::present::set_lower_edge(Switch::LowerEdge.selected(overrides));
         baremetal_metal::gfx::hold_placed_let_go(Switch::PlacedLetGo.selected(overrides) == Some(false));
         baremetal_metal::present::set_road_edge(Switch::RoadEdge.selected(overrides));

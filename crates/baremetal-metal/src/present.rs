@@ -14,7 +14,7 @@ use crate::present_defer::{Pair, Request, Spares, instant};
 use crate::present_interp::{dump, present_lag, when_done};
 use crate::present_pair::{Mode, Spacing};
 pub use crate::present_interp::{
-    dump_generated_before, dump_next_generated, generated_shown, set_interpolation, takes_frame_inputs,
+    dump_generated_before, dump_next_generated, generated_shown, set_beside, set_interpolation, takes_frame_inputs,
 };
 use crate::present_sync;
 pub use crate::present_cut::{set_lower_edge, set_road_edge};
@@ -694,19 +694,28 @@ impl Metal {
             .as_ref()
             .map(|i| [&i.scene, &i.depth, &i.motion].map(|t| t.view_without_srgb(self)))
             .filter(|s| s.iter().all(|t| t.textureType() == MTLTextureType::Type2D));
+        // The title's interface is on the real picture already, on a scene's generated one not.
+        let layer = inputs.as_ref().and_then(|i| i.interface.as_ref());
+        interp.alone = rest.is_empty();
+        interp.layer = layer.map(|(layer, _)| layer.view_without_srgb(self));
         let ready = interp.real_frame(&self.dev, &queue.0, &src, scene.as_ref(), std::time::Instant::now());
-        let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+        // The generated picture's draws go where it is made ([`crate::present_aside`]).
+        let aside = interp.aside.clone();
+        let cb = match &aside {
+            Some([copies, _]) => copies.clone(),
+            None => interp.buffer(&queue.0).ok_or("no command buffer")?,
+        };
+        let made = aside.as_ref().map_or(&cb, |[_, own]| own);
         self.draw_planes(surface, &cb, &spare.pictures[1], &src, &over)?;
         let generated = interp.output().filter(|_| ready).cloned();
         if let Some(generated) = &generated {
-            // The title's interface is on the real picture already, on a scene's generated one not.
-            if let Some((layer, premultiplied)) = inputs.as_ref().and_then(|i| i.interface.as_ref()) {
+            if let (Some((_, premultiplied)), Some(layer)) = (layer, interp.layer.take()) {
                 let by = if *premultiplied { MTLBlendFactor::One } else { MTLBlendFactor::SourceAlpha };
-                over.insert(0, (layer.view_without_srgb(self), by));
+                over.insert(0, (layer, by));
             }
-            self.draw_planes(surface, &cb, &spare.pictures[0], generated, &over)?;
+            self.draw_planes(surface, made, &spare.pictures[0], generated, &over)?;
             for stem in interp.dumped.drain(..) {
-                dump(&cb, &[("shown", &*spare.pictures[0]), ("shown-next", &*spare.pictures[1])], &stem);
+                dump(made, &[("shown", &*spare.pictures[0]), ("shown-next", &*spare.pictures[1])], &stem);
             }
         }
         let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
@@ -722,12 +731,16 @@ impl Metal {
             screen: interp.screen.clone(),
         });
         let (worker, pair) = (surface.acquisition.clone(), std::cell::Cell::new(Some(pair)));
-        when_done(&cb, move |_, end| {
-            if let Some(pair) = pair.take() {
+        let copies = aside.as_ref().map(|[copies, _]| copies.clone());
+        when_done(made, move |_, end| {
+            // Without its copies there is nothing to show.
+            if let Some(pair) = pair.take()
+                && copies.as_ref().is_none_or(|copies| copies.error().is_none())
+            {
                 let _ = worker.send(Request::Show(pair, end));
             }
         });
-        Ok(commit_present(surface, &cb, probe, target))
+        Ok(interp.commit(&cb, || commit_present(surface, &cb, probe, target)))
     }
 }
 
@@ -1019,6 +1032,7 @@ mod tests {
         let depth = metal.create_texture(&TextureDesc::d2(Format::R32Float, w / 2, h / 2)).unwrap();
         let (motion, depth) = (Rc::new(motion), Rc::new(depth));
         let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| std::fs::read(dir.path().join(format!("frame.{name}.ppm"))).unwrap();
         let present = |n: usize, known: bool, elsewhere: bool| {
             let drawn_on = picture(&|x, y| shown(x, y, n));
             let inputs = known.then(|| FrameInputs {
@@ -1057,6 +1071,21 @@ mod tests {
         present(9, false, false);
         let c = surface.interp.borrow().counters();
         assert_eq!((c.real, c.ready, c.no_inputs, c.failed), (10, 5, 2, 0), "{c:?}");
+        // The same pictures from a queue of their own, also right after frames without inputs.
+        let usual = ["shown", "shown-next"].map(file);
+        set_beside(Some(2));
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::Scene);
+        (0..7).for_each(|n| present(n, true, false));
+        surface.interp.borrow_mut().dumped.push(dir.path().join("frame"));
+        present(7, true, false);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let own = ["shown", "shown-next"].map(file);
+        present(8, true, true);
+        present(9, false, false);
+        set_beside(None);
+        let c = surface.interp.borrow().counters();
+        assert_eq!((c.real, c.ready, c.no_inputs, c.failed), (10, 5, 2, 0), "{c:?}");
+        assert!(usual == own, "a queue of their own gives other pictures");
     }
 
     /// [`HIDDEN`] is the process's: the tests that present take turns.

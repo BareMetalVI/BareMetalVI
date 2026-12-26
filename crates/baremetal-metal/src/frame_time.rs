@@ -1058,6 +1058,13 @@ metrics! {
     InterpGpu => ("interp_gpu", Ms),
     // Planes of the title's laid over the first one (`BAREMETAL_INTERFACE_PLANE`).
     PlanesOver => ("planes_over", Count),
+    // `BAREMETAL_PRESENT_BESIDE`: generated pictures made from a copy of the title's depth (1) or on a queue of their own (2),
+    // those made the usual way all the same, and our buffers on the title's queue that found the last made picture not done.
+    InterpBeside => ("interp_beside", Count),
+    InterpWaits => ("interp_waits", Count),
+    InterpHeld => ("interp_held", Count),
+    // Of `interp_gpu`, the time in which buffers of the title's ran too: what they did not wait. With the switch off as well.
+    InterpShared => ("interp_shared", Ms),
     // Pixels at the lower edge of generated pictures that BAREMETAL_PRESENT_LOWER_EDGE changed.
     InterpEdgePx => ("interp_edge_px", Count),
     // The same of BAREMETAL_PRESENT_ROAD_EDGE.
@@ -1336,6 +1343,7 @@ impl Metric {
                     | Self::ClearsFolded | Self::GateEncoders
                     | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag
                     | Self::PlanesOver | Self::InterpEdgePx | Self::InterpRoadPx
+                    | Self::InterpBeside | Self::InterpWaits | Self::InterpHeld | Self::InterpShared
                     | Self::OverNeedMb | Self::OverMetalMb
                     | Self::TargetsLetGo | Self::TargetsMadeAgain | Self::TargetsKeptForContents | Self::TargetsLetGoMb | Self::TargetsPickedMb
                     | Self::TargetsLetGoWrong
@@ -1866,6 +1874,7 @@ pub(crate) fn completed(
     TOTAL.max(Metric::CbLatencyMax, latency);
     submission.execution(gpu_start, gpu_end);
     if valid_timestamps(gpu_start, gpu_end) {
+        crate::present_aside::title_ran(gpu_start, gpu_end);
         TOTAL.add(Metric::Gpu, ((gpu_end - gpu_start) * 1e9) as u64);
         TOTAL.gpu_range((gpu_start * 1e9) as u64, (gpu_end * 1e9) as u64);
     }

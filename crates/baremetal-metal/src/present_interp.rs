@@ -34,6 +34,7 @@
 
 use crate::frame_time::{Metric, count};
 use crate::gfx::Texture;
+use crate::present_aside::{Buffer, Side, made_ran};
 use crate::metalfx_interpolate::{InterpolateDesc, InterpolateFrame, Interpolator};
 use crate::present_cut::{CutDetector, LowerEdge, lower_edge};
 use crate::present_defer::{OnScreen, dump_shown};
@@ -47,7 +48,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -96,6 +97,27 @@ pub fn set_interpolation(on: Option<bool>) {
     OFF.store(on == Some(false), Relaxed);
 }
 
+/// `BAREMETAL_PRESENT_BESIDE` in this A/B phase: its value and 1, or 0 as the run was started.
+static BESIDE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_beside(level: Option<u8>) {
+    BESIDE.store(level.map_or(0, |level| 1 + level), Relaxed);
+}
+
+/// 1: the interpolator reads our copy of the title's depth, not the title's own. 2: and made pictures have a
+/// queue of their own ([`crate::present_aside`]).
+fn beside() -> u8 {
+    static LAUNCH: OnceLock<u8> = OnceLock::new();
+    match BESIDE.load(Relaxed) {
+        0 => *LAUNCH.get_or_init(|| match &*baremetal_core::switches::PRESENT_BESIDE.value() {
+            "1" => 1,
+            "2" => 2,
+            _ => 0,
+        }),
+        phase => phase - 1,
+    }
+}
+
 /// Whether a surface took `scene` from the switch.
 static SCENE: AtomicBool = AtomicBool::new(false);
 
@@ -124,6 +146,9 @@ struct Gpu {
     cur: usize,
     /// The constant depth, unless the title gives its own.
     depth: Option<Tex>,
+    /// Our copies of the title's depth and of its interface ([`beside`]), once they were made.
+    depth_copy: Option<Tex>,
+    layer_copy: Option<Tex>,
     /// No motion, or the title's as MetalFX can take it.
     motion: Tex,
     output: Tex,
@@ -175,6 +200,15 @@ pub(crate) struct FrameInterp {
     pub(crate) waited: bool,
     /// What the title made the frame of that present from, in `scene`.
     pub(crate) inputs: Option<FrameInputs<Rc<Texture>>>,
+    /// Whether nothing but [`Self::layer`] goes over the next generated picture: only then can a queue of its
+    /// own draw it.
+    pub(crate) alone: bool,
+    /// The title's interface for it, or our copy once [`Self::aside`] is to draw it.
+    pub(crate) layer: Option<Tex>,
+    side: Option<Side>,
+    /// The copies for the frame under way, on the title's queue, and what our own does with them. Neither is
+    /// committed: [`Self::commit`].
+    pub(crate) aside: Option<[Buffer; 2]>,
     /// Where the pictures shown next are to be saved, beside those they were made from.
     pub(crate) dumped: Vec<PathBuf>,
     /// The counters at the last log line, and how long the frames since then took, without pauses.
@@ -194,6 +228,10 @@ impl FrameInterp {
             called: None,
             waited: false,
             inputs: None,
+            alone: false,
+            layer: None,
+            side: None,
+            aside: None,
             dumped: Vec::new(),
             logged: Counters::default(),
             lasted: Duration::ZERO,
@@ -232,6 +270,9 @@ impl FrameInterp {
         now: Instant,
     ) -> bool {
         self.pair.counters.no_pair += u64::from(std::mem::take(&mut self.waited));
+        if self.aside.take().is_some() {
+            self.pair.reset(); // Never committed: a draw into it was refused, and its picture is missing.
+        }
         if self.pair.mode() == Mode::Scene && scene.is_none() {
             self.lasted += self.pair.skip(now);
             self.log();
@@ -275,16 +316,49 @@ impl FrameInterp {
         scene: Option<&Scene>,
         step: Step,
     ) -> Option<bool> {
-        let Some(g) = &mut self.gpu else {
+        if self.gpu.is_none() {
             self.pair.failed();
             return None;
+        }
+        let level = scene.map_or(0, |_| beside());
+        let new = level == 2 && self.side.is_none();
+        let mut own = match &self.side {
+            Some(side) if level == 2 && self.alone => side.buffer(),
+            _ => None,
         };
-        let cb = queue.commandBuffer()?;
+        if new {
+            // This frame still goes the usual way, but tells ours when it is done: what it writes is read next.
+            self.side = Side::new(&queue.device());
+        }
+        let cb = self.buffer(queue)?;
+        let g = self.gpu.as_mut()?;
         let blit = cb.blitCommandEncoder()?;
         // SAFETY: the same format, size and sample count (the picture was made from `src`).
         unsafe { blit.copyFromTexture_toTexture(src, &g.pictures[g.cur]) };
+        let copied = match (scene, step) {
+            (Some([_, depth, _]), Step::Encode { .. }) if level > 0 => {
+                let usage = g.it.usage()[1] | MTLTextureUsage::ShaderRead;
+                let copied = copy(&blit, depth, &mut g.depth_copy, usage);
+                let layer = match (&own, &self.layer) {
+                    (Some(_), Some(layer)) => copy(&blit, layer, &mut g.layer_copy, MTLTextureUsage::ShaderRead),
+                    _ => None,
+                };
+                own = own.filter(|_| copied.is_some() && layer.is_some() == self.layer.is_some());
+                if own.is_some() {
+                    self.layer = layer;
+                }
+                let beside = if level == 2 { own.is_some() } else { copied.is_some() };
+                if !new {
+                    count(if beside { Metric::InterpBeside } else { Metric::InterpWaits }, 1);
+                }
+                copied
+            }
+            _ => None,
+        };
         blit.endEncoding();
-        g.cut.luma(&cb, &g.pictures[g.cur], g.cur)?;
+        // Where all that reads our copies alone goes.
+        let work = own.as_ref().unwrap_or(&cb);
+        g.cut.luma(work, &g.pictures[g.cur], g.cur)?;
         let mut shown = false;
         if let Step::Encode {
             reset,
@@ -295,7 +369,7 @@ impl FrameInterp {
             let depth = match scene {
                 Some([_, depth, motion]) => {
                     g.cut.motion(&cb, motion, &g.motion)?;
-                    depth
+                    copied.as_ref().unwrap_or(depth)
                 }
                 None => g.depth.as_ref()?,
             };
@@ -323,25 +397,27 @@ impl FrameInterp {
                 slot: g.cur,
                 road,
             });
-            g.cut.compare(&cb, g.cur)?;
-            let encoded = g.it.encode(&cb, &frame).and_then(|()| {
-                g.compared = Some((cb.clone(), g.cur));
-                g.cut.hold(&cb, &g.pictures[g.cur], &g.output, edge)
+            g.cut.compare(work, g.cur)?;
+            let encoded = g.it.encode(work, &frame).and_then(|()| {
+                g.compared = Some((work.clone(), g.cur));
+                g.cut.hold(work, &g.pictures[g.cur], &g.output, edge)
             });
             match encoded {
                 Ok(()) => {
                     count(Metric::InterpEncodes, 1);
                     shown = ready && self.pair.mode().shows();
                     if ready {
-                        let mut pictures = vec![
+                        let pictures = [
                             ("interp-prev", &*g.pictures[g.cur ^ 1]),
                             ("interp", &*g.output),
                             ("interp-next", &*g.pictures[g.cur]),
                         ];
-                        pictures.extend(scene.iter().flat_map(|[_, d, m]| [("depth", &**d), ("motion", &**m)]));
                         let next = DUMP.lock().unwrap_or_else(|e| e.into_inner()).take();
                         for stem in next.into_iter().chain(listed(self.pair.counters.real)) {
-                            dump(&cb, &pictures, &stem);
+                            dump(work, &pictures, &stem);
+                            if let Some([_, d, m]) = scene {
+                                dump(&cb, &[("depth", &**d), ("motion", &**m)], &stem);
+                            }
                             self.dumped.push(stem);
                         }
                         if let (Some([_, d, m]), Some(dir)) = (scene, dump_shown()) {
@@ -360,15 +436,48 @@ impl FrameInterp {
             }
         }
         let time = self.time.clone();
-        when_done(&cb, move |start, end| {
+        when_done(work, move |start, end| {
+            made_ran(start, end);
             let ns = ((end - start) * 1e9) as u64;
             time.ns.fetch_add(ns, Relaxed);
             time.n.fetch_add(1, Relaxed);
             count(Metric::InterpGpu, ns);
         });
-        cb.commit();
         g.cur ^= 1;
+        if let Some(own) = own {
+            self.aside = Some([cb, own]);
+        } else {
+            if let Some(side) = &mut self.side {
+                side.tell(&cb);
+            }
+            cb.commit();
+        }
         Some(shown)
+    }
+
+    /// A command buffer on the title's `queue` for what we do there: it starts after the made picture on our
+    /// own, if that is not done.
+    pub(crate) fn buffer(&self, queue: &ProtocolObject<dyn MTLCommandQueue>) -> Option<Buffer> {
+        let cb = queue.commandBuffer()?;
+        if let Some(side) = &self.side {
+            side.after_made(&cb);
+        }
+        Some(cb)
+    }
+
+    /// Commits `cb`, the last on the title's queue for this frame, with `commit`, and then what waits for it on
+    /// our own. `commit` returns whether it did: at a stop neither is.
+    pub(crate) fn commit(&mut self, cb: &ProtocolObject<dyn MTLCommandBuffer>, commit: impl FnOnce() -> bool) -> bool {
+        if let Some(side) = &mut self.side {
+            side.tell(cb);
+        }
+        let committed = commit();
+        if let (Some([_, own]), Some(side), true) = (self.aside.take(), &mut self.side, committed)
+            && let Some(_running) = crate::gfx::RESIDENCY.changes()
+        {
+            side.commit(&own);
+        }
+        committed
     }
 
     /// Every [`LOG_EVERY`] real frames, the counters since the last line.
@@ -497,6 +606,8 @@ impl Gpu {
                 Some(_) => None,
                 None => Some(tex(desc.depth, input, depth | target)?),
             },
+            depth_copy: None,
+            layer_copy: None,
             motion: tex(desc.motion, input, motion | target | MTLTextureUsage::ShaderWrite)?,
             // A render target too: the hold copies the real picture over it at a cut.
             output: tex(format, output, out | read | target)?,
@@ -552,6 +663,42 @@ impl Gpu {
         cb.commit();
         Some(())
     }
+}
+
+/// Encodes the copy of `from`, a texture of the title's, into `to`, which is made for it with `usage`, so that
+/// nothing of the title's is read for as long as a made picture takes. `None`: it is seen with a swizzle, which
+/// a copy would lose.
+fn copy(
+    blit: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+    from: &Tex,
+    to: &mut Option<Tex>,
+    usage: MTLTextureUsage,
+) -> Option<Tex> {
+    use MTLTextureSwizzle as S;
+    let (seen, [width, height], format) = (from.swizzle(), size(from), from.pixelFormat());
+    // The shaders read the red of a depth and no other channel.
+    let depth = DEPTHS.contains(&format);
+    if seen.red != S::Red || !depth && [seen.green, seen.blue, seen.alpha] != [S::Green, S::Blue, S::Alpha] {
+        return None;
+    }
+    if to.as_ref().is_none_or(|to| size(to) != [width, height] || to.pixelFormat() != format) {
+        // SAFETY: the size and format of a texture there is.
+        let td = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, width, height, false)
+        };
+        td.setStorageMode(MTLStorageMode::Private);
+        td.setUsage(usage);
+        *to = from.device().newTextureWithDescriptor(&td);
+    }
+    let to = to.clone()?;
+    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+    // SAFETY: the first level of both, of one size and format.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            from, 0, 0, origin, MTLSize { width, height, depth: 1 }, &to, 0, 0, origin,
+        )
+    };
+    Some(to)
 }
 
 /// Where the next midpoint is saved: the frame dump's file ([`dump_next_generated`]).

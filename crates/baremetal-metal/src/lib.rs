@@ -43,6 +43,8 @@ mod pass_timing;
 #[cfg(target_os = "macos")]
 pub mod present;
 #[cfg(target_os = "macos")]
+mod present_aside;
+#[cfg(target_os = "macos")]
 mod present_cut;
 #[cfg(target_os = "macos")]
 mod present_defer;
