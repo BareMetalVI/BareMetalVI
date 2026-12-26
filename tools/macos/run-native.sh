@@ -319,8 +319,9 @@ fi
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
 export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
 export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
-# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
-if [[ -z "${BAREMETAL_KEYS+x}" ]]; then
+# A run with nobody at the keys (--seconds or --headless) presses Enter (the pad's A) every 2 s from 4 s to 80 s
+# unless BAREMETAL_KEYS is set. With a person there, such presses could skip the first film.
+if [[ -z "${BAREMETAL_KEYS+x}" ]] && (( decimal_seconds > 0 || ${#headless[@]} )); then
   export BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)"
 fi
 export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"

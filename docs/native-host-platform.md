@@ -23,10 +23,11 @@ The game window shows shader preparation progress when available and
 **Starting game…** until the **Account Picker / Player** screen is presented.
 For Series 1.0.2.1, the host checks whether the account-picker handler appears
 in the engagement event's listener list and then waits for a Metal drawable to
-reach the window. Other builds use their first presented drawable. Both
-windowed and headless launches press Enter (the pad's A) every two seconds from
+reach the window. Other builds use their first presented drawable. Launches with
+`--seconds` or `--headless` press Enter (the pad's A) every two seconds from
 4 to 80 seconds after input starts, so the picker can accept a press after its
-transition. An explicit `BAREMETAL_KEYS` value takes precedence in either mode.
+transition; in any other launch the player presses it. An explicit
+`BAREMETAL_KEYS` value takes precedence in every mode.
 
 **Launch** saves the game path, an Automatic, Series S, or Series X console
 profile, and the initial window mode. **Open game in** defaults to **Windowed**

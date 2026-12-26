@@ -167,7 +167,7 @@ The script checks the Xcode command line tools, rustup and the Metal Shader Conv
 tools/macos/run-native.sh /path/to/your/title/folder
 ```
 
-A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
+A window opens. At the first screens, press Enter (the pad's A) yourself. The log is saved under `runs/`.
 
 The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
 

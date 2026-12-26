@@ -596,7 +596,9 @@ test_start_button_preference() {
 printf '%s' "${BAREMETAL_KEYS-unset}" > "$RECORD"
 FIXTURE
   run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,6:Enter,*,80:Enter ]] || fail "windowed default keys changed"
+  [[ "$rc" == 0 && $(cat "$RECORD") == unset ]] || fail "a run with a person at the keys pressed Enter by itself"
+  run_script run-native.sh --seconds 60 "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,6:Enter,*,80:Enter ]] || fail "timed default keys changed"
   run_script run-native.sh --headless "$input"
   [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,* ]] || fail "headless default keys changed"
   BAREMETAL_KEYS= run_script run-native.sh --headless "$input"
