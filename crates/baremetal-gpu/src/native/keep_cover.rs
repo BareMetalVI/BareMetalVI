@@ -12,6 +12,53 @@
 use super::*;
 use table_clean::Dependencies;
 
+type Bytes = (u64, u64);
+type ResourceChange = (usize, Option<Bytes>, Option<Bytes>);
+const HISTORY: usize = 256;
+
+#[derive(Default)]
+pub(super) struct History {
+    spans: VecDeque<(u64, Bytes)>,
+    resources: VecDeque<(u64, ResourceChange)>,
+}
+
+fn note<T>(log: &mut VecDeque<(u64, T)>, serial: u64, change: T) {
+    // A scheduled off turn can leave a hole even in a short log.
+    if log.back().is_some_and(|last| last.0.checked_add(1) != Some(serial)) {
+        log.clear();
+    }
+    if log.len() == HISTORY {
+        log.pop_front();
+    }
+    log.push_back((serial, change));
+}
+
+fn since<T>(log: &VecDeque<(u64, T)>, was: u64, now: u64) -> Option<impl Iterator<Item = &T>> {
+    let n = usize::try_from(now.checked_sub(was)?).ok()?;
+    if n > log.len() || n != 0 && log.back()?.0 != now {
+        return None;
+    }
+    Some(log.iter().rev().take(n).map(|item| &item.1))
+}
+
+impl<F> SlotRuns<F> {
+    pub(in crate::native) fn changes(&self) -> PrepMode {
+        use crate::native::ab::Switch;
+        let mode = Switch::CoverChanges.mode(self.changes);
+        if mode != PrepMode::Off && Switch::KeepCover.enabled(self.keep) { mode } else { PrepMode::Off }
+    }
+
+    pub(in crate::native) fn note_span(&self, serial: u64, (start, len): (usize, usize)) {
+        if self.changes() != PrepMode::Off {
+            note(&mut self.history.borrow_mut().spans, serial, (start as u64, len as u64));
+        }
+    }
+
+    pub(in crate::native) fn note_resource(&self, serial: u64, key: usize, old: Option<Bytes>, new: Option<Bytes>) {
+        note(&mut self.history.borrow_mut().resources, serial, (key, old, new));
+    }
+}
+
 /// The pages that the slots of this submission show.
 #[derive(Default)]
 pub(super) struct Reach {
@@ -64,6 +111,115 @@ impl Reach {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    pub(in crate::native) fn span_removed(&self, range: (usize, usize)) {
+        if self.slots.changes() != PrepMode::Off {
+            let serial = self.spans_made.get().checked_add(1).expect("span version overflow");
+            self.spans_made.set(serial);
+            self.slots.note_span(serial, range);
+        }
+    }
+
+    // Twins can serve several texture keys. Inserting or removing an own buffer can
+    // change which predecessor an address lookup finds even beyond that buffer's end.
+    pub(super) fn cover_aliases(&self) -> (u64, u64, usize) {
+        (self.twins_version.get(), self.own_made.get(), self.own.borrow().len())
+    }
+
+    // The page reach alone omits images, unresolved records and buffers named by object.
+    // Check the records used by the original scan, including slots of later commands.
+    fn changes_clear<'a>(
+        &self,
+        wanted: impl Iterator<Item = (*const (), &'a Wanted)>,
+        reach: &Reach,
+        was: Dependencies,
+        now: Dependencies,
+    ) -> bool {
+        let history = self.slots.history.borrow();
+        let (Some(spans), Some(resources)) = (
+            since(&history.spans, was.spans, now.spans),
+            since(&history.resources, was.resources, now.resources),
+        ) else {
+            frame_time::count(Metric::CoverChangesOverflow, 1);
+            return false;
+        };
+        if self.slots.aliases.get() != self.cover_aliases() {
+            return false;
+        }
+        let mut keys = baremetal_core::fast_hash::HashSet::default();
+        let mut ranges = Vec::new();
+        ranges.extend(spans.copied());
+        for &(key, old, new) in resources {
+            keys.insert(key);
+            ranges.extend(old);
+            ranges.extend(new);
+        }
+        for (start, len) in &mut ranges {
+            let Some(end) = start.checked_add(*len) else { return false };
+            if *len == 0 || reach.shows(*start as usize, end as usize) {
+                return false;
+            }
+            *len = end;
+        }
+        let clear = |addr: u64, len: u64| {
+            addr.checked_add(len).is_some_and(|end| {
+                !ranges.iter().any(|&(from, to)| addr < to && from < end)
+            })
+        };
+        let heaps = self.heaps.borrow();
+        let kept = self.slots.kept.borrow();
+        let records = crate::descriptor::view_records();
+        for (of, wanted) in wanted.filter(|w| !w.1.list.is_empty()) {
+            let Some(heap) = heaps.iter().find(|h| Rc::as_ptr(h).cast() == of) else { return false };
+            if heap.kind == HeapKind::Sampler { continue; }
+            let Some((_, slots, _)) = kept.iter().find(|k| k.0 == of) else { return false };
+            if !self.reads_heap(heap) || matches!(heap.records.get(), crate::native::list::Records::Released)
+                || slots.len() != wanted.list.iter().map(|w| w.1.count_ones() as usize).sum::<usize>()
+            {
+                return false;
+            }
+            let pending = heap.pending_mirror.borrow();
+            let handed = heap.handed.borrow();
+            let images = heap.images.borrow_mut();
+            let light = heap.light.borrow();
+            let own = heap.own_buffers.borrow();
+            for &(index, slot) in slots {
+                let Some(slot) = slot else { return false };
+                if pending.contains_key(&index) || handed.unfinished(index)
+                    || images.of.get(&index).is_some_and(|key| keys.contains(key))
+                    || light.shown(index).and_then(|v| v.1).is_some_and(|key| keys.contains(&key))
+                    || own.of.get(&index).is_some_and(|key| keys.contains(key))
+                    || self.read_guest_slot(heap, index, true).is_none_or(|current| {
+                        current[..16] != slot[..16] || slot[12..16] != [0; 4] && current != slot
+                    })
+                {
+                    return false;
+                }
+                let record = slot[..12].try_into().expect("12 bytes");
+                if record == [0; 12] || is_freelist_slot(&record, heap.count) { continue; }
+                let direct = guest_descriptors::direct_record(&record);
+                if (direct || slot[12..16] != [0; 4]) && !valid_slot(&slot) { return false; }
+                if direct {
+                    let (addr, len, _) = vsharp_range(words(slot[16..].try_into().expect("16 bytes")));
+                    if !clear(addr, len) { return false; }
+                    continue;
+                }
+                let Ok(view) = records.get(record) else { return false };
+                use crate::descriptor::View;
+                match view {
+                    View::Shader(key, _) if keys.contains(key) => return false,
+                    View::Unordered(key, counter, _) if keys.contains(key) || keys.contains(counter) => return false,
+                    _ => {}
+                }
+                match decode(view, &self.resources.borrow()) {
+                    Some(Decoded::Image { resource, .. }) if !keys.contains(&resource) => {}
+                    Some(Decoded::Buffer { addr, size }) if clear(addr, u64::from(size)) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     fn lost_cover(&self, cause: Metric) {
         if self.slots.local() != PrepMode::Off && self.slots.loss.get().is_none() {
             self.slots.loss.set(Some(cause));
@@ -114,8 +270,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         clean && !verify
     }
 
-    /// For a command that finds the cover out of date: whether it holds all the same, as only mappings have changed since and
-    /// none under a slot of this submission. Then it holds for the mappings of now.
+    /// Renew only a complete cover across changes outside the submission's reach.
     #[cold]
     pub(in crate::native) fn keep_cover(&self) -> bool {
         if !crate::native::ab::Switch::KeepCover.enabled(self.slots.keep) {
@@ -133,7 +288,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// [`Self::keep_cover`] for the slots `wanted` of this submission, read under `was`.
     fn keep_cover_of<'a>(
         &self,
-        wanted: impl Iterator<Item = (*const (), &'a Wanted)>,
+        wanted: impl Iterator<Item = (*const (), &'a Wanted)> + Clone,
         was: Dependencies,
         now: Dependencies,
     ) -> bool {
@@ -141,11 +296,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if reach.keeps == Some(false) {
             return false;
         }
-        if (Dependencies {
-            memory: now.memory,
-            ..was
-        }) != now
-        {
+        let made = was.resources != now.resources || was.spans != now.spans;
+        if made && self.slots.changes() == PrepMode::Off {
             frame_time::count(Metric::CoverMade, 1);
             self.lost_cover(if was.resources != now.resources {
                 Metric::LateResources
@@ -156,16 +308,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let first = reach.keeps.is_none();
         let known = reach.keeps.unwrap_or_else(|| {
-            let known = self.find_reach(wanted, &mut reach);
+            let known = self.find_reach(wanted.clone(), &mut reach);
             reach.pages.sort();
             known
         });
         let changed = self.memory.changed_since(was.memory).filter(|_| known);
         let clear = changed.as_ref()
             .is_some_and(|changed| !changed.iter().any(|&(from, to)| reach.shows(from, to)));
-        let kept = clear && (self.slots.wide != PrepMode::Verify || self.shows_present(&reach, now));
+        let kept = clear && (!made || (self.changes_clear(wanted, &reach, was, now)
+            && self.batch_dependencies() == now))
+            && (self.slots.wide != PrepMode::Verify || self.shows_present(&reach, now));
+        if made {
+            frame_time::count(if kept { Metric::CoverKeptChanged } else { Metric::CoverLostChanged }, 1);
+            if kept && self.slots.changes() == PrepMode::Verify {
+                self.slots.checking_changes.set(true);
+            }
+        }
         if !kept {
-            self.lost_cover(if !known {
+            self.lost_cover(if was.resources != now.resources {
+                Metric::LateResources
+            } else if was.spans != now.spans {
+                Metric::LateSpans
+            } else if !known {
                 Metric::LateUnknown
             } else if changed.is_none() {
                 Metric::LateHistory
@@ -186,12 +350,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         frame_time::count(metric, 1);
         // For `verify` each command reads its tables again, which it does not where they are marked for the mappings of now.
-        if kept && self.slots.mode == PrepMode::Verify {
+        if kept && (self.slots.mode == PrepMode::Verify || self.slots.checking_changes.get()) {
             self.clean_tables.covered.set(Some(now));
         } else if kept {
             self.clean_tables.renew(was, now);
         }
         kept
+    }
+
+    // Keep the baseline's marks and writes. Compare actual texture words too:
+    // will_show alone reduces all non-null images to the same value.
+    pub(in crate::native) fn check_changes(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        late: impl FnOnce(),
+    ) -> bool {
+        if !self.slots.checking_changes.get() || !self.slots.on.get() {
+            return false;
+        }
+        let shown = |heap: &NativeHeap<B>, index| (
+            self.backend.argument_words(&heap.heap, index),
+            heap.light.borrow().shown(index).map(|v| v.1)
+                .unwrap_or_else(|| heap.images.borrow_mut().of.get(&index).copied()),
+            self.will_show(heap, index),
+        );
+        let mut before = Vec::new();
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(heap, first)) = r else { continue };
+            for index in Self::table_span(heap, slot, *first, binding) {
+                before.push((heap, index, shown(heap, index)));
+            }
+        }
+        late();
+        let different = before.into_iter().filter(|&(heap, index, was)| shown(heap, index) != was).count();
+        if different != 0 {
+            frame_time::count(Metric::CoverChangesMismatch, different as u64);
+            self.clean_tables.covered.set(None);
+        }
+        true
     }
 
     fn keeps_wide(&self) -> bool {
@@ -209,6 +406,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let now = self.batch_dependencies();
+        // A creation during the scan can affect a slot already read. Finish a stable round first.
+        if self.slots.changes() != PrepMode::Off && (was.resources != now.resources || was.spans != now.spans) {
+            return false;
+        }
         let wanted = heaps.iter().map(|h| (Rc::as_ptr(&h.0).cast(), &h.2));
         if !self.keep_cover_of(wanted, was, now) {
             // The next reading is of other mappings.
@@ -470,6 +671,7 @@ mod tests {
     fn world(mode: PrepMode, keep: bool) -> World {
         let mut world = World::new((mode, true)).names();
         world.host.slots.keep = keep;
+        world.host.slots.changes = PrepMode::Off;
         world.host.slots.wide = PrepMode::Off;
         world.host.backend.jobs.replace(Some(VecDeque::new()));
         world.host.backend.recalls.set(true);
@@ -574,6 +776,95 @@ mod tests {
         world.record(7, &texture_view(TEXTURES[0], false));
         world.record(8, &View::Constant(0, 256));
         world.records[9] = [0; 8];
+    }
+
+    #[test]
+    fn history_requires_every_serial_even_after_an_off_turn() {
+        let mut log = VecDeque::new();
+        let last = HISTORY as u64 + 1;
+        for serial in 1..=last { note(&mut log, serial, serial); }
+        assert!(since(&log, 0, last).is_none());
+        assert_eq!(since(&log, 1, last).unwrap().count(), HISTORY);
+        assert!(since(&log, last, last + 1).is_none());
+        note(&mut log, last + 2, 42);
+        assert!(since(&log, last, last + 2).is_none());
+        assert_eq!(since(&log, last + 1, last + 2).unwrap().next(), Some(&42));
+    }
+
+    #[test]
+    fn changes_check_the_whole_submission_and_verify_really_reads_again() {
+        for mode in [On, Verify] {
+            let mut w = world(On, true);
+            fill(&mut w);
+            w.host.slots.changes = mode;
+            prepare(&w, &[(0, 1, None); 2], |_| {
+                w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+                w.host.span_removed((ELSEWHERE as usize, 0x10000));
+            });
+            assert_eq!(keeps(&w), Some(true));
+            assert_eq!(w.heap.is_pure(0), mode == On);
+            prepare(&w, &[(0, 1, None), (0, 1, None), (7, 1, None)], |_| {
+                w.host.register_texture(TEXTURES[0], &Rc::new(TEXTURES[2]));
+            });
+            assert_eq!(keeps(&w), Some(false), "only the last command names the texture");
+        }
+    }
+
+    #[test]
+    fn verify_drops_a_wrong_entry_and_keeps_the_late_result() {
+        let mut w = world(On, true);
+        fill(&mut w);
+        w.host.slots.changes = Verify;
+        let list = w.list(&[(0, 1, None)]);
+        let _tables = w.host.clean_tables.begin(true);
+        w.host.take_slots(&[&list]);
+        let mut check = w.host.batch_tables(&[&list]);
+        let (entries, _) = w.host.direct_pool_slots(&w.heap).unwrap();
+        let expected = w.shown(0).0.0;
+        // SAFETY: slot zero belongs to this test's heap and has no GPU writer.
+        unsafe { entries.write([1, 0, 256]) };
+        w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+        for (root, binding) in w.host.table_commands(&[&list]) {
+            check.sync_tables(&w.host, root, binding);
+        }
+        assert_eq!(keeps(&w), Some(true));
+        assert!(w.host.clean_tables.covered.get().is_none());
+        assert_eq!(w.shown(0).0.0, expected);
+    }
+
+    #[test]
+    fn both_ends_of_a_move_and_a_release_invalidate_address_only_views() {
+        for change in 0..5 {
+            let mut w = world(On, true);
+            fill(&mut w);
+            w.host.slots.changes = On;
+            let here = 0x7000_0400;
+            w.host.register_buffer(42, if change == 1 { ELSEWHERE } else { here }, 256);
+            prepare(&w, &[(0, 1, None); 2], |_| match change {
+                0 => w.host.register_buffer(42, ELSEWHERE, 256),
+                1 => w.host.register_buffer(42, here, 256),
+                2 => w.host.forget_resource(42),
+                3 => w.host.span_removed((here as usize, 256)),
+                _ => {
+                    for _ in 0..=HISTORY { w.host.register_buffer(43, ELSEWHERE, 256); }
+                }
+            });
+            assert_eq!(keeps(&w), Some(false), "change {change}");
+        }
+    }
+
+    #[test]
+    fn a_store_without_an_invalidation_cannot_hide_behind_an_unrelated_change() {
+        let mut w = world(On, true);
+        fill(&mut w);
+        w.host.slots.changes = On;
+        let slot = std::ptr::from_mut(&mut w.records[0]);
+        prepare(&w, &[(0, 1, None); 2], |_| {
+            // SAFETY: the test owns this slot and only this thread uses it.
+            write_guest_slot(unsafe { &mut *slot }, u32::MAX, 1, cbv_vsharp(ELSEWHERE, 256));
+            w.host.register_texture(TEXTURES[1], &Rc::new(TEXTURES[2]));
+        });
+        assert_eq!(keeps(&w), Some(false));
     }
 
     #[test]

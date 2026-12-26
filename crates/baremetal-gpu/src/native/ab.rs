@@ -96,11 +96,12 @@ pub(super) enum Switch {
     TextureSplit,
     RoadEdge,
     PlacedIndex,
+    CoverChanges,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 82] = [
+    const ALL: [(Self, switches::Switch); 83] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -183,6 +184,7 @@ impl Switch {
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
         (Self::PlacedIndex, switches::PLACED_INDEX),
+        (Self::CoverChanges, switches::COVER_CHANGES),
     ];
 
     /// The switch whose full name is `name`.

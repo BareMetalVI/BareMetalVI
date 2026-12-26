@@ -73,6 +73,10 @@ pub(super) struct SlotRuns<F> {
     wide: PrepMode,
     /// `BAREMETAL_KEEP_COVER_LOCAL` at the start ([`Self::local`]).
     local: PrepMode,
+    changes: PrepMode,
+    history: RefCell<keep_cover::History>,
+    checking_changes: Cell<bool>,
+    aliases: Cell<(u64, u64, usize)>,
     loss: Cell<Option<Metric>>,
     reach: RefCell<keep_cover::Reach>,
     /// Whether this submission goes the new way.
@@ -92,7 +96,7 @@ pub(super) struct SlotRuns<F> {
     /// Runs before each of the two scans.
     #[cfg(test)]
     meanwhile: RefCell<Option<Box<dyn FnMut()>>>,
-    /// `verify`: the slots of each heap as this submission read them, and which of them a command has reached.
+    /// Original records for cover changes. In verify mode also track which slots a command reached.
     kept: RefCell<Vec<(*const (), SlotBytes, Vec<bool>)>>,
     /// `verify`: the slots the shaders of this submission say they read of each table.
     declared: RefCell<Vec<(*const (), Range<usize>)>>,
@@ -118,6 +122,8 @@ impl<F> SlotRuns<F> {
             copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
             threads: slot_threads::Threads::launch(), pieces: baremetal_core::switches::SLOT_PIECES.on(),
             keep: baremetal_core::switches::KEEP_COVER.on(),
+            changes: PrepMode::read(&baremetal_core::switches::COVER_CHANGES),
+            history: RefCell::default(), checking_changes: Cell::new(false), aliases: Cell::default(),
             local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None),
             wide: PrepMode::read(&baremetal_core::switches::KEEP_COVER_WIDE), reach: RefCell::default(),
             on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
@@ -785,6 +791,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare };
         self.slots.declared.borrow_mut().clear();
         self.slots.reach.borrow_mut().forget();
+        self.slots.checking_changes.set(false);
         if self.slots.local() != PrepMode::Off { self.clean_tables.uncovered.set(None); }
         self.claim_queued_guest_views_unless(|heap, slots| {
             let (_, reads, wanted) = gathered.of(self, heap);
@@ -818,6 +825,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let deps = self.batch_dependencies();
             let mut clean = true;
             self.slots.kept.borrow_mut().clear();
+            if self.slots.changes() != PrepMode::Off {
+                self.slots.aliases.set(self.cover_aliases());
+            }
             for (heap, reads, wanted) in &heaps {
                 clean &= if *reads { self.read_heap(heap, wanted) } else { self.read_tables(heap, wanted) };
             }
@@ -861,7 +871,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.ensure_pairs_written(heap) { return self.read_tables(heap, wanted); }
         let Some((entries, _)) = self.direct_pool_slots(heap) else { return false };
         let (threads, compare) = self.slots.threads.now(&wanted.list);
+        let changes = self.slots.changes() != PrepMode::Off;
         let before = (compare || self.slots.mode == PrepMode::Verify).then(|| self.slot_bytes(heap, wanted));
+        let mut captured = (changes && before.is_none()).then(Vec::new);
         #[cfg(test)]
         self.meanwhile();
         let deps = self.batch_dependencies();
@@ -908,6 +920,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &own
                     }
                 };
+                if let Some(bytes) = &mut captured {
+                    // Reuse the scan's loads. Only checked slots have a payload.
+                    let mut bits = slots;
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut slot = [0; 32];
+                        slot[..16].copy_from_slice(&look.heads[i]);
+                        if look.checked & (1 << i) != 0 {
+                            slot[16..].copy_from_slice(&look.tails[i]);
+                        }
+                        bytes.push((word * 64 + i, Some(slot)));
+                    }
+                }
                 scan.read(word, slots, typed, look);
             }
             if let (Some(looks), Some(twice), Some(before)) = (&looks, &twice, &before) { scan.compare(looks, &wanted.list, before, twice); }
@@ -947,9 +973,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         ] {
             frame_time::count(metric, n);
         }
-        if let Some(before) = before.filter(|_| self.slots.mode == PrepMode::Verify) {
-            self.verify_heap(heap, wanted, entries, &before, &failed, deps);
-            let reached = vec![false; before.len()];
+        if let Some(before) = before.or(captured).filter(|_| changes || self.slots.mode == PrepMode::Verify) {
+            if self.slots.mode == PrepMode::Verify {
+                self.verify_heap(heap, wanted, entries, &before, &failed, deps);
+            }
+            let reached = if self.slots.mode == PrepMode::Verify { vec![false; before.len()] } else { Vec::new() };
             self.slots.kept.borrow_mut().push((Rc::as_ptr(heap).cast(), before, reached));
         }
         failed.is_empty()
