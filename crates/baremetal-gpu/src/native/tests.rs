@@ -82,6 +82,8 @@ mod tile_wave_tests;
 mod title_tests;
 #[path = "value_event_tests.rs"]
 mod value_event_tests;
+#[path = "vertex_stride_tests.rs"]
+mod vertex_stride_tests;
 #[path = "volume_tests.rs"]
 mod volume_tests;
 
@@ -847,7 +849,7 @@ fn a_heap_is_named_once_per_encoder() {
     assert_eq!(named_for_a_heap(&h), [2, 2]);
 }
 
-/// With the heaps' sets (the default on a Mac with 32 GiB or more) what a heap names is resident
+/// With the heaps' sets (the default) what a heap names is resident
 /// through the heap's own set, given to the command buffer: nothing is named to the encoders for
 /// it (in the title's world that was 37,000 allocations for every pass, about 155 ms of kernel time
 /// per drawing render pass), and the title's pools are in no set of their own (all of title
@@ -2250,7 +2252,7 @@ fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
     l.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
     l.set_graphics_root_table(1, &vheap, 0);
     l.set_graphics_root_table(2, &sheap, 0);
-    l.set_vertex_buffer_sized(0, title.va + vb_off as u64, (8 * page) as u32);
+    l.set_vertex_buffer_sized(0, title.va + vb_off as u64, (8 * page) as u32, 0);
     l.set_index_buffer_sized(title.va + ib_off as u64, 12, false);
     l.draw_indexed_instanced(6, 1, 0, 0, 0).unwrap();
     run(&h, &[&l]);
@@ -2282,7 +2284,7 @@ fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
     l2.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
     l2.set_graphics_root_table(1, &vheap, 0);
     l2.set_graphics_root_table(2, &sheap, 0);
-    l2.set_vertex_buffer_sized(0, title.va + vb_off as u64, 128);
+    l2.set_vertex_buffer_sized(0, title.va + vb_off as u64, 128, 0);
     l2.set_index_buffer_sized(title.va + ib_off as u64, 12, false);
     l2.draw_indexed_instanced(6, 1, 0, 0, 0).unwrap();
     // Stale unmapped index buffer does not drop a subsequent non-indexed draw.

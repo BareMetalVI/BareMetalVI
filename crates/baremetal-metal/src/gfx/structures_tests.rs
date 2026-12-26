@@ -32,15 +32,15 @@ kernel void trace(const device Header &h [[buffer(0)]], const device packed_floa
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Hit {
-    distance: f32,
+pub(super) struct Hit {
+    pub(super) distance: f32,
     instance: u32,
-    user: u32,
+    pub(super) user: u32,
     contribution: u32,
     geometry: u32,
     primitive: u32,
 }
-const MISS: Hit = Hit {
+pub(super) const MISS: Hit = Hit {
     distance: -1.0,
     instance: 0,
     user: 0,
@@ -49,23 +49,23 @@ const MISS: Hit = Hit {
     primitive: 0,
 };
 
-struct Bench {
-    metal: Metal,
+pub(super) struct Bench {
+    pub(super) metal: Metal,
     queue: Queue,
     fence: Fence,
     serial: Cell<u64>,
     /// Stands for title memory; title addresses are its own.
-    memory: Rc<Buffer>,
+    pub(super) memory: Rc<Buffer>,
     trace: State,
 }
 
 impl Bench {
-    fn new() -> Option<Bench> {
+    pub(super) fn new() -> Option<Bench> {
         Bench::with(1 << 20)
     }
 
     /// With `bytes` of title memory.
-    fn with(bytes: usize) -> Option<Bench> {
+    pub(super) fn with(bytes: usize) -> Option<Bench> {
         Bench::of(bytes, 0)
     }
 
@@ -104,7 +104,7 @@ impl Bench {
     }
 
     /// Writes title memory `at` bytes in; the address.
-    fn put<T: Copy>(&self, at: usize, values: &[T]) -> u64 {
+    pub(super) fn put<T: Copy>(&self, at: usize, values: &[T]) -> u64 {
         let base = self.memory.buf.contents().as_ptr().cast::<u8>();
         assert!(at + size_of_val(values) <= self.memory.buf.length());
         // SAFETY: inside the shared buffer; the GPU is idle between submissions.
@@ -118,7 +118,7 @@ impl Bench {
         self.memory.base as u64 + at as u64
     }
 
-    fn prepare(&self, ops: &[StructureOp]) -> Rc<dyn Any> {
+    pub(super) fn prepare(&self, ops: &[StructureOp]) -> Rc<dyn Any> {
         let (base, len) = (self.memory.base as u64, self.memory.buf.length() as u64);
         self.metal
             .prepare_structures(ops, &mut |at, n| {
@@ -140,7 +140,7 @@ impl Bench {
     }
 
     /// Submits `made`, to run once `waits` are at their values.
-    fn send(&self, made: Rc<dyn Any>, waits: &[(&Fence, u64)]) {
+    pub(super) fn send(&self, made: Rc<dyn Any>, waits: &[(&Fence, u64)]) {
         self.serial.set(self.serial.get() + 1);
         let passes = [Pass::Structures(made)];
         let work = PassSubmission {
@@ -153,7 +153,7 @@ impl Bench {
             .expect("the builds are encoded");
     }
 
-    fn submit(&self, ops: &[StructureOp]) {
+    pub(super) fn submit(&self, ops: &[StructureOp]) {
         self.send(self.prepare(ops), &[]);
         assert!(
             self.metal.wait(&self.fence, self.serial.get(), 10_000),
@@ -167,7 +167,7 @@ impl Bench {
     }
 
     /// Waits until what the GPU says about the builds so far has arrived.
-    fn hear(&self) {
+    pub(super) fn hear(&self) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let told = |b: &Rc<Built>| {
             let (tree, seats) = (b.tree.borrow(), b.seats.borrow());
@@ -182,7 +182,7 @@ impl Bench {
     }
 
     /// What rays from `at` (x, y) hit in the top level at `title`.
-    fn trace(&self, title: Option<u64>, at: &[[f32; 2]]) -> Vec<Hit> {
+    pub(super) fn trace(&self, title: Option<u64>, at: &[[f32; 2]]) -> Vec<Hit> {
         self.traced(title, at).0
     }
 
@@ -246,7 +246,7 @@ impl Bench {
         (cb, out)
     }
 
-    fn counts(&self) -> Counts {
+    pub(super) fn counts(&self) -> Counts {
         self.metal.structures().unwrap().borrow().counts
     }
 }
@@ -273,7 +273,7 @@ fn end(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> f64 {
     (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
 }
 
-fn geometry(
+pub(super) fn geometry(
     formats: [u32; 2],
     indices: u32,
     vertices: u32,
@@ -299,7 +299,7 @@ fn geometry(
     }
 }
 
-fn bottom(dest: u64, flags: u32, geometries: Vec<Geometry>) -> StructureOp {
+pub(super) fn bottom(dest: u64, flags: u32, geometries: Vec<Geometry>) -> StructureOp {
     StructureOp::Build(Job {
         dest,
         flags,
@@ -309,7 +309,13 @@ fn bottom(dest: u64, flags: u32, geometries: Vec<Geometry>) -> StructureOp {
 }
 
 /// An instance moved by (x, y, z).
-fn instance(at: [f32; 3], id: u32, mask: u32, contribution: u32, bottom: u64) -> [u32; 16] {
+pub(super) fn instance(
+    at: [f32; 3],
+    id: u32,
+    mask: u32,
+    contribution: u32,
+    bottom: u64,
+) -> [u32; 16] {
     let mut d = [0u32; 16];
     for k in 0..3 {
         d[5 * k] = 1.0f32.to_bits();
@@ -321,7 +327,7 @@ fn instance(at: [f32; 3], id: u32, mask: u32, contribution: u32, bottom: u64) ->
     d
 }
 
-fn top(dest: u64, instances: Vec<[u32; 16]>) -> StructureOp {
+pub(super) fn top(dest: u64, instances: Vec<[u32; 16]>) -> StructureOp {
     StructureOp::Build(Job {
         dest,
         flags: 0,
@@ -331,7 +337,7 @@ fn top(dest: u64, instances: Vec<[u32; 16]>) -> StructureOp {
 }
 
 /// One triangle round the origin at depth z, as 16-byte vertices.
-fn triangle(z: f32) -> [[f32; 4]; 3] {
+pub(super) fn triangle(z: f32) -> [[f32; 4]; 3] {
     [
         [-1.0, -1.0, z, 9.0],
         [1.0, -1.0, z, 9.0],
@@ -425,11 +431,8 @@ fn finds_the_title_s_triangles() {
     assert_eq!(b.trace(Some(TOP + 1), &rays)[0], hit(13.0, 0, 0x1234, 7));
 }
 
-#[test]
-fn the_console_s_formats_build_what_plain_ones_do() {
-    let Some(b) = Bench::new() else {
-        return crate::msc::skip_or_fail("no GPU builds structures here");
-    };
+/// Levels of a triangle each in the console's formats, the last beside two that no ray may meet.
+pub(super) fn in_the_console_s_formats(b: &Bench) -> [Vec<Geometry>; 3] {
     // Quantised positions: x in 24 bits, y in 24, z in 16, a header of offset, mode and scale.
     // The triangle at z = 0: offset (-1, -1, 0), scale 1 and mode 2 (axes as they stand).
     let quantised = |x: u32, y: u32, z: u32| [x << 8 | y & 0xFF, z << 16 | y >> 8];
@@ -470,7 +473,7 @@ fn the_console_s_formats_build_what_plain_ones_do() {
     moved.transform = Some([1.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
     let mut lost = moved;
     lost.transform = Some([f32::INFINITY; 12]);
-    let cases = [
+    [
         vec![geometry(
             [53, 16],
             6,
@@ -482,8 +485,15 @@ fn the_console_s_formats_build_what_plain_ones_do() {
         )],
         vec![geometry([42, 10], 3, 3, ib32, half, 8, 12)],
         vec![geometry([0, 6], 0, 3, 0, far, 16, 0), lost, moved],
-    ];
-    let hits: Vec<Vec<Hit>> = cases
+    ]
+}
+
+#[test]
+fn the_console_s_formats_build_what_plain_ones_do() {
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let hits: Vec<Vec<Hit>> = in_the_console_s_formats(&b)
         .into_iter()
         .map(|g| {
             b.submit(&[
@@ -516,6 +526,59 @@ fn the_console_s_formats_build_what_plain_ones_do() {
         top(TOP, vec![instance([0.0; 3], 5, 0xFF, 0, BOTTOM)]),
     ]);
     assert_eq!(b.trace(Some(TOP), &[[0.0, 0.0]]), [MISS]);
+}
+
+/// Another job's words, read where corners should be, are numbers no corner has: with the switch
+/// Metal gets 0 for them. All others, and without the switch these too, stay as they are.
+#[test]
+fn numbers_no_corner_has_become_0() {
+    let Some(b) = Bench::refitting() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    // Two words of a list of pixels, and the smallest number that is a corner's.
+    let (x, y, stays) = (
+        1 << 25 | 700 << 14 | 900,
+        1 << 31 | 700 << 16 | 900,
+        0x0DA2_4261,
+    );
+    let [one, minus_0] = [1.0f32, -0.0].map(f32::to_bits);
+    let corners = [[0, x, y], [stays, minus_0, one], [1, one, x]];
+    let vb = b.put(0, &corners);
+    let level = bottom(BOTTOM, 0, vec![geometry([0, 6], 0, 3, 0, vb, 12, 0)]);
+    let given = |on| {
+        refit::TEST_TINY.set(Some(on));
+        let made = b.prepare(std::slice::from_ref(&level));
+        refit::TEST_TINY.set(None);
+        let p = made.downcast_ref::<Prepared>().unwrap();
+        let (decoded, report) = (p.decoded.clone(), p.report.clone());
+        b.send(made, &[]);
+        assert!(b.metal.wait(&b.fence, b.serial.get(), 10_000), "it runs");
+        let shared = MTLResourceOptions::StorageModeShared;
+        let out = raw_buffer(&b.metal.dev, 36, shared).unwrap();
+        let cb = b.queue.0.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        // SAFETY: both buffers hold the nine words.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &decoded.unwrap(),
+                0,
+                &out,
+                0,
+                36,
+            )
+        };
+        blit.endEncoding();
+        run(&cb);
+        b.hear();
+        let counted: u32 = report.get().unwrap().iter().map(|[_, n]| n >> 20).sum();
+        // SAFETY: the nine words, whose command buffer has ended.
+        let words = unsafe { *out.contents().as_ptr().cast::<[[u32; 3]; 3]>() };
+        (words, counted)
+    };
+    // Only the first is no corner at all.
+    assert_eq!(given(false), (corners, 1));
+    let zeroed = [[0; 3], [stays, minus_0, one], [0, one, 0]];
+    assert_eq!(given(true), (zeroed, 1));
 }
 
 #[test]
@@ -555,8 +618,45 @@ fn rebuilding_reuses_buffers_and_what_the_cap_ends_is_let_go() {
     );
 }
 
+/// What was let go stays held until the GPU has finished, and every call looks at the limit again.
+#[test]
+fn a_full_store_lets_go_of_an_eighth_once_and_not_again_at_every_call() {
+    let gib = |n: u64| n << 30;
+    let limits = [gib(38), gib(18), gib(96)].map(held_most);
+    assert_eq!(limits, [gib(4), gib(2), gib(4)], "a ninth of what the GPU can hold");
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let structures = || b.metal.structures().unwrap().borrow_mut();
+    structures().again = None; // the way without `BAREMETAL_METAL_RT_LET_GO`, whatever the environment says
+    let g = geometry([0, 6], 0, 3, 0, b.put(0, &triangle(0.0)), 16, 0);
+    for k in 0..64 {
+        b.submit(&[bottom(BOTTOM + k, 0, vec![g])]);
+    }
+    let one = structures().map[&BOTTOM].object.bytes;
+    let full = structures().held.get();
+    structures().most = full - one;
+    let made = [(); 4].map(|_| b.prepare(&[]));
+    let evicted = b.counts().evicted;
+    assert!((8..=11).contains(&evicted), "{evicted} of 64");
+    {
+        let s = structures();
+        assert_eq!((s.held.get(), s.going), (full, evicted * one), "the GPU is not done with it");
+        assert!(!s.map.contains_key(&BOTTOM) && s.map.contains_key(&(BOTTOM + 63)), "the oldest go");
+    }
+    for made in made {
+        b.send(made, &[]);
+    }
+    for _ in 0..3 {
+        b.submit(&[]);
+    }
+    let s = structures();
+    assert_eq!((s.held.get(), s.going), (full - evicted * one, 0));
+    assert_eq!(s.counts.evicted, evicted);
+}
+
 /// `n` small triangles strewn over a cube of 100 by `seed`, as 16-byte vertices.
-fn strewn(n: usize, seed: u64) -> Vec<[[f32; 4]; 3]> {
+pub(super) fn strewn(n: usize, seed: u64) -> Vec<[[f32; 4]; 3]> {
     let mut x = seed;
     let mut next = || {
         x = x
@@ -683,6 +783,75 @@ fn what_builds_cost() {
         );
     }
     println!("{:?}", b.counts());
+}
+
+/// Prints what compacting would save and cost: `-- --ignored --nocapture what_compaction_saves`.
+#[test]
+#[ignore = "a measurement"]
+fn what_compaction_saves() {
+    let b = Bench::with(16 << 20).expect("a GPU that builds structures");
+    let encoded = |encode: &dyn Fn(&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>)| {
+        let cb = b.queue.0.commandBuffer().unwrap();
+        cb.useResidencySet(&b.metal.structures().unwrap().borrow().set);
+        let e = Encoding(cb.accelerationStructureCommandEncoder().unwrap());
+        encode(&e);
+        e.end();
+        run(&cb)
+    };
+    for side in [4usize, 16, 32, 70, 196] {
+        let (n, corners) = (side * side * 2, (side + 1) * (side + 1));
+        let surface: Vec<[f32; 3]> = (0..corners)
+            .map(|i| {
+                let (x, y) = ((i % (side + 1)) as f32, (i / (side + 1)) as f32);
+                [x, y, (x * 0.3).sin() * (y * 0.2).cos() * 3.0]
+            })
+            .collect();
+        let corner = |x: usize, y: usize| (y * (side + 1) + x) as u32;
+        let indices: Vec<u32> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (i % side, i / side);
+                let [a, b, c, d] = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| corner(x, y));
+                [a, b, c, b, d, c]
+            })
+            .collect();
+        let (vb, ib) = (b.put(0, &surface), b.put(8 << 20, &indices));
+        let mesh = geometry([42, 6], 3 * n as u32, corners as u32, ib, vb, 12, 12 * n as u64);
+        let soup = geometry([0, 6], 0, 3 * n as u32, 0, b.put(4 << 20, &strewn(n, 7)), 16, 0);
+        for (what, g) in [("surface", mesh), ("strewn", soup)] {
+            for (how, flags) in [("static", 0), ("fast build", PREFER_FAST_BUILD), ("update", ALLOW_UPDATE)] {
+                // Sixty-four of a kind, so that the times say something.
+                let ops: Vec<StructureOp> = (0..64).map(|k| bottom(BOTTOM + k, flags, vec![g])).collect();
+                b.submit(&(0..64).map(|k| StructureOp::End(BOTTOM + k)).collect::<Vec<_>>());
+                let build = b.build_ms(&ops);
+                let object = |k: u64| b.metal.structures().unwrap().borrow().map[&(BOTTOM + k)].object.accel.clone();
+                let from: Vec<Accel> = (0..64).map(object).collect();
+                let sizes = b.metal.dev.newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared).unwrap();
+                let size = encoded(&|e| {
+                    for (k, accel) in from.iter().enumerate() {
+                        e.writeCompactedAccelerationStructureSize_toBuffer_offset(accel, &sizes, 4 * k);
+                    }
+                });
+                // SAFETY: the GPU wrote 64 dwords there and has ended.
+                let small = unsafe { sizes.contents().as_ptr().cast::<u32>().read() } as usize;
+                let to: Vec<Accel> = (0..64)
+                    .map(|_| b.metal.dev.newAccelerationStructureWithSize(small).unwrap())
+                    .collect();
+                let copy = encoded(&|e| {
+                    for (from, to) in from.iter().zip(&to) {
+                        e.copyAndCompactAccelerationStructure_toAccelerationStructure(from, to);
+                    }
+                });
+                println!(
+                    "{what} {n} triangles, {how}: {} -> {} bytes held ({:.2}), {:.0} -> {:.0} a triangle; 64 built in {build:.3} ms, sized in {size:.3}, copied in {copy:.3}",
+                    from[0].size(),
+                    to[0].size(),
+                    to[0].size() as f64 / from[0].size() as f64,
+                    from[0].size() as f64 / n as f64,
+                    to[0].size() as f64 / n as f64,
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -818,11 +987,11 @@ impl Bench {
     fn refitting_too(tops: u32) -> Option<Bench> {
         refit::BEGUN.store(false, Relaxed);
         refit::OFF_UNTIL.store(0, Relaxed);
-        refit::TEST_ON.set(true);
+        refit::TEST_ON.set(Some(true));
         let b = Bench::of(1 << 20, tops);
         // They count full builds, so without the environment's `BAREMETAL_METAL_RT_REFIT_BUNCH`.
         let b = b.inspect(|b| b.metal.structures().unwrap().borrow_mut().bunch = false);
-        refit::TEST_ON.set(false);
+        refit::TEST_ON.set(None);
         b
     }
 
@@ -1043,6 +1212,17 @@ fn refits_pause_after_a_slow_command_buffer_a_few_times_a_session() {
         u64::MAX,
         "once too often"
     );
+    refit::PAUSED.store(0, Relaxed);
+
+    // `BAREMETAL_METAL_RT_REFIT_PAUSE=0`
+    refit::TEST_PAUSE.set(Some(0));
+    for _ in 0..=refit::PAUSES {
+        slow();
+        refit::ended(0, true);
+        assert!(refit::may(true) && refit::may(false), "never off");
+    }
+    refit::TEST_PAUSE.set(None);
+    refit::OFF_UNTIL.store(0, Relaxed);
     refit::PAUSED.store(0, Relaxed);
 }
 
@@ -1333,7 +1513,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     const TRIANGLES: u64 = BOTTOM + 0x100;
     refit::BEGUN.store(false, Relaxed);
     refit::OFF_UNTIL.store(0, Relaxed);
-    refit::hold_refits(false, false, false, false);
+    refit::hold_refits(false, false, false, false, false);
     let (Some(a), Some(b)) = (Bench::of(1 << 20, 4), Bench::new()) else {
         return crate::msc::skip_or_fail("no GPU builds structures here");
     };
@@ -1450,9 +1630,9 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     step("more than ever", &all, false);
     step("and again", &all, true);
 
-    refit::hold_refits(false, true, false, false);
+    refit::hold_refits(false, true, false, false, false);
     step("an A/B phase holds refits back", &all, false);
-    refit::hold_refits(false, false, false, false);
+    refit::hold_refits(false, false, false, false, false);
     step("the next lets go, and nothing stands to refit", &all, false);
     step("and again", &all, true);
     refit::ended(0, true);

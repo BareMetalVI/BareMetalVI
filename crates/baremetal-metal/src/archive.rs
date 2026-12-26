@@ -28,12 +28,13 @@
 //! those of a write that fails otherwise (a full disk), or at an exit with no time left to split
 //! it. A file Metal refuses (another GPU or OS) is deleted.
 
+use crate::frame_time::{Metric, count};
 use baremetal_platform::thread;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -329,13 +330,17 @@ impl Archive {
         let mut loaded = Vec::new();
         let files = archive_files(dir, &prefix, now);
         let kept = keep_files(&files, &prefix, max_bytes, max_files);
-        for ((file, len), dropped) in files.into_iter().zip(kept) {
-            let archive = dropped.is_none().then(|| {
+        // Metal hashes a whole file to open it: 122 of them (3 GB) one after the other took 3 s.
+        let files: Vec<_> = files.into_iter().zip(kept).collect();
+        let opened = thread::on_all_cores(&files, |((file, _), dropped)| {
+            objc2::rc::autoreleasepool(|_| {
                 let d = MTLBinaryArchiveDescriptor::new();
-                d.setUrl(Some(&url(&file)));
-                dev.newBinaryArchiveWithDescriptor_error(&d).ok()
-            });
-            if let Some(Some(a)) = archive {
+                d.setUrl(Some(&url(file)));
+                Sendable(dropped.is_none().then(|| dev.newBinaryArchiveWithDescriptor_error(&d).ok()).flatten())
+            })
+        });
+        for (((file, len), dropped), archive) in files.into_iter().zip(opened) {
+            if let Some(a) = archive.0 {
                 // Not touched: every file that fits is loaded each run, so a stamp would tie them
                 // all and the cap would then keep an arbitrary set rather than the newest.
                 loaded.push(a);
@@ -783,7 +788,24 @@ impl Drop for Archive {
 /// It was 10 s while the frame's thread waited for it. Compiles now run side by side on the
 /// `pipeline-compile` threads, where a cold world frame's took up to 15 s each, and the frame
 /// waits for them only inside its own budget (`metal::within`).
+/// With `BAREMETAL_COMPILE_AGAIN` it is not refused: its work is left out until it is made.
 const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Set while a first start makes every program before the title runs. No frame waits then, and with a compile on every core
+/// some pass the minute on a Mac that is slow or busy: beside a running game 19 of 62 were not made. Each would be missing
+/// in the picture for that whole run. The command that makes them sets it with `BAREMETAL_COMPILE_AGAIN`.
+pub static PATIENT: AtomicBool = AtomicBool::new(false);
+
+fn deadline(patient: bool) -> Duration {
+    if patient { COMPILE_DEADLINE * 10 } else { COMPILE_DEADLINE }
+}
+
+/// Compiles past their limit that still run and whose pipelines are taken when they end (`BAREMETAL_COMPILE_AGAIN`).
+static PAST_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn compiles_past_limit() -> usize {
+    PAST_LIMIT.load(Ordering::Relaxed)
+}
 
 type RenderPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type ComputePso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -887,11 +909,15 @@ fn compile_with_deadline<P: 'static>(
     kept: Option<Kept>,
     compile: impl FnOnce() -> Result<P, String> + Send + 'static,
 ) -> Result<P, String> {
-    compile_within(COMPILE_DEADLINE, what, crash_key, kept, compile)
+    let again = baremetal_core::switches::COMPILE_AGAIN.on();
+    compile_within(deadline(PATIENT.load(Ordering::Relaxed)), again, what, crash_key, kept, compile)
 }
 
+/// `again`: a compile past `deadline` is waited for on this thread and its result is as any other. The limit does not
+/// stop it, so asking Metal for it again would only compile it twice side by side: 15 of 17 ended 8 to 276 s later.
 fn compile_within<P: 'static>(
     deadline: Duration,
+    again: bool,
     what: &str,
     crash_key: &str,
     kept: Option<Kept>,
@@ -904,12 +930,26 @@ fn compile_within<P: 'static>(
     COMPILES.set(COMPILES.get() + 1);
     let late_key = crash_key.to_owned();
     let started = Instant::now();
-    let made = with_deadline(deadline, job, move |r| {
+    let (late, ended) = std::sync::mpsc::channel();
+    let mut made = with_deadline(deadline, job, move |r| {
+        if again {
+            let _ = late.send(r);
+            return;
+        }
         remember_crash(&r.0, &late_key);
         if let (Ok(_), Some(kept)) = (&r.0, kept) {
             kept();
         }
     });
+    if again && made.is_none() {
+        eprintln!("metal: a pipeline still compiles after {} s; its work is left out until it is made", deadline.as_secs());
+        count(Metric::CompileAgainAsked, 1);
+        PAST_LIMIT.fetch_add(1, Ordering::Relaxed);
+        crate::metal::leave_pool();
+        made = ended.recv().ok();
+        PAST_LIMIT.fetch_sub(1, Ordering::Relaxed);
+        count(Metric::CompileAgainMade, u64::from(matches!(made, Some(Sendable(Ok(_))))));
+    }
     note(started, what);
     let Some(Sendable(r)) = made else {
         return Err(format!(
@@ -1256,15 +1296,96 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let keep = |tx: mpsc::Sender<&'static str>, what| -> Option<Kept> { Some(Box::new(move || tx.send(what).unwrap())) };
-        let late = compile_within(Duration::from_millis(10), "test", "late ok", keep(tx.clone(), "ok"), slow(Ok(1)));
+        let late = compile_within(Duration::from_millis(10), false, "test", "late ok", keep(tx.clone(), "ok"), slow(Ok(1)));
         assert!(late.is_err_and(|e| e.contains("took over")));
-        let failed = compile_within(Duration::from_millis(10), "test", "late error", keep(tx.clone(), "error"), slow(Err("no such function".into())));
+        assert!(deadline(true) > deadline(false), "a first start waits longer before the title");
+        let failed = compile_within(Duration::from_millis(10), false, "test", "late error", keep(tx.clone(), "error"), slow(Err("no such function".into())));
         assert!(failed.is_err());
-        let in_time = compile_within(Duration::from_secs(5), "test", "in time", keep(tx, "in time"), || Ok::<u8, String>(3));
+        let in_time = compile_within(Duration::from_secs(5), false, "test", "in time", keep(tx, "in time"), || Ok::<u8, String>(3));
         assert_eq!(in_time, Ok(3));
         // Only the late success; the other two senders are gone once their threads end.
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("ok"));
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    /// The fault: a compile past its limit is an error, which the title keeps for the whole run, and what it then makes is
+    /// thrown away. With `BAREMETAL_COMPILE_AGAIN` its pipeline is still being made, no frame waits for it, it keeps nothing
+    /// from the other compiles, and the first use after its end gets it.
+    #[test]
+    fn a_compile_past_its_limit_is_refused_for_the_run_or_taken_when_it_ends() {
+        use crate::metal::{Compiling, compiles_open, defer_render_compile, within};
+        type Made = Result<u8, String>;
+        const LIMIT: Duration = Duration::from_millis(100);
+        const LONG: Duration = Duration::from_secs(20);
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < LONG, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let compiling = Compiling::<Made>::default();
+        // The thread of the pool that ran each compile.
+        let compiles = Arc::new(Mutex::new(Vec::new()));
+        // The title's first use of `pipeline`, whose compile ends with what is sent.
+        let first_use = |pipeline: u8, again: bool, wait: Duration| {
+            let (end, ended) = mpsc::channel::<Made>();
+            let compiles = compiles.clone();
+            let (made, wait) = defer_render_compile(|| within(&compiling, [pipeline; 32], wait, false, || Ok(move || {
+                compiles.lock().unwrap().push((pipeline, std::thread::current().id()));
+                compile_within(LIMIT, again, "test", "past its limit", None, move || ended.recv().unwrap())
+            })));
+            assert_eq!(made, Ok(None));
+            (end, wait)
+        };
+        let only_once = || -> Result<fn() -> Made, String> { panic!("compiled again") };
+        let use_of = |pipeline: u8, wait| defer_render_compile(|| within(&compiling, [pipeline; 32], wait, false, only_once));
+        let made = |pipeline: u8| {
+            let mut made = None;
+            until("the pipeline is there", &mut || {
+                made = use_of(pipeline, Duration::ZERO).0.unwrap();
+                made.is_some()
+            });
+            made.unwrap()
+        };
+
+        let (end, _) = first_use(0, false, Duration::ZERO);
+        assert!(made(0).is_err_and(|e| e.contains("took over")), "refused");
+        end.send(Ok(0)).unwrap();
+
+        // More than the pool has threads. The frame of the first use waits only until the limit.
+        let late: Vec<u8> = (1..=std::thread::available_parallelism().unwrap().get() as u8 + 2).collect();
+        let ends = late.iter().map(|&n| {
+            let (end, wait) = first_use(n, true, LONG);
+            let asked = Instant::now();
+            wait.expect("a frame waits for a new pipeline").wait();
+            assert!(asked.elapsed() < LONG / 2);
+            end
+        });
+        let ends: Vec<_> = ends.collect();
+        until("all are past the limit", &mut || compiles_past_limit() == late.len());
+        until("none of them is open to those that give way to frames", &mut || compiles_open() == 0);
+        let (none, wait) = use_of(1, LONG);
+        assert!(none == Ok(None) && wait.is_none(), "no later frame waits");
+        let quick = |n| {
+            first_use(n, true, Duration::ZERO).0.send(Ok(n)).unwrap();
+            assert_eq!(made(n), Ok(n));
+        };
+        quick(100); // others are compiled meanwhile
+
+        // An error of the compiler is one, however late it comes.
+        ends[0].send(Err("no such function".into())).unwrap();
+        assert_eq!(made(1), Err("no such function".into()));
+        for (&n, end) in late.iter().zip(&ends).skip(1) {
+            end.send(Ok(n)).unwrap();
+            assert_eq!(made(n), Ok(n));
+        }
+        assert_eq!(compiles_past_limit(), 0);
+        (101..200).for_each(quick);
+        let compiles = compiles.lock().unwrap();
+        assert_eq!(compiles.len(), 1 + late.len() + 100, "each was compiled once");
+        let left: Vec<_> = compiles.iter().filter(|(n, _)| late.contains(n)).map(|(_, thread)| thread).collect();
+        assert!(!compiles.iter().any(|(n, thread)| *n >= 100 && left.contains(&thread)), "the pool does not grow");
     }
 
     #[test]

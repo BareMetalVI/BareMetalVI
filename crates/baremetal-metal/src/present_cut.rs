@@ -10,12 +10,19 @@
 //! one and the CPU never waits. The CPU reads the difference a frame later, counts the cut and
 //! drops MetalFX's history for the next encode ([`crate::present_pair::PresentPair::cut`]).
 //! Cost: two tiny dispatches and an empty draw a frame.
+//!
+//! The interpolation's other passes are here too: the copy of the title's motion MetalFX can take
+//! ([`CutDetector::motion`]), and what stands still at the picture's lower edge ([`LowerEdge`]).
 
+use crate::frame_time::{Metric, count};
+use crate::present_interp::when_done;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -55,6 +62,12 @@ kernel void cut_compare(device const float *now [[buffer(0)]],
     *diff = d;
     *args = Args { d > threshold ? 3u : 0u, 1u, 0u, 0u };
 }
+kernel void written_motion(texture2d<float, access::read> from [[texture(0)]],
+                           texture2d<float, access::write> to [[texture(1)]],
+                           uint2 at [[thread_position_in_grid]]) {
+    float2 v = from.read(at).xy;
+    to.write(float4(any(v < -5000.0) ? float2(0.0) : v, 0.0, 0.0), at);
+}
 struct Out { float4 position [[position]]; float2 uv; };
 vertex Out cut_vertex(uint i [[vertex_id]]) {
     float2 p = float2((i << 1) & 2, i & 2);
@@ -67,15 +80,89 @@ fragment float4 cut_fragment(Out in [[stage_in]], texture2d<float> t [[texture(0
     constexpr sampler s(filter::nearest, address::clamp_to_edge);
     return t.sample(s, in.uv);
 }
+// The mean around `uv`: 16 samples 5 pixels apart at 1080p, each between four pixels.
+static float3 around(texture2d<float> t, float2 uv) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float3 sum = 0.0;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+            sum += t.sample(s, uv + (float2(x, y) - 1.5) * 5.0 / float2(1920.0, 1080.0), level(0)).rgb;
+    return sum / 16.0;
+}
+fragment float4 edge_fragment(Out in [[stage_in]],
+                              texture2d<float> older [[texture(0)]],
+                              texture2d<float> newer [[texture(1)]],
+                              texture2d<float> motion [[texture(2)]]) {
+    constexpr sampler texel(filter::nearest, address::clamp_to_edge);
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    // Half the motion of what is here, from where it is in the newer picture: at its edge if it left.
+    float2 size = float2(motion.get_width(), motion.get_height()), back = 0.0;
+    for (int i = 0; i < 3; i++) back = motion.sample(texel, in.uv - back, level(0)).xy / size / 2.0;
+    if (in.uv.y - back.y <= 1.0) {
+        discard_fragment();
+        return 0.0;
+    }
+    float3 a = around(older, in.uv), b = around(newer, in.uv);
+    float3 moved = around(older, in.uv + back), after = around(newer, in.uv + back);
+    float3 outside = max(min(a, b) - moved, moved - max(a, b)), gone = abs(moved - after);
+    float kept = saturate((max3(outside.r, outside.g, outside.b) - max3(gone.r, gone.g, gone.b)) * 255.0 / 16.0 - 0.25);
+    if (kept == 0.0) discard_fragment();
+    return float4((older.sample(s, in.uv, level(0)).rgb + newer.sample(s, in.uv, level(0)).rgb) / 2.0, kept);
+}
 "#;
+
+/// Whether an A/B phase turned [`LowerEdge`] off. It cannot turn it on: on is what the run was
+/// started with.
+static EDGE_OFF: AtomicBool = AtomicBool::new(false);
+
+pub fn set_lower_edge(on: Option<bool>) {
+    EDGE_OFF.store(on == Some(false), Relaxed);
+}
+
+/// Whether [`LowerEdge`] is drawn now.
+pub(crate) fn lower_edge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::PRESENT_LOWER_EDGE.on()) && !EDGE_OFF.load(Relaxed)
+}
+
+/// What stands still on the screen stays in its place along the generated picture's lower edge.
+///
+/// Where the road has left the newer picture, MetalFX takes the older one, moved by the title's
+/// motion. The road goes that way, but not the own car's shadow on it: its edge shows a second
+/// time, below a seam, in a strip half as high as the road moves in a frame.
+///
+/// The shader looks at that strip alone. Where the moved picture is neither like the older nor like
+/// the newer one there, nor between them, though what it brings is still in its old place in the
+/// newer one, it fades in the mean of the two real pictures. A line on the road is gone from its
+/// old place and stays as MetalFX has it.
+pub(crate) struct LowerEdge<'a> {
+    pub(crate) older: &'a ProtocolObject<dyn MTLTexture>,
+    /// The title's motion as [`CutDetector::motion`] leaves it.
+    pub(crate) motion: &'a ProtocolObject<dyn MTLTexture>,
+    /// Which of the two counts of changed pixels is this frame's.
+    pub(crate) slot: usize,
+}
+
+/// The pixels [`LowerEdge`] changed at slot `slot` of `kept`, once its command buffer is done.
+fn changed(kept: &Buffer, slot: usize) -> u64 {
+    // SAFETY: a shared buffer of two counts, the slot's written by the completed pass.
+    unsafe { kept.contents().cast::<u64>().add(slot).read() }
+}
+
+type Draw = (MTLPixelFormat, Retained<ProtocolObject<dyn MTLRenderPipelineState>>);
 
 /// The GPU side of the cut detection of one surface.
 pub(crate) struct CutDetector {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     luma_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     compare_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    motion_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The hold's copy, made for the output's format.
-    copy: Option<(MTLPixelFormat, Retained<ProtocolObject<dyn MTLRenderPipelineState>>)>,
+    copy: Option<Draw>,
+    /// [`LowerEdge`]'s draw, made for the output's format.
+    edge: Option<Draw>,
+    /// The pixels it changed at the frame of each slot, eight bytes each.
+    kept: Buffer,
     /// The grid of each picture slot (the interpolator's two pictures).
     luma: [Buffer; 2],
     /// The difference found at the frame of each slot, read by the CPU a frame later.
@@ -105,8 +192,11 @@ impl CutDetector {
         Ok(Self {
             luma_pipe: compute("cut_luma")?,
             compare_pipe: compute("cut_compare")?,
+            motion_pipe: compute("written_motion")?,
             library,
             copy: None,
+            edge: None,
+            kept: buffer(16)?,
             luma: [buffer(grid)?, buffer(grid)?],
             diff: [buffer(4)?, buffer(4)?],
             args: buffer(16)?,
@@ -160,33 +250,79 @@ impl CutDetector {
         Some(())
     }
 
-    /// Encodes the copy of `picture` over `output` (a render target of the same size) that draws
-    /// only when the last [`Self::compare`] found a cut.
+    /// Encodes the copy of the title's `motion` to `to`, of the same size, with none where the title
+    /// wrote none: -10000 in the black bars of a cut scene, and MetalFX draws parts of the picture
+    /// there (`metalfx_interpolate_tests`).
+    pub(crate) fn motion(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        motion: &ProtocolObject<dyn MTLTexture>,
+        to: &ProtocolObject<dyn MTLTexture>,
+    ) -> Option<()> {
+        let e = cb.computeCommandEncoder()?;
+        e.setComputePipelineState(&self.motion_pipe);
+        // SAFETY: the kernel's textures 0 and 1.
+        unsafe {
+            e.setTexture_atIndex(Some(motion), 0);
+            e.setTexture_atIndex(Some(to), 1);
+        }
+        let size = |width, height| MTLSize { width, height, depth: 1 };
+        e.dispatchThreads_threadsPerThreadgroup(size(to.width(), to.height()), size(16, 16));
+        e.endEncoding();
+        Some(())
+    }
+
+    /// Encodes [`LowerEdge`], if there is one, and then the copy of `picture` over `output` (a render
+    /// target of the same size) that draws only when the last [`Self::compare`] found a cut.
     pub(crate) fn hold(
         &mut self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         picture: &ProtocolObject<dyn MTLTexture>,
         output: &ProtocolObject<dyn MTLTexture>,
+        edge: Option<LowerEdge<'_>>,
     ) -> Result<(), String> {
         let format = output.pixelFormat();
-        let pipe = match &self.copy {
-            Some((f, p)) if *f == format => p.clone(),
-            _ => {
-                let p = self.copy_pipeline(&cb.device(), format)?;
-                self.copy = Some((format, p.clone()));
-                p
-            }
-        };
+        if self.copy.as_ref().is_none_or(|(f, _)| *f != format) {
+            self.copy = Some((format, self.pipeline(&cb.device(), format, "cut_fragment", false)?));
+        }
+        if edge.is_some() && self.edge.as_ref().is_none_or(|(f, _)| *f != format) {
+            self.edge = Some((format, self.pipeline(&cb.device(), format, "edge_fragment", true)?));
+        }
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: colour attachment 0 always exists.
         let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         a.setTexture(Some(output));
         a.setLoadAction(MTLLoadAction::Load);
         a.setStoreAction(MTLStoreAction::Store);
+        if edge.is_some() {
+            pass.setVisibilityResultBuffer(Some(&self.kept));
+        }
         let e = cb
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("no render encoder")?;
-        e.setRenderPipelineState(&pipe);
+        if let (Some(edge), Some((_, pipe))) = (edge, &self.edge) {
+            let (width, height) = (output.width(), output.height());
+            let below = |y| MTLScissorRect { x: 0, y, width, height: height - y };
+            e.setRenderPipelineState(pipe);
+            // What moves by more than half the picture's height in a frame is not followed.
+            e.setScissorRect(below(height * 3 / 4));
+            e.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, edge.slot * 8);
+            // SAFETY: the fragment's textures 0 to 2; the three vertices are made in the shader.
+            unsafe {
+                e.setFragmentTexture_atIndex(Some(edge.older), 0);
+                e.setFragmentTexture_atIndex(Some(picture), 1);
+                e.setFragmentTexture_atIndex(Some(edge.motion), 2);
+                e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            e.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
+            e.setScissorRect(below(0));
+            let kept = self.kept.clone();
+            when_done(cb, move |_, _| count(Metric::InterpEdgePx, changed(&kept, edge.slot)));
+        }
+        let Some((_, pipe)) = &self.copy else {
+            unreachable!("made above")
+        };
+        e.setRenderPipelineState(pipe);
         // SAFETY: the fragment's texture 0; the args buffer holds one draw's four counts.
         unsafe {
             e.setFragmentTexture_atIndex(Some(picture), 0);
@@ -200,17 +336,27 @@ impl CutDetector {
         Ok(())
     }
 
-    fn copy_pipeline(
+    /// A draw over the whole output with `fragment`, over what is there by its alpha if `blend`.
+    fn pipeline(
         &self,
         dev: &ProtocolObject<dyn MTLDevice>,
         format: MTLPixelFormat,
+        fragment: &str,
+        blend: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let d = MTLRenderPipelineDescriptor::new();
         let f = |n: &str| self.library.newFunctionWithName(&NSString::from_str(n));
         d.setVertexFunction(f("cut_vertex").as_deref());
-        d.setFragmentFunction(f("cut_fragment").as_deref());
+        d.setFragmentFunction(f(fragment).as_deref());
         // SAFETY: colour attachment 0 always exists.
-        unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
+        let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setPixelFormat(format);
+        if blend {
+            a.setBlendingEnabled(true);
+            a.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+            a.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            a.setWriteMask(MTLColorWriteMask::Red | MTLColorWriteMask::Green | MTLColorWriteMask::Blue);
+        }
         dev.newRenderPipelineStateWithDescriptor_error(&d)
             .map_err(|e| e.localizedDescription().to_string())
     }

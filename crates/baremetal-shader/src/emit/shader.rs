@@ -70,6 +70,12 @@ pub const ATOMIC_LOCKS_AT: u32 = (VIEW_READS + HEAP_VIEWS) / 8;
 /// The bytes of the buffer bound at `u`[`VIEW_WRITES`]: the written pages,
 /// the read marks, then the lock words.
 pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
+/// Where that buffer holds what `BAREMETAL_SHADER_OPT` bit 256 counts (its bitmap is not in use then),
+/// in [`OUTSIDE_SLOTS`] slots of four dwords, a program's by its number: how many of its writes missed
+/// their view, its number, and of the last such write the row or byte and the view's rows or bytes
+/// (or a slot past the heap's end, and [`HEAP_VIEWS`]).
+pub const OUTSIDE_AT: u32 = 16;
+pub const OUTSIDE_SLOTS: u32 = 256;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

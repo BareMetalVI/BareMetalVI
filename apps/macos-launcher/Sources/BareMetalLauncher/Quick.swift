@@ -60,10 +60,7 @@ struct QuickSettings: Codable, Equatable {
         if warmup == .fast { result["BAREMETAL_PREWARM_FIRST"] = "0" }
         if mute { result["BAREMETAL_MUTE"] = "1" }
         if hud { result["BAREMETAL_STATS_HUD"] = "1" }
-        if memory == .lean {
-            result["BAREMETAL_METAL_TEXTURE_BUDGET_MB"] = "3072"
-            result["BAREMETAL_COLD_HEAP_EVICT"] = "1"
-        }
+        if memory == .lean { result["BAREMETAL_METAL_TEXTURE_BUDGET_MB"] = "3072" }
         return result
     }
 
@@ -105,8 +102,8 @@ enum QuickHelp {
     static let hud = QuickRow(title: "Statistics overlay", symbol: "chart.bar.xaxis",
         explanation: "FPS, CPU and RAM at the top left of the game window.", switchNames: ["BAREMETAL_STATS_HUD"])
     static let memory = QuickRow(title: "Memory", symbol: "memorychip",
-        explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
-        switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
+        explanation: "Lean gives up unused host texture copies above 3 GiB (experimental, for 16 GB Macs; #623).",
+        switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB"])
     static func console(label: String) -> QuickRow {
         QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
     }

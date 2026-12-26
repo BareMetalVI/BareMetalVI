@@ -326,7 +326,7 @@ where
 /// fingerprints of one toolchain stay comparable; a new `HostShader` field changes every one.
 fn fingerprint(mut h: HostShader) -> (u64, String) {
     let mut k = std::collections::hash_map::DefaultHasher::new();
-    std::mem::take(&mut h.dxil).hash(&mut k);
+    std::mem::replace(&mut h.dxil, Vec::new().into()).hash(&mut k);
     let rest = format!("{h:?}");
     rest.hash(&mut k);
     (k.finish(), rest)
@@ -448,7 +448,9 @@ mod tests {
         let print = fingerprint(h.clone()).0;
         assert_eq!(print, fingerprint(h.clone()).0);
         let mut other = h.clone();
-        *other.dxil.last_mut().unwrap() ^= 1;
+        let mut dxil = other.dxil.to_vec();
+        *dxil.last_mut().unwrap() ^= 1;
+        other.dxil = dxil.into();
         assert_ne!(print, fingerprint(other).0);
         let mut other = h.clone();
         other.memory = !other.memory;
@@ -457,7 +459,7 @@ mod tests {
         // std's default hasher. Sweeps already posted were made with it, so it must not move.
         let mut k = std::collections::hash_map::DefaultHasher::new();
         h.dxil.hash(&mut k);
-        format!("{:?}", HostShader { dxil: Vec::new(), ..h.clone() }).hash(&mut k);
+        format!("{:?}", HostShader { dxil: Vec::new().into(), ..h.clone() }).hash(&mut k);
         assert_eq!(print, k.finish());
         let mut k = std::collections::hash_map::DefaultHasher::new();
         vec![1u8, 2, 3].hash(&mut k);

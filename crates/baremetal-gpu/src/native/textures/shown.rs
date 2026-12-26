@@ -31,7 +31,7 @@ use super::super::memory::PoolTable;
 use super::{DEPTH_STENCIL, RENDER_TARGET, TextureInfo, Title, UNORDERED_ACCESS, is_placed_key, switch, unmapped_leading_mips};
 
 #[cfg(target_os = "macos")]
-use baremetal_metal::frame_time::{Metric, count};
+use baremetal_metal::{frame_time::{Metric, count}, gfx::{Why, because}};
 
 pub(in crate::native) fn on() -> bool {
     switch::on(switch::SHOWN_LEVELS)
@@ -106,11 +106,36 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(in crate::native) fn placed_unseen(&mut self, address: u64, key: usize, pool: usize, info: TextureInfo, first: u8) {
         let covers = self.view_covers(key, &info, first);
-        self.texture_placed(address, key, pool, covers);
-        self.placed_reach = self.placed_reach.max(info.size as u64);
-        if !self.host.knows(key) {
+        let known = self.host.knows(key);
+        if switch::on(switch::UNSEEN_WAITS) && !known && self.placed.get(&address).is_some_and(|&(k, _)| k != key) {
+            // Entries go on showing the texture there until one shows this view.
+            count(Metric::UnseenWaits, 1);
+            self.drop_unseen(address, key);
+            self.unseen.insert(address, (key, pool, covers));
+        } else {
+            self.texture_placed(address, key, pool, covers);
+        }
+        self.note_placed_size(address, info.size as u64);
+        if !known {
             count(Metric::ShownUnseen, 1);
             self.texture_created(key, info);
+        }
+    }
+
+    /// An entry shows placed texture `key`: if the texture before it still has its address, that goes now.
+    pub(super) fn seen(&mut self, address: u64, key: usize) {
+        if let Some(&(_, pool, covers)) = self.unseen.get(&address).filter(|u| u.0 == key) {
+            self.texture_placed(address, key, pool, covers);
+        }
+    }
+
+    /// Another view than one of `key` takes the place of the unseen one at `address`.
+    pub(super) fn drop_unseen(&mut self, address: u64, key: usize) {
+        if let Some((old, ..)) = self.unseen.remove(&address)
+            && old != key
+        {
+            self.texture_released(old);
+            self.shown_levels.remove(&old);
         }
     }
 
@@ -118,10 +143,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// textures with finer levels.
     pub(super) fn grow_shown(&mut self) {
         for (key, first) in self.host.take_finer() {
-            if let Some(info) = self.pending.get(&key).cloned()
-                && !self.alias_placed(info.memory as u64, key, &info)
-            {
-                self.realize(key);
+            if let Some(info) = self.pending.get(&key).cloned() {
+                self.seen(info.memory as u64, key);
+                if !self.alias_placed(info.memory as u64, key, &info) {
+                    self.realize(key);
+                }
             }
             let owner = self.owner_of(key);
             let Some(t) = self.textures.get(&owner).filter(|t| (first as usize) < t.info.left_out() && !t.kept_from_memory()) else {
@@ -141,12 +167,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The entries of textures made with finer levels show them from now on, if they are loaded.
     /// Returns how many asks there are: those after them come from the work about to be encoded.
     pub(in crate::native) fn show_grown(&mut self) -> usize {
+        let mut loaded = Vec::new();
         for owner in std::mem::take(&mut self.grown) {
-            if self.textures.get(&owner).is_some_and(|t| t.last.is_none() && !t.kept_from_memory()) {
+            if self.textures.get(&owner).is_some_and(|t| t.last.is_none() && !t.kept_from_memory()) || self.reads_empty(owner) {
                 self.grown.insert(owner);
             } else {
-                self.show_texture(owner);
+                loaded.push(owner);
             }
+        }
+        #[cfg(target_os = "macos")]
+        let (slots, _why) = (self.make_grown_resident(&loaded), because(Why::Grown));
+        for owner in loaded {
+            self.show_texture(owner);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for slot in slots {
+                self.free_slot(slot);
+            }
+            self.trace_empty();
         }
         self.host.asked_finer().len()
     }
@@ -159,8 +198,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.pending.contains_key(&key)
                 || self.textures.get(&self.owner_of(key)).is_some_and(|t| (first as usize) < t.info.left_out())
         };
-        let late = self.grown.len() + self.host.asked_finer().iter().skip(asked).filter(lacks).count();
+        let unread = self.grown.iter().filter(|k| self.textures.get(k).is_some_and(|t| t.last.is_none())).count();
+        let late = unread + self.host.asked_finer().iter().skip(asked).filter(lacks).count();
         count(Metric::ShownLate, late as u64);
+        self.count_overdue();
     }
 }
 
@@ -263,6 +304,26 @@ mod tests {
         f.title.sync_dirty();
         assert_eq!(f.title.textures[&other].dropped, 1);
         assert!(f.title.host.mirror(heap.start).unwrap() && heap.shows_texture(other));
+    }
+
+    /// A view no entry shows leaves its address to the texture that entries show there, until its record
+    /// is copied. If that texture is placed again first, the view is forgotten.
+    #[test]
+    fn an_unseen_view_leaves_the_address_to_the_texture_there() {
+        let _on = switch::force(switch::SHOWN_LEVELS | switch::UNSEEN_WAITS);
+        let mut f = CoveredCopies::new();
+        let old = f.place(0, 32);
+        f.title.sync_dirty();
+        let heap = f.show(old);
+        let (address, key, info) = f.placed(0, 64, 4);
+        f.title.placed_unseen(address, key, 1, info.clone(), 0);
+        assert!(f.title.host.knows(old) && heap.shows_texture(old));
+        f.place(0, 32);
+        assert!(!f.title.pending.contains_key(&key) && f.title.unseen.is_empty());
+        f.title.placed_unseen(address, key, 1, info.clone(), 0);
+        f.title.placed_view(address, key, 1, info, 0, false);
+        assert!(f.title.host.knows(key) && !f.title.host.knows(old));
+        assert_eq!(f.title.placed[&address].0, key);
     }
 
     /// A resource object at the memory of a copy without its finest level is the same texture: the copy

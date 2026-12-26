@@ -1504,7 +1504,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     assert!(raw.buffer_only);
     assert!(!fmt.buffer_only, "typed buffers can use Metal texture views");
     assert!(!img.buffer_only, "a texture read keeps full scope");
-    let unrecognized = HostShader { dxil: Vec::new(), ..cs_raw.clone() };
+    let unrecognized = HostShader { dxil: Vec::new().into(), ..cs_raw.clone() };
     assert!(!Binding::of(&unrecognized).buffer_only);
     // The converter's switch for unaligned typed views (`baremetal_backend::dxil`, read by `Msc`)
     // sees the same typed buffer use as the host's binding.

@@ -85,6 +85,8 @@ lift_settings() {
     delta=$(/usr/bin/perl -e 'for (qw(0.1 0.125 0.1333 0.2 0.25)) { if (abs($ARGV[0] - $_) < 0.0005) { print; last } }' "$delta")
     [[ -z $delta ]] || printf 'BAREMETAL_MAX_FRAME_DELTA=%s\n' "$delta"
   fi
+  # Experimental too (resolution.rs), and named only when it patches.
+  [[ ${BAREMETAL_INTERFACE_PLANE-} != 1 ]] || printf 'BAREMETAL_INTERFACE_PLANE=1\n'
 }
 
 # run-native.sh's lift folder: keyed by the game build (the executable's SHA-256) and the

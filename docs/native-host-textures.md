@@ -372,16 +372,15 @@ Tests (`baremetal-gpu`, `native::texture_tests`, each failing before): `copy_res
 ## Depth textures written through unordered access: the writable twin (native host)
 
 The title writes some depth textures from compute shaders and then uses them as depth: its
-material depth (`tiled_lighting:CS_GenerateMaterialMasks` stores `float(material) * 0x37800080`
+material depth (`f0c91b4d2578f5bf` stores `float(material) * 0x37800080`
 per texel into the depth plane of a 16-bit depth with stencil texture, console format 118, and
-the tiled lighting draws - `VS_TiledLighting` with one `TL_PS_PBR_MATERIAL_*` pixel shader per
-material - rasterise at that same depth with the test EQUAL and no depth write, into the HDR
-target), its shadow-map copies (`shadowSmartBlit:CS_DepthCopy`, 16-bit depth) and its upscaled
-depth (`postfx:CS_DepthUpscale`, 32-bit). Metal's depth textures take no shader writes, so on the
-native host those stores were lost: the material depth stayed as cleared, no lighting draw passed
-its depth test, and the HDR target held emissive pixels only (a black window with a full
-G-buffer). The D3D12 host has had the fix since decision 0007 (`crates/baremetal-gpu/src/twin.rs`);
-`native/twin.rs` is the same design on the native host:
+the tiled lighting draws - one pixel shader per material - rasterise at that same depth with the
+test EQUAL and no depth write, into the HDR target), its shadow-map copies (`53c898f8332f08bc`,
+`ec982aaadc623a49`, 16-bit depth) and its upscaled depth (`53bf43a0abccda0e`, 32-bit). Metal's depth
+textures take no shader writes, so on the native host those stores were lost: the material depth
+stayed as cleared, no lighting draw passed its depth test, and the HDR target held emissive pixels
+only (a black window with a full G-buffer). The D3D12 host has had the fix since decision 0007
+(`crates/baremetal-gpu/src/twin.rs`); `native/twin.rs` is the same design on the native host:
 
 - `Textures::realize` tells the host which textures are depth (`NativeHost::register_depth`).
 - The first unordered access view of one (`NativeHost::mirror`, `twin_plane`) makes its twin: a
@@ -423,21 +422,21 @@ Found with the flow trace, in order (runs n45 to n47 of the port's notes):
 
 1. The material depth: fixed by the twin above. Its plane then holds 1.0 where there is no
    geometry and `material * 0x37800080` elsewhere, and the 7x4 tile masks
-   `tiled_lighting:CS_MaterialTiles` makes from it are filled.
-2. The sun: `VS_TiledLighting` draws a material's sunlit pipeline (`TL_PS_PBR_MATERIAL_*`) only
-   in tiles where its third mask (R8, 7x4, from `tiled_lighting:CS_ShadowRevealTiles`) is above
-   zero, and the `TL_PS_NoDir_*` pipeline where it is zero. That mask is reduced from the sun
+   `fea2b7d3f17b504f` makes from it are filled.
+2. The sun: the tiled lighting draws a material's sunlit pipeline only
+   in tiles where its third mask (R8, 7x4, from `f11c3ddeaeb7d602`) is above
+   zero, and its pipeline without the sun where it is zero. That mask is reduced from the sun
    shadow mask (R8, the size of the view), whose only writers seen are the tiled cascade shadow
-   shaders (`cascadeshadows_rendering:CS_ShadowRenderTiled*`, fed by
-   `cascadeshadows_classify:CS_ShadowUnifiedClearRaster`, `CS_CalcRasterClassificationListCounts`
-   and `CS_WriteRasterClassificationResults`). Their thread groups are 16x16 or larger, four or
+   shaders (fed by
+   `0c028454b58543f0`, `eae3498e6553afa8`
+   and `b8f3f7979d6bbc50`). Their thread groups are 16x16 or larger, four or
    more console waves, and the translator refuses them on a 32-lane host ("a cross-lane
    operation between host waves in divergent code"; the D3D12 host's translator refuses the
    same ones, "console wave64 lanes in a group of more than 64 threads"). So the mask stays
    zero: no sunlit pipeline draws anywhere. The title makes no `ClearUnorderedAccessView*` call
    in these frames (those calls are now run, see `glue::clear_unordered`, but were not the
    cause). `BAREMETAL_DEBUG_FILL_INPUT=5741294cf872ffb9:0.95:255` fills the shadow mask with "lit"
-   before `CS_ShadowRevealTilesInitial` each frame, to stand in for the refused pass.
+   before that program each frame, to stand in for the refused pass.
 3. The no-sun pipelines do draw, and add next to nothing (values around 1e-4 in 0.02% of the
    HDR target): why the ambient and local light they should give is missing is not known.
 4. The half-tile coverage observed here now has an implementation fix, pending GPU validation:
@@ -774,7 +773,7 @@ The alpha prepasses' `InterlockedMax` on R32G32_UINT views becomes a 64-bit imag
 
 Lead from bulbulogludemir's VIctory-Metal notes (https://github.com/bulbulogludemir/VIctory-Metal): the native decoder did not give an address for the acceleration-structure SRVs, so the tracers found none.
 
-The screen-probe tracer that bins its hits by material (with `BAREMETAL_CONSOLE_COMPUTE=1`, the console piece of `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`) does not use the SRV as a view. It loads the descriptor's words as data (`s_load_dwordx2` from table entry 1) and takes the structure's address from them. The translator serves such loads from the view-address table (`NativeHost::address_words`, `descriptors::buffer_words`). An SRV with `ViewDimension` 11 (`RAYTRACING_ACCELERATION_STRUCTURE`) has no resource: its address is the description's `Location` (dwords 4-5). `buffer_words` returned nothing for it, so the table held 0 and every ray missed, with or without the BVH builder. The hit counts went only into the miss bin, the bin-offset pass wrote zero groups for every per-material resolve, and those resolves ran with no work.
+The screen-probe tracer that bins its hits by material (with `BAREMETAL_CONSOLE_COMPUTE=1`, the console piece of `f22a76fcb967ee59`) does not use the SRV as a view. It loads the descriptor's words as data (`s_load_dwordx2` from table entry 1) and takes the structure's address from them. The translator serves such loads from the view-address table (`NativeHost::address_words`, `descriptors::buffer_words`). An SRV with `ViewDimension` 11 (`RAYTRACING_ACCELERATION_STRUCTURE`) has no resource: its address is the description's `Location` (dwords 4-5). `buffer_words` returned nothing for it, so the table held 0 and every ray missed, with or without the BVH builder. The hit counts went only into the miss bin, the bin-offset pass wrote zero groups for every per-material resolve, and those resolves ran with no work.
 
 - **Change:** `buffer_words` maps a dimension-11 SRV with a non-zero `Location` to a raw view at that address (length `u32::MAX`, as the title's own descriptor gives no size). A null `Location` still gives nothing.
 - **Runs** (all headless, `BAREMETAL_CONSOLE_COMPUTE=1 BAREMETAL_PAIRED_WAVES=1`, the builder on and coherent): before, the probe tracer's 8,193-word count buffer had only its last word (the miss bin, ~35,000) non-zero at every sample. After, 41 of 42 samples (the first came before any hit) had 60 to 315 material bins counted, the bin-offset pass wrote non-zero group counts, and the programs whose indirect dispatches all ran with no groups fell from 254 to 149 of about 360 in the last `BAREMETAL_TRACE_INDIRECT_GPU` tally.
@@ -789,7 +788,7 @@ Extending "A byte budget on host texture copies" (`docs/native-host.md`):
 - **Host-byte accounting (`host_bytes`):** copies are counted by actual Metal allocation size (`backend.texture_bytes`, falling back to `host_texture_bytes`) rather than raw title layout size, so dropped and trimmed mips are reflected accurately.
 - **Physical pool-alias deduplication (`at_pool`):** `Title::identical_copy` also matches live copies at the same contiguous physical `(pool_id, pool_offset)` via `PoolTable::pool_ranges`, sharing one host texture across virtual aliases. `Title::refresh_pool_aliases` re-checks on `PoolTable::generation` changes and splits any alias whose VA was remapped onto different pages. It re-checks only the textures over title ranges whose mappings changed since its last look (`PoolTable::changed_since`, as `NativeHost::follow_title_pages`), plus the shares whose owner it checked; all of them when the change log no longer reaches back to the last look (#357). A texture's pool origin depends only on the mappings over its own range, so nothing else can have moved. Before this change, every generation change (nearly every submission in the world) asked `pool_ranges` again for every live texture with a pool origin and for every share: 11.1 ms of the 82.5 ms `hold_sync` median a world frame (dev `079c41ed` + #351, headless Series S, M4 Pro, sub-timers inside `hold_sync`). Test: `pool_alias_refresh_checks_only_textures_over_changed_ranges` (`textures.rs`). On dev a remap that no texture is over asks 6 questions; with the change it asks none, and a share whose owner, not the share itself, was remapped is still split.
 - **Unmapped leading mip trimming (`unmapped_leading_mips` / `upgrade_trimmed_textures`):** sampled-only 2D/2DArray textures whose leading fine mips have no mapped pool pages (`PoolTable::any_mapped`) omit those levels on creation and recreate/re-mirror automatically once `PoolTable::generation` advances and those pages are mapped (checked in batches of `TRIMMED_CHECKS = 64` per sync).
-- **Cold-heap eviction (`BAREMETAL_COLD_HEAP_EVICT=1`, off by default, guess):** when enabled and unshown evictions do not bring `budget.live` down to the 90% low-water mark (`limit * 9 / 10`), `Title::keep_to_budget` also evicts memory-only textures still referenced by descriptor heap entries once their `last_named_epoch` (stamped at piece execution in `Title::pump`) has retired on all per-queue GPU epoch fences (`Title::retire_gpu_epochs`), `!heap_read_lately`, and at least `COLD_HEAP_IDLE` (128) submissions have elapsed since last use. Off by default because compute dispatches or missed bindless reads can sample an unchanged heap entry after it is cleared.
+- **Cold-heap eviction (`Title::cold_heap_evict`, set by tests only, guess):** `BAREMETAL_COLD_HEAP_EVICT=1` turned it on until it panicked the graphics driver twice (#1070); the switch is ignored now, with a warning in the log. When on and unshown evictions do not bring `budget.live` down to the 90% low-water mark (`limit * 9 / 10`), `Title::keep_to_budget` also evicts memory-only textures still referenced by descriptor heap entries once their `last_named_epoch` (stamped at piece execution in `Title::pump`) has retired on all per-queue GPU epoch fences (`Title::retire_gpu_epochs`), `!heap_read_lately`, and at least `COLD_HEAP_IDLE` (128) submissions have elapsed since last use. Compute dispatches or missed bindless reads can sample an unchanged heap entry after it is cleared.
 - **Tests:** `pool_ranges_and_any_mapped_handle_coalescing_and_gaps` (`memory.rs`), `unmapped_leading_mips_trims_and_upgrades_when_mapped`, `identical_copy_deduplicates_across_virtual_aliases_of_same_pool_chunk`, `keep_to_budget_evicts_cold_heap_textures_after_retired_epoch`, `names_wanted_fires_on_the_same_submission_as_keep_to_budget_recheck`, `pending_epochs_retires_under_budget_without_unbounded_growth`, `held_piece_stamps_last_named_epoch_at_execution_not_submission`, `pool_alias_share_splits_when_remapped_to_different_pages` and `pool_alias_refresh_checks_only_textures_over_changed_ranges` (`textures.rs`).
 
 ## UI glyph atlases: once-per-frame whole probes (#229)
@@ -920,7 +919,7 @@ Tests:
 
 ## `=heap` residency-set lifetime fixes for typed buffer views and dropped heaps (#7)
 
-Two use-after-free paths existed under per-heap residency sets (`BAREMETAL_METAL_RESIDENCY_SETS=heap`, the default on Macs with >= 32 GiB RAM), where encoders do not call `useResource` on heap-referenced objects and `MTLResidencySet` does not retain allocations:
+Two use-after-free paths existed under per-heap residency sets (`BAREMETAL_METAL_RESIDENCY_SETS=heap`, the default below 48 GiB), where encoders do not call `useResource` on heap-referenced objects and `MTLResidencySet` does not retain allocations:
 
 1. **Replaced/cleared `MTLTextureTypeTextureBuffer` views while the parent pool buffer stays in the heap:** `Metal::write_typed_buffer` shares the parent pool `MTLBuffer` across thousands of buffer-backed texture views and clears `buffer.views` once it reaches `BUFFER_VIEWS` (8192), leaving the heap slot as the view's sole strong owner. Because `Dense::set` (`crates/baremetal-metal/src/dense.rs`) and non-dense `Metal::heap_entry` (`crates/baremetal-metal/src/gfx.rs`) deferred `old_view` only when `change.retired` was true (the parent pool buffer lost its last entry in the heap), overwriting or clearing a typed-buffer slot while another slot still named the same pool buffer dropped the `MTLTexture` immediately on the CPU while queued command buffers could still read or write its `gpuResourceID`. Both paths (and `Metal::write_buffer`) now queue every overwritten or cleared view in `retired_views` and track them via a separate `heap.views_dirty` flag (leaving `heap.dirty` strictly for allocation membership changes). When only views retired (`!heap.dirty && heap.views_dirty`), `use_heap_cb` and the `RETIRED_OBJECTS` bound take a views-only fast path (`Heap::flush_retired_views` / `Dense::take_retired_views`) that moves the views straight to `Metal::keep_until_done` without running `Dense::reconcile`, `MTLResidencySet::commit()`, `requestResidency()`, or `allocatedSize()`.
 2. **Synchronous `Heap::drop` teardown while command buffers referencing the set are in flight:** `Heap::drop` (`crates/baremetal-metal/src/gfx.rs`) previously called `endResidency()`, `removeAllAllocations()`, `commit()`, and dropped `heap.buf` alongside live allocations and typed views as soon as the last host reference to `Heap` dropped after submission, before queued command buffers using `heap.set` had completed. `Heap` now holds a `Weak` handle to `Metal::kept_until_done`; when `Heap` drops in `=heap` mode while `!work_done(work_mark())` and residency changes are active, its `MTLResidencySet`, descriptor buffer, and live allocations/views move into a `RetiredHeap` queued until `work_done` (popped by `Metal::let_go_of_done`). When `Metal` itself is dropped at exit, dropping its `KeptQueue` `Rc` tears down any remaining `RetiredHeap` entries immediately without waiting for the GPU (`stop_gpu` independently empties all tracked sets via `SETS`). `RetiredHeap::drop` commits the empty set directly without incrementing per-heap `set_commits` (intended, as teardown is not a live residency publication).

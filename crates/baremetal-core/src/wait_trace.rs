@@ -44,6 +44,15 @@ unsafe extern "C" {
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_header(image: u32) -> *const c_void;
     fn _dyld_get_image_name(image: u32) -> *const c_char;
+    fn dladdr(address: *const c_void, info: *mut DlInfo) -> i32;
+}
+
+#[repr(C)]
+struct DlInfo {
+    file: *const c_char,
+    base: *const c_void,
+    symbol: *const c_char,
+    address: *const c_void,
 }
 const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
 const QOS_CLASS_UTILITY: u32 = 0x11;
@@ -97,8 +106,8 @@ thread_local! {
 }
 
 /// The return addresses of the calling frames, innermost first.
-fn callers(stack_top: usize) -> [usize; CALLERS] {
-    let mut out = [0; CALLERS];
+fn callers<const N: usize>(stack_top: usize) -> [usize; N] {
+    let mut out = [0; N];
     let mut frame: usize;
     // SAFETY: only reads the frame pointer.
     unsafe { std::arch::asm!("mov {}, x29", out(reg) frame, options(nomem, nostack, preserves_flags)) };
@@ -116,6 +125,23 @@ fn callers(stack_top: usize) -> [usize; CALLERS] {
         frame = next;
     }
     out
+}
+
+/// The title's lifted functions (`f_<place>`) among the calling frames, innermost first.
+#[inline(never)] // inlined into such a function, as in its optimised test, it would not see that one
+pub fn title_callers() -> Vec<String> {
+    // SAFETY: the calling thread's own handle.
+    let top = unsafe { pthread_get_stackaddr_np(pthread_self()) } as usize;
+    let name = |at: usize| {
+        let mut info = DlInfo { file: std::ptr::null(), base: std::ptr::null(), symbol: std::ptr::null(), address: std::ptr::null() };
+        // SAFETY: a local out-pointer; the name is a string dyld keeps.
+        unsafe {
+            (dladdr(at as *const _, &mut info) != 0 && !info.symbol.is_null())
+                .then(|| CStr::from_ptr(info.symbol).to_string_lossy().into_owned())
+        }
+    };
+    let ours = |n: &String| n.starts_with("f_") || n.starts_with("fb_");
+    callers::<40>(top).into_iter().filter(|&at| at != 0).filter_map(name).filter(ours).collect()
 }
 
 fn record(name: &'static str, object: usize, started: Instant, took: Duration) {
@@ -293,6 +319,24 @@ mod tests {
 
     /// A wait on another thread and the wake that ends it are written with their object, times,
     /// thread and callers, and nothing is written outside the traced frames.
+    #[test]
+    fn the_title_functions_that_called_are_named_innermost_first() {
+        #[unsafe(no_mangle)]
+        #[inline(never)]
+        extern "C" fn f_7e570(out: &mut Vec<String>) {
+            *out = std::hint::black_box(title_callers());
+        }
+        #[unsafe(no_mangle)]
+        #[inline(never)]
+        extern "C" fn f_7e571(out: &mut Vec<String>) {
+            f_7e570(std::hint::black_box(out));
+            out.push("back".into());
+        }
+        let mut names = Vec::new();
+        f_7e571(&mut names);
+        assert_eq!(names, ["f_7e570", "f_7e571", "back"]);
+    }
+
     #[test]
     fn a_wait_and_its_wake_are_written_with_their_object_and_callers() {
         let object = 7u32;

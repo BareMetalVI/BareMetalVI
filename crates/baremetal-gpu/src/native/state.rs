@@ -126,6 +126,8 @@ pub struct Graphics {
     one_rect: bool,
     /// [`Raster::layer_step`], for a vertex program made to write layers (`light_layers`).
     pub layer_step: u32,
+    /// Its streams leave their strides to the draws (`vertex_stride`).
+    pub open_strides: bool,
 }
 
 /// What a draw gives a guessed pipeline that the description does not.
@@ -162,6 +164,7 @@ impl Default for Graphics {
             guess: None,
             one_rect: false,
             layer_step: 0,
+            open_strides: false,
         }
     }
 }

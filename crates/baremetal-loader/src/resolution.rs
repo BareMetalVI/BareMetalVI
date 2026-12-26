@@ -1,7 +1,7 @@
 //! The title's output size and render scale (`BAREMETAL_OUTPUT`,
 //! `BAREMETAL_RENDER_SCALE`, `BAREMETAL_UPSCALER`; each off without it): places
-//! in the title's code changed at load, each compared byte for byte first
-//! and left alone, said so, if it differs (another build of the title).
+//! in the title's code changed at load, each compared first and left alone,
+//! said so, if it differs (another build of the title).
 //!
 //! What the title does (its executable, version 1.0.2.1, image offsets):
 //!
@@ -36,6 +36,15 @@
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX. `9-check`
 //!   is 7 with MetalFX run beside it and compared (#745, the native host).
+//! - **Interface plane.** Most of the title's 2D parts have fixed sizes in
+//!   pixels, made for 3840x2160: at 1920x1080 they come out twice as large and
+//!   run off the screen. A Series S puts out 1920x1080 too (#15); its settings hold a
+//!   switch (+0x1e8) and a size (+0x1ec/+0x1f0, 3840x2160) that give the
+//!   interface a present plane of its own. +0x7b4e10 answers that size instead
+//!   of the output's, +0x5eb2590 makes its buffers in the back buffers' pool,
+//!   and the pass that lays the interface over the picture is left out.
+//!   `BAREMETAL_INTERFACE_PLANE=1` writes the same three values with the output
+//!   size and makes the pool large enough ([`POOL_SIZE`]).
 // Ported from avatarmanz/baremetal-7900XTX (crates/baremetal-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -125,6 +134,33 @@ pub struct Site {
     pub bytes: &'static [u8],
 }
 
+/// A place as it is compared: the number of its bytes and their [`sum`].
+/// The longer places are written down like this: the offset finds them, so
+/// the title's code is not repeated here (docs/asset-policy.md).
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub at: usize,
+    pub what: &'static str,
+    pub len: usize,
+    pub sum: u64,
+}
+
+impl From<&Site> for Place {
+    fn from(site: &Site) -> Self {
+        Self {
+            at: site.at,
+            what: site.what,
+            len: site.bytes.len(),
+            sum: sum(site.bytes),
+        }
+    }
+}
+
+/// The first 8 bytes of the BLAKE3 of `bytes`.
+pub(crate) fn sum(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(*blake3::hash(bytes).as_bytes().first_chunk().expect("32 bytes"))
+}
+
 /// The screen size setter, its screen height, and what +0x22434a0 calls when
 /// the height changed.
 pub const SET_SCREEN_SIZE: usize = 0x2478130;
@@ -133,22 +169,11 @@ pub const HEIGHT_CHANGED: usize = 0xd8c3a0;
 
 /// +0x22434a0 from +0x224352b to +0x2243568: the settings' size handed to
 /// the screen size.
-pub const OUTPUT: Site = Site {
+pub const OUTPUT: Place = Place {
     at: 0x224352b,
     what: "settings' output size applied",
-    bytes: &[
-        0x8b, 0x0d, 0x9b, 0x03, 0x70, 0x08, // mov ecx, [+0xa9438cc]
-        0x8b, 0x86, 0x04, 0x02, 0x00, 0x00, // mov eax, [rsi+204h]
-        0x39, 0xc1, 0x75, 0x0d, // cmp ecx, eax ; jne
-        0x8b, 0x96, 0x08, 0x02, 0x00, 0x00, // mov edx, [rsi+208h]
-        0xe8, 0xea, 0x4b, 0x23, 0x00, 0xeb, 0x20, // call +0x2478130 ; jmp +0x2243568
-        0x8b, 0xbe, 0x08, 0x02, 0x00, 0x00, // mov edi, [rsi+208h]
-        0x8b, 0x2d, 0x7c, 0x03, 0x70, 0x08, // mov ebp, [+0xa9438d0]
-        0x89, 0xc1, 0x89, 0xfa, // mov ecx, eax ; mov edx, edi
-        0xe8, 0xd3, 0x4b, 0x23, 0x00, // call +0x2478130
-        0x39, 0xfd, 0x74, 0x07, 0xb1, 0x01, // cmp ebp, edi ; je ; mov cl, 1
-        0xe8, 0x38, 0x8e, 0xb4, 0xfe, // call +0xd8c3a0
-    ],
+    len: 61,
+    sum: 0xf25c_4444_265c_7e41,
 };
 
 /// +0x247ad10, after the back buffers are made in their pool (64 MB on
@@ -169,6 +194,29 @@ pub fn pool_check_code() -> Vec<u8> {
     c
 }
 
+/// The size of that pool, +0x247ad43: 82 MB if the console is a Series S, else 64 MB.
+pub const POOL_SIZE: Site = Site {
+    at: 0x247ad45,
+    what: "back buffer pool's size",
+    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05, 0xb9, 0x00, 0x00, 0x00, 0x04], // mov eax, 5200000h ; mov ecx, 4000000h
+};
+
+/// The interface's own plane, on both consoles.
+const INTERFACE: (u32, u32) = (3840, 2160);
+
+/// What goes at [`POOL_SIZE`] for `width` x `height`: room for two pictures and two interface
+/// planes, in tiles of 64 KB (128 by 128 pixels). For 1920x1080 that is the title's own 82 MB.
+pub fn pool_size_code(width: u32, height: u32) -> Vec<u8> {
+    let bytes = |w: u32, h: u32| w.div_ceil(128) * h.div_ceil(128) * 0x10000;
+    let pool = 2 * (bytes(width, height) + bytes(INTERFACE.0, INTERFACE.1));
+    let pool = pool.next_multiple_of(0x20_0000).to_le_bytes();
+    let mut c = vec![0xb8];
+    c.extend(pool);
+    c.push(0xb9);
+    c.extend(pool);
+    c
+}
+
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
 pub const OWN_SCALE: Site = Site {
@@ -178,16 +226,11 @@ pub const OWN_SCALE: Site = Site {
 };
 
 /// The upscaler picker, +0x7e93f0, to its first `ret`.
-pub const PICKER: Site = Site {
+pub const PICKER: Place = Place {
     at: 0x7e93f0,
     what: "upscaler picker",
-    bytes: &[
-        0x48, 0x83, 0xec, 0x28, 0x80, 0x3d, 0x6d, 0xf0, 0x3a, 0x07, 0x00, 0x75, 0x09, 0x83, 0x3d,
-        0x68, 0xf0, 0x3a, 0x07, 0x00, 0x74, 0x28, 0xe8, 0x35, 0xbd, 0x88, 0xff, 0x8a, 0x0d, 0x5b,
-        0xf0, 0x3a, 0x07, 0x80, 0xe1, 0x40, 0x80, 0xf9, 0x01, 0xb9, 0x07, 0x00, 0x00, 0x00, 0x83,
-        0xd9, 0x00, 0x84, 0xc0, 0xb8, 0x06, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1, 0x48, 0x83, 0xc4,
-        0x28, 0xc3,
-    ],
+    len: 62,
+    sum: 0xd83f_dff0_02c3_21de,
 };
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
@@ -198,7 +241,7 @@ fn rel(to: usize, next: usize) -> [u8; 4] {
 /// What goes at [`OUTPUT`] for `width` x `height` (the same length).
 pub fn output_code(width: u32, height: u32) -> Vec<u8> {
     let at = OUTPUT.at;
-    let mut c = Vec::with_capacity(OUTPUT.bytes.len());
+    let mut c = Vec::with_capacity(OUTPUT.len);
     c.push(0xb8); // mov eax, width
     c.extend(width.to_le_bytes());
     c.extend([0x89, 0x86, 0x04, 0x02, 0x00, 0x00]); // mov [rsi+204h], eax
@@ -210,12 +253,40 @@ pub fn output_code(width: u32, height: u32) -> Vec<u8> {
     c.extend([0x89, 0xc1, 0x89, 0xfa]); // mov ecx, eax ; mov edx, edi
     c.push(0xe8); // call the setter
     c.extend(rel(SET_SCREEN_SIZE, at + c.len() + 4));
-    let end = OUTPUT.bytes.len();
+    let end = OUTPUT.len;
     c.extend([0x39, 0xfd, 0x74, (end - (c.len() + 4)) as u8]); // cmp ebp, edi ; je end
     c.extend([0xb1, 0x01, 0xe8]); // mov cl, 1 ; call
     c.extend(rel(HEIGHT_CHANGED, at + c.len() + 4));
     c.extend([0xeb, (end - (c.len() + 2)) as u8]); // jmp end
     c.resize(end, 0xcc);
+    c
+}
+
+/// What goes at [`OUTPUT`] for `width` x `height` with the interface in a plane of its own (the
+/// same length): the plane's switch and size too. Its size is written as words, there is no room
+/// for more: what is above them is 0, no size of the title's is that large.
+pub fn output_and_plane_code(width: u32, height: u32) -> Vec<u8> {
+    let at = OUTPUT.at;
+    let mut c = Vec::with_capacity(OUTPUT.len);
+    c.extend([0x48, 0x8d, 0xbe, 0xe8, 0x01, 0x00, 0x00]); // lea rdi, [rsi+1e8h]
+    c.extend([0xc6, 0x07, 0x01]); // mov byte [rdi], 1
+    for (field, size) in [(0x04, INTERFACE.0), (0x08, INTERFACE.1)] {
+        c.extend([0x66, 0xc7, 0x47, field]); // mov word [rdi+field], size
+        c.extend((size as u16).to_le_bytes());
+    }
+    c.push(0xb9); // mov ecx, width
+    c.extend(width.to_le_bytes());
+    c.extend([0x89, 0x4f, 0x1c]); // mov [rdi+1ch], ecx
+    c.push(0xba); // mov edx, height
+    c.extend(height.to_le_bytes());
+    c.extend([0x89, 0x57, 0x20]); // mov [rdi+20h], edx
+    c.extend([0x8b, 0x2d]); // mov ebp, [screen height]
+    c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
+    c.push(0xe8); // call the setter
+    c.extend(rel(SET_SCREEN_SIZE, at + c.len() + 4));
+    c.extend([0x3b, 0x6f, 0x20, 0x74, 0x07]); // cmp ebp, [rdi+20h] ; je end
+    c.extend([0xb1, 0x01, 0xe8]); // mov cl, 1 ; call
+    c.extend(rel(HEIGHT_CHANGED, at + c.len() + 4));
     c
 }
 
@@ -238,18 +309,14 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
 ///
 /// # Safety
 /// The image is mapped.
-pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
-    if site
-        .at
-        .checked_add(site.bytes.len())
-        .is_none_or(|end| end > size)
-    {
+pub unsafe fn matches(base: usize, size: usize, site: impl Into<Place>) -> Patched {
+    let site = site.into();
+    if site.at.checked_add(site.len).is_none_or(|end| end > size) {
         return Patched::Failed("outside the image");
     }
     // SAFETY: inside the mapped image (checked above).
-    let there =
-        unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
-    if there == site.bytes {
+    let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.len) };
+    if sum(there) == site.sum {
         Patched::Done
     } else {
         Patched::Differs
@@ -262,9 +329,9 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// The image stays mapped and no thread runs its code yet. On macOS it
 /// must still be writable, before `NativeImage::finalize`.
 #[cfg(target_os = "macos")]
-pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
+pub unsafe fn write(base: usize, size: usize, site: impl Into<Place>, code: &[u8]) -> Patched {
     // SAFETY: the caller's promise.
-    unsafe { write_together(base, size, &[(site, code)]) }
+    unsafe { write_together(base, size, &[(site.into(), code)]) }
 }
 
 /// Native images are already writable before finalization. Validate the entire
@@ -273,13 +340,13 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// # Safety
 /// The whole image is mapped and writable, and no thread runs its code yet.
 #[cfg(target_os = "macos")]
-pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
+pub unsafe fn write_together(base: usize, size: usize, parts: &[(Place, &[u8])]) -> Patched {
     for (site, code) in parts {
-        if code.len() > site.bytes.len() {
+        if code.len() > site.len {
             return Patched::Failed("replacement longer than the bytes compared");
         }
         // SAFETY: the caller's mapped image; matches checks the bounds.
-        let found = unsafe { matches(base, size, site) };
+        let found = unsafe { matches(base, size, *site) };
         if found != Patched::Done {
             return found;
         }
@@ -296,6 +363,7 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
 /// Resolution switches read once, before the native launch opens the image.
 pub struct Requested {
     output: Option<(u32, u32)>,
+    interface_plane: bool,
     render_scale: Option<f32>,
     upscaler: Option<u32>,
     max_frame_delta: Option<&'static crate::frame_delta::Delta>,
@@ -305,6 +373,7 @@ impl Requested {
     pub fn from_switches() -> Self {
         Self {
             output: asked_output(),
+            interface_plane: baremetal_core::switches::INTERFACE_PLANE.on(),
             render_scale: asked_render_scale(),
             upscaler: asked_upscaler(),
             max_frame_delta: crate::frame_delta::asked_max_frame_delta(),
@@ -316,18 +385,24 @@ impl Requested {
         let mut asked = Vec::new();
         // The pool check and resized output must agree.
         if let Some((w, h)) = self.output {
-            let mut group = vec![(&OUTPUT, output_code(w, h))];
+            let mut group = vec![(OUTPUT, output_code(w, h))];
             if (w, h) != (3840, 2160) {
-                group.push((&POOL_CHECK, pool_check_code()));
+                group.push(((&POOL_CHECK).into(), pool_check_code()));
             }
-            asked.push((group, format!("{w}x{h}")));
+            let mut value = format!("{w}x{h}");
+            if self.interface_plane {
+                group[0].1 = output_and_plane_code(w, h);
+                group.push(((&POOL_SIZE).into(), pool_size_code(w, h)));
+                value += ", interface plane";
+            }
+            asked.push((group, value));
         }
         if let Some(s) = self.render_scale {
-            asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
+            asked.push((vec![((&OWN_SCALE).into(), own_scale_code(s))], format!("{s}")));
         }
         if let Some(kind) = self.upscaler {
             asked.push((
-                vec![(&PICKER, picker_code(kind))],
+                vec![(PICKER, picker_code(kind))],
                 format!("returns {kind}"),
             ));
         }
@@ -344,7 +419,7 @@ impl Requested {
 
 /// Sites written together, each with its replacement.
 #[cfg(target_os = "macos")]
-type Group = Vec<(&'static Site, Vec<u8>)>;
+type Group = Vec<(Place, Vec<u8>)>;
 
 /// Applies the switches for the offline patcher.
 ///
@@ -364,7 +439,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(target_os = "macos")]
 pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
     for (group, value) in asked.groups() {
-        let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
+        let parts: Vec<(Place, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         // SAFETY: the caller's promise.
         let done = unsafe { write_together(base, size, &parts) };
         for (site, _) in &parts {
@@ -420,7 +495,7 @@ mod tests {
         let mut image = [0u8; 16];
         image[4..6].copy_from_slice(first.bytes);
         let base = image.as_mut_ptr() as usize;
-        let parts: &[(&Site, &[u8])] = &[(&first, &[9, 8]), (&second, &[7])];
+        let parts: &[(Place, &[u8])] = &[((&first).into(), &[9, 8]), ((&second).into(), &[7])];
         // SAFETY: a writable byte array, with no executing code.
         unsafe {
             assert_eq!(write_together(base, image.len(), parts), Patched::Differs);
@@ -428,7 +503,7 @@ mod tests {
             image[10..12].copy_from_slice(second.bytes);
             let far = Site { at: 15, ..second };
             assert_eq!(
-                write_together(base, image.len(), &[(&first, &[9]), (&far, &[7])]),
+                write_together(base, image.len(), &[((&first).into(), &[9]), ((&far).into(), &[7])]),
                 Patched::Failed("outside the image")
             );
             assert_eq!(&image[4..6], first.bytes);
@@ -441,6 +516,44 @@ mod tests {
             assert_eq!(&image[10..12], &[7, 4]);
             assert_eq!(write_together(base, image.len(), parts), Patched::Differs);
         }
+    }
+
+    /// A place written down by its length and sum alone, as [`OUTPUT`] and [`PICKER`] are (here of made-up bytes).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_longer_place_is_known_by_its_length_and_sum() {
+        let original: Vec<u8> = (0..96).map(|i| (i * 37 + 11) as u8).collect();
+        let place = Place {
+            at: 16,
+            what: "made up",
+            len: 61,
+            sum: sum(&original[16..77]),
+        };
+        let mut image = original.clone();
+        let (base, size) = (image.as_mut_ptr() as usize, image.len());
+        // SAFETY: a writable byte array, with no executing code.
+        unsafe {
+            // Each of its bytes counts, the ones around it do not.
+            for i in 0..size {
+                image[i] ^= 1;
+                let expected = if (16..77).contains(&i) { Patched::Differs } else { Patched::Done };
+                assert_eq!(matches(base, size, place), expected, "byte {i}");
+                image[i] ^= 1;
+            }
+            // Another length or offset is another place.
+            for (at, len) in [(16, 60), (16, 62), (15, 61), (17, 61)] {
+                assert_eq!(matches(base, size, Place { at, len, ..place }), Patched::Differs, "{at} {len}");
+            }
+            assert_eq!(matches(base, 76, place), Patched::Failed("outside the image"));
+            let too_long = Patched::Failed("replacement longer than the bytes compared");
+            assert_eq!(write(base, size, place, &[0; 62]), too_long);
+            image[76] ^= 1;
+            assert_eq!(write(base, size, place, &[0; 61]), Patched::Differs);
+            image[76] ^= 1;
+            assert_eq!(image, original);
+            assert_eq!(write(base, size, place, &[0; 61]), Patched::Done);
+        }
+        assert_eq!(image, [&original[..16], &[0; 61], &original[77..]].concat());
     }
 
     #[test]
@@ -456,33 +569,10 @@ mod tests {
         assert_eq!(parse_render_scale("1.5"), None);
     }
 
-    /// The calls and loads in the bytes compared are the ones the
-    /// replacement keeps.
-    #[test]
-    fn the_output_block_is_the_titles() {
-        let b = OUTPUT.bytes;
-        assert_eq!(b.len(), 61);
-        let target = |op_end: usize| {
-            (OUTPUT.at + op_end) as i64
-                + i64::from(i32::from_le_bytes(
-                    b[op_end - 4..op_end].try_into().unwrap(),
-                ))
-        };
-        assert_eq!(target(27), SET_SCREEN_SIZE as i64);
-        assert_eq!(target(50), SET_SCREEN_SIZE as i64);
-        assert_eq!(target(61), HEIGHT_CHANGED as i64);
-        assert_eq!(target(41), SCREEN_HEIGHT as i64);
-        assert_eq!(target(6), (SCREEN_HEIGHT - 4) as i64, "the width before it");
-        // jne to the else path at 29; jmp +0x20 and je +7 both land at the end.
-        assert_eq!((b[14], 16 + b[15] as usize), (0x75, 29));
-        assert_eq!((b[27], 29 + b[28] as usize), (0xeb, 61));
-        assert_eq!((b[52], 54 + b[53] as usize), (0x74, 61));
-    }
-
     #[test]
     fn the_output_code_keeps_the_titles_else_path() {
         let c = output_code(1920, 1080);
-        assert_eq!(c.len(), OUTPUT.bytes.len());
+        assert_eq!(c.len(), OUTPUT.len);
         assert_eq!(c[0], 0xb8);
         assert_eq!(c[1..5], 1920u32.to_le_bytes());
         assert_eq!(c[5..11], [0x89, 0x86, 0x04, 0x02, 0x00, 0x00]);
@@ -505,6 +595,41 @@ mod tests {
         assert_eq!(c[48], 0xeb);
         assert_eq!(50 + c[49] as usize, 61, "jmp lands at the end");
         assert!(c[50..].iter().all(|&x| x == 0xcc));
+        // The three addresses were checked against the calls and loads of the block itself.
+        assert_eq!(sum(&c), 0x7836_d443_12b0_5cc1);
+    }
+
+    /// The settings' offsets are the title's own (+0x1e8 to +0x208), the calls and the screen
+    /// height those of the block it replaces, and `je` lands at its end.
+    #[test]
+    fn the_output_code_gives_the_interface_a_plane() {
+        let c = output_and_plane_code(1920, 1080);
+        assert_eq!(c.len(), OUTPUT.len);
+        assert_eq!(c[..7], [0x48, 0x8d, 0xbe, 0xe8, 0x01, 0x00, 0x00]);
+        assert_eq!(c[7..10], [0xc6, 0x07, 0x01]);
+        assert_eq!(c[10..22], [0x66, 0xc7, 0x47, 0x04, 0x00, 0x0f, 0x66, 0xc7, 0x47, 0x08, 0x70, 0x08]);
+        assert_eq!(c[23..27], 1920u32.to_le_bytes());
+        assert_eq!(c[31..35], 1080u32.to_le_bytes());
+        assert_eq!((0x1e8 + c[29] as usize, 0x1e8 + c[37] as usize), (0x204, 0x208));
+        let target = |op_end: usize| {
+            (OUTPUT.at + op_end) as i64
+                + i64::from(i32::from_le_bytes(
+                    c[op_end - 4..op_end].try_into().unwrap(),
+                ))
+        };
+        assert_eq!(target(44), SCREEN_HEIGHT as i64);
+        assert_eq!(target(49), SET_SCREEN_SIZE as i64);
+        assert_eq!((c[52], 54 + c[53] as usize), (0x74, c.len()));
+        assert_eq!(target(61), HEIGHT_CHANGED as i64);
+    }
+
+    /// For 1920x1080, a Series S's output, the pool is the 82 MB the title itself gives it.
+    #[test]
+    fn the_pool_has_room_for_the_interface_planes() {
+        let c = pool_size_code(1920, 1080);
+        assert_eq!(c[..6], POOL_SIZE.bytes[..6]);
+        assert_eq!(c[6..], POOL_SIZE.bytes[1..5]);
+        assert_eq!(pool_size_code(3840, 2160)[1..5], 0x800_0000u32.to_le_bytes());
     }
 
     #[test]

@@ -39,6 +39,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Block {
     size: usize,
     apu: u32,
+    /// Where the allocator's memory begins, less than the alignment before the block.
+    from: usize,
     layout: Layout,
 }
 
@@ -100,17 +102,28 @@ impl Heap {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
-    let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
+    // Over the allocator's own alignment Rust zeroes a block itself, and so touches all of its
+    // pages, also those the title never writes (#8). So a large one is asked for without an
+    // alignment but longer by it, and begins at the first multiple.
+    let layout = if size >= 1 << 20 {
+        Layout::from_size_align(size.checked_add(align)?, 16)
+    } else {
+        Layout::from_size_align(size.max(1), align.max(16))
+    }
+    .ok()?;
     let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    let length = u32::try_from(size.max(1)).ok()?;
+    let apu = heap.take(length, align as u32)?;
     // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+    let from = unsafe { std::alloc::alloc_zeroed(layout) };
+    if from.is_null() {
+        heap.give_back(apu, apu + length);
         return None;
     }
+    let ptr = from.map_addr(|a| a.next_multiple_of(align));
+    let from = from.addr();
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, from, layout });
     heap.by_apu.insert(apu, ptr as usize);
     Some((ptr, apu))
 }
@@ -121,10 +134,10 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.give_back(block.apu, block.apu + block.size.max(1) as u32);
     drop(heap);
     // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    unsafe { std::alloc::dealloc(ptr.with_addr(block.from), block.layout) };
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -1049,6 +1062,43 @@ mod tests {
         ApuFree(c);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_large_block_is_zero_and_takes_memory_only_where_it_is_used() {
+        const SIZE: usize = 8 << 20;
+        let _serial = lock(&CONTEXT_TESTS);
+        for align in [0x1000, 0x1_0000, 0x20_0000] {
+            let alloc = || {
+                let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+                assert_eq!(ApuAlloc(&mut ptr, &mut apu, SIZE as u32, align, 1), S_OK);
+                assert!(ptr.addr().is_multiple_of(align as usize) && apu.is_multiple_of(align));
+                assert_eq!(ApuMapVirtualAddress(ptr), apu);
+                ptr
+            };
+            let used = alloc();
+            // SAFETY: a live block of this size.
+            unsafe { used.write_bytes(0xff, SIZE) };
+            ApuFree(used);
+            // The best of four: a block that was used and freed before is zeroed by hand.
+            let blocks = [(); 4].map(|_| {
+                let ptr = alloc();
+                let mut pages = vec![0u8; SIZE / 0x4000];
+                // SAFETY: the block's own pages, and a byte for each.
+                assert_eq!(unsafe { libc::mincore(ptr, SIZE, pages.as_mut_ptr().cast()) }, 0);
+                (ptr, pages.iter().filter(|p| **p & 1 != 0).count())
+            });
+            let held = blocks.iter().map(|b| b.1).min().expect("four blocks");
+            assert!(held <= 1, "{held} of {} pages, alignment {align:#x}", SIZE / 0x4000);
+            for (ptr, _) in blocks {
+                // SAFETY: a live block of this size, which only this test knows.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), SIZE) };
+                assert!(bytes.iter().all(|&b| b == 0));
+                ApuFree(ptr);
+                assert_eq!(ApuMapVirtualAddress(ptr), 0);
+            }
+        }
+    }
+
     /// Two packets of three silent mono frames each: a fixed one-subframe
     /// layout, no transmitted coefficients.
     fn silent_stream() -> Vec<u8> {
@@ -1642,6 +1692,7 @@ mod tests {
                 Block {
                     size: BLOCK_BYTES,
                     apu: low_apu,
+                    from: host_addr,
                     layout: Layout::from_size_align(BLOCK_BYTES, 16).unwrap(),
                 },
             );

@@ -353,6 +353,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Already validated and captured in `classify_changes` under the exact same
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
+                    if c.pending.0 && c.typed.get().is_none()
+                        && mirrored.get(&index).is_some_and(|s| s.record == record)
+                        && self.texels_stay(heap, index)
+                    {
+                        // The ordered path makes the texel buffer first.
+                        break;
+                    }
                     self.observe_cached_record(c, record);
                     let mut st = (*c.stamp).clone();
                     st.memory = memory;

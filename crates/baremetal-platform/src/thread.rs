@@ -89,9 +89,37 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
+/// What `make` gives for each of `items`, in their order, made on all cores: for the start, while
+/// no title needs them.
+pub fn on_all_cores<'a, T: Sync, R: Send>(items: &'a [T], make: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        loop {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(n) else { break mine };
+            mine.push((n, make(item)));
+        }
+    };
+    let mut made: Vec<_> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..cores.min(items.len())).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().expect("a thread of the start panicked")).collect()
+    });
+    made.sort_unstable_by_key(|&(n, _)| n);
+    made.into_iter().map(|(_, r)| r).collect()
+}
+
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn work_on_all_cores_comes_back_in_order() {
+        let items: Vec<u64> = (0..1000).collect();
+        assert_eq!(on_all_cores(&items, |n| n * n), items.iter().map(|n| n * n).collect::<Vec<_>>());
+        assert_eq!(on_all_cores(&[] as &[u8], |_| ()), []);
+    }
 
     #[test]
     fn the_pool_is_the_performance_cores_but_two() {

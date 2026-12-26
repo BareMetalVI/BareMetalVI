@@ -1,18 +1,21 @@
 //! A submission's list scan on several threads (`BAREMETAL_SYNC_NAMED_THREADS`): the submit thread
 //! holds `TITLE` and scans too, so nothing has to be read again to be trusted. It finds what
-//! [`HeapDrawScan::visit`] finds in its fast mode; `verify` runs both. For [`held_first`] each
-//! thread notes what it reads, and the submit thread adds the notes up. Lists that waited are
-//! scanned the same way when they go ([`held_arrive`]), by whichever thread lets them.
+//! [`HeapDrawScan::visit`] finds in its fast mode; `verify` runs both, and counts what this one
+//! lacked that a shader declares ([`compare`]). For [`held_first`] each thread notes what it reads,
+//! and the submit thread adds the notes up. Lists that waited are scanned the same way when they go
+//! ([`held_arrive`]), by whichever thread lets them.
+//!
+//! `BAREMETAL_SYNC_NAMED_AHEAD` has all [`SYNC_THREADS`] scan, with the helpers woken when the
+//! submission begins ([`wake_ahead`]).
 use super::super::{SYNC_THREADS, helpers, switch};
 use super::*;
 use crate::native::{
     ab,
-    descriptors::Res,
-    glue::{Lists, MetalList, MetalTitle},
-    host::{NativeHost, read_volatile_16},
+    descriptors::{Decoded, decode},
+    glue::{self, Lists, MetalList, MetalTitle},
+    host::{NativeHost, read_volatile_16, table_declared_count},
     list_local::{self, HeapDraw, HeapRoot},
 };
-use baremetal_backend::resources::ResourceBackend;
 use baremetal_metal::metal::Metal;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -59,11 +62,28 @@ impl Mode {
 
     pub fn now() -> Self {
         let launch = Self::launch();
-        if ab::Switch::SyncNamedThreads.enabled(launch != Self::OFF) {
-            launch
-        } else {
+        if !ab::Switch::SyncNamedThreads.enabled(launch != Self::OFF) {
             Self::OFF
+        } else if ahead() {
+            Self { threads: SYNC_THREADS, ..launch }
+        } else {
+            launch
         }
+    }
+}
+
+fn ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| baremetal_core::switches::SYNC_NAMED_AHEAD.on());
+    ab::Switch::SyncNamedAhead.enabled(on)
+}
+
+/// Wakes the helpers at the start of a submission of `lists`, if its scan will share these out.
+pub(in crate::native) fn wake_ahead(lists: &Lists<'_>) {
+    let Some((lists, _)) = wanted(lists, scan_fast_mode()).filter(|_| ahead()) else { return };
+    if lists.iter().map(|l| list_local::fast_len(l)).sum::<usize>() > CHUNK {
+        ft::count(Metric::SyncNamedAhead, 1);
+        helpers::wake_ahead();
     }
 }
 
@@ -111,11 +131,23 @@ impl<'a> Of<'a> {
     }
 }
 
+/// How far a scan reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    /// As today's scan: at least 16 entries of a table, also where the shader declares fewer.
+    Play,
+    /// `verify`: what a shader declares, but not its root constant buffers, whose length is not known here.
+    Declared,
+    /// `verify`: these too, [`CBV_BYTES`] long.
+    DeclaredAndRoots,
+}
+
 /// What the threads read, gathered by the thread that has them scan.
 struct Shared<'a> {
     lists: Of<'a>,
+    reach: Reach,
     host: &'a NativeHost<Metal>,
-    resources: &'a HashMap<usize, Res<Rc<<Metal as ResourceBackend>::Texture>>>,
+    resources: &'a Resources<Metal>,
     memory: &'a PoolTable,
     /// By list and number of a table's heap: whether its records are read in place.
     readable: Vec<Vec<bool>>,
@@ -230,7 +262,7 @@ impl Reader {
 }
 
 /// Decoded views by ticket, kept between submissions as `HeapDrawScan` keeps them: `bound` ones
-/// name a registered resource and hold while `epoch` does.
+/// name a registered resource and hold while `epoch` does ([`drop_old_views`]).
 #[derive(Default)]
 struct Views {
     fixed: HashMap<u64, CachedViewBuf>,
@@ -262,19 +294,7 @@ impl Views {
             let (Some(ticket), Ok(view)) = (vvie_ticket(&record), views.get(record)) else {
                 continue;
             };
-            let decoded = match view {
-                View::Constant(at, size) if *at != 0 && *size != 0 => {
-                    CachedViewBuf::Constant(*at, *size)
-                }
-                _ => match NativeHost::<Metal>::view_buffer_with_resources(view, s.resources) {
-                    Some((addr, size)) => CachedViewBuf::Buffer {
-                        addr,
-                        size,
-                        srv: matches!(view, View::Shader(..) | View::Placed(false, ..)),
-                    },
-                    None => CachedViewBuf::Neither,
-                },
-            };
+            let decoded = decode_view::<Metal>(view, s.resources);
             let cache = if view_buf_cache_is_static(view) {
                 &mut self.fixed
             } else {
@@ -324,14 +344,11 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn begin(&mut self, noted: bool) {
-        self.notes = noted.then(Notes::default);
+    fn begin(&mut self, s: &Shared<'_>) {
+        self.notes = s.noted.then(Notes::default);
         self.noted_words.clear();
-        let epoch = crate::resource::object_epoch();
-        if self.views.epoch != epoch || self.views.bound.len() > 32_768 {
-            self.views.bound.clear();
-            self.views.epoch = epoch;
-        }
+        let views = &mut self.views;
+        drop_old_views(&mut views.bound, &mut views.epoch);
         if self.views.fixed.len() > 65_536 {
             self.views.fixed.clear();
         }
@@ -383,7 +400,7 @@ impl Scratch {
                         push_bit_index(w as usize, &mut out.indices, &mut out.bits, out.count);
                     }
                 }
-                HeapRoot::View(at) if is_root_cbv(b, slot) => {
+                HeapRoot::View(at) if s.reach != Reach::Declared && is_root_cbv(b, slot) => {
                     self.buffer(s, out, at, CBV_BYTES, true);
                 }
                 HeapRoot::Table(h, heap, first) if heap.kind == HeapKind::Resource => {
@@ -520,7 +537,10 @@ impl Scratch {
         (list, h): (usize, u32),
     ) {
         let readable = s.readable(list, h);
-        let end = table_span_end(b, slot, first, heap);
+        let end = match s.reach {
+            Reach::Play => table_span_end(b, slot, first, heap),
+            _ => (first + table_declared_count(slot, Some(b)).unwrap_or(0)).min(heap.count),
+        };
         let span = end.saturating_sub(first);
         let sbuf = ps_sbuf_mask_for_slot(b, slot, span);
         let seen = &mut self.seen[usize::from(out.dispatch)];
@@ -638,7 +658,7 @@ pub(in crate::native) fn scan(
     scan: &mut HeapDrawScan<Metal>,
     threads: usize,
 ) {
-    scan_on(title, Of::Recorded(lists), scan, threads);
+    scan_on(title, Of::Recorded(lists), scan, threads, Reach::Play);
 }
 
 /// Scans `lists`, which waited, the same way. False: they are left to the caller, where [`wanted`]
@@ -663,13 +683,23 @@ pub(in crate::native) fn scan_waited(
     scan: &mut HeapDrawScan<Metal>,
     threads: usize,
 ) {
-    let starts = title.host.heap_ranges().into_iter().map(|(start, _)| start as u64);
-    let heaps = starts.filter_map(|start| Some(title.host.heap_at(start)?.0));
-    let heaps: Vec<_> = heaps.filter(|h| h.kind == HeapKind::Resource).collect();
-    scan_on(title, Of::Held(lists, &heaps), scan, threads);
+    scan_on(title, Of::Held(lists, &resource_heaps(title)), scan, threads, Reach::Play);
 }
 
-fn scan_on(title: &MetalTitle, lists: Of<'_>, scan: &mut HeapDrawScan<Metal>, threads: usize) {
+/// The heaps by whose places [`Of::Held`] numbers those of tables.
+fn resource_heaps(title: &MetalTitle) -> Vec<Rc<Heap>> {
+    let starts = title.host.heap_ranges().into_iter().map(|(start, _)| start as u64);
+    let heaps = starts.filter_map(|start| Some(title.host.heap_at(start)?.0));
+    heaps.filter(|h| h.kind == HeapKind::Resource).collect()
+}
+
+fn scan_on(
+    title: &MetalTitle,
+    lists: Of<'_>,
+    scan: &mut HeapDrawScan<Metal>,
+    threads: usize,
+    reach: Reach,
+) {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
     }
@@ -694,6 +724,7 @@ fn scan_on(title: &MetalTitle, lists: Of<'_>, scan: &mut HeapDrawScan<Metal>, th
     let resources = title.host.resources_borrow();
     let shared = Shared {
         lists,
+        reach,
         host: &title.host,
         resources: &resources,
         memory: &memory,
@@ -717,7 +748,7 @@ fn scan_on(title: &MetalTitle, lists: Of<'_>, scan: &mut HeapDrawScan<Metal>, th
         SCRATCH.with_borrow_mut(|scratch| {
             while let Some((l, range)) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                 if taken == 0 {
-                    scratch.begin(shared.noted);
+                    scratch.begin(shared);
                 }
                 taken += 1;
                 shared.lists.draws(*l, range.clone(), |d| {
@@ -797,20 +828,50 @@ pub(in crate::native) fn found(title: &MetalTitle, lists: &[&MetalList], threads
     scan.found_sorted_by_work()
 }
 
+/// `verify`: [`found`], but only what the shaders declare. Segments recorded under `TITLE` come here too: today's scan,
+/// which has them in play, reads on past what is declared.
+fn found_declared(title: &MetalTitle, lists: &[&MetalList], threads: usize, reach: Reach) -> Sorted {
+    let mut segments = Vec::new();
+    for l in lists {
+        list_local::native_segments(l, |segment| segments.push(Rc::new(segment.snapshot())));
+    }
+    let mut scan = HeapDrawScan::new_fast(title.host.memory(), true);
+    scan_on(title, Of::Held(&segments, &resource_heaps(title)), &mut scan, threads, reach);
+    scan_on(title, Of::Recorded(lists), &mut scan, threads, reach);
+    scan.found_sorted_by_work()
+}
+
+/// What [`compare`] finds where two scans disagree.
+#[derive(Debug, PartialEq)]
+pub(in crate::native) struct Differs {
+    /// The title wrote in between: a third scan does not find again what the first did.
+    pub raced: bool,
+    /// Entries that a shader declares and the first scan, the live one, lacked: those that show a texture, and a buffer.
+    pub textures: u64,
+    pub buffers: u64,
+    /// Such entries of either kind that only a root constant buffer names: an upper limit, for what lies past its end
+    /// is read too.
+    pub roots: u64,
+}
+
 /// `verify`, after `first` ([`found`]) and then today's scan ran: counts the submission as a
 /// mismatch when they disagree on an index and a third scan still does. The title may write a
-/// buffer between two scans; that is only raced.
+/// buffer between two scans; that is only raced, also when it writes twice and no two scans agree.
+/// Either way it counts what `first` lacked and a shader declares.
 pub(in crate::native) fn compare(
     title: &MetalTitle,
     lists: &[&MetalList],
     threads: usize,
     first: &Sorted,
-    today: &HeapDrawScan<Metal>,
-) {
-    let today = today.found_sorted_by_work();
+    scan: &HeapDrawScan<Metal>,
+) -> Option<Differs> {
+    let today = scan.found_sorted_by_work();
     if *first == today {
-        return;
+        return None;
     }
+    // Before the third scan, which then sees every write that these see: such a submission counts as raced.
+    let declared = [Reach::Declared, Reach::DeclaredAndRoots]
+        .map(|reach| found_declared(title, lists, threads, reach));
     let differ = |split: &Sorted| -> HashSet<(bool, u64, usize)> {
         let (less, more) = (
             named_offlock::missed(split, &today),
@@ -818,22 +879,117 @@ pub(in crate::native) fn compare(
         );
         less.chain(more).collect()
     };
-    let again = differ(&found(title, lists, threads));
-    let wrong = differ(first).intersection(&again).count();
-    if wrong == 0 {
+    let third = found(title, lists, threads);
+    let wrong = differ(first).intersection(&differ(&third)).count();
+    let raced = wrong == 0 || third != *first;
+    if raced {
         ft::count(Metric::SyncNamedSplitRaced, 1);
-        return;
+    } else {
+        ft::count(Metric::SyncNamedSplitMismatch, 1);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let count = LOGGED.fetch_add(1, Relaxed) + 1;
+        if count <= 32 || count.is_power_of_two() {
+            let lacking: Vec<_> = named_offlock::missed(first, &today).collect();
+            tracing::warn!(
+                picture = glue::presents() + 1,
+                wrong,
+                lacking = lacking.len(),
+                first = ?lacking.first(),
+                stands_in = ?lacking.first().and_then(|&one| holder(scan, one)),
+                count,
+                "BAREMETAL_SYNC_NAMED_THREADS=verify: the scan on several threads disagreed with today's"
+            );
+        }
     }
-    ft::count(Metric::SyncNamedSplitMismatch, 1);
+    Some(count_lost(title, first, &declared, raced, scan))
+}
+
+/// Counts what `declared` ([`Reach::Declared`], [`Reach::DeclaredAndRoots`]) found and `first` lacked.
+fn count_lost(
+    title: &MetalTitle,
+    first: &Sorted,
+    declared: &[Sorted; 2],
+    raced: bool,
+    scan: &HeapDrawScan<Metal>,
+) -> Differs {
+    // An entry is served alike whether a draw or a dispatch names it.
+    let live = |heap: u64, index: usize| {
+        let mut of_heap = first.iter().flatten().filter(|(h, _)| *h == heap);
+        of_heap.any(|(_, indices)| indices.binary_search(&index).is_ok())
+    };
+    let [by_table, all] = declared.each_ref().map(|found| -> HashSet<(u64, usize)> {
+        let entries = found.iter().flatten().flat_map(|(h, indices)| indices.iter().map(|&i| (*h, i)));
+        entries.filter(|&(heap, index)| !live(heap, index)).collect()
+    });
+    let (mut one, mut differs) = (None, Differs { raced, textures: 0, buffers: 0, roots: 0 });
+    for &(heap, index) in by_table.union(&all) {
+        let Some(texture) = shows_texture(title, heap, index) else { continue };
+        one.get_or_insert((heap, index));
+        *match (by_table.contains(&(heap, index)), texture) {
+            (false, _) => &mut differs.roots,
+            (true, true) => &mut differs.textures,
+            (true, false) => &mut differs.buffers,
+        } += 1;
+    }
+    let Some((heap, index)) = one else { return differs };
+    let Differs { textures, buffers, roots, .. } = differs;
+    use Metric::*;
+    let metrics = if raced {
+        [SyncNamedSplitRacedLostTextures, SyncNamedSplitRacedLostBuffers, SyncNamedSplitRacedLostRoots]
+    } else {
+        [SyncNamedSplitLostTextures, SyncNamedSplitLostBuffers, SyncNamedSplitLostRoots]
+    };
+    metrics.into_iter().zip([textures, buffers, roots]).for_each(|(metric, n)| ft::count(metric, n));
     static LOGGED: AtomicU64 = AtomicU64::new(0);
-    let count = LOGGED.fetch_add(1, Relaxed) + 1;
-    if count.is_power_of_two() {
+    // Every one up to 300: these are the pictures to look at.
+    if LOGGED.fetch_add(1, Relaxed) < 300 {
         tracing::warn!(
-            wrong,
-            count,
-            "BAREMETAL_SYNC_NAMED_THREADS=verify: the scan on several threads disagreed with today's"
+            picture = glue::presents() + 1,
+            raced,
+            textures,
+            buffers,
+            roots,
+            first = ?(heap, index),
+            stands_in = ?[false, true].into_iter().find_map(|work| holder(scan, (work, heap, index))),
+            "BAREMETAL_SYNC_NAMED_THREADS=verify: the scan on several threads lacked entries that a shader declares"
         );
     }
+    differs
+}
+
+/// Whether entry `index` of the heap at `heap` shows a texture now, or else a buffer. `None`: it shows nothing.
+fn shows_texture(title: &MetalTitle, heap: u64, index: usize) -> Option<bool> {
+    let host = &title.host;
+    let (heap, _) = host.heap_at(heap)?;
+    if host.entry_buffer(&heap, index).is_some() {
+        return Some(false);
+    }
+    // One for sampling is known by its resource, also before the host has it; one for writing by its view.
+    let view = host.entry_view_of(&heap, index)?;
+    let written = matches!(decode(&view, &host.resources_borrow()), Some(Decoded::Image { .. }));
+    (written || host.entry_texture(&heap, index).is_some()).then_some(true)
+}
+
+/// The buffer that `scan` read and that holds the index `one` ([`named_offlock::missed`]) now: its address, the
+/// bytes read, and where in them it stands.
+pub(in crate::native) fn holder(
+    scan: &HeapDrawScan<Metal>,
+    (dispatch, heap, index): (bool, u64, usize),
+) -> Option<(u64, usize, usize)> {
+    let part = if dispatch {
+        &scan.dispatches
+    } else {
+        &scan.draws
+    };
+    let read = part.seen_buffers_inline.iter().chain(&part.seen_buffers);
+    let mut bytes = Vec::new();
+    read.filter(|buffer| buffer.0 == heap)
+        .find_map(|&(_, at, len)| {
+            let n = read_buffer(&scan.memory, &mut bytes, at, len, true);
+            let mut words = bytes[..n].chunks_exact(4);
+            let word = words.position(|w| w == (index as u32).to_le_bytes())?;
+            Some((at, len, 4 * word))
+        })
 }
 
 #[cfg(test)]

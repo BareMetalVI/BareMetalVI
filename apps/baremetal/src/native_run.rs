@@ -16,7 +16,7 @@ use std::sync::{Condvar, Mutex};
 
 use anyhow::{Context, Result};
 use baremetal_core::trace_counters::totals_clock;
-use baremetal_hle::modules::xmem_physical::{Observer, PoolInfo};
+use baremetal_hle::modules::xmem_physical::{Observer, PoolInfo, pool_census, stream_pool};
 use baremetal_hle::{HleResolver, HostPolicy};
 use baremetal_loader::native::dll::{self, TitleDll, WithTitleDlls};
 use baremetal_loader::native::{self, NativeImage, load_time, teb};
@@ -422,6 +422,9 @@ pub fn run(
         if let Some(places) = baremetal_loader::title_async::asked(image.base(), image.info().size_of_image as usize) {
             baremetal_gpu::native::title_async::hold(places);
         }
+        if let Some((mb, books)) = baremetal_loader::stream_pool::asked(image.base(), image.info().size_of_image as usize) {
+            stream_pool::hold(mb, books);
+        }
     }
     // The title's graphics go to a layer: the window's, or one with no window.
     let layer = baremetal_gpu::native::create_layer(crate::window::WIDTH, crate::window::HEIGHT)
@@ -461,11 +464,12 @@ pub fn run(
         .and_then(|build| build.engagement_menu)
         .map(|menu| (image.base(), menu));
     let launch = Launch(image, dlls);
+    let title_dir = title_dir.to_owned();
     let go = move || {
         let launch = launch;
         baremetal_gpu::native::cpu_watch::start();
         // Shaders first, the window showing how far: the title's timers start with it.
-        crate::warm::before_title();
+        crate::warm::before_title(&title_dir);
         // SAFETY: imports are bound and the images finalized; from here on we
         // run title code.
         unsafe { native::run_entry_with(launch.0, &launch.1) }
@@ -497,6 +501,7 @@ fn connect_gpu() {
     baremetal_gpu::native::set_event_hook(baremetal_hle::posix::set_event);
     // A released pool's mapping stays until the GPU work submitted before has finished.
     baremetal_gpu::native::set_pool_release_hook(baremetal_hle::modules::xmem_physical::let_go_of_pool);
+    pool_census::start();
 }
 
 /// `baremetal_gpu`'s pool observer behind the runtime's (baremetal-gpu does not know baremetal-hle).

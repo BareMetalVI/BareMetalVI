@@ -133,8 +133,12 @@ impl Title<Metal> {
             // also those a frame's first one stands in for below.
             let bring_back = super::covered::named_on();
             let under_way = self.budget.frame_names.under_way.mode != Mode::Off;
-            let own = (bring_back || under_way).then(|| {
+            let census = super::copy_census::on();
+            let own = (bring_back || under_way || census).then(|| {
                 let names = super::super::list_local::scan_names_for_lists(self, lists);
+                if census {
+                    super::copy_census::named(names.iter().copied());
+                }
                 if under_way {
                     self.note_names(lists, names.clone());
                 }

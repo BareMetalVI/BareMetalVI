@@ -37,6 +37,7 @@ impl<'a> Scene<'a> {
     fn pipeline(
         m: &Metal,
         depth_test: Option<(bool, Compare)>,
+        stride: usize,
     ) -> <Metal as GraphicsBackend>::RenderPipeline {
         let attrs = [
             VertexAttr {
@@ -63,7 +64,7 @@ impl<'a> Scene<'a> {
             attributes: &attrs,
             streams: &[VertexStream {
                 slot: 0,
-                stride: 32,
+                stride,
                 per_instance: false, constant: false,
             }],
             color: &[Format::Rgba8Unorm],
@@ -76,7 +77,7 @@ impl<'a> Scene<'a> {
     }
 
     fn new(m: &'a Metal, depth_test: Option<(bool, Compare)>) -> Scene<'a> {
-        let pipe = Self::pipeline(m, depth_test);
+        let pipe = Self::pipeline(m, depth_test, 32);
         let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
         rt.render_target = true;
         let color = m.create_texture(&rt).unwrap();
@@ -125,7 +126,7 @@ impl<'a> Scene<'a> {
             },
             heap_access: Default::default(),
             resources: &[],
-            vertex_buffers: vec![(0, &self.arena.buf, self.arena.at(verts).cast_const())].leak(),
+            vertex_buffers: vec![(0, &self.arena.buf, self.arena.at(verts).cast_const(), None)].leak(),
             index_buffer: idx.then(|| (&self.arena.buf, self.arena.at(4096) as *const u8)),
             call,
             indirect: None,
@@ -145,7 +146,7 @@ impl<'a> Scene<'a> {
                 clear_stencil: Some(0),
             }),
             draws: draws.leak(),
-            barrier_before: BarrierBefore::Title,
+            barrier_before: true,
         })
     }
 
@@ -337,7 +338,7 @@ fn depth_test_rejects_a_draw_behind() {
 fn switching_to_disabled_depth_clears_the_previous_test() {
     let Some(m) = backend() else { return };
     let s = Scene::new(&m, Some((true, Compare::Never)));
-    let disabled = Scene::pipeline(&m, None);
+    let disabled = Scene::pipeline(&m, None, 32);
     s.arena.write(
         0,
         &[v(-1.0, -1.0, RED), v(3.0, -1.0, RED), v(-1.0, 3.0, RED)],
@@ -651,7 +652,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
             },
             heap_access: Default::default(),
             resources: &[],
-            vertex_buffers: &[(0, &s.arena.buf, s.arena.at(512))],
+            vertex_buffers: &[(0, &s.arena.buf, s.arena.at(512), None)],
             index_buffer: None,
             call,
             indirect: None,
@@ -668,7 +669,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 clear_stencil: Some(0),
             }),
             draws: &[present],
-            barrier_before: BarrierBefore::Title,
+            barrier_before: true,
         });
         s.submit(&[s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]), second]);
         assert!(s.pixels().iter().all(|p| *p == [0, 255, 0, 255]), "pass 1 drew green");
@@ -771,7 +772,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
         },
         heap_access: Default::default(),
         resources: &[],
-        vertex_buffers: &[(0, &s.arena.buf, s.arena.at(512))],
+        vertex_buffers: &[(0, &s.arena.buf, s.arena.at(512), None)],
         index_buffer: None,
         call,
         indirect: None,
@@ -788,7 +789,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             clear_stencil: Some(0),
         }),
         draws: &[present],
-        barrier_before: BarrierBefore::Title,
+        barrier_before: true,
     });
     s.submit(&[
         s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]),
@@ -938,6 +939,39 @@ fn zero_count_draws_do_not_fail_validation() {
     }
 }
 
+/// A pipeline that leaves the stride to its draws finds the corners where each draw says they lie, a
+/// command buffer a stride: the layout's own, a longer one, then the doubtful ones (no multiple of 4,
+/// less than the elements take, and 0, where every corner is the first).
+#[test]
+fn a_draw_steps_by_the_stride_it_brings() {
+    let Some(m) = backend() else { return };
+    let mut s = Scene::new(&m, None);
+    s.pipe = Scene::pipeline(&m, None, STRIDE_OF_DRAW);
+    let corners = [v(-0.5, -0.5, RED), v(0.5, -0.5, RED), v(0.0, 0.5, RED)];
+    let (mut whole, mut wrong) = (None, Vec::new());
+    for stride in [32, 40, 34, 24, 0] {
+        println!("corners {stride} bytes apart");
+        let mut memory = [0u8; 2 * 40 + 32];
+        // Where they lie over each other, the place and the red of each stay whole.
+        for (n, corner) in corners.iter().enumerate() {
+            for (to, from) in memory[n * stride..].chunks_exact_mut(4).zip(corner) {
+                to.copy_from_slice(&from.to_le_bytes());
+            }
+        }
+        s.arena.write(0, &memory);
+        let call = DrawCall::Arrays { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 };
+        let mut d = s.draw(0.5, call, 0, false);
+        d.vertex_buffers = vec![(0, &s.arena.buf, s.arena.at(0).cast_const(), Some(stride as u32))].leak();
+        s.submit(&[s.pass(vec![d], [0.0; 4])]);
+        let red: Vec<u8> = s.pixels().iter().map(|p| p[0]).collect();
+        let whole = whole.get_or_insert_with(|| red.clone());
+        if red.contains(&255) != (stride != 0) || (stride != 0 && red != *whole) {
+            wrong.push(stride);
+        }
+    }
+    assert!(wrong.is_empty(), "drawn wrongly from corners {wrong:?} bytes apart");
+}
+
 /// A cleared depth and stencil target gives no bytes to `read_texture` (the pass trace read every
 /// such target as zero this way); `debug_read_depth` reads its depth plane.
 #[test]
@@ -955,7 +989,7 @@ fn a_depth_target_is_read_through_a_blit() {
             color: vec![ColorTarget { texture: &color, clear: Some([0.0; 4]) }],
             depth: Some(DepthTarget { texture: &depth, clear: Some(0.25), clear_stencil: Some(0) }),
             draws: &[],
-            barrier_before: BarrierBefore::Title,
+            barrier_before: true,
         });
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[pass], signals: &[(&f, 1)] }).unwrap();
         assert!(m.wait(&f, 1, 10_000), "GPU did not finish");

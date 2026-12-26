@@ -15,8 +15,9 @@ use baremetal_backend::resources::{
 /// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
 pub(super) type PendingMirror = ([u8; 12], u64, u64);
 
-pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
+pub type MirrorStamps = Packed<super::host::MirrorStamp>;
 use super::entries::Entries;
+use super::packed::Packed;
 use super::host::NotLight;
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{self, Metric};
@@ -291,7 +292,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub mirrored: std::cell::RefCell<MirrorStamps>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
     /// so unchanged entries are retried only once the pool table or registered resources change.
-    pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
+    pub pending_mirror: std::cell::RefCell<Packed<PendingMirror>>,
     pub images: Images,
     /// The entries that show a host-memory buffer (`NativeHost::own_buffer`), by buffer key.
     pub own_buffers: std::cell::RefCell<OwnShown>,
@@ -390,6 +391,41 @@ pub struct TitleViews {
     hot: Vec<u32>,
 }
 
+/// See [`TitleViews::lend`].
+pub(super) struct LentTitles {
+    slots: *mut Option<TitleView>,
+    /// The entries that were empty and are not now, the other way round, and those to be indexed by another range.
+    added: u64,
+    removed: u64,
+    moved: u64,
+    writes: u32,
+}
+
+// SAFETY: whoever has it is the only one to use its 64 entries.
+unsafe impl Send for LentTitles {}
+
+impl LentTitles {
+    /// [`TitleViews::insert`] for entry `i` of the 64, once at most. `views` is the table they are of.
+    #[inline]
+    pub(super) fn insert(&mut self, views: &TitleViews, i: usize, view: TitleView) {
+        // SAFETY: a slot of the table's that is this thread's alone.
+        let old = unsafe { &mut *self.slots.add(i) }.replace(view);
+        let moved = !views.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) && !views.quiet(view.0, view.1);
+        self.added |= u64::from(old.is_none()) << i;
+        self.moved |= u64::from(moved) << i;
+        self.writes += 1;
+    }
+
+    /// [`TitleViews::remove`] for entry `i` of the 64, once at most.
+    #[inline]
+    pub(super) fn remove(&mut self, i: usize) {
+        // SAFETY: as in [`Self::insert`].
+        let old = unsafe { &mut *self.slots.add(i) }.take();
+        self.removed |= u64::from(old.is_some()) << i;
+        self.writes += u32::from(old.is_some());
+    }
+}
+
 impl TitleViews {
     const SMALL: u64 = 1 << 20;
     /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
@@ -468,6 +504,26 @@ impl TitleViews {
 
     /// The index keeps the entry until a look finds it stale.
     pub fn remove(&mut self, index: &usize) -> Option<TitleView> { self.entries.remove(index) }
+
+    /// The 64 entries from `64 * word` on, for another thread to write while others write others; `None` without dense
+    /// entries. Until [`Self::returned`] nothing else may look at them.
+    pub(super) fn lend(&mut self, word: usize) -> Option<LentTitles> {
+        self.entries.lend(word).map(|slots| LentTitles { slots, added: 0, removed: 0, moved: 0, writes: 0 })
+    }
+
+    /// Takes note of what was written to the entries that [`Self::lend`] gave.
+    pub(super) fn returned(&mut self, word: usize, lent: &LentTitles) {
+        self.entries.returned(word, lent.added, lent.removed, lent.writes);
+        let mut moved = lent.moved;
+        while moved != 0 {
+            self.moved.push(64 * word + moved.trailing_zeros() as usize);
+            moved &= moved - 1;
+        }
+        if self.moved.len() > self.entries.len() + Self::SLACK {
+            self.moved.clear();
+            self.rebuild = true;
+        }
+    }
 
     /// Page-rounded wrap range matching `NativeHost::alias_range(addr, len)`.
     #[inline]
@@ -629,9 +685,9 @@ impl std::ops::Deref for TitleViews {
 
 /// Adds entry `index`, which shows `key` from now on, to the list of those that do or did (`of` says which still do).
 #[inline]
-fn list_entry<K: Copy + Eq + std::hash::Hash>(
+fn list_entry<'a, K: Copy + Eq + std::hash::Hash + 'a>(
     lists: &mut baremetal_core::fast_hash::HashMap<K, Vec<usize>>,
-    of: &Entries<K>,
+    of: impl Fn(&usize) -> Option<&'a K>,
     key: K,
     index: usize,
 ) {
@@ -643,8 +699,8 @@ fn list_entry<K: Copy + Eq + std::hash::Hash>(
 /// Before a list grows, the entries that show something else by now go, and the doubles: the title goes round in its heap
 /// for as long as it runs, and else only the release of its texture would cut a list.
 #[cold]
-fn trim_list<K: Eq>(list: &mut Vec<usize>, of: &Entries<K>, key: &K) {
-    list.retain(|i| of.get(i) == Some(key));
+fn trim_list<'a, K: Eq + 'a>(list: &mut Vec<usize>, of: impl Fn(&usize) -> Option<&'a K>, key: &K) {
+    list.retain(|i| of(i) == Some(key));
     list.sort_unstable();
     list.dedup();
     // Room for as many again, so that an entry added costs the same however long the list is.
@@ -654,7 +710,7 @@ fn trim_list<K: Eq>(list: &mut Vec<usize>, of: &Entries<K>, key: &K) {
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
-    pub(super) of: Entries<usize>,
+    pub(super) of: Packed<usize>,
     entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
@@ -664,7 +720,7 @@ impl Shown {
     /// Entry `index` now shows title texture `key`.
     #[inline]
     pub(super) fn show(&mut self, index: usize, key: usize) {
-        if self.of.insert(index, key) != Some(key) { list_entry(&mut self.entries, &self.of, key, index); }
+        if self.of.insert(index, key) != Some(key) { list_entry(&mut self.entries, |i| self.of.get(i), key, index); }
     }
 }
 
@@ -673,7 +729,7 @@ pub struct Images(std::cell::RefCell<Shown>);
 
 impl Images {
     pub fn new(count: usize, dense: bool) -> Self {
-        Self(std::cell::RefCell::new(Shown { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }))
+        Self(std::cell::RefCell::new(Shown { of: Packed::new(count, dense), entries: Default::default(), gone: Default::default() }))
     }
 
     pub(super) fn borrow(&self, _: NotLight) -> std::cell::Ref<'_, Shown> { self.0.borrow() }
@@ -722,7 +778,7 @@ impl SpannedEntries {
             self.dec_count(old_key);
         }
         *self.counts.entry(span.0).or_insert(0) += 1;
-        list_entry(&mut self.by_ref, &self.of, span, index);
+        list_entry(&mut self.by_ref, |i| self.of.get(i), span, index);
         old
     }
 
@@ -871,7 +927,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
             Some(r) => {
                 let OwnShown { of, entries } = &mut *own;
                 if of.insert(index, r) != Some(r) {
-                    list_entry(entries, of, r, index);
+                    list_entry(entries, |i| of.get(i), r, index);
                 }
                 drop(own);
                 self.mark_slot_has_view(index);
@@ -980,10 +1036,15 @@ pub struct Binding {
     pub writes: u16,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
+    /// What it does for the title's finished picture, if anything.
+    pub role: Option<super::frame_inputs::Role>,
     /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
+    /// `BAREMETAL_VERTEX_STRIDE`: the streams a described pipeline's vertex program reads, with the
+    /// strides of its layout (else empty).
+    pub streams: Vec<baremetal_backend::resources::VertexStream>,
     /// Whether the shader writes to any raw or structured buffer UAV (root UAV or heap/table) —
     /// excluding texture UAVs which Metal hardware bounds-checks natively.
     pub has_buffer_uav: bool,
@@ -1035,7 +1096,9 @@ impl Default for Binding {
             split_mesh: false,
             writes: 0,
             name: Rc::from(""),
+            role: None,
             rect_strip: false,
+            streams: Vec::new(),
             has_buffer_uav: false,
             has_typed_buffer_uav: false,
             typed_unchecked: false,
@@ -1386,7 +1449,9 @@ impl Binding {
             split_mesh: false,
             writes: 0,
             name: "".into(),
+            role: None,
             rect_strip: false,
+            streams: Vec::new(),
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
             has_typed_buffer_uav: info.has_typed_buffer_uav,
             typed_unchecked: baremetal_core::switches::TYPED_WRITES_UNCHECKED.on(),
@@ -2775,7 +2840,8 @@ pub enum Cmd<B: GraphicsBackend> {
         root: Vec<Option<Root<B>>>,
         heaps: Heaps<B>,
         targets: Targets<B>,
-        vertex: Vec<(usize, u64, u32)>,
+        /// Slot, title address, size and stride of each view bound (stride 0: the pipeline's).
+        vertex: Vec<(usize, u64, u32, u32)>,
         index: Option<(u64, u32, bool)>,
         state: DrawState,
         call: DrawCall,
@@ -2979,7 +3045,7 @@ struct State<B: GraphicsBackend> {
     graphics_root_gen: u64,
     heaps: Heaps<B>,
     targets: Targets<B>,
-    vertex: BTreeMap<usize, (u64, u32)>,
+    vertex: BTreeMap<usize, (u64, u32, u32)>,
     #[cfg(target_os = "macos")]
     vertex_gen: u64,
     index: Option<(u64, u32, bool)>,
@@ -3254,7 +3320,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn vertex_state(&self) -> (&BTreeMap<usize, (u64, u32)>, u64) {
+    pub(super) fn vertex_state(&self) -> (&BTreeMap<usize, (u64, u32, u32)>, u64) {
         (&self.state.vertex, self.state.vertex_gen)
     }
 
@@ -3860,15 +3926,15 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `IASetVertexBuffers` for one slot: the title address of its data (the stride is the pipeline's).
     pub fn set_vertex_buffer(&mut self, slot: usize, address: u64) {
-        self.set_vertex_buffer_sized(slot, address, u32::from(address != 0));
+        self.set_vertex_buffer_sized(slot, address, u32::from(address != 0), 0);
     }
 
-    /// `IASetVertexBuffers` for one slot with its `SizeInBytes`.
-    pub fn set_vertex_buffer_sized(&mut self, slot: usize, address: u64, size: u32) {
+    /// `IASetVertexBuffers` for one slot with its `SizeInBytes` and `StrideInBytes`.
+    pub fn set_vertex_buffer_sized(&mut self, slot: usize, address: u64, size: u32, stride: u32) {
         let changed = if address == 0 || size == 0 {
             self.state.vertex.remove(&slot).is_some()
         } else {
-            self.state.vertex.insert(slot, (address, size)) != Some((address, size))
+            self.state.vertex.insert(slot, (address, size, stride)) != Some((address, size, stride))
         };
         #[cfg(target_os = "macos")]
         if changed {
@@ -3880,7 +3946,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// The address bound as vertex buffer `slot`, if any (for the target trace).
     pub fn vertex_buffer_address(&self, slot: usize) -> Option<u64> {
-        self.state.vertex.get(&slot).map(|&(addr, _)| addr)
+        self.state.vertex.get(&slot).map(|&(addr, ..)| addr)
     }
 
     pub fn set_index_buffer(&mut self, address: u64, wide: bool) {
@@ -3994,7 +4060,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             vertex: if matches!(call, DrawCall::Mesh { .. }) {
                 Vec::new()
             } else {
-                self.state.vertex.iter().map(|(&slot, &(addr, size))| (slot, addr, size)).collect()
+                self.state.vertex.iter().map(|(&slot, &(addr, size, stride))| (slot, addr, size, stride)).collect()
             },
             index: if matches!(call, DrawCall::Mesh { .. }) { None } else { self.state.index },
             state: self.state.draw,
@@ -4434,6 +4500,54 @@ mod title_view_cost {
             views.len()
         );
         assert_eq!(entries.len(), views.len());
+    }
+
+    #[test]
+    fn title_views_written_by_words_end_as_those_written_one_by_one() {
+        const COUNT: usize = 1000; // a short last page and a short last word
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut lent, mut single) = (TitleViews::new(COUNT, true), TitleViews::new(COUNT, true));
+        for _ in 0..3000 {
+            let words: Vec<usize> = (0..COUNT.div_ceil(64)).filter(|_| next() % 4 == 0).collect();
+            let mut slots: Vec<_> = words.iter().map(|&word| lent.lend(word).unwrap()).collect();
+            for (&word, slots) in words.iter().zip(&mut slots) {
+                for i in (0..64).filter(|i| 64 * word + i < COUNT) {
+                    let r = next();
+                    let view = (0x7_0000_0000 + (r >> 8) % 8 * 0x10_0000, 256 << ((r >> 16) % 18), None);
+                    match r % 4 {
+                        0 => {
+                            slots.insert(&lent, i, view);
+                            single.insert(64 * word + i, view);
+                        }
+                        1 => {
+                            slots.remove(i);
+                            single.remove(&(64 * word + i));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (&word, slots) in words.iter().zip(&slots) { lent.returned(word, slots); }
+            assert_eq!((lent.len(), lent.entries.version(), &lent.moved), (single.len(), single.entries.version(), &single.moved));
+            assert!(lent.entries.iter().eq(single.entries.iter()));
+            let held = |views: &TitleViews| {
+                let mut held = Vec::new();
+                views.entries.for_each_in(0..COUNT, |i, view| held.push((i, *view)));
+                held
+            };
+            assert_eq!(held(&lent), held(&single));
+            if next() % 8 == 0 {
+                let at = 0x7_0000_0000 + (next() % 8) as usize * 0x10_0000;
+                let change = [(at, at + 0x1_0000)];
+                assert_eq!(lent.near(&change), single.near(&change));
+            }
+        }
     }
 
     #[test]

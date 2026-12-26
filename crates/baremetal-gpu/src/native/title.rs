@@ -723,6 +723,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// How long a new pipeline may hold the frame while Metal compiles it (`glue::compile_wait`);
     /// past it the pipeline is put off (`ShaderStats::put_off`).
     pub compile_wait: std::time::Duration,
+    /// `BAREMETAL_VERTEX_STRIDE`: pipelines note the strides of their layout, for the draws to compare.
+    pub(super) draw_strides: bool,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
     /// The byte budget of host texture copies ([`Self::keep_to_budget`]).
@@ -801,6 +803,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// The largest placed texture's size: how far before an address a placed texture over it can
     /// start ([`Self::texture_placed`]).
     pub(super) placed_reach: u64,
+    /// The size of the largest texture placed at each address, those gone since too (`placed_sizes.rs`).
+    pub(super) placed_sizes: std::collections::BTreeMap<u64, u64>,
     /// Title textures whose host texture is another's, laid out identically over the same memory
     /// ([`Self::realize`]): that other key (in `textures`), and their own description.
     pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
@@ -815,8 +819,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) trimmed: HashSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
-    /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
-    /// memory-only textures still shown by descriptor heap entries once idle and retired.
+    /// Allow `keep_to_budget` to evict memory-only textures still shown by descriptor heap entries
+    /// once idle and retired. Only tests set it: with `BAREMETAL_COLD_HEAP_EVICT=1`, which used to,
+    /// the graphics driver panicked (#1070).
     pub(super) cold_heap_evict: bool,
     /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
     /// in-flight work has completed across all queues.
@@ -849,8 +854,19 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) covered_history: super::textures::CoveredHistory,
     /// The levels the last views of a placed texture show, of those with several (`textures/covered.rs`).
     pub(super) shown_levels: HashMap<usize, super::textures::covered::Shown>,
+    /// Entries that wait for the contents of a placed texture (`textures/loaded.rs`), with it and the frame since.
+    pub(super) held_entries: HashMap<u64, (usize, u64)>,
+    /// Placed textures that were all zero where their view starts when they were read, with the frame that was found in.
+    pub(super) empty: HashMap<usize, u64>,
+    /// The frame in which all of those were looked up last.
+    pub(super) empty_checked: u64,
+    /// By address, placed views no entry shows, over a texture that has the address still
+    /// (`textures/shown.rs`): texture, pool, bytes covered.
+    pub(super) unseen: HashMap<u64, (usize, usize, usize)>,
     /// Textures made again with finer levels that their entries do not show yet (`textures/shown.rs`).
     pub(super) grown: HashSet<usize>,
+    #[cfg(target_os = "macos")]
+    pub(super) grown_resident: super::textures::resident::Resident,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -949,6 +965,12 @@ fn hold_text(kind: &HoldKind, read: &dyn Fn(u64, u8) -> Option<u64>, fence: Fenc
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
+        if baremetal_core::switches::COLD_HEAP_EVICT.on() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!("BAREMETAL_COLD_HEAP_EVICT is ignored: it panicked the graphics driver, see issue 1070");
+            });
+        }
         let host = NativeHost::with_memory(backend, memory);
         let mut back = super::textures::Back::default();
         back.set_mode(&host, super::textures::BackMode::from_env());
@@ -961,6 +983,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             flow_snaps: Vec::new(),
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
+            draw_strides: baremetal_core::switches::VERTEX_STRIDE.value() != "0",
             libraries: Default::default(),
             textures: Default::default(),
             budget: Default::default(),
@@ -1014,6 +1037,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             #[cfg(target_os = "macos")]
             upload_in_flight: false,
             placed_reach: 0,
+            placed_sizes: Default::default(),
             copies_of: Default::default(),
             at_memory: Default::default(),
             at_pool: Default::default(),
@@ -1021,7 +1045,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
-            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            cold_heap_evict: false,
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: Default::default(),
@@ -1035,6 +1059,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered_history: Default::default(),
             shown_levels: Default::default(),
             grown: Default::default(),
+            #[cfg(target_os = "macos")]
+            grown_resident: Default::default(),
+            unseen: Default::default(),
+            held_entries: Default::default(),
+            empty: Default::default(),
+            empty_checked: 0,
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
@@ -1996,6 +2026,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Ok(()) => {
                     let number = host.backend.queue_commit_progress(&q).map(|(c, _)| c);
                     super::hold_trace::submitted(began, queue, number, &lists);
+                    #[cfg(target_os = "macos")]
+                    host.early_sent(queue);
+                    #[cfg(target_os = "macos")]
+                    host.draw_tables_sent();
                     back.submitted(host, textures, ours);
                     if error_safe {
                         let mut l = lower.borrow_mut();
@@ -2203,6 +2237,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
                     #[cfg(target_os = "macos")]
                     let _lone = Timer::counted(Metric::ExecuteLone, Metric::LoneSignals);
+                    #[cfg(target_os = "macos")]
+                    host.early_signal(*q_key, f, *value);
                     let began = super::hold_trace::began();
                     if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
                         if !gpu_waits.is_empty() {
@@ -2261,11 +2297,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
+                    #[cfg(target_os = "macos")]
+                    if baremetal_metal::present::takes_frame_inputs() {
+                        let inputs = host.frame_inputs.borrow_mut().complete(planes.len() > 1);
+                        host.backend.frame_inputs(surface, inputs);
+                    }
                     match host.backend.try_present(queue, surface, &planes) {
                         Ok(false) => return false,
                         Ok(true) => {}
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                     }
+                    host.frame_inputs.borrow_mut().next_frame();
                     if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
                         items.retain(|it| *it != QueueItem::Action(n));
                     }
@@ -2443,7 +2485,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 _ => {}
                             }
                         }
-                        for &(_, addr, _) in vertex {
+                        for &(_, addr, ..) in vertex {
                             warm_pool_addr(addr);
                         }
                         if let Some((addr, _, _)) = index {
@@ -2527,6 +2569,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
         (self.handles.pause)();
         self.pump();
+        #[cfg(target_os = "macos")]
+        self.host.early_presented();
         if self.surface.is_none() {
             return Ok(false);
         }

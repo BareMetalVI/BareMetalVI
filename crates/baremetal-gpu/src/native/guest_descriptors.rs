@@ -146,12 +146,14 @@ pub(super) enum GuestClaim {
     ClearAndCpu,
 }
 
+type LastSlots = super::super::packed::Packed<(Slot, super::super::interval_index::SpatialHandle)>;
+
 #[derive(Default)]
 pub(in crate::native) struct GuestHeap {
     guest_dirty: Bits,
     dirty_list: Vec<u32>,
-    last: Vec<Slot>,
-    spatial_handles: Vec<super::super::interval_index::SpatialHandle>,
+    /// The bytes of each active slot, for the GPU's translation, and where `va_index` has their range.
+    last: LastSlots,
     va_index: super::super::interval_index::IntervalIndex,
     entries: Vec<GuestEntry>,
     compact_entries: Vec<GuestCompactEntry>,
@@ -172,6 +174,8 @@ pub(in crate::native) struct GuestHeap {
 }
 
 impl GuestHeap {
+    pub(super) fn new(count: usize) -> Self { Self { last: LastSlots::new(count, true), ..Self::default() } }
+
     /// Who writes entry `index`, for `BAREMETAL_TRACE_LATE_CAUSE`.
     pub(super) fn written_by(&self, index: usize) -> &'static str {
         match () {
@@ -189,24 +193,29 @@ impl GuestHeap {
         }
     }
 
+    /// Slot `index` is active with these bytes from now on, and the GPU translates it.
     #[inline]
-    fn set_spatial_range(&mut self, index: usize, slot: &Slot) {
-        let (start, len) = view_range(slot);
-        let end = start.saturating_add(len);
-        if index >= self.spatial_handles.len() {
-            if len == 0 {
-                return;
+    fn activate(&mut self, index: usize, head: &[u8; 16], tail: &[u8; 16], mode: PrepMode) {
+        let mut slot = [0; 32];
+        slot[..16].copy_from_slice(head);
+        slot[16..].copy_from_slice(tail);
+        let (start, len) = view_range(&slot);
+        let handle = match self.last.get(&index) {
+            Some(&(ref old, handle)) if view_range(old) == (start, len) => handle,
+            old => {
+                if let Some(&(_, handle)) = old { self.va_index.remove(handle); }
+                self.va_index.insert(start, start.saturating_add(len), index as u32)
             }
-            self.spatial_handles
-                .resize(index + 1, super::super::interval_index::SpatialHandle::default());
-        } else {
-            let old = std::mem::take(&mut self.spatial_handles[index]);
-            self.va_index.remove(old);
-            if len == 0 {
-                return;
-            }
+        };
+        self.last.insert(index, (slot, handle));
+        self.mark_dirty(index);
+        if self.active.set(index) {
+            self.active_count += 1;
         }
-        self.spatial_handles[index] = self.va_index.insert(start, end, index as u32);
+        #[cfg(target_os = "macos")]
+        self.update_typed_candidate(index, tail, mode);
+        #[cfg(not(target_os = "macos"))]
+        let _ = mode;
     }
 
     pub(super) fn deactivate(&mut self, index: usize) -> bool {
@@ -219,11 +228,7 @@ impl GuestHeap {
             self.typed_candidates_count -= 1;
         }
         self.guest_dirty.take(index);
-        self.last[index] = [0; 32];
-        if index < self.spatial_handles.len() {
-            let old = std::mem::take(&mut self.spatial_handles[index]);
-            self.va_index.remove(old);
-        }
+        if let Some((_, handle)) = self.last.remove(&index) { self.va_index.remove(handle); }
         true
     }
 
@@ -319,7 +324,7 @@ impl GuestHeap {
     }
 
     /// Split-half version of [`Self::claim_slot`] used by the 512-slot tiled hoisted-fence scan:
-    /// checks unchanged active slots directly against `last[index]` without assembling a 32-byte
+    /// checks unchanged active slots directly against `last` without assembling a 32-byte
     /// stack copy unless the slot actually changed.
     #[inline]
     pub(super) fn claim_slot_parts(
@@ -362,8 +367,8 @@ impl GuestHeap {
         if self.active.contains(index)
             && self
                 .last
-                .get(index)
-                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+                .get(&index)
+                .is_some_and(|(prev, _)| prev[..16] == head && prev[16..] == tail)
         {
             return if mode == PrepMode::On {
                 GuestClaim::Guest
@@ -372,26 +377,7 @@ impl GuestHeap {
             };
         }
         if check == slot_check(&head[4..12], &tail) {
-            let was_active = self.active.contains(index);
-            let old_range = was_active.then(|| view_range(&self.last[index]));
-            if index >= self.last.len() {
-                self.last.resize(index + 1, [0; 32]);
-            }
-            let dst = &mut self.last[index];
-            dst[..16].copy_from_slice(&head);
-            dst[16..].copy_from_slice(&tail);
-            let new_slot = *dst;
-            if !was_active || old_range != Some(view_range(&new_slot)) {
-                self.set_spatial_range(index, &new_slot);
-            }
-            if self.guest_dirty.set(index) {
-                self.dirty_list.push(index as u32);
-            }
-            if !was_active && self.active.set(index) {
-                self.active_count += 1;
-            }
-            #[cfg(target_os = "macos")]
-            self.update_typed_candidate(index, &tail, mode);
+            self.activate(index, &head, &tail, mode);
             return if mode == PrepMode::On {
                 GuestClaim::Guest
             } else {
@@ -418,7 +404,7 @@ impl GuestHeap {
         while bits != 0 {
             let index = word * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            f(index, &self.last[index]);
+            f(index, &self.last[&index].0);
         }
     }
 
@@ -430,12 +416,19 @@ impl GuestHeap {
 
     /// Whether entry `index` was claimed or promoted with these bytes in its slot.
     pub(super) fn holds(&self, index: usize, slot: &Slot) -> bool {
-        if self.promoted(index) { self.promoted_slots.get(&index) == Some(slot) } else { self.active.contains(index) && self.last.get(index) == Some(slot) }
+        if self.promoted(index) { self.promoted_slots.get(&index) == Some(slot) } else { self.last.get(&index).is_some_and(|(last, _)| last == slot) }
     }
 
     /// Whether entry `index` is a typed buffer made for the memory mapped now ([`Self::sync_promoted_memory`]).
     pub(super) fn promoted(&self, index: usize) -> bool {
         self.promoted_bits.contains(index)
+    }
+
+    /// The title memory of the buffer in slot `index`, if the GPU translates it or a command has made it a typed one.
+    #[cfg(target_os = "macos")]
+    pub(super) fn range(&self, index: usize) -> Option<(u64, u64)> {
+        let slot = if self.promoted(index) { self.promoted_slots.get(&index) } else { self.last.get(&index).map(|(last, _)| last) };
+        slot.map(view_range)
     }
 
     /// Which of the 64 entries from `64 * word` on anything is kept of here.
@@ -487,8 +480,8 @@ impl GuestHeap {
         if self.active.contains(index)
             && self
                 .last
-                .get(index)
-                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail)
+                .get(&index)
+                .is_some_and(|(prev, _)| prev[..16] == head && prev[16..] == tail)
         {
             return if mode == PrepMode::On {
                 GuestClaim::Guest
@@ -496,26 +489,7 @@ impl GuestHeap {
                 GuestClaim::Cpu
             };
         }
-        let was_active = self.active.contains(index);
-        let old_range = was_active.then(|| view_range(&self.last[index]));
-        if index >= self.last.len() {
-            self.last.resize(index + 1, [0; 32]);
-        }
-        let dst = &mut self.last[index];
-        dst[..16].copy_from_slice(&head);
-        dst[16..].copy_from_slice(&tail);
-        let new_slot = *dst;
-        if !was_active || old_range != Some(view_range(&new_slot)) {
-            self.set_spatial_range(index, &new_slot);
-        }
-        if self.guest_dirty.set(index) {
-            self.dirty_list.push(index as u32);
-        }
-        if !was_active && self.active.set(index) {
-            self.active_count += 1;
-        }
-        #[cfg(target_os = "macos")]
-        self.update_typed_candidate(index, &tail, mode);
+        self.activate(index, &head, &tail, mode);
         if mode == PrepMode::On {
             GuestClaim::Guest
         } else {
@@ -535,10 +509,10 @@ impl GuestHeap {
             if !self.guest_dirty.take(idx) || !self.active.contains(idx) {
                 continue;
             }
-            let Some(slot) = self.last.get(idx) else {
+            let Some((slot, _)) = self.last.get(&idx) else {
                 continue;
             };
-            // `self.last[idx]` is only written after `check == slot_check(&head[4..12], &tail)` succeeded and
+            // `self.last` is only written after `check == slot_check(&head[4..12], &tail)` succeeded and
             // `self.active` is cleared on `deactivate`, so re-hashing here is unnecessary.
             let w = |i: usize| {
                 u32::from_le_bytes(slot[16 + i * 4..20 + i * 4].try_into().unwrap())
@@ -567,7 +541,7 @@ impl GuestHeap {
                 if !self.guest_dirty.take(idx) || !self.active.contains(idx) {
                     continue;
                 }
-                let Some(&slot) = self.last.get(idx) else {
+                let Some(&(slot, _)) = self.last.get(&idx) else {
                     continue;
                 };
                 if !valid_slot(&slot) {
@@ -962,8 +936,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let unchanged = guest.active.contains(index)
                             && guest
                                 .last
-                                .get(index)
-                                .is_some_and(|prev| prev[..16] == head && prev[16..] == tail);
+                                .get(&index)
+                                .is_some_and(|(prev, _)| prev[..16] == head && prev[16..] == tail);
                         if !unchanged {
                             let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
                             if check != slot_check(&head[4..12], &tail) {
@@ -1018,7 +992,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn translate_guest_heap(&self, heap: &NativeHeap<B>, generation: u64) {
-        if heap.guest.borrow().last.is_empty() {
+        if heap.guest.borrow().active.0.is_empty() {
             return;
         }
         let readable = std::cell::OnceCell::new();
@@ -1109,7 +1083,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let fallback_slots: Vec<(u32, Slot)> = fallback
                     .into_iter()
-                    .filter_map(|index| Some((index, *guest.last.get(index as usize)?)))
+                    .filter_map(|index| Some((index, guest.last.get(&(index as usize))?.0)))
                     .collect();
                 drop(guest);
                 if !fallback_slots.is_empty() || !refused.is_empty() {
@@ -1124,7 +1098,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             entries.clear();
             entries.extend(compact.iter().map(|c| GuestEntry {
                 index: c.index,
-                slot: guest.last[c.index as usize],
+                slot: guest.last[&(c.index as usize)].0,
             }));
             guest.compact_entries = compact;
             drop(guest);
@@ -1253,7 +1227,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         table: &addr::Pages<B>,
         compact: &mut Vec<GuestCompactEntry>,
-        last: &[Slot],
+        last: &LastSlots,
     ) -> Vec<(u32, Slot)> {
         // SAFETY: the host wrote all of the table's words; the GPU only reads them.
         let words = unsafe {
@@ -1280,7 +1254,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             baremetal_metal::guest_reject::note(entry.index, entry.v, Some(reason), false);
             #[cfg(not(target_os = "macos"))]
             let _ = reason;
-            refused.push((entry.index, last[entry.index as usize]));
+            refused.push((entry.index, last[&(entry.index as usize)].0));
             false
         });
         #[cfg(target_os = "macos")]
@@ -1507,7 +1481,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if mask.is_some_and(|m| m.checked_shr((index - start) as u32).unwrap_or(0) & 1 == 0) {
                     return;
                 }
-                if let Some(&slot) = guest.last.get(index) {
+                if let Some(&(slot, _)) = guest.last.get(&index) {
                     to_promote.push((index, slot));
                 }
             });

@@ -2,6 +2,7 @@
 //! dispatch hooks in #246. Metal applies the stand-in before later passes read the result.
 
 use super::glue::MetalList;
+use super::hit_shading::{Name, named};
 use super::list::ComputePso;
 use baremetal_backend::resources::{AmbientConstants, AmbientStage};
 use baremetal_metal::metal::Metal;
@@ -157,6 +158,13 @@ fn numbers<const N: usize>(value: Option<&str>, mut defaults: [f32; N]) -> [f32;
     defaults
 }
 
+/// The entry points the programs with a [`Role`] are found by.
+const RESOLVE: Name = (31, "cdab26f31ee31927");
+const REFLECTION: Name = (16, "0aff3b1fdfc12fa4");
+const RADIANCE: Name = (27, "56194c45852a34cd");
+const AIR: Name = (41, "3b8812c437e20469");
+const SKY: Name = (28, "13f9a7a5e75bb862");
+
 impl Settings {
     fn read(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
         // On by default while the ray-tracing structure builder is off: without it rooms render
@@ -252,37 +260,27 @@ impl Settings {
     }
 
     fn role(&self, stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
-        let named = |name: &[u8]| bytes.windows(name.len()).any(|window| window == name);
+        let named = |name| named(bytes, name);
         let matches = |binding: Option<&Binding>, name| {
             binding.map_or_else(|| named(name), |bind| bind.hash == hash)
         };
         match stage {
-            "compute" if matches(self.resolve.as_ref(), b"CS_ScreenProbes_TemporalResolve") => {
-                Some(Role::Resolve)
-            }
-            "compute" if self.hold > 0.0 && matches(self.reflect.as_ref(), b"CS_UpdateHistory") => {
+            "compute" if matches(self.resolve.as_ref(), RESOLVE) => Some(Role::Resolve),
+            "compute" if self.hold > 0.0 && matches(self.reflect.as_ref(), REFLECTION) => {
                 Some(Role::Reflection)
             }
-            "compute"
-                if self.estimate
-                    && matches(self.radiance.as_ref(), b"CS_CacheScreenSpaceRadiance") =>
-            {
+            "compute" if self.estimate && matches(self.radiance.as_ref(), RADIANCE) => {
                 Some(Role::Radiance)
             }
             "compute"
-                if self.estimate
-                    && self.air > 0.0
-                    && matches(
-                        self.air_pass.as_ref(),
-                        b"CS_AccumulateLocalLightInscatteringVolume",
-                    ) =>
+                if self.estimate && self.air > 0.0 && matches(self.air_pass.as_ref(), AIR) =>
             {
                 Some(Role::Air)
             }
             "pixel"
                 if self.sky[0] > 0.0
                     && self.sky_hash.as_deref().map_or_else(
-                        || named(b"ps_sky_paraboloid_reflection"),
+                        || named(SKY),
                         |selected| {
                             selected.eq_ignore_ascii_case(hash)
                                 || fspg_without_root_hash(bytes)
@@ -526,6 +524,25 @@ pub(super) fn request(role: Role, pso: Option<&ComputePso<Metal>>) -> Option<Req
 mod tests {
     use super::*;
 
+    /// A name of our own is found where a container keeps it, and each of the title's finds programs in your own dump
+    /// (`BAREMETAL_TITLE_SHADERS`, as `mesh_tests::title_pairs`).
+    #[test]
+    fn programs_are_found_by_the_hash_of_their_name() {
+        let hash = blake3::hash(b"OwnEntry").to_hex();
+        let own = |bytes: &[u8]| named(bytes, (8, &hash[..16]));
+        assert!(own(b"\x30\0\0\0OwnEntry_0011aabb_Wrapped\0") && own(b"\0OwnEntryToo\0"));
+        assert!(!own(b"\0AnOwnEntry\0") && !own(b"\0OwnEntr\0y\0"));
+        let Some(dir) = std::env::var_os("BAREMETAL_TITLE_SHADERS") else {
+            return;
+        };
+        let files = std::fs::read_dir(dir).unwrap();
+        let files: Vec<_> = files.map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
+        let names = [RESOLVE, REFLECTION, RADIANCE, AIR, SKY, crate::native::hit_shading::ENTRY];
+        let found = names.map(|name| files.iter().filter(|f| named(f, name)).count());
+        println!("of {} programs, found by each name: {found:?}", files.len());
+        assert!(!found.contains(&0));
+    }
+
     #[test]
     fn alpha_scale_handles_clear_scale_and_disabled_values() {
         assert_eq!(alpha_scale(Some("0")), Some(0.0));
@@ -639,18 +656,8 @@ mod tests {
             Some(Role::Resolve)
         );
         assert_eq!(settings.role("pixel", b"", "0123456789abcdef"), None);
-        assert_eq!(
-            settings.role(
-                "compute",
-                b"CS_ScreenProbes_TemporalResolve",
-                "0000000000000000"
-            ),
-            None
-        );
-        assert_eq!(
-            settings.role("compute", b"CS_CacheScreenSpaceRadiance", ""),
-            None
-        );
+        assert_eq!(settings.role("compute", RESOLVE.1.as_bytes(), "0000000000000000"), None);
+        assert_eq!(settings.role("compute", RADIANCE.1.as_bytes(), ""), None);
     }
 
     #[test]
@@ -816,15 +823,11 @@ mod tests {
         );
         assert_eq!(stream.sky_hash.as_deref(), Some("a7cfe758751c20aa"));
         assert_eq!(
-            stream.role("compute", b"CS_CacheScreenSpaceRadiance", "0000000000000000"),
+            stream.role("compute", RADIANCE.1.as_bytes(), "0000000000000000"),
             Some(Role::Radiance)
         );
         assert_eq!(
-            stream.role(
-                "compute",
-                b"CS_AccumulateLocalLightInscatteringVolume",
-                "0000000000000000"
-            ),
+            stream.role("compute", AIR.1.as_bytes(), "0000000000000000"),
             Some(Role::Air)
         );
     }

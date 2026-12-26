@@ -82,6 +82,8 @@ pub(crate) struct Facts {
     /// Attachments loaded and stored, and their bytes uncompressed.
     pub(crate) loads: (usize, usize),
     pub(crate) stores: (usize, usize),
+    /// Of a pass that builds ray-tracing structures: how many of its jobs are refits.
+    pub(crate) refits: Option<usize>,
 }
 
 impl Facts {

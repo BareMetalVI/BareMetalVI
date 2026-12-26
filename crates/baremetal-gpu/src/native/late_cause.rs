@@ -201,6 +201,8 @@ mod tests {
     fn a_late_look_names_what_moved_and_what_it_changed() {
         let mut host = NativeHost::new(Recording::default());
         host.guest_mode = PrepMode::Off;
+        // With it no command is late by a mapping that no slot shows.
+        host.slots.keep = false;
         host.backend.capture_details.set(true);
         let mut slots = [0u32; 8 * 32];
         let heap = constant_views(&host, &mut slots);

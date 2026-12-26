@@ -14,6 +14,8 @@ mod inspect;
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
+#[cfg(target_os = "macos")]
+mod own_copy;
 mod run;
 mod shader;
 mod translate_native;
@@ -208,6 +210,7 @@ fn log_run_totals() {
     }
     let peak_mb = baremetal_platform::mem::footprint_peak() >> 20;
     tracing::warn!("run totals: peak_footprint_mb={peak_mb}");
+    baremetal_gpu::native::vertex_stride::log();
 }
 
 #[cfg(target_os = "macos")]
@@ -341,8 +344,12 @@ fn old_switch_names() {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::follow_malloc();
     old_switch_names();
     baremetal_core::logging::init("info");
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::flush_malloc();
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
     #[cfg(target_os = "macos")]

@@ -19,6 +19,8 @@ unsafe extern "C" {
     fn getpriority(which: i32, who: u32) -> i32;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+    fn pthread_mach_thread_np(thread: usize) -> u32;
+    fn thread_policy_set(thread: u32, flavor: u32, policy: *const [u32; 4], count: u32) -> i32;
 }
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
@@ -102,6 +104,27 @@ pub fn set_user_interactive() {
         eprintln!(
             "baremetal: pthread_set_qos_class_self_np({QOS_CLASS_USER_INTERACTIVE:#x}) returned {rc}"
         );
+    }
+}
+
+/// Makes the calling thread a real-time one, for waits that must end on time. macOS ends the timed
+/// waits of every other thread late, to wake the CPU less often, in the interactive class too: one
+/// of 20 ms by 5 ms on average and up to 10. In a real-time thread it was 0.01 ms (measured on an
+/// M5 Pro, macOS 27.2.1). Only for a thread that works for a moment and waits again.
+pub fn set_real_time() {
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    let mut timebase = [0; 2];
+    // SAFETY: documented calls for the calling thread only, with a policy of the four words told.
+    let rc = unsafe {
+        mach_timebase_info(&mut timebase);
+        let [numer, denom] = timebase.map(u64::from);
+        let ticks = |us: u64| (us * 1000 * denom / numer) as u32;
+        // No period, half a millisecond of work within five, and others may go in between.
+        let policy = [0, ticks(500), ticks(5000), 1];
+        thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, &policy, 4)
+    };
+    if rc != 0 {
+        eprintln!("baremetal: thread_policy_set returned {rc}: this thread's timed waits end late");
     }
 }
 
@@ -285,6 +308,26 @@ pub fn promote_submit_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The middle one of 15 waits, as another real-time thread may hold one up.
+    #[test]
+    fn a_real_time_threads_waits_end_on_time() {
+        let late = std::thread::spawn(|| {
+            set_real_time();
+            let (_open, never) = std::sync::mpsc::channel::<()>();
+            let wait = Duration::from_millis(20);
+            let mut late = [(); 15].map(|()| {
+                let start = std::time::Instant::now();
+                never.recv_timeout(wait).unwrap_err();
+                start.elapsed() - wait
+            });
+            late.sort();
+            late[7]
+        })
+        .join()
+        .unwrap();
+        assert!(late < Duration::from_millis(1), "{late:?} late");
+    }
 
     #[test]
     fn self_counts_grow_with_the_work_of_the_thread_that_asks() {

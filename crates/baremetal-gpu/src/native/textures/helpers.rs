@@ -18,11 +18,15 @@
 use super::{
     MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_glyph_one, probe_one,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 /// Helper threads beside the calling thread: `textures::SYNC_THREADS` less the caller.
 pub(crate) const HELPERS: usize = super::SYNC_THREADS - 1;
+
+/// How long helpers woken ahead look for work before they sleep again.
+const AHEAD: Duration = Duration::from_micros(500);
 
 /// Whether texture reads use the kept helpers (`BAREMETAL_TEXTURE_HELPERS`).
 pub(crate) fn on() -> bool {
@@ -48,12 +52,16 @@ struct State {
     /// Helpers that took the current piece of work and have not finished it.
     running: usize,
     panicked: bool,
+    /// Until when a helper without work looks for it instead of sleeping ([`wake_ahead`]).
+    awake: Option<Instant>,
 }
 
 struct Pool {
     state: Mutex<State>,
     wake: Condvar,
     done: Condvar,
+    /// `State::epoch`, for the helpers that look for work.
+    posted: AtomicU64,
     /// Held by the caller whose work the helpers run.
     busy: Mutex<()>,
     /// Helpers that started.
@@ -63,6 +71,21 @@ struct Pool {
 impl Pool {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The state once there is work past `seen`, or at `until`. All that look come at once, and the
+    /// lock is held for a moment only: one that slept for it would come late after all.
+    fn look(&self, seen: u64, until: Instant) -> MutexGuard<'_, State> {
+        while self.posted.load(Ordering::Acquire) == seen && Instant::now() < until {
+            std::hint::spin_loop();
+        }
+        loop {
+            match self.state.try_lock() {
+                Ok(s) => return s,
+                Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
     }
 }
 
@@ -76,9 +99,11 @@ fn pool() -> Option<&'static Pool> {
                 task: None,
                 running: 0,
                 panicked: false,
+                awake: None,
             }),
             wake: Condvar::new(),
             done: Condvar::new(),
+            posted: AtomicU64::new(0),
             busy: Mutex::new(()),
             helpers: AtomicUsize::new(0),
         }));
@@ -105,7 +130,12 @@ fn help(pool: &'static Pool) {
     let mut s = pool.state();
     loop {
         if s.epoch == seen {
-            s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            s = if let Some(until) = s.awake.filter(|until| Instant::now() < *until) {
+                drop(s);
+                pool.look(seen, until)
+            } else {
+                pool.wake.wait(s).unwrap_or_else(|e| e.into_inner())
+            };
             continue;
         }
         seen = s.epoch;
@@ -140,6 +170,13 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
     run_on(HELPERS, work)
 }
 
+/// Wakes the helpers for work that is about to come, so that it does not have to wait for them.
+pub(crate) fn wake_ahead() {
+    let Some(pool) = pool() else { return };
+    pool.state().awake = Some(Instant::now() + AHEAD);
+    pool.wake.notify_all();
+}
+
 /// [`run`] with at most `helpers` helpers beside the calling thread.
 pub(crate) fn run_on(helpers: usize, work: &(dyn Fn() + Sync)) -> bool {
     let Some(pool) = pool() else { return false };
@@ -156,12 +193,15 @@ pub(crate) fn run_on(helpers: usize, work: &(dyn Fn() + Sync)) -> bool {
             work,
         )
     };
-    {
+    let epoch = {
         let mut s = pool.state();
         s.panicked = false;
         s.task = Some((Task(task), helpers));
+        s.awake = None;
         s.epoch += 1;
-    }
+        s.epoch
+    };
+    pool.posted.store(epoch, Ordering::Release);
     if helpers < HELPERS {
         (0..helpers).for_each(|_| pool.wake.notify_one());
     } else {
@@ -314,6 +354,22 @@ mod tests {
             for helpers in [threads() - 1, round % threads()] {
                 assert_eq!(meet(helpers), (helpers + 1, helpers + 1), "the helpers and the caller");
             }
+        }
+    }
+
+    /// Work that comes while the helpers woken for it still look, as they give up, or once they
+    /// sleep again.
+    #[test]
+    fn helpers_woken_ahead_come_whenever_the_work_does() {
+        for round in 0..400 {
+            wake_ahead();
+            let start = Instant::now();
+            while start.elapsed() < AHEAD * (round % 7) as u32 / 4 {
+                std::hint::spin_loop();
+            }
+            let helpers = if round % 3 == 0 { round % threads() } else { threads() - 1 };
+            assert_eq!(meet(helpers), (helpers + 1, helpers + 1), "the helpers and the caller");
+            assert!(pool().unwrap().state().awake.is_none(), "they sleep after it");
         }
     }
 

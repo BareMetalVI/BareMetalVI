@@ -2,7 +2,6 @@
 //! Details: `docs/switches/BAREMETAL_VIEWS_RECLAIM.md`.
 
 use super::{VIEW_TAG, View, Views};
-use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,9 +14,8 @@ const CHUNK: usize = 1 << 20;
 const STEP: usize = 32;
 /// Entries one slice of a pass visits at most, and entries it frees at most, under one hold of
 /// the view table's lock. A visit reads two bits and one entry (tens of nanoseconds); a free
-/// also removes a ~128-byte key from the index, a `BTreeMap` of about a million keys (up to
-/// about a microsecond with cold caches). So a slice holds the lock for about 0.1 ms and, at
-/// the worst, about 0.3 ms: well under 1 ms. The trace's longest hold checks this in a run.
+/// also takes the entry out of the index (about 0.1 us with 1.4 million views). So a slice
+/// holds the lock for about 0.1 ms. The trace's longest hold checks this in a run.
 const SLICE: usize = 2048;
 const SLICE_FREES: usize = 256;
 /// Between slices the worker sleeps this many times the slice's hold. The lock is not fair, so
@@ -96,6 +94,8 @@ impl Marks {
         let at = self.freed_at.get(i as usize).copied().unwrap_or(0);
         if at != 0 && generation + 1 == current {
             self.stale[STALE_OLD_LAST].fetch_add(1, Relaxed);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ViewsReclaimedRead, 1);
             if self.passes - at <= 2 {
                 self.stale[STALE_OLD_RECENT].fetch_add(1, Relaxed);
             }
@@ -570,16 +570,9 @@ impl Pass {
                 set(&mut views.reclaim.candidate, i);
                 continue;
             }
-            // A free entry keeps its last view but is not the index's entry for it.
-            let Entry::Occupied(entry) = views.index.entry(view.clone()) else {
-                continue;
-            };
-            if *entry.get() != i as u32 {
+            if !views.release(i as u32) {
                 continue;
             }
-            entry.remove();
-            views.list[i].1 = generation.wrapping_add(1).max(1);
-            views.free.push(i as u32);
             let passes = views.reclaim.passes;
             let at = &mut views.reclaim.freed_at;
             if at.len() <= i {
@@ -589,6 +582,8 @@ impl Pass {
             freed += 1;
         }
         super::note_freed_views(freed as u64);
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ViewsReclaimed, freed as u64);
         self.freed += freed as u64;
         self.at < views.list.len()
     }
@@ -654,7 +649,8 @@ pub(crate) fn table() -> (usize, usize, u64, [u64; 4], u64) {
     let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let entry = size_of::<(View, u32)>();
     let bytes = views.list.capacity() * entry
-        + views.index.len() * entry * 3 / 2
+        // A number under a hash, and the byte the map keeps for each of its places; it fills 7 of 8.
+        + views.index.capacity() * 8 / 7 * (size_of::<(u64, u32)>() + 1)
         + views.reclaim.freed_at.capacity() * 4;
     let used = DEAD_USED.load(Relaxed);
     (views.list.len(), views.free.len(), bytes as u64, views.reclaim.stale_reads(), used)
@@ -711,9 +707,8 @@ mod tests {
             free: Vec::new(),
             reclaim: Marks::new(),
         };
-        for (i, v) in views.iter().enumerate() {
-            t.list.push((v.clone(), 1));
-            t.index.insert(v.clone(), i as u32);
+        for v in views {
+            t.intern(v.clone(), false);
         }
         t
     }
@@ -752,9 +747,8 @@ mod tests {
         assert_eq!(sweep(&mut t, &[(0, 1)]), 2);
         assert_eq!(t.free, vec![1, 2]);
         assert_eq!(t.list[1].1, 2, "a freed entry takes a new generation");
-        assert!(!t.index.contains_key(&placed(2)));
-        assert_eq!(t.index.get(&placed(1)), Some(&0));
-        assert_eq!(t.list[0].1, 1);
+        assert_eq!(t.intern(placed(1), false), (0, 1, false));
+        assert_eq!(t.intern(placed(2), false), (2, 2, true), "a freed view is new again");
     }
 
     fn record(i: u32, generation: u32) -> [u8; 12] {
@@ -952,8 +946,7 @@ mod tests {
     #[test]
     fn views_of_resources_samplers_and_free_entries_are_left_alone() {
         let mut t = table(&[View::Shader(0x10, None), View::Sampler([0; 13]), placed(3)]);
-        t.free.push(2);
-        t.index.remove(&placed(3));
+        assert!(t.release(2) && !t.release(2));
         sweep(&mut t, &[]);
         assert_eq!(sweep(&mut t, &[]), 0);
         assert_eq!(t.free, vec![2]);

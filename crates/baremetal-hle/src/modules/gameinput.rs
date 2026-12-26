@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use baremetal_gpu::clock;
 
 // Switches for play at a few frames a second (`BAREMETAL_INPUT_LATCH`,
 // `BAREMETAL_STICK_DEADZONE`), off by default.
@@ -475,7 +476,7 @@ unsafe impl Sync for Hub {}
 
 /// Microseconds, the clock of every timestamp we hand out.
 pub(crate) fn now() -> u64 {
-    baremetal_gpu::clock::ticks(1_000_000)
+    clock::ticks(1_000_000)
 }
 
 impl Hub {
@@ -792,18 +793,26 @@ impl Script {
 /// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
 /// appended to that file while the game runs (`<key>[:<held>[:<share>]]`) is held from
 /// when the host reads it ([`LiveKeys`]), and moves its stick or trigger by that share.
+/// `Clock:<rate>` there changes the rate of the title's clock. All times go by that clock,
+/// so that a key moves the player just as far at any rate.
 fn scripted() -> Vec<u8> {
     static SCRIPT: LazyLock<Mutex<Script>> =
-        LazyLock::new(|| Mutex::new(Script::new(&baremetal_core::switches::KEYS.var().unwrap_or_default(), Instant::now())));
+        LazyLock::new(|| Mutex::new(Script::new(&baremetal_core::switches::KEYS.var().unwrap_or_default(), clock::now())));
     static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
         baremetal_core::switches::KEYS_FILE.var_os().map(|p| std::sync::Mutex::new(LiveKeys::new(p.into())))
     });
     let read = *lock(&READ);
-    let mut held = lock(&SCRIPT).held(Instant::now(), read);
+    let mut held = lock(&SCRIPT).held(clock::now(), read);
     if let Some(live) = &*LIVE {
-        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now(), read));
+        held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(clock::now(), read));
     }
     held
+}
+
+/// The rate a `Clock:<rate>` line asks for.
+fn clock_rate(line: &str) -> Option<f64> {
+    let rate: f64 = line.trim().strip_prefix("Clock:")?.parse().ok()?;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 /// `BAREMETAL_KEYS_FILE`: keys appended to a file while the game runs. The file
@@ -822,7 +831,7 @@ struct LiveKeys {
 impl LiveKeys {
     fn new(path: std::path::PathBuf) -> Self {
         let read = std::fs::metadata(&path).map_or(0, |m| m.len());
-        LiveKeys { path, read, checked: None, polled: Instant::now(), pressed: Vec::new() }
+        LiveKeys { path, read, checked: None, polled: clock::now(), pressed: Vec::new() }
     }
 
     /// The keys held at `now`, after reading lines appended since the last read. The title last read its input at `read`.
@@ -860,6 +869,10 @@ impl LiveKeys {
         let Some(end) = text.rfind('\n') else { return };
         self.read += end as u64 + 1;
         for line in text[..end].lines() {
+            if let Some(rate) = clock_rate(line) {
+                clock::set_rate(rate);
+                continue;
+            }
             match key_held(line) {
                 Some((vk, held, share)) => {
                     tracing::info!(key = line.trim(), "live key (BAREMETAL_KEYS_FILE)");
@@ -1283,7 +1296,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     baremetal_core::wait_trace::mark("input", || u64::from(kind));
-    *lock(&READ) = Some(Instant::now());
+    *lock(&READ) = Some(clock::now());
     let hub = hub(this);
     let mut state = hub.state();
     let newest = |i: usize| {
@@ -1855,6 +1868,8 @@ mod tests {
         assert_eq!(fallback(&held(live.held(t7, Some(t7)))).right_y, -1.0);
         assert_eq!(key_named(" q "), Some(b'Q'));
         assert_eq!(key_named("Escape"), None);
+        assert_eq!(clock_rate("Clock:1.5"), Some(1.5));
+        assert!(["Clock:0", "Clock:-1", "Clock:nan", "Clock:", "C:3"].iter().all(|line| clock_rate(line).is_none()));
     }
 
     /// A scripted key is held 0.2 s or as long as its entry says. The clock is the wall clock but

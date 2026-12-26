@@ -190,6 +190,130 @@ fn cube_srv_and_d3d12_sampler_sample_all_six_faces_on_metal() {
     crate::descriptor::forget(key);
 }
 
+/// The read of a lamp's mask in the title's light programs: each lane (`v0`) takes a direction and a
+/// cube's number (four floats at `s[0:1] + 16 * v0`, where its texel goes), and samples the array of
+/// cubes at the packed coordinate face + 8 * cube.
+const SAMPLE_PACKED_CUBES: &[u32] = &[
+    0xBE84_0302, // s_mov_b32 s4, s2
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xBE86_0303, // s_mov_b32 s6, s3
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xF40C_0202,
+    0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+    0xF408_0403,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0x0
+    0x3410_0084, // v_lshlrev_b32 v8, 4, v0
+    0xDC38_8000,
+    0x0C00_0008, // global_load_dwordx4 v[12:15], v8, s[0:1]
+    0xBF8C_0000, // s_waitcnt 0
+    0x7E14_02FF,
+    0x3FC0_0000, // v_mov_b32 v10, 1.5
+    0xD547_0001,
+    0x043A_1B0C, // v_cubema_f32 v1, v12, v13, v14
+    0xD544_000B,
+    0x043A_1B0C, // v_cubeid_f32 v11, v12, v13, v14
+    0xD546_0002,
+    0x043A_1B0C, // v_cubetc_f32 v2, v12, v13, v14
+    0xD545_0009,
+    0x043A_1B0C, // v_cubesc_f32 v9, v12, v13, v14
+    0xD5AA_0101,
+    0x0201_0101, // v_rcp_f32 v1, |v1|
+    0x3E16_1EFF,
+    0x4100_0000, // v_mac_f32 v11, 8.0, v15
+    0xD541_0009,
+    0x042A_0309, // v_mad_f32 v9, v9, v1, v10
+    0x3E14_0302, // v_mac_f32 v10, v2, v1
+    0xF09C_0F28,
+    0x0082_0409, // image_sample_lz v[4:7], v[9:11], s[8:15], s[16:19] dmask:0xf dim:2D_ARRAY
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xDC78_8000,
+    0x0000_0408, // global_store_dwordx4 v8, v[4:7], s[0:1]
+    0xBF81_0000, // s_endpgm
+];
+
+/// The lamps' masks as the title has them: 26 BC7 cubes, which a view places in title memory in the
+/// 4 KiB layout. Each face of each cube gives its own block: detiling, view and read mean the same
+/// slice by it (#1140).
+#[test]
+fn a_placed_cube_array_gives_every_face_of_every_cube_on_metal() {
+    use crate::native::glue::{resource_released, with_title};
+    use crate::object::{This, slot};
+    use baremetal_formats::texture::Swizzle;
+    const FACES: usize = 26 * 6;
+    // A shader misses title pages of 64 KiB that the pool shows only in part (`addr::PAGE`): the lanes' page ends inside it.
+    const LANES_AT: usize = 40 * 16384;
+    let Some(pool) = super::texture_tests::pool(9596, 44) else { return };
+    let address = pool.va(0);
+    let object = crate::resource::test_texture_array_at(address, (32, 32), 1, FACES as u16, 98, Swizzle::SW_4KB_S.0, 0);
+    let words = crate::resource::texture_desc(object).unwrap();
+    let layout = crate::resource::texture_info(object).unwrap().layout;
+    assert!(layout.size as usize <= LANES_AT);
+    // BC7 mode 6 with both ends alike: one colour a block, whose channels share their lowest bit.
+    let colour = |slice: usize, x: usize, y: usize| {
+        [slice, x << 4, y << 4, 254].map(|c| (c | slice & 1) as u8)
+    };
+    let mut tiled = vec![0u8; layout.size as usize];
+    for slice in 0..FACES {
+        let blocks: Vec<u8> = (0..64)
+            .flat_map(|i| {
+                let c = colour(slice, i % 8, i / 8);
+                let low = u128::from(c[0] & 1);
+                let ends = (0..4).fold(0, |b, n| b | (u128::from(c[n] >> 1) * 0x81) << (7 + 14 * n));
+                (0x40 | ends | (low * 3) << 63).to_le_bytes()
+            })
+            .collect();
+        layout.tile(&mut tiled, 0, slice as u32, &blocks, 8 * 16, blocks.len()).unwrap();
+    }
+    pool.write(0, &tiled);
+    // The middle of block 5, 1 of each face.
+    let (u, v) = (0.375f32, -0.625f32);
+    let faces = [[1., -v, -u], [-1., -v, u], [u, 1., v], [u, -1., -v], [u, -v, 1.], [-u, -v, -1.]];
+    let lanes: Vec<[f32; 4]> =
+        (0..FACES).map(|i| [faces[i % 6][0], faces[i % 6][1], faces[i % 6][2], (i / 6) as f32]).collect();
+    pool.write(LANES_AT, &lanes);
+
+    let [views, samplers] = [false, true].map(|kind| {
+        let heap = crate::descriptor::test_heap(kind, 4);
+        slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap)
+    });
+    with_title(|t| {
+        t.host.heap(HeapKind::Resource, views, 4).unwrap();
+        t.host.heap(HeapKind::Sampler, samplers, 4).unwrap();
+    });
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[2], view[5], view[7]) = (98, 10, 5768, 1, 26); // BC7, TEXTURECUBEARRAY
+    (view[10], view[11]) = (address as u32, (address >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, views);
+    let point = [0u32, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7F7F_FFFF];
+    crate::descriptor::create_sampler(std::ptr::null(), &point, samplers);
+    with_title(|t| {
+        t.sync_textures();
+        assert!(t.uploads_of(crate::native::textures::placed_key(address, &words)) > 0, "the view's texture is filled");
+        let pso = compile_cs(t, SAMPLE_PACKED_CUBES, [FACES as u32, 1, 1], "packed cubes");
+        let [views, samplers] = [views, samplers].map(|start| t.host.heap_at(start).unwrap().0);
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&views), Some(&samplers));
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &halves(pool.va(LANES_AT)));
+        l.set_compute_root_table(1, &views, 0);
+        l.set_compute_root_table(2, &samplers, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+    })
+    .unwrap();
+    // Red is the slice that was read, green and blue the block.
+    let wrong: Vec<String> = pool
+        .read::<[f32; 4]>(LANES_AT, FACES)
+        .into_iter()
+        .enumerate()
+        .map(|(slice, got)| (slice, got.map(|c| (c * 255.0).round() as u8), colour(slice, 5, 1)))
+        .filter(|(_, got, want)| got != want)
+        .map(|(slice, got, want)| format!("cube {} face {}: {got:?}, not {want:?}", slice / 6, slice % 6))
+        .collect();
+    assert!(wrong.is_empty(), "{} of {FACES} faces are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    resource_released(object);
+}
+
 /// [`SAMPLE_CUBE_FACES`], also storing dwords 2 and 3 of the cube's descriptor read as data
 /// (the tiled-lighting programs size their cube probes so) to `s[0:1] + 96` and `+ 100`.
 fn cube_size_words() -> Vec<u32> {

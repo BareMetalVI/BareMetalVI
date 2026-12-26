@@ -14,14 +14,21 @@
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), crates/winmac-gpu/src/metal/rt.rs and
 //! tools/macos/metal-bridge.sh.
 
+#[path = "structures_again.rs"]
+mod again;
 #[path = "structures_census.rs"]
 mod census;
 #[path = "structures_kernels.rs"]
 mod kernels;
+#[path = "structures_lives.rs"]
+mod lives;
+#[path = "structures_marks.rs"]
+mod marks;
 #[path = "structures_refit.rs"]
 mod refit;
 #[path = "structures_seats.rs"]
 mod seats;
+use marks::KEEP;
 pub use refit::{hold_refits, top_refits};
 use seats::{Seated, Seats};
 
@@ -61,12 +68,14 @@ pub fn refused(why: Refusal) {
     }
 }
 
-/// Bytes of structures kept at most.
+/// Bytes of structures kept at most on a Mac whose GPU can hold `working_set`: a ninth of that, and
+/// never over 4 GiB. A GPU that is asked for more than it can hold fails command buffers.
 ///
-/// shortcut: the title's frees are not seen, so a structure lives until its address is built at
-/// again or this fills, when those longest unused go; watch the title's structure allocator if
-/// `evicted` and `unbuilt` rise together.
-const HELD_MOST: u64 = 4 << 30;
+/// shortcut: without `BAREMETAL_METAL_RT_LET_GO` the levels longest unused go for good when this
+/// fills with those the title still has; make `1` the default if `evicted` and `out_gone` rise together.
+fn held_most(working_set: u64) -> u64 {
+    (working_set / 9).min(4 << 30)
+}
 /// Scratch bytes of one encoder's builds at most (one larger build has an encoder to itself).
 const SCRATCH_MOST: usize = 64 << 20;
 /// Buffers kept for reuse, of each kind.
@@ -105,13 +114,15 @@ enum Kernel {
     Indices32,
     Quantised,
     Float3,
+    Sum,
 }
-const KERNELS: [&str; 5] = [
+const KERNELS: [&str; 6] = [
     "rt_packed_indices",
     "rt_indices16",
     "rt_indices32",
     "rt_quantised",
     "rt_float3",
+    "rt_sum",
 ];
 
 /// The attribute format of a DXGI vertex format a build reads as it is.
@@ -213,12 +224,20 @@ struct Built {
     tree: RefCell<Option<refit::Tree>>,
     /// A top level's that can be refitted, with its job's flags.
     seats: RefCell<Option<(u32, Seats)>>,
+    /// A bottom level's, where it is built again after it was let go.
+    recipe: Option<Rc<again::Recipe>>,
 }
 
 impl Built {
     /// Whether the GPU may read it: a trace through a structure that was never built can hang it.
     fn whole(&self) -> bool {
         !self.lost.load(Relaxed) && !self.base.load(Relaxed)
+    }
+
+    /// Whether it is one address's alone, and none that was let go may ask for it: only then may
+    /// something else be built in its place.
+    fn alone(built: &Rc<Built>) -> bool {
+        Rc::strong_count(built) == 1 && Rc::weak_count(built) == 0
     }
 }
 
@@ -229,6 +248,10 @@ enum Left {
     Side(RawBuffer),
     Work(RawBuffer),
     Title(RawBuffer),
+    /// So many bytes went with [`Structures::evict`].
+    Evicted(u64),
+    /// The call that built the level at an address.
+    Mark(u64, u64),
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -242,12 +265,28 @@ struct Counts {
     copies: u64,
     copies_of_none: u64,
     instances: u64,
-    /// Instances of a bottom level that is not built, and with a transform Metal cannot build.
+    /// Instances of a bottom level that is not built, of these those that rays would meet and whose
+    /// level was let go, and instances with a transform Metal cannot build.
     unbuilt: u64,
+    out_gone: u64,
     bad_transforms: u64,
     /// Geometries whose vertices a ray program cannot find ([`place`]).
     placeless: u64,
     evicted: u64,
+    /// Of the evicted, those built again as they were named, of these those from other words than at
+    /// first, those the GPU still had, those whose corners were no longer there, and instances left
+    /// out though theirs could have been built.
+    again: u64,
+    differs: u64,
+    back: u64,
+    changed: u64,
+    missed: u64,
+    /// Levels gone as the title had given them up, instances that name one of these all the same,
+    /// levels in use whose words changed, and levels that went though they could not be built again.
+    given_up: u64,
+    misread: u64,
+    words_changed: u64,
+    forced: u64,
     /// Structure views bound: to a top level, to the empty one.
     bound: u64,
     bound_empty: u64,
@@ -286,10 +325,16 @@ pub(crate) struct Structures {
     sides: Vec<RawBuffer>,
     works: Vec<RawBuffer>,
     held: Rc<Cell<u64>>,
+    /// [`held_most`], and what of `held` is evicted already and only waits for the GPU.
+    most: u64,
+    going: u64,
     calls: u64,
     counts: Counts,
     said: std::time::Instant,
     census: Option<census::Census>,
+    lives: Option<lives::Lives>,
+    marks: marks::Marks,
+    again: Option<again::Again>,
     /// The submission being put together traces rays.
     rays: bool,
     refit: bool,
@@ -310,7 +355,7 @@ struct Decode {
     at: usize,
     out: usize,
     /// `Args` of `structures_kernels.rs`.
-    args: [u32; 5],
+    args: [u32; 6],
 }
 
 struct Build {
@@ -436,6 +481,8 @@ struct Prepared {
     /// The buffer its decodes report to, and where it goes once they have run.
     told: Option<(RawBuffer, Arc<refit::Spare>)>,
     report: refit::Report,
+    /// Levels it builds that are asked for their compacted size, and where to ([`lives`]).
+    sized: Option<(Vec<(Rc<Object>, bool)>, RawBuffer)>,
 }
 
 impl Drop for Prepared {
@@ -470,8 +517,10 @@ fn raw_buffer(
     len: usize,
     options: MTLResourceOptions,
 ) -> Result<RawBuffer, Refusal> {
-    dev.newBufferWithLength_options(len.next_multiple_of(64 << 10), options)
-        .ok_or(Refusal::Device)
+    let buf = dev.newBufferWithLength_options(len.next_multiple_of(64 << 10), options);
+    let buf = buf.ok_or(Refusal::Device)?;
+    crate::metal::note_address(&buf, "a buffer of the structures");
+    Ok(buf)
 }
 
 /// A shared buffer the GPU is not reading. Metal is asked once where it is and how long: that takes
@@ -569,6 +618,11 @@ fn top_descriptor(
     d.setInstanceTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
     d.setUsage(usage);
     d.into_super()
+}
+
+/// The title address of the bottom level an instance names.
+fn named(d: &[u32; 16]) -> u64 {
+    u64::from(d[14]) | u64::from(d[15]) << 32
 }
 
 fn write_header(side: &RawBuffer, top: &Object, instances: usize) {
@@ -706,9 +760,11 @@ impl Structures {
             base: Arc::default(),
             tree: RefCell::default(),
             seats: RefCell::default(),
+            recipe: None,
         });
         let (census, refit) = (census::Census::new(), refit::on());
-        let reports = (refit || census.is_some()).then(Default::default);
+        let again = again::Again::new(metal.recommended_working_set());
+        let reports = (refit || census.is_some() || again.is_some()).then(Default::default);
         Ok(Structures {
             map: FastMap::default(),
             stand_in,
@@ -725,10 +781,18 @@ impl Structures {
             sides: Vec::new(),
             works: Vec::new(),
             held,
+            most: match &again {
+                Some(again) => again.most(),
+                None => held_most(metal.recommended_working_set()),
+            },
+            going: 0,
             calls: 0,
             counts: Counts::default(),
             said: std::time::Instant::now(),
             census,
+            lives: lives::Lives::new(),
+            marks: marks::Marks::default(),
+            again,
             rays: false,
             refit,
             bunch: refit::bunch(),
@@ -770,6 +834,12 @@ impl Structures {
 
     /// `at` names `built` from here on (nothing for `None`).
     fn put(&mut self, at: u64, built: Option<Rc<Built>>) {
+        if let Some(again) = &mut self.again {
+            again.forget(at);
+        }
+        let level = built.as_ref().is_some_and(|b| b.top.is_none());
+        let mark = self.marks.put(at, level.then_some(self.calls));
+        self.leaving.extend(mark);
         let old = match built {
             Some(b) => self.map.insert(at, b),
             None => self.map.remove(&at),
@@ -780,7 +850,7 @@ impl Structures {
     /// The whole structure at `dest`, if it is that address's alone: what a refit starts from.
     fn standing(&self, dest: u64) -> Option<&Rc<Built>> {
         let built = self.map.get(&dest);
-        built.filter(|b| Rc::strong_count(b) == 1 && b.whole())
+        built.filter(|b| Built::alone(b) && b.whole())
     }
 
     /// Whether nothing is built for `job` while [`refit::holds`]. The top level at its address goes,
@@ -815,9 +885,7 @@ impl Structures {
             .map
             .get(&dest)
             .filter(|b| {
-                Rc::strong_count(b) == 1
-                    && b.top.is_some() == top
-                    && !Rc::ptr_eq(&b.object, &self.stand_in)
+                Built::alone(b) && b.top.is_some() == top && !Rc::ptr_eq(&b.object, &self.stand_in)
             })
             .map(|b| b.object.clone())
             .filter(|o| (need..=2 * need).contains(&o.bytes));
@@ -906,7 +974,7 @@ impl Structures {
         }
         let mut find = |at: u64, len: u64| -> Result<(RawBuffer, usize), Refusal> {
             let (b, ptr) = resolve(at, len).ok_or(Refusal::NotMapped)?;
-            let from = ptr as usize - b.base as usize;
+            let from = b.offset(ptr);
             if from + len as usize > b.buf.length() {
                 return Err(Refusal::NotMapped);
             }
@@ -914,6 +982,7 @@ impl Structures {
             Ok((b.buf.clone(), from))
         };
         let [index_bytes, position_bytes] = decoded(g);
+        let tiny = refit::tiny();
         let mut decode = |kernel,
                           (source, from): (RawBuffer, usize),
                           len: u64,
@@ -935,7 +1004,7 @@ impl Structures {
                 source,
                 at,
                 out: to,
-                args: [count, arg, bias as u32, limit, most],
+                args: [count, arg, bias as u32, limit, most, tiny],
             });
             *out += bytes;
             Ok(to)
@@ -1020,17 +1089,16 @@ impl Structures {
         stood: Option<Seats>,
     ) -> Result<(RawBuffer, Vec<Rc<Object>>, Option<(Seats, bool)>), Refusal> {
         let stand_in = self.stand_in.id();
-        let names = |d: &[u32; 16]| u64::from(d[14]) | u64::from(d[15]) << 32;
         // The bottom levels with where in `places` their geometries start; each instance's, and
         // whether a ray can meet it.
         let mut bottoms: Vec<(u64, Rc<Object>, u32)> = Vec::new();
         let mut places: Vec<Place> = Vec::new();
-        let mut named: FastMap<u64, Option<usize>> = FastMap::default();
+        let mut seen: FastMap<u64, Option<usize>> = FastMap::default();
         let of: Vec<(Option<usize>, bool)> = instances
             .iter()
             .map(|d| {
-                let at = names(d);
-                let bottom = *named.entry(at).or_insert_with(|| {
+                let at = named(d);
+                let bottom = *seen.entry(at).or_insert_with(|| {
                     let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
                     built.used.set(self.calls);
                     let start = size_of_val(&places[..]) as u32;
@@ -1038,10 +1106,30 @@ impl Structures {
                     places.extend_from_slice(&built.places);
                     Some(bottoms.len() - 1)
                 });
-                self.counts.unbuilt += u64::from(at != 0 && bottom.is_none());
+                if at != 0 && bottom.is_none() {
+                    self.counts.unbuilt += 1;
+                    let missed = self.again.as_ref().is_some_and(|a| a.missed(at));
+                    self.counts.missed += u64::from(missed);
+                    frame_time::count(Metric::RtAgainMissed, u64::from(missed));
+                }
                 let transform = transform(d);
                 let good = in_bounds(&transform) && invertible(&transform);
                 self.counts.bad_transforms += u64::from(!good);
+                if at != 0 && bottom.is_none() && good && d[12] >> 24 != 0 {
+                    // Rays would meet it.
+                    let (gone, misread) = self.marks.gone(at);
+                    self.counts.out_gone += u64::from(gone);
+                    self.counts.misread += u64::from(misread);
+                    frame_time::count(Metric::RtMisread, u64::from(misread));
+                    let why = if gone {
+                        Metric::RtOutGone
+                    } else if self.map.contains_key(&at) {
+                        Metric::RtOutLost
+                    } else {
+                        Metric::RtOutNone
+                    };
+                    frame_time::count(why, 1);
+                }
                 let meant = bottom.is_some() && d[12] >> 24 != 0;
                 if let (false, Some(census)) = (good, &mut self.census) {
                     census.left_out(&transform, meant);
@@ -1054,7 +1142,7 @@ impl Structures {
         self.counts.past_index += u64::from(self.tops > 0 && instances.len() > 1 << 16);
         let seated = may.then(|| {
             let seat = |(d, &(_, met)): (&[u32; 16], &(_, bool))| Seated {
-                bottom: names(d),
+                bottom: named(d),
                 at: [3, 7, 11].map(|k| f32::from_bits(d[k])),
                 seat: if met { 0 } else { seats::NONE },
             };
@@ -1177,6 +1265,7 @@ impl Structures {
                     base: base.filter(|_| refit).unwrap_or_else(|| lost.clone()),
                     lost,
                     tree: RefCell::default(),
+                    recipe: None,
                 }));
             }
             Level::Bottom(geometries) => geometries,
@@ -1195,7 +1284,8 @@ impl Structures {
         let mut base = standing.map(|b| b.base.clone());
         let stood = standing.and_then(|b| b.tree.take());
         let bunched = (self.bunch && refit::may_bunch()).then_some(self.frame);
-        let reports = self.reports.as_mut();
+        let trees = self.refit || self.census.is_some();
+        let reports = self.reports.as_mut().filter(|_| trees);
         let mut tree = reports.map(|(_, c)| refit::next(job, geometries, bunched, stood, c));
         let refit = self.refit && tree.as_ref().is_some_and(|(_, refit)| *refit);
         let passes = prepared.decodes.len();
@@ -1251,6 +1341,7 @@ impl Structures {
         if let Some((tree, refit)) = &mut tree {
             tree.wait_for(&prepared.report, passes..prepared.decodes.len(), *refit);
         }
+        let recipe = self.recipe(job, geometries, prepared, resolve);
         let places = geometries.iter().map(|g| {
             let place = place(g);
             self.counts.placeless += u64::from(place.is_none() && g.triangles() > 0);
@@ -1265,6 +1356,7 @@ impl Structures {
             lost,
             tree: RefCell::new(tree.map(|(tree, _)| tree)),
             seats: RefCell::default(),
+            recipe,
         }))
     }
 
@@ -1276,8 +1368,16 @@ impl Structures {
     ) -> Prepared {
         self.calls += 1;
         let mut prepared = Prepared::default();
-        let bytes: usize = ops
+        let holds = refit::holds();
+        let again = if holds {
+            Vec::new()
+        } else {
+            self.named_again(dev, ops, resolve)
+        };
+        let bytes: usize = again
             .iter()
+            .map(|(op, _)| op)
+            .chain(ops)
             .filter_map(|op| match op {
                 StructureOp::Build(Job {
                     level: Level::Bottom(g),
@@ -1292,8 +1392,9 @@ impl Structures {
             prepared.decoded = self.work(dev, bytes).ok();
         }
         let (mut stage, mut out) = (Stage::default(), 0);
-        let holds = refit::holds();
-        for op in ops {
+        let uploads = again.iter().map(|(op, upload)| (op, Some(upload)));
+        for (op, upload) in uploads.chain(ops.iter().map(|op| (op, None))) {
+            let _again = upload.map(|_| Timer::new(Metric::RtAgainCpu));
             match op {
                 StructureOp::Build(job) if holds && self.leaves_out(job) => {
                     frame_time::count(Metric::RtHeld, 1);
@@ -1308,13 +1409,18 @@ impl Structures {
                         &mut self.counts.copies_of_none
                     } += 1;
                     self.put(*dest, built);
+                    self.marks.copied(*source);
                 }
                 StructureOp::Build(job) => {
                     let decodes = prepared.decodes.len();
+                    let mut find = |at, len| match upload {
+                        Some(upload) => upload.find(at, len),
+                        None => resolve(at, len),
+                    };
                     let built = if bytes > 0 && prepared.decoded.is_none() {
                         Err(Refusal::Device)
                     } else {
-                        self.job(dev, job, &mut prepared, &mut stage, &mut out, resolve)
+                        self.job(dev, job, &mut prepared, &mut stage, &mut out, &mut find)
                     };
                     let built = built.map_err(|why| {
                         prepared.decodes.truncate(decodes);
@@ -1341,32 +1447,59 @@ impl Structures {
         if !prepared.stages.is_empty() {
             prepared.scratch = self.work(dev, stage.most.max(1)).ok();
         }
-        self.evict();
+        if let Some(lives) = &mut self.lives {
+            let made = lives.note(ops, &self.map, self.frame, resolve);
+            if !made.is_empty()
+                && let Ok(sizes) = self.side(dev, 4 * made.len())
+            {
+                self.leaving.push(Left::Side(sizes.clone()));
+                prepared.sized = Some((made, sizes));
+            }
+        }
+        self.look(resolve);
+        match self.again {
+            Some(_) => self.let_go(resolve),
+            None => self.evict(),
+        }
         prepared
     }
 
-    /// Lets go of the structures longest unused while more than [`HELD_MOST`] is held.
-    fn evict(&mut self) {
-        if self.held.get() <= HELD_MOST {
-            return;
-        }
-        let mut old: Vec<(u64, u64, u64)> = self
+    /// The structures not used in the last `keep` calls, the longest unused first.
+    fn oldest(&self, keep: u64) -> Vec<again::Oldest> {
+        let old = self
             .map
             .iter()
-            .filter(|(_, b)| b.used.get() != self.calls)
-            .map(|(&at, b)| (b.used.get(), at, b.object.bytes))
-            .collect();
+            .filter(|(_, b)| b.used.get() + keep <= self.calls)
+            .map(|(&at, b)| (b.used.get(), Rc::as_ptr(&b.object), b.object.bytes, at));
+        let mut old: Vec<_> = old.collect();
         old.sort_unstable();
-        // What goes now is freed only once the GPU has finished: count it out here.
-        let mut over = self.held.get().saturating_sub(HELD_MOST / 8 * 7);
-        for (_, at, bytes) in old {
-            if over == 0 {
-                break;
-            }
-            over = over.saturating_sub(bytes);
-            self.counts.evicted += 1;
-            self.put(at, None);
+        old
+    }
+
+    /// Lets go of the structures longest unused while more than [`held_most`] is held.
+    fn evict(&mut self) {
+        let held = self.held();
+        if held <= self.most {
+            return;
         }
+        let old = self.oldest(1);
+        let (mut over, mut gone) = (held - self.most / 8 * 7, 0);
+        let mut last = std::ptr::null();
+        for (_, object, bytes, at) in old {
+            // The addresses a structure was copied to share it and stand beside each other here.
+            if object != last {
+                if over == 0 {
+                    break;
+                }
+                over = over.saturating_sub(bytes);
+                gone += bytes;
+                last = object;
+            }
+            self.counts.evicted += 1;
+            self.lose(at);
+        }
+        self.going += gone;
+        self.leaving.push(Left::Evicted(gone));
     }
 
     /// Ahead of a submission's command buffers: what the submissions before it let go of is kept
@@ -1398,6 +1531,14 @@ impl Structures {
                     }
                     Left::Title(b) => {
                         drop(b);
+                        None
+                    }
+                    Left::Evicted(bytes) => {
+                        self.going -= bytes;
+                        None
+                    }
+                    Left::Mark(at, call) => {
+                        self.marks.settled.push((at, call));
                         None
                     }
                 };
@@ -1451,6 +1592,10 @@ impl Structures {
             structures = self.map.len(),
             held_mb = self.held.get() >> 20,
             spare_mb = spare >> 20,
+            copied_mb = self
+                .again
+                .as_ref()
+                .map_or(0, |again| again.copied.get() >> 20),
             refused = refused.join(" "),
             "metal rt: {:?}",
             self.counts
@@ -1460,6 +1605,9 @@ impl Structures {
         }
         if let Some(census) = &mut self.census {
             census.say();
+        }
+        if let Some(lives) = &mut self.lives {
+            lives.say(&self.map, self.frame);
         }
     }
 }
@@ -1568,9 +1716,7 @@ impl Metal {
         // Only the fences keep a top level's build behind those of the bottom levels it names.
         let order = order.ok_or("structure builds need a queue whose encoders are fenced")?;
         let _encode = Timer::new(Metric::RtEncode);
-        if let Some(out) = &p.decoded
-            && !p.decodes.is_empty()
-        {
+        if !p.decodes.is_empty() {
             let timed = self
                 .samples
                 .borrow_mut()
@@ -1597,10 +1743,11 @@ impl Metal {
                     count
                 };
                 // SAFETY: the offsets are inside the buffers (`Structures::geometry`), and the
-                // kernels bound their reads by the arguments and write 12 bytes a thread.
+                // kernels bound their reads by the arguments and write 12 bytes a thread. `Sum`
+                // reads a word a thread, all of them mapped (`Structures::recipe`).
                 unsafe {
                     e.setBuffer_offset_atIndex(Some(&d.source), d.at, 0);
-                    e.setBuffer_offset_atIndex(Some(out), d.out, 1);
+                    e.setBuffer_offset_atIndex(p.decoded.as_deref(), d.out, 1);
                     e.setBytes_length_atIndex(
                         NonNull::from(&d.args).cast(),
                         size_of_val(&d.args),
@@ -1627,8 +1774,7 @@ impl Metal {
                 .as_ref()
                 .ok_or("no scratch buffer for structure builds")?;
             let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-                let refits = builds.iter().any(|b| b.refit);
-                s.structures(if refits { "refits" } else { "builds" }, builds.len())
+                s.structures(builds.len(), builds.iter().filter(|b| b.refit).count())
             });
             let e = Encoding(
                 match &timed {
@@ -1662,11 +1808,31 @@ impl Metal {
             order.barrier();
             e.end();
         }
+        if let Some((levels, sizes)) = &p.sized {
+            let e = Encoding(
+                cb.accelerationStructureCommandEncoder()
+                    .ok_or("no structure encoder")?,
+            );
+            order.wait_structures(&e);
+            for (i, (level, _)) in levels.iter().enumerate() {
+                let (level, to) = (level.accel.clone(), sizes.clone());
+                rec::structures(&e, move |e| {
+                    e.writeCompactedAccelerationStructureSize_toBuffer_offset(&level, &to, 4 * i);
+                });
+            }
+            order.update_structures(&e);
+            order.barrier();
+            e.end();
+        }
         let lost = p.lost.clone();
         rec::on_refusal(cb, move || lost.store(true, Relaxed));
         let lost = p.lost.clone();
         let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
         let built = p.built.clone();
+        let sized = p.sized.as_ref().map(|(levels, sizes)| {
+            let levels: Vec<_> = levels.iter().map(|(o, updated)| (o.bytes, *updated)).collect();
+            (levels, sizes.clone())
+        });
         let landed =
             block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // SAFETY: Metal passes the command buffer that ended.
@@ -1680,6 +1846,9 @@ impl Metal {
                     return;
                 }
                 built.iter().for_each(|b| b.store(true, Relaxed));
+                if let Some((levels, sizes)) = &sized {
+                    lives::sized(levels, sizes);
+                }
                 if let Some((told, spare)) = &told {
                     spare.land(told, passes, &report);
                 }

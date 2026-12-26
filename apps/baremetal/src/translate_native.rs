@@ -140,10 +140,10 @@ pub fn mesh_pairs(pairs: &std::path::Path, paths: Vec<PathBuf>) -> Result<()> {
                 if let Some(out) = &out {
                     for (n, pass) in m.passes.iter().enumerate() {
                         let pass_name = if n == 0 { String::new() } else { n.to_string() };
-                        std::fs::write(out.join(format!("{mesh}_{pixel}.mesh{pass_name}.dxil")), &pass.dxil)?;
+                        std::fs::write(out.join(format!("{mesh}_{pixel}.mesh{pass_name}.dxil")), &pass.dxil[..])?;
                     }
                     if let Some(p) = &m.pixel {
-                        std::fs::write(out.join(format!("{mesh}_{pixel}.pixel.dxil")), &p.dxil)?;
+                        std::fs::write(out.join(format!("{mesh}_{pixel}.pixel.dxil")), &p.dxil[..])?;
                     }
                 }
                 match (fits, m.fit) {

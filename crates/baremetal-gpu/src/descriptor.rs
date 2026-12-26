@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 use baremetal_backend::guest_descriptor::VIEW_TAG;
+use std::hash::BuildHasher;
 
 // Also built for tests, which run where `host` cannot.
 pub(crate) mod paged;
@@ -265,11 +266,45 @@ pub(crate) enum View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: baremetal_core::fast_hash::HashMap<View, u32>,
+    /// The entry of each view in use, by the view's hash ([`find`]). The views themselves are in `list` alone: as
+    /// keys here they took 274 MB beside the list's 183, and 549 from 1.8 million views on.
+    index: Index,
     /// Entries naming each resource.
     by_resource: baremetal_core::fast_hash::HashMap<usize, Vec<u32>>,
     free: Vec<u32>,
     reclaim: reclaim::Marks,
+}
+
+type Index = baremetal_core::fast_hash::HashMap<u64, u32>;
+
+/// The entry `is` knows among those of this hash, and the key it has in `index`. Entries of one hash have keys one
+/// after the other; if `is` knows none of them, the key is the free one behind them.
+#[inline]
+fn find(index: &Index, hash: u64, is: impl Fn(u32) -> bool) -> (u64, Option<u32>) {
+    let mut key = hash;
+    loop {
+        match index.get(&key) {
+            Some(&i) if !is(i) => key = key.wrapping_add(1),
+            found => return (key, found.copied()),
+        }
+    }
+}
+
+/// Takes entry `i` out of `index`; false if it is not in it. `hash` is the hash of an entry's view.
+fn take_out(index: &mut Index, i: u32, hash: impl Fn(u32) -> u64) -> bool {
+    let (mut key, Some(_)) = find(index, hash(i), |n| n == i) else {
+        return false;
+    };
+    index.remove(&key);
+    // The entries behind it are put in anew: one that had to make way for it would not be found past the gap.
+    loop {
+        key = key.wrapping_add(1);
+        let Some(n) = index.remove(&key) else {
+            return true;
+        };
+        let (free, _) = find(index, hash(n), |_| false);
+        index.insert(free, n);
+    }
 }
 
 static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock::new(|| {
@@ -700,24 +735,27 @@ impl Views {
     /// The entry of `view`, made if it is new: its index, its generation and whether it was
     /// made. `swept` marks the entry written, for `reclaim`.
     fn intern(&mut self, view: View, swept: bool) -> (u32, u32, bool) {
-        let (i, new) = match self.index.get(&view) {
-            Some(&i) => (i, false),
+        let hash = self.index.hasher().hash_one(&view);
+        let (key, found) = find(&self.index, hash, |i| self.list[i as usize].0 == view);
+        let (i, new) = match found {
+            Some(i) => (i, false),
             None => {
+                let resources = view.resources();
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.reclaim.reused(i);
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view, 1));
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                for r in resources.into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                self.index.insert(view, i);
+                self.index.insert(key, i);
                 (i, true)
             }
         };
@@ -725,6 +763,18 @@ impl Views {
             self.reclaim.touch(i);
         }
         (i, self.list[i as usize].1, new)
+    }
+
+    /// Frees entry `i` under a new generation; false if it is free already. It keeps its last view.
+    fn release(&mut self, i: u32) -> bool {
+        let hasher = self.index.hasher().clone();
+        if !take_out(&mut self.index, i, |n| hasher.hash_one(&self.list[n as usize].0)) {
+            return false;
+        }
+        let generation = &mut self.list[i as usize].1;
+        *generation = generation.wrapping_add(1).max(1);
+        self.free.push(i);
+        true
     }
 
     /// The view `record` (tag, index, generation) names, if it is current.
@@ -983,18 +1033,11 @@ pub(crate) fn forget(resource: usize) {
     };
     let mut freed = 0u64;
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+        // An entry freed through its view's other resource is free, or holds another view by now. The other
+        // resource (a counter) keeps the number of an entry freed here, which its own `forget` skips.
+        if views.list[i as usize].0.resources().contains(&resource) && views.release(i) {
+            freed += 1;
         }
-        views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        freed += 1;
     }
     note_freed_views(freed);
 }
@@ -1583,6 +1626,27 @@ pub(crate) mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// Entries of three hashes, the last ones there are, put in and taken out at random.
+    #[test]
+    fn the_index_finds_each_entry_among_those_of_its_hash() {
+        let hash = |n: u32| u64::MAX - u64::from(n % 3);
+        let (mut index, mut inside) = (Index::default(), std::collections::BTreeSet::new());
+        let mut random = 1u32;
+        for _ in 0..4000 {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = random >> 16 & 15;
+            if random >> 31 == 0 {
+                assert_eq!(take_out(&mut index, n, hash), inside.remove(&n));
+            } else if let (key, None) = find(&index, hash(n), |i| i == n) {
+                index.insert(key, n);
+                inside.insert(n);
+            }
+            let found = (0..16).filter(|&n| find(&index, hash(n), |i| i == n).1 == Some(n));
+            assert!(found.eq(inside.iter().copied()));
+            assert_eq!(index.len(), inside.len());
+        }
     }
 
     #[test]

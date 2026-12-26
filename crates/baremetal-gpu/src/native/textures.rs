@@ -30,6 +30,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use baremetal_backend::resources::*;
 use baremetal_formats::texture::{Dimension, Layout};
+#[cfg(target_os = "macos")]
+use baremetal_metal::gfx::{Why, because};
 
 /// `D3D12_RESOURCE_FLAGS`.
 const RENDER_TARGET: u32 = 1;
@@ -41,6 +43,10 @@ mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
 pub(super) mod covered;
+pub(super) mod loaded;
+mod placed_sizes;
+#[cfg(target_os = "macos")]
+pub(super) mod resident;
 pub(super) mod shown;
 mod staging;
 mod subresource;
@@ -57,11 +63,19 @@ pub(crate) mod life;
 #[cfg(target_os = "macos")]
 mod memory_trace;
 #[cfg(target_os = "macos")]
+mod copy_census;
+#[cfg(target_os = "macos")]
+pub(crate) use copy_census::notes_barriers;
+#[cfg(target_os = "macos")]
+mod target_share;
+#[cfg(target_os = "macos")]
 pub(super) mod names;
 #[cfg(target_os = "macos")]
 pub(super) mod under_way;
 #[cfg(target_os = "macos")]
 pub(super) mod at_use;
+#[cfg(target_os = "macos")]
+mod empty_trace;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 512;
@@ -125,7 +139,13 @@ pub(super) mod switch {
     /// `BAREMETAL_SHOWN_LEVELS=1`: the host texture of a placed texture has the levels its views show
     /// (`shown.rs`).
     pub const SHOWN_LEVELS: u32 = 16384;
-    const NAMES: [(&str, u32); 14] = [
+    /// `BAREMETAL_LOADED_ENTRIES=1`: an entry keeps what it shows until the placed texture it names next
+    /// has its contents (`loaded.rs`).
+    pub const LOADED_ENTRIES: u32 = 32768;
+    /// `BAREMETAL_UNSEEN_WAITS=1`: a placed view no entry shows leaves its address to the texture there
+    /// until one does (`shown.rs`).
+    pub const UNSEEN_WAITS: u32 = 65536;
+    const NAMES: [(&str, u32); 16] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
@@ -140,6 +160,8 @@ pub(super) mod switch {
         ("BAREMETAL_COVERED_LEVELS", COVERED_LEVELS),
         ("BAREMETAL_COVERED_NAMED", COVERED_NAMED),
         ("BAREMETAL_SHOWN_LEVELS", SHOWN_LEVELS),
+        ("BAREMETAL_LOADED_ENTRIES", LOADED_ENTRIES),
+        ("BAREMETAL_UNSEEN_WAITS", UNSEEN_WAITS),
     ];
 
     #[cfg(test)]
@@ -1386,7 +1408,7 @@ pub(crate) fn load_before_write() -> bool {
 /// `BAREMETAL_WRITTEN_BEFORE_SYNC` ([`switch::WRITTEN_BEFORE_SYNC`]).
 #[cfg(target_os = "macos")]
 pub(crate) fn written_before_sync() -> bool {
-    switch::on(switch::WRITTEN_BEFORE_SYNC)
+    super::ab::Switch::WrittenBeforeSync.enabled(switch::on(switch::WRITTEN_BEFORE_SYNC))
 }
 
 /// `BAREMETAL_UAV_DECLARED_ONLY` ([`switch::UAV_DECLARED_ONLY`]).
@@ -1492,10 +1514,9 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: FastMap<usize, u64>,
-    /// Small linear textures whose memory was written again: their bytes, uploads and the frame of the last one; and the
-    /// last frame that looked at all of them (`at_use.rs`).
+    /// Small linear textures whose memory was written again, and the last frame that looked at all of them (`at_use.rs`).
     #[cfg(target_os = "macos")]
-    rewritten: FastMap<usize, (usize, u64, u64)>,
+    rewritten: FastMap<usize, at_use::Listed>,
     #[cfg(target_os = "macos")]
     looked: u64,
 }
@@ -1515,6 +1536,13 @@ impl Watch {
         self.epoch.remove(&key);
         #[cfg(target_os = "macos")]
         self.rewritten.remove(&key);
+    }
+
+    /// Texture `key`'s memory was read whole and holds `hash`. What it held the last time.
+    fn saw(&mut self, key: usize, hash: crate::native::content_hash::Hash) -> Option<crate::native::content_hash::Hash> {
+        #[cfg(target_os = "macos")]
+        at_use::saw(self, key, hash);
+        self.seen.insert(key, hash)
     }
 }
 
@@ -1630,7 +1658,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
             } else {
                 w.partial.remove(&key);
             }
-            w.seen.insert(key, h);
+            w.saw(key, h);
             if before != Some(h) && !(target && before.is_none()) {
                 w.dirty.insert(key);
                 kind[2] += 1;
@@ -2822,6 +2850,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.budget.lru.insert(key, self.budget.serial);
         }
         if switch::on(switch::REMIRROR) {
+            #[cfg(target_os = "macos")]
+            let _why = because(Why::Made);
             self.host.remirror_shown(key);
         }
         // A texture the GPU writes, made at memory a placed view already shows.
@@ -2925,6 +2955,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
+        #[cfg(target_os = "macos")]
+        if copy_census::on() { copy_census::named([key]); }
         if let Some((_, due)) = self.alias_copies.get_mut(&key) {
             *due = self.sync_serial.saturating_add(ALIAS_DUE);
         }
@@ -3271,6 +3303,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// that showed it, and their entries are written again.
     fn show_texture(&mut self, owner: usize) {
         let Some(t) = self.textures.get(&owner) else { return };
+        #[cfg(target_os = "macos")]
+        let _why = (t.last.is_none() && !t.kept_from_memory()).then(|| because(Why::Made));
         let (tex, dropped) = (t.texture.clone(), t.dropped);
         let levels = t.info.layout.mips.len().max(1) - dropped;
         for k in self.keys_showing(owner) {
@@ -3562,6 +3596,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Only a title placement reaches here, never a table scan or descriptor copy. A
         // placement at the same address can now reclaim memory covered since the last one.
         self.host.placed_again(key);
+        self.drop_unseen(address, key);
         #[cfg(target_os = "macos")]
         self.note_placed(key);
         // Placed again while another placement covers it and its copy is still resident: the
@@ -3575,7 +3610,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.covered_clear || self.placed.get(&address).is_none_or(|&(k, _)| k != key) {
             self.give_up_overlapped(address, key, size as u64);
         }
-        self.placed_reach = self.placed_reach.max(size as u64);
+        self.note_placed_size(address, size as u64);
         self.placed_again(key);
         if let Some((old, _)) = self.placed.insert(address, (key, pool))
             && old != key
@@ -3657,7 +3692,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if placement {
             let covers = self.view_covers(key, &info, first);
             self.texture_placed(address, key, pool, covers);
-            self.placed_reach = self.placed_reach.max(info.size as u64);
+            self.note_placed_size(address, info.size as u64);
+        } else if self.unseen.get(&address).is_some_and(|u| u.0 == key) {
+            self.seen(address, key);
         } else if self.placed.get(&address).is_some_and(|&(k, _)| k != key) {
             return;
         } else if self.host.is_covered(key) {
@@ -3672,7 +3709,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // A record first encountered after its memory was mapped is tracked for pool
             // release too, but its discovery is not evidence of a new placement.
             self.placed.entry(address).or_insert((key, pool));
-            self.placed_reach = self.placed_reach.max(info.size as u64);
+            self.note_placed_size(address, info.size as u64);
             if !placement {
                 self.view_copied(key, first);
             }
@@ -3705,22 +3742,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// copies that hold what title memory does not (render targets, depth, GPU-written, ever
     /// viewed for unordered access).
     fn give_up_overlapped(&mut self, address: u64, key: usize, size: u64) {
-        let end = address.saturating_add(size);
-        let over: Vec<usize> = self
-            .placed
-            .range(address.saturating_sub(self.placed_reach)..end)
-            .filter(|&(&a, &(k, _))| a != address && k != key)
-            .map(|(_, &(k, _))| k)
-            .filter(|k| {
-                self.textures.get(k).is_some_and(|t| {
-                    let o = t.info.memory as u64;
-                    o < end
-                        && o + covered::covers(&t.info, self.shown_levels.get(k).map_or(0, |s| s.sure)) as u64 > address
-                        && self.holds_only_memory(*k, t)
-                })
-            })
-            .collect();
-        for old in over {
+        for old in self.placed_over(address, key, address.saturating_add(size)) {
             if !self.covered_clear || self.covered_history.placed_over(key, old) {
                 self.covered.insert(old, key);
             } else {
@@ -3935,6 +3957,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let gone = self.host.released_pools();
         if gone.is_empty() {
             return;
+        }
+        let unseen: Vec<u64> = self.unseen.iter().filter(|(_, u)| gone.contains(&u.1)).map(|(&a, _)| a).collect();
+        for a in unseen {
+            self.drop_unseen(a, 0);
         }
         let dead: Vec<u64> = self
             .placed
@@ -4366,7 +4392,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             };
             if self.remake(key, first, dropped) {
-                self.show_texture(key);
+                if loaded::on() {
+                    self.grown.insert(key); // shown by `show_grown`, once it is loaded
+                } else {
+                    self.show_texture(key);
+                }
             }
         }
     }
@@ -4880,7 +4910,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         w.pools.entry(key).or_insert_with(|| pools.clone());
                         *w.epoch.entry(key).or_default() += 1;
                         w.partial.remove(&key);
-                        if w.seen.insert(key, hash) == Some(hash) {
+                        if w.saw(key, hash) == Some(hash) {
                             w.dirty.remove(&key);
                         }
                     }
@@ -5091,7 +5121,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         w.partial.remove(&key);
                     }
                     // What the scanner reported while this was read is this same content.
-                    if w.seen.insert(key, hash) == Some(hash) {
+                    if w.saw(key, hash) == Some(hash) {
                         w.dirty.remove(&key);
                     }
                 }
@@ -5170,7 +5200,7 @@ fn flush_read_watch(pools: &Arc<PoolTable>, read: Vec<ReadWatchEntry>) {
                 } else {
                     w.partial.remove(&key);
                 }
-                if w.seen.insert(key, hash) == Some(hash) {
+                if w.saw(key, hash) == Some(hash) {
                     w.dirty.remove(&key);
                 }
             }
@@ -5698,7 +5728,8 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
 /// [`prepare`] on the kept helpers (`pooled`, `BAREMETAL_TEXTURE_HELPERS`) or on threads made for
 /// this batch.
 fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
-    const MAX_HELPER_TILED_CAP: usize = 64 << 20;
+    // Six threads keep one each for the whole run. A larger texture maps a new one: a tenth of what reading it costs.
+    const MAX_HELPER_TILED_CAP: usize = 8 << 20;
     thread_local! {
         static TILED_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -6393,6 +6424,122 @@ static OVERLAP_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 /// For the trace: title textures that took an identical live copy's texture instead of their own.
 static SHARED_TRACE: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
 
+/// What the memory trace counts of one title texture.
+struct CopyRow {
+    /// Its copy; two keys may share one.
+    copy: usize,
+    host: u64,
+    title: usize,
+    /// Where it lies: its offset in the pool, so that pages the title maps at two addresses count once.
+    at: usize,
+    /// 0 a target or depth, 1 written by the GPU, 2 viewed for unordered access, 3 only read.
+    kind: usize,
+    in_use: bool,
+    covered: bool,
+    /// Whether it is without its top level.
+    dropped: bool,
+    format: u32,
+    last: Option<crate::native::content_hash::Hash>,
+}
+
+/// The texture copies by kind, format and size, and what they hold twice ([`Title::trace_memory`]).
+fn memory_breakdown(rows: &[CopyRow], given_up: usize) -> String {
+    let mib = |b: u64| b >> 20;
+    let mut seen = HashSet::new();
+    // (count, host bytes, title bytes)
+    type Sum = (u64, u64, u64);
+    let add = |s: &mut Sum, host: u64, title: u64| {
+        s.0 += 1;
+        s.1 += host;
+        s.2 += title;
+    };
+    let (mut all, mut shared, mut covered, mut covered_used, mut in_use, mut dropped): (Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
+    let mut kinds: [Sum; 4] = Default::default();
+    let mut by_format: HashMap<String, Sum> = HashMap::new();
+    let mut by_size: [Sum; 6] = Default::default();
+    let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
+    let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
+    let mut by_hash: HashMap<crate::native::content_hash::Hash, Sum> = HashMap::new();
+    let mut ranges = Vec::new();
+    for r in rows {
+        let (host, title) = (r.host, r.title as u64);
+        if !seen.insert(r.copy) {
+            add(&mut shared, 0, title);
+            continue;
+        }
+        add(&mut all, host, title);
+        add(&mut kinds[r.kind], host, title);
+        if r.in_use {
+            add(&mut in_use, host, title);
+        }
+        if r.covered {
+            add(&mut covered, host, title);
+            if r.in_use {
+                add(&mut covered_used, host, title);
+            }
+        }
+        if r.dropped {
+            add(&mut dropped, host, title);
+        }
+        let f = format(r.format).map_or_else(|| format!("dxgi{}", r.format), |f| format!("{f:?}"));
+        add(by_format.entry(f).or_default(), host, title);
+        let bucket = match host >> 20 {
+            0 => 0,
+            1..4 => 1,
+            4..16 => 2,
+            16..64 => 3,
+            64..256 => 4,
+            _ => 5,
+        };
+        add(&mut by_size[bucket], host, title);
+        ranges.push((r.at, r.title));
+        add(by_range.entry((r.at, r.title)).or_default(), host, title);
+        let e = by_start.entry(r.at).or_default();
+        e.0 += 1;
+        e.1 += host;
+        if let Some(h) = r.last {
+            add(by_hash.entry(h).or_default(), host, title);
+        }
+    }
+    // Copies beyond the first of a group, and their host bytes (the group's average each).
+    let extra = |groups: &mut dyn Iterator<Item = Sum>| -> (u64, u64) {
+        groups.filter(|g| g.0 > 1).fold((0, 0), |(n, b), g| (n + g.0 - 1, b + g.1 - g.1 / g.0))
+    };
+    let same_range = extra(&mut by_range.values().copied());
+    let same_start = extra(&mut by_start.values().map(|&(n, b)| (n, b, 0)));
+    let same_bytes = extra(&mut by_hash.values().copied());
+    let distinct = distinct_bytes(ranges);
+    let mut formats: Vec<(String, Sum)> = by_format.into_iter().collect();
+    formats.sort_by_key(|(_, s)| std::cmp::Reverse(s.1));
+    let formats: Vec<String> = formats.iter().take(8).map(|(f, s)| format!("{f} {} {} MiB", s.0, mib(s.1))).collect();
+    let sizes: Vec<String> = ["<1", "1-4", "4-16", "16-64", "64-256", ">=256"]
+        .iter()
+        .zip(&by_size)
+        .map(|(n, s)| format!("{n} MiB: {} {} MiB", s.0, mib(s.1)))
+        .collect();
+    let f = |n: &str, s: Sum| format!("{n} {} ({} MiB host, {} MiB title)", s.0, mib(s.1), mib(s.2));
+    format!(
+        "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
+        f("copies", all),
+        f("keys sharing another's copy", shared),
+        f("targets and depth", kinds[0]),
+        f("GPU-written", kinds[1]),
+        f("viewed for unordered access", kinds[2]),
+        f("memory only", kinds[3]),
+        f("in use", in_use),
+        f("covered", covered),
+        covered_used.0,
+        f("without their top level", dropped),
+        same_range.0, mib(same_range.1),
+        same_start.0, mib(same_start.1),
+        mib(distinct), mib(all.2),
+        same_bytes.0, mib(same_bytes.1),
+        given_up,
+        formats.join(", "),
+        sizes.join(", "),
+    )
+}
+
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Sets the texture budget in bytes (0: none).
     pub fn set_texture_budget(&mut self, bytes: u64) {
@@ -6426,123 +6573,47 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.memory_logged.is_some_and(|t| t.elapsed() < period) {
             return;
         }
-        self.memory_logged = Some(std::time::Instant::now());
-        tracing::info!("memory by kind: textures: {}", self.memory_breakdown());
-        tracing::info!("memory by kind: buffers: {}", self.host.buffer_breakdown());
-        #[cfg(target_os = "macos")]
-        memory_trace::report(self);
-        #[cfg(target_os = "macos")]
-        baremetal_metal::memory_trace::report();
-    }
-
-    fn memory_breakdown(&self) -> String {
-        let mib = |b: u64| b >> 20;
-        let pools = self.host.memory();
-        let mut seen: HashSet<*const B::Texture> = HashSet::new();
-        // (count, host bytes, title bytes)
-        type Sum = (u64, u64, u64);
-        let add = |s: &mut Sum, host: u64, title: u64| {
-            s.0 += 1;
-            s.1 += host;
-            s.2 += title;
+        let start = std::time::Instant::now();
+        self.memory_logged = Some(start);
+        // The caller holds the title's lock: only the facts are taken down here.
+        let (copies, given_up, buffers) = (self.copy_rows(), self.pending.len(), self.host.buffer_breakdown());
+        let say = move || {
+            tracing::info!("memory by kind: textures: {}", memory_breakdown(&copies, given_up));
+            tracing::info!("memory by kind: buffers: {buffers}");
         };
-        let (mut all, mut shared, mut targets, mut written, mut unordered, mut memory_only, mut covered, mut covered_used, mut in_use, mut dropped): (Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
-        let mut by_format: HashMap<String, Sum> = HashMap::new();
-        let mut by_size: [Sum; 6] = Default::default();
-        let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
-        let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
-        let mut by_hash: HashMap<crate::native::content_hash::Hash, Sum> = HashMap::new();
-        let mut ranges = Vec::new();
-        for (&key, t) in &self.textures {
-            let ptr = Rc::as_ptr(&t.texture);
-            let title = t.info.size as u64;
-            if !seen.insert(ptr) {
-                add(&mut shared, 0, title);
-                continue;
-            }
-            let host = self.host.backend.texture_bytes(&t.texture);
-            add(&mut all, host, title);
-            if t.info.render_target() {
-                add(&mut targets, host, title);
-            } else if t.gpu_written {
-                add(&mut written, host, title);
-            } else if self.host.ever_unordered(key) {
-                add(&mut unordered, host, title);
-            } else {
-                add(&mut memory_only, host, title);
-            }
-            if self.host.texture_in_use(key) {
-                add(&mut in_use, host, title);
-            }
-            if self.covered.contains_key(&key) {
-                add(&mut covered, host, title);
-                if self.host.texture_in_use(key) {
-                    add(&mut covered_used, host, title);
-                }
-            }
-            if self.host.dropped_count(key) > 0 {
-                add(&mut dropped, host, title);
-            }
-            let f = format(t.info.format).map_or_else(|| format!("dxgi{}", t.info.format), |f| format!("{f:?}"));
-            add(by_format.entry(f).or_default(), host, title);
-            let bucket = match host >> 20 {
-                0 => 0,
-                1..4 => 1,
-                4..16 => 2,
-                16..64 => 3,
-                64..256 => 4,
-                _ => 5,
-            };
-            add(&mut by_size[bucket], host, title);
-            let at = pools.resolve(t.info.memory as u64, 1).map_or(t.info.memory as usize, |(_, at)| at as usize);
-            ranges.push((at, t.info.size));
-            add(by_range.entry((at, t.info.size)).or_default(), host, title);
-            let e = by_start.entry(at).or_default();
-            e.0 += 1;
-            e.1 += host;
-            if let Some(h) = t.last {
-                add(by_hash.entry(h).or_default(), host, title);
-            }
+        #[cfg(not(target_os = "macos"))]
+        say();
+        #[cfg(target_os = "macos")]
+        {
+            baremetal_metal::memory_trace::later(say);
+            memory_trace::report(self);
+            baremetal_metal::memory_trace::report();
         }
-        // Copies beyond the first of a group, and their host bytes (the group's average each).
-        let extra = |groups: &mut dyn Iterator<Item = Sum>| -> (u64, u64) {
-            groups.filter(|g| g.0 > 1).fold((0, 0), |(n, b), g| (n + g.0 - 1, b + g.1 - g.1 / g.0))
-        };
-        let same_range = extra(&mut by_range.values().copied());
-        let same_start = extra(&mut by_start.values().map(|&(n, b)| (n, b, 0)));
-        let same_bytes = extra(&mut by_hash.values().copied());
-        let distinct = distinct_bytes(ranges);
-        let mut formats: Vec<(String, Sum)> = by_format.into_iter().collect();
-        formats.sort_by_key(|(_, s)| std::cmp::Reverse(s.1));
-        let formats: Vec<String> = formats.iter().take(8).map(|(f, s)| format!("{f} {} {} MiB", s.0, mib(s.1))).collect();
-        let sizes: Vec<String> = ["<1", "1-4", "4-16", "16-64", "64-256", ">=256"]
-            .iter()
-            .zip(&by_size)
-            .map(|(n, s)| format!("{n} MiB: {} {} MiB", s.0, mib(s.1)))
-            .collect();
-        let f = |n: &str, s: Sum| format!("{n} {} ({} MiB host, {} MiB title)", s.0, mib(s.1), mib(s.2));
-        format!(
-            "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
-            f("copies", all),
-            f("keys sharing another's copy", shared),
-            f("targets and depth", targets),
-            f("GPU-written", written),
-            f("viewed for unordered access", unordered),
-            f("memory only", memory_only),
-            f("in use", in_use),
-            f("covered", covered),
-            covered_used.0,
-            f("without their top level", dropped),
-            same_range.0, mib(same_range.1),
-            same_start.0, mib(same_start.1),
-            mib(distinct), mib(all.2),
-            same_bytes.0, mib(same_bytes.1),
-            self.pending.len(),
-            formats.join(", "),
-            sizes.join(", "),
-        )
+        tracing::info!("memory by kind: report: the title waited {:.1} ms for it", start.elapsed().as_secs_f64() * 1e3);
     }
 
+    /// A row for each title texture.
+    fn copy_rows(&self) -> Vec<CopyRow> {
+        let pools = self.host.memory();
+        let row = |(&key, t): (&usize, &Tracked<B>)| CopyRow {
+            copy: Rc::as_ptr(&t.texture) as usize,
+            host: self.host.backend.texture_bytes(&t.texture),
+            title: t.info.size,
+            at: pools.resolve(t.info.memory as u64, 1).map_or(t.info.memory as usize, |(_, at)| at as usize),
+            kind: match () {
+                () if t.info.render_target() => 0,
+                () if t.gpu_written => 1,
+                () if self.host.ever_unordered(key) => 2,
+                () => 3,
+            },
+            in_use: self.host.texture_in_use(key),
+            covered: self.covered.contains_key(&key),
+            dropped: self.host.dropped_count(key) > 0,
+            format: t.info.format,
+            last: t.last,
+        };
+        self.textures.iter().map(row).collect()
+    }
     /// For the trace: bytes of title memory under the copies, each byte once, and bytes of copies
     /// outside the title's pools. Copies in a pool are placed by their pool offset, so pages the
     /// title maps at two addresses count once.
@@ -6704,10 +6775,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !check && !trace {
             return;
         }
-        // guess: under BAREMETAL_COLD_HEAP_EVICT=1, evict memory-only textures still in a heap
-        // after 128 idle submissions once their last executing GPU epoch has retired. Off by
-        // default because compute dispatches or missed bindless reads can sample an unchanged
-        // heap entry after it is cleared.
+        // guess: with `cold_heap_evict` (tests only, #1070), evict memory-only textures still in a
+        // heap after 128 idle submissions once their last executing GPU epoch has retired. Compute
+        // dispatches or missed bindless reads can sample an unchanged heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
         if check && !trace {
             // Fast O(k) LRU walk: stop as soon as we have enough bytes to reach the 90% low-water mark.

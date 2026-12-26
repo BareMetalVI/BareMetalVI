@@ -90,6 +90,56 @@ pub(crate) fn same_lanes_checked<B: baremetal_backend::backend::ComputeBackend>(
         frame_time::maximum(Metric::SameLaneDiffers, differ.into());
         frame_time::maximum(Metric::SameLaneChecks, checks.into());
     }
+    #[cfg(target_os = "macos")]
+    if baremetal_shader::emit::count_outside() {
+        static SEEN: std::sync::Mutex<OutsideSeen> = std::sync::Mutex::new((u64::MAX, Vec::new()));
+        outside_writes(words.ptr().cast(), crate::queue::frames(), &mut SEEN.lock().unwrap());
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = words;
+}
+
+/// The frame [`outside_writes`] looked at last, and of each slot the count and how many lines it got.
+#[cfg(target_os = "macos")]
+type OutsideSeen = (u64, Vec<[u32; 2]>);
+
+/// `BAREMETAL_SHADER_OPT` bit 256: once a `frame`, a line for each program with more writes outside
+/// their views, 16 of each at most, from the lock words' buffer at `words` (`note_outside` in the
+/// translator). `program` is the FNV-1a hash of its console code. Returns the lines.
+#[cfg(target_os = "macos")]
+fn outside_writes(words: *const u32, frame: u64, (last, seen): &mut OutsideSeen) -> usize {
+    use baremetal_shader::emit::{OUTSIDE_AT, OUTSIDE_SLOTS};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    if std::mem::replace(last, frame) == frame {
+        return 0;
+    }
+    seen.resize(OUTSIDE_SLOTS as usize, [0; 2]);
+    let mut lines = 0;
+    for (k, [times, told]) in seen.iter_mut().enumerate() {
+        // SAFETY: the slots lie in the buffer, and programs write them by atomics alone.
+        let slot = unsafe { &*words.add(OUTSIDE_AT as usize / 4 + 4 * k).cast::<[AtomicU32; 4]>() };
+        let [all, program, at, size] = slot.each_ref().map(|x| x.load(Relaxed));
+        let more = all.wrapping_sub(std::mem::replace(times, all));
+        if more != 0 && *told < 16 {
+            (*told, lines) = (*told + 1, lines + 1);
+            let (program, at) = (format!("{program:08x}"), format!("{at:#x}"));
+            tracing::warn!(frame, program, more, all, at, size, "a program wrote outside its view");
+        }
+    }
+    lines
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_write_outside_a_view_is_told_once_a_frame() {
+    let at = baremetal_shader::emit::OUTSIDE_AT as usize / 4 + 4 * 7;
+    let mut words = vec![0; (at + 4 * baremetal_shader::emit::OUTSIDE_SLOTS as usize) * 2];
+    let mut seen = (u64::MAX, Vec::new());
+    let mut lines = Vec::new();
+    for frame in [1, 2, 2, 3, 4] {
+        // Slot 7 counts more before frames 2 and 4.
+        words[at..at + 4].copy_from_slice(&[(frame / 2) as u32 * 5, 0xABCD_0007, 1 << 30, 64]);
+        lines.push(outside_writes(words.as_ptr(), frame, &mut seen));
+    }
+    assert_eq!(lines, [0, 1, 0, 0, 1]);
 }

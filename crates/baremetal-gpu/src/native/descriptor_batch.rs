@@ -66,7 +66,10 @@ impl Check {
     ) {
         #[cfg(target_os = "macos")]
         let _time = host.slots.sample();
-        if host.clean_tables.covered(|| host.batch_dependencies()) {
+        let covered = host.clean_tables.covered(|| host.batch_dependencies());
+        #[cfg(target_os = "macos")]
+        let covered = covered || host.keep_cover();
+        if covered {
             #[cfg(target_os = "macos")]
             if host.slots.mode == PrepMode::Verify { host.verify_covered(root, binding); }
             #[cfg(target_os = "macos")]
@@ -176,6 +179,8 @@ impl Check {
     pub(super) fn report<B: DescriptorBackend>(self, host: &NativeHost<B>, lists: &[&NativeList<B>], submission: u64) {
         #[cfg(target_os = "macos")]
         if let Some(late) = self.late { late.report(host, lists, submission); }
+        #[cfg(target_os = "macos")]
+        host.trace_draw_tables(lists, submission);
         #[cfg(not(target_os = "macos"))]
         let _ = (host, lists);
         if self.dependencies.is_some() {

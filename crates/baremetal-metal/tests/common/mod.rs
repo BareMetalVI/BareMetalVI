@@ -22,7 +22,11 @@ pub fn backend() -> Option<Metal> {
 pub fn backends() -> Vec<Metal> {
     let Some(m) = backend() else { return vec![] };
     let new = || Metal::new().unwrap();
-    vec![m.with_heap_sets(), new().with_residency_sets(true), new().with_residency_sets(false)]
+    vec![
+        m.with_heap_sets(),
+        new().with_residency_sets(true),
+        new().with_residency_sets(false),
+    ]
 }
 
 /// Page-aligned zero-copy memory wrapped as one buffer.

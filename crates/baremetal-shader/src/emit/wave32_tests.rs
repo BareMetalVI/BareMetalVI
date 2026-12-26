@@ -755,153 +755,150 @@ fn permlane16_and_permlanex16_lower_within_host32_half() {
     assert_eq!(l.barriers, 0);
 }
 
-/// Lanes below 40, then three whole-wave sections as the volumetrics make them
-/// (`CS_TransmissionVolumetrics_Tiled`, 5dc3b25986622949): a float sum of 1.0 (s10), then two
-/// sums of a double, 1.0 and 2.0 (`WaveActiveSum` of doubles: DPP8, a row mirror,
-/// `v_permlanex16_b32`, lane 32's sum, after a MODE write of nearest even for doubles), each
-/// starting with writes to the scratch registers the one before left (v2, v3, v6, v7). The two
-/// doubles go to floats (`v_cvt_f32_f64`) and every lane stores 40 + 40 + 80. Assembled with
-/// `llvm-mc -mcpu=gfx1030 -mattr=+wavefrontsize64`; the GPU runs it in `baremetal-gpu`
+/// Lanes above 17, then three whole-wave sections: a float sum of 0.5 (s36), then the sums of the
+/// doubles 0.75 and -0.125 (`row_ror`, `v_permlanex16_b32`, a lane of the other half, after a MODE
+/// write of nearest even for doubles), each starting with writes to the scratch registers the one
+/// before left (v8 to v11). The two doubles go to floats (`v_cvt_f32_f64`) and every lane above 17
+/// stores 23 + 34.5 - 5.75. Assembled with `llvm-mc -mcpu=gfx1030 -mattr=+wavefrontsize64`; the GPU
+/// runs it in `baremetal-gpu`
 /// (`split_wave_tests::whole_wave_double_sums_in_divergent_code_match_the_console_in_lockstep`).
 pub(crate) const DOUBLE_SUMS: &[u32] = &[
+    0x7DA2_0091, // v_cmpx_lt_u32 17, v0
+    0xBF88_0085, // s_cbranch_execz END (+133)
+    0xBE9E_25C1, // s_or_saveexec_b64 s[30:31], -1
+    0xD501_0008, 0x0079_E080, // v_cndmask_b32_e64 v8, 0, 0.5, s[30:31]
+    0x0610_10FA, 0xFF01_2508, // v_add_f32_dpp v8, v8, v8 row_ror:5
+    0x0610_10FA, 0xFF01_2A08, // v_add_f32_dpp v8, v8, v8 row_ror:10
+    0x0610_10FA, 0xFF01_2408, // v_add_f32_dpp v8, v8, v8 row_ror:4
+    0x0610_10FA, 0xFF01_2808, // v_add_f32_dpp v8, v8, v8 row_ror:8
+    0xD778_0009, 0x0205_0D08, // v_permlanex16_b32 v9, v8, 6, 1
+    0x0610_1308, // v_add_f32 v8, v8, v9
+    0xD760_0024, 0x0201_4308, // v_readlane_b32 s36, v8, 33
+    0x0610_1024, // v_add_f32 v8, s36, v8
+    0xD760_0024, 0x0201_0508, // v_readlane_b32 s36, v8, 2
+    0xBEFE_041E, // s_mov_b64 exec, s[30:31]
+    0x7E18_0280, // v_mov_b32 v12, 0
+    0x7E1A_02FF, 0x3FE8_0000, // v_mov_b32 v13, 0x3fe80000
+    0xBE9E_25C1, // s_or_saveexec_b64 s[30:31], -1
+    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0x7E12_0280, // v_mov_b32 v9, 0
+    0x7E10_0280, // v_mov_b32 v8, 0
+    0xD501_0009, 0x007A_1B09, // v_cndmask_b32_e64 v9, v9, v13, s[30:31]
+    0xD501_0008, 0x007A_1908, // v_cndmask_b32_e64 v8, v8, v12, s[30:31]
+    0x7E16_02FA, 0xFF01_2709, // v_mov_b32_dpp v11, v9 row_ror:7
+    0x7E14_02FA, 0xFF01_2708, // v_mov_b32_dpp v10, v8 row_ror:7
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2E09, // v_mov_b32_dpp v11, v9 row_ror:14
+    0x7E14_02FA, 0xFF01_2E08, // v_mov_b32_dpp v10, v8 row_ror:14
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2C09, // v_mov_b32_dpp v11, v9 row_ror:12
+    0x7E14_02FA, 0xFF01_2C08, // v_mov_b32_dpp v10, v8 row_ror:12
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2809, // v_mov_b32_dpp v11, v9 row_ror:8
+    0x7E14_02FA, 0xFF01_2808, // v_mov_b32_dpp v10, v8 row_ror:8
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0xD778_000B, 0x0231_0709, // v_permlanex16_b32 v11, v9, 3, 12
+    0xD778_000A, 0x0231_0708, // v_permlanex16_b32 v10, v8, 3, 12
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0xD760_0029, 0x0201_7309, // v_readlane_b32 s41, v9, 57
+    0xD760_0028, 0x0201_7308, // v_readlane_b32 s40, v8, 57
+    0xD564_0008, 0x0200_5108, // v_add_f64 v[8:9], v[8:9], s[40:41]
+    0xD760_0029, 0x0201_0909, // v_readlane_b32 s41, v9, 4
+    0xD760_0028, 0x0201_0908, // v_readlane_b32 s40, v8, 4
+    0xBEFE_041E, // s_mov_b64 exec, s[30:31]
+    0x7E18_0280, // v_mov_b32 v12, 0
+    0x7E1A_02FF, 0xBFC0_0000, // v_mov_b32 v13, 0xbfc00000
+    0xBE9E_25C1, // s_or_saveexec_b64 s[30:31], -1
+    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0x7E12_0280, // v_mov_b32 v9, 0
+    0x7E10_0280, // v_mov_b32 v8, 0
+    0xD501_0009, 0x007A_1B09, // v_cndmask_b32_e64 v9, v9, v13, s[30:31]
+    0xD501_0008, 0x007A_1908, // v_cndmask_b32_e64 v8, v8, v12, s[30:31]
+    0x7E16_02FA, 0xFF01_2B09, // v_mov_b32_dpp v11, v9 row_ror:11
+    0x7E14_02FA, 0xFF01_2B08, // v_mov_b32_dpp v10, v8 row_ror:11
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2609, // v_mov_b32_dpp v11, v9 row_ror:6
+    0x7E14_02FA, 0xFF01_2608, // v_mov_b32_dpp v10, v8 row_ror:6
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2C09, // v_mov_b32_dpp v11, v9 row_ror:12
+    0x7E14_02FA, 0xFF01_2C08, // v_mov_b32_dpp v10, v8 row_ror:12
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2809, // v_mov_b32_dpp v11, v9 row_ror:8
+    0x7E14_02FA, 0xFF01_2808, // v_mov_b32_dpp v10, v8 row_ror:8
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0xD778_000B, 0x021D_1D09, // v_permlanex16_b32 v11, v9, 14, 7
+    0xD778_000A, 0x021D_1D08, // v_permlanex16_b32 v10, v8, 14, 7
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0xD760_002D, 0x0201_4D09, // v_readlane_b32 s45, v9, 38
+    0xD760_002C, 0x0201_4D08, // v_readlane_b32 s44, v8, 38
+    0xD564_0008, 0x0200_5908, // v_add_f64 v[8:9], v[8:9], s[44:45]
+    0xD760_002D, 0x0201_1309, // v_readlane_b32 s45, v9, 9
+    0xD760_002C, 0x0201_1308, // v_readlane_b32 s44, v8, 9
+    0xBEFE_041E, // s_mov_b64 exec, s[30:31]
+    0x7E1C_1E28, // v_cvt_f32_f64 v14, s[40:41]
+    0x7E1E_1E2C, // v_cvt_f32_f64 v15, s[44:45]
+    0x061C_1F0E, // v_add_f32 v14, v14, v15
+    0x0604_1C24, // v_add_f32 v2, s36, v14
     0x3402_0082, // v_lshlrev_b32 v1, 2, v0
-    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
-    0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
-    0xBF88_0083, // s_cbranch_execz END (+131)
-    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
-    0xD501_0002, 0x0021_E480, // v_cndmask_b32_e64 v2, 0, 1.0, s[8:9]
-    0x0604_04E9, 0xDE54_C102, // v_add_f32_dpp v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
-    0x0604_04E9, 0x9360_1202, // v_add_f32_dpp v2, v2, v2 dpp8:[2,2,0,0,6,6,4,4]
-    0x0604_04E9, 0x0009_2402, // v_add_f32_dpp v2, v2, v2 dpp8:[4,4,4,4,0,0,0,0]
-    0x0604_04FA, 0xFF09_4002, // v_add_f32_dpp v2, v2, v2 row_mirror bound_ctrl:1
-    0xD778_0003, 0x0201_0102, // v_permlanex16_b32 v3, v2, 0, 0
-    0x0604_0503, // v_add_f32 v2, v3, v2
-    0xD760_000A, 0x0201_4102, // v_readlane_b32 s10, v2, 32
-    0x0604_040A, // v_add_f32 v2, s10, v2
-    0xD760_000A, 0x0201_0102, // v_readlane_b32 s10, v2, 0
-    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
-    0x7E08_0280, // v_mov_b32 v4, 0
-    0x7E0A_02FF, 0x3FF0_0000, // v_mov_b32 v5, 0x3ff00000
-    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
-    0x7E04_0280, // v_mov_b32 v2, 0
-    0x7E06_0280, // v_mov_b32 v3, 0
-    0xD501_0002, 0x0022_0902, // v_cndmask_b32_e64 v2, v2, v4, s[8:9]
-    0xD501_0003, 0x0022_0B03, // v_cndmask_b32_e64 v3, v3, v5, s[8:9]
-    0x7E0C_02E9, 0xDE54_C102, // v_mov_b32_dpp v6, v2 dpp8:[1,0,3,2,5,4,7,6]
-    0x7E0E_02E9, 0xDE54_C103, // v_mov_b32_dpp v7, v3 dpp8:[1,0,3,2,5,4,7,6]
-    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02E9, 0x9360_1202, // v_mov_b32_dpp v6, v2 dpp8:[2,2,0,0,6,6,4,4]
-    0x7E0E_02E9, 0x9360_1203, // v_mov_b32_dpp v7, v3 dpp8:[2,2,0,0,6,6,4,4]
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02E9, 0x0009_2402, // v_mov_b32_dpp v6, v2 dpp8:[4,4,4,4,0,0,0,0]
-    0x7E0E_02E9, 0x0009_2403, // v_mov_b32_dpp v7, v3 dpp8:[4,4,4,4,0,0,0,0]
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02FA, 0xFF09_4002, // v_mov_b32_dpp v6, v2 row_mirror bound_ctrl:1
-    0x7E0E_02FA, 0xFF09_4003, // v_mov_b32_dpp v7, v3 row_mirror bound_ctrl:1
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0xD778_0006, 0x0201_0102, // v_permlanex16_b32 v6, v2, 0, 0
-    0xD778_0007, 0x0201_0103, // v_permlanex16_b32 v7, v3, 0, 0
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0xD760_000C, 0x0201_4102, // v_readlane_b32 s12, v2, 32
-    0xD760_000D, 0x0201_4103, // v_readlane_b32 s13, v3, 32
-    0xD564_0002, 0x0202_040C, // v_add_f64 v[2:3], s[12:13], v[2:3]
-    0xD760_000C, 0x0201_0102, // v_readlane_b32 s12, v2, 0
-    0xD760_000D, 0x0201_0103, // v_readlane_b32 s13, v3, 0
-    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
-    0x7E08_0280, // v_mov_b32 v4, 0
-    0x7E0A_02F4, // v_mov_b32 v5, 0x40000000
-    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
-    0x7E04_0280, // v_mov_b32 v2, 0
-    0x7E06_0280, // v_mov_b32 v3, 0
-    0xD501_0002, 0x0022_0902, // v_cndmask_b32_e64 v2, v2, v4, s[8:9]
-    0xD501_0003, 0x0022_0B03, // v_cndmask_b32_e64 v3, v3, v5, s[8:9]
-    0x7E0C_02E9, 0xDE54_C102, // v_mov_b32_dpp v6, v2 dpp8:[1,0,3,2,5,4,7,6]
-    0x7E0E_02E9, 0xDE54_C103, // v_mov_b32_dpp v7, v3 dpp8:[1,0,3,2,5,4,7,6]
-    0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02E9, 0x9360_1202, // v_mov_b32_dpp v6, v2 dpp8:[2,2,0,0,6,6,4,4]
-    0x7E0E_02E9, 0x9360_1203, // v_mov_b32_dpp v7, v3 dpp8:[2,2,0,0,6,6,4,4]
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02E9, 0x0009_2402, // v_mov_b32_dpp v6, v2 dpp8:[4,4,4,4,0,0,0,0]
-    0x7E0E_02E9, 0x0009_2403, // v_mov_b32_dpp v7, v3 dpp8:[4,4,4,4,0,0,0,0]
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02FA, 0xFF09_4002, // v_mov_b32_dpp v6, v2 row_mirror bound_ctrl:1
-    0x7E0E_02FA, 0xFF09_4003, // v_mov_b32_dpp v7, v3 row_mirror bound_ctrl:1
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0xD778_0006, 0x0201_0102, // v_permlanex16_b32 v6, v2, 0, 0
-    0xD778_0007, 0x0201_0103, // v_permlanex16_b32 v7, v3, 0, 0
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0xD760_0010, 0x0201_4102, // v_readlane_b32 s16, v2, 32
-    0xD760_0011, 0x0201_4103, // v_readlane_b32 s17, v3, 32
-    0xD564_0002, 0x0202_0410, // v_add_f64 v[2:3], s[16:17], v[2:3]
-    0xD760_0010, 0x0201_0102, // v_readlane_b32 s16, v2, 0
-    0xD760_0011, 0x0201_0103, // v_readlane_b32 s17, v3, 0
-    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
-    0x7E10_1E0C, // v_cvt_f32_f64 v8, s[12:13]
-    0x7E12_1E10, // v_cvt_f32_f64 v9, s[16:17]
-    0x0610_1109, // v_add_f32 v8, v9, v8
-    0x0610_100A, // v_add_f32 v8, s10, v8
-    0xDC70_8000, 0x0002_0801, // global_store_dword v1, v8, s[2:3]
+    0xDC70_8000, 0x0002_0201, // global_store_dword v1, v2, s[2:3]
     0xBF81_0000, // END: s_endpgm
 ];
 
 #[test]
 fn whole_wave_double_sums_in_divergent_code_lower_in_lockstep() {
-    // Lockstep runs the sections as written, the console's own order of sums (DPP8, the row
-    // mirror, the permlane and lane 32), so each `v_add_f64` lowers on the doubles' bits.
+    // Lockstep runs the sections as written, the program's own order of sums, so each `v_add_f64`
+    // lowers on the doubles' bits.
     // Refused before: "v_add_f64 is not supported".
     let (q, st) = in_lockstep(DOUBLE_SUMS);
     let l = lowered_ir(&q, &st, 64);
     assert!(l.is_ok(), "{:?}", l.err().map(|e| e.to_string()));
 }
 
-/// Lanes below 40, then twice round a uniform loop: a whole-wave sum of the double 1.0 (as in
-/// [`DOUBLE_SUMS`]), each pass adding it as a float to v8. The loop's header joins the
-/// section's scratch registers (v2..v7), which nothing reads: each pass writes them first.
-/// Every lane below 40 stores 80.
+/// Lanes below 52, then three times round a uniform loop: a whole-wave sum of the double 1.25 (as
+/// in [`DOUBLE_SUMS`]), each pass adding it as a float to v2. The loop's header joins the section's
+/// scratch registers (v8 to v13), which nothing reads: each pass writes them first. Every lane
+/// below 52 stores 195.
 pub(crate) const DOUBLE_SUM_LOOP: &[u32] = &[
-    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
-    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
-    0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
-    0xBF88_003E, // s_cbranch_execz END (+62)
-    0x7E10_0280, // v_mov_b32 v8, 0
-    0xBE94_0380, // s_mov_b32 s20, 0
-    0x7E08_0280, // LOOP: v_mov_b32 v4, 0
-    0x7E0A_02FF, 0x3FF0_0000, // v_mov_b32 v5, 0x3ff00000
-    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+    0x7DA8_00B4, // v_cmpx_gt_u32 52, v0
+    0xBF88_003F, // s_cbranch_execz END (+63)
     0x7E04_0280, // v_mov_b32 v2, 0
-    0x7E06_0280, // v_mov_b32 v3, 0
-    0xD501_0002, 0x0022_0902, // v_cndmask_b32_e64 v2, v2, v4, s[8:9]
-    0xD501_0003, 0x0022_0B03, // v_cndmask_b32_e64 v3, v3, v5, s[8:9]
-    0x7E0C_02E9, 0xDE54_C102, // v_mov_b32_dpp v6, v2 dpp8:[1,0,3,2,5,4,7,6]
-    0x7E0E_02E9, 0xDE54_C103, // v_mov_b32_dpp v7, v3 dpp8:[1,0,3,2,5,4,7,6]
+    0xBE91_0383, // s_mov_b32 s17, 3
+    0x7E18_0280, // LOOP: v_mov_b32 v12, 0
+    0x7E1A_02FF, 0x3FF4_0000, // v_mov_b32 v13, 0x3ff40000
+    0xBE9E_25C1, // s_or_saveexec_b64 s[30:31], -1
     0xBA80_0881, 0x0000_0000, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02E9, 0x9360_1202, // v_mov_b32_dpp v6, v2 dpp8:[2,2,0,0,6,6,4,4]
-    0x7E0E_02E9, 0x9360_1203, // v_mov_b32_dpp v7, v3 dpp8:[2,2,0,0,6,6,4,4]
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02E9, 0x0009_2402, // v_mov_b32_dpp v6, v2 dpp8:[4,4,4,4,0,0,0,0]
-    0x7E0E_02E9, 0x0009_2403, // v_mov_b32_dpp v7, v3 dpp8:[4,4,4,4,0,0,0,0]
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0x7E0C_02FA, 0xFF09_4002, // v_mov_b32_dpp v6, v2 row_mirror bound_ctrl:1
-    0x7E0E_02FA, 0xFF09_4003, // v_mov_b32_dpp v7, v3 row_mirror bound_ctrl:1
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0xD778_0006, 0x0201_0102, // v_permlanex16_b32 v6, v2, 0, 0
-    0xD778_0007, 0x0201_0103, // v_permlanex16_b32 v7, v3, 0, 0
-    0xD564_0002, 0x0202_0506, // v_add_f64 v[2:3], v[6:7], v[2:3]
-    0xD760_000C, 0x0201_4102, // v_readlane_b32 s12, v2, 32
-    0xD760_000D, 0x0201_4103, // v_readlane_b32 s13, v3, 32
-    0xD564_0002, 0x0202_040C, // v_add_f64 v[2:3], s[12:13], v[2:3]
-    0xD760_000C, 0x0201_0102, // v_readlane_b32 s12, v2, 0
-    0xD760_000D, 0x0201_0103, // v_readlane_b32 s13, v3, 0
-    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
-    0x7E12_1E0C, // v_cvt_f32_f64 v9, s[12:13]
-    0x0610_1109, // v_add_f32 v8, v9, v8
-    0x8014_8114, // s_add_u32 s20, s20, 1
-    0xBF0A_8214, // s_cmp_lt_u32 s20, 2
+    0x7E12_0280, // v_mov_b32 v9, 0
+    0x7E10_0280, // v_mov_b32 v8, 0
+    0xD501_0009, 0x007A_1B09, // v_cndmask_b32_e64 v9, v9, v13, s[30:31]
+    0xD501_0008, 0x007A_1908, // v_cndmask_b32_e64 v8, v8, v12, s[30:31]
+    0x7E16_02FA, 0xFF01_2D09, // v_mov_b32_dpp v11, v9 row_ror:13
+    0x7E14_02FA, 0xFF01_2D08, // v_mov_b32_dpp v10, v8 row_ror:13
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2A09, // v_mov_b32_dpp v11, v9 row_ror:10
+    0x7E14_02FA, 0xFF01_2A08, // v_mov_b32_dpp v10, v8 row_ror:10
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2409, // v_mov_b32_dpp v11, v9 row_ror:4
+    0x7E14_02FA, 0xFF01_2408, // v_mov_b32_dpp v10, v8 row_ror:4
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0x7E16_02FA, 0xFF01_2809, // v_mov_b32_dpp v11, v9 row_ror:8
+    0x7E14_02FA, 0xFF01_2808, // v_mov_b32_dpp v10, v8 row_ror:8
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0xD778_000B, 0x0209_1509, // v_permlanex16_b32 v11, v9, 10, 2
+    0xD778_000A, 0x0209_1508, // v_permlanex16_b32 v10, v8, 10, 2
+    0xD564_0008, 0x0202_1508, // v_add_f64 v[8:9], v[8:9], v[10:11]
+    0xD760_0029, 0x0201_5B09, // v_readlane_b32 s41, v9, 45
+    0xD760_0028, 0x0201_5B08, // v_readlane_b32 s40, v8, 45
+    0xD564_0008, 0x0200_5108, // v_add_f64 v[8:9], v[8:9], s[40:41]
+    0xD760_0029, 0x0201_0D09, // v_readlane_b32 s41, v9, 6
+    0xD760_0028, 0x0201_0D08, // v_readlane_b32 s40, v8, 6
+    0xBEFE_041E, // s_mov_b64 exec, s[30:31]
+    0x7E1C_1E28, // v_cvt_f32_f64 v14, s[40:41]
+    0x0604_1D02, // v_add_f32 v2, v2, v14
+    0x8091_8111, // s_sub_u32 s17, s17, 1
+    0xBF07_8011, // s_cmp_lg_u32 s17, 0
     0xBF85_FFC6, // s_cbranch_scc1 LOOP (-58)
-    0xDC70_8000, 0x0002_0801, // global_store_dword v1, v8, s[2:3]
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xDC70_8000, 0x0002_0201, // global_store_dword v1, v2, s[2:3]
     0xBF81_0000, // END: s_endpgm
 ];
 

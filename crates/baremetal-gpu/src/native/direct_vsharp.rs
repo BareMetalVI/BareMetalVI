@@ -512,6 +512,8 @@ pub(super) mod tests {
         pub(in super::super) jobs: RefCell<Option<std::collections::VecDeque<Vec<GuestCompactEntry>>>>,
         /// How many have.
         pub(in super::super) ran: Cell<u64>,
+        /// When the GPU ended all it has run.
+        pub(in super::super) ended: Cell<f64>,
         /// Whether a job leaves alone what the CPU wrote since it was made, as with Metal.
         pub(in super::super) recalls: Cell<bool>,
         /// `None`: every typed view shows the texture 1.
@@ -602,6 +604,10 @@ pub(super) mod tests {
         }
         fn work_mark(&self) -> Option<u64> { self.jobs.borrow().as_ref().map(|jobs| self.ran.get() + jobs.len() as u64) }
         fn work_done(&self, mark: u64) -> bool { self.ran.get() >= mark }
+        fn unfinished(&self, marks: std::ops::Range<u64>) -> usize {
+            (marks.start.max(self.ran.get())..marks.end.min(self.work_mark().unwrap_or(0))).count()
+        }
+        fn last_end(&self, _: std::ops::Range<u64>) -> Option<f64> { Some(self.ended.get()) }
     }
 
     impl ResourceBackend for DirectRecording {

@@ -751,8 +751,8 @@ pub(crate) fn encode_gate_core(
     let trace = [u32::from(gate_stats.is_some()), pipe, 0, 0];
     // SAFETY: live title ranges and inline bytes.
     unsafe {
-        e.setBuffer_offset_atIndex(Some(&count.buf), at as usize - count.base as usize, 20);
-        e.setBuffer_offset_atIndex(Some(&record.buf), title as usize - record.base as usize, 21);
+        e.setBuffer_offset_atIndex(Some(&count.buf), count.offset(at), 20);
+        e.setBuffer_offset_atIndex(Some(&record.buf), record.offset(title), 21);
         e.setBuffer_offset_atIndex(Some(out), out_at, 22);
         e.setBytes_length_atIndex(
             NonNull::new(args.as_ptr().cast_mut().cast()).unwrap(),
@@ -1146,7 +1146,7 @@ mod tests {
 
     #[test]
     fn parallel_render_encoder_matches_serial_pixels_across_300_draws() {
-        use crate::backend::{BarrierBefore, ComputeBackend, HeapAccess, Heaps};
+        use crate::backend::{ComputeBackend, HeapAccess, Heaps};
         use crate::gfx::RenderPipeline;
         use crate::metal::Metal;
         use crate::resources::{
@@ -1306,7 +1306,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &all_par,
-                barrier_before: BarrierBefore::None,
+                barrier_before: false,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_par,
@@ -1344,7 +1344,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: first_half,
-                barrier_before: BarrierBefore::None,
+                barrier_before: false,
             }),
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1353,7 +1353,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: second_half,
-                barrier_before: BarrierBefore::None,
+                barrier_before: false,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_ser,
