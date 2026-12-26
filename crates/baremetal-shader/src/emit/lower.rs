@@ -9551,7 +9551,8 @@ impl<'a> Lower<'a> {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
             // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+            // Metal bounds a grouped raw read using only the first word.
+            if count > 1 && !self.x.zero_copy_memory && shader_opt::on(shader_opt::WIDE_LOADS) {
                 for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -19059,6 +19060,16 @@ impl<'a> Lower<'a> {
                     let first = self.root_address(src);
                     let (h, at) =
                         self.raw_view(site, src, off, bytes, (11 | u, 0), false, guard)?;
+                    if self.x.zero_copy_memory && first.is_none() && count > 1 {
+                        let Some(Operand::Vector { reg, .. }) = *data else {
+                            return Err("a buffer result");
+                        };
+                        for k in 0..count {
+                            let word = self.metal_view_word(h, at, k);
+                            self.write(inst, Reg::V(reg + k as u8), word, guard);
+                        }
+                        return Ok(());
+                    }
                     let r = self.s.op(
                         self.cur,
                         "rawBufferLoad.f32",

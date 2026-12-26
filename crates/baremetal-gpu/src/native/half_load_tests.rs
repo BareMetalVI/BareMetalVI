@@ -269,3 +269,160 @@ fn a_half_at_a_dwords_last_byte_writes_the_next_dword_in_an_lds_store_on_the_gpu
         assert_eq!(got[32 * row..32 * (row + 1)], [*want; 32], "row {row}");
     }
 }
+
+/// Synthetic raw SRVs over an initialized 4 KiB allocation. The view includes a prefix
+/// word and zero to four readable words. Even the last lane addresses initialized backing.
+/// The output occupies the first half of each 64-word row. Verify every inactive lane.
+#[test]
+fn partial_raw_buffer_reads_zero_each_missing_word_on_metal() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    const SOURCE: [u32; 6] = [
+        0x3f80_0000,
+        0x4000_0011,
+        0x4100_0022,
+        0x4200_0033,
+        0x4300_0044,
+        0x4400_0055,
+    ];
+    const EMPTY: u32 = 0xeeee_eeee;
+    f.put(0x2_1000, &SOURCE);
+    let mut records = [0u32; 8 * 10];
+    let start = records.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 10).unwrap();
+    let (rs, rd) = (0x5cd_0081usize, 0x5cd_0082usize);
+    t.host.register_buffer(rs, VA_A + 0x1000, 4096);
+    t.host.register_buffer(rd, VA_A + 0x2000, 4096);
+    for n in 0..=4 {
+        let mut srv = [0u32; 10];
+        (srv[1], srv[6], srv[8]) = (1, n + 1, 1);
+        let mut uav = [0u32; 10];
+        (uav[1], uav[4], uav[8]) = (1, 1024, 1);
+        let at = start + 64 * u64::from(n);
+        crate::descriptor::create_srv(std::ptr::null(), rs as _, &srv, at);
+        crate::descriptor::create_uav(std::ptr::null(), rd as _, std::ptr::null(), &uav, at + 32);
+        assert!(t.host.mirror(at).unwrap() && t.host.mirror(at + 32).unwrap());
+    }
+    let used = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    };
+    for (op, width, per_lane, load) in [
+        (
+            "s_buffer_load_dwordx4",
+            4,
+            false,
+            &[
+                0xf428_0404,
+                0xfa00_0004, // s_buffer_load_dwordx4 s[16:19], s[8:11], 4
+                0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+                0x7e06_0210,
+                0x7e08_0211,
+                0x7e0a_0212,
+                0x7e0c_0213, // v_mov_b32 v3..v6, s16..s19
+            ][..],
+        ),
+        (
+            "buffer_load_dwordx4",
+            4,
+            false,
+            &[
+                0xe038_0004,
+                0x8002_0300, // buffer_load_dwordx4 v[3:6], off, s[8:11], 0 offset:4
+                0xbf8c_3f70, // s_waitcnt vmcnt(0)
+            ][..],
+        ),
+        // Per-lane address v1 = lane * 4. One more word is in range for
+        // the next lower lane, up to the instruction's width.
+        (
+            "buffer_load_dwordx2",
+            2,
+            true,
+            &[0xe034_1004, 0x8002_0301, 0xbf8c_3f70][..],
+        ),
+        (
+            "buffer_load_dwordx3",
+            3,
+            true,
+            &[0xe03c_1004, 0x8002_0301, 0xbf8c_3f70][..],
+        ),
+        (
+            "buffer_load_dwordx4",
+            4,
+            true,
+            &[0xe038_1004, 0x8002_0301, 0xbf8c_3f70][..],
+        ),
+    ] {
+        let mut code: Vec<u32> = vec![
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xbe85_0380, // s_mov_b32 s5, 0
+            0xf408_0202,
+            0xfa00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xf408_0302,
+            0xfa00_0020, // s_load_dwordx4 s[12:15], s[4:5], 32
+            0xbf8c_c07f,
+        ];
+        code.extend_from_slice(load);
+        for k in 0..width as u32 {
+            // buffer_store_dword v(3+k), v1, s[12:15], 0 offen offset:(256*k)
+            code.extend([0xe070_1000 + 256 * k, 0x8003_0301 + 256 * k]);
+        }
+        code.push(0xbf81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![used(ResourceType::Srv, 0), used(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let cs = try_translate_native(&native, shaders::options()).expect("emit fixture");
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "word test") else {
+            panic!("compute pipeline missing {:?}", t.shaders)
+        };
+        for n in [4, 0, 1, 2, 3] {
+            f.put(0x2_2000, &[EMPTY; 4 * 64]);
+            let mut l = NativeList::default();
+            l.set_heaps(Some(&heap), None);
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_table(0, &heap, n * 2);
+            l.dispatch(1, 1, 1).unwrap();
+            super::run(&t.host, &[&l]);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            assert_eq!(f.get(0x2_1000, SOURCE.len()), SOURCE);
+            let got = f.get(0x2_2000, 4 * 64);
+            for (index, &word) in got.iter().enumerate() {
+                let (row, lane) = (index / 64, index % 64);
+                let slot = if per_lane { lane + row } else { row };
+                let expected = if lane >= 32 || row >= width {
+                    EMPTY
+                } else if slot < n {
+                    SOURCE[1 + slot]
+                } else {
+                    0
+                };
+                assert_eq!(
+                    word, expected,
+                    "{op} per_lane={per_lane} visible={n} lane={lane} component={row}"
+                );
+            }
+        }
+    }
+}
