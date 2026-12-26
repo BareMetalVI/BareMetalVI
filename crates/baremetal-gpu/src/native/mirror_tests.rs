@@ -2195,7 +2195,8 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
 pub(in crate::native) struct CoveredCopies {
     pub(in crate::native) title: crate::native::title::Title<Recording>,
     pub(in crate::native) memory: Vec<u32>,
-    records: [u32; 8],
+    /// Boxed: entries know them by address, and a test may move this.
+    records: Box<[u32; 8]>,
     /// Its textures have no views of their own, which would make their notes go (`textures::dead_notes`).
     _notes_stay: crate::descriptor::reclaim::Forced,
 }
@@ -2209,7 +2210,7 @@ impl CoveredCopies {
         let base = memory.as_ptr() as usize;
         let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
         title.host.memory.mapped(base, pool.len, &pool, 0);
-        Self { title, memory, records: [0; 8], _notes_stay: crate::descriptor::reclaim::force(false) }
+        Self { title, memory, records: Box::new([0; 8]), _notes_stay: crate::descriptor::reclaim::force(false) }
     }
 
     pub(in crate::native) fn place(&mut self, at: usize, size: u32) -> usize {
@@ -2301,7 +2302,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     let old = f.place(0, 32);
     let heap = f.show(old);
     let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
-    let record = f.records;
+    let record = *f.records;
     let new = f.place(0x800, 16);
     // Both retry caches must be discarded, including a pending attempt on a shown entry.
     heap.pending_mirror.borrow_mut().insert(0, ([7; 12], 0, 0));
@@ -2347,7 +2348,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     assert!(heap.shows_texture(old));
     assert_eq!(heap.heap.borrow()[&0].1, u32::MAX);
     assert_eq!(f.title.uploads_of(old), 1);
-    assert_eq!(f.records, record, "the title never rewrote its record");
+    assert_eq!(*f.records, record, "the title never rewrote its record");
     assert_eq!(f.title.covered_history.ping_pong, 1);
 }
 
