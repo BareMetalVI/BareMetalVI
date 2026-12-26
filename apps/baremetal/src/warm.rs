@@ -410,9 +410,9 @@ impl Progress {
     }
 }
 
-/// The `text` of a `step` while a first start does its one-time work, which goes through the steps 1, 2, 4 and 3.
+/// The `text` of a `step` while a first start does its one-time work, which goes through the steps 4, 3, 1 and 2.
 fn once_text(step: usize, text: &str) -> String {
-    let part = [1, 2, 4, 3].iter().position(|&s| s == step).map_or(0, |at| at + 1);
+    let part = [4, 3, 1, 2].iter().position(|&s| s == step).map_or(0, |at| at + 1);
     let count = text.split_once(": ").map_or(text, |(_, count)| count);
     format!("Only this once, part {part} of 4: {count}. Esc: play now")
 }
@@ -566,6 +566,8 @@ fn prepare(every: bool) -> usize {
     if files.is_empty() {
         return 0;
     }
+    // First: a draw of a solid object is never left out, so each of these holds the picture. Esc after them leaves few such waits.
+    let solids = if every { solid(true) } else { 0 };
     let started = Instant::now();
     let workers = cores().min(files.len());
     let (jobs, eta) = TranslationEta::plan(&sizes, workers, |i| {
@@ -597,7 +599,6 @@ fn prepare(every: bool) -> usize {
     PROGRESS.start(2, shaders, None);
     let p = baremetal_gpu::native::prepare_compute(compute, &PROGRESS.done);
     let secs = compiling.elapsed().as_secs();
-    let solids = if every { solid(true) } else { 0 };
     if first_drive::skipped() {
         let left = |file: &PathBuf| file.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(n));
         unbound = files.into_iter().filter(left).collect();
@@ -778,7 +779,7 @@ mod tests {
     #[test]
     fn a_first_start_says_that_it_is_once_and_how_to_leave_it() {
         let (text, _) = progress_text(4, 512, 3844, 0, Some(70)).unwrap();
-        assert_eq!(once_text(4, &text), "Only this once, part 3 of 4: 512 / 3844, about 1 min 10 s left. Esc: play now");
+        assert_eq!(once_text(4, &text), "Only this once, part 1 of 4: 512 / 3844, about 1 min 10 s left. Esc: play now");
     }
 
     /// A container a run kept is, after the warm-up, where the run looks for

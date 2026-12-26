@@ -194,6 +194,9 @@ if [[ -n "$hardware_rays" ]]; then
     # Shaders. SHADER_OPT_B needs COMPUTE_BARRIER_AFTER=1.
     BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_SHADER_OPT=1201689600 BAREMETAL_SHADER_OPT_B=729096
     BAREMETAL_GRAPHICS_BUDGET_MS=10 BAREMETAL_COMPUTE_AHEAD=5
+    # The first start makes the programs before the title, from the player's own copy, once: else the picture stands still for
+    # seconds whenever something new comes into view. Esc skips it, and the next start goes on. 0 turns it off.
+    BAREMETAL_FIRST_DRIVE=1
     # The GPU's order of work.
     BAREMETAL_COMPUTE_BARRIER_AFTER=1 BAREMETAL_FAST_ORDER=1 BAREMETAL_VALUE_EVENTS=1 BAREMETAL_TITLE_ASYNC=0
     BAREMETAL_LIGHT_LAYERS=1
