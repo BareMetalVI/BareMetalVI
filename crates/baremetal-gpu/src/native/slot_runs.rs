@@ -2092,6 +2092,7 @@ mod tests {
     #[test]
     fn verify_lets_off_a_refused_slot_that_is_being_written_again() {
         let mut world = World::new((Verify, false));
+        world.host.typed_once = TypedOnce::new(Off); // else the slot is not refused
         // The GPU of these tests refuses such a view.
         write_guest_slot(&mut world.records[0], 1, 1, struct_vsharp(0x7000_0400, 32, 8));
         for _ in 0..2 { world.submit(&[(0, 1, None)]); }
