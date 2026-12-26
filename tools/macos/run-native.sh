@@ -229,8 +229,9 @@ if [[ -n "$hardware_rays" ]]; then
   fi
   preset "--hardware-rays" "${settings[@]}"
 fi
-# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too.
-[[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1
+# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE: no seam at
+# the edges of made pictures at speed.
+[[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_PRESENT_ROAD_EDGE=1
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
 if [[ -n "$prepare" ]]; then
