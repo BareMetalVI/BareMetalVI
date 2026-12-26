@@ -1469,7 +1469,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
-            let desc = twin::plane_view(format, mips, swizzle);
+            let desc = twin::plane_view(format, dim, mips, swizzle);
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
@@ -1540,8 +1540,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             View::Placed(unordered, _, d) => (*unordered, d),
             _ => return None,
         };
-        let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
+        // 2D (4) or 2D array (5) views; an array view's plane comes after its slice range.
+        let (mip, plane) = match (d.get(1), unordered) {
+            (Some(4), true) => (d[2], d[3]),
+            (Some(4), false) => (d[4], d[6]),
+            (Some(5), true) => (*d.get(2)?, *d.get(5)?),
+            (Some(5), false) => (*d.get(4)?, *d.get(8)?),
+            _ => return None,
+        };
+        if mip != 0 && (unordered || !twin::preserve_view()) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -1562,6 +1569,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.register_depth(resource, depth, &desc);
         }
         let desc = self.depths.borrow().get(&resource)?.1;
+        // Lighting finds shadow maps by heap index, where no table names the read, after draws
+        // added to them: it reads the depth side ([`Twin::bindless`]).
+        if !unordered && desc.format == Format::D16Unorm {
+            return None;
+        }
         let physical = twin::plane_formats(desc.format)?.get(plane as usize)?.0;
         let format = match (physical, requested) {
             (Format::R32Float, Format::R32Float | Format::R32Uint)
@@ -5050,6 +5062,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // A depth texture: an unordered access view shows a plane of its writable twin
                 // (in the plane's own format, whatever the view's), any other view the texture.
                 let plane = self.twin_plane(resource, tex, &view);
+                let dim = plane.as_ref().map_or(dim, |(_, format)| twin::plane_dim(*format, dim));
                 if plane.is_some() {
                     let uses = if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) { &heap.twin_uavs } else { &heap.twin_srvs };
                     uses.borrow_mut().insert(index, resource);
@@ -5068,7 +5081,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, dim, mips, swizzle))?;
                         self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
@@ -7197,6 +7210,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
             }
+            if binding.is_some_and(Binding::reads_any_texture) {
+                for t in twins.values().flatten().filter(|t| t.bindless() && t.newer.get() == twin::TWIN) {
+                    need(t, twin::DEPTH, false);
+                }
+            }
             for (slot, r) in root.into_iter().flatten().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
                 if h.kind != HeapKind::Resource {
@@ -7323,6 +7341,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
+            }
+            if ahead.get() > 0 && binding.is_some_and(Binding::reads_any_texture) {
+                for t in twins.values().flatten().filter(|t| t.bindless() && t.newer.get() == twin::TWIN) {
+                    need(t, twin::DEPTH, false);
+                }
             }
             for (slot, r) in root.into_iter().flatten().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
@@ -9274,6 +9297,41 @@ mod tests {
         // As without `BAREMETAL_TWIN_BITS`, with it, and in the other phase of a run started with it.
         for (launch, now) in [(PrepMode::Off, PrepMode::Off), (PrepMode::On, PrepMode::On), (PrepMode::On, PrepMode::Off)] {
             twin_copies_match(launch, now);
+        }
+    }
+
+    /// Lighting that finds a shadow map by heap index gets what a compute copy wrote to it, though no
+    /// table names the map; a shader without such reads makes no copy.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_by_heap_index_brings_a_written_shadow_map_up_to_date() {
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        let desc = TextureDesc::d2(Format::D16Unorm, 16, 16);
+        let depth = h.texture(&desc).unwrap();
+        let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
+        h.twins.borrow_mut().insert(101, Some(twin.clone()));
+        let dispatch = |unbounded| {
+            let mut binding = Binding::default();
+            binding.heap_access.unbounded = unbounded;
+            Cmd::Dispatch {
+                pso: Rc::new(ComputePso { pso: (), threads: [1, 1, 1], binding: Some(binding) }),
+                root: Vec::new(),
+                heaps: (None, None),
+                groups: [1, 1, 1],
+                threads: [u32::MAX; 3],
+                indirect: None,
+                count: None,
+                records: (0, 1),
+            }
+        };
+        let (table, index) = (dispatch(false), dispatch(true));
+        for mode in [PrepMode::Off, PrepMode::On] {
+            h.twin_fast = mode;
+            twin.newer.set(twin::TWIN);
+            let mut cut = vec![false; 3];
+            let pre = h.twin_copies_before(&[&table, &index, &index], &mut cut);
+            assert_eq!(cut, [false, true, false]);
+            assert!(pre[1].len() == 1 && pre[1][0].1, "one copy, to the depth side");
         }
     }
 
