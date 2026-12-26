@@ -373,6 +373,7 @@ struct Build {
     of: Described,
     scratch_at: usize,
     refit: bool,
+    top: bool,
 }
 
 /// What a level is built of: Metal's descriptor, or what one is made of where it is encoded. That
@@ -986,6 +987,7 @@ impl Structures {
             of,
             scratch_at: stage.scratch,
             refit,
+            top,
         });
         stage.dests.push(dest);
         stage.scratch += scratch;
@@ -1819,7 +1821,9 @@ impl Metal {
                 .as_ref()
                 .ok_or("no scratch buffer for structure builds")?;
             let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-                s.structures(builds.len(), builds.iter().filter(|b| b.refit).count())
+                // A stage holds one kind of level only (`Structures::build`).
+                let top = builds.iter().any(|b| b.top);
+                s.structures(builds.len(), builds.iter().filter(|b| b.refit).count(), top)
             });
             let e = Encoding(
                 match &timed {

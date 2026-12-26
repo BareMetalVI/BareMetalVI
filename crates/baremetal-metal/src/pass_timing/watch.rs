@@ -274,7 +274,7 @@ mod tests {
         let passes = [
             (Class::compute(3), Facts::jobs(3), vec![(1, 1), (2, 1)]),
             (
-                Class::Structures,
+                Class::Bottoms,
                 Facts {
                     refits: Some(62),
                     ..Facts::jobs(67)
@@ -290,7 +290,7 @@ mod tests {
         ticks[12..14].copy_from_slice(&[5_000_000, 5_500_000]);
         let (stands, text) = told(&passes, 0, (6_000_000, &ticks), &names);
         assert!(stands);
-        let builds = "#1 structures, 67 builds, 62 of them refits 2.00+?";
+        let builds = "#1 structure bottoms, 67 builds, 62 of them refits 2.00+?";
         assert_eq!(
             text,
             format!(
