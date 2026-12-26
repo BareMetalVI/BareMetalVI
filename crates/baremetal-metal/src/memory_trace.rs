@@ -82,8 +82,10 @@ fn owners(footprint: u64) {
     let [metal_mb, plain_mb, need_mb, footprint_mb] = [metal, need - metal, need, footprint].map(|b| b >> 20);
     tracing::info!(metal_mb, plain_mb, need_mb, footprint_mb, "memory owners: the whole");
     tracing::info!("memory owners: Metal {}", say(&of_metal(), 40));
-    let (malloc, lost) = of_malloc();
-    tracing::info!("memory owners: malloc {}; of no known owner {} MiB", say(&malloc, 40), lost >> 20);
+    let (malloc, lost, huge) = of_malloc();
+    tracing::info!("memory owners: malloc {}; of no known owner {} MiB", say(&malloc, 150), lost >> 20);
+    // Beside VM tag 3 of the process line: what that has more than this is freed, or written by whoever had it before.
+    tracing::info!("memory owners: malloc's blocks over 2 MiB: {} MiB in use in {}", huge[0] >> 20, huge[1]);
 }
 
 /// The live residency sets (each descriptor heap's and the pool's): how many, the bytes of the
@@ -104,7 +106,8 @@ fn residency_sets() -> (usize, u64, u64) {
 /// The process's memory as the kernel counts it (`TASK_VM_INFO`: its footprint, what the
 /// compressor or swap holds of it, the GPU's share) and by VM tag (`mach_vm_region_recurse`):
 /// the 8 tags with the most bytes in memory or swapped out, each `tag resident/swapped/dirty MiB`.
-/// Tags are `<mach/vm_statistics.h>`'s `VM_MEMORY_*`: 1-11 malloc, 21 IOKit (Metal's
+/// Tags are `<mach/vm_statistics.h>`'s `VM_MEMORY_*`: 1-11 malloc (of them 4 our guest stacks and 5 the audio heap with
+/// `BAREMETAL_FRESH_PAGES`), 21 IOKit (Metal's
 /// allocations), 0 untagged (the title's own memory and pools). Of the untagged memory what no other mapping or entry
 /// shares, so without the pools: neither malloc's nor Metal's count has it; with the largest regions, held of size.
 fn task_memory() -> Option<(String, u64)> {

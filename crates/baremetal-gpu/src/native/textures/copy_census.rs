@@ -175,7 +175,8 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     let from = shown_from(title);
     let (mut copies, mut targets) = (Vec::new(), Vec::new());
     for (&key, t) in &title.textures {
-        let (info, host) = (&t.info, title.host.backend.texture_bytes(&t.texture));
+        let common = title.blank_share.shares(key);
+        let (info, host) = (&t.info, if common { 0 } else { title.host.backend.texture_bytes(&t.texture) });
         let age = last.get(&key).map(|&f| now.saturating_sub(f));
         if !title.holds_only_memory(key, t) {
             targets.push((host, age, key));

@@ -805,6 +805,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) placed_reach: u64,
     /// The size of the largest texture placed at each address, those gone since too (`placed_sizes.rs`).
     pub(super) placed_sizes: std::collections::BTreeMap<u64, u64>,
+    pub(super) placed_index: Option<Box<super::textures::placed_sizes::PlacedIndex>>,
     /// Title textures whose host texture is another's, laid out identically over the same memory
     /// ([`Self::realize`]): that other key (in `textures`), and their own description.
     pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
@@ -845,6 +846,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) covered: HashMap<usize, usize>,
     /// The covered copies [`Self::give_up_covered`] has still to check in its current sweep.
     pub(super) covered_queue: Vec<usize>,
+    /// The textures [`Self::drop_dead_notes`] has still to check in its current sweep.
+    #[cfg(target_os = "macos")]
+    pub(super) note_queue: Vec<usize>,
+    /// Textures whose notes went in this sweep: the history of what covered them goes at its end.
+    #[cfg(target_os = "macos")]
+    pub(super) notes_gone: baremetal_core::fast_hash::HashSet<usize>,
     /// Give up covered copies by clearing the entries that show them, unless
     /// `BAREMETAL_COVERED_CLEAR=0` (upstream's wait: a covered copy goes once no entry shows it).
     /// Neither is right: clearing nulls textures the title samples, and the wait's extra copies
@@ -869,6 +876,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) grown_resident: super::textures::resident::Resident,
     #[cfg(target_os = "macos")]
     pub(super) let_go: super::textures::let_go::LetGo,
+    #[cfg(target_os = "macos")]
+    pub(super) blank_share: super::textures::blank_share::BlankShare<B::Texture>,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -1040,6 +1049,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             upload_in_flight: false,
             placed_reach: 0,
             placed_sizes: Default::default(),
+            placed_index: super::textures::placed_sizes::PlacedIndex::launch(),
             copies_of: Default::default(),
             at_memory: Default::default(),
             at_pool: Default::default(),
@@ -1057,6 +1067,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             alias_copies: Default::default(),
             covered: Default::default(),
             covered_queue: Default::default(),
+            #[cfg(target_os = "macos")]
+            note_queue: Default::default(),
+            #[cfg(target_os = "macos")]
+            notes_gone: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
             shown_levels: Default::default(),
@@ -1065,6 +1079,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             grown_resident: Default::default(),
             #[cfg(target_os = "macos")]
             let_go: Default::default(),
+            #[cfg(target_os = "macos")]
+            blank_share: Default::default(),
             unseen: Default::default(),
             held_entries: Default::default(),
             empty: Default::default(),
@@ -1292,6 +1308,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        #[cfg(target_os = "macos")]
+        let enqueue = baremetal_metal::frame_time::stream_timer(Metric::StreamSegments);
         (self.handles.pause)();
         #[cfg(target_os = "macos")]
         let first = self.held_first.take();
@@ -1326,7 +1344,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.held.push(queue, Item::Segment(seg, waits));
         }
         drop(lower);
+        #[cfg(target_os = "macos")]
+        drop(enqueue);
         // After the lists: what they wrote into objects that placed views of other formats read.
+        #[cfg(target_os = "macos")]
+        let aliases = baremetal_metal::frame_time::stream_timer(Metric::StreamAliases);
         if let Some(copies) = self.alias_copy_list() {
             self.stats.segments += 1;
             let seg = Rc::new(copies);
@@ -1334,6 +1356,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
             self.held.push(queue, Item::Segment(seg, Vec::new()));
         }
+        #[cfg(target_os = "macos")]
+        drop(aliases);
         self.pump_looked(own);
     }
 
@@ -1493,6 +1517,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn publish_fence_access(&self) {
+        let _publish = baremetal_metal::frame_time::stream_timer(Metric::StreamPublish);
         super::fence_access::publish(|state| {
             state.pump_needed = self.holds() || self.host.holds_fills();
             state.copy_back = self.back.has_pending();

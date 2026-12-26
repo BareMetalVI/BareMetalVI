@@ -93,6 +93,7 @@ pub mod offline;
 #[cfg(target_os = "macos")]
 mod pipeline_trace;
 pub(super) mod pool_chunks;
+pub mod pool_marks;
 mod prep_slot;
 #[cfg(target_os = "macos")]
 pub mod rt;
@@ -109,6 +110,7 @@ pub mod title;
 #[cfg(target_os = "macos")]
 pub mod title_async;
 #[cfg(target_os = "macos")]
+pub mod title_knobs;
 pub mod title_scales;
 pub(crate) mod twin;
 pub mod vertex_stride;
@@ -131,7 +133,7 @@ pub type Host = host::NativeHost<baremetal_metal::metal::Metal>;
 #[cfg(target_os = "macos")]
 pub use glue::{
     PreparedCompute, create_layer, frame_stats, frames_presented, last_frame, pass_key,
-    pool_observer, pools, prepare_compute, set_event_hook, set_layer, shader_stats,
+    pool_observer, pools, prepare_compute, presents, set_event_hook, set_layer, shader_stats,
 };
 /// For the window title: generated pictures shown, with `BAREMETAL_PRESENT_INTERPOLATION=on`.
 #[cfg(target_os = "macos")]

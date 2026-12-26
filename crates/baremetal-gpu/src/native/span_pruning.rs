@@ -79,9 +79,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn prune_idle_spans(&self, now: u64) -> usize {
-        if !self.span_prune || self.spans.borrow().len() <= IDLE_SPANS {
+        let made = self.spans_made.get();
+        let mut spans = self.spans.borrow_mut();
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::maximum(
+            baremetal_metal::frame_time::Metric::Spans,
+            spans.len() as u64,
+        );
+        // With the index only once as many new ones could be idle: each look goes over all of them.
+        let looked = self.spans_indexed() && made - spans.pruned < IDLE_SPANS as u64;
+        if !self.span_prune || spans.len() <= IDLE_SPANS || looked {
             return 0;
         }
+        spans.pruned = made;
 
         // Descriptor entries can keep resolved addresses between submissions. Honor
         // every tracked span reference regardless of the heap kind. Root views instead
@@ -92,7 +102,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             shown.extend(heap.spanned.borrow().live_span_keys());
         }
 
-        let mut spans = self.spans.borrow_mut();
         let mut idle: Vec<_> = spans
             .iter()
             .filter(|&(&key, span)| !shown.contains(&key) && span.used < now)

@@ -73,7 +73,7 @@ fn own_frames() -> Frames {
 /// A block of malloc's that is remembered. An address of 0 is a free place.
 struct Block {
     address: AtomicUsize,
-    /// Its bytes times how many blocks it stands for.
+    /// Its bytes times how many blocks it stands for, with [`HUGE`].
     bytes: AtomicU64,
     frames: [AtomicUsize; OWN],
 }
@@ -92,6 +92,8 @@ static BLOCKS: [Block; PLACES] = [const {
 static LOST: AtomicU64 = AtomicU64::new(0);
 
 const LARGE: usize = 256 << 10;
+/// Marks the bytes of a block that malloc gives a region of its own (VM tag 3).
+const HUGE: u64 = 1 << 63;
 
 fn spread(address: usize) -> usize {
     (address >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
@@ -147,7 +149,7 @@ extern "C" fn on_malloc(
         LOST.fetch_add(bytes as u64 * blocks, Relaxed);
         return;
     };
-    place.bytes.store(bytes as u64 * blocks, Relaxed);
+    place.bytes.store(bytes as u64 * blocks | if bytes > 2 << 20 { HUGE } else { 0 }, Relaxed);
     for (to, from) in place.frames.iter().zip(own_frames()) {
         to.store(from, Relaxed);
     }
@@ -371,17 +373,22 @@ fn sum(held: impl Iterator<Item = (Frames, u64)>) -> Owners {
     (owners, all)
 }
 
-/// malloc's memory by owner, and the bytes that found no place in the table.
-pub(crate) fn of_malloc() -> (Owners, u64) {
+/// malloc's memory by owner, the bytes that found no place in the table, and the bytes and number of the blocks over 2 MiB.
+pub(crate) fn of_malloc() -> (Owners, u64, [u64; 2]) {
+    let mut huge = [0; 2];
     let held = BLOCKS.iter().filter_map(|b| {
         let at = b.address.load(Relaxed);
-        let held = (
-            b.frames.each_ref().map(|f| f.load(Relaxed)),
-            b.bytes.load(Relaxed),
-        );
-        (at > 1 && b.address.load(Relaxed) == at).then_some(held)
+        let (frames, bytes) = (b.frames.each_ref().map(|f| f.load(Relaxed)), b.bytes.load(Relaxed));
+        if at <= 1 || b.address.load(Relaxed) != at {
+            return None;
+        }
+        if bytes & HUGE != 0 {
+            huge = [huge[0] + (bytes & !HUGE), huge[1] + 1];
+        }
+        Some((frames, bytes & !HUGE))
     });
-    (sum(held), LOST.load(Relaxed))
+    let owners = sum(held);
+    (owners, LOST.load(Relaxed), huge)
 }
 
 /// Metal's memory by owner.
@@ -512,6 +519,7 @@ mod tests {
         assert_eq!(held(40 << 20), 0);
         on_malloc(14, 0, at(0), 90 << 20, at(1 << 30), 0);
         assert_eq!(held(90 << 20), 0, "moved and grown");
+        assert!(of_malloc().2[0] >= 90 << 20, "in a region of its own");
         on_malloc(12, 0, at(1 << 30), 0, 0, 0);
         assert_eq!(held(0), 0);
         let small = |n: usize| at((n + 1) * 1040);

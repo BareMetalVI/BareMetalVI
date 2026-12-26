@@ -510,6 +510,8 @@ impl Snapshot {
         tiled: &[u8],
         unreadable: bool,
         blank: bool,
+        reuse: &mut staging::Reuse,
+        batch: Option<&split::Batch>,
     ) -> Comparison {
         let mut result = Comparison {
             pages: None,
@@ -520,7 +522,13 @@ impl Snapshot {
             result.covered &= self.mode == Mode::Check;
             return result;
         }
-        let pages: Arc<[_]> = tiled.chunks(HASH_CHUNK).map(content_hash::hash).collect();
+        let pages: Arc<[_]> = if blank && reuse.enabled {
+            tiled.chunks(HASH_CHUNK).map(|page| reuse.zeros(page)).collect()
+        } else if let Some(batch) = batch {
+            batch.pages(tiled, HASH_CHUNK)
+        } else {
+            tiled.chunks(HASH_CHUNK).map(content_hash::hash).collect()
+        };
         if let Some(before) = self
             .pages
             .as_ref()

@@ -1,9 +1,9 @@
 //! Submissions whose draws and dispatches the backend still reads after `execute` has returned
-//! (`GraphicsBackend::submit_passes_kept`, which `BAREMETAL_ENCODE_DRAWS` and
-//! `BAREMETAL_ENCODE_DISPATCHES` make use of).
+//! (`GraphicsBackend::submit_passes_kept`, which `BAREMETAL_ENCODE_DRAWS`, `BAREMETAL_ENCODE_DISPATCHES`
+//! and `BAREMETAL_ENCODE_PASSES` make use of).
 //!
 //! A `Draw` or `Dispatch` owns nothing: pipelines and descriptor heaps it borrows from the title's
-//! lists, the rest from the [`PrepArena`], in which they themselves lie too. Both are kept here, unused
+//! lists (a pass its targets too), the rest from the [`PrepArena`], in which they themselves lie too. Both are kept here, unused
 //! and unchanged, until every clone of `reader` is gone; `execute` looks at its start and never waits.
 //! They are taken back on the thread that handed them over, so the `Rc`s in them stay on one thread.
 

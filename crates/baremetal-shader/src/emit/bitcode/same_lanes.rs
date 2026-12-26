@@ -178,7 +178,7 @@ impl Module {
     }
 
     /// Whether handle `h` is annotated as a view shaders only read (no UAV bit in its properties).
-    fn read_only(&self, h: V) -> bool {
+    pub(super) fn read_only(&self, h: V) -> bool {
         let V::Inst(i) = h else { return false };
         let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
         if self.funcs[*f as usize].name != "dx.op.annotateHandle" {

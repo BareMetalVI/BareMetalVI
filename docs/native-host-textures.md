@@ -595,6 +595,10 @@ title placed 10,510 of them again.
 Both rules follow WinMac (sahib453/WinMac), which makes what a slot names on sight and keeps a texture
 from the first level its views name.
 
+A given-up copy leaves a note to make it from. With `BAREMETAL_VIEWS_RECLAIM` the note goes once no view of
+the title's shows the texture any more (`dead_notes.rs`; counter `notes_gone`), else only with its pool or when
+another description takes its address.
+
 ### The levels a placed texture is made of
 
 `BAREMETAL_SHOWN_LEVELS=1` (off by default, read at launch; `textures/shown.rs`) makes a placed texture of

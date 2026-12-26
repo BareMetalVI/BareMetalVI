@@ -126,6 +126,7 @@ pub struct Metal {
     /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
+    pub(crate) placed_matches: std::cell::RefCell<crate::gfx::placed::Matches>,
     pub(crate) compute_pool_ranges: crate::gfx::compute_dependencies::PoolRanges,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
@@ -213,6 +214,7 @@ pub(crate) fn residency_timed<R>(
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[allow(clippy::type_complexity)]
     static SUM: Mutex<(f64, BTreeMap<&'static str, (u64, f64, f64)>, u64, usize)> = Mutex::new((0.0, BTreeMap::new(), 0, 0));
+    let _commit = (what == "heap_commit").then(|| crate::frame_time::placed_timer(crate::frame_time::Metric::PlacedCommit));
     if !*ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_RESIDENCY")) {
         return f();
     }
@@ -828,6 +830,7 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            placed_matches: Default::default(),
             compute_pool_ranges: Default::default(),
             samplers: Default::default(),
             default_depth,

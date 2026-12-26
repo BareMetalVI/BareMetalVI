@@ -13,6 +13,7 @@
 use super::super::compute_hazards::PlannedPass;
 use super::super::*;
 use super::encode_draws::{Live, Mode, compare};
+use super::encode_passes::PASSES;
 use super::{Buf, CommandBuffer, ComputeEncoder, Encoder, Recorder, noted, recorder_of};
 use crate::encode_parallel::{INLINE_TABLE, encode_gate_core, encode_gates_core};
 use baremetal_core::switches;
@@ -77,7 +78,7 @@ impl Way<'_> {
 type Kernel = ProtocolObject<dyn MTLComputePipelineState>;
 
 /// What gating records on the encode thread takes.
-struct Gates {
+pub(super) struct Gates {
     gate: Retained<Kernel>,
     gates: Retained<Kernel>,
     /// For tables too long to go inline, one behind the other, and how much is there.
@@ -88,7 +89,7 @@ struct Gates {
 
 impl Gates {
     /// A wave's records at once; `at`: where in `tables` a long table goes.
-    fn encode(
+    pub(super) fn encode(
         &self,
         e: &ComputeEncoder,
         records: &[GateRecord<'_>],
@@ -169,7 +170,10 @@ fn pass_loop(
 impl Metal {
     /// None: the submitting thread makes the calls, as without the switch.
     fn way<'a>(&self, cb: &'a CommandBuffer, reader: Option<&Arc<()>>) -> Option<Way<'a>> {
-        let mode = DISPATCHES.mode();
+        let mode = match DISPATCHES.mode() {
+            Mode::Off => PASSES.mode(),
+            mode => mode,
+        };
         // The traces of failed command buffers and of gates are kept by that thread.
         if mode == Mode::Off || self.trace_fails || self.gate_stats.is_some() {
             return None;
@@ -182,7 +186,7 @@ impl Metal {
         })
     }
 
-    fn gates_for(&self, records: usize, set_on_queue: bool) -> Result<Gates, String> {
+    pub(super) fn gates_for(&self, records: usize, set_on_queue: bool) -> Result<Gates, String> {
         let bytes = records * GATE_STRIDE;
         // Each table there is over 4 KiB: rounding up its place takes less than a sixteenth more.
         let room = bytes + bytes / 16;

@@ -134,6 +134,7 @@ fn convert_program() -> Vec<u32> {
 
 #[test]
 fn f32_to_f16_every_input_rounds_as_the_console() {
+    if super::ran_without_shader_opt("f16_round_tests::f32_to_f16_every_input_rounds_as_the_console") { return }
     every_input(false, console_f16);
 }
 

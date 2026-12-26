@@ -1841,7 +1841,8 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             // The scan on several threads keeps no such views: what only an old one names would look like its fault.
             scan.forget_guest_bufs();
         }
-        lists.each(|l| {
+        let split_alone = split.is_some() && first.is_none();
+        let mut visit = |scan: &mut HeapDrawScan<Metal>, fast_verify: &mut Option<HeapDrawScan<Metal>>| lists.each(|l| {
             for (seg_list, _) in &l.done {
                 scan.visit_native_list(t, seg_list);
                 if let Some(fs) = fast_verify.as_mut() {
@@ -1852,7 +1853,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             if let Some(fs) = fast_verify.as_mut() {
                 fs.visit_native_list(t, &l.list);
             }
-            if split.is_some() && first.is_none() {
+            if split_alone {
                 return;
             }
             seen_cmds.clear();
@@ -1936,9 +1937,14 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 }
             }
         });
+        visit(&mut scan, &mut fast_verify);
         match (split, first) {
             (Some((lists, m)), Some(first)) => {
-                list_split::compare(t, lists, m.threads, &first, &scan);
+                list_split::compare(t, lists, m.threads, &first, &scan, || {
+                    let mut again = HeapDrawScan::new_fast(t.host.memory(), true);
+                    visit(&mut again, &mut None);
+                    again.found_sorted_by_work()
+                });
             }
             (Some((lists, m)), None) => list_split::scan(t, lists, &mut scan, m.threads),
             _ => {}

@@ -12,7 +12,8 @@
 //! Cost: two tiny dispatches and an empty draw a frame.
 //!
 //! The interpolation's other passes are here too: the copy of the title's motion MetalFX can take
-//! ([`CutDetector::motion`]), and what stands still at the picture's lower edge ([`LowerEdge`]).
+//! ([`CutDetector::motion`]), and what stands still at the picture's lower edge ([`LowerEdge`]),
+//! in part ported from WinMac (sahib453/WinMac), tools/metal/bridge/fg-settle-source.h.
 
 use crate::frame_time::{Metric, count};
 use crate::present_interp::when_done;
@@ -89,15 +90,19 @@ static float3 around(texture2d<float> t, float2 uv) {
             sum += t.sample(s, uv + (float2(x, y) - 1.5) * 5.0 / float2(1920.0, 1080.0), level(0)).rgb;
     return sum / 16.0;
 }
+// Half the motion of what is at `uv`, from where it is in the newer picture: at its edge if it left.
+static float2 half_way(texture2d<float> motion, float2 uv) {
+    constexpr sampler texel(filter::nearest, address::clamp_to_edge);
+    float2 size = float2(motion.get_width(), motion.get_height()), back = 0.0;
+    for (int i = 0; i < 3; i++) back = motion.sample(texel, uv - back, level(0)).xy / size / 2.0;
+    return back;
+}
 fragment float4 edge_fragment(Out in [[stage_in]],
                               texture2d<float> older [[texture(0)]],
                               texture2d<float> newer [[texture(1)]],
                               texture2d<float> motion [[texture(2)]]) {
-    constexpr sampler texel(filter::nearest, address::clamp_to_edge);
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    // Half the motion of what is here, from where it is in the newer picture: at its edge if it left.
-    float2 size = float2(motion.get_width(), motion.get_height()), back = 0.0;
-    for (int i = 0; i < 3; i++) back = motion.sample(texel, in.uv - back, level(0)).xy / size / 2.0;
+    float2 back = half_way(motion, in.uv);
     if (in.uv.y - back.y <= 1.0) {
         discard_fragment();
         return 0.0;
@@ -109,20 +114,81 @@ fragment float4 edge_fragment(Out in [[stage_in]],
     if (kept == 0.0) discard_fragment();
     return float4((older.sample(s, in.uv, level(0)).rgb + newer.sample(s, in.uv, level(0)).rgb) / 2.0, kept);
 }
+// As `around`, with 4 samples.
+static float3 near(texture2d<float> t, float2 uv) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float3 sum = 0.0;
+    for (int i = 0; i < 4; i++)
+        sum += t.sample(s, uv + (float2(i & 1, i >> 1) - 0.5) * 9.0 / float2(1920.0, 1080.0), level(0)).rgb;
+    return sum / 4.0;
+}
+// The light that stays at `uv`, the darker of the two pictures, so that no line passing by counts;
+// `w` is how alike they are.
+static float4 light(texture2d<float> older, texture2d<float> newer, float2 uv) {
+    float3 a = near(older, uv) + 0.01, b = near(newer, uv) + 0.01;
+    float la = dot(a, float3(1.0)), lb = dot(b, float3(1.0));
+    return float4(la < lb ? a : b, 1.0 - smoothstep(0.25, 0.6, abs(log(la / lb))));
+}
+fragment float4 road_fragment(Out in [[stage_in]],
+                              texture2d<float> older [[texture(0)]],
+                              texture2d<float> newer [[texture(1)]],
+                              texture2d<float> motion [[texture(2)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    // What moves by more than half the picture in a frame is not followed; the own car is in the lower half.
+    if (all(abs(in.uv - 0.5) < 0.25) && in.uv.y < 0.5) {
+        discard_fragment();
+        return 0.0;
+    }
+    // Half the motion as in `half_way`, but of the point where the way of what is here leaves the newer
+    // picture: a line on the road goes on without a bend.
+    constexpr sampler texel(filter::nearest, address::clamp_to_edge);
+    float2 size = float2(motion.get_width(), motion.get_height()), back = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float2 inside = select(1.0 - in.uv, in.uv, back > 0.0) / max(abs(back), 1e-6);
+        back = motion.sample(texel, in.uv - back * min3(1.0, inside.x, inside.y), level(0)).xy / size / 2.0;
+    }
+    // Fades in over the last rows and columns that the newer picture still has.
+    float2 out = abs(in.uv - back - 0.5) - 0.5;
+    float gone = smoothstep(-0.04, 0.0, max(out.x, out.y));
+    // Whether the own car, which stands still, is where this came from: then the older picture does not have it.
+    float2 now = back * size * 2.0, was = motion.sample(texel, in.uv + back, level(0)).xy;
+    bool hidden = length(now) > 4.0 && length(was) < length(now) / 8.0;
+    if (all(back == 0.0) || (gone == 0.0 && !hidden)) {
+        discard_fragment();
+        return 0.0;
+    }
+    bool left = max(out.x, out.y) > 0.0;
+    float2 from = hidden && !left ? in.uv - back : in.uv + back;
+    float3 stay = (older.sample(s, in.uv, level(0)).rgb + newer.sample(s, in.uv, level(0)).rgb) / 2.0;
+    if (hidden && left) return float4(stay, 1.0);
+    float3 road = (hidden ? newer : older).sample(s, from, level(0)).rgb;
+    float4 here = light(older, newer, in.uv), there = light(older, newer, from);
+    // Only the own car's shadow stays, and nothing of it is at the sides.
+    float keep = hidden ? 1.0 : out.y > out.x ? here.w : 0.0;
+    float other = abs(log(dot(here.rgb, float3(1.0)) / dot(there.rgb, float3(1.0))));
+    return float4(mix(road, stay, keep * smoothstep(0.15, 0.45, other)), hidden ? 1.0 : gone);
+}
 "#;
 
-/// Whether an A/B phase turned [`LowerEdge`] off. It cannot turn it on: on is what the run was
-/// started with.
-static EDGE_OFF: AtomicBool = AtomicBool::new(false);
+/// Whether an A/B phase turned [`LowerEdge`] off, without and with `road`. It cannot turn it on: on
+/// is what the run was started with.
+static EDGE_OFF: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 pub fn set_lower_edge(on: Option<bool>) {
-    EDGE_OFF.store(on == Some(false), Relaxed);
+    EDGE_OFF[0].store(on == Some(false), Relaxed);
 }
 
-/// Whether [`LowerEdge`] is drawn now.
-pub(crate) fn lower_edge() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::PRESENT_LOWER_EDGE.on()) && !EDGE_OFF.load(Relaxed)
+pub fn set_road_edge(on: Option<bool>) {
+    EDGE_OFF[1].store(on == Some(false), Relaxed);
+}
+
+/// Whether [`LowerEdge`] is drawn now, and if so its `road`.
+pub(crate) fn lower_edge() -> Option<bool> {
+    use baremetal_core::switches::{PRESENT_LOWER_EDGE, PRESENT_ROAD_EDGE};
+    static ON: OnceLock<[bool; 2]> = OnceLock::new();
+    let on = ON.get_or_init(|| [PRESENT_LOWER_EDGE.on(), PRESENT_ROAD_EDGE.on()]);
+    let now = |road: bool| on[road as usize] && !EDGE_OFF[road as usize].load(Relaxed);
+    [true, false].into_iter().find(|&road| now(road))
 }
 
 /// What stands still on the screen stays in its place along the generated picture's lower edge.
@@ -135,12 +201,27 @@ pub(crate) fn lower_edge() -> bool {
 /// the newer one there, nor between them, though what it brings is still in its old place in the
 /// newer one, it fades in the mean of the two real pictures. A line on the road is gone from its
 /// old place and stays as MetalFX has it.
+///
+/// With `road` the whole strip is drawn anew. Above it MetalFX has the newer picture, moved by the
+/// motion of the road that comes to stand there; in it the older one, moved by the motion of the
+/// road that is there in the newer one, which is slower: the farther the road goes in a frame, the
+/// larger the jump between them, over the whole width (some 28 pixels at 2 m a frame,
+/// `a_fast_road_at_the_lower_edge`). So the shader takes the motion from the same road above and in
+/// the strip, and where the light that stays is another than where the road was, the mean of the two
+/// real pictures. How it knows that light is ported from WinMac.
+///
+/// The same jump stands at the left and right edge, there without the light, which is the own car's
+/// shadow. And where the own car hid the road in the older picture, MetalFX takes single pixels of
+/// its paint for the road that came out behind it: there the shader takes the newer picture, and
+/// where neither has the road, the mean of the two.
 pub(crate) struct LowerEdge<'a> {
     pub(crate) older: &'a ProtocolObject<dyn MTLTexture>,
     /// The title's motion as [`CutDetector::motion`] leaves it.
     pub(crate) motion: &'a ProtocolObject<dyn MTLTexture>,
     /// Which of the two counts of changed pixels is this frame's.
     pub(crate) slot: usize,
+    /// Draw the whole strip anew, those at the sides and what came out behind the own car.
+    pub(crate) road: bool,
 }
 
 /// The pixels [`LowerEdge`] changed at slot `slot` of `kept`, once its command buffer is done.
@@ -161,6 +242,8 @@ pub(crate) struct CutDetector {
     copy: Option<Draw>,
     /// [`LowerEdge`]'s draw, made for the output's format.
     edge: Option<Draw>,
+    /// The same with [`LowerEdge::road`].
+    road: Option<Draw>,
     /// The pixels it changed at the frame of each slot, eight bytes each.
     kept: Buffer,
     /// The grid of each picture slot (the interpolator's two pictures).
@@ -196,6 +279,7 @@ impl CutDetector {
             library,
             copy: None,
             edge: None,
+            road: None,
             kept: buffer(16)?,
             luma: [buffer(grid)?, buffer(grid)?],
             diff: [buffer(4)?, buffer(4)?],
@@ -285,8 +369,12 @@ impl CutDetector {
         if self.copy.as_ref().is_none_or(|(f, _)| *f != format) {
             self.copy = Some((format, self.pipeline(&cb.device(), format, "cut_fragment", false)?));
         }
-        if edge.is_some() && self.edge.as_ref().is_none_or(|(f, _)| *f != format) {
-            self.edge = Some((format, self.pipeline(&cb.device(), format, "edge_fragment", true)?));
+        if let Some(LowerEdge { road, .. }) = edge {
+            let (made, name) = if road { (&self.road, "road_fragment") } else { (&self.edge, "edge_fragment") };
+            if made.as_ref().is_none_or(|(f, _)| *f != format) {
+                let made = Some((format, self.pipeline(&cb.device(), format, name, true)?));
+                *(if road { &mut self.road } else { &mut self.edge }) = made;
+            }
         }
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: colour attachment 0 always exists.
@@ -300,12 +388,14 @@ impl CutDetector {
         let e = cb
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("no render encoder")?;
-        if let (Some(edge), Some((_, pipe))) = (edge, &self.edge) {
+        if let Some(edge) = edge
+            && let Some((_, pipe)) = if edge.road { &self.road } else { &self.edge }
+        {
             let (width, height) = (output.width(), output.height());
             let below = |y| MTLScissorRect { x: 0, y, width, height: height - y };
             e.setRenderPipelineState(pipe);
             // What moves by more than half the picture's height in a frame is not followed.
-            e.setScissorRect(below(height * 3 / 4));
+            e.setScissorRect(below(if edge.road { 0 } else { height * 3 / 4 }));
             e.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, edge.slot * 8);
             // SAFETY: the fragment's textures 0 to 2; the three vertices are made in the shader.
             unsafe {
@@ -317,7 +407,8 @@ impl CutDetector {
             e.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
             e.setScissorRect(below(0));
             let kept = self.kept.clone();
-            when_done(cb, move |_, _| count(Metric::InterpEdgePx, changed(&kept, edge.slot)));
+            let metric = if edge.road { Metric::InterpRoadPx } else { Metric::InterpEdgePx };
+            when_done(cb, move |_, _| count(metric, changed(&kept, edge.slot)));
         }
         let Some((_, pipe)) = &self.copy else {
             unreachable!("made above")

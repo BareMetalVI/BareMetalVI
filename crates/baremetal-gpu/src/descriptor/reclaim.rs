@@ -23,7 +23,33 @@ const SLICE_FREES: usize = 256;
 /// it, a pass holds the lock for at most about a quarter of its time.
 const REST: u32 = 3;
 
-pub(super) fn on() -> bool {
+#[cfg(test)]
+thread_local! {
+    /// [`on`] for this thread, whatever the switch says (unit tests).
+    static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces [`on`] on this thread until the guard drops (unit tests).
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn force(on: bool) -> Forced {
+    Forced(FORCED.with(|f| f.replace(Some(on))))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct Forced(Option<bool>);
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for Forced {
+    fn drop(&mut self) {
+        FORCED.with(|f| f.set(self.0));
+    }
+}
+
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCED.with(std::cell::Cell::get) {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = baremetal_core::switches::VIEWS_RECLAIM.on();
@@ -704,6 +730,8 @@ mod tests {
             list: Vec::new(),
             index: Default::default(),
             by_resource: Default::default(),
+            #[cfg(target_os = "macos")]
+            of_texture: Default::default(),
             free: Vec::new(),
             reclaim: Marks::new(),
         };

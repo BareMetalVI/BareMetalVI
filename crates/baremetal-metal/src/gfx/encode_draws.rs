@@ -168,7 +168,7 @@ pub(super) fn compare(
 
 /// Whether `encode_render_draws_slice` may refuse the pass for `d`: only the submitting thread can
 /// still tell its caller.
-fn refused(d: &Draw<'_, Metal>) -> bool {
+pub(super) fn refused(d: &Draw<'_, Metal>) -> bool {
     (d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }))
         || (d.indirect.is_some()
             && d.index_buffer.is_none()

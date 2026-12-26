@@ -9,8 +9,8 @@ Unset: one form, as always.
 ## Values
 
 A decimal sum of `BAREMETAL_SHADER_OPT` bits. The second form has them besides the launch value's: it can add a bit, not
-take one away. Only bits the translator also reads from `Options::shader_opt` do anything: 2048, 131072, 2097152, 4194304,
-8388608, 16777216, 33554432 and 8192.
+take one away. Only bits the translator also reads from `Options::shader_opt` do anything: 8, 16, 2048, 65536, 131072, 524288, 2097152,
+4194304, 8388608, 16777216, 33554432 and 8192.
 
 8192 is made for this switch: the second form of a program that writes a buffer goes without the converter's bounds
 checks and has its own. The first form stands in at each dispatch where a buffer is shorter than the second's reads at

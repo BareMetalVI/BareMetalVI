@@ -37,6 +37,8 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) joins: RefCell<Vec<Vec<(usize, usize)>>>,
     /// The host textures that do not hold only zeros.
     pub(in crate::native) filled: RefCell<std::collections::HashSet<usize>>,
+    /// Whether what textures hold packs well.
+    pub(in crate::native) packs: Cell<bool>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
@@ -224,6 +226,20 @@ impl DescriptorBackend for Recording {
         let (answer, answered) = std::sync::mpsc::channel();
         answer.send(textures.map(|t| !self.filled.borrow().contains(t)).collect()).unwrap();
         answered
+    }
+    /// A texture that holds something packs to one byte.
+    fn pack_textures<'a>(&self, textures: impl Iterator<Item = &'a usize>) -> std::sync::mpsc::Receiver<Vec<Option<Packed>>> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let pack = |t| self.packs.get().then(|| Packed { pieces: vec![[u8::from(self.filled.borrow().contains(t))].into()], bytes: 1 });
+        answer.send(textures.map(pack).collect()).unwrap();
+        answered
+    }
+    fn unpack_texture(&self, packed: &Packed, texture: &usize) -> bool {
+        if packed.pieces[0][0] != 0 { self.filled.borrow_mut().insert(*texture); }
+        true
+    }
+    fn holds_packed(&self, packed: &Packed, texture: &usize) -> bool {
+        (packed.pieces[0][0] != 0) == self.filled.borrow().contains(texture)
     }
     fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Self::Descriptor) {
         self.writes.set(self.writes.get() + 1);
@@ -2121,6 +2137,8 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
     use baremetal_formats::texture::Swizzle;
     let mut t = Title::new(Recording::default(), Default::default());
     t.covered_clear = false; // Pin upstream's wait; the default clearing path is tested below.
+    // Its textures have no views of their own, which would make their notes go.
+    let _notes_stay = crate::descriptor::reclaim::force(false);
     let memory = vec![0x44u32; 16384];
     let base = memory.as_ptr() as usize;
     let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
@@ -2176,8 +2194,10 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
 /// Synthetic title memory and descriptors; Recording never asks for a Metal device.
 pub(in crate::native) struct CoveredCopies {
     pub(in crate::native) title: crate::native::title::Title<Recording>,
-    memory: Vec<u32>,
+    pub(in crate::native) memory: Vec<u32>,
     records: [u32; 8],
+    /// Its textures have no views of their own, which would make their notes go (`textures::dead_notes`).
+    _notes_stay: crate::descriptor::reclaim::Forced,
 }
 
 impl CoveredCopies {
@@ -2189,7 +2209,7 @@ impl CoveredCopies {
         let base = memory.as_ptr() as usize;
         let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
         title.host.memory.mapped(base, pool.len, &pool, 0);
-        Self { title, memory, records: [0; 8] }
+        Self { title, memory, records: [0; 8], _notes_stay: crate::descriptor::reclaim::force(false) }
     }
 
     pub(in crate::native) fn place(&mut self, at: usize, size: u32) -> usize {
@@ -3318,6 +3338,54 @@ fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
     }
     assert_eq!(h.backend.replays.get(), hits + 1, "evicted view is decoded then reusable again");
     assert_eq!(heap.heap.borrow()[&1], (0x3000_0000, 4));
+}
+
+/// `BAREMETAL_MIRROR_INDEX_TRIM`: views cached again and again, in a cache that never fills, leave no more notes than its bound
+/// allows, and an entry still goes with its texture and its mapping.
+#[test]
+fn the_index_of_a_mirror_cache_that_never_fills_stays_small() {
+    use crate::descriptor::View;
+    let most = |mode, unmap: bool| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_mirrors, h.fast_buffers, h.mirror_index_trim, h.mirror_cache_limit, h.slots.named) = (true, false, mode, 8, false);
+        let records = [0u32; 8 * 4];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+        h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+        let key = start as usize;
+        h.register_texture(key, &Rc::new(11));
+        crate::descriptor::record(start, View::Shader(key, None));
+        crate::descriptor::record(start + 32, View::Constant(0x7000_0000, 256));
+        let mut most = 0;
+        for _ in 0..100 * mirror_cache::INDEX_ROUNDS {
+            for (index, at) in [start, start + 32].into_iter().enumerate() {
+                h.mirror_cache.borrow_mut().remove(&record_at(at));
+                heap.mirrored.borrow_mut().remove(&index);
+                assert!(h.mirror(at).unwrap());
+            }
+            most = most.max(h.mirror_cache_index.borrow().notes());
+        }
+        assert_eq!(h.mirror_cache.borrow().len(), 2);
+        if unmap {
+            h.memory.unmapped(0x7000_0000, 65536);
+            h.refresh_spans();
+            assert!(!h.mirror_cache.borrow().contains_key(&record_at(start + 32)));
+        } else {
+            h.release_resource(key);
+            assert!(!h.mirror_cache.borrow().contains_key(&record_at(start)));
+        }
+        crate::descriptor::forget(key);
+        most
+    };
+    let rounds = 100 * mirror_cache::INDEX_ROUNDS;
+    for unmap in [false, true] {
+        assert!(most(mirror_cache::PrepMode::Off, unmap) >= 2 * rounds, "without it every time is noted");
+        for mode in [mirror_cache::PrepMode::On, mirror_cache::PrepMode::Verify] {
+            // An entry has three notes at most.
+            assert!(most(mode, unmap) <= 3 * (mirror_cache::INDEX_ROUNDS * 8 + 1));
+        }
+    }
 }
 
 /// `BAREMETAL_MIRROR_CACHE_KEEP`: what the last frames used stays in a full cache, three quarters of its room at most, and still goes
@@ -5453,7 +5521,7 @@ fn an_emptied_slot_lets_its_span_go_after_the_work_before_it() {
     for on in [false, true] {
         let mut h = NativeHost::new(Recording::default());
         h.lost_wraps = on.then(Default::default);
-        let pools = [1, 2].map(|id| PoolInfo { id, base: id as usize * 0x1000_0000, len: PAGE, memory_entry: None });
+        let pools = [1, 2].map(|id| PoolInfo { id, base: id * 0x1000_0000, len: PAGE, memory_entry: None });
         for i in 0..5 {
             for (p, pool) in pools.iter().enumerate() { h.memory.mapped(VA as usize + (2 * i + p) * PAGE, PAGE, pool, 0); }
         }
@@ -5466,6 +5534,7 @@ fn an_emptied_slot_lets_its_span_go_after_the_work_before_it() {
             assert!(h.mirror(slot(i)).unwrap());
             Rc::downgrade(h.spans.borrow()[&((VA as usize) + 2 * i * PAGE, 2 * PAGE)].buf.release.as_ref().unwrap())
         };
+        // SAFETY: slot `i` lies in `records`, which outlives the loop's turn.
         let write = |i: usize, link: u32| unsafe { (slot(i) as *mut [u32; 3]).write_volatile([link, 0, 0]) };
         let submit = |n: u64, work: (u64, u64)| {
             h.submissions.set(n);

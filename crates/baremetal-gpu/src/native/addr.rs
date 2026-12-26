@@ -39,24 +39,35 @@ pub const PAIRS: usize = 256;
 pub const RESERVED: usize = 2 * PAIRS;
 /// Pairs of views used when sub-pool chunking (`BAREMETAL_POOL_CHUNKS`) is enabled.
 pub const CHUNKED_PAIRS: usize = 2048;
-/// Entries the host adds to every resource heap when sub-pool chunking is enabled.
-pub const CHUNKED_RESERVED: usize = 2 * CHUNKED_PAIRS;
+/// The same for pieces under 4 MiB, of which there are more.
+pub const SMALL_PAIRS: usize = 8 * CHUNKED_PAIRS;
 
-/// Reserved heap entries for `chunked` mode.
-#[inline]
-pub fn reserved_for(chunked: bool) -> usize {
-    if chunked { CHUNKED_RESERVED } else { RESERVED }
+/// Bytes of the pieces that `BAREMETAL_POOL_CHUNKS` wraps the pools in; 0: whole.
+pub fn piece_bytes(setting: Option<&str>) -> u64 {
+    match setting {
+        Some("1") => 4 << 20,
+        Some("2") => 16 << 20,
+        Some("3") => 8 << 20,
+        Some("4") => 2 << 20,
+        Some("5") => 1 << 20,
+        _ => 0,
+    }
+}
+
+/// Pairs of views for pools in pieces of `bytes`.
+pub fn pairs_for(bytes: u64) -> usize {
+    match bytes {
+        0 => PAIRS,
+        1..0x40_0000 => SMALL_PAIRS,
+        _ => CHUNKED_PAIRS,
+    }
 }
 
 /// Active reserved heap entries for the current `BAREMETAL_POOL_CHUNKS` setting.
 pub fn active_reserved() -> usize {
     static ACTIVE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ACTIVE.get_or_init(|| {
-        let chunked = matches!(
-            baremetal_core::switches::POOL_CHUNKS.var().ok().as_deref(),
-            Some("1" | "2" | "3")
-        );
-        reserved_for(chunked)
+        2 * pairs_for(piece_bytes(baremetal_core::switches::POOL_CHUNKS.var().ok().as_deref()))
     })
 }
 

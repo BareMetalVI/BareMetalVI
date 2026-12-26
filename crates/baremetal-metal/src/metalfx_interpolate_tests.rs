@@ -40,7 +40,7 @@ pub(crate) fn gpu() -> Option<(Metal, Queue)> {
     Some((m, queue))
 }
 
-fn texture(
+pub(crate) fn texture(
     m: &Metal,
     format: MTLPixelFormat,
     [w, h]: [usize; 2],
@@ -59,12 +59,12 @@ fn texture(
 }
 
 /// What the tests give every input: read, write and render, more than MetalFX asks for.
-fn all_usage() -> MTLTextureUsage {
+pub(crate) fn all_usage() -> MTLTextureUsage {
     MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget
 }
 
 /// A private texture holding `bytes` (rows of `row` bytes).
-fn filled(m: &Metal, q: &Queue, format: MTLPixelFormat, size: [usize; 2], bytes: &[u8]) -> Tex {
+pub(crate) fn filled(m: &Metal, q: &Queue, format: MTLPixelFormat, size: [usize; 2], bytes: &[u8]) -> Tex {
     let usage = match format {
         // No shader writes a depth texture.
         MTLPixelFormat::Depth32Float => all_usage() - MTLTextureUsage::ShaderWrite,
@@ -166,7 +166,7 @@ pub(crate) fn read(m: &Metal, q: &Queue, t: &Tex) -> Vec<u8> {
 }
 
 /// The colours of RGBA8 texture `t`, row by row.
-fn read_rgb(m: &Metal, q: &Queue, t: &Tex) -> Vec<u8> {
+pub(crate) fn read_rgb(m: &Metal, q: &Queue, t: &Tex) -> Vec<u8> {
     let (w, h) = (t.width(), t.height());
     let dst = m
         .dev
@@ -970,7 +970,7 @@ fn saved_frames_are_made_again() {
 }
 
 /// The value of half-float bits.
-fn from_half(bits: u16) -> f32 {
+pub(crate) fn from_half(bits: u16) -> f32 {
     let sign = if bits >> 15 == 0 { 1.0 } else { -1.0 };
     let (exp, frac) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023) / 1024.0);
     match exp {
@@ -980,7 +980,7 @@ fn from_half(bits: u16) -> f32 {
 }
 
 /// [`half`] for any value: small ones are 0, large ones the largest.
-fn to_half(v: f32) -> u16 {
+pub(crate) fn to_half(v: f32) -> u16 {
     if v.abs() < 1.0 / 16384.0 { 0 } else { half(v.clamp(-65504.0, 65504.0)) }
 }
 

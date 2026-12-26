@@ -1,6 +1,7 @@
 //! Mach VM implementation of `mem`.
 
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 type KernReturn = i32;
 type MachPort = u32;
@@ -229,6 +230,43 @@ pub unsafe fn alloc(at: Option<usize>, len: usize, prot: Protect) -> io::Result<
         return Err(e);
     }
     Ok(p)
+}
+
+/// `len` zeroed bytes straight from the kernel, of which only the pages that are written cost memory. malloc zeroes a
+/// block that it had freed before by hand, and so touches all of it (#8). `tag` is a `VM_MEMORY_MALLOC_*` that macOS's
+/// malloc does not use itself: the memory trace counts the pages as plain memory, under their own number.
+/// [`release_fresh`] gives them back.
+pub fn fresh(len: usize, tag: FreshTag) -> io::Result<*mut u8> {
+    let mut addr = 0;
+    // SAFETY: allocates fresh address space anywhere.
+    check("mach_vm_allocate", unsafe {
+        mach_vm_allocate(task(), &mut addr, len as u64, VM_FLAGS_ANYWHERE | (tag as i32) << 24)
+    })?;
+    FRESH.fetch_add(len, Relaxed);
+    Ok(addr as *mut u8)
+}
+
+/// Unmaps what [`fresh`] made.
+///
+/// # Safety
+/// `addr` and `len` are of one call of [`fresh`], and nothing uses the range afterwards.
+pub unsafe fn release_fresh(addr: *mut u8, len: usize) -> io::Result<()> {
+    // SAFETY: forwarded from the caller.
+    check("mach_vm_deallocate", unsafe { mach_vm_deallocate(task(), addr as u64, len as u64) })?;
+    FRESH.fetch_sub(len, Relaxed);
+    Ok(())
+}
+
+/// The bytes [`fresh`] has out now.
+pub static FRESH: AtomicUsize = AtomicUsize::new(0);
+
+/// Whose pages [`fresh`] makes.
+#[derive(Clone, Copy)]
+pub enum FreshTag {
+    /// The guest stacks (`VM_MEMORY_MALLOC_HUGE`).
+    Stack = 4,
+    /// The title's audio heap (`VM_MEMORY_SBRK`).
+    Audio = 5,
 }
 
 /// Makes code just written to `[addr, addr + len)` visible to the CPU. Only

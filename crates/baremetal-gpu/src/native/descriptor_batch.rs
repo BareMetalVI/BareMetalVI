@@ -77,6 +77,11 @@ impl Check {
             return;
         }
         #[cfg(target_os = "macos")]
+        if host.slots.local() != PrepMode::Off && host.slots.on.get() && host.slots.keep
+            && host.locally_covered(root, binding) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
         frame_time::count(Metric::SlotLate, 1);
         #[cfg(target_os = "macos")]
         if let Some(mut late) = self.late.take() {

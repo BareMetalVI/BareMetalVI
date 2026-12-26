@@ -389,6 +389,8 @@ pub struct TitleViews {
     /// by one since a change. A view over such quiet memory alone is not filed: a change there makes
     /// its look rebuild the index first. Empty without `BAREMETAL_SMALL_CUTS`: every view is filed.
     hot: Vec<u32>,
+    /// `BAREMETAL_FOLLOW_TRIM`: [`Self::trim`] at each look and rebuild.
+    trim: bool,
 }
 
 /// See [`TitleViews::lend`].
@@ -445,6 +447,18 @@ impl TitleViews {
             held: 0,
             rebuild: false,
             hot: Vec::new(),
+            trim: baremetal_core::switches::FOLLOW_TRIM.on(),
+        }
+    }
+
+    /// Gives back what a list of the index has beyond four times what is in it: each else keeps the room of its longest
+    /// moment, 145 MiB after 12 minutes of driving for at most some 8 MiB of entries.
+    fn trim(list: &mut Vec<usize>) {
+        let (had, room) = (list.capacity(), 4 * list.len() + 1024);
+        if had > room {
+            list.shrink_to(room);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FollowTrimmedKb, ((had - list.capacity()) * size_of::<usize>()) as u64 >> 10);
         }
     }
 
@@ -617,8 +631,9 @@ impl TitleViews {
                 self.held += 1;
             }
             self.large.retain(|_, bucket| !bucket.is_empty());
+            if self.trim { self.small.values_mut().chain(self.large.values_mut()).for_each(Self::trim); }
         }
-        let entries = &self.entries;
+        let (entries, trim) = (&self.entries, self.trim);
         let mut found = Vec::new();
         let mut dropped = 0usize;
         self.large.retain(|&(lo, hi), bucket| {
@@ -664,6 +679,7 @@ impl TitleViews {
                     _ => false,
                 });
                 dropped += before - list.len();
+                if trim { Self::trim(list); }
             };
             if mibs.end() - mibs.start() < self.small.len() as u64 {
                 mibs.for_each(|mib| if let Some(list) = self.small.get_mut(&mib) { look(mib, list) });
@@ -714,14 +730,45 @@ pub struct Shown {
     entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+    /// How many lists `entries` may have before those that no entry shows any more go.
+    trim_at: usize,
 }
 
 impl Shown {
+    const LISTS: usize = 4096;
+
     /// Entry `index` now shows title texture `key`.
     #[inline]
     pub(super) fn show(&mut self, index: usize, key: usize) {
-        if self.of.insert(index, key) != Some(key) { list_entry(&mut self.entries, |i| self.of.get(i), key, index); }
+        if self.of.insert(index, key) != Some(key) {
+            list_entry(&mut self.entries, |i| self.of.get(i), key, index);
+            if self.entries.len() > self.trim_at { self.trim(); }
+        }
     }
+}
+
+impl Shown {
+    /// The list of a texture that another took the address of would stay: nothing releases that key again.
+    #[cold]
+    fn trim(&mut self) {
+        let of = &self.of;
+        self.entries.retain(|key, list| list.iter().any(|i| of.get(i) == Some(key)));
+        // Twice as many again, so that a list added costs the same however many there are.
+        self.trim_at = (self.entries.len() * 2).max(Self::LISTS);
+        self.entries.shrink_to(self.trim_at);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lists_of_textures_no_entry_shows_any_more_go() {
+    let mut shown = Shown { of: Packed::new(4, false), entries: Default::default(), gone: Default::default(), trim_at: Shown::LISTS };
+    shown.show(0, 7);
+    for key in 100..100 + 10 * Shown::LISTS {
+        shown.show(1, key);
+    }
+    assert!(shown.entries.len() <= Shown::LISTS, "{} lists for 2 entries", shown.entries.len());
+    assert_eq!(shown.entries[&7], [0]);
 }
 
 /// [`NativeHeap::images`]: read only once the entries asked about are settled, as a light one is not in it.
@@ -729,7 +776,7 @@ pub struct Images(std::cell::RefCell<Shown>);
 
 impl Images {
     pub fn new(count: usize, dense: bool) -> Self {
-        Self(std::cell::RefCell::new(Shown { of: Packed::new(count, dense), entries: Default::default(), gone: Default::default() }))
+        Self(std::cell::RefCell::new(Shown { of: Packed::new(count, dense), entries: Default::default(), gone: Default::default(), trim_at: Shown::LISTS }))
     }
 
     pub(super) fn borrow(&self, _: NotLight) -> std::cell::Ref<'_, Shown> { self.0.borrow() }
@@ -810,6 +857,14 @@ impl SpannedEntries {
         self.counts.keys().copied()
     }
 
+    /// Collects all live entry indices that show a buffer in `gone`, and forgets those buffers.
+    pub fn take(&mut self, gone: &[super::host::SpanRef], out: &mut Vec<usize>) {
+        for span in gone {
+            let entries = self.by_ref.remove(span).unwrap_or_default();
+            out.extend(entries.into_iter().filter(|i| self.of.get(i) == Some(span)));
+        }
+    }
+
     /// Collects all live entry indices whose `(key, version)` no longer matches `versions`,
     /// pruning stale buckets in O(distinct spans + stale entries).
     pub fn collect_stale(
@@ -885,7 +940,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// The entries that show title texture `resource`, which they stop showing.
     pub(super) fn take_entries(&self, resource: usize, _: NotLight) -> Vec<usize> {
-        let Shown { of, entries, gone } = &mut *self.images.borrow_mut();
+        let Shown { of, entries, gone, .. } = &mut *self.images.borrow_mut();
         let mut listed = entries.remove(&resource).unwrap_or_default();
         listed.retain(|i| of.get(i) == Some(&resource));
         listed.sort_unstable();
@@ -922,6 +977,19 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     /// once: the title has made a texture at that address again.
     pub fn take_gone(&self, resource: usize) -> Vec<usize> {
         self.images.borrow_mut().gone.remove(&resource).unwrap_or_default()
+    }
+
+    /// The textures [`Self::gone_of`] has entries of.
+    #[cfg(target_os = "macos")]
+    pub(super) fn gone_keys(&self) -> Vec<usize> {
+        self.images.0.borrow().gone.keys().copied().collect()
+    }
+
+    /// Lists of entries by texture, shown and given up (the memory trace).
+    #[cfg(target_os = "macos")]
+    pub(super) fn image_lists(&self) -> [usize; 2] {
+        let images = self.images.0.borrow();
+        [images.entries.len(), images.gone.len()]
     }
 
     /// Entry `index` now shows host-memory buffer `resource` (`None`: anything else).
@@ -4393,6 +4461,25 @@ mod title_view_tests {
         }
     }
 
+    /// `BAREMETAL_FOLLOW_TRIM`: views that all move from one MiB to the next leave no room behind in the lists there.
+    #[test]
+    fn lists_of_the_view_index_give_back_the_room_of_their_longest_moment() {
+        const VIEWS: usize = 50_000;
+        let room = |trim: bool| {
+            let mut v = TitleViews::new(VIEWS, true);
+            v.trim = trim;
+            for mib in 1..=64u64 {
+                for i in 0..VIEWS { v.insert(i, ((mib << 20) + 16 * i as u64, 16, None)); }
+                let at = (mib as usize) << 20;
+                assert_eq!(v.near(&[(at, at + VIEWS * 16)]).len(), VIEWS, "trim {trim}");
+            }
+            v.small.values().map(Vec::capacity).sum::<usize>()
+        };
+        let (kept, trimmed) = (room(false), room(true));
+        assert!(kept > 60 * VIEWS, "{kept}");
+        assert!(trimmed < 16 * VIEWS, "{trimmed}");
+    }
+
     /// `BAREMETAL_SMALL_CUTS` files fewer views and still finds each one over a changed page:
     /// in memory that never changed before or not for long, over two blocks, and after a switch.
     #[test]
@@ -4408,6 +4495,7 @@ mod title_view_tests {
         };
         let mut all = TitleViews::new(SLOTS as usize, true);
         let mut cut = TitleViews::new(SLOTS as usize, true);
+        cut.trim = true;
         let (mut filed, mut woken, mut cooled, mut hits) = ([0, 0], 0, 0, 0);
         for step in 0..6000u64 {
             cut.skip_quiet(step % 1500 < 1400);

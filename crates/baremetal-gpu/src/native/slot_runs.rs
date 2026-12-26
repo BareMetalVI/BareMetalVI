@@ -69,6 +69,11 @@ pub(super) struct SlotRuns<F> {
     pub(super) pieces: bool,
     /// `BAREMETAL_KEEP_COVER`.
     pub(super) keep: bool,
+    /// `BAREMETAL_KEEP_COVER_WIDE`.
+    wide: PrepMode,
+    /// `BAREMETAL_KEEP_COVER_LOCAL` at the start ([`Self::local`]).
+    local: PrepMode,
+    loss: Cell<Option<Metric>>,
     reach: RefCell<keep_cover::Reach>,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
@@ -103,12 +108,18 @@ fn noted(bytes: &[(usize, Option<GuestSlot>)], index: usize) -> Option<&GuestSlo
 }
 
 impl<F> SlotRuns<F> {
+    pub(super) fn local(&self) -> PrepMode {
+        crate::native::ab::Switch::KeepCoverLocal.mode(self.local)
+    }
+
     pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
             mode, light, named: baremetal_core::switches::SLOT_NAMED.on(), anew: Cell::new(false),
             copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
             threads: slot_threads::Threads::launch(), pieces: baremetal_core::switches::SLOT_PIECES.on(),
-            keep: baremetal_core::switches::KEEP_COVER.on(), reach: RefCell::default(),
+            keep: baremetal_core::switches::KEEP_COVER.on(),
+            local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None),
+            wide: PrepMode::read(&baremetal_core::switches::KEEP_COVER_WIDE), reach: RefCell::default(),
             on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
             #[cfg(test)]
@@ -765,6 +776,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The commands then find their tables clean.
     fn read_slots(&self, lists: &[&NativeList<B>]) {
+        let _slots = frame_time::stream_timer(Metric::StreamSlots);
         let _prep = Timer::new(Metric::Prep);
         let _time = Timer::new(Metric::SlotTime);
         self.slots.threads.turn();
@@ -773,6 +785,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare };
         self.slots.declared.borrow_mut().clear();
         self.slots.reach.borrow_mut().forget();
+        if self.slots.local() != PrepMode::Off { self.clean_tables.uncovered.set(None); }
         self.claim_queued_guest_views_unless(|heap, slots| {
             let (_, reads, wanted) = gathered.of(self, heap);
             if *reads { slots.iter().for_each(|&i| wanted.add(i..i + 1, TypedPromote::None)); }
@@ -800,6 +813,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut rounds = self.begin_rounds(&heaps);
         // A view made here can make an earlier slot stale: then all are looked at again.
         for round in 0..3 {
+            if self.slots.local() != PrepMode::Off { self.slots.loss.set(None); }
             frame_time::count(Metric::SlotRounds, u64::from(round != 0));
             let deps = self.batch_dependencies();
             let mut clean = true;
@@ -809,10 +823,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if let Some(rounds) = &mut rounds { self.note_round(rounds, &heaps, deps); }
             self.make_picked_again(&picks);
+            if !clean && self.slots.local() != PrepMode::Off { self.slots.loss.set(Some(Metric::LateIncomplete)); }
             if self.batch_dependencies() == deps {
                 if clean { self.clean_tables.cover(deps); }
                 break;
             }
+            if clean && self.cover_read(&heaps, deps) { break; }
         }
         if let Some(rounds) = &rounds { self.tell_rounds(rounds); }
         self.early_read(lists, &heaps);
@@ -861,7 +877,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (images, mut title, mut views) = (heap.images.borrow_mut(), heap.title_views.borrow_mut(), heap.light.borrow_mut());
             views.fit(heap.count);
             guest.sync_promoted_memory(deps.memory);
-            let old = before.as_ref().filter(|_| compare).map(|before| rows.all(&title, before));
+            let old = before.as_ref().filter(|_| compare).map(|before| (rows.all(&title, before), Instant::now()));
             let looks = threads.then(|| {
                 self.slots.threads.lend(&wanted.list, |word| {
                     let held = stamps.word(word) | notes.word(word) | images.of.word(word) | guest.word(word) | views.word(word);
@@ -877,7 +893,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 looks
             });
-            let twice = before.as_ref().zip(old).map(|(before, old)| slot_threads::Twice::back(&rows, &mut title, before, old));
+            let twice = before.as_ref().zip(old).map(|(before, old)| slot_threads::Twice::back(&rows, &mut title, before, &handed, old));
             let mut scan = Scan {
                 host: self, heap, rows, pages: &mut pages, stamps, notes, guest, images, title, pure, views,
                 handed, light, named: light && self.slots.names(), windows, deps, found: Found::default(),
@@ -1297,7 +1313,7 @@ mod tests {
         }
 
         /// With the title's pools in pieces of so many title pages, and `BAREMETAL_SLOT_PIECES`.
-        fn cut(&mut self, pages: u64) {
+        pub(super) fn cut(&mut self, pages: u64) {
             self.host.pool_chunks.set_chunk_bytes_for_test(pages << PAGE);
             self.host.slots.pieces = true;
         }
@@ -1375,7 +1391,7 @@ mod tests {
         }
 
         /// Whether entry `index` is a texel buffer, which `write_typed_buffer` marks with a texture of 1.
-        fn promoted(&self, index: usize) -> bool { self.host.backend.argument_words(&self.heap.heap, index).unwrap()[1] == 1 }
+        pub(super) fn promoted(&self, index: usize) -> bool { self.host.backend.argument_words(&self.heap.heap, index).unwrap()[1] == 1 }
 
         /// Whether slot `index` holds a direct view that the GPU does not translate.
         fn by_cpu(&self, index: usize) -> bool {
@@ -1441,15 +1457,14 @@ mod tests {
             let (mut unsure, mut empty, mut texels, mut unread) = ([false; 200], [false; 200], [false; 200], [false; 200]);
             let mut worlds = [(Off, false), (On, true), (Verify, true), (On, false), (On, true)].map(|switches| World::new(switches).names());
             // The last one reads with several threads what the second reads with one: all is the same, also what the rest lets off.
-            let count = [1, 2, 4, 8][seed as usize % 4];
-            worlds[4].host.slots.threads = Threads::new(count, false, 1);
-            worlds[4].host.slots.threads.waits = count > 1;
+            worlds[4].host.slots.threads = Threads::new([1, 2, 4, 8][seed as usize % 4], false, 1);
+            worlds[4].host.slots.threads.after_others.set(true);
             if seed % 2 == 0 { worlds[2].host.slots.threads = Threads::new(4, true, 1); }
             // In every other seed the cache of views is soon full. The first world then clears it, the others keep what is in use.
             if seed % 2 == 0 { worlds.iter_mut().for_each(|w| w.host.mirror_cache_limit = 4); }
             worlds[1..].iter_mut().for_each(|w| w.host.mirror_cache_keep = true);
             // And in every third typed views stay texel buffers.
-            for (n, w) in worlds.iter_mut().enumerate() { w.host.typed_once.stay.mode = if seed % 3 == 0 && n > 0 { Verify } else { Off }; }
+            if seed % 3 == 0 { worlds[1..].iter_mut().for_each(|w| w.host.typed_once.stay.mode = Verify); }
             // The last ones have their pools in pieces, of one title page or two.
             let pieces = seed > 60;
             if pieces { worlds.iter_mut().for_each(|w| w.cut(1 + seed % 2)); }
@@ -1595,6 +1610,7 @@ mod tests {
             others += worlds[4].host.slots.threads.used.get();
             texelled += worlds[2].host.slots.others_texels.get();
         }
+        // Others that take but the first share of each list, and leave the rest, still read 50,777 slots.
         assert!(
             plain > 70_000 && named > 5_000 && light > 20_000 && let_off < 5_000 && others > 10_000 && apart < 100 && texelled > 100,
             "of 800,000 slots {plain} were pure, {named} of them named, and {light} light, {let_off} differed and were let off, {others} read by other threads, {apart} otherwise than on one, {texelled} made texel buffers after others by today's scan alone"
@@ -1970,7 +1986,7 @@ mod tests {
             world.record(100, view);
             world.submit(&[(100, 1, None)]);
             assert!(world.heap.shows_texture(key));
-            world.host.let_target_go(key, TextureDesc::d2(Format::Rgba8Unorm, 64, 64));
+            world.host.let_target_go(key, TextureDesc::d2(Format::Rgba8Unorm, 64, 64), None);
             world.submit(&[(0, 1, None)]);
             assert!(world.host.texture_at(key).is_none() && world.shown(100).0.0 == [0; 3], "not named");
             world.record(101, view); // Made while it is gone.

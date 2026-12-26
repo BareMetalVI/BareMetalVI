@@ -867,6 +867,29 @@ impl PoolTable {
         })
     }
 
+    /// The title memory around `addr` as far as mappings follow each other without a hole, wherever their pages lie.
+    /// `None` if nothing is mapped there or it is longer than `longest`.
+    pub(super) fn stretch(&self, addr: u64, longest: u64) -> Option<std::ops::Range<u64>> {
+        let addr = usize::try_from(addr).ok()?;
+        let g = self.read();
+        let (&at, m) = g.maps.range(..=addr).next_back().filter(|&(&at, m)| addr - at < m.len)?;
+        let (mut start, mut end) = (at, at + m.len);
+        let fits = |start: usize, end: usize| (end - start) as u64 <= longest;
+        for (&at, m) in g.maps.range(..at).rev().filter(|(_, m)| m.len > 0) {
+            if at + m.len != start || !fits(start, end) {
+                break;
+            }
+            start = at;
+        }
+        for (&at, m) in g.maps.range(end..) {
+            if at != end || !fits(start, end) {
+                break;
+            }
+            end += m.len;
+        }
+        fits(start, end).then_some(start as u64..end as u64)
+    }
+
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
         let g = self.read();
@@ -1783,6 +1806,21 @@ mod tests {
 
     /// A cached signature is never served after the table changed: remapping or unmapping what a
     /// range shows gives a freshly walked value.
+    #[test]
+    fn a_stretch_ends_at_a_hole_and_not_where_the_pool_jumps() {
+        let (t, a, b) = (PoolTable::default(), pool(1), pool(2));
+        t.mapped(0x10_0000, 0x1_0000, &a, 0x5_0000);
+        t.mapped(0x11_0000, 0x1_0000, &a, 0);
+        t.mapped(0x12_0000, 0x2_0000, &b, 0);
+        t.mapped(0x15_0000, 0x1_0000, &a, 0x1_0000);
+        for at in [0x10_0000, 0x11_ffff, 0x13_ffff] {
+            assert_eq!(t.stretch(at, 0x4_0000), Some(0x10_0000..0x14_0000), "{at:#x}");
+            assert_eq!(t.stretch(at, 0x3_ffff), None, "{at:#x}");
+        }
+        assert_eq!(t.stretch(0x14_0000, 0x4_0000), None);
+        assert_eq!(t.stretch(0x15_0000, 0x4_0000), Some(0x15_0000..0x16_0000));
+    }
+
     #[test]
     fn linear_mapping_version_changes_only_for_remapped_bytes() {
         let table = PoolTable::default();

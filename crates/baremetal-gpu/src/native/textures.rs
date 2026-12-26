@@ -31,7 +31,7 @@ use std::sync::Arc;
 use baremetal_backend::resources::*;
 use baremetal_formats::texture::{Dimension, Layout};
 #[cfg(target_os = "macos")]
-use baremetal_metal::gfx::{Why, because};
+use baremetal_metal::{frame_time::{Metric, lap}, gfx::{Why, because}};
 
 /// `D3D12_RESOURCE_FLAGS`.
 const RENDER_TARGET: u32 = 1;
@@ -42,14 +42,20 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+#[cfg(target_os = "macos")]
+pub(super) mod blank_share;
 pub(super) mod covered;
 pub(super) mod loaded;
-mod placed_sizes;
+mod late_batch;
+pub(super) mod placed_sizes;
+#[cfg(target_os = "macos")]
+mod dead_notes;
 #[cfg(target_os = "macos")]
 pub(super) mod resident;
 #[cfg(target_os = "macos")]
 pub(super) mod let_go;
 pub(super) mod shown;
+mod split;
 mod staging;
 mod subresource;
 
@@ -834,9 +840,10 @@ fn detile_changed(
     uploaded_mips: u32,
     skip: usize,
 ) -> (Vec<Level>, u32, Result<(), String>) {
-    detile_changed_hint(layout, dimension, format, tiled, uploaded_mips, skip, false)
+    detile_changed_hint(layout, dimension, format, tiled, uploaded_mips, skip, false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detile_changed_hint(
     layout: &Layout,
     dimension: Dimension,
@@ -845,6 +852,7 @@ fn detile_changed_hint(
     uploaded_mips: u32,
     skip: usize,
     known_nonzero_whole: bool,
+    batch: Option<&split::Batch>,
 ) -> (Vec<Level>, u32, Result<(), String>) {
     if !layout.addressable() {
         return (
@@ -888,7 +896,7 @@ fn detile_changed_hint(
         let depth = layout.subresource_depth(mip).max(1) as usize;
         for slice in 0..slices {
             let mut texels = vec![0u8; slice_pitch * depth];
-            if let Err(e) = layout.detile(tiled, mip, slice, &mut texels, row, slice_pitch) {
+            if let Err(e) = split::detile(batch, layout, tiled, mip, slice, &mut texels, row, slice_pitch) {
                 return (levels, detiled_mips, Err(format!("detile mip {mip} slice {slice}: {e:?}")));
             }
             to_host(format, &mut texels);
@@ -2557,7 +2565,7 @@ pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
-fn is_placed_key(key: usize) -> bool {
+pub(super) fn is_placed_key(key: usize) -> bool {
     key >> 63 != 0
 }
 
@@ -2708,7 +2716,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let pools = self.host.memory();
         self.leave_out_unshown(key, &mut info, &pools);
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
-        let dropped = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) };
+        // Nor may one that is packed come back without them ([`let_go`]).
+        #[cfg(target_os = "macos")]
+        let whole = self.let_go.is_packed(key);
+        #[cfg(not(target_os = "macos"))]
+        let whole = false;
+        let dropped = if whole || self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) };
         let Some(desc) = info.host_desc_without(dropped) else {
             // Loud once per format: views of it get no texture and their draws sample nothing.
             static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -2727,6 +2740,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !owned
             && let Some(owner) = self.identical_copy(&info, pool_origin)
         {
+            #[cfg(target_os = "macos")]
+            self.own_blank_at_once(owner);
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.host.register_depth(key, &tex, &desc);
@@ -2749,7 +2764,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // One let go that a table named is there already ([`NativeHost::make_let_go_again`]).
         let there = if again { self.host.texture_at(key) } else { None };
         let registered = there.is_some();
-        let tex = match there.map_or_else(|| self.host.texture(&desc), Ok) {
+        #[cfg(target_os = "macos")]
+        let made = || self.host.make_filled(key, &desc);
+        #[cfg(not(target_os = "macos"))]
+        let made = || self.host.texture(&desc);
+        let tex = match there.map_or_else(made, Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
@@ -2944,6 +2963,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_of(&mut self, key: usize) -> Option<Rc<B::Texture>> {
         self.realize(key);
         let key = self.owner_of(key);
+        #[cfg(target_os = "macos")]
+        self.own_blank_at_once(key);
         let serial = self.budget.serial;
         let tex = self.textures.get_mut(&key).map(|t| {
             t.used = serial;
@@ -2973,6 +2994,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
+        #[cfg(target_os = "macos")]
+        self.own_blank_at_once(key);
         #[cfg(target_os = "macos")]
         if copy_census::on() { copy_census::named([key]); }
         if let Some((_, due)) = self.alias_copies.get_mut(&key) {
@@ -3020,10 +3043,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads `keys`, of [`Self::unloaded`], now.
     fn load_now(&mut self, keys: Vec<usize>) {
+        self.load_with(keys, late_batch::Mode::Off);
+    }
+
+    pub(super) fn load_with(&mut self, keys: Vec<usize>, mode: late_batch::Mode) {
         for k in &keys {
             self.unloaded.remove(k);
         }
-        let keys = self.try_gpu_detile_keys(keys);
+        let keys = self.detile_keys(keys, mode);
         let jobs = self.jobs(keys);
         self.sync(jobs);
     }
@@ -3054,6 +3081,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Re-enables title-memory watching after a CPU `Map` (pre-write, `unmapped == false`) or
     /// `Unmap` (post-write, `unmapped == true`) on a barrier-owned texture.
     pub fn cpu_wrote_texture(&mut self, key: usize, unmapped: bool) {
+        #[cfg(target_os = "macos")]
+        if self.let_go.is_packed(key) { self.realize(key); }
         self.barrier_owned.remove(&key);
         let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
         self.barrier_owned.remove(&target);
@@ -3263,6 +3292,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             b => b,
         };
         self.recut(owner, first);
+        #[cfg(target_os = "macos")]
+        self.blank_share.forget(owner);
         let t = self.textures.get_mut(&owner).expect("found above");
         self.budget.live = self.budget.live.saturating_sub(t.host_bytes) + host_bytes;
         (t.texture, t.dropped, t.host_bytes) = (tex, dropped, host_bytes);
@@ -3424,6 +3455,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_released(&mut self, key: usize) {
         #[cfg(target_os = "macos")]
         self.let_go.forget(key);
+        #[cfg(target_os = "macos")]
+        self.blank_share.forget(key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -3582,11 +3615,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.shared.entry(placed).or_default().append(&mut heirs);
                 }
                 follow = Some(placed);
+            } else if is_placed_key(key) {
+                self.host.backend.retire_placed(t.texture);
             }
         }
         for (address, placed, _) in gone.into_iter().chain(heirs) {
             if self.placed.get(&address).is_some_and(|&(k, _)| k == placed) {
                 self.placed.remove(&address);
+                self.forget_placed_size(address);
             }
             self.host.release_resource(placed);
         }
@@ -3628,7 +3664,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             OVERLAP_TRACE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if self.covered_clear || self.placed.get(&address).is_none_or(|&(k, _)| k != key) {
+            #[cfg(target_os = "macos")]
+            lap(Metric::PlacedTables);
             self.give_up_overlapped(address, key, size as u64);
+            #[cfg(target_os = "macos")]
+            lap(Metric::PlacedSearch);
         }
         self.note_placed_size(address, size as u64);
         self.placed_again(key);
@@ -3644,11 +3684,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 REPLACED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 REPLACED[1].fetch_add(u64::from(were.contains(&(address, key))), std::sync::atomic::Ordering::Relaxed);
             }
+            #[cfg(target_os = "macos")]
+            lap(Metric::PlacedTables);
             self.note_replaced(old);
             self.host.forget_resource(old);
             self.texture_released(old);
             self.shown_levels.remove(&old);
+            #[cfg(target_os = "macos")]
+            lap(Metric::PlacedReplaced);
         }
+        #[cfg(target_os = "macos")]
+        lap(Metric::PlacedTables);
     }
 
     /// The title places description `key` at its address while the host still has the copy made
@@ -3734,8 +3780,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.view_copied(key, first);
             }
             if !self.alias_placed(address, key, &info) {
+                lap(Metric::PlacedTables);
                 self.texture_created(key, info);
                 self.realize(key);
+                lap(Metric::PlacedMade);
             }
         }
     }
@@ -3797,8 +3845,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.covered.remove(&k);
                 continue;
             };
+            // Of a common texture of zeros the others hold it, too, and no list: it takes only what the texture has itself.
+            #[cfg(target_os = "macos")]
+            let common = self.blank_share.shares(k);
+            #[cfg(not(target_os = "macos"))]
+            let common = false;
             if self.is_named(k) || !self.holds_only_memory(k, t)
-                || Rc::strong_count(&t.texture) > 2
+                || Rc::strong_count(&t.texture) > 2 && !common
                 || self.heap_read_lately(k)
             {
                 continue;
@@ -3855,6 +3908,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if info.format != 67 && !wide {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        self.unpack_at(address);
         // Realized objects first, the last made of them; then one no view has named yet.
         let mut obj = None;
         if info.format == 67 {
@@ -3991,6 +4046,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut keys = FastSet::default();
         for a in dead {
             let (key, _) = self.placed.remove(&a).expect("listed above");
+            self.forget_placed_size(a);
             self.host.release_resource(key);
             self.texture_released(key);
             self.shown_levels.remove(&key);
@@ -4443,7 +4499,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _budget = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBudget);
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
-        self.give_up_covered();
+        self.sweep_covered();
+        #[cfg(target_os = "macos")]
+        self.drop_dead_notes();
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         #[cfg(target_os = "macos")]
@@ -4620,11 +4678,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// that is ineligible, tiny, partially unmapped, or declined by the backend is returned in the
     /// residual key list for the CPU NEON `prepare` + `replaceRegion` path.
     fn try_gpu_detile_keys(&mut self, keys: Vec<usize>) -> Vec<usize> {
+        self.detile_keys(keys, late_batch::Mode::Off)
+    }
+
+    fn detile_keys(&mut self, keys: Vec<usize>, mode: late_batch::Mode) -> Vec<usize> {
         if !B::DETILE_FROM_POOL || keys.is_empty() {
             return keys;
         }
         const CHUNK: usize = 64 * 1024;
         let pools = self.host.memory();
+        let mut batch = late_batch::Batch::<B>::new(mode, &pools);
         let mut remaining = Vec::new();
         let mut read = Vec::new();
         if self.probe_buf.len() < CHUNK {
@@ -4828,6 +4891,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             };
 
+            let result = late_batch::ResultInfo { key, probe, hash, blank, fresh_parts, watch_pages, detiled_mips };
             if let Some(plan) = maybe_plan {
                 // Re-check single-pool residency right before `host.resolve` so we never fall
                 // through into `NativeHost::span` (transient buffer copy) for a remapped/partial
@@ -4836,13 +4900,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     remaining.push(key);
                     continue;
                 }
-                let Ok((pool_buf, title_ptr)) = self.host.resolve(mem_addr, size as u64) else {
+                let Ok((pool_buf, title_ptr)) = self.host.named_as(super::pool_marks::TEXTURE, || self.host.resolve(mem_addr, size as u64)) else {
                     remaining.push(key);
                     continue;
                 };
-                let Some(tex) = self.textures.get(&key).map(|t| t.texture.clone()) else {
+                #[cfg(target_os = "macos")]
+                if !self.own_blank(key) {
+                    remaining.push(key);
+                    continue;
+                }
+                let Some(texture) = self.textures.get(&key) else {
                     continue;
                 };
+                let tex = texture.texture.clone();
+                if batch.accepts(texture, size) {
+                    batch.push(PoolUpload { buffer: pool_buf, title: title_ptr, texture: tex, plan }, result);
+                    if batch.full() {
+                        batch.flush(self, &mut read, &mut remaining);
+                    }
+                    continue;
+                }
                 if !self.host.backend.detile_from_pool(&pool_buf, title_ptr, &tex, &plan) {
                     remaining.push(key);
                     continue;
@@ -4852,70 +4929,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
 
-            let Some(t) = self.textures.get_mut(&key) else {
-                continue;
-            };
-            #[cfg(target_os = "macos")]
-            if let Some(pages) = watch_pages {
-                self.write_audit.compared(t.uploads > 0, false);
-                let covered = write_watch::TextureState::apply(
-                    t,
-                    write_watch::Comparison::baseline_only(pages),
-                    hash,
-                    blank,
-                );
-                watch(|w| {
-                    if covered {
-                        w.event_covered.insert(key);
-                    } else {
-                        w.event_covered.remove(&key);
-                    }
-                });
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = watch_pages;
-            t.partial = false;
-            t.skipped = 0;
-            let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
-            let sampled = t.probe.replace(probe);
-            t.unchanged_whole = 0;
-            if let Some(sampled) = sampled {
-                t.sampled_sees_writes = sampled != probe;
-            }
-            if !t.info.render_target() {
-                if blank && !t.blank {
-                    self.blank_keys.push(key);
-                } else if !blank && t.uploads > 0 {
-                    if sampled.is_some() && !t.sampled_sees_writes {
-                        t.partial_rewrites = t.partial_rewrites.saturating_add(1);
-                    }
-                    if t.hot_until == 0 {
-                        self.hot_keys.push(key);
-                    }
-                    t.hot_until = self.sync_serial.wrapping_add(u64::from(HOT));
-                } else if !blank && awaits_first_write(&t.info) {
-                    if t.hot_until == 0 {
-                        self.hot_keys.push(key);
-                    }
-                    t.hot_until = u64::MAX;
-                }
-                t.blank = blank;
-            }
-            self.barrier_mapped.remove(&key);
-            t.parts = subresource::Record::after(fresh_parts, hash, true);
-            t.last = Some(hash);
-            t.uploads += 1;
-            self.stats.detiles += 1;
-            if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
-                t.uploaded_mips = if blank { 0 } else { t.uploaded_mips | detiled_mips };
-            }
-            if (t.is_glyph_cache() || t.is_blank_glyph_cache()) && !self.glyph_keys.contains(&key) {
-                self.glyph_keys.push(key);
-            }
-            if !t.kept_from_memory() {
-                read.push((key, entry, hash));
-            }
+            self.finish_detile(result, &mut read);
         }
+        batch.flush(self, &mut read, &mut remaining);
 
         if !read.is_empty() {
             watch(|w| {
@@ -4938,6 +4954,73 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             });
         }
         remaining
+    }
+
+    fn finish_detile(&mut self, result: late_batch::ResultInfo, read: &mut Vec<late_batch::Read>) {
+        let late_batch::ResultInfo { key, probe, hash, blank, fresh_parts, watch_pages, detiled_mips } = result;
+        let Some(t) = self.textures.get_mut(&key) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(pages) = watch_pages {
+            self.write_audit.compared(t.uploads > 0, false);
+            let covered = write_watch::TextureState::apply(
+                t,
+                write_watch::Comparison::baseline_only(pages),
+                hash,
+                blank,
+            );
+            watch(|w| {
+                if covered {
+                    w.event_covered.insert(key);
+                } else {
+                    w.event_covered.remove(&key);
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = watch_pages;
+        t.partial = false;
+        t.skipped = 0;
+        let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
+        let sampled = t.probe.replace(probe);
+        t.unchanged_whole = 0;
+        if let Some(sampled) = sampled {
+            t.sampled_sees_writes = sampled != probe;
+        }
+        if !t.info.render_target() {
+            if blank && !t.blank {
+                self.blank_keys.push(key);
+            } else if !blank && t.uploads > 0 {
+                if sampled.is_some() && !t.sampled_sees_writes {
+                    t.partial_rewrites = t.partial_rewrites.saturating_add(1);
+                }
+                if t.hot_until == 0 {
+                    self.hot_keys.push(key);
+                }
+                t.hot_until = self.sync_serial.wrapping_add(u64::from(HOT));
+            } else if !blank && awaits_first_write(&t.info) {
+                if t.hot_until == 0 {
+                    self.hot_keys.push(key);
+                }
+                t.hot_until = u64::MAX;
+            }
+            t.blank = blank;
+        }
+        self.barrier_mapped.remove(&key);
+        t.parts = subresource::Record::after(fresh_parts, hash, true);
+        t.last = Some(hash);
+        t.uploads += 1;
+        self.stats.detiles += 1;
+        if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
+            t.uploaded_mips = if blank { 0 } else { t.uploaded_mips | detiled_mips };
+        }
+        if (t.is_glyph_cache() || t.is_blank_glyph_cache()) && !self.glyph_keys.contains(&key) {
+            self.glyph_keys.push(key);
+        }
+        if !t.kept_from_memory() {
+            read.push((key, entry, hash));
+        }
     }
 
     pub(super) fn jobs(&self, keys: Vec<usize>) -> Vec<Job> {
@@ -4996,6 +5079,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stats,
             #[cfg(target_os = "macos")]
             write_audit,
+            #[cfg(target_os = "macos")]
+            blank_share,
+            #[cfg(target_os = "macos")]
+            budget,
             ..
         } = self;
         let started = std::time::Instant::now();
@@ -5044,6 +5131,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 cost.unchanged += 1;
                 continue;
             };
+            // Not into the texture that all blank ones show.
+            #[cfg(target_os = "macos")]
+            if !r.blank && !blank_share::own(host, blank_share, &mut budget.live, key, t) {
+                watch(|w| { w.dirty.insert(key); });
+                continue;
+            }
             #[cfg(target_os = "macos")]
             let covered = r.comparison.filter(|_| detiled.is_ok()).is_some_and(|comparison| {
                 write_audit.compared(t.uploads > 0, comparison.covered);
@@ -5338,6 +5431,8 @@ impl Title<baremetal_metal::metal::Metal> {
             write_audit,
             shared,
             upload_in_flight,
+            blank_share,
+            budget,
             ..
         } = self;
         let started = std::time::Instant::now();
@@ -5378,6 +5473,11 @@ impl Title<baremetal_metal::metal::Metal> {
                 cost.unchanged += 1;
                 continue;
             };
+            // Not into the texture that all blank ones show.
+            if !r.blank && !blank_share::own(host, blank_share, &mut budget.live, key, t) {
+                watch(|w| { w.dirty.insert(key); });
+                continue;
+            }
             let target = baremetal_metal::gfx::upload_target(&t.texture);
             if seen_targets.insert(target.ptr_id()) {
                 uploads.push(PendingUpload {
@@ -5755,15 +5855,28 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     }
     let started = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let batch = split::Batch::new(jobs, pooled);
+    let target = batch.as_ref().and_then(|b| b.target);
     let slots: Vec<std::sync::OnceLock<Ready>> =
         (0..jobs.len()).map(|_| std::sync::OnceLock::new()).collect();
-    let work = || {
+    let read = |mut own: Option<usize>| {
         TILED_BUF.with(|buf| {
             let mut tiled = buf.borrow_mut();
+            let mut first = true;
             loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let i = match own.take() {
+                    Some(i) => i,
+                    None => match next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                        i if target == Some(i) => continue,
+                        i => i,
+                    },
+                };
                 let Some(job) = jobs.get(i) else { break };
-                let ready = job.read(&mut tiled);
+                if first && let Some(batch) = &batch {
+                    batch.worker();
+                    first = false;
+                }
+                let ready = job.read(&mut tiled, batch.as_ref().filter(|_| target == Some(i)));
                 let _ = slots[i].set(ready);
             }
             if tiled.capacity() > MAX_HELPER_TILED_CAP {
@@ -5771,20 +5884,29 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
             }
         });
     };
-    if !(pooled && jobs.len() > 1 && helpers::run(&work)) {
+    let work = || read(None);
+    // A nested helpers::run would find the pool busy. For a split job keep it
+    // free for the spare lanes and use the existing scoped readers for jobs.
+    // The split job itself stays on this thread, whose buffer is kept: a scoped
+    // reader maps a new one.
+    if !(pooled && target.is_none() && jobs.len() > 1 && helpers::run(&work)) {
         std::thread::scope(|s| {
             for _ in 1..SYNC_THREADS.min(jobs.len()) {
                 // Without the thread, the others (this one at least) read its share.
                 let _ = std::thread::Builder::new().name("baremetal texture read".into()).spawn_scoped(s, work);
             }
-            work();
+            read(target);
         });
     }
     let ready = slots
         .into_iter()
         .map(|slot| slot.into_inner().expect("job result written once"))
         .collect();
-    Prepared { ready, took: started.elapsed() }
+    let prepared = Prepared { ready, took: started.elapsed() };
+    if let Some(batch) = batch {
+        batch.report(&prepared.ready, prepared.took);
+    }
+    prepared
 }
 
 /// What syncing textures cost: logged with `BAREMETAL_TRACE_TEXTURE_SYNC=1`, summed over each second.
@@ -6479,7 +6601,8 @@ fn memory_breakdown(rows: &[CopyRow], given_up: usize) -> String {
     let mut by_size: [Sum; 6] = Default::default();
     let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
     let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
-    let mut by_hash: HashMap<crate::native::content_hash::Hash, Sum> = HashMap::new();
+    // Without those the GPU has written since: the hash is that of the zeros they were made with.
+    let (mut by_hash, mut written) = (HashMap::<crate::native::content_hash::Hash, Sum>::new(), Sum::default());
     let mut ranges = Vec::new();
     for r in rows {
         let (host, title) = (r.host, r.title as u64);
@@ -6517,7 +6640,9 @@ fn memory_breakdown(rows: &[CopyRow], given_up: usize) -> String {
         let e = by_start.entry(r.at).or_default();
         e.0 += 1;
         e.1 += host;
-        if let Some(h) = r.last {
+        if r.last.is_some() && r.kind < 2 {
+            add(&mut written, host, title);
+        } else if let Some(h) = r.last {
             add(by_hash.entry(h).or_default(), host, title);
         }
     }
@@ -6539,7 +6664,7 @@ fn memory_breakdown(rows: &[CopyRow], given_up: usize) -> String {
         .collect();
     let f = |n: &str, s: Sum| format!("{n} {} ({} MiB host, {} MiB title)", s.0, mib(s.1), mib(s.2));
     format!(
-        "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
+        "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB), without {} ({} MiB) that the GPU has written since their last upload; not made now (given up or never named) {}; formats: {}; sizes: {}",
         f("copies", all),
         f("keys sharing another's copy", shared),
         f("targets and depth", kinds[0]),
@@ -6554,6 +6679,7 @@ fn memory_breakdown(rows: &[CopyRow], given_up: usize) -> String {
         same_start.0, mib(same_start.1),
         mib(distinct), mib(all.2),
         same_bytes.0, mib(same_bytes.1),
+        written.0, mib(written.1),
         given_up,
         formats.join(", "),
         sizes.join(", "),
@@ -6744,6 +6870,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             #[cfg(target_os = "macos")]
             self.target_named(key);
             let owner = self.owner_of(key);
+            #[cfg(target_os = "macos")]
+            self.blank_share.note_named(owner);
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
                 self.budget.lru.touch(owner, serial);
@@ -6792,6 +6920,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         #[cfg(target_os = "macos")]
         self.let_targets_go(frame);
+        #[cfg(target_os = "macos")]
+        self.share_blank(frame);
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
         let over = self.budget.live.saturating_sub(self.budget.limit);

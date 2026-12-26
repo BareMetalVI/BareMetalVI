@@ -5247,16 +5247,18 @@ fn lanes_that_skip_a_row_of_flattened_code_alone_run_what_follows() {
 
 /// The programs `lower/walk.rs` in `baremetal_shader` is tested with on the CPU (#745), in groups of more
 /// than one console wave, each in a loop too where it can be, and stored by lane: name, threads, passes,
-/// and its code in step and with lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432). Those
-/// this bit refuses come in a group of one console wave, which votes on more branches (131072). The
-/// smallest come first. The first bit leaves two lanes a thread alone, which these programs run as in one
-/// wave (`emit/lockstep.rs`), and in more by default (`paired_waves`, switched off here).
+/// and its code in step and with lanes on their own branches (`BAREMETAL_SHADER_OPT` bit 33554432, and
+/// bit 16 where lanes end early). Those this bit refuses come in a group of one console wave, which votes
+/// on more branches (131072). The smallest come first. The first bit leaves two lanes a thread alone,
+/// which these programs run as in one wave (`emit/lockstep.rs`), and in more by default (`paired_waves`,
+/// switched off here).
 fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [baremetal_shader::emit::HostShader; 2])> {
     #[allow(dead_code)] // the programs that load through a table or are refused are for the CPU
     mod cases {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../baremetal-shader/tests/fixtures/walk_cases.rs"));
     }
     let own = cases::CASES.iter().map(|c| (c, c.body.to_vec(), 33554432));
+    let own = own.chain(cases::ENDED_EARLY.iter().map(|c| (c, c.body.to_vec(), 33554432 + 16)));
     let across = |c: &'static cases::Case| (c, [c.body, cases::THEN_ACROSS].concat());
     // (none here has the table that a scalar load of theirs reads)
     let refused = cases::REFUSED.iter().filter(|c| c.name != "its own place");
@@ -5270,7 +5272,7 @@ fn programs_of_lanes_on_their_own_branches() -> Vec<(&'static str, u32, usize, [
             words.extend([0xBF80_0000, V_LSHLREV_V1_2_V0]); // s_nop 0
             words.extend(GLOBAL_STORE_V2_AT_V1);
             words.push(S_ENDPGM);
-            let sizes = case.sizes.iter().filter(|&&t| (t > 64) == (bits == 33554432));
+            let sizes = case.sizes.iter().filter(|&&t| (t > 64) == (bits & 131072 == 0));
             programs.extend(sizes.map(|&threads| (threads, n + 1, words.clone(), case.name, bits)));
         }
     }

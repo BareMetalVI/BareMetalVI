@@ -618,6 +618,39 @@ fn rebuilding_reuses_buffers_and_what_the_cap_ends_is_let_go() {
     );
 }
 
+/// `BAREMETAL_METAL_RT_ROOMS_GO`: a room that no build took between two looks is freed, one in use stays, and a build that
+/// finds none makes one.
+#[test]
+fn rooms_that_no_build_takes_are_freed() {
+    let Some(b) = Bench::new() else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let dev = &b.metal.dev;
+    let mut s = b.metal.structures().unwrap().borrow_mut();
+    s.works.clear();
+    let room = |kb: usize| raw_buffer(dev, kb << 10, MTLResourceOptions::StorageModePrivate).unwrap();
+    let left = |s: &Structures| s.works.iter().map(|b| b.length() >> 10).collect::<Vec<_>>();
+    s.idle = None;
+    s.works.extend([64, 1024, 4096].map(room));
+    s.free_idle_rooms();
+    s.free_idle_rooms();
+    assert_eq!(left(&s), [64, 1024, 4096], "off: all stay");
+    s.idle = Some(0);
+    s.free_idle_rooms();
+    assert_eq!(left(&s), [64, 1024, 4096], "all were just seen");
+    let used = s.work(dev, 1000 << 10).unwrap();
+    assert_eq!(used.length() >> 10, 1024);
+    s.works.push(used);
+    s.free_idle_rooms();
+    assert_eq!(left(&s), [1024], "the one a build took");
+    let new = s.work(dev, 4000 << 10).unwrap();
+    s.works.push(new);
+    s.free_idle_rooms();
+    assert_eq!(left(&s), [4032]);
+    s.free_idle_rooms();
+    assert!(left(&s).is_empty());
+}
+
 /// What was let go stays held until the GPU has finished, and every call looks at the limit again.
 #[test]
 fn a_full_store_lets_go_of_an_eighth_once_and_not_again_at_every_call() {
@@ -1167,7 +1200,7 @@ fn a_slow_or_failed_command_buffer_ends_refits() {
     let submit = || b.submit(&[bottom(BOTTOM, UPDATE, vec![sheet(&b, 1.0)])]);
     let off = || b.refits().full(refit::Why::Off);
     b.frame(ALLOW_UPDATE, sheet(&b, 1.0));
-    refit::ended(u64::MAX, true);
+    refit::ended(u64::MAX, true, || true);
     (0..8).for_each(|_| drop(b.frame(UPDATE, sheet(&b, 1.0))));
     assert!(b.refits().refits > 0 && off() == 0, "{}", b.refits());
     // The last frame's trace has asked for a header: this one may trace, those after it do not.
@@ -1184,7 +1217,7 @@ fn a_slow_or_failed_command_buffer_ends_refits() {
     assert_ne!(pause_ends(), u64::MAX, "a pause");
     submit();
     assert_eq!(off(), 3);
-    refit::ended(0, true);
+    refit::ended(0, true, || true);
     submit();
     assert_eq!((off(), pause_ends()), (4, u64::MAX), "one failed");
 }
@@ -1192,11 +1225,12 @@ fn a_slow_or_failed_command_buffer_ends_refits() {
 /// No GPU: `BEGUN` and the rest are this process's, and tests run one at a time.
 #[test]
 fn refits_pause_after_a_slow_command_buffer_a_few_times_a_session() {
+    refit::TEST_PAUSE.set(Some(Some(60))); // whatever the environment says
     refit::BEGUN.store(true, Relaxed);
     refit::OFF_UNTIL.store(0, Relaxed);
     refit::PAUSED.store(0, Relaxed);
-    let slow = || refit::ended(u64::MAX, false);
-    refit::ended(1, false);
+    let slow = || refit::ended(u64::MAX, false, || panic!("fixed pauses need no history"));
+    refit::ended(1, false, || true);
     assert!(refit::may(true) && refit::may(false), "a quick one");
     for n in 1..=refit::PAUSES {
         slow();
@@ -1215,15 +1249,60 @@ fn refits_pause_after_a_slow_command_buffer_a_few_times_a_session() {
     refit::PAUSED.store(0, Relaxed);
 
     // `BAREMETAL_METAL_RT_REFIT_PAUSE=0`
-    refit::TEST_PAUSE.set(Some(0));
+    refit::TEST_PAUSE.set(Some(Some(0)));
     for _ in 0..=refit::PAUSES {
         slow();
-        refit::ended(0, true);
+        refit::ended(0, true, || true);
         assert!(refit::may(true) && refit::may(false), "never off");
     }
     refit::TEST_PAUSE.set(None);
     refit::OFF_UNTIL.store(0, Relaxed);
     refit::PAUSED.store(0, Relaxed);
+}
+
+/// `BAREMETAL_METAL_RT_REFIT_PAUSE=grow`. No GPU, as above.
+#[test]
+fn growing_pauses_are_short_are_forgotten_and_end_refits_after_a_failure() {
+    let off = || refit::OFF_UNTIL.load(Relaxed);
+    let slow = |now, rays| refit::ended_at(now, None, 200_000_000, false, rays);
+    let fresh = || {
+        refit::OFF_UNTIL.store(0, Relaxed);
+        refit::PAUSED.store(0, Relaxed);
+    };
+    fresh();
+    slow(1000, false);
+    assert_eq!(off(), 0, "a slow one without rays");
+    // Each a second after the last pause: twice as long, 60 at most, the ninth for good.
+    let mut now = 1000;
+    for seconds in [5, 10, 20, 40, 60, 60, 60, 60] {
+        slow(now, true);
+        assert_eq!(off(), now + seconds);
+        slow(now + 1, false);
+        assert_eq!(off(), now + seconds, "without rays: no longer");
+        slow(now + 1, true);
+        assert_eq!(off(), now + 1 + seconds, "in the pause: longer, not another");
+        now = off() + 1;
+    }
+    slow(now, true);
+    assert_eq!(off(), u64::MAX, "once too often");
+    // Those before are forgotten after so many seconds with refits, not a second earlier.
+    fresh();
+    (0..3).for_each(|n| slow(1000 + 50 * n, true));
+    assert_eq!(off(), 1120);
+    slow(1120 + refit::GROW[2] - 1, true);
+    assert_eq!(off() - 1419, 40);
+    let clean = off() + refit::GROW[2];
+    slow(clean, true);
+    assert_eq!(off(), clean + 5);
+    // A failed one ends them at once, traced or not, in a pause or not, and nothing brings them back.
+    for (now, rays) in [(clean + 1, true), (clean + 2000, false)] {
+        refit::OFF_UNTIL.store(clean + 5, Relaxed);
+        refit::ended_at(now, None, 0, true, rays);
+        assert_eq!(off(), u64::MAX);
+        slow(now + 10_000, true);
+        assert_eq!(off(), u64::MAX);
+    }
+    fresh();
 }
 
 /// `BAREMETAL_ENCODE_THREAD`: a call its recorder does not answer ends the process. What is
@@ -1635,7 +1714,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
     refit::hold_refits(false, false, false, false, false);
     step("the next lets go, and nothing stands to refit", &all, false);
     step("and again", &all, true);
-    refit::ended(0, true);
+    refit::ended(0, true, || true);
     step("after a command buffer that failed", &all, false);
     refit::OFF_UNTIL.store(0, Relaxed);
 }

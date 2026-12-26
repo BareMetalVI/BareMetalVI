@@ -1,18 +1,20 @@
 //! `BAREMETAL_STREAM_POOL_GO_ON`: runs `stream_pool::go_on` of baremetal-hle before a pass of the title's streaming regulator
-//! that may end the program. The title calls what runs a pass by pointer, so a host function stands in for it.
+//! that may end the program. The title calls what runs a pass by pointer, so a host function stands in for it. The same one
+//! looks after the texture levels, `stream_pool::before_pass`, for that switch or `BAREMETAL_STREAM_SQUEEZE_FLOOR_MB`.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use baremetal_core::switches::STREAM_POOL_GO_ON;
-use baremetal_hle::modules::xmem_physical::stream_pool::{about_to_stop, go_on};
+use baremetal_core::switches::{STREAM_POOL_GO_ON, STREAM_SQUEEZE_FLOOR_MB};
+use baremetal_hle::modules::xmem_physical::stream_pool::{about_to_stop, before_pass, go_on};
 use baremetal_loader::native::NativeImage;
-use baremetal_loader::stream_pool::{REGULATOR_PASSES, Stop, stop};
+use baremetal_loader::stream_pool::{REGULATOR_PASSES, Squeeze, Stop, squeeze, stop};
 use baremetal_rt::{Binding, Cpu, Lifted, call_aside, import_thunk, is_lifted, replace};
 
 struct Pass {
-    stop: Stop,
+    stop: Option<Stop>,
+    squeeze: Option<Squeeze>,
     own: [Lifted; REGULATOR_PASSES.len()],
     go_on: u64,
 }
@@ -22,14 +24,19 @@ static PASS: OnceLock<Pass> = OnceLock::new();
 /// For the title's main image, before its `unit` is attached.
 pub fn install(unit: &Path, image: &NativeImage) -> Result<()> {
     // SAFETY: the image is mapped.
-    let Some(stop) = (unsafe { stop(image.base(), image.len()) }) else {
+    let stop = unsafe { stop(image.base(), image.len()) };
+    // SAFETY: as above.
+    let squeeze = (stop.is_some() || STREAM_SQUEEZE_FLOOR_MB.var().is_ok())
+        .then(|| unsafe { squeeze(image.base(), image.len()) })
+        .flatten();
+    if stop.is_none() && squeeze.is_none() {
         return Ok(());
-    };
+    }
     // Without them the title runs as it is.
     if let Some(at) = REGULATOR_PASSES.iter().find(|&&at| !is_lifted(unit, at)) {
         eprintln!(
-            "baremetal: {}: the lift has no function at title+{at:#x}; the title may stop itself",
-            STREAM_POOL_GO_ON.name
+            "baremetal: {}, {}: the lift has no function at title+{at:#x}; the title may stop itself",
+            STREAM_POOL_GO_ON.name, STREAM_SQUEEZE_FLOOR_MB.name
         );
         return Ok(());
     }
@@ -38,15 +45,18 @@ pub fn install(unit: &Path, image: &NativeImage) -> Result<()> {
         replace(unit, REGULATOR_PASSES[0], stand_in::<0>)?,
         replace(unit, REGULATOR_PASSES[1], stand_in::<1>)?,
     ];
-    let _ = PASS.set(Pass { stop, own, go_on });
+    let _ = PASS.set(Pass { stop, squeeze, own, go_on });
     Ok(())
 }
 
 unsafe extern "C" fn stand_in<const I: usize>(c: *mut Cpu) {
     let pass = PASS.get().expect("set before the image is attached");
+    if let Some(squeeze) = &pass.squeeze {
+        before_pass(squeeze);
+    }
     // SAFETY: the title's call, which the lifted function goes on with.
     unsafe {
-        if about_to_stop(&pass.stop) {
+        if pass.stop.as_ref().is_some_and(about_to_stop) {
             call_aside(c, pass.go_on);
         }
         pass.own[I](c);
@@ -54,7 +64,9 @@ unsafe extern "C" fn stand_in<const I: usize>(c: *mut Cpu) {
 }
 
 unsafe extern "C" fn aside(_c: *mut Cpu) {
-    go_on(&PASS.get().expect("set before the image is attached").stop);
+    if let Some(stop) = PASS.get().and_then(|pass| pass.stop.as_ref()) {
+        go_on(stop);
+    }
 }
 
 #[cfg(test)]
@@ -82,7 +94,8 @@ mod tests {
         crate::native_arch::start().unwrap();
         let image = NativeImage::map(&std::fs::read(&exe).unwrap(), None).unwrap();
         crate::native_arch::attach(&exe.file_name().unwrap().to_string_lossy(), &image).unwrap();
-        assert_eq!(PASS.get().is_some(), STREAM_POOL_GO_ON.on());
+        let floor = STREAM_SQUEEZE_FLOOR_MB.var().is_ok();
+        assert_eq!(PASS.get().is_some(), STREAM_POOL_GO_ON.on() || floor);
         let base = image.base();
         // SAFETY: mapped for good, and nothing has run yet.
         unsafe {
@@ -137,6 +150,11 @@ mod tests {
         byte(0x744_6278, 2);
         // The title leaves out the throwing out itself, of which there is nothing.
         byte(0x77a_e3a2, 1);
+        // The pool is full, 170 MiB of it texture levels, and the title has begun to take them away.
+        const POOL: usize = 2000 << 20;
+        put(base + 0x9c3_e060, POOL);
+        put(base + 0x98d_26d8, POOL);
+        put(base + 0x9c3_e120, 170 << 20);
         // SAFETY: the blocks live on.
         unsafe {
             baremetal_rt::thread_init(
@@ -150,6 +168,19 @@ mod tests {
         // SAFETY: as above.
         let vain = unsafe { ((regulator + Stop::VAIN) as *const u32).read() };
         eprintln!("the pass has ended, {vain} in vain");
+        // How far the title wants to be below the pool's size, a second after it began.
+        // (It has chosen levels before, and its clock runs at 10 MHz.)
+        byte(0x98c_c2a6, 1);
+        byte(0x6c3_92e8, 3);
+        // SAFETY: in the image.
+        unsafe { ((base + 0x9e4_f5c0) as *mut f32).write(1e-7) };
+        for wait in [0, 1100] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            baremetal_rt::call_guest(base as u64 + 0x3e4_46e0, &[], 0);
+        }
+        // SAFETY: in the image.
+        let below = unsafe { ((base + 0x98c_c298) as *const usize).read() };
+        eprintln!("texture levels give way by {} MiB", below >> 20);
     }
 
     static QUEUES: OnceLock<usize> = OnceLock::new();
@@ -180,23 +211,27 @@ mod tests {
     #[test]
     #[ignore = "needs the lifted title: BAREMETAL_LIFT_DIR, with the file it was lifted from in input/"]
     fn the_title_stops_itself_without_the_cure_only() {
-        let run = |go_on: &str| {
+        let run = |go_on: &str, floor: &str| {
             let test = "stream_stop::tests::a_pass_in_a_full_pool";
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "--nocapture", test])
                 .env(STREAM_POOL_MB.name, "2000")
                 .env(STREAM_POOL_GO_ON.name, go_on)
+                .env(STREAM_SQUEEZE_FLOOR_MB.name, floor)
                 .output()
                 .unwrap();
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
-            eprintln!("-- with {go_on}: {}\n{said}", out.status);
+            eprintln!("-- with {go_on}, floor {floor}: {}\n{said}", out.status);
             assert!(said.contains("the pass begins"));
             (out.status.success(), said)
         };
-        let (went_on, said) = run("0");
+        let (went_on, said) = run("0", "0");
         assert!(!went_on && said.contains("int3/ud2 (in f_2279a30"));
         assert!(said.contains("a worker has counted what is missing"));
-        let (went_on, said) = run("1");
+        let (went_on, said) = run("1", "0");
         assert!(went_on && said.contains("the pass has ended, 0 in vain"));
+        assert!(said.contains("texture levels give way by 2000 MiB"));
+        let (went_on, said) = run("1", "256");
+        assert!(went_on && said.contains("texture levels give way by 0 MiB"));
     }
 }

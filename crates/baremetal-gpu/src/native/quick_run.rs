@@ -644,6 +644,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     *sig
                 };
                 let ptr = ptr_u as *const u8;
+                self.pool_chunks.mark(mapping.pool, ptr_u - mapping.base, size as usize);
                 let words = cache.and_then(|_| self.backend.buffer_words(&hit_buf, ptr, size));
                 return Some(Buffer {
                     buf: hit_buf,

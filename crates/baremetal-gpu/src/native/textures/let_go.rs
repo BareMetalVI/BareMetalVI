@@ -17,14 +17,18 @@
 //! shortcut: what the title's processor writes to a target's memory is not looked for, as we do not show it either
 //! (`BAREMETAL_SCAN_TARGETS` is off); with that on, a write while the target is gone is lost.
 //!
+//! `BAREMETAL_TARGETS_PACK`: one that was drawn and that nothing has named for longer goes the same way, but what it holds is
+//! packed first and is there again before any work can name it. It stays if it would keep more than half of its size, as do
+//! depth, and what other textures are kept equal to. A view that the title places at its memory brings it back too.
+//!
 //! [`NativeHost::make_let_go_again`]: super::super::host::NativeHost::make_let_go_again
 
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use baremetal_backend::resources::PresentBackend;
+use baremetal_backend::resources::{Packed, PresentBackend};
 use baremetal_core::fast_hash::HashMap;
-use baremetal_core::switches::TARGETS_LET_GO;
+use baremetal_core::switches;
 use baremetal_metal::frame_time::{Metric, count, maximum};
 
 use super::super::host::DescriptorBackend;
@@ -46,6 +50,14 @@ pub(in crate::native) struct LetGo {
     targets: HashMap<usize, Target>,
     /// Those that are not, with the bytes they took.
     gone: HashMap<usize, u64>,
+    /// For how many pictures nothing has named a drawn target that is packed. `None`: none is.
+    pub(super) pack: Option<u64>,
+    /// None of these goes. It must hold what was packed still when something names it next.
+    pub(super) pack_verify: bool,
+    /// Those of `gone` that were packed.
+    packed: HashMap<usize, Away>,
+    /// What `pack_verify` compares with.
+    compared: HashMap<usize, Packed>,
     watched: Option<Watched>,
     /// This picture, the one of the next watch, and the last in which a program picked a texture to write that is not known.
     now: u64,
@@ -60,27 +72,54 @@ struct Target {
     holds: bool,
 }
 
+/// A packed target.
+struct Away {
+    /// The bytes it takes packed.
+    bytes: u64,
+    /// Where it lies in the title's memory, and its age among the textures there ([`super::Tracked::serial`]).
+    at: usize,
+    serial: u64,
+    barrier_owned: bool,
+}
+
 struct Watched {
     /// The idle targets not looked at yet, the one idle for longest last.
     keys: Vec<usize>,
     /// Behind the work whose names were not all read.
     mark: Option<u64>,
-    /// Targets whose bytes are looked at, and whether each holds only zeros.
-    look: Option<(Vec<usize>, Receiver<Vec<bool>>)>,
+    /// Targets whose bytes are looked at, since this picture.
+    look: Option<(Vec<usize>, Look, u64)>,
+}
+
+enum Look {
+    /// Whether each holds only zeros.
+    Zeros(Receiver<Vec<bool>>),
+    Pack(Receiver<Vec<Option<Packed>>>),
 }
 
 impl Default for LetGo {
     fn default() -> Self {
-        let value = TARGETS_LET_GO.value();
+        let value = switches::TARGETS_LET_GO.value();
         let verify = value == "verify";
         let after = if verify {
             VERIFIED
         } else {
             value.parse().unwrap_or(0)
         };
+        let pack = switches::TARGETS_PACK.value();
+        let pack_verify = pack == "verify";
+        let pack_after = if pack_verify {
+            VERIFIED
+        } else {
+            pack.parse().unwrap_or(0)
+        };
         Self {
             after: (after != 0).then_some(after),
             verify,
+            pack: (after != 0 && pack_after != 0).then_some(pack_after),
+            pack_verify: pack_verify || verify,
+            packed: Default::default(),
+            compared: Default::default(),
             targets: Default::default(),
             gone: Default::default(),
             watched: None,
@@ -94,13 +133,19 @@ impl Default for LetGo {
 impl LetGo {
     /// Whether the names of every submission are needed.
     pub(super) fn reads_names(&self) -> bool {
-        self.watched.is_some() || self.verify && !self.gone.is_empty()
+        self.watched.is_some() || self.verify && !self.gone.is_empty() || !self.compared.is_empty()
     }
 
     /// Target `key` is not there any more.
     pub(super) fn forget(&mut self, key: usize) {
         self.targets.remove(&key);
         self.gone.remove(&key);
+        self.packed.remove(&key);
+        self.compared.remove(&key);
+    }
+
+    pub(super) fn is_packed(&self, key: usize) -> bool {
+        self.packed.contains_key(&key)
     }
 
     pub(super) fn is_gone(&self, key: usize) -> bool {
@@ -124,6 +169,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             named: self.let_go.now,
             holds: false,
         };
+        if let Some(packed) = self.let_go.compared.remove(&key) {
+            count(Metric::TargetsUnpacked, 1);
+            if !(self.host.backend).holds_packed(&packed, &self.textures[&key].texture) {
+                count(Metric::TargetsPackWrong, 1);
+                let what = self
+                    .info_of(key)
+                    .map(|i| (i.format, i.width, i.height, i.flags));
+                tracing::warn!(
+                    target = format!("{key:#x}"),
+                    ?what,
+                    "a target that would have been packed was written, and no name of it was seen"
+                );
+            }
+        }
         if self.let_go.verify && self.let_go.gone.remove(&key).is_some() {
             count(Metric::TargetsMadeAgain, 1);
             if !self.is_as_made_anew(key) {
@@ -171,6 +230,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return Vec::new();
         }
         count(Metric::TargetsMadeAgain, 1);
+        // The GPU's still, not the title's memory's.
+        match self.let_go.packed.remove(&key) {
+            Some(away) if away.barrier_owned => self.gpu_owned_by_barrier(key),
+            Some(_) => self.gpu_written(key),
+            None => {}
+        }
         self.make_again_resident(key)
     }
 
@@ -189,12 +254,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if self.let_go.verify {
                 self.let_go.gone.remove(&key);
             }
+            self.let_go.compared.remove(&key);
             self.target_named(key);
         }
         maximum(
             Metric::TargetsLetGoMb,
             self.let_go.gone.values().sum::<u64>() >> 20,
         );
+        if !self.let_go.packed.is_empty() {
+            let (gone, packed) = (&self.let_go.gone, &self.let_go.packed);
+            let textures: u64 = packed.keys().map(|key| gone[key]).sum();
+            let bytes = packed.values().map(|away| away.bytes).sum();
+            maximum(Metric::TargetsPackedMb, textures >> 20);
+            maximum(
+                Metric::TargetsPackSavedMb,
+                textures.saturating_sub(bytes) >> 20,
+            );
+        }
         if let Some(watched) = self.let_go.watched.take() {
             self.let_go.watched = self.go_on(watched);
         } else if frame >= self.let_go.next {
@@ -205,11 +281,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// The next step of a watch. `None`: it is over.
     fn go_on(&mut self, mut watched: Watched) -> Option<Watched> {
-        if let Some((keys, answer)) = watched.look.take() {
-            match answer.try_recv() {
-                Ok(zeros) => self.let_looked_at_go(keys.into_iter().zip(zeros)),
+        if let Some((keys, look, since)) = watched.look.take() {
+            let answer = match &look {
+                Look::Zeros(answer) => answer.try_recv().map(|zeros| {
+                    zeros
+                        .into_iter()
+                        .map(|zeros| zeros.then_some(None))
+                        .collect::<Vec<_>>()
+                }),
+                Look::Pack(answer) => answer
+                    .try_recv()
+                    .map(|packed| packed.into_iter().map(|p| p.map(Some)).collect()),
+            };
+            match answer {
+                Ok(may_go) => self.let_looked_at_go(since, keys.into_iter().zip(may_go)),
                 Err(TryRecvError::Empty) => {
-                    watched.look = Some((keys, answer));
+                    watched.look = Some((keys, look, since));
                     return Some(watched);
                 }
                 // Nobody looks: they stay.
@@ -222,8 +309,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         if self.host.backend.work_done(mark) {
             let (mut keys, mut bytes) = (Vec::new(), 0);
+            let written = watched.keys.last().is_some_and(|&key| self.is_drawn(key));
             while bytes < AT_ONCE
-                && let Some(key) = watched.keys.pop()
+                && let Some(key) = watched.keys.pop_if(|key| self.is_drawn(*key) == written)
             {
                 if self.is_idle(key) {
                     bytes += self.textures[&key].host_bytes;
@@ -234,23 +322,39 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
             if keys.is_empty() {
-                return None;
+                return (!watched.keys.is_empty()).then_some(watched);
             }
-            watched.look = Some((keys.clone(), self.look_for_zeros(&keys)));
+            let look = if written {
+                let textures = keys.iter().map(|key| &*self.textures[key].texture);
+                Look::Pack(self.host.backend.pack_textures(textures))
+            } else {
+                Look::Zeros(self.look_for_zeros(&keys))
+            };
+            watched.look = Some((keys, look, self.let_go.now));
         }
         Some(watched)
     }
 
-    fn let_looked_at_go(&mut self, looked_at: impl Iterator<Item = (usize, bool)>) {
+    /// Each target that was looked at since picture `since`, and what is to be kept of one that may go.
+    fn let_looked_at_go(
+        &mut self,
+        since: u64,
+        looked_at: impl Iterator<Item = (usize, Option<Option<Packed>>)>,
+    ) {
         let (mut went, mut bytes) = (0, 0);
-        for (key, zeros) in looked_at {
-            if !self.is_idle(key) {
+        for (key, may_go) in looked_at {
+            // Named meanwhile, it may hold something else, however long the look took.
+            if !self.is_idle(key) || self.let_go.targets[&key].named >= since {
                 continue;
             }
-            if zeros || self.host.is_depth(key) {
-                bytes += self.let_target_go(key);
+            let depth = self.host.is_depth(key).then_some(None);
+            if let Some(packed) = may_go.or(depth) {
+                bytes += self.let_target_go(key, packed);
                 went += 1;
             } else {
+                if self.is_drawn(key) {
+                    count(Metric::TargetsPackPoor, 1);
+                }
                 self.keep_target(key);
             }
         }
@@ -274,14 +378,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let old = let_go
             .targets
             .iter()
-            .filter(|(key, t)| !t.holds && let_go.is_old(t.named) && !let_go.is_gone(**key));
+            .filter(|(key, t)| !t.holds && let_go.is_old(t.named) && !let_go.is_gone(**key))
+            .filter(|(key, _)| !let_go.compared.contains_key(key));
         let mut old: Vec<_> = old
             .map(|(&key, t)| (std::cmp::Reverse(t.named), key))
             .collect();
         old.sort_unstable();
-        let (mut keys, mut picked) = (Vec::new(), 0);
+        // Those that were drawn come after the others.
+        let (mut keys, mut drawn, mut picked) = (Vec::new(), Vec::new(), 0);
         for (_, key) in old {
-            if !self.never_written(key) {
+            if self.let_go.pack.is_some() && self.is_drawn(key) {
+                if self.is_idle(key) {
+                    drawn.push(key);
+                }
+            } else if !self.never_written(key) {
                 self.keep_target(key);
             } else if self.may_be_picked(key) {
                 picked += self.textures[&key].host_bytes;
@@ -290,6 +400,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
         maximum(Metric::TargetsPickedMb, picked >> 20);
+        drawn.append(&mut keys);
+        let keys = drawn;
         (!keys.is_empty()).then_some(Watched {
             keys,
             mark: None,
@@ -303,7 +415,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .targets
             .get(&key)
             .is_some_and(|t| self.let_go.is_old(t.named))
-            && self.never_written(key)
+            && (self.never_written(key) || self.is_drawn(key) && self.may_be_packed(key))
             && !self.may_be_picked(key)
             && !self.heap_read_lately(key)
             && self.textures.get(&key).is_some_and(|t| {
@@ -320,6 +432,51 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             && !(self.host.is_depth(key) && self.host.ever_unordered(key))
     }
 
+    /// Whether target `key` holds what the GPU wrote there, in all its levels and as the processor can read it.
+    fn is_drawn(&self, key: usize) -> bool {
+        self.textures
+            .get(&key)
+            .is_some_and(|t| t.gpu_written && t.dropped == 0)
+            && !self.host.is_depth(key)
+    }
+
+    /// Whether nothing has named drawn target `key` for long enough, and no texture follows it.
+    fn may_be_packed(&self, key: usize) -> bool {
+        let old = |after| {
+            self.let_go
+                .now
+                .saturating_sub(self.let_go.targets[&key].named)
+                >= after
+        };
+        self.let_go.pack.is_some_and(old)
+            && !(self.alias_copies.iter())
+                .any(|(of, (views, _))| *of == key || views.contains(&key))
+            && !self.shared.contains_key(&key)
+    }
+
+    /// The title places a view at `address`: the newest texture there must be one that is there, not a packed one.
+    pub(super) fn unpack_at(&mut self, address: u64) {
+        let there = self
+            .at_memory
+            .get(&(address as usize))
+            .into_iter()
+            .flatten();
+        let objects = there.filter(|&&key| !super::is_placed_key(key));
+        let newest = objects
+            .filter_map(|key| self.textures.get(key))
+            .map(|t| t.serial)
+            .max();
+        let packed = self.let_go.packed.iter();
+        let last = packed
+            .filter(|(_, away)| away.at == address as usize)
+            .max_by_key(|(_, away)| away.serial);
+        if let Some((&key, away)) = last
+            && newest.is_none_or(|newest| newest < away.serial)
+        {
+            self.realize(key);
+        }
+    }
+
     /// Whether target `key` may be one that a program picked to write and that is not known.
     fn may_be_picked(&self, key: usize) -> bool {
         self.let_go.picked.is_some_and(|at| !self.let_go.is_old(at))
@@ -334,19 +491,37 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
-    /// Gives up the texture of target `key`. Returns its bytes.
-    fn let_target_go(&mut self, key: usize) -> u64 {
+    /// Gives up the texture of target `key`, which holds nothing but what is `packed`. Returns its bytes.
+    fn let_target_go(&mut self, key: usize, packed: Option<Packed>) -> u64 {
         let t = &self.textures[&key];
         let bytes = t.host_bytes;
+        let away = packed.as_ref().map(|packed| Away {
+            bytes: packed.bytes as u64,
+            at: t.info.memory as usize,
+            serial: t.serial,
+            barrier_owned: t.barrier_owned,
+        });
+        if away.is_some() {
+            count(Metric::TargetsPacked, 1);
+        }
+        if self.let_go.pack_verify
+            && let Some(packed) = packed
+        {
+            self.let_go.compared.insert(key, packed);
+            return bytes;
+        }
         if !self.let_go.verify {
             let (info, desc) = (t.info.clone(), t.info.host_desc_without(t.dropped));
             self.host
-                .let_target_go(key, desc.expect("it was made as this says"));
+                .let_target_go(key, desc.expect("it was made as this says"), packed);
             self.texture_released(key);
             // Made again when something names it ([`Self::realize`]).
             self.pending.insert(key, info);
         }
         self.let_go.gone.insert(key, bytes);
+        if let Some(away) = away {
+            self.let_go.packed.insert(key, away);
+        }
         count(Metric::TargetsLetGo, 1);
         bytes
     }
@@ -686,5 +861,141 @@ mod tests {
         t.host.mirror(w.heap.start).unwrap();
         w.f.title.host.submit_picks(vec![], true);
         assert!(w.f.title.host.texture_at(TARGET).is_none());
+    }
+
+    impl World {
+        /// A target that was drawn, and goes once nothing has named it for 20 pictures.
+        fn drawn(flags: u32) -> Self {
+            let mut w = Self::new(COLOUR, flags);
+            (w.f.title.let_go.pack, w.f.title.let_go.pack_verify) = (Some(20), false);
+            w.f.title.host.backend.packs.set(true);
+            w.draw();
+            w
+        }
+
+        fn draw(&mut self) {
+            let texture = *self.texture();
+            (self.f.title.host.backend.filled.borrow_mut()).insert(texture);
+            self.f.title.gpu_written(TARGET);
+        }
+
+        fn holds_something(&self) -> bool {
+            (self.f.title.host.backend.filled.borrow()).contains(&*self.texture())
+        }
+    }
+
+    /// The map page is opened, closed and opened again: the title may show it before it draws it anew.
+    #[test]
+    fn a_drawn_target_comes_back_with_what_it_held() {
+        for flags in [RENDER_TARGET, RENDER_TARGET | UNORDERED_ACCESS] {
+            let mut w = World::drawn(flags);
+            // By a draw into it, by a table that shows it, and by the draw again.
+            for by_table in [false, true, false] {
+                let before = *w.texture();
+                w.let_it_go();
+                assert!(w.f.title.let_go.is_packed(TARGET));
+                w.f.title.host.backend.filled.borrow_mut().clear();
+                w.f.title.host.backend.uploads.borrow_mut().clear();
+                if by_table {
+                    w.f.title.host.mirror(w.heap.start).unwrap();
+                    w.f.title.host.submit_picks(vec![], false);
+                    let made = w.f.title.host.texture_at(TARGET).expect("made for it");
+                    assert!(w.f.title.host.backend.filled.borrow().contains(&*made));
+                    w.f.title.sync_dirty();
+                } else {
+                    assert!(w.f.title.realize(TARGET));
+                }
+                assert!(w.is_there() && *w.texture() != before && w.holds_something());
+                assert!(!w.f.title.let_go.is_packed(TARGET));
+                // It is the GPU's: the title's memory, which has none of it, is not put over it.
+                w.f.title.sync_dirty();
+                assert!(
+                    w.f.title.textures[&TARGET].kept_from_memory()
+                        && w.f.title.host.backend.uploads.borrow().is_empty()
+                );
+                assert_eq!(w.heap.heap.borrow()[&0].0, *w.texture());
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawn_target_stays_that_packs_badly_or_that_is_not_to_be_packed() {
+        let cases: [(&str, fn(&mut World)); 5] = [
+            ("packs badly", |w| w.f.title.host.backend.packs.set(false)),
+            ("switched off", |w| w.f.title.let_go.pack = None),
+            ("not idle for long enough", |w| {
+                w.f.title.let_go.pack = Some(1000)
+            }),
+            ("a texture is kept equal to it", |w| {
+                w.f.title.alias_copies.insert(TARGET, (vec![], 0));
+            }),
+            ("without its top level", |w| {
+                w.f.title.textures.get_mut(&TARGET).unwrap().dropped = 1
+            }),
+        ];
+        for (why, change) in cases {
+            let mut w = World::drawn(RENDER_TARGET);
+            change(&mut w);
+            (0..200).for_each(|_| w.picture(&[]));
+            assert!(w.is_there() && w.holds_something(), "{why}");
+            w.f.title.textures.get_mut(&TARGET).unwrap().dropped = 0;
+        }
+    }
+
+    #[test]
+    fn verify_packs_a_drawn_target_and_finds_a_write_that_no_name_told_of() {
+        let mut w = World::drawn(RENDER_TARGET);
+        w.f.title.let_go.pack_verify = true;
+        for lost in [false, true] {
+            (0..140).for_each(|_| w.picture(&[]));
+            let packed = &w.f.title.let_go.compared[&TARGET];
+            assert!(w.is_there() && w.f.title.let_go.reads_names());
+            if lost {
+                w.f.title.host.backend.filled.borrow_mut().clear();
+            }
+            assert_eq!(
+                (w.f.title.host.backend).holds_packed(packed, &w.texture()),
+                !lost
+            );
+            w.picture(&[TARGET]);
+            assert!(w.f.title.let_go.compared.is_empty() && !w.f.title.let_go.reads_names());
+        }
+    }
+
+    #[test]
+    fn what_was_packed_does_not_count_once_the_target_was_named_again() {
+        let mut w = World::drawn(RENDER_TARGET);
+        while !(w.f.title.let_go.watched.as_ref()).is_some_and(|w| w.look.is_some()) {
+            w.picture(&[]);
+        }
+        // Any wait is long enough now.
+        (w.f.title.let_go.after, w.f.title.let_go.pack) = (Some(0), Some(0));
+        w.draw();
+        w.f.title.target_named(TARGET);
+        w.picture(&[]);
+        assert!(w.is_there());
+    }
+
+    /// A placed view takes the newest object at its memory.
+    #[test]
+    fn a_view_placed_over_a_packed_target_brings_it_back_unless_a_newer_one_is_there() {
+        for newer in [false, true] {
+            let mut w = World::drawn(RENDER_TARGET);
+            let info = w.f.title.textures[&TARGET].info.clone();
+            w.let_it_go();
+            let other = TARGET + 0x1000;
+            if newer {
+                w.f.title.texture_created(other, info.clone());
+                assert!(w.f.title.realize(other));
+            }
+            w.f.title.unpack_at(info.memory as u64 + 1);
+            assert!(!w.is_there(), "other memory");
+            w.f.title.unpack_at(info.memory as u64);
+            assert_eq!(w.is_there(), !newer);
+            if newer {
+                w.f.title.host.release_resource(other);
+                w.f.title.texture_released(other);
+            }
+        }
     }
 }

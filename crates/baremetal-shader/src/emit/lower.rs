@@ -336,9 +336,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     // console flow, and why (for `baremetal translate` of single containers).
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let trace = *TRACE.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_CONSOLE_FLOW").is_some());
+    let on = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
     // Every lane on its own branches, where the per-lane form as it stands is refused or not exact.
     let walked = || {
-        let on = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
         if parts.native.stage != HwStage::Cs || !on(shader_opt::REAL_BRANCHES) || walk::stays_in_step(&parts.native.code) {
             return None;
         }
@@ -363,7 +363,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
             // exchanges at all, and less work than this form.)
             Err(ShaderError::Unsupported { what: what @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
                 if (eligible && console::retry_reason(what)
-                    || predicate::eligible(parts) && predicate::enabled(parts, options))
+                    || (predicate::eligible(parts)
+                        || on(shader_opt::EARLY_ENDS) && predicate::eligible_kept(parts))
+                        && predicate::enabled(parts, options))
                     && let Some(lowered) = walked() => return Ok(lowered),
             Err(ShaderError::Unsupported { what, .. })
                 if eligible && console::retry_reason(what) => why = what,
@@ -465,10 +467,11 @@ fn lower_program_with(
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
+        lower.own_barriers = bit(shader_opt::OWN_BARRIERS);
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
         lower.native32 = matches!(flow, Flow::Native32);
-        lower.s.short_legacy_mul = options.short_legacy_mul || shader_opt::on(shader_opt::LEGACY_MUL);
+        lower.s.short_legacy_mul = options.short_legacy_mul || bit(shader_opt::LEGACY_MUL);
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.bvh_branch = options.bvh_branch;
         if let Some((step, first)) = options.instance_layers {
@@ -478,7 +481,7 @@ fn lower_program_with(
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
-        lower.native_f16 = options.native_f16;
+        lower.native_f16 = options.native_f16 || parts.native.stage == HwStage::Cs && bit(shader_opt::NATIVE_HALVES);
         lower.short_norms = options.short_norms || shader_opt::on(shader_opt::SHORT_NORMS);
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
@@ -962,6 +965,8 @@ struct Lower<'a> {
     split_lds_schedule: bool,
     /// [`Options::barrier_fence`](super::Options).
     barrier_fence: BarrierFence,
+    /// [`shader_opt::OWN_BARRIERS`], for [`Self::own_barrier`].
+    own_barriers: bool,
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
     /// [`Options::bvh_branch`](super::Options).
@@ -1821,7 +1826,7 @@ impl<'a> Lower<'a> {
                         }
                         u
                     };
-                    if let Some(b) = walk::lds_barriers(x, &uniform).unwrap_or_else(|| split_wave_barriers_in(p, &uniform)) {
+                    if let Some(b) = walk::lds_barriers(x, &uniform).unwrap_or_else(|| split_wave_barriers_in(p, x.st, &uniform)) {
                         split_barriers = b;
                         synced = true;
                     }
@@ -2041,6 +2046,7 @@ impl<'a> Lower<'a> {
             title_barriers: Vec::new(),
             split_lds_schedule: false,
             barrier_fence: BarrierFence::Translator,
+            own_barriers: false,
             lds_bounds: false,
             lds_first_init: false,
             native32: false,
@@ -3136,6 +3142,7 @@ impl<'a> Lower<'a> {
         }
         #[cfg_attr(not(test), allow(unused_variables))]
         let same_lanes = self.s.m.drop_same_lane_reads();
+        self.s.m.drop_own_fences(self.s.t.handle);
         // Metal's converter refuses a pipeline over 32 KiB of thread-group memory. The title's
         // LDS can fill all of it, and the exchange slots come on top (#183).
         if self.x.native.stage == HwStage::Cs && self.s.group_shared_bytes() > METAL_GROUP_SHARED_BYTES {
@@ -8067,7 +8074,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
+        if self.console_cf && self.halves && !self.synchronized { self.own_barrier(self.writes_uavs); }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -8436,7 +8443,13 @@ impl<'a> Lower<'a> {
     /// schedule reached by the split-LDS retry (#313) unless a form is asked for.
     fn split_barrier(&mut self) {
         let lds_only = self.split_lds_schedule && self.barrier_fence == BarrierFence::Translator;
-        self.group_barrier(self.writes_uavs && !lds_only);
+        self.own_barrier(self.writes_uavs && !lds_only);
+    }
+
+    /// A group barrier the title does not have, noted for [`shader_opt::OWN_BARRIERS`].
+    fn own_barrier(&mut self, fence_uavs: bool) {
+        self.group_barrier(fence_uavs);
+        if fence_uavs && self.own_barriers { self.s.m.mark_own_fence(self.cur); }
     }
 
     // ---- instructions ----
@@ -14239,9 +14252,10 @@ impl<'a> Lower<'a> {
         self.write_half(inst, bits, guard)
     }
 
-    /// One operation on two native halves, the result's bits in the low half of an i32.
+    /// One operation on two native halves, the result's bits in the low half of an i32. Never loose
+    /// ([`Self::arith`]): the console rounds a product to a half before it is added.
     fn bin16_bits(&mut self, op: Bin, a: V, b: V) -> V {
-        let r = self.arith(op, a, b);
+        let r = self.s.m.bin(self.cur, op, a, b);
         let i16t = self.s.m.int(16);
         let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i16t);
         self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)
@@ -23695,6 +23709,67 @@ pub(crate) fn barrier_blocks(p: &Program, st: &Structured, cs: &crate::native::C
         .collect()
 }
 
+fn has_vop3_mod(f: &crate::gfx10::Valu) -> bool {
+    f.abs != 0 || f.neg != 0 || f.clamp || f.omod != 0
+}
+
+/// A VGPR value moved from a constant in every lane that holds it; `defs`: where each value is made.
+fn moved_constant(p: &Program, st: &Structured, defs: &Map<Value, (usize, usize)>, mut v: Value) -> Option<u32> {
+    for _ in 0..8 {
+        let &(b, i) = defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(f) = &inst.fields else { return None };
+        if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() || has_vop3_mod(f) {
+            return None;
+        }
+        if st.guards[b][i].is_some() {
+            return None;
+        }
+        match *f.src.first()? {
+            Operand::Const(k @ 128..=192) => return Some(u32::from(k) - 128),
+            Operand::Literal(x) => return Some(x),
+            Operand::Vector { reg, .. } => v = inst.read(Reg::V(reg))?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// With bit 4 of `BAREMETAL_SHADER_OPT`: the LDS stores of whole dwords that write one constant to
+/// every dword they reach, and that constant. Two such stores of the same constant commute, whatever
+/// their addresses: a dword either reaches holds it in both orders. (A store of a byte or half takes
+/// its dword apart in two steps, so it is not one of them.)
+fn same_stores(p: &Program, st: &Structured) -> Map<(usize, usize), u32> {
+    let mut out = Map::default();
+    if !shader_opt::on(shader_opt::SAME_STORES) {
+        return out;
+    }
+    let all = || p.blocks.iter().enumerate().flat_map(|(b, x)| x.insts.iter().enumerate().map(move |(i, x)| ((b, i), x)));
+    let defs: Map<Value, (usize, usize)> = all().flat_map(|(at, x)| x.writes.iter().map(move |w| (w.1, at))).collect();
+    for (at, inst) in all() {
+        let Fields::Ds { data, gds: false, .. } = &inst.fields else { continue };
+        if !matches!(
+            inst.name(),
+            "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" | "ds_write2_b32"
+                | "ds_write2_b64" | "ds_write2st64_b32" | "ds_write2st64_b64"
+        ) {
+            continue;
+        }
+        let mut words = data.iter().flat_map(|d| match *d {
+            Operand::Vector { reg, dwords } => (0..dwords)
+                .map(|k| moved_constant(p, st, &defs, inst.read(Reg::V(reg + k))?))
+                .collect(),
+            _ => vec![None],
+        });
+        if let Some(Some(x)) = words.next()
+            && words.all(|w| w == Some(x))
+        {
+            out.insert(at, x);
+        }
+    }
+    out
+}
+
 /// Values of `ds_read_b32`s both host waves of a console wave read alike: a constant LDS address
 /// read in one known barrier phase n ≥ 1 (after the title's n-th `s_barrier` on every path,
 /// [`barrier_phases`]), where no LDS write of the program that can run in phase n, on any path
@@ -23716,30 +23791,7 @@ pub(crate) fn barrier_reads(p: &Program, st: &Structured, cs: &crate::native::Co
             defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
         }
     }
-    fn has_vop3_mod(f: &crate::gfx10::Valu) -> bool {
-        f.abs != 0 || f.neg != 0 || f.clamp || f.omod != 0
-    }
-    // A VGPR value moved from a constant in every lane that holds it.
-    let constant = |mut v: Value| {
-        for _ in 0..8 {
-            let &(b, i) = defs.get(&v)?;
-            let inst = &p.blocks[b].insts[i];
-            let Fields::Valu(f) = &inst.fields else { return None };
-            if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() || has_vop3_mod(f) {
-                return None;
-            }
-            if st.guards[b][i].is_some() {
-                return None;
-            }
-            match *f.src.first()? {
-                Operand::Const(k @ 128..=192) => return Some(u32::from(k) - 128),
-                Operand::Literal(x) => return Some(x),
-                Operand::Vector { reg, .. } => v = inst.read(Reg::V(reg))?,
-                _ => return None,
-            }
-        }
-        None
-    };
+    let constant = |v: Value| moved_constant(p, st, &defs, v);
     // The LDS bytes an access of one constant address covers.
     let bytes = |inst: &Inst| -> Option<(u32, u32)> {
         let Fields::Ds {
@@ -24015,7 +24067,7 @@ pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// write made in divergent code since the last such block.
 #[cfg(test)]
 pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_in(p, &wave_blocks(p, st))
+    split_wave_barriers_in(p, st, &wave_blocks(p, st))
 }
 
 /// Non-returning LDS atomics whose updates commute across host waves without an intermediate
@@ -24034,15 +24086,15 @@ fn commutative_lds_atomic(name: &str) -> Option<u8> {
     }
 }
 
-fn split_wave_barriers_in(p: &Program, uniform: &[bool]) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_by(p, uniform, &|_, _| None).ok()
+fn split_wave_barriers_in(p: &Program, st: &Structured, uniform: &[bool]) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_by(p, st, uniform, &|_, _| None).ok()
 }
 
 /// [`split_wave_barriers_in`] where some accesses are known to be one lane's: `lane` names it, the
 /// same name the same lane at any time, and a lane's accesses keep their order without a barrier.
 /// `Err`: the blocks not every lane runs that need one.
 fn split_wave_barriers_by(
-    p: &Program, uniform: &[bool], lane: &dyn Fn(usize, usize) -> Option<u32>,
+    p: &Program, st: &Structured, uniform: &[bool], lane: &dyn Fn(usize, usize) -> Option<u32>,
 ) -> Result<Set<(usize, usize)>, Vec<usize>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
@@ -24051,12 +24103,15 @@ fn split_wave_barriers_by(
         /// other half may not have read yet, #254).
         Read,
         Commutative(u8),
+        /// Only stores of this constant ([`same_stores`]).
+        Same(u32),
         Dirty,
     }
     let join = |a: State, b: State| match (a, b) {
         (State::Clean, x) | (x, State::Clean) => x,
         (State::Read, State::Read) => State::Read,
         (State::Commutative(x), State::Commutative(y)) if x == y => State::Commutative(x),
+        (State::Same(x), State::Same(y)) if x == y => State::Same(x),
         _ => State::Dirty,
     };
     // The accesses since the last barrier, and the lane that made them all, if one did.
@@ -24067,6 +24122,7 @@ fn split_wave_barriers_by(
         _ => (join(a.0, b.0), a.1.filter(|_| a.1 == b.1)),
     };
     const NONE: Open = (State::Clean, None);
+    let same = same_stores(p, st);
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -24099,6 +24155,9 @@ fn split_wave_barriers_by(
                     (access, state.0 != State::Clean && state.0 != access)
                 } else if name.starts_with("ds_read") {
                     (State::Read, !matches!(state.0, State::Clean | State::Read))
+                } else if let Some(&x) = same.get(&(b, i)) {
+                    let access = State::Same(x);
+                    (access, state.0 != State::Clean && state.0 != access)
                 } else {
                     (State::Dirty, state.0 != State::Clean)
                 };
@@ -27233,6 +27292,8 @@ mod tests {
         body.extend(DS_WRITE_V1_V0);
         body.extend(DS_READ_V2_V1_4);
         body.push(0xBF8A_0000); // s_barrier
+        // Whatever `BAREMETAL_SHADER_OPT` says: its bit 8 takes these fences away.
+        shader_opt::BITS.set(Some(0));
         super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
             let st = structure::structure_console(parts.p).unwrap();
             let mut converted = parts.clone();
@@ -27253,6 +27314,7 @@ mod tests {
                 assert_eq!(modes(flow, Split), each(&ordinary, &[2, 9]));
             }
         }).unwrap();
+        shader_opt::BITS.set(None);
     }
 
     #[test]
@@ -27261,6 +27323,8 @@ mod tests {
         body.extend(DS_WRITE_V1_V0);
         body.extend(DS_READ_V2_V1_4);
         body.push(0xBF8A_0000); // s_barrier
+        // Whatever `BAREMETAL_SHADER_OPT` says: its bit 8 takes these fences away.
+        shader_opt::BITS.set(Some(0));
         super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
             let st = structure::structure_console(parts.p).unwrap();
             let mut converted = parts.clone();
@@ -27272,6 +27336,48 @@ mod tests {
             assert!(ordinary.uav_fences > 1);
             assert_eq!(retry.uav_fences, 1, "the explicit title barrier still fences UAVs");
         }).unwrap();
+        shader_opt::BITS.set(None);
+    }
+
+    #[test]
+    fn stores_of_one_constant_need_no_barrier_between_them() {
+        const V2: u32 = 0x7E04_0280; // v_mov_b32 v2, 0
+        let zero = |offset: u32| [0xD834_0000 | offset, 0x0000_0201]; // ds_write_b32 v1, v2 offset
+        let twice = |mov: &[u32], second: [u32; 2]| {
+            let mut w = vec![V_LSHLREV_V1_2_V0];
+            w.extend(mov);
+            w.extend(zero(0));
+            w.extend(second);
+            w.extend(DS_READ_V2_V1_4);
+            w.push(S_ENDPGM);
+            [0, shader_opt::SAME_STORES].map(|bits| {
+                shader_opt::BITS.set(Some(bits));
+                let p = wave64(&w);
+                let at = super::split_wave_barriers(&p, &structure::structure(&p).unwrap()).unwrap().len();
+                shader_opt::BITS.set(None);
+                at
+            })
+        };
+        // The barrier before the read stays.
+        assert_eq!(twice(&[V2], zero(4)), [2, 1]);
+        assert_eq!(twice(&[V2], [0xD838_0201, 0x0002_0201]), [2, 1], "ds_write2_b32 v1, v2, v2");
+        // Another value, a value each lane has of its own, a byte.
+        assert_eq!(twice(&[V2, 0x7E06_0281], [0xD834_0004, 0x0000_0301]), [2, 2], "v3 = 1");
+        assert_eq!(twice(&[V2], [0xD838_0201, 0x0000_0201]), [2, 2], "v2 and v0");
+        assert_eq!(twice(&[V2], [0xD878_0004, 0x0000_0201]), [2, 2], "ds_write_b8");
+        // A constant that lanes outside EXEC did not get.
+        assert_eq!(twice(&[SAVE_EXEC, CMPX_V0_EQ_0, V2, RESTORE_EXEC], zero(4)), [2, 2]);
+        // An atomic between two such stores.
+        let mut w = vec![V_LSHLREV_V1_2_V0, V2];
+        w.extend(zero(0));
+        w.extend([0xD800_0000, 0x0000_0001]); // ds_add_u32 v1, v0
+        w.extend(zero(4));
+        w.push(S_ENDPGM);
+        shader_opt::BITS.set(Some(shader_opt::SAME_STORES));
+        let p = wave64(&w);
+        let at = super::split_wave_barriers(&p, &structure::structure(&p).unwrap()).unwrap().len();
+        shader_opt::BITS.set(None);
+        assert_eq!(at, 2);
     }
 
     #[test]

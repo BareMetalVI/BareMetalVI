@@ -8,6 +8,7 @@
 use super::*;
 use crate::native::textures::bake::{CBV_BYTES, read_title_bytes};
 use baremetal_core::fast_hash::HashSet;
+use baremetal_metal::frame_time::{count, maximum};
 
 /// The textures that the programs of a submission pick to write.
 pub(super) struct Picks<B: GraphicsBackend> {
@@ -30,11 +31,53 @@ impl<B: DescriptorBackend> Picks<B> {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    /// Gives up target `key` as [`Self::evict_texture`] does. It held nothing, so one made as `desc` says is the same.
-    pub(in crate::native) fn let_target_go(&self, key: usize, desc: TextureDesc) {
+    /// Gives up target `key` as [`Self::evict_texture`] does. One made as `desc` says and filled with `packed` is the same.
+    pub(in crate::native) fn let_target_go(
+        &self,
+        key: usize,
+        desc: TextureDesc,
+        packed: Option<Packed>,
+    ) {
         let unordered = self.ever_unordered(key);
         self.evict_texture(key);
-        self.let_go.borrow_mut().insert(key, (desc, unordered));
+        self.let_go
+            .borrow_mut()
+            .insert(key, (desc, unordered, packed));
+    }
+
+    /// Makes target `key` that was let go as `desc` says, with what it held, before any work can name it.
+    pub(in crate::native) fn make_filled(
+        &self,
+        key: usize,
+        desc: &TextureDesc,
+    ) -> Result<Rc<B::Texture>, String> {
+        if crate::native::textures::is_placed_key(key) {
+            self.backend.trace_placed_request(desc);
+        }
+        let texture = {
+            let _time = baremetal_metal::frame_time::placed_timer(Metric::PlacedAlloc);
+            self.texture(desc)?
+        };
+        if let Some((.., Some(packed))) = self.let_go.borrow().get(&key) {
+            let (_time, start) = (
+                Timer::counted(Metric::TargetsUnpack, Metric::TargetsUnpacked),
+                std::time::Instant::now(),
+            );
+            let fits = self.backend.unpack_texture(packed, &texture);
+            maximum(
+                Metric::TargetsUnpackMostUs,
+                start.elapsed().as_micros() as u64,
+            );
+            if !fits {
+                count(Metric::TargetsPackWrong, 1);
+                tracing::warn!(
+                    target = format!("{key:#x}"),
+                    ?desc,
+                    "a packed target does not fit the one made again"
+                );
+            }
+        }
+        Ok(texture)
     }
 
     /// The textures that programs picked to write since the last call, and whether one was not known. The first call begins
@@ -119,10 +162,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect();
         let mut made = false;
         for key in named {
-            let Some((desc, _)) = self.let_go.borrow().get(&key).copied() else {
+            let Some(desc) = self.let_go.borrow().get(&key).map(|let_go| let_go.0) else {
                 continue;
             };
-            match self.texture(&desc) {
+            match self.make_filled(key, &desc) {
                 Ok(texture) => {
                     self.register_made(key, &texture, &desc);
                     self.remirror_shown(key);

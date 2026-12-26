@@ -4,6 +4,7 @@ use super::super::tests::{
     Bench, Hit, MISS, bottom, geometry, in_the_console_s_formats, instance, strewn, top, triangle,
 };
 use super::*;
+use baremetal_backend::structures::ALLOW_COMPACTION;
 
 const TOP: u64 = 0xA000;
 const LEVELS: u64 = 0xB000;
@@ -207,6 +208,65 @@ fn the_memory_a_level_was_copied_from_is_given_up_while_the_copy_is_used() {
     assert_eq!(
         (s.counts.given_up, s.counts.words_changed, s.going),
         (1, 0, 0)
+    );
+}
+
+/// The title's builder writes no words with `BAREMETAL_BVH_SKIP=2`: what is laid over a level tells
+/// that the title has given it up, one held as well as one let go.
+#[test]
+fn a_level_that_another_is_laid_over_is_given_up_without_any_words() {
+    let Some(b) = bench(false) else { return };
+    let s = || b.metal.structures().unwrap().borrow_mut();
+    let vb = b.put(0, &triangle(1.0));
+    // Of one triangle: 1 KiB until it is compacted, 256 bytes then.
+    let at = |k: u64| home(&b, 0) + 256 * k;
+    let build = |k, flags| bottom(at(k), flags, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)]);
+    let copy = |k, source| StructureOp::Copy {
+        dest: at(k),
+        source: at(source),
+    };
+    let name = |levels: &[u64]| {
+        let of = |&k: &u64| instance([4.0 * k as f32, 0.0, 0.0], k as u32, 0xFF, 0, at(k));
+        top(TOP, levels.iter().map(of).collect())
+    };
+    let left = || {
+        let s = s();
+        (0..32)
+            .filter(|&k| s.map.contains_key(&at(k)))
+            .collect::<Vec<_>>()
+    };
+    let [first, update, loaded] = [ALLOW_COMPACTION, ALLOW_COMPACTION | PERFORM_UPDATE, 0x14];
+    let two = [build(0, first), build(4, first), build(8, first)];
+    b.submit(&two);
+    b.submit(&[build(2, first)]);
+    assert_eq!(left(), [0, 2, 4, 8], "only with the switch");
+    s().marks.by_room = true;
+    b.submit(&two);
+    b.submit(&[copy(12, 4), copy(13, 8), build(12, update)]);
+    assert_eq!(left(), [0, 4, 8, 12, 13], "each has its own room");
+    b.submit(&[build(6, first)]);
+    assert_eq!(
+        left(),
+        [0, 6, 12, 13],
+        "one that ends in it, one that begins in it"
+    );
+    b.submit(&[copy(3, 12), build(16, loaded), copy(17, 13)]);
+    assert_eq!(
+        left(),
+        [3, 6, 12, 13, 16, 17],
+        "how far a loaded one goes is not known"
+    );
+    assert_eq!(b.counts().given_up, 4);
+
+    rest(&b, 0);
+    assert_eq!(left(), [0; 0], "all let go");
+    b.submit(&[build(9, first)]);
+    b.submit(&[name(&[3, 9, 12])]);
+    assert_eq!(left(), [3, 9], "12 has made way: its copy builds nothing");
+    let c = b.counts();
+    assert_eq!(
+        (c.again, c.misread, c.out_gone, c.words_changed),
+        (1, 1, 1, 0)
     );
 }
 

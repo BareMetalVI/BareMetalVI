@@ -14,7 +14,10 @@ use super::*;
 use crate::native::list::{LentTitles, TitleViews};
 use crate::native::{ab, textures::helpers};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 /// The switch, and what its threads fill.
 pub(super) struct Threads {
@@ -30,9 +33,16 @@ pub(super) struct Threads {
     /// Slots that the helpers read, and those that `verify` found different.
     pub(super) used: Cell<u64>,
     pub(super) differs: Cell<u64>,
-    /// The caller leaves the first share to a helper, if one comes: a few slots are read before any wakes.
+    /// `verify`: slots left alone whose entries a job of the GPU wrote while the threads read.
+    by_chip: Cell<u64>,
+    /// When the present second of `verify`'s lines began, and how many it has.
+    told: Cell<Option<(Instant, u32)>>,
+    /// Runs once, while the threads read.
     #[cfg(test)]
-    pub(super) waits: bool,
+    pub(super) during: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Whether this thread reads only once another has a share, so that what the others read hangs on no clock.
+    #[cfg(test)]
+    pub(super) after_others: Cell<bool>,
 }
 
 impl Threads {
@@ -55,8 +65,12 @@ impl Threads {
             looks: RefCell::default(),
             used: Cell::new(0),
             differs: Cell::new(0),
+            by_chip: Cell::new(0),
+            told: Cell::new(None),
             #[cfg(test)]
-            waits: false,
+            during: RefCell::default(),
+            #[cfg(test)]
+            after_others: Cell::new(false),
         }
     }
 
@@ -65,6 +79,18 @@ impl Threads {
     pub(super) fn now(&self, list: &[(u32, u64)]) -> (bool, bool) {
         let on = list.len() > 2 * self.share && ab::Switch::SlotThreads.enabled(self.count != 0);
         (on, on && self.verify && self.turn.get())
+    }
+
+    /// Whether one more line fits: four a second.
+    fn tells(&self) -> bool {
+        let now = Instant::now();
+        let second = self
+            .told
+            .get()
+            .filter(|told| now - told.0 < Duration::from_secs(1));
+        let (from, lines) = second.unwrap_or((now, 0));
+        self.told.set(Some((from, lines + 1)));
+        lines < 4
     }
 
     /// A submission begins.
@@ -95,25 +121,22 @@ impl Threads {
         list: &[(u32, u64)],
     ) -> Ref<'_, [Look]> {
         let _time = Timer::new(Metric::SlotThreadsTime);
+        #[cfg(test)]
+        if let Some(run) = self.during.take() {
+            run();
+        }
         let mut looks = self.looks.borrow_mut();
         let (own, others) = (std::thread::current().id(), AtomicU64::new(0));
         let shares = Mutex::new(looks.chunks_mut(self.share).zip(list.chunks(self.share)));
         #[cfg(test)]
-        let (waits, came) = (self.waits, std::sync::atomic::AtomicBool::new(false));
+        let (waits, taken) = (self.after_others.get(), AtomicBool::new(false));
         let work = || {
-            #[cfg(test)]
-            if std::thread::current().id() != own {
-                came.store(true, Ordering::Relaxed);
-            } else if waits {
-                let start = std::time::Instant::now();
-                while !came.load(Ordering::Relaxed) && start.elapsed().as_millis() < 1 {
-                    std::hint::spin_loop();
-                }
-            }
             let mut read = 0;
             loop {
                 let next = shares.lock().unwrap_or_else(|e| e.into_inner()).next();
                 let Some((looks, words)) = next else { break };
+                #[cfg(test)]
+                taken.fetch_or(std::thread::current().id() != own, Ordering::Relaxed);
                 for (look, &(word, slots)) in looks.iter_mut().zip(words) {
                     shared.read(word as usize, slots, look);
                     read += u64::from(slots.count_ones());
@@ -123,7 +146,14 @@ impl Threads {
                 others.fetch_add(read, Ordering::Relaxed);
             }
         };
-        if self.count < 2 || !helpers::run_on(self.count - 1, &work) {
+        let beside_others = || {
+            #[cfg(test)]
+            while waits && std::thread::current().id() == own && !taken.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            work();
+        };
+        if self.count < 2 || !helpers::run_on(self.count - 1, &beside_others) {
             frame_time::count(Metric::SlotThreadsAlone, 1);
             work();
         }
@@ -219,6 +249,8 @@ type Row = (
 pub(super) struct Twice {
     old: Vec<Row>,
     threads: Vec<Row>,
+    /// How long after the first the second were read.
+    after: Duration,
 }
 
 impl<B: DescriptorBackend> Rows<'_, B> {
@@ -245,28 +277,36 @@ impl<B: DescriptorBackend> Rows<'_, B> {
 }
 
 impl Twice {
-    /// Puts the rows of `slots` back as they were, for this thread to write.
+    /// Puts the rows of `slots` back as they were at `since`, for this thread to write. Not those that a job of the GPU may
+    /// still write: it can have done so since, and nobody would write them again.
     #[cold]
     pub(super) fn back<B: DescriptorBackend>(
         rows: &Rows<'_, B>,
         title: &mut TitleViews,
         slots: &SlotBytes,
-        old: Vec<Row>,
+        handed: &Handed,
+        (old, since): (Vec<Row>, Instant),
     ) -> Self {
-        let threads = rows.all(title, slots);
+        let (threads, after) = (rows.all(title, slots), since.elapsed());
         for (&(index, _), &(entry, address, strides, range)) in slots.iter().zip(&old) {
-            rows.write(
-                index,
-                entry,
-                &address.unwrap_or_default(),
-                strides.unwrap_or_default(),
-            );
+            if !handed.unfinished(index) {
+                rows.write(
+                    index,
+                    entry,
+                    &address.unwrap_or_default(),
+                    strides.unwrap_or_default(),
+                );
+            }
             match range {
                 Some(range) => title.insert(index, range),
                 None => title.remove(&index),
             };
         }
-        Self { old, threads }
+        Self {
+            old,
+            threads,
+            after,
+        }
     }
 }
 
@@ -297,11 +337,17 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 );
                 at += 1;
                 let (written, emptied) = (look.written & bit != 0, look.emptied & bit != 0);
-                let same = if written || emptied {
-                    *theirs == ours && (self.pure[word] & bit != 0) == written
-                } else {
-                    theirs == old
-                };
+                // What the threads leave alone shows what it did, unless a job of the GPU has run since.
+                let late = !written && self.handed.unfinished(index);
+                let expected = if written || emptied { &ours } else { old };
+                let kept = (theirs.0, theirs.1, theirs.2) == (expected.0, expected.1, expected.2);
+                if late && !kept {
+                    frame_time::count(Metric::SlotThreadsByChip, 1);
+                    threads.by_chip.set(threads.by_chip.get() + 1);
+                }
+                let same = (kept || late)
+                    && theirs.3 == expected.3
+                    && (!(written || emptied) || (self.pure[word] & bit != 0) == written);
                 let differ =
                     look.tagged ^ own.tagged | look.checked ^ own.checked | look.valid ^ own.valid;
                 let read = look.heads[i] == own.heads[i]
@@ -312,10 +358,11 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 frame_time::count(Metric::SlotThreadsDiffer, 1);
                 let n = threads.differs.get() + 1;
                 threads.differs.set(n);
-                if n <= 64 {
+                if threads.tells() {
                     tracing::warn!(
                         n,
-                        "BAREMETAL_SLOT_THREADS: slot {index} of the heap at {:#x}, written by the threads {written}, emptied {emptied}: {theirs:x?}, this thread {ours:x?}, before {old:x?}, slot {:x?} {:x?}",
+                        after_us = twice.after.as_micros() as u64,
+                        "BAREMETAL_SLOT_THREADS: slot {index} of the heap at {:#x}, GPU job open {late}, written by the threads {written}, emptied {emptied}: {theirs:x?}, this thread {ours:x?}, before {old:x?}, slot {:x?} {:x?}",
                         self.heap.start,
                         own.heads[i],
                         own.tails[i]
@@ -329,12 +376,11 @@ impl<B: DescriptorBackend> Scan<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::super::super::direct_vsharp::tests::{
-        cbv_vsharp, setup_direct_host, write_guest_slot,
+        cbv_vsharp, setup_direct_host, struct_vsharp, write_guest_slot,
     };
     use super::super::tests::World;
     use super::*;
     use std::sync::atomic::{AtomicBool, fence};
-    use std::time::Duration;
 
     /// A thread of the title writes the slots while they are read, slowly, so that many are read half written; and another
     /// one's work has the helpers at times. An entry then shows one view of its slot, whole, and in the end the last one.
@@ -451,6 +497,40 @@ mod tests {
                 "{count} threads: no slot was read half written"
             );
         }
+    }
+
+    /// A job of an earlier submission writes its entry while the threads read: no fault of theirs, and what it wrote stays.
+    #[test]
+    fn an_entry_that_the_chip_writes_during_the_read_is_no_difference() {
+        let mut world = World::new((PrepMode::On, false));
+        world.host.typed_once = TypedOnce::new(PrepMode::Off); // else the CPU translates the view
+        world.host.slots.threads = Threads::new(2, true, 1);
+        world.host.backend.jobs.replace(Some(VecDeque::new()));
+        let v = struct_vsharp(0x7000_0400, 8, 8);
+        write_guest_slot(&mut world.records[0], u32::MAX, 1, v);
+        // Every other submission compares: the first and the third.
+        for _ in 0..2 {
+            world.submit(&[(0, 200, None)]);
+        }
+        assert_ne!(world.shown(0).0.0, world.entry_of(v), "the job has not run");
+        let world = Rc::new(world);
+        let late = world.clone();
+        let run = move || assert!(late.run_job());
+        world.host.slots.threads.during.replace(Some(Box::new(run)));
+        world.submit(&[(0, 200, None)]);
+        assert!(world.host.slots.threads.during.borrow().is_none());
+        assert_eq!(world.shown(0).0.0, world.entry_of(v), "as the chip wrote it");
+        let threads = &world.host.slots.threads;
+        assert_eq!((threads.differs.get(), threads.by_chip.get()), (0, 1));
+        // An entry that no job has is still compared.
+        let entries = world.host.backend.direct_pool_slots_ptr(&world.heap.heap);
+        let entries = entries.unwrap().0;
+        // SAFETY: slot 1 has an entry, which only this thread uses.
+        let wrong = move || unsafe { entries.add(1).write([1; 3]) };
+        world.submit(&[(0, 200, None)]);
+        threads.during.replace(Some(Box::new(wrong)));
+        world.submit(&[(0, 200, None)]);
+        assert_eq!((threads.differs.get(), threads.by_chip.get()), (1, 1));
     }
 
     /// The time of a read, for this thread, of 6,000 slots of a ring that another thread wrote just before.

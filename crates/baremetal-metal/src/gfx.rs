@@ -35,12 +35,16 @@ pub use frame_pace::{
 };
 pub(crate) mod guest;
 mod heap_batch;
+pub(crate) mod placed;
+pub use placed::hold_placed_let_go;
 pub use heap_batch::HeapWriteBatch;
 mod marks;
 pub use marks::{Why, because};
+mod pack;
+pub use pack::{holds_packed, pack_textures, unpack_texture};
 mod parallel_submit;
 pub(crate) mod rec;
-pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, hold_encode_thread, set_encode_thread};
+pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, encode_passes::set_encode_passes, hold_encode_thread, set_encode_thread};
 pub mod structures;
 mod zeros;
 pub use zeros::look_for_zeros;
@@ -483,6 +487,7 @@ pub(crate) struct KeptEntry {
     mark: u64,
     resources: Vec<Res>,
     views: Vec<TextureObject>,
+    placed: usize,
     heaps: Vec<RetiredHeap>,
 }
 
@@ -662,7 +667,7 @@ impl Heap {
         self.commit_set_mode(metal, true)
     }
 
-    fn commit_set_mode(&self, metal: &Metal, eager: bool) -> bool {
+    fn reconcile_set(&self, metal: &Metal, eager: bool) -> bool {
         let mut published = false;
         if let Some(set) = &self.set {
             let counts = self.alloc_counts.borrow();
@@ -958,6 +963,7 @@ impl Drop for Heap {
                     mark,
                     resources: Vec::new(),
                     views: Vec::new(),
+                    placed: 0,
                     heaps: vec![retired],
                 }),
             }
@@ -3028,11 +3034,6 @@ impl ResourceBackend for Metal {
         };
         // D3D12 component mappings: a component, then zero and one. shortcut: depth textures keep
         // their reads unswizzled (the plane a mapping names is not modelled), if a title maps one.
-        let channel = |c: u8| match c {
-            0..=3 => MTLTextureSwizzle(MTLTextureSwizzle::Red.0 + c),
-            4 => MTLTextureSwizzle::Zero,
-            _ => MTLTextureSwizzle::One,
-        };
         // The stencil (red in an `X32_Stencil8` view) goes to green, where D3D shows it.
         let swizzle = if stencil {
             [0, 0, 4, 5]
@@ -3083,22 +3084,8 @@ impl ResourceBackend for Metal {
                 views: Default::default(),
             });
         }
-        // SAFETY: the ranges and reinterpreted texture type are validated against `t.tex`.
-        let tex = unsafe {
-            if swizzle == ViewDesc::IDENTITY {
-                t.tex.newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
-            } else {
-                let [red, green, blue, alpha] = swizzle.map(channel);
-                t.tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
-                    format,
-                    ty,
-                    levels,
-                    layers,
-                    MTLTextureSwizzleChannels { red, green, blue, alpha },
-                )
-            }
-        }
-        .ok_or("newTextureView refused (format not view-compatible)")?;
+        let tex = t.new_view(format, ty, levels, layers, swizzle)
+            .ok_or("newTextureView refused (format not view-compatible)")?;
         frame_time::count(Metric::ViewMade, 1);
         let gpu_id = resource_id(tex.gpuResourceID());
         let can_write = tex.usage().contains(MTLTextureUsage::ShaderWrite);
@@ -3247,6 +3234,15 @@ impl ResourceBackend for Metal {
         (title as usize)
             .checked_sub(buf.base as usize)
             .is_some_and(|off| crate::detile::detile_from_pool_raw(&self.dev, &buf.buf, off, &tex.tex, plan))
+    }
+
+    fn detile_batch(&self, uploads: &[baremetal_backend::resources::PoolUpload<Buffer, Texture>]) -> bool {
+        let mut inputs: Vec<crate::detile::Input<'_>> = Vec::with_capacity(uploads.len());
+        for u in uploads {
+            let Some(offset) = (u.title as usize).checked_sub(u.buffer.base as usize) else { return false };
+            inputs.push((&u.buffer.buf, offset, &u.texture.tex, &u.plan));
+        }
+        crate::detile::detile_batch(&self.dev, &inputs)
     }
 
     fn read_texture(
@@ -4771,6 +4767,10 @@ impl Metal {
     /// reached only through a heap entry (and the residency set, which retains nothing) was freed
     /// while queued work could still read it: freeing such a texture in flight faults the GPU.
     pub(crate) fn keep_until_done(&self, resources: Vec<Res>, views: Vec<TextureObject>) {
+        self.keep_objects(resources, views, 0);
+    }
+
+    fn keep_objects(&self, resources: Vec<Res>, views: Vec<TextureObject>, placed: usize) {
         if resources.is_empty() && views.is_empty() {
             return;
         }
@@ -4780,11 +4780,13 @@ impl Metal {
             Some(entry) if entry.mark == mark => {
                 entry.resources.extend(resources);
                 entry.views.extend(views);
+                entry.placed += placed;
             }
             _ => kept.push_back(KeptEntry {
                 mark,
                 resources,
                 views,
+                placed,
                 heaps: Vec::new(),
             }),
         }
@@ -4816,9 +4818,9 @@ pub(crate) fn work_mark() -> u64 {
 }
 
 /// Whether Metal has reported on every committed command buffer with a serial below `mark`
-/// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
-/// that asks, so none below `mark` is still being encoded; one handed to the encode thread
-/// (`rec`) is already in flight.
+/// (completed, failed, or paid as lost). A command buffer takes its serial and is put in flight on
+/// the thread that asks, so none below `mark` is missing here; one handed to the encode thread
+/// (`rec`) is in flight from before that, however much of it is still to be encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     if MIN_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) >= mark {
         return true;
@@ -6417,6 +6419,10 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
+        // SAFETY: a reader comes with a pass that stays as it is while it has clones.
+        if unsafe { self.hand_over_pass(cb, rp, reader, set_on_queue, order, attached_heaps) }? {
+            return Ok(());
+        }
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };

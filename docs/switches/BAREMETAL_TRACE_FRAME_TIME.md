@@ -57,6 +57,18 @@ atomic load per command buffer and per pump. Test:
 
 ## The submit thread
 
+- With `BAREMETAL_TRACE_PLACED=1`, within `drain_deferred`: `placed_queue` measures preparation under the lock. `placed_record`,
+  `placed_tables`, `placed_search`, `placed_replaced`, `placed_made`, `placed_entry` and `placed_other`
+  time the remaining steps. `placed_offlock` measures earlier preparation outside the drain.
+  `covered_sweep` belongs to sync, when covered copies can be retired.
+- These details overlap the steps above. `placed_find` times the overlap lookup, `placed_alloc`
+  texture creation, `placed_view` new Metal views, and `placed_drop` release of tracked placed
+  textures. `placed_set` includes reconciliation, any encode wait and `placed_commit` (publication).
+- With `BAREMETAL_ENCODE_THREAD=1` and `BAREMETAL_ENCODE_LET_GO=1`, `BAREMETAL_PLACED_LET_GO=1`
+  queues extra references to unshared roots and their cached views (`placed_kept`, including sync).
+  `placed_freed` counts references dropped by encode handoffs. Local reclamation can also release them.
+  `verify` compares the original references (`placed_checked`) to those collected for handoff,
+  counts differing batches (`placed_wrong`) and releases locally.
 - `submit_busy`: its jobs. Of it, `submit_held` is the title lock held by this thread (every
   `hold_*` of its own, `drain_deferred`, `drain_retired`) and `submit_lock_wait` its waiting for
   that lock; the rest runs without the lock (`sync_probe`, `sync_prepare` and what has no field).
@@ -124,6 +136,10 @@ What the frame's command buffers wait for on the GPU before they start:
   `encode_replay`. `encode_draws_moved`: how many draws.
 - `encode_dispatches`: the same of dispatches and of the gates of indirect draws
   (`BAREMETAL_ENCODE_DISPATCHES`). `encode_dispatches_moved`: how many, a gated record counted as one.
+- `encode_passes`: the same of whole render passes with their descriptors, gates and draws
+  (`BAREMETAL_ENCODE_PASSES`), whose draws are then not in `encode_draws`. `encode_passes_moved`: how
+  many. `encode_passes_checked`, `encode_passes_differs`: with `verify`, as below; the dispatches it
+  moves too count as those of `BAREMETAL_ENCODE_DISPATCHES`.
 - `encode_draws_back`: the submit thread's time taking both back afterwards, part of `execute`.
   `encode_draws_lists`: its time dropping their lists, which `execute`'s caller does without the switch.
 - `build`: the submit thread's time making passes, draws and dispatches of the prepared commands, part of
@@ -164,9 +180,12 @@ Off, these read no clock: the frame-line ones are `frame_time` timers, the other
 - `rt_let_go`: structures let go with `BAREMETAL_METAL_RT_LET_GO`. `rt_again`: levels built again as a
   top level named them. `rt_copied_mb`: megabytes of the copies they are built from.
 - `rt_given_up`: levels that went as the title has something else at their address by now, with the
-  switch or without. `rt_misread`: instances that name one of these all the same; a fault.
+  switch or without. `rt_laid_over`: those of them that the title laid another structure over, as only
+  `BAREMETAL_BVH_SKIP=2` and `verify` see. `rt_misread`: instances that name one of these all the same; a fault.
   `rt_words_changed`: levels in use whose first words changed; no fault by itself.
 - `rt_forced`: levels that went past the last limit though they cannot be built again.
+- `rt_pauses`: pauses of refits begun after a slow command buffer. `rt_slow_other`: slow ones that began none
+  with `BAREMETAL_METAL_RT_REFIT_PAUSE=grow`, as their own submission traces no ray.
 - `rt_out_gone`, `rt_out_lost`, `rt_out_none`: instances that rays should meet and do not, as their
   level was let go, its command buffer failed, or nothing was built at its address; each a fault.
 

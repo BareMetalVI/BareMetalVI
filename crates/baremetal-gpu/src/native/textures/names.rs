@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use baremetal_backend::resources::PresentBackend;
+use baremetal_metal::frame_time::{Metric, stream_timer};
 use baremetal_metal::metal::Metal;
 
 use super::super::host::DescriptorBackend;
@@ -96,6 +97,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     pub(in crate::native) fn finish_submission_names(&mut self, named: HashSet<usize>) {
+        let _finish = stream_timer(Metric::StreamFinishNames);
         if !named.is_empty() {
             self.let_named_go(named);
         }

@@ -1,5 +1,5 @@
-//! Whether textures hold only zeros (`BAREMETAL_TARGETS_LET_GO`), read by a thread of its own: a target of a 4K picture
-//! takes milliseconds.
+//! Whether textures hold only zeros (`BAREMETAL_TARGETS_LET_GO`, `BAREMETAL_BLANK_SHARE`), read by a thread of its
+//! own: a target of a 4K picture takes milliseconds.
 
 use super::*;
 use std::sync::mpsc::{Receiver, channel};
@@ -29,20 +29,22 @@ pub fn look_for_zeros<'a>(textures: impl Iterator<Item = &'a Texture>) -> Receiv
 
 /// `false` also for depth, which the processor is not to read.
 fn holds_zeros(UploadTarget { tex, format }: &UploadTarget, piece: &mut Vec<u8>) -> bool {
-    let (1, texel, false) = (format.block().0, format.block().1, format.is_depth()) else {
+    if format.is_depth() {
         return false;
-    };
+    }
+    // Rows are counted in blocks, regions in texels.
+    let (block, _) = format.block();
     let layers = tex.arrayLength();
     (0..tex.mipmapLevelCount()).all(|mip| {
         let [w, h, d] = [tex.width(), tex.height(), tex.depth()].map(|n| (n >> mip).max(1));
-        let row = w * texel;
-        let rows = (PIECE / row).clamp(1, h);
+        let (row, high) = (format.row_bytes(w), h.div_ceil(block));
+        let rows = (PIECE / row).clamp(1, high);
         piece.resize(row * rows, 0);
         (0..layers * d).all(|at| {
-            (0..h).step_by(rows).all(|y| {
+            (0..high).step_by(rows).all(|y| {
                 let region = MTLRegion {
-                    origin: MTLOrigin { x: 0, y, z: at % d },
-                    size: size([w, rows.min(h - y), 1]),
+                    origin: MTLOrigin { x: 0, y: y * block, z: at % d },
+                    size: size([w, (rows * block).min(h - y * block), 1]),
                 };
                 let to = NonNull::from(piece.as_mut_slice()).cast();
                 // SAFETY: `piece` has room for `rows` rows.
@@ -56,7 +58,7 @@ fn holds_zeros(UploadTarget { tex, format }: &UploadTarget, piece: &mut Vec<u8>)
                         at / d,
                     )
                 };
-                piece[..row * rows.min(h - y)]
+                piece[..row * rows.min(high - y)]
                     .iter()
                     .fold(0, |any, byte| any | byte)
                     == 0
@@ -74,7 +76,7 @@ mod tests {
         let (w, h, d) = (t.tex.width(), t.tex.height(), t.tex.depth());
         for mip in 0..t.tex.mipmapLevelCount() {
             let [w, h, d] = [w, h, d].map(|n| (n >> mip).max(1));
-            let row = t.format.row_bytes(w);
+            let (row, h) = (t.format.row_bytes(w), h.div_ceil(t.format.block().0));
             let mut bytes = vec![byte; row * h * d];
             for layer in 0..layers {
                 if (mip + 1, layer + 1) == (t.tex.mipmapLevelCount(), layers) {
@@ -115,6 +117,18 @@ mod tests {
                 depth_or_layers: 24,
                 ..target(Format::Rgba16Float, 160, 90)
             },
+            // One of each class that `BAREMETAL_BLANK_SHARE` shares: not written by a shader, nor drawn to.
+            TextureDesc { mips: 7, ..TextureDesc::d2(Format::Rgba8UnormSrgb, 100, 60) },
+            TextureDesc { mips: 8, ..TextureDesc::d2(Format::Bc1Srgb, 132, 68) },
+            TextureDesc { mips: 8, ..TextureDesc::d2(Format::Bc4, 128, 128) },
+            TextureDesc { mips: 9, ..TextureDesc::d2(Format::Bc7Srgb, 256, 256) },
+            TextureDesc {
+                dim: TexDim::D2Array,
+                depth_or_layers: 3,
+                mips: 3,
+                ..TextureDesc::d2(Format::Bc5, 64, 32)
+            },
+            TextureDesc { mips: 4, ..TextureDesc::d2(Format::Rgb9e5Float, 64, 64) },
         ] {
             let layers = if desc.dim == TexDim::D2Array {
                 desc.depth_or_layers

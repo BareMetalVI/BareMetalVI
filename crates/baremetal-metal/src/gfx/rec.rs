@@ -31,6 +31,8 @@ pub(super) mod encode_dispatches;
 pub(super) mod encode_draws;
 #[path = "encode_let_go.rs"]
 pub(crate) mod encode_let_go;
+#[path = "encode_passes.rs"]
+pub(super) mod encode_passes;
 
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
@@ -179,6 +181,7 @@ impl Calls {
         };
         self.take_all(Some(&mut own));
         player.on = own.on;
+        player.refused += own.refused;
     }
 }
 
@@ -209,6 +212,9 @@ define_class!(
     impl Recorder {
         #[unsafe(method_id(renderCommandEncoderWithDescriptor:))]
         fn begin_render(&self, desc: &MTLRenderPassDescriptor) -> Option<Retained<Self>> {
+            if self.ivars().notes.is_some() {
+                self.note(render_pass_words(desc));
+            }
             let desc = desc.retain();
             self.push(move |p| {
                 p.begin(
@@ -220,6 +226,7 @@ define_class!(
         }
         #[unsafe(method_id(computeCommandEncoder))]
         fn begin_compute(&self) -> Option<Retained<Self>> {
+            self.note([]);
             self.push(|p| p.begin(p.cb.computeCommandEncoder().map(Encoder::Compute)));
             Some(self.retain())
         }
@@ -326,10 +333,12 @@ define_class!(
     impl Recorder {
         #[unsafe(method(endEncoding))]
         fn end_encoding(&self) {
+            self.note([]);
             self.push(|p| p.end());
         }
         #[unsafe(method(waitForFence:))]
         fn wait_fence(&self, fence: &Fence) {
+            self.note([at(fence)]);
             let fence = fence.retain();
             self.push(move |p| match &p.on {
                 Encoder::Compute(e) => e.waitForFence(&fence),
@@ -340,6 +349,7 @@ define_class!(
         }
         #[unsafe(method(updateFence:))]
         fn update_fence(&self, fence: &Fence) {
+            self.note([at(fence)]);
             let fence = fence.retain();
             self.push(move |p| match &p.on {
                 Encoder::Compute(e) => e.updateFence(&fence),
@@ -795,6 +805,31 @@ fn at<T: ?Sized>(object: &T) -> u64 {
 
 fn size(s: MTLSize) -> [u64; 3] {
     [s.width, s.height, s.depth].map(|v| v as u64)
+}
+
+/// What of a render pass's descriptor `gfx` sets, for the notes.
+fn render_pass_words(desc: &MTLRenderPassDescriptor) -> Vec<u64> {
+    let mut words = vec![
+        desc.renderTargetWidth() as u64,
+        desc.renderTargetHeight() as u64,
+        desc.renderTargetArrayLength() as u64,
+        desc.defaultRasterSampleCount() as u64,
+    ];
+    let mut target = |a: &MTLRenderPassAttachmentDescriptor, clear: [f64; 4]| {
+        words.push(a.texture().map_or(0, |t| at(&*t)));
+        words.extend([a.loadAction().0 as u64, a.storeAction().0 as u64]);
+        words.extend(clear.map(f64::to_bits));
+    };
+    for i in 0..8 {
+        // SAFETY: a colour attachment's index is below 8.
+        let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        let c = a.clearColor();
+        target(&a, [c.red, c.green, c.blue, c.alpha]);
+    }
+    let (depth, stencil) = (desc.depthAttachment(), desc.stencilAttachment());
+    target(&depth, [depth.clearDepth(), 0.0, 0.0, 0.0]);
+    target(&stencil, [f64::from(stencil.clearStencil()), 0.0, 0.0, 0.0]);
+    words
 }
 
 /// The bytes a `set*Bytes` call passes, from `at` in the recording's.

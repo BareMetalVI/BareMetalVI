@@ -473,9 +473,13 @@ fn single_wave_lockstep_lds_barriers_keep_their_uav_fence() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
     let p = super::lockstep::branches(&p);
     let st = structure::lockstep(&p).unwrap();
+    // Whatever `BAREMETAL_SHADER_OPT` says: its bit 8 takes this fence away.
+    super::lower::SHADER_OPT_BITS.set(Some(0));
     let lowered = lower_structured(
         &native, &p, &st, super::Options { wave32_host: true, ..Default::default() },
-    ).unwrap();
+    );
+    super::lower::SHADER_OPT_BITS.set(None);
+    let lowered = lowered.unwrap();
     assert!(lowered.split_barriers > 0);
     assert!(lowered.uav_fences >= lowered.split_barriers);
 }

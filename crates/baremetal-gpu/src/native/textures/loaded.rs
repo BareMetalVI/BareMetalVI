@@ -99,6 +99,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if self.held_entries.is_empty() && self.empty.is_empty() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _loaded = baremetal_metal::frame_time::stream_timer(Metric::StreamLoaded);
         let held = std::mem::take(&mut self.held_entries);
         let now = crate::frame::current();
         let mut read: FastSet<usize> = held
@@ -117,7 +119,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         count(Metric::TexturesFilled, filled.len() as u64);
         read.extend(filled);
         if !read.is_empty() {
-            self.load_now(read.into_iter().collect());
+            #[cfg(target_os = "macos")]
+            let _load = baremetal_metal::frame_time::stream_timer(Metric::StreamLoadNow);
+            self.load_with(read.into_iter().collect(), super::late_batch::mode());
         }
         // What has contents by now is new when it reads empty again; those that stay empty are looked up once a frame.
         let all = std::mem::replace(&mut self.empty_checked, now) != now;
@@ -129,6 +133,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         #[cfg(target_os = "macos")]
         let (slots, _why) = (self.make_held_resident(&held), because(Why::Loaded));
+        #[cfg(target_os = "macos")]
+        let _mirror = super::late_batch::timer(Metric::LoadedMirrorTime);
         for (handle, (key, since)) in held {
             // Notes it for the next submissions to look at again.
             self.reads_empty(key);
@@ -138,6 +144,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 tracing::debug!(error = %e, handle, "an entry held back was not written");
             }
         }
+        #[cfg(target_os = "macos")]
+        drop(_mirror);
         #[cfg(target_os = "macos")]
         for slot in slots {
             self.free_slot(slot);

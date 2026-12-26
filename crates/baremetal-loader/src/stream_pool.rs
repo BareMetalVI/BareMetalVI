@@ -12,6 +12,7 @@
 use crate::resolution::{Patched, Place, matches};
 use baremetal_core::switches::STREAM_POOL_GO_ON;
 use baremetal_core::switches::STREAM_POOL_MB;
+use baremetal_core::switches::STREAM_SQUEEZE_FLOOR_MB;
 
 /// The title's functions that name the places in [`Books`].
 const CODE: [Place; 7] = [
@@ -163,6 +164,59 @@ pub unsafe fn stop(base: usize, size: usize) -> Option<Stop> {
         regulator: base + 0x745_5e68,
         held: base + 0x744_6278,
         forced: base + 0xab7_31e0,
+    })
+}
+
+/// How the title takes texture levels away while its pool is full: from the first refused pass of its regulator to the
+/// next one without a refusal, all levels together may grow by `room` minus the bytes in use, which is far below 0, as
+/// the title leaves `room` at 0.
+#[derive(Clone, Copy, Debug)]
+pub struct Squeeze {
+    /// Not 0 while it does (one byte).
+    pub on: usize,
+    /// Eight bytes behind the budgets of [`CATEGORIES`] that nothing else reads.
+    pub room: usize,
+}
+
+const SQUEEZE_CODE: [Place; 3] = [
+    Place {
+        at: 0x3e4_46e0,
+        what: "how far texture levels give way",
+        len: 0x11e,
+        sum: 0xad48_d535_62d8_73d0,
+    },
+    Place {
+        at: 0x3e4_4840,
+        what: "the texture levels chosen",
+        len: 0x176,
+        sum: 0x298c_aa98_bfdf_49ce,
+    },
+    Place {
+        at: 0x509_7550,
+        what: "a category's budget",
+        len: 0xe,
+        sum: 0x7f8c_9802_1fab_04fd,
+    },
+];
+
+/// [`Squeeze`] in the title's image of `size` bytes at `base`; `None` with the smaller pool off. Prints what was refused.
+///
+/// # Safety
+/// The image is mapped.
+pub unsafe fn squeeze(base: usize, size: usize) -> Option<Squeeze> {
+    STREAM_POOL_MB.var().ok()?;
+    // SAFETY: the caller's mapped image.
+    unsafe { known(base, size, &STOP_CODE).and_then(|()| known(base, size, &SQUEEZE_CODE)) }
+        .inspect_err(|why| {
+            eprintln!(
+                "baremetal: {}: {why}; texture levels give way in a full streaming pool as the title says",
+                STREAM_SQUEEZE_FLOOR_MB.name
+            )
+        })
+        .ok()?;
+    Some(Squeeze {
+        on: base + 0x98c_c2a6,
+        room: base + 0x98d_2730,
     })
 }
 

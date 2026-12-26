@@ -28,14 +28,17 @@ mod marks;
 mod refit;
 #[path = "structures_seats.rs"]
 mod seats;
+#[path = "structures_slow.rs"]
+mod slow;
 use marks::KEEP;
 pub use refit::{hold_refits, top_refits};
 use seats::{Seated, Seats};
+pub use slow::PICTURE;
 
 use super::*;
 use baremetal_backend::structures::{
-    ALLOW_UPDATE, Geometry, Job, Level, PERFORM_UPDATE, PREFER_FAST_BUILD, QUANTISED_HEADER,
-    Refusal, StructureOp,
+    ALLOW_UPDATE, COMPACTED, Geometry, Job, Level, PERFORM_UPDATE, PREFER_FAST_BUILD,
+    QUANTISED_HEADER, Refusal, StructureOp,
 };
 use baremetal_shader::emit::queries::{
     NO_PLACE, NO_PLACES, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACES_AT, Place,
@@ -297,10 +300,15 @@ static RAYS_BELOW: AtomicU64 = AtomicU64::new(0);
 
 /// From the completion handlers: command buffer `serial` has ended.
 pub(super) fn ended(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
+    let nanos = ((done.GPUEndTime() - done.GPUStartTime()) * 1e9) as u64;
+    slow::ended(serial, nanos);
     if serial < RAYS_BELOW.load(Relaxed) {
-        let nanos = ((done.GPUEndTime() - done.GPUStartTime()) * 1e9) as u64;
         frame_time::maximum(Metric::RtCbMax, nanos);
-        refit::ended(nanos, crate::encode_parallel::cb_failed(done));
+        refit::ended(
+            nanos,
+            crate::encode_parallel::cb_failed(done),
+            || slow::traces(serial),
+        );
     }
 }
 
@@ -324,6 +332,8 @@ pub(crate) struct Structures {
     dropped: Rc<RefCell<Vec<Allocation>>>,
     sides: Vec<RawBuffer>,
     works: Vec<RawBuffer>,
+    /// `BAREMETAL_METAL_RT_ROOMS_GO`: how many of `works`, from the front, lie there since the last report or longer.
+    idle: Option<usize>,
     held: Rc<Cell<u64>>,
     /// [`held_most`], and what of `held` is evicted already and only waits for the GPU.
     most: u64,
@@ -335,8 +345,8 @@ pub(crate) struct Structures {
     lives: Option<lives::Lives>,
     marks: marks::Marks,
     again: Option<again::Again>,
-    /// The submission being put together traces rays.
-    rays: bool,
+    /// Of the submission being put together.
+    load: slow::Load,
     refit: bool,
     bunch: bool,
     /// Frames so far, and the top levels built in this one: the next begins as one is built again,
@@ -504,12 +514,16 @@ struct Stage {
 }
 
 /// `buffers`' smallest that holds `len` without being four times too large.
-fn reuse(buffers: &mut Vec<RawBuffer>, len: usize) -> Option<RawBuffer> {
+fn fitting(buffers: &[RawBuffer], len: usize) -> Option<usize> {
     let fits = |b: &RawBuffer| (len..=4 * len.max(64 << 10)).contains(&b.length());
-    let at = (0..buffers.len())
+    (0..buffers.len())
         .filter(|&i| fits(&buffers[i]))
-        .min_by_key(|&i| buffers[i].length())?;
-    Some(buffers.swap_remove(at))
+        .min_by_key(|&i| buffers[i].length())
+}
+
+/// [`fitting`], taken out.
+fn reuse(buffers: &mut Vec<RawBuffer>, len: usize) -> Option<RawBuffer> {
+    fitting(buffers, len).map(|at| buffers.swap_remove(at))
 }
 
 fn raw_buffer(
@@ -780,6 +794,7 @@ impl Structures {
             dropped,
             sides: Vec::new(),
             works: Vec::new(),
+            idle: baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_ROOMS_GO).then_some(0),
             held,
             most: match &again {
                 Some(again) => again.most(),
@@ -791,9 +806,9 @@ impl Structures {
             said: std::time::Instant::now(),
             census,
             lives: lives::Lives::new(),
-            marks: marks::Marks::default(),
+            marks: marks::Marks::new(),
             again,
-            rays: false,
+            load: slow::Load::default(),
             refit,
             bunch: refit::bunch(),
             frame: 0,
@@ -809,12 +824,30 @@ impl Structures {
         dev: &ProtocolObject<dyn MTLDevice>,
         len: usize,
     ) -> Result<RawBuffer, Refusal> {
-        let b = match reuse(&mut self.works, len) {
-            Some(b) => b,
-            None => raw_buffer(dev, len, MTLResourceOptions::StorageModePrivate)?,
+        let b = match fitting(&self.works, len) {
+            Some(at) => {
+                if let Some(idle) = &mut self.idle {
+                    *idle -= usize::from(at < *idle);
+                }
+                // The rest keep their order: the longest unused first.
+                self.works.remove(at)
+            }
+            None => {
+                frame_time::count(Metric::RtRoomsMade, 1);
+                raw_buffer(dev, len, MTLResourceOptions::StorageModePrivate)?
+            }
         };
         self.leaving.push(Left::Work(b.clone()));
         Ok(b)
+    }
+
+    /// Frees the rooms to build in that nothing took since the last call. Without it the 32 kept only ever grow: a build
+    /// that finds none large enough brings a new one, and the smaller ones make place for it.
+    fn free_idle_rooms(&mut self) {
+        let Some(idle) = &mut self.idle else { return };
+        let freed: usize = self.works.drain(..*idle).map(|b| b.length()).sum();
+        *idle = self.works.len();
+        frame_time::count(Metric::RtRoomsFreedKb, freed as u64 >> 10);
     }
 
     /// A shared buffer in the residency set.
@@ -920,6 +953,13 @@ impl Structures {
                 })
             }
         };
+        let of_kind = if refit {
+            &mut self.load.refitted
+        } else {
+            &mut self.load.built
+        };
+        of_kind[0] += 1;
+        of_kind[1] += object.bytes;
         let scratch = if refit {
             sizes.refitScratchBufferSize
         } else {
@@ -1410,6 +1450,7 @@ impl Structures {
                     } += 1;
                     self.put(*dest, built);
                     self.marks.copied(*source);
+                    self.laid(*dest, Some(COMPACTED));
                 }
                 StructureOp::Build(job) => {
                     let decodes = prepared.decodes.len();
@@ -1435,6 +1476,7 @@ impl Structures {
                         frame_time::count(metric, 1);
                     }
                     self.put(job.dest, built.ok());
+                    self.laid(job.dest, marks::room(job).filter(|_| upload.is_none()));
                 }
             }
         }
@@ -1507,7 +1549,9 @@ impl Structures {
     /// queue sees the residency set as it is now.
     fn submitting(&mut self, queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>) {
         // Its headers were asked for ahead of it, and its command buffers are numbered from here on.
-        let below = if std::mem::take(&mut self.rays) {
+        let load = std::mem::take(&mut self.load);
+        slow::begins(SERIAL.load(Relaxed), load);
+        let below = if load.ray_views > 0 {
             u64::MAX
         } else {
             RAYS_BELOW.load(Relaxed).min(SERIAL.load(Relaxed))
@@ -1570,6 +1614,7 @@ impl Structures {
         }
         if self.said.elapsed().as_secs() >= 5 {
             self.said = std::time::Instant::now();
+            self.free_idle_rooms();
             self.report();
         }
     }
@@ -1690,7 +1735,7 @@ impl Metal {
         } else {
             &mut s.counts.bound_empty
         } += 1;
-        s.rays = true;
+        s.load.ray_views += 1;
         let built = built.unwrap_or_else(|| s.empty.clone());
         built.used.set(s.calls);
         built.top.as_ref().map(|(side, _)| side.gpuAddress())
@@ -1838,7 +1883,7 @@ impl Metal {
                 // SAFETY: Metal passes the command buffer that ended.
                 if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
                     lost.store(true, Relaxed);
-                    refit::ended(0, true);
+                    refit::ended(0, true, || true);
                 }
                 // One that ended well may still be without a build the encode thread was refused.
                 if lost.load(Relaxed) {

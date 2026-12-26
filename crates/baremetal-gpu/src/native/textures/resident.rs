@@ -183,12 +183,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The entries of `owners` are about to change to the textures these have now. Returns the slots to
     /// free once they have.
     pub(super) fn make_grown_resident(&mut self, owners: &[usize]) -> Vec<usize> {
-        let mode = now(Switch::GrownResident, self.grown_resident.grown);
-        let Some(mark) = self.work_to_spare(
-            mode,
-            owners.len(),
-            [Metric::GrownResident, Metric::GrownEarly],
-        ) else {
+        // The way of a blank texture to its own rests on it.
+        let mode = if self.blank_share.on() { Mode::On } else { now(Switch::GrownResident, self.grown_resident.grown) };
+        let Some(mark) = self.work_to_spare(mode, owners.len(), [Metric::GrownResident, Metric::GrownEarly]) else {
             return Vec::new();
         };
         let _join = Timer::new(Metric::GrownJoin);
@@ -324,6 +321,8 @@ mod tests {
             f.show_from(key, 0, 4);
             f.title.sync_dirty();
             assert_eq!(f.entry(&heap).0, *f.title.textures[&key].texture);
+            // `BAREMETAL_BLANK_SHARE=1` takes this way whatever the switch says.
+            let mode = if f.title.blank_share.on() { Mode::On } else { mode };
             check(&mut f, old, mode);
         }
     }

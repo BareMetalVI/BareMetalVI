@@ -17,7 +17,7 @@ pub use crate::present_interp::{
     dump_generated_before, dump_next_generated, generated_shown, set_interpolation, takes_frame_inputs,
 };
 use crate::present_sync;
-pub use crate::present_cut::set_lower_edge;
+pub use crate::present_cut::{set_lower_edge, set_road_edge};
 pub use crate::present_sync::{set_display_sync, set_window_screen};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;

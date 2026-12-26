@@ -157,14 +157,20 @@ impl Format {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TexDim {
     D2,
     D2Array,
     D3,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// What a texture holds, packed: its pieces, and their bytes in all.
+pub struct Packed {
+    pub pieces: Vec<Box<[u8]>>,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TextureDesc {
     pub dim: TexDim,
     pub format: Format,
@@ -374,6 +380,14 @@ pub struct DetilePlan {
     pub mips: Vec<DetileMip>,
 }
 
+/// One pool upload. Keep both resources alive through command completion.
+pub struct PoolUpload<Buffer, Texture> {
+    pub buffer: std::rc::Rc<Buffer>,
+    pub title: *const u8,
+    pub texture: std::rc::Rc<Texture>,
+    pub plan: DetilePlan,
+}
+
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
 /// `IRDescriptorTableEntry`; a root descriptor table is the address of its first entry
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
@@ -537,6 +551,11 @@ pub trait ResourceBackend: ComputeBackend {
         _tex: &Self::Texture,
         _plan: &DetilePlan,
     ) -> bool {
+        false
+    }
+
+    /// Complete all uploads together. On failure the caller retries each one.
+    fn detile_batch(&self, _uploads: &[PoolUpload<Self::Buffer, Self::Texture>]) -> bool {
         false
     }
 
@@ -1185,11 +1204,13 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
-    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws and
-    /// dispatches on another thread, as long as it holds a clone of `reader`; without one it may not.
+    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws,
+    /// dispatches and targets on another thread, as long as it holds a clone of `reader`; without one
+    /// it may not.
     ///
     /// # Safety
-    /// Until then the draws and dispatches, and all they borrow, stay where and as they are.
+    /// Until then the draws, dispatches and targets, and all they borrow, stay where and as they are
+    /// (the passes themselves need not).
     unsafe fn submit_passes_kept(
         &self,
         queue: &Self::Queue,

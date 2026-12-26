@@ -21,9 +21,14 @@ type Sink = Arc<Mutex<GuestFeedback>>;
 const DIFF_LIMIT: usize = 64;
 const PAIR_ENTRIES: u32 = 512;
 const CHUNKED_PAIR_ENTRIES: u32 = 4096;
+const SMALL_PAIR_ENTRIES: u32 = 32768;
 
 fn pair_entries_for(val: Option<&str>) -> u32 {
-    if matches!(val, Some("1" | "2" | "3")) { CHUNKED_PAIR_ENTRIES } else { PAIR_ENTRIES }
+    match val {
+        Some("1" | "2" | "3") => CHUNKED_PAIR_ENTRIES,
+        Some("4" | "5") => SMALL_PAIR_ENTRIES,
+        _ => PAIR_ENTRIES,
+    }
 }
 
 fn pair_entries() -> u32 {

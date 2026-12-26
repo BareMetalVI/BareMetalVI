@@ -855,8 +855,9 @@ pub(in crate::native) struct Differs {
 }
 
 /// `verify`, after `first` ([`found`]) and then today's scan ran: counts the submission as a
-/// mismatch when they disagree on an index and a third scan still does. The title may write a
-/// buffer between two scans; that is only raced, also when it writes twice and no two scans agree.
+/// mismatch when they disagree on an index, a third scan still does, and so does `again`, today's
+/// from the start. The title may write a buffer between two scans; that is only raced, also when it
+/// writes twice and no two scans agree, or when only today's saw what stood there in between.
 /// Either way it counts what `first` lacked and a shader declares.
 pub(in crate::native) fn compare(
     title: &MetalTitle,
@@ -864,6 +865,7 @@ pub(in crate::native) fn compare(
     threads: usize,
     first: &Sorted,
     scan: &HeapDrawScan<Metal>,
+    again: impl FnOnce() -> Sorted,
 ) -> Option<Differs> {
     let today = scan.found_sorted_by_work();
     if *first == today {
@@ -872,16 +874,19 @@ pub(in crate::native) fn compare(
     // Before the third scan, which then sees every write that these see: such a submission counts as raced.
     let declared = [Reach::Declared, Reach::DeclaredAndRoots]
         .map(|reach| found_declared(title, lists, threads, reach));
-    let differ = |split: &Sorted| -> HashSet<(bool, u64, usize)> {
+    let differ = |split: &Sorted, today: &Sorted| -> HashSet<(bool, u64, usize)> {
         let (less, more) = (
-            named_offlock::missed(split, &today),
-            named_offlock::missed(&today, split),
+            named_offlock::missed(split, today),
+            named_offlock::missed(today, split),
         );
         less.chain(more).collect()
     };
     let third = found(title, lists, threads);
-    let wrong = differ(first).intersection(&differ(&third)).count();
-    let raced = wrong == 0 || third != *first;
+    let mut wrong = &differ(first, &today) & &differ(&third, &today);
+    if third == *first && !wrong.is_empty() {
+        wrong = &wrong & &differ(first, &again());
+    }
+    let (raced, wrong) = (wrong.is_empty() || third != *first, wrong.len());
     if raced {
         ft::count(Metric::SyncNamedSplitRaced, 1);
     } else {

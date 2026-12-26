@@ -767,6 +767,8 @@ fn pair_entries_follow_pool_chunks_switch() {
     assert_eq!(pair_entries_for(Some("1")), CHUNKED_PAIR_ENTRIES);
     assert_eq!(pair_entries_for(Some("2")), CHUNKED_PAIR_ENTRIES);
     assert_eq!(pair_entries_for(Some("3")), CHUNKED_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("4")), SMALL_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("5")), SMALL_PAIR_ENTRIES);
 }
 
 #[test]

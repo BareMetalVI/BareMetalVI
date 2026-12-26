@@ -42,6 +42,8 @@ struct Block {
     /// Where the allocator's memory begins, less than the alignment before the block.
     from: usize,
     layout: Layout,
+    /// It has pages of its own (`BAREMETAL_FRESH_PAGES`), not malloc's.
+    fresh: bool,
 }
 
 struct Heap {
@@ -114,8 +116,13 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let mut heap = lock(&HEAP);
     let length = u32::try_from(size.max(1)).ok()?;
     let apu = heap.take(length, align as u32)?;
-    // SAFETY: non-zero size.
-    let from = unsafe { std::alloc::alloc_zeroed(layout) };
+    let fresh = size >= 1 << 20 && fresh_pages();
+    let from = if fresh {
+        fresh_block(layout.size())
+    } else {
+        // SAFETY: non-zero size.
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    };
     if from.is_null() {
         heap.give_back(apu, apu + length);
         return None;
@@ -123,7 +130,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let ptr = from.map_addr(|a| a.next_multiple_of(align));
     let from = from.addr();
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, from, layout });
+        .insert(ptr as usize, Block { size, apu, from, layout, fresh });
     heap.by_apu.insert(apu, ptr as usize);
     Some((ptr, apu))
 }
@@ -136,8 +143,30 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.size.max(1) as u32);
     drop(heap);
+    #[cfg(target_os = "macos")]
+    if block.fresh {
+        // SAFETY: `fresh_block` made it with this length.
+        let released = unsafe { baremetal_platform::mem::release_fresh(ptr.with_addr(block.from), block.layout.size()) };
+        if let Err(error) = released {
+            tracing::warn!(%error, "an audio heap block was not given back");
+        }
+        return;
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr.with_addr(block.from), block.layout) };
+}
+
+fn fresh_pages() -> bool {
+    cfg!(target_os = "macos") && baremetal_core::switch_on!(baremetal_core::switches::FRESH_PAGES)
+}
+
+/// Zeroed pages of their own: a block that malloc had freed before is zeroed by hand, and so touched whole (#8).
+/// Null without memory.
+fn fresh_block(len: usize) -> *mut u8 {
+    #[cfg(target_os = "macos")]
+    return baremetal_platform::mem::fresh(len, baremetal_platform::mem::FreshTag::Audio).unwrap_or(std::ptr::null_mut());
+    #[cfg(not(target_os = "macos"))]
+    unreachable!("fresh_pages is false here: {len}")
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -1694,6 +1723,7 @@ mod tests {
                     apu: low_apu,
                     from: host_addr,
                     layout: Layout::from_size_align(BLOCK_BYTES, 16).unwrap(),
+                    fresh: false,
                 },
             );
             heap.by_apu.insert(low_apu, host_addr);

@@ -3,8 +3,10 @@
 //! same present boundaries and allows two presents for timestamps to arrive.
 
 mod intervals;
+mod laps;
 
 use self::intervals::{Totals, Tracker, Window};
+pub use self::laps::{Laps, lap, laps, placed_timer};
 use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -246,6 +248,29 @@ metrics! {
     // Of `submit_busy`: the title lock held by the submit thread, for every kind of work and with
     // what it drained, and the submit thread waiting for that lock.
     SubmitHeld => ("submit_held", Ms),
+    // Keep together for streaming_field. The first five partition submit_held.
+    StreamSubmit => ("stream_submit", Ms),
+    StreamSync => ("stream_sync", Ms),
+    StreamOther => ("stream_other", Ms),
+    StreamDeferred => ("stream_deferred", Ms),
+    StreamRetired => ("stream_retired", Ms),
+    StreamLoaded => ("stream_loaded", Ms),
+    StreamLoadNow => ("stream_load_now", Ms),
+    StreamGrown => ("stream_grown", Ms),
+    StreamGrow => ("stream_grow", Ms),
+    StreamSlots => ("stream_slots", Ms),
+    StreamTextureHit => ("stream_texture_hit", Count),
+    StreamTextureMiss => ("stream_texture_miss", Count),
+    StreamTextureBusy => ("stream_texture_busy", Count),
+    StreamTextureShared => ("stream_texture_shared", Count),
+    StreamTextureEvicted => ("stream_texture_evicted", Count),
+    // Subtract these disjoint scopes from the unnamed remainder of submit_held.
+    // The first three belong to stream_submit. Publication runs on every lock kind.
+    StreamSegments => ("stream_segments", Ms),
+    StreamAliases => ("stream_aliases", Ms),
+    StreamFinishNames => ("stream_finish_names", Ms),
+    StreamPublish => ("stream_publish", Ms),
+    StreamHolds => ("stream_holds", Count),
     SubmitLockWait => ("submit_lock_wait", Ms),
     // What the thread that writes the line used since the one before: processor time, the kernel's
     // part of it (page faults), its part on the slower cores, instructions and cycles.
@@ -298,6 +323,10 @@ metrics! {
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
+    SyncHashReusedBytes => ("sync_hash_reused_bytes", Count),
+    SyncHashDiffs => ("sync_hash_diffs", Count),
+    SyncSplitPieces => ("sync_split_pieces", Count),
+    SyncSplitDiffs => ("sync_split_diffs", Count),
     Pump => ("pump", Ms),
     Pumps => ("pumps", Count),
     Execute => ("execute", Ms),
@@ -382,11 +411,19 @@ metrics! {
     SlotCopies => ("slot_copies", Count),
     SlotReads => ("slot_reads", Count),
     // `BAREMETAL_SLOT_THREADS`: the submit thread's part of what it shares out, with its wait for the others, the slots that
-    // these read, the reads they had no part in, and with `verify` the slots that this thread alone finds different.
+    // these read, the reads they had no part in, and with `verify` the slots that this thread alone finds different, and
+    // those left alone whose entries a job of the GPU wrote meanwhile (no fault).
     SlotThreadsTime => ("slot_threads_time", Ms),
     SlotThreadsUsed => ("slot_threads_used", Count),
     SlotThreadsAlone => ("slot_threads_alone", Count),
     SlotThreadsDiffer => ("slot_threads_differ", Count),
+    SlotThreadsByChip => ("slot_threads_by_chip", Count),
+    // Buffers over title ranges whose pages are scattered in the pools, and the looks for the one that shows a view. With
+    // `BAREMETAL_SPAN_INDEX=verify` what a walk over all of them finds different, and the looks that found another without it.
+    Spans => ("spans", Count),
+    SpanLooks => ("span_looks", Count),
+    SpanDiffers => ("span_differs", Count),
+    SpanOther => ("span_other", Count),
     // Slots a table's scan still finished: image, typed and other views.
     SlotViews => ("slot_views", Count),
     // Slots stamped for the same view already: with `BAREMETAL_SLOT_VIEWS` one of those above only if the stamp is out of date.
@@ -416,6 +453,25 @@ metrics! {
     CoverKept => ("cover_kept", Count),
     CoverTouched => ("cover_touched", Count),
     CoverUnsure => ("cover_unsure", Count),
+    // `BAREMETAL_KEEP_COVER_WIDE`: submissions kept though only a slot itself said what memory it shows; those covered at once
+    // though the title mapped pages while they were read; `verify`: slots compared with the memory of now.
+    CoverKnown => ("cover_known", Count),
+    CoverRead => ("cover_read", Count),
+    CoverChecked => ("cover_checked", Count),
+    // `BAREMETAL_KEEP_COVER`: commands that found a span or a resource made or gone since their slots were read, and readings.
+    CoverMade => ("cover_made", Count),
+    // KEEP_COVER_LOCAL: commands by first loss, then clean candidates and verification differences.
+    LateWritten => ("late_written", Count),
+    LateIncomplete => ("late_incomplete", Count),
+    LateResources => ("late_resources", Count),
+    LateSpans => ("late_spans", Count),
+    LateUnknown => ("late_unknown", Count),
+    LateHistory => ("late_history", Count),
+    LateTouched => ("late_touched", Count),
+    LateMismatch => ("late_mismatch", Count),
+    LateUncovered => ("late_uncovered", Count),
+    LateClean => ("late_clean", Count),
+    LateDiffers => ("late_differs", Count),
     // `verify`: slots that differ from today's, those that differ because the title wrote them between the two scans, and
     // those written again before the first command that reaches them; of these, the ones a shader says it reads.
     SlotDiffers => ("slot_differs", Count),
@@ -518,6 +574,9 @@ metrics! {
     CacheEntriesMax => ("cache_entries_max", Count),
     CacheEvictions => ("cache_evictions", Count),
     CacheKept => ("cache_kept", Count),
+    // `BAREMETAL_MIRROR_INDEX_TRIM`: times the cache's index was made anew; `verify`: entries the old one did not name.
+    MirrorIndexTrims => ("mirror_index_trims", Count),
+    MirrorIndexWrong => ("mirror_index_wrong", Count),
     MirrorCached => ("mirror_cached", Count),
     MirrorDirect => ("mirror_direct", Count),
     MirrorSame => ("mirror_same", Count),
@@ -561,6 +620,8 @@ metrics! {
     // Views written over another range since the last look that it files, and its walks over every view.
     FollowFiled => ("follow_filed", Count),
     FollowRebuilds => ("follow_rebuilds", Count),
+    // `BAREMETAL_FOLLOW_TRIM`: KiB the lists of the index over views gave back.
+    FollowTrimmedKb => ("follow_trimmed_kb", Count),
     // Room in the stamp list the table scans share: 0 while each has its own.
     StampsKept => ("stamps_kept", Count),
     SmallCutsMismatch => ("small_cuts_mismatch", Count),
@@ -588,6 +649,8 @@ metrics! {
     // or a draw's table names them, and their KiB. `covered_no_room`: views believed at once and copies
     // left away for want of room.
     CoveredGone => ("covered_gone", Count),
+    // Given-up placed textures forgotten because no view of the title's shows them any more.
+    NotesGone => ("notes_gone", Count),
     CoveredLevels => ("covered_levels", Count),
     CoveredUnsure => ("covered_unsure", Count),
     CoveredDispatch => ("covered_dispatch", Count),
@@ -619,6 +682,15 @@ metrics! {
     TextureAtUseGone => ("texture_at_use_gone", Count),
     TextureAtUseRaced => ("texture_at_use_raced", Count),
     TextureAtUseMissed => ("texture_at_use_missed", Count),
+    LoadedBatches => ("loaded_batches", Count),
+    LoadedBatched => ("loaded_batched", Count),
+    LoadedBatchChecked => ("loaded_batch_checked", Count),
+    LoadedBatchDiff => ("loaded_batch_diff", Count),
+    LoadedBatchTime => ("loaded_batch_ms", Ms),
+    LoadedSingleTime => ("loaded_single_ms", Ms),
+    LoadedMirrorTime => ("loaded_mirror_ms", Ms),
+    GrownRemakeTime => ("grown_remake_ms", Ms),
+    GrownMirrorTime => ("grown_mirror_ms", Ms),
     // `BAREMETAL_SHOWN_LEVELS`: textures made without the levels no view shows and the KiB of title
     // memory those take, textures made again with a finer level, views that no entry showed; and what a
     // submission's entries name that was not there for it (0 if the switch works).
@@ -651,6 +723,32 @@ metrics! {
     TargetsLetGoMb => ("targets_let_go_mb", Count),
     TargetsPickedMb => ("targets_picked_mb", Count),
     TargetsLetGoWrong => ("targets_let_go_wrong", Count),
+    // `BAREMETAL_BLANK_SHARE`: blank textures that share one of zeros from now on, the MiB given back so far and the time; those
+    // that got their own again, for their first bytes or a command that names them, and the time of making and showing them;
+    // entries that still show the common one after that (must be 0); and with `verify` (shares none) the textures read, those
+    // that held something (must be 0), and those that a submission's tables named while blank.
+    BlankShared => ("blank_shared", Count),
+    BlankShareMb => ("blank_share_mb", Count),
+    BlankShareMs => ("blank_share_ms", Ms),
+    BlankOwn => ("blank_own", Count),
+    BlankOwnMs => ("blank_own_ms", Ms),
+    BlankShareStale => ("blank_share_stale", Count),
+    BlankShareLooked => ("blank_share_looked", Count),
+    BlankShareWrong => ("blank_share_wrong", Count),
+    BlankNamed => ("blank_named", Count),
+    // `BAREMETAL_TARGETS_PACK`: idle targets that were drawn and are packed, those that stay as they keep more than half of
+    // their size, those named and unpacked, the time the thread that needed them waited and the longest wait for one; the KiB
+    // read to pack; the MiB of the textures that are gone now, and what is saved, less the packed bytes; and those that do
+    // not come back as they were, or with `verify` (lets none go) were written since, unseen (0 if it works).
+    TargetsPacked => ("targets_packed", Count),
+    TargetsPackPoor => ("targets_pack_poor", Count),
+    TargetsUnpacked => ("targets_unpacked", Count),
+    TargetsUnpack => ("targets_unpack", Ms),
+    TargetsUnpackMostUs => ("targets_unpack_most_us", Count),
+    TargetsPackReadKb => ("targets_pack_read_kb", Count),
+    TargetsPackedMb => ("targets_packed_mb", Count),
+    TargetsPackSavedMb => ("targets_pack_saved_mb", Count),
+    TargetsPackWrong => ("targets_pack_wrong", Count),
     // `BAREMETAL_MARK_UNREADY`: entries of textures that work under way could read before these were resident, by the
     // reason they were written for (read from memory, made with more levels, made but not read, other), and entries emptied
     // (texture let go, none for the view); those that no colour can stand for, cut-outs perhaps (one part) and others; and
@@ -679,11 +777,13 @@ metrics! {
     OutsideBuffer => ("outside_buffer", Count),
     // `BAREMETAL_POOL_CHUNKS`: buffers behind a root address with a piece that nobody else had named, which read as zeros
     // before; root views made longer than their piece; root views of a buffer whose pages are scattered in the pool, which
-    // show other memory past its first run, with whole pools too; root addresses in no buffer that the title told of (must be 0).
+    // show other memory past its first run, with whole pools too; root addresses in no buffer that the title told of (must be 0),
+    // but for those that `BAREMETAL_ROOT_STRETCH` answers with the mapped title memory around them.
     RootAcross => ("root_across", Count),
     RootLong => ("root_long", Count),
     RootScattered => ("root_scattered", Count),
     RootUnknown => ("root_unknown", Count),
+    RootStretch => ("root_stretch", Count),
     // `BAREMETAL_ONE_ADDRESS`: inputs of structure builds read through a span, not the pool's buffer.
     OneAddress => ("one_address", Count),
     // `BAREMETAL_OWN_RANGE`: submissions with such a range in the pool table; ranges made, given back
@@ -701,6 +801,33 @@ metrics! {
     PlacedSearches => ("placed_searches", Count),
     PlacedLooked => ("placed_looked", Count),
     PlacedSizesMismatch => ("placed_sizes_mismatch", Count),
+    PlacedIndexed => ("placed_indexed", Count),
+    PlacedIndexEmptyRange => ("placed_index_empty_range", Count),
+    PlacedIndexMismatch => ("placed_index_mismatch", Count),
+    // `BAREMETAL_TRACE_PLACED`: placements taken in, and where that time goes: the queue in order, the view's
+    // description, the tables, the look for older copies, letting go of the texture there before, making
+    // the new one, the heap entries, and what is no placement.
+    PlacedOps => ("placed_ops", Count),
+    PlacedQueue => ("placed_queue", Ms),
+    PlacedOfflock => ("placed_offlock", Ms),
+    PlacedRecord => ("placed_record", Ms),
+    PlacedTables => ("placed_tables", Ms),
+    PlacedSearch => ("placed_search", Ms),
+    PlacedReplaced => ("placed_replaced", Ms),
+    PlacedMade => ("placed_made", Ms),
+    PlacedEntry => ("placed_entry", Ms),
+    PlacedOther => ("placed_other", Ms),
+    PlacedFind => ("placed_find", Ms),
+    PlacedAlloc => ("placed_alloc", Ms),
+    PlacedView => ("placed_view", Ms),
+    PlacedSet => ("placed_set", Ms),
+    PlacedCommit => ("placed_commit", Ms),
+    PlacedDrop => ("placed_drop", Ms),
+    CoveredSweep => ("covered_sweep", Ms),
+    PlacedKept => ("placed_kept", Count),
+    PlacedFreed => ("placed_freed", Count),
+    PlacedChecked => ("placed_checked", Count),
+    PlacedWrong => ("placed_wrong", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -709,6 +836,16 @@ metrics! {
     BvhSkipOwn => ("bvh_skip_own", Count),
     BvhSkipReaders => ("bvh_skip_readers", Count),
     BvhSkipQueryViews => ("bvh_skip_query_views", Count),
+    // What `2` leaves out beside them, or would with `verify`: first builds and loaded structures, those
+    // of them with a size asked for, the sizes answered, and copies. Wrong: a size of another kind asked
+    // for, or a copy whose source is smaller in the title's own words than the answer. Own calls: those
+    // that the title's builder still got, none with `2`.
+    BvhSkipFirst => ("bvh_skip_first", Count),
+    BvhSkipSized => ("bvh_skip_sized", Count),
+    BvhSkipSizes => ("bvh_skip_sizes", Count),
+    BvhSkipCopies => ("bvh_skip_copies", Count),
+    BvhSkipWrong => ("bvh_skip_wrong", Count),
+    BvhOwnCalls => ("bvh_own_calls", Count),
     BarrierCalls => ("barrier_calls", Count),
     BarrierCallsKept => ("barrier_calls_kept", Count),
     BarrierTransitionCalls => ("barrier_transition_calls", Count),
@@ -764,6 +901,8 @@ metrics! {
     // Numbers of the title's that hold a scaled value (`BAREMETAL_DRAW_DISTANCE`, `_CROWD_DENSITY`,
     // `_TRAFFIC_DENSITY`).
     TitleScalesHeld => ("title_scales_held", Count),
+    // `BAREMETAL_SUN_SHADOW_CHECKER`: presents that leave the title's byte on.
+    SunShadowChecker => ("sun_shadow_checker", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
     EncBlit => ("enc_blit", Ms),
@@ -788,6 +927,10 @@ metrics! {
     EncodeDispatchesMoved => ("encode_dispatches_moved", Count),
     EncodeDispatchesChecked => ("encode_dispatches_checked", Count),
     EncodeDispatchesDiffers => ("encode_dispatches_differs", Count),
+    EncodePasses => ("encode_passes", Ms),
+    EncodePassesMoved => ("encode_passes_moved", Count),
+    EncodePassesChecked => ("encode_passes_checked", Count),
+    EncodePassesDiffers => ("encode_passes_differs", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
@@ -878,6 +1021,8 @@ metrics! {
     PlanesOver => ("planes_over", Count),
     // Pixels at the lower edge of generated pictures that BAREMETAL_PRESENT_LOWER_EDGE changed.
     InterpEdgePx => ("interp_edge_px", Count),
+    // The same of BAREMETAL_PRESENT_ROAD_EDGE.
+    InterpRoadPx => ("interp_road_px", Count),
     // From the title's present call until its picture was drawn on a drawable (`present_interp.rs`).
     PresentLag => ("present_lag", Ms),
     // `BAREMETAL_STREAM_POOL_MB`: MiB taken out of the title's streaming pool, its mapping calls while a request
@@ -894,6 +1039,14 @@ metrics! {
     StreamPoolStarved => ("stream_pool_starved", Count),
     StreamPoolStops => ("stream_pool_stops", Count),
     StreamPoolBeyond => ("stream_pool_beyond", Count),
+    // How long the title took streamed texture levels away as its pool was full, the longest time at a stretch, the
+    // passes of its regulator after a refusal, and what left the pool from one pass to the next: texture levels and
+    // everything else (`BAREMETAL_STREAM_SQUEEZE_FLOOR_MB`, counted with `BAREMETAL_STREAM_POOL_GO_ON` too).
+    StreamSqueezeMs => ("stream_squeeze_ms", Count),
+    StreamSqueezeLongest => ("stream_squeeze_longest_ms", Count),
+    StreamRefusedPasses => ("stream_refused_passes", Count),
+    StreamLevelsOut => ("stream_levels_out_kib", Count),
+    StreamOthersOut => ("stream_others_out_kib", Count),
     // `BAREMETAL_POOL_CHUNKS`: pieces of the title's pools made into Metal buffers, and how long that took.
     PieceWrap => ("piece_wrap", Ms),
     PiecesWrapped => ("pieces_wrapped", Count),
@@ -927,10 +1080,12 @@ metrics! {
     RtAgainDiffers => ("rt_again_differs", Count),
     // Megabytes of copies of what the levels let go are built from, levels that went past the last
     // limit without one, levels that went as the title had given them up (`structures_marks.rs`),
-    // instances that name one of these all the same, and levels in use whose words changed.
+    // those of them that it had laid another over, instances that name one of these all the same, and
+    // levels in use whose words changed.
     RtCopiedMb => ("rt_copied_mb", Count),
     RtForced => ("rt_forced", Count),
     RtGivenUp => ("rt_given_up", Count),
+    RtLaidOver => ("rt_laid_over", Count),
     RtMisread => ("rt_misread", Count),
     RtWordsChanged => ("rt_words_changed", Count),
     // Instances that rays should meet and do not: their level was let go, with the switch or without,
@@ -938,10 +1093,17 @@ metrics! {
     RtOutGone => ("rt_out_gone", Count),
     RtOutLost => ("rt_out_lost", Count),
     RtOutNone => ("rt_out_none", Count),
+    // Rooms to build ray structures in: made as none was large enough, and KiB freed as nothing took them (`METAL_RT_ROOMS_GO`).
+    RtRoomsMade => ("rt_rooms_made", Count),
+    RtRoomsFreedKb => ("rt_rooms_freed_kb", Count),
     // Corners with another job's words, counted while refits are asked about (`refit::tiny`).
     RtTiny => ("rt_tiny", Count),
     // The longest command buffer on the GPU of the submissions that trace rays.
     RtCbMax => ("rt_cb_max", Ms),
+    // Pauses of refits begun after a slow command buffer, and slow ones that began none as their
+    // submission traces no ray (`BAREMETAL_METAL_RT_REFIT_PAUSE=grow`).
+    RtPauses => ("rt_pauses", Count),
+    RtSlowOther => ("rt_slow_other", Count),
     // Bottom levels built in full while refits are asked about, by reason (`structures_refit.rs`).
     RtFullNotAsked => ("rt_full_not_asked", Count),
     RtFullSource => ("rt_full_source", Count),
@@ -983,6 +1145,8 @@ metrics! {
     // `BAREMETAL_MALLOC_FLUSH_S`: what of the freed blocks' memory macOS took back, and how long its thread was at it.
     MallocFlushedMb => ("malloc_flushed_mb", Count),
     MallocFlushUs => ("malloc_flush_us", Count),
+    // `BAREMETAL_FRESH_PAGES`: the size of the guest stacks and audio heap blocks that have pages of their own now.
+    FreshPagesMb => ("fresh_pages_mb", Count),
 }
 
 impl Metric {
@@ -996,12 +1160,12 @@ impl Metric {
     }
 
     /// Measured by the light level: what is timed at most once per lock hold, submission, list,
-    /// command buffer or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
+    /// command buffer, pass or step of a new pipeline, `SlotTime` of a sample of the commands, and plain
     /// counts, those of passes too. `cpu_union` needs every metric of [`Self::samples_cpu`]. [`Self::step`] has
     /// the rest.
     #[inline]
     fn light(self) -> bool {
-        self.samples_cpu()
+        streaming_field(self) || self.samples_cpu()
             || matches!(
                 self,
                 Self::LockHeld | Self::LockWait | Self::LockTakes | Self::LockMaxHold
@@ -1011,6 +1175,8 @@ impl Metric {
                     | Self::PrepCpu | Self::PrepSystem | Self::PrepSlowCore | Self::PrepInstructions | Self::PrepCycles
                     | Self::PrepValueWrites | Self::TranslateGuests | Self::RefreshSpans | Self::Released | Self::Resident
                     | Self::Segments | Self::SyncJobs | Self::SyncApplyProbes | Self::SyncUpload
+                    | Self::SyncHashReusedBytes | Self::SyncHashDiffs
+                    | Self::SyncSplitPieces | Self::SyncSplitDiffs
                     | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
                     | Self::SubmitLeadResets | Self::Submits | Self::SubmitReexec | Self::OrderWait
                     | Self::PaceFrame | Self::PaceFrameWaits | Self::PaceSubmit | Self::PaceSubmitWaits
@@ -1031,15 +1197,20 @@ impl Metric {
                     | Self::FollowFiled | Self::FollowRebuilds | Self::StampsKept | Self::SmallCutsMismatch
                     | Self::ExecuteLone | Self::LoneSignals | Self::LoneWaits
                     | Self::Commit | Self::Cbs | Self::Cmds | Self::Draws | Self::TitleScalesHeld | Self::ViewRefused
+                    | Self::SunShadowChecker
                     | Self::LetGo | Self::EncodeLetGo | Self::EncodeLetGoMoved
                     | Self::EncodeDraws | Self::EncodeDrawsMoved | Self::EncodeDrawsBack | Self::EncodeDrawsLists
                     | Self::Build
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::EncodeDispatches | Self::EncodeDispatchesMoved
                     | Self::EncodeDispatchesChecked | Self::EncodeDispatchesDiffers
+                    | Self::EncodePasses | Self::EncodePassesMoved
+                    | Self::EncRender | Self::EncCompute | Self::EncBlit
+                    | Self::HeapSets | Self::SetCommit | Self::SetAdds | Self::SetRemoves
+                    | Self::EncodePassesChecked | Self::EncodePassesDiffers
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
                     | Self::LightLayersPasses | Self::LightLayers | Self::WholeWires
-                    | Self::CoveredGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
+                    | Self::CoveredGone | Self::NotesGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw
                     | Self::CoveredKib | Self::CoveredNoRoom | Self::CoveredUnderWay
                     | Self::TextureAtUse | Self::TextureAtUseKib | Self::TextureRenewed | Self::TextureAtUseOut
                     | Self::TextureAtUseListed | Self::TextureAtUseNamed
@@ -1047,6 +1218,9 @@ impl Metric {
                     | Self::TextureAtUseTime
                     | Self::TextureAtUseTogether | Self::TextureAtUseShared | Self::TextureAtUseGone
                     | Self::TextureAtUseRaced | Self::TextureAtUseMissed
+                    | Self::LoadedBatches | Self::LoadedBatched | Self::LoadedBatchChecked | Self::LoadedBatchDiff
+                    | Self::LoadedBatchTime | Self::LoadedSingleTime | Self::LoadedMirrorTime
+                    | Self::GrownRemakeTime | Self::GrownMirrorTime
                     | Self::ShownLevels | Self::ShownKib | Self::ShownGrown | Self::ShownUnseen | Self::ShownLate
                     | Self::GrownResident | Self::GrownEarly | Self::GrownJoin
                     | Self::GrownWaits | Self::GrownWaitsKib | Self::GrownWaitsFor
@@ -1056,10 +1230,17 @@ impl Metric {
                     | Self::UnseenWaits
                     | Self::EntriesHeld | Self::EntriesHeldFor | Self::EntriesLate | Self::EntriesHeldNamed
                     | Self::TexturesFilled | Self::EntriesOverdue | Self::OneAddress | Self::OutsideBuffer
-                    | Self::RootAcross | Self::RootLong | Self::RootScattered | Self::RootUnknown
+                    | Self::RootAcross | Self::RootLong | Self::RootScattered | Self::RootUnknown | Self::RootStretch
                     | Self::OwnRange | Self::OwnRangeMade | Self::OwnRangeBack | Self::OwnRangeLeft | Self::OwnRangeOld | Self::WrittenBefore
                     | Self::PlacedSearches | Self::PlacedLooked | Self::PlacedSizesMismatch
+                    | Self::PlacedOps | Self::PlacedQueue | Self::PlacedOfflock | Self::PlacedRecord | Self::PlacedTables | Self::PlacedSearch
+                    | Self::PlacedReplaced | Self::PlacedMade | Self::PlacedEntry | Self::PlacedOther
+                    | Self::PlacedFind | Self::PlacedAlloc | Self::PlacedView | Self::PlacedSet
+                    | Self::PlacedCommit | Self::PlacedDrop | Self::CoveredSweep
+                    | Self::PlacedKept | Self::PlacedFreed | Self::PlacedChecked | Self::PlacedWrong
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
+                    | Self::BvhSkipFirst | Self::BvhSkipSized | Self::BvhSkipSizes | Self::BvhSkipCopies | Self::BvhSkipWrong
+                    | Self::BvhOwnCalls | Self::RtLaidOver
                     | Self::Gpu | Self::Kernel | Self::CbsDone | Self::CbLatency | Self::CbLatencyMax
                     | Self::Present | Self::Drawable | Self::FenceWait | Self::FenceWaits | Self::GuestRecalled
                     | Self::ComputeBarriersSynthetic | Self::ComputeHazardAnalyzed | Self::ComputeHazardSkipped
@@ -1068,11 +1249,13 @@ impl Metric {
                     | Self::GpuWaitsFenceSameQueue | Self::GpuWaitsFenceReached | Self::GpuWaitsFenceCbs
                     | Self::GpuWaitRescues | Self::ComputeQueueLists | Self::HeldLong
                     | Self::SlotTime | Self::SlotRuns | Self::SlotCopies | Self::SlotReads | Self::SlotViews | Self::SlotStrided
-                    | Self::SlotThreadsTime | Self::SlotThreadsUsed | Self::SlotThreadsAlone | Self::SlotThreadsDiffer
+                    | Self::SlotThreadsTime | Self::SlotThreadsUsed | Self::SlotThreadsAlone | Self::SlotThreadsDiffer | Self::SlotThreadsByChip
+                    | Self::Spans | Self::SpanLooks | Self::SpanDiffers | Self::SpanOther
                     | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
-                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
+                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
+                    | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
-                    | Self::CacheEvictions | Self::CacheKept
+                    | Self::CacheEvictions | Self::CacheKept | Self::MirrorIndexTrims | Self::MirrorIndexWrong
                     | Self::TypedOnce | Self::TypedLeft | Self::TypedSkipped | Self::TypedKept | Self::TypedLost
                     | Self::TypedCompared | Self::TypedDiffers
                     | Self::EarlyLooked | Self::EarlySlots | Self::EarlySlotsTold | Self::EarlyEntries | Self::EarlyEntriesOurs
@@ -1093,6 +1276,7 @@ impl Metric {
                     | Self::HeldArriveWaitUs | Self::HeldArriveDiffers | Self::HeldArriveMissed
                     | Self::RtRead | Self::RtPrep | Self::RtBottoms | Self::RtRefits | Self::RtFullDue
                     | Self::RtTops | Self::RtTopRefits | Self::RtTopFullDue | Self::RtHeld | Self::RtCbMax | Self::RtTiny
+                    | Self::RtPauses | Self::RtSlowOther
                     | Self::MemoryTable | Self::MemoryTables
                     | Self::TablePages | Self::TableMade | Self::TableInUse | Self::TableCompared | Self::TableDiffers
                     | Self::RtLetGo | Self::RtAgain | Self::RtAgainTriangles | Self::RtAgainCpu
@@ -1104,13 +1288,19 @@ impl Metric {
                     | Self::PassesCompute | Self::PassesRender | Self::PassesBlit | Self::PassesClear
                     | Self::ClearsFolded | Self::GateEncoders
                     | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag
-                    | Self::PlanesOver | Self::InterpEdgePx
+                    | Self::PlanesOver | Self::InterpEdgePx | Self::InterpRoadPx
                     | Self::OverNeedMb | Self::OverMetalMb
-                    | Self::LostWraps | Self::LostWrapsKept | Self::LostWrapsUnseen
                     | Self::TargetsLetGo | Self::TargetsMadeAgain | Self::TargetsKeptForContents | Self::TargetsLetGoMb | Self::TargetsPickedMb
                     | Self::TargetsLetGoWrong
-                    | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::PieceWrap | Self::PiecesWrapped
+                    | Self::BlankShared | Self::BlankShareMb | Self::BlankShareMs | Self::BlankOwn | Self::BlankOwnMs
+                    | Self::BlankShareStale | Self::BlankShareLooked | Self::BlankShareWrong | Self::BlankNamed
+                    | Self::TargetsPacked | Self::TargetsPackPoor | Self::TargetsUnpacked | Self::TargetsUnpackMostUs
+                    | Self::TargetsPackReadKb | Self::TargetsPackedMb | Self::TargetsPackSavedMb | Self::TargetsPackWrong
+                    | Self::FollowTrimmedKb | Self::RtRoomsMade | Self::RtRoomsFreedKb
+                    | Self::LostWraps | Self::LostWrapsKept | Self::LostWrapsUnseen
+                    | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
+                    | Self::FreshPagesMb
             )
     }
 
@@ -1189,6 +1379,9 @@ struct Snapshot {
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (((name, unit), value), metric) in FIELDS.iter().zip(self.values).zip(METRICS) {
+            if streaming_field(*metric) && !streaming() {
+                continue;
+            }
             // Left out, not zero: the light level did not measure it.
             if self.level == Level::Light && !metric.light() && !metric.step() {
                 continue;
@@ -1197,6 +1390,10 @@ impl fmt::Display for Snapshot {
                 // The estimate of a step too short to time can end below zero.
                 Unit::Ms if self.level == Level::Light && metric.step() => {
                     write!(f, " {name}={:.3}", (value as i64).max(0) as f64 / 1_000_000.0)?;
+                }
+                Unit::Ms if matches!(metric, Metric::StreamSegments | Metric::StreamAliases
+                    | Metric::StreamFinishNames | Metric::StreamPublish) => {
+                    write!(f, " {name}={:.3}", value as f64 / 1_000_000.0)?;
                 }
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,
@@ -1215,6 +1412,9 @@ impl fmt::Display for Snapshot {
 pub fn count(metric: Metric, n: u64) {
     if wants(level(), metric) {
         TOTAL.add(metric, n);
+        if matches!(metric, Metric::DrainDeferred | Metric::DrainRetired) && SUBMITS.get() && streaming() {
+            TOTAL.add(if metric == Metric::DrainDeferred { Metric::StreamDeferred } else { Metric::StreamRetired }, n);
+        }
     }
 }
 
@@ -1283,6 +1483,19 @@ impl Drop for PrepCounts {
 thread_local! {
     /// Whether this is the submit thread, the one that times [`Metric::SubmitBusy`].
     static SUBMITS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn streaming_field(metric: Metric) -> bool {
+    (Metric::StreamSubmit as usize..=Metric::StreamHolds as usize).contains(&(metric as usize))
+}
+
+pub(crate) fn streaming() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_STREAMING.on())
+}
+
+pub fn stream_timer(metric: Metric) -> Option<Timer> {
+    (SUBMITS.get() && streaming()).then(|| Timer::new(metric))
 }
 
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
@@ -1382,8 +1595,19 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
         TOTAL.add(Metric::SubmitLockWait, nanos(held.duration_since(waiting)));
     }
     wait_trace::step("title_lock_wait", waiting, held.duration_since(waiting), false);
+    laps::waited(held.duration_since(waiting), kind);
     TOTAL.add(Metric::LockTakes, 1);
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
+}
+
+fn stream_hold(counters: &Counters, kind: Metric, ns: u64, drained: u64) {
+    let bucket = match kind {
+        Metric::HoldSubmit => Metric::StreamSubmit,
+        Metric::HoldSync => Metric::StreamSync,
+        _ => Metric::StreamOther,
+    };
+    counters.add(bucket, ns.saturating_sub(drained));
+    counters.add(Metric::StreamHolds, 1);
 }
 
 /// Called immediately before the TITLE guard unlocks. `drained` nanoseconds of the hold were
@@ -1395,6 +1619,9 @@ pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     TOTAL.add(Metric::LockHeld, ns);
     if SUBMITS.get() {
         TOTAL.add(Metric::SubmitHeld, ns);
+        if streaming() {
+            stream_hold(&TOTAL, kind, ns, drained);
+        }
     }
     TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
@@ -1619,6 +1846,7 @@ pub fn report(phase: Option<Phase>) {
     if !enabled() {
         return;
     }
+    maximum(Metric::FreshPagesMb, baremetal_platform::mem::FRESH.load(Relaxed) as u64 >> 20);
     // Serialize the snapshots and their log lines. Interval writers use a separate mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1633,6 +1861,7 @@ pub fn report(phase: Option<Phase>) {
         use Metric::*;
         before.set(used_since(before.get(), [SubmitCpu, SubmitSystem, SubmitSlowCore, SubmitInstructions, SubmitCycles]));
     });
+    laps::report(now);
     let snapshot = TOTAL.snapshot();
     crate::pass_timing::frame_ended(snapshot.values[Metric::Draws as usize]);
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
@@ -1644,6 +1873,40 @@ pub fn report(phase: Option<Phase>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_holds_exclude_both_drains() {
+        use Metric::*;
+        let counters = Counters::new();
+        stream_hold(&counters, HoldSubmit, 100, 30);
+        stream_hold(&counters, HoldSync, 50, 5);
+        stream_hold(&counters, HoldFence, 20, 0);
+        let values = counters.snapshot().values;
+        assert_eq!(values[StreamHolds as usize], 3);
+        assert_eq!([StreamSubmit, StreamSync, StreamOther].map(|m| values[m as usize]), [70, 45, 20]);
+        assert_eq!(values[StreamSubmit as usize] + values[StreamSync as usize] + values[StreamOther as usize] + 35, 170);
+    }
+
+    #[test]
+    fn streaming_fields_are_available_in_light_frames_only_when_requested() {
+        use Metric::*;
+        let counters = Counters::new();
+        let parts = [StreamSegments, StreamAliases, StreamFinishNames, StreamPublish];
+        for metric in parts {
+            counters.add(metric, 37_000);
+        }
+        let line = Snapshot { level: Level::Light, ..counters.snapshot() }.to_string();
+        for metric in [StreamSubmit, StreamLoadNow, StreamSlots, StreamTextureHit, StreamTextureMiss, StreamTextureBusy,
+            StreamTextureShared, StreamTextureEvicted, StreamHolds].into_iter().chain(parts) {
+            assert_eq!(line.contains(&format!(" {}=", FIELDS[metric as usize].0)), streaming());
+        }
+        if streaming() {
+            for metric in parts {
+                assert!(line.contains(&format!(" {}=0.037 ", FIELDS[metric as usize].0)));
+            }
+        }
+        assert!(line.contains(" submit_held="));
+    }
 
     #[test]
     fn full_compute_barrier_fraction_uses_the_existing_dispatch_count() {
@@ -1828,7 +2091,7 @@ mod tests {
             SyncNamedScanHeld, SyncNamedEnsure, BakeHeldScanned, BakeHeldSkipped, BakeHeldKept,
             BakeHeldChangedBufs, PipeOfflock, PipeOfflocks, PassesRender, ClearsFolded,
         ];
-        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, EncRender, ListLocal];
+        let dropped = [Remirror, PrepRemirror, PrepDraw, Args, Typed, Mirror, SafeRead, EncGate, ListLocal];
         for metric in kept {
             assert!(wants(Level::Light, metric), "{}", FIELDS[metric as usize].0);
         }

@@ -21,11 +21,16 @@
 //! ends the program by an `int3`. Just before, it gets a step of the same reserve and waits on ([`go_on`],
 //! `BAREMETAL_STREAM_POOL_GO_ON`). With the reserve used up it gets more, up to the size it asked for: too much memory
 //! for a while is better than a picture that stands for ever. No step is taken back: its pages are then in use.
+//!
+//! From the first refusal to the next pass without one the title also takes all texture levels away that it can, new ones
+//! included. In a pool that stays full that is minutes of flat roads, so they may keep a part of it ([`before_pass`],
+//! `BAREMETAL_STREAM_SQUEEZE_FLOOR_MB`): which levels, the title still chooses by what matters most.
 
 use super::{FRAMES, PAGE, Physical, Pool, Slice, map, physical};
 use baremetal_core::switches::STREAM_POOL_STARVED;
+use baremetal_core::switches::STREAM_SQUEEZE_FLOOR_MB;
 use baremetal_gpu::frame_time::{Metric, count, maximum};
-use baremetal_loader::stream_pool::{Books, CATEGORIES, Stop};
+use baremetal_loader::stream_pool::{Books, CATEGORIES, Squeeze, Stop};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -421,6 +426,67 @@ pub fn go_on(stop: &Stop) {
     unsafe { ((regulator + Stop::VAIN) as *mut u32).write_volatile(0) };
 }
 
+/// What the last pass of the title's regulator found.
+struct Pass {
+    at: Instant,
+    /// Since when the title takes texture levels away, if it does.
+    squeezed: Option<Instant>,
+    /// Bytes of texture levels and of everything else in the pool.
+    held: [u64; 2],
+}
+
+/// Counts what a full pool does to the texture levels, and leaves them their floor. Before each pass of the title's
+/// regulator, on the thread that runs it.
+pub fn before_pass(squeeze: &Squeeze) {
+    static LAST: Mutex<Option<Pass>> = Mutex::new(None);
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    let (Some((_, books)), Ok(mut last)) = (ASKED.get(), LAST.try_lock()) else {
+        return;
+    };
+    // SAFETY: `hold`'s promise.
+    let (used, budget, levels, on, refused) = unsafe {
+        (
+            read::<u64>(books.used),
+            read::<u64>(books.budget),
+            read::<[u64; CATEGORIES]>(books.held).iter().sum::<u64>(),
+            read::<u8>(squeeze.on) != 0,
+            read::<u8>(books.refused) != 0,
+        )
+    };
+    let now = Instant::now();
+    let held = [levels, used.saturating_sub(levels)];
+    let mut squeezed = on.then_some(now);
+    if let Some(last) = &*last {
+        if let (true, Some(since)) = (on, last.squeezed) {
+            squeezed = Some(since);
+            count(Metric::StreamSqueezeMs, (now - last.at).as_millis() as u64);
+            maximum(Metric::StreamSqueezeLongest, (now - since).as_millis() as u64);
+        }
+        for (i, metric) in [Metric::StreamLevelsOut, Metric::StreamOthersOut].into_iter().enumerate() {
+            count(metric, last.held[i].saturating_sub(held[i]) >> 10);
+        }
+    }
+    count(Metric::StreamRefusedPasses, refused.into());
+    *last = Some(Pass { at: now, squeezed, held });
+    let floor = *FLOOR.get_or_init(|| {
+        STREAM_SQUEEZE_FLOOR_MB
+            .var()
+            .ok()
+            .and_then(|mb| mb.trim().parse::<u32>().ok())
+            .map_or(0, |mb| u64::from(mb) << 20)
+    });
+    if floor != 0 {
+        // SAFETY: as above; the title only reads it.
+        unsafe { (squeeze.room as *mut u64).write_volatile(room(budget, used, levels, floor)) };
+    }
+}
+
+/// [`Squeeze::room`] with which `levels` bytes of texture levels shrink to `floor` and no further. Never more than the pool
+/// has, so that they cannot grow in a full one.
+fn room(budget: u64, used: u64, levels: u64, floor: u64) -> u64 {
+    (used + floor).saturating_sub(levels).min(budget)
+}
+
 /// What the pool hands out while the title needs more than that.
 struct Growth {
     /// The title's own budgets, for `all` pages.
@@ -703,6 +769,17 @@ mod tests {
         let (mut links, ends) = list(&[4, 9, 6, 2, 7, 8, 1, 5], 10);
         assert_eq!(shorten(&mut links, ends, 6, 10), Some([4, 5, 4]));
         assert_eq!(walk(&links, 4), [4, 2, 1, 5]);
+    }
+
+    #[test]
+    fn texture_levels_shrink_to_their_floor_and_grow_into_free_room_only() {
+        // The title lets them grow by the room minus the bytes in use.
+        let change = |used, levels, floor| room(2000, used, levels, floor) as i64 - used as i64;
+        assert_eq!(change(2000, 300, 256), -44);
+        assert_eq!(change(2000, 170, 256), 0);
+        assert_eq!(change(1980, 170, 256), 20);
+        assert_eq!(change(1800, 170, 256), 86);
+        assert_eq!(change(100, 170, 1), -100);
     }
 
     #[test]

@@ -384,6 +384,42 @@ mod tests {
         assert_eq!(first_page(&host.memory_table(&heap).unwrap()), was);
     }
 
+    /// `BAREMETAL_POOL_CHUNKS=4` at its real size: a named page shows at each address the title gives it, with the rest of its
+    /// 2 MiB and no more; what is named later shows from the next table on.
+    #[test]
+    fn a_piece_of_two_mib_shows_at_all_its_addresses_and_the_next_one_only_once_named() {
+        const PIECE: usize = 2 << 20;
+        assert_eq!(addr::piece_bytes(Some("4")), PIECE as u64);
+        assert_eq!(addr::pairs_for(PIECE as u64), addr::SMALL_PAIRS);
+        let mut host = host(PrepMode::On);
+        host.pool_chunks.set_chunk_bytes_for_test(PIECE as u64);
+        let heap = host.host_heap().unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * PIECE + PAGE, memory_entry: None };
+        let again = VA + (64 << 20);
+        host.memory.mapped(VA, pool.len, &pool, 0);
+        host.memory.mapped(again, PIECE, &pool, PIECE);
+        let shown = |table: &Pages<Recording>, at: usize| {
+            // SAFETY: the buffer holds that many words, and nobody writes them meanwhile.
+            let words = unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), table.byte_len() / 4) };
+            addr::lookup(words, at as u64).is_some()
+        };
+        let pages = |table: &Pages<Recording>, at: usize| (0..=2 * PIECE / PAGE).filter(|n| shown(table, at + n * PAGE)).collect::<Vec<_>>();
+        let of = PIECE / PAGE;
+
+        // The last page of the second piece, named by one address of two.
+        host.note_guest_ranges(std::iter::once(((VA + 2 * PIECE - 1) as u64, 1)));
+        let table = host.memory_table(&heap).unwrap();
+        assert_eq!(pages(&table, VA), (of..2 * of).collect::<Vec<_>>());
+        assert_eq!(pages(&table, again), (0..of).collect::<Vec<_>>());
+
+        // Under way while a range over the border to the odd page at the end is named: that work sees nothing new.
+        host.backend.work.set(Some((2, 0)));
+        host.note_guest_ranges(std::iter::once(((VA + 2 * PIECE - 1) as u64, 2)));
+        let next = host.memory_table(&heap).unwrap();
+        assert_eq!(pages(&table, VA).len(), of);
+        assert_eq!(pages(&next, VA), (of..=2 * of).collect::<Vec<_>>());
+    }
+
     /// In an A/B schedule the turns without the switch cost what a run without it does.
     #[test]
     fn a_turn_without_the_switch_lets_go_of_the_tables_beyond_its_own() {

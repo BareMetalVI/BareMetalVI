@@ -5,8 +5,9 @@ use super::Options;
 use super::console_tests::{body_native, lower_body_options, lower_native_options};
 use super::lower::{Lowered, SHADER_OPT_BITS};
 use cases::{
-    CASES, Case, IN_AN_IF, LEFT_TWO_WAYS, LOADS, PLACE_IN_IT, REFUSED, REFUSED_BEFORE, THEN_ACROSS,
-    THEN_ADDED_TO, THEN_PAST_A_WAY_OUT, WAVE_SUM, twice, with_lanes,
+    CASES, Case, ENDED_EARLY, IN_AN_IF, LAST_LANE, LEFT_TWO_WAYS, LOADS, ONE_OF_A_WAVE, PLACE_IN_IT,
+    REFUSED, REFUSED_BEFORE, THEN_ACROSS, THEN_ADDED_TO, THEN_PAST_A_WAY_OUT, WAVE_SUM, twice,
+    with_lanes,
 };
 
 mod cases {
@@ -22,9 +23,11 @@ const INPUT: [u32; 32] = [
     12, 13, 14,
 ];
 
-/// The bit of this form, and with that by which a group of one console wave votes on more branches.
+/// The bit of this form, with that by which a group of one console wave votes on more branches, and with
+/// that for lanes that end early in groups of several.
 const WALK: u32 = 33554432;
 const ONE_WAVE: u32 = WALK | 131072;
+const EARLY_ENDS: u32 = WALK | 16;
 
 /// `body` as it is translated, if it is: with the lanes of an early out kept to the end where it must
 /// be so, as `emit_fast` does. With `shader_opt` alone, whatever `BAREMETAL_SHADER_OPT` says: each test
@@ -204,6 +207,45 @@ fn one_wave_adds_to_the_other_form_only_what_that_refuses() {
         let alone = [0, ONE_WAVE ^ WALK].map(|bits| dxil(case.body, bits));
         let own = [WALK, ONE_WAVE].map(|bits| dxil(case.body, bits));
         assert!(alone[0] == alone[1] && own[0] == own[1], "{}", case.name);
+    }
+}
+
+/// In groups of several waves too, with the lanes that go on in one wave, in half of it, in several or
+/// in none. Without the bit such lanes are kept to the end and take today's form.
+#[test]
+fn lanes_that_end_early_take_their_own_way_out() {
+    let below = [0, 1, 20, 32, 50, 64].map(|k| 0x7D88_0080 + k); // v_cmp_gt_u32 vcc, k, v0
+    let above = [31, 40, 63].map(|k| 0x7D82_0080 + k); // v_cmp_lt_u32 vcc, k, v0
+    for case in ENDED_EARLY {
+        for lanes in below.into_iter().chain(above) {
+            let body = with_lanes(case.body, lanes);
+            for &threads in case.sizes {
+                let name = format!("{}, lanes {lanes:x}, {threads}", case.name);
+                assert_eq!(compare(&name, &body, threads), None, "{name}");
+                compare_with(EARLY_ENDS, &name, &body, threads).expect(&name);
+            }
+        }
+    }
+}
+
+/// More than one lane of a wave past the last way out: they need the wave's first.
+#[test]
+fn several_last_lanes_of_a_wave_keep_todays_form() {
+    let at = LAST_LANE.iter().position(|&w| w == ONE_OF_A_WAVE).unwrap();
+    let mut body = LAST_LANE.to_vec();
+    body[at] = 0x7D26_0609; // v_cmpx_le_i32 s9, v3
+    assert_eq!(compare_with(EARLY_ENDS, "last lanes", &body, 128), None);
+}
+
+/// The bit does nothing without that of this form, and to programs no lane ends early in.
+#[test]
+fn early_ends_change_no_other_program() {
+    let dxil = |body: &[u32], bits| translated(body, 128, bits).unwrap().dxil;
+    for case in CASES.iter().chain(ENDED_EARLY) {
+        assert!(dxil(case.body, 0) == dxil(case.body, 16), "{}", case.name);
+        if case.sizes.contains(&128) && case.looped {
+            assert!(dxil(case.body, WALK) == dxil(case.body, EARLY_ENDS), "{}", case.name);
+        }
     }
 }
 

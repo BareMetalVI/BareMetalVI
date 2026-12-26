@@ -4,6 +4,11 @@
 //! read its tables again, 2.3 us for each of up to 2,000, and found the entries as they were. Here the first command after a
 //! mapping asks whether a slot of the submission shows memory on the changed pages. If none does, the entries are as good
 //! for the new mappings. Else, or if that is not known of a slot, the rest of the submission goes the old way.
+//!
+//! `BAREMETAL_KEEP_COVER_WIDE` keeps it in two more cases, which a drive through the town meets in every fifth picture:
+//! - Nothing noted what memory a slot shows (a texel buffer's, [`NativeHost::shown_by_slot`]).
+//! - The title mapped pages while the slots were being read. They were then all read again, up to three times, and after the
+//!   third by each command ([`NativeHost::cover_read`]).
 use super::*;
 use table_clean::Dependencies;
 
@@ -13,12 +18,18 @@ pub(super) struct Reach {
     pages: Wanted,
     /// `None` until a command asks. `false`: this submission keeps nothing more.
     pub(super) keeps: Option<bool>,
+    /// Whether the memory of one was known only by its own bytes.
+    by_slot: bool,
+    /// `BAREMETAL_KEEP_COVER_WIDE=verify`: each slot that shows memory, with its span and its range.
+    shown: Vec<(*const (), usize, Option<SpanRef>, Option<(u64, u64)>)>,
 }
 
 impl Reach {
     pub(super) fn forget(&mut self) {
         self.pages.clear();
         self.keeps = None;
+        self.by_slot = false;
+        self.shown.clear();
     }
 
     fn add(&mut self, (addr, len): (u64, u64)) {
@@ -53,6 +64,56 @@ impl Reach {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    fn lost_cover(&self, cause: Metric) {
+        if self.slots.local() != PrepMode::Off && self.slots.loss.get().is_none() {
+            self.slots.loss.set(Some(cause));
+        }
+    }
+
+    /// Charge the entire tail to its first loss, even if a later write clears the cover.
+    /// Never renew it here. A different command may still need a dirty slot.
+    pub(in crate::native) fn locally_covered(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+    ) -> bool {
+        let cause = self.slots.loss.get().unwrap_or_else(|| {
+            if self.clean_tables.covered.get().is_none() && self.clean_tables.uncovered.get().is_some() {
+                Metric::LateWritten
+            } else {
+                Metric::LateUncovered
+            }
+        });
+        self.lost_cover(cause);
+        frame_time::count(cause, 1);
+        let deps = self.batch_dependencies();
+        let verify = self.slots.local() == PrepMode::Verify;
+        let mut clean = true;
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(heap, first)) = r else { continue };
+            if matches!(heap.records.get(), crate::native::list::Records::Released) {
+                return false;
+            }
+            let end = Self::table_span(heap, slot, *first, binding).end;
+            let table = (heap.start, Rc::as_ptr(heap).cast(), *first, end);
+            let intact = self.clean_tables.intact(table, deps);
+            clean &= intact;
+            if verify {
+                let gaps = self.clean_tables.gaps(table, deps);
+                if intact != gaps.is_empty() {
+                    frame_time::count(Metric::LateDiffers, 1);
+                }
+                self.clean_tables.recycle(gaps);
+            } else if !clean {
+                return false;
+            }
+        }
+        if clean {
+            frame_time::count(Metric::LateClean, 1);
+        }
+        clean && !verify
+    }
+
     /// For a command that finds the cover out of date: whether it holds all the same, as only mappings have changed since and
     /// none under a slot of this submission. Then it holds for the mappings of now.
     #[cold]
@@ -65,24 +126,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(was) = self.clean_tables.covered.get() else {
             return false;
         };
+        let gathered = self.slots.wanted.borrow();
+        self.keep_cover_of(gathered.iter().map(|w| (w.0, &w.1)), was, now)
+    }
+
+    /// [`Self::keep_cover`] for the slots `wanted` of this submission, read under `was`.
+    fn keep_cover_of<'a>(
+        &self,
+        wanted: impl Iterator<Item = (*const (), &'a Wanted)>,
+        was: Dependencies,
+        now: Dependencies,
+    ) -> bool {
         let mut reach = self.slots.reach.borrow_mut();
-        if reach.keeps == Some(false)
-            || (Dependencies {
-                memory: now.memory,
-                ..was
-            }) != now
-        {
+        if reach.keeps == Some(false) {
             return false;
         }
+        if (Dependencies {
+            memory: now.memory,
+            ..was
+        }) != now
+        {
+            frame_time::count(Metric::CoverMade, 1);
+            self.lost_cover(if was.resources != now.resources {
+                Metric::LateResources
+            } else {
+                Metric::LateSpans
+            });
+            return false;
+        }
+        let first = reach.keeps.is_none();
         let known = reach.keeps.unwrap_or_else(|| {
-            let known = self.find_reach(&mut reach);
+            let known = self.find_reach(wanted, &mut reach);
             reach.pages.sort();
             known
         });
         let changed = self.memory.changed_since(was.memory).filter(|_| known);
-        let kept =
-            changed.is_some_and(|changed| !changed.iter().any(|&(from, to)| reach.shows(from, to)));
+        let clear = changed.as_ref()
+            .is_some_and(|changed| !changed.iter().any(|&(from, to)| reach.shows(from, to)));
+        let kept = clear && (self.slots.wide != PrepMode::Verify || self.shows_present(&reach, now));
+        if !kept {
+            self.lost_cover(if !known {
+                Metric::LateUnknown
+            } else if changed.is_none() {
+                Metric::LateHistory
+            } else if !clear {
+                Metric::LateTouched
+            } else {
+                Metric::LateMismatch
+            });
+        }
         reach.keeps = Some(kept);
+        if kept && first && reach.by_slot {
+            frame_time::count(Metric::CoverKnown, 1);
+        }
         let metric = match (kept, known) {
             (true, _) => Metric::CoverKept,
             (_, true) => Metric::CoverTouched,
@@ -98,18 +194,124 @@ impl<B: DescriptorBackend> NativeHost<B> {
         kept
     }
 
+    fn keeps_wide(&self) -> bool {
+        crate::native::ab::Switch::KeepCoverWide.enabled(self.slots.wide != PrepMode::Off)
+    }
+
+    /// For a submission that has read its slots from `was` on, while the title mapped pages: whether the slots are as good
+    /// for the mappings of now, and so covered. Else they are to be read again.
+    pub(super) fn cover_read(
+        &self,
+        heaps: &[(Rc<NativeHeap<B>>, bool, Wanted)],
+        was: Dependencies,
+    ) -> bool {
+        if !self.keeps_wide() || !crate::native::ab::Switch::KeepCover.enabled(self.slots.keep) {
+            return false;
+        }
+        let now = self.batch_dependencies();
+        let wanted = heaps.iter().map(|h| (Rc::as_ptr(&h.0).cast(), &h.2));
+        if !self.keep_cover_of(wanted, was, now) {
+            // The next reading is of other mappings.
+            self.slots.reach.borrow_mut().forget();
+            return false;
+        }
+        frame_time::count(Metric::CoverRead, 1);
+        // A reading that a mapping overtook has marked nothing.
+        if self.slots.mode != PrepMode::Verify {
+            for (heap, _, wanted) in heaps.iter().filter(|h| h.1) {
+                let table =
+                    |run: Range<usize>| (heap.start, Rc::as_ptr(heap).cast(), run.start, run.end);
+                wanted.runs(|run| self.clean_tables.mark(table(run), now));
+            }
+        }
+        true
+    }
+
+    /// The memory that entry `index` shows, `size` bytes at `gpu`, by what its slot holds: if that is a view of as much, now
+    /// at the same address. Whatever the slot held when it was read, the entry is then right for the mappings of now.
+    fn shown_by_slot(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        (gpu, size): (u64, u64),
+    ) -> Option<(u64, u64)> {
+        let slot = self.read_guest_slot(heap, index, self.records_readable(heap))?;
+        let record = slot[..12].try_into().expect("12 bytes");
+        let (addr, len) = if guest_descriptors::direct_record(&record) {
+            let v = words(slot[16..].try_into().expect("16 bytes"));
+            let (addr, len, _) = valid_slot(&slot).then(|| vsharp_range(v))?;
+            (addr, len)
+        } else {
+            let view = crate::descriptor::view_records().get(record).ok()?.clone();
+            match crate::native::descriptors::decode(&view, &self.resources.borrow())? {
+                Decoded::Buffer { addr, size } => (addr, u64::from(size)),
+                _ => return None,
+            }
+        };
+        (len == size && self.gpu_now(heap, addr, len) == Some(gpu)).then_some((addr, len))
+    }
+
+    /// Where the title's `len` bytes at `addr` are by the mappings of now, if one holds them.
+    fn gpu_now(&self, heap: &NativeHeap<B>, addr: u64, len: u64) -> Option<u64> {
+        let mut pages = self.slots.pages.borrow_mut();
+        pages.follow(&self.memory, self.memory.generation());
+        pages.gpu(self, heap, addr, len)
+    }
+
+    /// `BAREMETAL_KEEP_COVER_WIDE=verify`: whether every slot of a submission about to stay covered shows its memory where
+    /// the mappings of `now` have it.
+    #[cold]
+    fn shows_present(&self, reach: &Reach, now: Dependencies) -> bool {
+        let (heaps, mut same) = (self.heaps.borrow(), true);
+        frame_time::count(Metric::CoverChecked, reach.shown.len() as u64);
+        for &(of, index, span, range) in &reach.shown {
+            let Some(heap) = heaps.iter().find(|heap| Rc::as_ptr(heap).cast() == of) else {
+                continue;
+            };
+            let entry = self.backend.argument_words(&heap.heap, index);
+            let [gpu, _, size] = entry.unwrap_or_default();
+            let right = if let Some((key, _)) = span {
+                let layout = self.memory.covering(key.0, key.0 + key.1);
+                self.spans
+                    .borrow()
+                    .get(&key)
+                    .is_some_and(|s| s.layout == layout)
+            } else if let Some((addr, len)) = range {
+                match self.gpu_now(heap, addr, len) {
+                    Some(at) => (gpu, size & 0xffff_ffff) == (at, len),
+                    // Nothing, or memory of several mappings: by their signature.
+                    None => {
+                        let sig = heap.title_views.borrow().get(&index).and_then(|v| v.2);
+                        let present = self.alias_signature(addr, len);
+                        sig.is_none_or(|sig| present == Some(sig) || present == Some(!sig))
+                    }
+                }
+            } else {
+                true
+            };
+            // Else the next command sees what the title has mapped meanwhile.
+            if !right && self.memory.generation() == now.memory {
+                same = false;
+                self.slot_differs(format_args!(
+                    "slot {index} of the heap at {:#x} stays covered with {entry:x?}, not its memory {range:x?} {span:x?}",
+                    heap.start
+                ));
+            }
+        }
+        same
+    }
+
     /// Gathers the pages of every slot this submission has read. Whether they are known of each.
-    fn find_reach(&self, reach: &mut Reach) -> bool {
+    fn find_reach<'a>(
+        &self,
+        wanted: impl Iterator<Item = (*const (), &'a Wanted)>,
+        reach: &mut Reach,
+    ) -> bool {
         reach.pages.fit(PAGES);
+        let (wide, verify) = (self.keeps_wide(), self.slots.wide == PrepMode::Verify);
         let heaps = self.heaps.borrow();
-        for (of, wanted) in self
-            .slots
-            .wanted
-            .borrow()
-            .iter()
-            .filter(|w| !w.1.list.is_empty())
-        {
-            let Some(heap) = heaps.iter().find(|heap| Rc::as_ptr(heap).cast() == *of) else {
+        for (of, wanted) in wanted.filter(|w| !w.1.list.is_empty()) {
+            let Some(heap) = heaps.iter().find(|heap| Rc::as_ptr(heap).cast() == of) else {
                 return false;
             };
             if heap.kind == HeapKind::Sampler {
@@ -135,9 +337,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         continue; // An image.
                     }
                     let nothing = gpu == 0 || size == 0;
-                    let span = spanned
-                        .get(&index)
-                        .map(|&((start, len), _)| (start as u64, len as u64));
+                    let of_span = spanned.get(&index).copied();
+                    let span = of_span.map(|((start, len), _)| (start as u64, len as u64));
                     // A view of memory that is not mapped shows nothing and has a range too.
                     let range = title.get(&index).map(|&(addr, len, _)| (addr, len));
                     let own = || {
@@ -148,6 +349,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let range = range
                         .filter(|range| nothing || size == range.1)
                         .or_else(own);
+                    let range = range.or_else(|| {
+                        let unknown =
+                            wide && span.is_none() && !nothing && !left.contains_key(&index);
+                        let shown =
+                            unknown.then(|| self.shown_by_slot(heap, index, (gpu, size)))?;
+                        reach.by_slot |= shown.is_some();
+                        shown
+                    });
+                    if verify && !left.contains_key(&index) {
+                        reach.shown.push((of, index, of_span, range));
+                    }
                     match (span, range) {
                         // A mapping changes no entry that shows nothing, and none of a slot whose view could not be made: one of
                         // a ray structure, or of a resource that is not registered yet.
@@ -258,6 +470,7 @@ mod tests {
     fn world(mode: PrepMode, keep: bool) -> World {
         let mut world = World::new((mode, true)).names();
         world.host.slots.keep = keep;
+        world.host.slots.wide = PrepMode::Off;
         world.host.backend.jobs.replace(Some(VecDeque::new()));
         world.host.backend.recalls.set(true);
         for key in TEXTURES {
@@ -267,11 +480,29 @@ mod tests {
         world
     }
 
+    /// The same with the title's pools whole (0) or in pieces of so many title pages, as `BAREMETAL_POOL_CHUNKS` has them.
+    fn cut(mut world: World, pages: u64) -> World {
+        if pages != 0 {
+            world.cut(pages);
+        }
+        world
+    }
+
     fn map(world: &World, page: u64, id: usize) {
         world
             .host
             .memory
             .mapped(page as usize, 0x1_0000, &pool(id), 0x1_0000);
+    }
+
+    /// Runs `then` with a way to map pages each time the slots of a submission are about to be read.
+    fn map_during(world: &World, mut then: impl FnMut(&dyn Fn(u64, usize)) + 'static) {
+        let memory = std::ptr::from_ref(&world.host.memory);
+        world.host.slots.meanwhile.replace(Some(Box::new(move || {
+            // SAFETY: the host is in no test moved or dropped before its slots are read, by this thread.
+            let memory = unsafe { &*memory };
+            then(&|page, id| memory.mapped(page as usize, 0x1_0000, &pool(id), 0x1_0000));
+        })));
     }
 
     /// What a command finds in the slots of its table.
@@ -391,7 +622,14 @@ mod tests {
 
     #[test]
     fn a_page_under_a_slot_is_seen_by_the_next_command() {
-        for mode in [On, Verify] {
+        for (mode, pages) in [
+            (On, 0),
+            (Verify, 0),
+            (On, 1),
+            (Verify, 1),
+            (On, 2),
+            (Verify, 2),
+        ] {
             // The slot, and the page mapped anew: the last for the first time.
             for (index, page) in [
                 (0, 0x7000_0000),
@@ -402,7 +640,7 @@ mod tests {
                 (6, 0x7003_0000),
                 (9, 0x7200_0000),
             ] {
-                let mut worlds = [false, true].map(|keep| world(mode, keep));
+                let mut worlds = [false, true].map(|keep| cut(world(mode, keep), pages));
                 for world in &mut worlds {
                     fill(world);
                     world.record(9, &View::Constant(0x7200_0400, 256));
@@ -414,7 +652,7 @@ mod tests {
                     });
                     assert!(
                         index == 2 || world.shown(index).0.0 != before.0,
-                        "{mode:?}, slot {index}: {before:x?}"
+                        "{mode:?}, pieces {pages}, slot {index}: {before:x?}"
                     );
                 }
                 assert_eq!(
@@ -468,6 +706,167 @@ mod tests {
         assert_eq!(keeps(&world), Some(false), "the log does not reach back");
     }
 
+    /// A host with `BAREMETAL_KEEP_COVER_WIDE`, its slots filled.
+    fn wide(mode: PrepMode, wide: PrepMode) -> World {
+        let mut world = world(mode, true);
+        world.host.slots.wide = wide;
+        fill(&mut world);
+        world
+    }
+
+    #[test]
+    fn a_write_leaves_only_the_other_command_locally_covered() {
+        for mode in [On, Verify] {
+            let mut world = wide(On, On);
+            world.host.slots.local = mode;
+            let host = &world.host;
+            let list = world.list(&[(0, 1, None), (1, 1, None)]);
+            let _tables = host.clean_tables.begin(true);
+            host.take_slots(&[&list]);
+            assert!(host.clean_tables.covered.get().is_some());
+            host.clean_tables.invalidate(world.heap.start, 0, 1);
+            let answers: Vec<_> = host.table_commands(&[&list])
+                .map(|(root, binding)| host.locally_covered(root, binding))
+                .collect();
+            assert_eq!(answers, [false, mode == On]);
+            assert_eq!(host.slots.loss.get(), Some(Metric::LateWritten));
+            assert!(host.clean_tables.covered.get().is_none());
+            map(&world, ELSEWHERE, 1);
+            assert!(host.table_commands(&[&list]).all(|(root, binding)| !host.locally_covered(root, binding)));
+        }
+    }
+
+    #[test]
+    fn a_slot_itself_says_what_memory_it_shows() {
+        // A direct view, one that its record names, and such a one as a command made a texel buffer.
+        let table = (0, 10, Some(0b100_0010));
+        for (index, page) in [(0, 0x7000_0000), (5, 0x7002_0000), (6, 0x7003_0000)] {
+            for (mode, check, pages) in [
+                (On, On, 0),
+                (On, Verify, 0),
+                (Verify, On, 0),
+                (On, On, 1),
+                (On, Verify, 1),
+                (Verify, On, 1),
+            ] {
+                let world = cut(wide(mode, check), pages);
+                let forget = |world: &World| {
+                    world.heap.title_views.borrow_mut().remove(&index);
+                };
+                prepare(&world, &[table; 2], |_| {
+                    forget(&world);
+                    map(&world, ELSEWHERE, 1);
+                });
+                assert_eq!(keeps(&world), Some(true), "slot {index}, {mode:?}");
+                let before = world.shown(index).0;
+                prepare(&world, &[table; 3], |n| {
+                    forget(&world);
+                    map(&world, [ELSEWHERE, page][n - 1], 3);
+                });
+                assert_eq!(
+                    keeps(&world),
+                    Some(false),
+                    "slot {index}: its page is followed"
+                );
+                assert_ne!(world.shown(index).0, before);
+                assert_eq!(world.promoted(index), index == 6);
+                // A slot that holds another view by now says nothing of its entry.
+                let mut world = cut(wide(mode, On), pages);
+                let other = cbv_vsharp(0x7003_0400, 256);
+                let slot = std::ptr::from_mut(&mut world.records[index]);
+                prepare(&world, &[table; 2], |_| {
+                    forget(&world);
+                    // SAFETY: a slot of the test's heap, which only this thread uses.
+                    write_guest_slot(unsafe { &mut *slot }, u32::MAX, 1, other);
+                    map(&world, ELSEWHERE, 1);
+                });
+                assert_eq!(keeps(&world), Some(false), "slot {index}, {mode:?}");
+            }
+        }
+    }
+
+    /// Address and length are no proof that the slot still holds the view it was read with. It need not be: a view written
+    /// over one of a submission that is under way is for the next one, and the cover without a mapping leaves it alone too.
+    #[test]
+    fn a_stride_written_during_a_submission_is_for_the_next_one() {
+        let table = (0, 10, None);
+        for mapped in [false, true] {
+            let mut world = wide(On, On);
+            let slot = std::ptr::from_mut(&mut world.records[1]);
+            prepare(&world, &[table; 2], |_| {
+                assert_eq!(world.shown(1).0.2, 8);
+                world.heap.title_views.borrow_mut().remove(&1);
+                // SAFETY: a slot of the test's heap, which only this thread uses.
+                write_guest_slot(unsafe { &mut *slot }, u32::MAX, 1, struct_vsharp(0x7001_0400, 16, 16));
+                if mapped {
+                    map(&world, ELSEWHERE, 1);
+                }
+            });
+            assert_eq!(keeps(&world), mapped.then_some(true));
+            assert_eq!(world.shown(1).0.2, 8, "mapped: {mapped}");
+            prepare(&world, &[table], |_| {});
+            assert_eq!(world.shown(1).0.2, 16, "mapped: {mapped}");
+        }
+    }
+
+    #[test]
+    fn pages_mapped_while_the_slots_are_read_are_not_read_for_again() {
+        for (mode, check, pages) in [
+            (On, On, 0),
+            (On, Verify, 0),
+            (Verify, Verify, 0),
+            (On, On, 1),
+            (On, Verify, 1),
+            (Verify, Verify, 1),
+        ] {
+            for page in [ELSEWHERE, 0x7000_0000] {
+                let (mut old, new) = (cut(world(mode, true), pages), cut(wide(mode, check), pages));
+                fill(&mut old);
+                let mut covered = Vec::new();
+                for world in [&old, &new] {
+                    let mut id = 1;
+                    map_during(world, move |map| {
+                        id = 3 - id;
+                        map(page, id);
+                    });
+                    let _tables = world.host.clean_tables.begin(true);
+                    world.host.take_slots(&[&world.list(&[(0, 10, None)])]);
+                    covered.push(world.host.clean_tables.covered.get().is_some());
+                    world.host.slots.meanwhile.take();
+                    assert_eq!(
+                        world.host.slots.differs.get(),
+                        0,
+                        "{}",
+                        world.host.slots.last.borrow()
+                    );
+                }
+                assert_eq!(
+                    covered,
+                    [false, page == ELSEWHERE],
+                    "{mode:?}, {check:?}, {page:#x}"
+                );
+                for world in [&old, &new] {
+                    prepare(world, &[(0, 10, None)], |_| {});
+                }
+                for index in 0..10 {
+                    assert_eq!(old.shown(index).0, new.shown(index).0, "slot {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "stays covered")]
+    fn verify_finds_an_entry_that_is_not_its_memory() {
+        let world = wide(On, Verify);
+        prepare(&world, &[(0, 10, None); 3], |n| {
+            if n == 2 {
+                world.host.slots.reach.borrow_mut().pages.clear();
+            }
+            map(&world, [ELSEWHERE, 0x7000_0000][n - 1], 3);
+        });
+    }
+
     #[test]
     #[should_panic(expected = "was kept")]
     fn verify_counts_a_page_that_was_missed() {
@@ -519,11 +918,16 @@ mod tests {
     /// and one that reads the tables of each later command again.
     #[test]
     fn every_command_finds_what_it_finds_when_it_reads_its_tables_again() {
-        let (mut kept, mut ended) = (0, 0);
-        for seed in 1..=60 {
+        // With the pools whole, and in pieces.
+        let mut counts = [(0, 0, 0); 2];
+        for seed in 1..=120 {
+            // The later ones have their pools in pieces, of one title page or two.
+            let pages = if seed > 60 { 1 + seed % 2 } else { 0 };
+            let (kept, ended, wide) = &mut counts[usize::from(pages != 0)];
             let mut random = random(seed);
-            let mut worlds =
-                [(On, false), (On, true), (Verify, true)].map(|(mode, keep)| world(mode, keep));
+            let mut worlds = [(On, false), (On, true), (Verify, true), (On, true)]
+                .map(|(mode, keep)| cut(world(mode, keep), pages));
+            worlds[3].host.slots.wide = Verify;
             for step in 0..50 {
                 for _ in 0..random(24) {
                     let (index, from, kind, few) = (
@@ -589,7 +993,20 @@ mod tests {
                         )
                     })
                     .collect();
+                // While the slots are read: a page once that a slot can show, another each time.
+                let during =
+                    (random(3) == 0).then(|| (random(4) * 0x1_0000, 1 + random(3) as usize));
                 let found = worlds.each_ref().map(|world| {
+                    if let Some((page, id)) = during {
+                        let mut times = 0;
+                        map_during(world, move |map| {
+                            times += 1;
+                            if times == 1 {
+                                map(0x7000_0000 + page, id);
+                            }
+                            map(ELSEWHERE, 1 + times % 2);
+                        });
+                    }
                     prepare(world, &tables, |n| match changes[n] {
                         (0, ..) => {}
                         (_, 0, page, id) => map(world, 0x7000_0000 + page, id),
@@ -600,11 +1017,18 @@ mod tests {
                         (_, _, page, id) => map(world, ELSEWHERE + page, id),
                     })
                 });
+                worlds
+                    .iter()
+                    .for_each(|world| drop(world.host.slots.meanwhile.take()));
                 for (n, command) in found[0].iter().enumerate() {
                     for (slot, &(index, old)) in command.iter().enumerate() {
-                        for new in [1, 2].map(|world| found[world][n][slot].1) {
+                        // An older view's entry can outlive it in an empty slot, by the way each host last wrote it.
+                        let view = worlds[0].records[index][0] == VIEW_TAG;
+                        for (world, new) in [1, 2, 3].map(|world| (world, found[world][n][slot].1))
+                        {
                             assert!(
-                                old.zip(new).is_none_or(|(old, new)| old == new),
+                                old.zip(new).is_none_or(|(old, new)| old == new)
+                                    || world == 3 && !view,
                                 "seed {seed}, step {step}, command {n}, slot {index}: {old:x?}, {new:x?}"
                             );
                         }
@@ -634,13 +1058,16 @@ mod tests {
                         "seed {seed}, step {step}, slot {index}: {old:x?}, {new:x?}, {verified:x?}, last {last_old:x?}, {last_new:x?}"
                     );
                 }
-                kept += usize::from(keeps(&worlds[1]) == Some(true));
-                ended += usize::from(keeps(&worlds[1]) == Some(false));
+                *kept += usize::from(keeps(&worlds[1]) == Some(true));
+                *ended += usize::from(keeps(&worlds[1]) == Some(false));
+                *wide += usize::from(keeps(&worlds[3]) == Some(true));
             }
         }
-        assert!(
-            kept > 1_000 && ended > 200,
-            "{kept} submissions kept their slots, {ended} did not"
-        );
+        for (kept, ended, wide) in counts {
+            assert!(
+                kept > 900 && ended > 200 && wide > kept + 300,
+                "of {counts:?}: {kept} submissions kept their slots, {ended} did not; {wide} with the wide switch"
+            );
+        }
     }
 }

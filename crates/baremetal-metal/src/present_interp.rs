@@ -317,10 +317,11 @@ impl FrameInterp {
                 reset,
                 fence: None,
             };
-            let edge = (scene.is_some() && lower_edge()).then(|| LowerEdge {
+            let edge = lower_edge().filter(|_| scene.is_some()).map(|road| LowerEdge {
                 older: &g.pictures[g.cur ^ 1],
                 motion: &g.motion,
                 slot: g.cur,
+                road,
             });
             g.cut.compare(&cb, g.cur)?;
             let encoded = g.it.encode(&cb, &frame).and_then(|()| {

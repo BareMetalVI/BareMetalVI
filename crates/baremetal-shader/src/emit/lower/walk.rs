@@ -276,7 +276,7 @@ pub(super) fn lds_barriers(x: &Parts, uniform: &[bool]) -> Option<Option<Set<(us
             threads.extend(only_thread(x, b, i).map(|t| ((b, i), t)));
         }
     }
-    let made = split_wave_barriers_by(x.p, &uniform, &|b, i| threads.get(&(b, i)).copied());
+    let made = split_wave_barriers_by(x.p, x.st, &uniform, &|b, i| threads.get(&(b, i)).copied());
     Some(
         made.or_else(|apart| asked(apart).then(Set::default).ok_or(()))
             .ok(),

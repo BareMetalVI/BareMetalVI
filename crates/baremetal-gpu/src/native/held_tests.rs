@@ -3,7 +3,7 @@
 
 use super::*;
 use baremetal_metal::gfx::{
-    hold_encode_thread, set_encode_dispatches, set_encode_draws, set_encode_thread,
+    hold_encode_thread, set_encode_dispatches, set_encode_draws, set_encode_passes, set_encode_thread,
 };
 
 struct Switched;
@@ -13,6 +13,7 @@ impl Drop for Switched {
         set_encode_thread(None);
         set_encode_draws(None);
         set_encode_dispatches(None);
+        set_encode_passes(None);
     }
 }
 
@@ -22,11 +23,22 @@ impl Drop for Switched {
 /// nothing may be held any more.
 #[test]
 fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
+    submissions_ahead(false);
+}
+
+/// The same with the passes handed over whole (`BAREMETAL_ENCODE_PASSES`).
+#[test]
+fn whole_passes_ahead_of_the_encode_thread_keep_what_it_will_read() {
+    submissions_ahead(true);
+}
+
+fn submissions_ahead(whole: bool) {
     let Some(h) = host() else { return };
     let _switched = Switched;
     set_encode_thread(Some(true));
-    set_encode_draws(Some(true));
-    set_encode_dispatches(Some(true));
+    set_encode_draws(Some(!whole));
+    set_encode_dispatches(Some(!whole));
+    set_encode_passes(Some(whole));
     const AHEAD: usize = 6;
     const TILE: usize = 4;
     const W: usize = AHEAD * TILE;

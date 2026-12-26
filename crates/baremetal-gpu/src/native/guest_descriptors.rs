@@ -1237,7 +1237,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut check = super::guest_check::GuestCheck::new(
             words,
             first,
-            first + addr::reserved_for(self.pool_chunks.enabled()) as u32,
+            first + 2 * addr::pairs_for(self.pool_chunks.chunk_bytes()) as u32,
         );
         // A backend without entry words (none translates on the GPU) keeps the kernel's verdict.
         let base = |pair: u32| {

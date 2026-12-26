@@ -19,6 +19,8 @@ pub(super) struct PoolChunks<Buf> {
     /// The touched ones as they came ([`addr::Pieces::order`]).
     order: RefCell<Vec<(usize, u64)>>,
     generation: Cell<u64>,
+    /// `BAREMETAL_TRACE_POOL_PAGES`.
+    pub(super) marks: Option<super::pool_marks::Marks>,
 }
 
 /// `(start, end, cache_end)` inside `pool_len` for `off..off + len`.
@@ -39,13 +41,9 @@ pub(super) fn chunk_span(chunk_bytes: usize, pool_len: usize, off: usize, len: u
 
 impl<Buf> PoolChunks<Buf> {
     pub(super) fn from_env() -> Self {
-        let chunk_bytes = match baremetal_core::switches::POOL_CHUNKS.var().ok().as_deref() {
-            Some("1") => 4 << 20,
-            Some("2") => 16 << 20,
-            Some("3") => 8 << 20,
-            _ => 0,
-        };
-        Self { chunk_bytes, buffers: RefCell::default(), touched: RefCell::default(), touched_pools: RefCell::default(), order: RefCell::default(), generation: Cell::new(0) }
+        let chunk_bytes = addr::piece_bytes(baremetal_core::switches::POOL_CHUNKS.var().ok().as_deref());
+        let marks = (chunk_bytes != 0).then(super::pool_marks::Marks::from_env).flatten();
+        Self { chunk_bytes, buffers: RefCell::default(), touched: RefCell::default(), touched_pools: RefCell::default(), order: RefCell::default(), generation: Cell::new(0), marks }
     }
 
     #[cfg(test)]
@@ -63,6 +61,7 @@ impl<Buf> PoolChunks<Buf> {
 
     pub(super) fn note_touched(&self, pool_id: usize, pool_len: usize, off: usize, len: usize) {
         if self.chunk_bytes == 0 || pool_len == 0 { return; }
+        self.mark(pool_id, off, len);
         let cb = self.chunk_bytes as usize;
         let mut touched = self.touched.borrow_mut();
         let pieces = if is_own(pool_id) {
@@ -86,6 +85,19 @@ impl<Buf> PoolChunks<Buf> {
             self.touched_pools.borrow_mut().insert(pool_id);
             self.generation.set(self.generation.get().wrapping_add(1));
         }
+    }
+
+    /// The pieces of `ranges` (pool, offset, length) that no work has named.
+    pub(super) fn unnamed(&self, ranges: &[(usize, u64, u64)]) -> Vec<(usize, u64)> {
+        let touched = self.touched.borrow();
+        let pieces = ranges.iter().flat_map(|&(pool, at, len)| (at / self.chunk_bytes..=(at + len - 1) / self.chunk_bytes).map(move |c| (pool, c)));
+        pieces.filter(|p| !touched.contains(p)).collect()
+    }
+
+    /// Counts `len` bytes at `off` as named, also where a cache already knew the piece.
+    #[inline]
+    pub(super) fn mark(&self, pool: usize, off: usize, len: usize) {
+        if let Some(marks) = &self.marks { marks.named(pool, off, len); }
     }
 
     /// Gives `use_` the pieces named so far, or `None` where pools are wrapped whole.
@@ -113,6 +125,7 @@ impl<Buf> PoolChunks<Buf> {
 
     pub(super) fn release_pool(&self, id: usize, kept: &mut Vec<Rc<Buf>>) {
         if !self.enabled() { return; }
+        if let Some(marks) = &self.marks { marks.release_pool(id); }
         let mut pool_chunks = self.buffers.borrow_mut();
         let keys: Vec<_> = pool_chunks.keys().filter(|&&(pid, _, _)| pid == id).copied().collect();
         for key in keys { kept.extend(pool_chunks.remove(&key)); }

@@ -427,6 +427,9 @@ pub fn run(
         if let Some(places) = baremetal_loader::title_async::asked(image.base(), image.info().size_of_image as usize) {
             baremetal_gpu::native::title_async::hold(places);
         }
+        if let Some(byte) = baremetal_loader::sun_shadow::asked(image.base(), image.info().size_of_image as usize) {
+            baremetal_gpu::native::title_knobs::hold_sun(byte);
+        }
         if let Some((mb, books)) = baremetal_loader::stream_pool::asked(image.base(), image.info().size_of_image as usize) {
             stream_pool::hold(mb, books);
         }

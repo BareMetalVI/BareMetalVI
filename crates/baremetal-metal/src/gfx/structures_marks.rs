@@ -3,8 +3,13 @@
 //! and more. Those words are read once the GPU has finished with the call that built it. Other
 //! words there later mean that the title has given the memory to something else, and that no ray
 //! will ask for the level again.
+//!
+//! With `BAREMETAL_BVH_SKIP=2` that builder writes nothing. What the title lays over a level tells
+//! it then: how much room it gives one is known ([`room`]). `verify` goes by both.
 
 use super::*;
+use baremetal_backend::structures::{ALLOW_COMPACTION, MINIMIZE_MEMORY};
+use std::collections::BTreeMap;
 
 /// Calls for which a structure stays after it was built or named, whatever is held: some tens of
 /// frames.
@@ -23,18 +28,36 @@ struct Mark {
     copied: bool,
     /// Ours was let go though the title still has its own.
     gone: bool,
+    /// The bytes the title gave it, 0 where that is not known.
+    room: u64,
 }
 
 /// Those of the bottom levels, by title address.
 #[derive(Default)]
 pub(super) struct Marks {
-    of: FastMap<u64, Mark>,
+    of: BTreeMap<u64, Mark>,
     /// Where one went as the title had given it up, and none was built since.
     given_up: FastSet<u64>,
     /// The builds the GPU has finished with since the last call, by address and call.
     pub(super) settled: Vec<(u64, u64)>,
     /// What the round under way has yet to look at.
     round: Vec<u64>,
+    /// Whether what is laid over a level tells that it was given up.
+    pub(super) by_room: bool,
+}
+
+/// The bytes the title gives the level that `job` builds until it is compacted: what its builder
+/// says that many triangles may need, by the count of its 64-byte nodes. `None` for updates and
+/// loaded levels, which stand elsewhere, and for flags the title has not been seen to use.
+pub(super) fn room(job: &Job) -> Option<u64> {
+    let Level::Bottom(geometries) = &job.level else {
+        return None;
+    };
+    let kind = job.flags & (ALLOW_COMPACTION | MINIMIZE_MEMORY | PERFORM_UPDATE);
+    let n: u64 = geometries.iter().map(|g| u64::from(g.triangles())).sum();
+    let nodes = n + 2 * n.saturating_sub(1).max(1) + 2;
+    let bytes = 64 * nodes + (4 * nodes + 64).next_multiple_of(64);
+    (kind == ALLOW_COMPACTION).then(|| bytes.next_multiple_of(1024))
 }
 
 fn first_words(at: u64, resolve: &mut Resolve<'_>) -> Option<[u32; 4]> {
@@ -44,6 +67,15 @@ fn first_words(at: u64, resolve: &mut Resolve<'_>) -> Option<[u32; 4]> {
 }
 
 impl Marks {
+    pub(super) fn new() -> Marks {
+        let skip = baremetal_core::switches::BVH_SKIP.value();
+        Marks {
+            // Tests lay levels closer together than the title does, and set this themselves.
+            by_room: !cfg!(test) && matches!(skip.trim(), "2" | "verify"),
+            ..Marks::default()
+        }
+    }
+
     /// A level stands at `at` since `call`, or none any more.
     pub(super) fn put(&mut self, at: u64, call: Option<u64>) -> Option<Left> {
         let mark = call.map(|call| Mark {
@@ -51,6 +83,8 @@ impl Marks {
             words: None,
             copied: false,
             gone: false,
+            // One that is updated or built again has the room it had.
+            room: self.of.get(&at).map_or(0, |mark| mark.room),
         });
         match mark {
             Some(mark) => self.of.insert(at, mark),
@@ -125,6 +159,29 @@ impl Structures {
         }
     }
 
+    /// The title has laid a level of `room` bytes at `at`: those that had the memory go for good, as
+    /// it frees that only once nothing asks for them any more.
+    pub(super) fn laid(&mut self, at: u64, room: Option<u64>) {
+        let Some(room) = room.filter(|_| self.marks.by_room) else {
+            return;
+        };
+        let of = &mut self.marks.of;
+        if let Some(mark) = of.get_mut(&at) {
+            mark.room = room;
+        }
+        let reaches = |&(old, mark): &(&u64, &Mark)| old + mark.room > at;
+        let below = of.range(..at).next_back().filter(reaches);
+        let over: Vec<u64> = below
+            .into_iter()
+            .chain(of.range(at + 1..at + room))
+            .map(|(&old, _)| old)
+            .collect();
+        for old in over {
+            frame_time::count(Metric::RtLaidOver, 1);
+            self.give_up(old);
+        }
+    }
+
     /// Bytes held that have not been let go yet.
     pub(super) fn held(&self) -> u64 {
         self.held.get().saturating_sub(self.going)
@@ -149,6 +206,39 @@ impl Structures {
         self.put(at, None);
         if let Some(mark) = mark {
             self.marks.of.insert(at, Mark { gone: true, ..mark });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{bottom, geometry};
+    use super::*;
+
+    /// As far apart as the title puts levels that it builds one after the other.
+    #[test]
+    fn the_room_of_a_level_is_what_the_title_gives_it() {
+        let of = |flags, triangles: u32| {
+            let part = |n: u32| geometry([0, 6], 0, 3 * n, 0, 0x1000, 16, 0);
+            let StructureOp::Build(job) = bottom(0, flags, vec![part(1), part(triangles - 1)])
+            else {
+                panic!("a build");
+            };
+            room(&job)
+        };
+        let seen = [
+            (42, 0x2400),
+            (556, 0x1_BC00),
+            (560, 0x1_C000),
+            (576, 0x1_CC00),
+            (686, 0x2_2400),
+            (1736, 0x5_6800),
+        ];
+        for (triangles, bytes) in seen {
+            assert_eq!(of(ALLOW_COMPACTION | 9, triangles), Some(bytes));
+        }
+        for flags in [0x14, 9, ALLOW_COMPACTION | PERFORM_UPDATE] {
+            assert_eq!(of(flags, 42), None);
         }
     }
 }

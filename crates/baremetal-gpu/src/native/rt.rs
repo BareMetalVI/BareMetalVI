@@ -1,6 +1,6 @@
 //! `BAREMETAL_METAL_RT`: the title's calls into its ray-tracing structure builder, read at the
 //! call into what the backend builds beside the title's own structures (`Cmd::Structures`).
-//! Nothing here answers the title: its builder still runs.
+//! Nothing here answers the title: its builder still runs, but for what [`super::bvh_skip`] leaves out.
 //!
 //! The descriptions are the console's, not D3D12's: 80 bytes a build, 48 a rehydrate, 56 a
 //! geometry with formats of its own.

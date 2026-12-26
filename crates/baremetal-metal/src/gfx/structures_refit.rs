@@ -20,6 +20,9 @@ use std::time::Instant;
 pub(super) static SLOW: AtomicU64 = AtomicU64::new(100_000_000);
 /// How many pauses a session has before the next takes the rest of it.
 pub(super) const PAUSES: u32 = 8;
+/// With `grow`: the seconds of the first pause, the longest one, and the seconds with refits after
+/// which those before are forgotten.
+pub(super) const GROW: [u64; 3] = [5, 60, 300];
 
 /// Whether this session has made a refit, until which of its seconds it makes none, and its pauses.
 pub(super) static BEGUN: AtomicBool = AtomicBool::new(false);
@@ -31,16 +34,17 @@ pub(super) static PAUSED: AtomicU32 = AtomicU32::new(0);
 static HELD: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 /// `BAREMETAL_METAL_RT_REFIT_PAUSE`: the seconds without a slow command buffer that a pause takes;
-/// 0: no pause, and refits go on even after a failed one.
-fn pause() -> u64 {
+/// 0: no pause, and refits go on even after a failed one. `None` for `grow`: a pause is twice as long
+/// as the one before ([`GROW`]), and only a buffer whose own submission traces rays begins one.
+fn pause() -> Option<u64> {
     #[cfg(test)]
     if let Some(seconds) = TEST_PAUSE.get() {
         return seconds;
     }
-    static SECONDS: OnceLock<u64> = OnceLock::new();
+    static SECONDS: OnceLock<Option<u64>> = OnceLock::new();
     *SECONDS.get_or_init(|| {
         let set = baremetal_core::switches::METAL_RT_REFIT_PAUSE.value();
-        set.trim().parse().unwrap_or(60)
+        (set.trim() != "grow").then(|| set.trim().parse().unwrap_or(60))
     })
 }
 
@@ -55,7 +59,7 @@ thread_local! {
     pub(super) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
     pub(super) static TEST_HOLDS: Cell<bool> = const { Cell::new(false) };
     pub(super) static TEST_TINY: Cell<Option<bool>> = const { Cell::new(None) };
-    pub(super) static TEST_PAUSE: Cell<Option<u64>> = const { Cell::new(None) };
+    pub(super) static TEST_PAUSE: Cell<Option<Option<u64>>> = const { Cell::new(None) };
 }
 
 pub(super) fn on() -> bool {
@@ -124,25 +128,43 @@ fn second() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
-/// A command buffer that traces rays has ended after `nanos` on the GPU, or one that builds
-/// structures has failed. A refit may be why: after a slow one they pause, after a failed one there
-/// are no more, but for [`pause`].
-pub(super) fn ended(nanos: u64, failed: bool) {
-    if !(failed || nanos > SLOW.load(Relaxed)) || !BEGUN.load(Relaxed) {
+/// A command buffer has ended after `nanos` on the GPU, or one that builds structures has failed;
+/// `rays`: its own submission traces rays, not just one near it. A refit may be why: after a slow one
+/// they pause, after a failed one there are no more, but for [`pause`].
+pub(super) fn ended(nanos: u64, failed: bool, rays: impl FnOnce() -> bool) {
+    if (failed || nanos > SLOW.load(Relaxed)) && BEGUN.load(Relaxed) {
+        let pause = pause();
+        let traces = pause.is_none() && !failed && rays();
+        ended_at(second(), pause, nanos, failed, traces);
+    }
+}
+
+pub(super) fn ended_at(now: u64, pause: Option<u64>, nanos: u64, failed: bool, rays: bool) {
+    let grow = pause.is_none();
+    if grow && !failed && !rays {
+        frame_time::count(Metric::RtSlowOther, 1);
         return;
     }
-    let (now, pause) = (second(), pause());
     // One that ends in a pause only makes that longer.
-    let begins = OFF_UNTIL.load(Relaxed) <= now;
+    let ends = OFF_UNTIL.load(Relaxed);
+    let begins = ends <= now;
+    if grow && ends > 0 && ends.saturating_add(GROW[2]) <= now {
+        PAUSED.store(0, Relaxed);
+    }
     let paused = PAUSED.fetch_add(u32::from(begins), Relaxed) + u32::from(begins);
-    let for_good = pause > 0 && (failed || paused > PAUSES);
-    let until = if for_good { u64::MAX } else { now + pause };
+    frame_time::count(Metric::RtPauses, u64::from(begins));
+    let grown = (GROW[0] << paused.saturating_sub(1).min(8)).min(GROW[1]);
+    let seconds = pause.unwrap_or(grown);
+    let for_good = seconds > 0 && (failed || paused > PAUSES);
+    let until = if for_good { u64::MAX } else { now + seconds };
     let was = OFF_UNTIL.fetch_max(until, Relaxed);
     if begins || (for_good && was != u64::MAX) {
         tracing::warn!(
             failed,
             ms = nanos / 1_000_000,
+            rays = (grow && !failed).then_some(rays),
             paused,
+            seconds,
             for_good,
             "metal rt refit: off for a while, or for good, after a command buffer that was slow or failed"
         );

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::backend::BarrierBefore;
 use baremetal_backend::resources::{HeapKind};
-use baremetal_metal::frame_time::{self, Metric, Timer};
+use baremetal_metal::frame_time::{self, Metric, Timer, lap, laps};
 use baremetal_metal::metal::Metal;
 
 pub type MetalTitle = Title<Metal>;
@@ -108,6 +108,7 @@ impl TitleGuard {
             return;
         }
         let started = frame_time::start();
+        let _laps = laps();
         if let Some(Shared(t, scratch)) = self.as_mut() {
             let _drain = Timer::new(Metric::Drain);
             if let Some(slot) = prepared
@@ -710,7 +711,9 @@ fn prepare_deferred_offlock() -> PreparedDrain {
             scratch.recycled = ops;
             None
         } else {
+            let _laps = laps();
             let (total_ops, skipped) = scratch.coalesce.prepare(&mut ops);
+            lap(Metric::PlacedOfflock);
             Some(PreparedBatch { ops, total_ops, skipped })
         }
     } else {
@@ -826,6 +829,7 @@ fn apply_realize_fast(
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
+                lap(Metric::PlacedRecord);
                 t.texture_placed(address, key, pool.id, size);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
@@ -839,6 +843,7 @@ fn apply_realize_fast(
             {
                 let size = super::textures::covered::covers(&info, first);
                 let _realize = Timer::new(Metric::Realize);
+                lap(Metric::PlacedRecord);
                 if unseen {
                     t.placed_unseen(address, key, pool.id, info, first);
                 } else {
@@ -885,16 +890,21 @@ fn apply_prepared_deferred(
         *cache = Some((heap.start, end, step, heap.clone(), readable));
         Some((heap, index, readable))
     };
+    let mut placements = 0;
     for op in prepared.drain(..) {
         match op {
             PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror, unseen } => {
+                let placed = matches!(realize, crate::descriptor::CreatedRealize::Placed(..));
+                placements += u64::from(placed);
                 apply_realize_fast(t, scratch, realize, placed_key, true, unseen);
+                lap(if placed { Metric::PlacedRecord } else { Metric::PlacedOther });
                 if mirror
                     && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
                     && !t.hold_entry(placed_key, handle)
                 {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
+                lap(if placed { Metric::PlacedEntry } else { Metric::PlacedOther });
             }
             PreparedDeferredOp::Copied { handle, record, realize, placed_key, in_heap } => {
                 let resolved = if in_heap {
@@ -912,6 +922,7 @@ fn apply_prepared_deferred(
                         super::host::record_at(handle)
                     };
                     if !super::host::same_record(&cur, &record) {
+                        lap(Metric::PlacedOther);
                         continue;
                     }
                 }
@@ -921,12 +932,15 @@ fn apply_prepared_deferred(
                 {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
+                lap(Metric::PlacedOther);
             }
         }
     }
     for (handle, e) in t.host.mirror_expected_batch(&scratch.to_mirror) {
         not_mirrored(handle, &e);
     }
+    lap(Metric::PlacedEntry);
+    frame_time::count(Metric::PlacedOps, placements);
     scratch.to_mirror.clear();
     super::fast_trace::drain_deferred(total_ops, skipped);
 }
@@ -943,6 +957,7 @@ fn drain_deferred_in(t: &mut MetalTitle, scratch: &mut TitleDeferScratch) {
     }
     let mut prepared = std::mem::take(&mut scratch.tail_prepared);
     let (total_ops, skipped) = scratch.coalesce.prepare(&mut prepared);
+    lap(Metric::PlacedQueue);
     apply_prepared_deferred(t, scratch, &mut prepared, total_ops, skipped);
     scratch.tail_prepared = prepared;
 }
@@ -2197,7 +2212,11 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     handoff.arm();
     with_title_draining_kind(Metric::HoldSubmit, &mut prepared_submit, |t| {
         t.show_loaded();
-        let asked = t.show_grown();
+        let asked = {
+            // Not in `show_grown`: the late loads above call it too.
+            let _grown = frame_time::stream_timer(Metric::StreamGrown);
+            t.show_grown()
+        };
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
             if !unlocked {
@@ -3863,6 +3882,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         trace_present(resource, planes);
     }
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    baremetal_metal::gfx::structures::PICTURE.store(frame + 1, Ordering::Relaxed);
     pipeline_trace::present(frame);
     note_present_gap();
     super::exposure::presented();
@@ -3896,6 +3916,7 @@ fn present_now(queue: usize, keys: &[usize]) {
     }
     super::ab::present(presented, &SUBMIT_ORDER);
     super::title_scales::present();
+    super::title_knobs::present();
     super::present_dump::presented(queue, keys);
     baremetal_metal::gfx::pace_frame_flights(
         frame_pace_target(),
@@ -7658,7 +7679,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, record
 /// Presents so far ([`skipped_draw`]).
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub(super) fn presents() -> u64 {
+pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 

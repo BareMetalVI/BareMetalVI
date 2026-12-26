@@ -20,7 +20,7 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     baremetal_metal::memory_trace::later(move || tracing::info!("memory by kind: pools: {}", pools(&mappings)));
     let (spans, bytes) = super::super::host::span_pruning::retired_totals();
     tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
-    tracing::info!("memory by kind: blank textures: {}", blank(title));
+    tracing::info!("memory by kind: blank textures: {}; {}", blank(title), title.blank_share.report());
     tracing::info!(
         "memory by kind: views: {}",
         crate::descriptor::with_views(census)
@@ -59,6 +59,22 @@ fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     let (limit, live) = (mib(title.budget.limit), mib(title.budget.live));
     let rate = &BUDGET.sample(&[live])[0];
     tracing::info!("memory by kind: texture budget: limit {limit} MiB (0: none), copies {live} MiB ({rate} MiB/min)");
+    // What is kept by a texture's key. Each has to follow the textures there are, not all there ever were.
+    let levels: usize = title.pending.values().map(|i| i.layout.mips.capacity() * size_of::<baremetal_formats::texture::Mip>()).sum();
+    let notes = title.pending.capacity() * size_of::<(usize, super::TextureInfo)>() + levels;
+    let [shown, gone] = title.host.image_lists();
+    tracing::info!(
+        "memory by kind: kept by texture: notes {} ({} KiB), placed at {} addresses with {} sizes, levels shown {}, covered {} and {} exempt pairs, entry lists {shown} of textures shown and {gone} of those given up",
+        title.pending.len(),
+        notes >> 10,
+        title.placed.len(),
+        title.placed_sizes.len(),
+        title.shown_levels.len(),
+        title.covered.len(),
+        title.covered_history.exemptions(),
+    );
+    let [cached, noted, reasons] = title.host.mirror_cache_sizes();
+    tracing::info!("memory by kind: mirror cache: {cached} entries, its index {noted} notes on them; only in a traced run: why {reasons} records were not in it");
 }
 
 /// The title's pools: their bytes, the bytes the title shows the host now (each once), and their

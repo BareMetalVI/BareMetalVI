@@ -271,6 +271,9 @@ struct Views {
     index: Index,
     /// Entries naming each resource.
     by_resource: baremetal_core::fast_hash::HashMap<usize, Vec<u32>>,
+    /// Views in use by placement and by address. Kept only where `reclaim` runs.
+    #[cfg(target_os = "macos")]
+    of_texture: baremetal_core::fast_hash::HashMap<TextureName, u32>,
     free: Vec<u32>,
     reclaim: reclaim::Marks,
 }
@@ -312,6 +315,8 @@ static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock
         list: Vec::new(),
         index: Default::default(),
         by_resource: Default::default(),
+        #[cfg(target_os = "macos")]
+        of_texture: Default::default(),
         free: Vec::new(),
         reclaim: reclaim::Marks::new(),
     })
@@ -741,6 +746,12 @@ impl Views {
             Some(i) => (i, false),
             None => {
                 let resources = view.resources();
+                #[cfg(target_os = "macos")]
+                if swept && let Some(names) = view.placed_texture() {
+                    for name in names {
+                        *self.of_texture.entry(name).or_default() += 1;
+                    }
+                }
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.reclaim.reused(i);
@@ -771,6 +782,17 @@ impl Views {
         if !take_out(&mut self.index, i, |n| hasher.hash_one(&self.list[n as usize].0)) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(names) = self.list[i as usize].0.placed_texture() {
+            for name in names {
+                if let std::collections::hash_map::Entry::Occupied(mut views) = self.of_texture.entry(name) {
+                    *views.get_mut() -= 1;
+                    if *views.get() == 0 {
+                        views.remove();
+                    }
+                }
+            }
+        }
         let generation = &mut self.list[i as usize].1;
         *generation = generation.wrapping_add(1).max(1);
         self.free.push(i);
@@ -795,6 +817,13 @@ impl Views {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[derive(PartialEq, Eq, Hash)]
+enum TextureName {
+    Key(usize),
+    Address(u64),
+}
+
 impl View {
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
@@ -802,6 +831,18 @@ impl View {
             View::Shader(r, _) => [r, 0],
             View::Unordered(r, counter, _) => [r, counter],
             _ => [0, 0],
+        }
+    }
+
+    /// The placement and the address it names.
+    #[cfg(target_os = "macos")]
+    fn placed_texture(&self) -> Option<[TextureName; 2]> {
+        match view_realize(self) {
+            CreatedRealize::Placed(address, res, _) => Some([
+                TextureName::Key(crate::native::textures::placed_key(address, &res)),
+                TextureName::Address(address),
+            ]),
+            _ => None,
         }
     }
 }
@@ -1040,6 +1081,28 @@ pub(crate) fn forget(resource: usize) {
         }
     }
     note_freed_views(freed);
+}
+
+/// Keep the current placement while even an older view names its address. Without it
+/// `placed_view` would accept a copy of that record as a newly discovered placement.
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_unnamed(keys: &mut Vec<usize>, address: impl Fn(usize) -> Option<u64>) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    keys.retain(|&k| {
+        !views.of_texture.contains_key(&TextureName::Key(k))
+            && address(k).is_none_or(|a| !views.of_texture.contains_key(&TextureName::Address(a)))
+    });
+}
+
+/// As if two sweeps had found no record of a view of placed texture `key`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn sweep_views_of(key: usize) {
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..views.list.len() {
+        if views.list[i].0.placed_texture().is_some_and(|names| names.contains(&TextureName::Key(key))) {
+            views.release(i as u32);
+        }
+    }
 }
 
 /// `f` over the view table's entries and its count of free ones, under its lock (the memory

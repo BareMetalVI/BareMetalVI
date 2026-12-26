@@ -45,6 +45,12 @@ impl<B: DescriptorBackend + ?Sized> HeapWriteSink<B> for DirectHeapWriter<'_, B>
 }
 
 pub trait DescriptorBackend: GraphicsBackend {
+    fn trace_placed_request(&self, _desc: &TextureDesc) {}
+
+    fn retire_placed(&self, texture: std::rc::Rc<Self::Texture>) {
+        drop(texture);
+    }
+
     type Descriptor;
     type HeapWriter<'a>: HeapWriteSink<Self>
     where
@@ -113,6 +119,25 @@ pub trait DescriptorBackend: GraphicsBackend {
     {
         std::sync::mpsc::channel().1
     }
+
+    /// What each of `textures` holds, once a thread has packed it; `None` for one that is not worth it. No answer where that
+    /// cannot be done.
+    fn pack_textures<'a>(&self, _textures: impl Iterator<Item = &'a Self::Texture>) -> std::sync::mpsc::Receiver<Vec<Option<Packed>>>
+    where
+        Self::Texture: 'a,
+    {
+        std::sync::mpsc::channel().1
+    }
+
+    /// Fills `texture`, which no work names yet. Whether `packed` fits it.
+    fn unpack_texture(&self, _packed: &Packed, _texture: &Self::Texture) -> bool {
+        false
+    }
+
+    /// Whether `texture` still holds what was packed.
+    fn holds_packed(&self, _packed: &Packed, _texture: &Self::Texture) -> bool {
+        false
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
 
@@ -148,6 +173,14 @@ impl HeapWriteSink<baremetal_metal::metal::Metal> for baremetal_metal::gfx::Heap
 
 #[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
+    fn trace_placed_request(&self, desc: &TextureDesc) {
+        self.trace_placed_match(desc);
+    }
+
+    fn retire_placed(&self, texture: std::rc::Rc<Self::Texture>) {
+        self.retire_placed_texture(texture);
+    }
+
     type Descriptor = baremetal_metal::gfx::Descriptor;
     type HeapWriter<'a> = baremetal_metal::gfx::HeapWriteBatch<'a>;
 
@@ -196,6 +229,15 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     fn look_for_zeros<'a>(&self, textures: impl Iterator<Item = &'a Self::Texture>) -> std::sync::mpsc::Receiver<Vec<bool>> {
         baremetal_metal::gfx::look_for_zeros(textures)
     }
+    fn pack_textures<'a>(&self, textures: impl Iterator<Item = &'a Self::Texture>) -> std::sync::mpsc::Receiver<Vec<Option<Packed>>> {
+        baremetal_metal::gfx::pack_textures(textures)
+    }
+    fn unpack_texture(&self, packed: &Packed, texture: &Self::Texture) -> bool {
+        baremetal_metal::gfx::unpack_texture(packed, texture)
+    }
+    fn holds_packed(&self, packed: &Packed, texture: &Self::Texture) -> bool {
+        baremetal_metal::gfx::holds_packed(packed, texture)
+    }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
     }
@@ -204,6 +246,8 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
 pub(super) const CACHE_LIMIT: usize = 8192;
 /// What so many frames did not use goes when the cache is full (`BAREMETAL_MIRROR_CACHE_KEEP`).
 pub(super) const KEPT_FRAMES: u64 = 4;
+/// The index is made anew once it has noted this many times what the cache holds at most (`BAREMETAL_MIRROR_INDEX_TRIM`).
+pub(super) const INDEX_ROUNDS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -251,10 +295,32 @@ pub(super) struct MirrorCacheIndex {
     spanned: Vec<[u8; 12]>,
     /// Cached records depending on pool-table mappings (`!fixed_null && !memory_independent`).
     mem_dep: Vec<[u8; 12]>,
+    /// Entries noted since it was last empty. One that is cached again is noted again, and nothing takes the old note out
+    /// before the cache is full: standing still it never is, and the lists grew by 25 MB a minute.
+    noted: usize,
 }
 
 impl MirrorCacheIndex {
+    /// Every note in the lists, those of one record more than once too.
+    pub(super) fn notes(&self) -> usize {
+        self.by_res.values().map(Vec::len).sum::<usize>() + self.multi.len() + self.spanned.len() + self.mem_dep.len()
+    }
+
+    /// Notes each entry of `cache` once, and nothing else.
+    fn renew<E>(&mut self, cache: &MirrorCacheMap<E>) {
+        self.clear();
+        cache.each(|record, c| self.record_entry(record, c));
+    }
+
+    /// The notes, each once: the list, the resource in the first one, the record.
+    fn distinct(&self) -> std::collections::HashSet<(u8, usize, [u8; 12])> {
+        let lists = [(1, &self.multi), (2, &self.spanned), (3, &self.mem_dep)];
+        let by_res = self.by_res.iter().flat_map(|(&r, l)| l.iter().map(move |&record| (0, r, record)));
+        by_res.chain(lists.into_iter().flat_map(|(n, l)| l.iter().map(move |&record| (n, 0, record)))).collect()
+    }
+
     fn clear(&mut self) {
+        self.noted = 0;
         self.by_res.clear();
         self.multi.clear();
         self.spanned.clear();
@@ -262,6 +328,7 @@ impl MirrorCacheIndex {
     }
 
     fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>) {
+        self.noted += 1;
         if !c.stamp.fixed_null {
             match c.stamp.resources {
                 #[cfg(target_os = "macos")]
@@ -432,6 +499,13 @@ impl<E> MirrorCacheMap<E> {
             }
         }
         self.overflow.remove(record)
+    }
+
+    fn each(&self, mut f: impl FnMut([u8; 12], &CachedMirror<E>)) {
+        for &idx in &self.live_direct {
+            if let DirectSlot::Live(ver, c) = &self.direct[idx as usize] { f(Self::make_record(idx, *ver), c); }
+        }
+        self.overflow.iter().for_each(|(record, c)| f(*record, c));
     }
 
     /// Drops the entries that `keep` says no to.
@@ -805,6 +879,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror_misses.borrow_mut().remove(&stamp.record);
         idx.record_entry(stamp.record, &c);
         cache.insert(stamp.record, c);
+        if self.mirror_index_trim != PrepMode::Off && idx.noted > INDEX_ROUNDS * self.mirror_cache_limit {
+            let old = (self.mirror_index_trim == PrepMode::Verify).then(|| idx.distinct());
+            idx.renew(&cache);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::MirrorIndexTrims, 1);
+            // What the old lists did not name would have outlived its resource or its mapping.
+            let wrong = old.map_or(0, |old| idx.distinct().difference(&old).count());
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::MirrorIndexWrong, wrong as u64);
+            #[cfg(not(target_os = "macos"))]
+            let _ = wrong;
+        }
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }

@@ -9,8 +9,14 @@ pub const QUANTISED_HEADER: u64 = 32;
 
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_*`.
 pub const ALLOW_UPDATE: u32 = 1;
+pub const ALLOW_COMPACTION: u32 = 2;
 pub const PREFER_FAST_BUILD: u32 = 8;
+pub const MINIMIZE_MEMORY: u32 = 0x10;
 pub const PERFORM_UPDATE: u32 = 0x20;
+
+/// The bytes the title is told a structure has once compacted where its own builder builds none
+/// (`BAREMETAL_BVH_SKIP=2`): the least that keeps each at an address of its own.
+pub const COMPACTED: u64 = 256;
 
 /// Why a structure gets no host structure, or a part of one is left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
