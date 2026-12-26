@@ -56,7 +56,7 @@ pub(in crate::native) mod named_offlock;
 pub(in crate::native) mod list_split;
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
-const CBV_BYTES: usize = 4096;
+pub(in crate::native) const CBV_BYTES: usize = 4096;
 /// Maximum bytes of a fragment-stage parameter SRV buffer (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B)
 /// scanned for candidate indices; skips larger geometry/instance buffers.
 const SBUF_BYTES: usize = 512;
@@ -971,7 +971,7 @@ fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &
     (at + max_e).min(th.count)
 }
 
-fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
+pub(in crate::native) fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
     if out.is_empty() || addr == 0 {
         return false;
     }
@@ -4453,7 +4453,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let object_epoch = crate::resource::object_epoch();
         let rv_epoch_now = self.host.resources_epoch();
         let has_covered = !self.covered.is_empty();
-        let cold_heap_evict = self.cold_heap_evict;
+        let touch = self.cold_heap_evict || self.let_go.reads_names();
         let by_index = super::at_use::by_index();
         let mut slow = std::mem::take(&mut self.ensure_slow_scratch);
         slow.clear();
@@ -4537,7 +4537,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             ok
                         };
                         if still_valid {
-                            if (has_covered && self.covered.contains_key(key)) || cold_heap_evict {
+                            if (has_covered && self.covered.contains_key(key)) || touch {
                                 touch_covered.push(*key);
                             }
                             by_index.iter().for_each(|named| named(*key));

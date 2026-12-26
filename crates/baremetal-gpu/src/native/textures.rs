@@ -47,6 +47,8 @@ pub(super) mod loaded;
 mod placed_sizes;
 #[cfg(target_os = "macos")]
 pub(super) mod resident;
+#[cfg(target_os = "macos")]
+pub(super) mod let_go;
 pub(super) mod shown;
 mod staging;
 mod subresource;
@@ -2692,11 +2694,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return false;
         }
         if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) {
+            #[cfg(target_os = "macos")]
+            self.target_named(key);
             return true;
         }
         let Some(mut info) = self.pending.remove(&key) else {
             return false;
         };
+        #[cfg(target_os = "macos")]
+        let again = self.let_go.is_gone(key);
+        #[cfg(not(target_os = "macos"))]
+        let again = false;
         let pools = self.host.memory();
         self.leave_out_unshown(key, &mut info, &pools);
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
@@ -2738,10 +2746,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
+        // One let go that a table named is there already ([`NativeHost::make_let_go_again`]).
+        let there = if again { self.host.texture_at(key) } else { None };
+        let registered = there.is_some();
+        let tex = match there.map_or_else(|| self.host.texture(&desc), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
+                if again {
+                    self.pending.insert(key, info);
+                }
                 return false;
             }
         };
@@ -2759,11 +2773,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if dropped > info.dropped_levels() {
             self.trimmed.insert(key);
         }
-        self.host.register_texture(key, &tex);
-        if desc.format.is_depth() {
-            self.host.register_depth(key, &tex, &desc);
-        } else if desc.render_target {
-            self.host.register_attachable(key);
+        if !registered {
+            self.host.register_made(key, &tex, &desc);
         }
         self.host.set_dropped_levels(key, dropped, desc.mips);
         self.budget.live += host_bytes;
@@ -2849,11 +2860,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if lru_eligible {
             self.budget.lru.insert(key, self.budget.serial);
         }
+        #[cfg(target_os = "macos")]
+        let slots = self.target_made(key, again);
         if switch::on(switch::REMIRROR) {
             #[cfg(target_os = "macos")]
             let _why = because(Why::Made);
             self.host.remirror_shown(key);
         }
+        #[cfg(target_os = "macos")]
+        slots.into_iter().for_each(|slot| self.free_slot(slot));
         // A texture the GPU writes, made at memory a placed view already shows.
         self.share_late(key);
         true
@@ -2952,6 +2967,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn gpu_written(&mut self, key: usize) {
         #[cfg(target_os = "macos")]
         life::note(key, "GPU write noted", std::panic::Location::caller());
+        // The host made a target that was let go again for the write ([`NativeHost::make_let_go_again`]).
+        #[cfg(target_os = "macos")]
+        if self.let_go.is_gone(key) { self.realize(key); }
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
@@ -3404,6 +3422,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        self.let_go.forget(key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -6721,6 +6741,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let serial = self.budget.serial;
         for &key in named {
             *self.budget.named.entry(key).or_default() += 1;
+            #[cfg(target_os = "macos")]
+            self.target_named(key);
             let owner = self.owner_of(key);
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
@@ -6768,6 +6790,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.budget.frame_names.in_flight {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.let_targets_go(frame);
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
         let over = self.budget.live.saturating_sub(self.budget.limit);

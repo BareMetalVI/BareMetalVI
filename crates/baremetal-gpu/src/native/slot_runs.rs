@@ -26,6 +26,8 @@ mod draw_tables;
 mod early_reuse;
 #[path = "keep_cover.rs"]
 mod keep_cover;
+#[path = "let_go_again.rs"]
+mod let_go_again;
 #[path = "slot_copies.rs"]
 mod slot_copies;
 #[path = "slot_rounds.rs"]
@@ -748,7 +750,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && heap_set_trace().is_none();
         self.slots.on.set(on);
         self.begin_typed_once(on);
-        if on { self.read_slots(lists); } else { self.claim_queued_guest_views(); }
+        if on { return self.read_slots(lists); }
+        self.claim_queued_guest_views();
+        self.read_picked(lists);
     }
 
     /// Whether [`Self::read_heap`] can read `heap`; the slots of any other are read run by run as tables.
@@ -771,7 +775,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if *reads { slots.iter().for_each(|&i| wanted.add(i..i + 1, TypedPromote::None)); }
             *reads
         });
+        let mut picks = let_go_again::Picks::new();
         for (root, binding) in self.table_commands(lists) {
+            self.note_picks(root, binding, &mut picks);
             let typed = TypedReads::of(binding);
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(heap, first)) = r else { continue };
@@ -785,6 +791,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !span.is_empty() { gathered.of(self, heap).2.add(span, typed); }
             }
         }
+        for (heap, slot) in &picks.slots { gathered.of(self, heap).2.add(*slot..slot + 1, TypedPromote::None); }
         let Gathered { mut heaps, spare, .. } = gathered;
         heaps.iter_mut().for_each(|h| h.2.sort());
         let mut rounds = self.begin_rounds(&heaps);
@@ -798,6 +805,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 clean &= if *reads { self.read_heap(heap, wanted) } else { self.read_tables(heap, wanted) };
             }
             if let Some(rounds) = &mut rounds { self.note_round(rounds, &heaps, deps); }
+            self.make_picked_again(&picks);
             if self.batch_dependencies() == deps {
                 if clean { self.clean_tables.cover(deps); }
                 break;
@@ -1804,6 +1812,54 @@ mod tests {
             drop(tables);
             world.submit(&[(0, 2, None)]);
             assert_eq!([0, 1].map(|i| world.shown(i).0.0), [[0x3001_0400, 0, 256], [0x3001_0800, 0, 64]], "{mode:?}, {light}");
+        }
+    }
+
+    /// `BAREMETAL_TARGETS_LET_GO`: its tables name it, or a program takes it from the heap to write it, at an index in a buffer or
+    /// at one that is not known.
+    #[test]
+    fn a_target_let_go_is_there_for_the_submission_that_names_it() {
+        let (key, buffer) = (TEXTURES[0], Box::new([7u32, 100, u32::MAX, 0]));
+        let mut desc = [0; 10];
+        (desc[0], desc[1]) = (28, 4);
+        let (read, written) = (View::Shader(key, Some(desc)), View::Unordered(key, 0, Some(desc)));
+        // The view in slot 100, the table's first slot, the words that say what the program picks, and whether it is there.
+        let cases: [(&View, usize, Option<Vec<(u8, u32, Option<u32>)>>, bool); 8] = [
+            (&read, 100, Some(vec![]), true),
+            (&View::Shader(key, None), 100, Some(vec![]), true),
+            (&written, 100, Some(vec![]), true),
+            (&written, 0, Some(vec![]), false),
+            (&written, 0, Some(vec![(0, 1, Some(4))]), true),
+            (&written, 0, Some(vec![(0, 1, None)]), true),
+            (&written, 0, None, true),
+            (&read, 0, None, false),
+        ];
+        // Read for the submission, or by each command itself.
+        for ((view, first, picks_written, there), mode) in cases.iter().flat_map(|case| [On, Off].map(|mode| (case.clone(), mode))) {
+            let world = World::new((mode, true));
+            world.host.take_picked();
+            world.host.register_texture(key, &Rc::new(key));
+            world.record(1, &View::Constant(buffer.as_ptr() as u64, 16));
+            world.record(100, view);
+            world.submit(&[(100, 1, None)]);
+            assert!(world.heap.shows_texture(key));
+            world.host.let_target_go(key, TextureDesc::d2(Format::Rgba8Unorm, 64, 64));
+            world.submit(&[(0, 1, None)]);
+            assert!(world.host.texture_at(key).is_none() && world.shown(100).0.0 == [0; 3], "not named");
+            world.record(101, view); // Made while it is gone.
+            let (picks, any) = (picks_written.as_ref().is_some_and(|w| !w.is_empty()), picks_written.is_none());
+            let mut list = world.list(&[]);
+            let binding = Binding { table_entries: vec![(0, 2)], picks_written, ..Binding::default() };
+            list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
+            list.set_compute_root_table(0, &world.heap, first);
+            list.dispatch(1, 1, 1).unwrap();
+            world.host.execute(&(), &[&list], &[], &[]).unwrap();
+            let shown = [100, 101].map(|slot| world.host.backend.argument_words(&world.heap.heap, slot).unwrap()[1] != 0);
+            assert_eq!((world.heap.shows_texture(key), shown), (there, [there, first == 100]), "in the same submission");
+            assert_eq!(world.host.take_wanted().contains(&key), there, "the title is told");
+            let (keys, unknown) = world.host.take_picked();
+            assert_eq!((keys.contains(&key), unknown), (picks, any));
+            crate::descriptor::forget(key);
         }
     }
 

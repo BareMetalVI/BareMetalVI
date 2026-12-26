@@ -642,6 +642,15 @@ metrics! {
     LoadedEarly => ("loaded_early", Count),
     LoadedJoin => ("loaded_join", Ms),
     ResidentNoRoom => ("resident_no_room", Count),
+    // `BAREMETAL_TARGETS_LET_GO`: idle render targets let go, those of them named and made again, those left alone because
+    // they hold something, the MiB that are gone now, and those that stay because a program may pick them to write; and with
+    // `verify` (lets none go) those written since, unseen (0 if it works).
+    TargetsLetGo => ("targets_let_go", Count),
+    TargetsMadeAgain => ("targets_made_again", Count),
+    TargetsKeptForContents => ("targets_kept_for_contents", Count),
+    TargetsLetGoMb => ("targets_let_go_mb", Count),
+    TargetsPickedMb => ("targets_picked_mb", Count),
+    TargetsLetGoWrong => ("targets_let_go_wrong", Count),
     // `BAREMETAL_MARK_UNREADY`: entries of textures that work under way could read before these were resident, by the
     // reason they were written for (read from memory, made with more levels, made but not read, other), and entries emptied
     // (texture let go, none for the view); those that no colour can stand for, cut-outs perhaps (one part) and others; and
@@ -872,10 +881,16 @@ metrics! {
     // From the title's present call until its picture was drawn on a drawable (`present_interp.rs`).
     PresentLag => ("present_lag", Ms),
     // `BAREMETAL_STREAM_POOL_MB`: MiB taken out of the title's streaming pool, its mapping calls while a request
-    // did not fit in, and pages without memory that got some after all.
+    // did not fit in, pages without memory that got some after all, and steps for a title that starved.
     StreamPoolOut => ("stream_pool_out", Count),
     StreamPoolFull => ("stream_pool_full", Count),
+    // `BAREMETAL_LOST_WRAPS`: entries of emptied slots cleared, which let go of a span buffer; those left as their slot holds a
+    // view that could not be shown; and slots with a span that the title emptied without a table telling.
+    LostWraps => ("lost_wraps", Count),
+    LostWrapsKept => ("lost_wraps_kept", Count),
+    LostWrapsUnseen => ("lost_wraps_unseen", Count),
     StreamPoolUnforeseen => ("stream_pool_unforeseen", Count),
+    StreamPoolStarved => ("stream_pool_starved", Count),
     // `BAREMETAL_POOL_CHUNKS`: pieces of the title's pools made into Metal buffers, and how long that took.
     PieceWrap => ("piece_wrap", Ms),
     PiecesWrapped => ("pieces_wrapped", Count),
@@ -1088,6 +1103,9 @@ impl Metric {
                     | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag
                     | Self::PlanesOver | Self::InterpEdgePx
                     | Self::OverNeedMb | Self::OverMetalMb
+                    | Self::LostWraps | Self::LostWrapsKept | Self::LostWrapsUnseen
+                    | Self::TargetsLetGo | Self::TargetsMadeAgain | Self::TargetsKeptForContents | Self::TargetsLetGoMb | Self::TargetsPickedMb
+                    | Self::TargetsLetGoWrong
                     | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
             )

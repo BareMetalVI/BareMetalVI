@@ -867,6 +867,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) grown: HashSet<usize>,
     #[cfg(target_os = "macos")]
     pub(super) grown_resident: super::textures::resident::Resident,
+    #[cfg(target_os = "macos")]
+    pub(super) let_go: super::textures::let_go::LetGo,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -1061,6 +1063,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             grown: Default::default(),
             #[cfg(target_os = "macos")]
             grown_resident: Default::default(),
+            #[cfg(target_os = "macos")]
+            let_go: Default::default(),
             unseen: Default::default(),
             held_entries: Default::default(),
             empty: Default::default(),
