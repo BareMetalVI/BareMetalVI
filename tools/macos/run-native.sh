@@ -127,6 +127,9 @@ if [[ "$console" == series-x && "${BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1
   fi
 fi
 if (( ram_bytes < 24 * 1073741824 )); then
+  # With STREAM_SQUEEZE_FLOOR_MB, which the option sets below, a lower limit keeps the picture sharp.
+  small_texture_budget=3584
+  [[ -z "$hardware_rays" ]] || small_texture_budget=2400
   settings=(
     # The title's own memory: a smaller streaming pool, and its pools in pieces of 8 MiB, of which only the used ones count.
     # The streaming pool grows by up to 256 MB more by itself when the title gets stuck in it, as in its fade to the map.
@@ -135,8 +138,8 @@ if (( ram_bytes < 24 * 1073741824 )); then
     BAREMETAL_POOL_CHUNKS=3 BAREMETAL_TABLE_PAGES=1 BAREMETAL_OWN_RANGE=1
     # By itself the program names title memory to the GPU as one set only from 48 GB on.
     BAREMETAL_METAL_RESIDENCY_SETS=pool
-    # Textures: only the levels that are shown, under a limit. Below 3,500 MiB it would throw away what is on the screen.
-    BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_UNSEEN_WAITS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=3584
+    # Textures: only the levels that are shown, under a limit. Below 3,500 MiB a plain start would throw away what is on the screen.
+    BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_UNSEEN_WAITS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$small_texture_budget
     # These belong to the levels: a table entry keeps what the GPU still reads through it.
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
     # What nothing uses any more goes back.
@@ -170,12 +173,11 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_UPSCALE_TO_OUTPUT=1
     # Rays. Metal's structures need title memory's residency set too, which is on by itself only from 48 GB.
     BAREMETAL_METAL_RT=1 BAREMETAL_RAY_QUERIES=1 BAREMETAL_METAL_RESIDENCY_SETS=1
-    BAREMETAL_BVH_BUILDER=1 BAREMETAL_BVH_BRANCH=1 BAREMETAL_BVH_SKIP=1 BAREMETAL_HIT_SKIP=1
+    BAREMETAL_BVH_BUILDER=1 BAREMETAL_BVH_BRANCH=1 BAREMETAL_BVH_SKIP=2 BAREMETAL_HIT_SKIP=1
     BAREMETAL_METAL_RT_TOP_REFIT=12
-    # The default, kept here on purpose: updating the objects' structures in place has made the GPU hang
-    # (0.1 to 0.3 s, once a real GPU hang error). Its two causes have their cures here (ONE_ADDRESS and
-    # METAL_RT_ZERO_TINY), but no drive has shown yet that the updates are safe with them.
-    BAREMETAL_METAL_RT_REFIT=0 BAREMETAL_METAL_RT_ZERO_TINY=1
+    # The structures of moving objects are updated in place. That made the GPU hang once; its two causes have their cures
+    # here (ONE_ADDRESS and METAL_RT_ZERO_TINY). REFIT_BUNCH: full builds in every fourth picture only.
+    BAREMETAL_METAL_RT_REFIT=1 BAREMETAL_METAL_RT_REFIT_BUNCH=1 BAREMETAL_METAL_RT_ZERO_TINY=1
     # Old structures go, and are built again when a ray needs them: else they grow until the GPU's memory is full (#1152).
     # The same with views that nothing names any more: without it their table held 511 MiB after 15 minutes.
     BAREMETAL_METAL_RT_LET_GO=1 BAREMETAL_VIEWS_RECLAIM=1
@@ -183,28 +185,39 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_ONE_ADDRESS=1 BAREMETAL_OWN_RANGE=1
     # Textures. The first three belong together: they keep only the levels that are shown, under a limit.
     BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$texture_budget
+    BAREMETAL_UNSEEN_WAITS=1
     BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2
     # A table entry keeps what the GPU still reads through it: else things are black or missing for one picture.
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
     # Thin cables as whole lines: at 720 lines they fall apart into dashes.
     BAREMETAL_WHOLE_WIRES=1
     # Shaders. SHADER_OPT_B needs COMPUTE_BARRIER_AFTER=1.
-    BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_SHADER_OPT=1201669120 BAREMETAL_SHADER_OPT_B=8192
+    BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_SHADER_OPT=1201689600 BAREMETAL_SHADER_OPT_B=729096
     BAREMETAL_GRAPHICS_BUDGET_MS=10 BAREMETAL_COMPUTE_AHEAD=5
     # The GPU's order of work.
     BAREMETAL_COMPUTE_BARRIER_AFTER=1 BAREMETAL_FAST_ORDER=1 BAREMETAL_VALUE_EVENTS=1 BAREMETAL_TITLE_ASYNC=0
     BAREMETAL_LIGHT_LAYERS=1
     # The CPU's work for a frame.
     BAREMETAL_ENCODE_THREAD=1 BAREMETAL_ENCODE_DRAWS=1 BAREMETAL_FRAME_PACE_TARGET=24 BAREMETAL_TITLE_QOS=fixed
-    BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
+    BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_SPAN_INDEX=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
     BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1
     # The screen: a picture waits for the next refresh, so none is torn. The controls answer about 16 ms later.
     BAREMETAL_DISPLAY_SYNC=1
   )
-  # The map's fade over the whole screen, not half. Below 24 GB not yet: no drive had it together with the pools in pieces.
-  (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_VERTEX_STRIDE=1)
-  # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
-  (( ram_bytes >= 24 * 1073741824 )) || settings+=(BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1)
+  if (( ram_bytes >= 24 * 1073741824 )); then
+    # The map's fade over the whole screen, not half; slots stay read over a submission; a clear is done by the pass that
+    # draws next; blank textures share one. Below 24 GB not yet: no drive had them together with the pools in pieces.
+    settings+=(BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_KEEP_COVER=1 BAREMETAL_RENDER_FOLD_CLEARS=1 BAREMETAL_BLANK_SHARE=1)
+  else
+    # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
+    settings+=(BAREMETAL_SLOT_PIECES=1)
+    # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
+    settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256)
+    # More that goes back when nothing uses it, and guest stacks in pages of their own.
+    settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
+    # After a slow picture the updates in place stop for 5 s at first, not for 60.
+    settings+=(BAREMETAL_METAL_RT_REFIT_PAUSE=grow)
+  fi
   # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
   # tester's report. The pools stay whole and full size: a smaller one costs time.
   # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
