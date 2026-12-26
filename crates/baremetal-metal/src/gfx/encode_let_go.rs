@@ -45,7 +45,7 @@ impl Drop for Moved {
 impl Metal {
     /// [`Self::let_go_of_done`], or with the switch on what it would have dropped, for [`hand_over`].
     pub(in crate::gfx) fn done_for_encode_thread(&self) -> Vec<KeptEntry> {
-        if on() || super::encode_passes::PASSES.mode() != super::encode_draws::Mode::Off {
+        if on() || super::encode_passes::mode() != super::encode_draws::Mode::Off {
             return self.take_done();
         }
         self.let_go_of_done();

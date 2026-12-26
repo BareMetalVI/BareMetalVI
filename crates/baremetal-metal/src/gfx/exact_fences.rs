@@ -17,13 +17,20 @@ pub(super) struct Exact {
     ends: RefCell<Vec<Vec<MtlFence>>>,
 }
 
+/// Whether the run was started with the switch.
+pub(super) fn at_launch() -> bool {
+    matches!(
+        baremetal_core::switches::EXACT_FENCES.value().as_str(),
+        "1" | "verify"
+    )
+}
+
 /// Whether Metal is to track the title's memory and the checked records. The host orders all work
 /// on them in a queue that has the pool's residency set. And as that memory is a few buffers, by
 /// Metal's own order each pass that reads any of it would wait for every copy into any of it. So
 /// Metal does not where the run was started with the switch.
 pub(crate) fn tracking(pool_set: bool) -> MTLResourceOptions {
-    let launched = baremetal_core::switches::EXACT_FENCES.value();
-    if pool_set && matches!(launched.as_str(), "1" | "verify") {
+    if pool_set && at_launch() {
         MTLResourceOptions::HazardTrackingModeUntracked
     } else {
         MTLResourceOptions::empty()

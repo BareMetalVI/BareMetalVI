@@ -229,6 +229,14 @@ impl Switch {
         (off == on).then_some(on)
     }
 
+    /// Off in a phase with `BAREMETAL_EXACT_FENCES`, whose fences the encode thread does not know.
+    fn encode_passes(overrides: Overrides) -> Option<bool> {
+        if Self::ExactFences.selected(overrides) == Some(true) {
+            return Some(false);
+        }
+        Self::EncodePasses.selected(overrides)
+    }
+
     fn resolve(overrides: Overrides, switch: Self, launch: bool) -> bool {
         let (word, bit) = switch.place();
         Self::in_word(overrides[word], bit, launch)
@@ -563,7 +571,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
         baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
-        baremetal_metal::gfx::set_encode_passes(Switch::EncodePasses.selected(overrides));
+        baremetal_metal::gfx::set_encode_passes(Switch::encode_passes(overrides));
         baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));
@@ -776,7 +784,6 @@ mod tests {
             "TRAFFIC_DENSITY=1;60s",
             "TITLE_ASYNC=1;60s",
             "PRESENT_INTERPOLATION=1;60s",
-            "FRAME_PACE_TARGET=1;60s",
             "SHADER_OPT=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
@@ -793,6 +800,10 @@ mod tests {
         for (spec, on) in [
             ("FAST_ORDER=0;60s", baremetal_metal::gfx::fast_order_at_launch()),
             ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
+            (
+                "FRAME_PACE_TARGET=1;60s",
+                crate::native::glue::frame_pace_at_launch() != baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS,
+            ),
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
             ("SHADER_OPT_B=1;60s", crate::native::shaders::second_bits() != 0),
@@ -801,6 +812,19 @@ mod tests {
             ("RAY_QUERIES=0;60s", crate::native::shaders::walks_in_turn()),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
+        }
+    }
+
+    #[test]
+    fn exact_fences_keep_the_passes_with_the_submitting_thread() {
+        for (set, passes) in [
+            ("ENCODE_PASSES=1", Some(true)),
+            ("ENCODE_PASSES=1,EXACT_FENCES=0", Some(true)),
+            ("ENCODE_PASSES=1,EXACT_FENCES=1", Some(false)),
+            ("EXACT_FENCES=1", Some(false)),
+            ("EXACT_FENCES=0", None),
+        ] {
+            assert_eq!(Switch::encode_passes(Schedule::parse_set(set).unwrap()), passes, "{set}");
         }
     }
 

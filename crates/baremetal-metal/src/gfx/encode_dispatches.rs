@@ -13,7 +13,7 @@
 use super::super::compute_hazards::PlannedPass;
 use super::super::*;
 use super::encode_draws::{Live, Mode, compare};
-use super::encode_passes::PASSES;
+use super::encode_passes;
 use super::{Buf, CommandBuffer, ComputeEncoder, Encoder, Recorder, noted, recorder_of};
 use crate::encode_parallel::{INLINE_TABLE, encode_gate_core, encode_gates_core};
 use baremetal_core::switches;
@@ -171,7 +171,7 @@ impl Metal {
     /// None: the submitting thread makes the calls, as without the switch.
     fn way<'a>(&self, cb: &'a CommandBuffer, reader: Option<&Arc<()>>) -> Option<Way<'a>> {
         let mode = match DISPATCHES.mode() {
-            Mode::Off => PASSES.mode(),
+            Mode::Off => encode_passes::mode(),
             mode => mode,
         };
         // The traces of failed command buffers and of gates are kept by that thread.

@@ -21,6 +21,15 @@ use std::sync::Arc;
 
 pub(super) static PASSES: Live = Live::of(switches::ENCODE_PASSES);
 
+/// Off in a run with `BAREMETAL_EXACT_FENCES`: the encode thread does not know its fences.
+pub(super) fn mode() -> Mode {
+    static FENCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FENCED.get_or_init(exact_fences::at_launch) {
+        return Mode::Off;
+    }
+    PASSES.mode()
+}
+
 pub fn set_encode_passes(on: Option<bool>) {
     PASSES.set(on);
 }
@@ -182,7 +191,7 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<bool, String> {
-        let mode = PASSES.mode();
+        let mode = mode();
         let (true, Some(reader), Some(recorder)) = (mode != Mode::Off, reader, recorder_of(cb))
         else {
             return Ok(false);
