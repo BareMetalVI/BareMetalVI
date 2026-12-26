@@ -133,6 +133,8 @@ super::switches! {
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
+    STREAM_POOL_GO_ON: Bool = "off", Hle, Experimental, OnlyOne,
+        "A title about to stop itself, as nothing makes room in a full STREAM_POOL_MB pool, waits on and gets more", requires STREAM_POOL_MB;
     STREAM_POOL_STARVED: Bool = "on", Hle, KillSwitch, UnlessZero,
         "A title stuck without a world in a full STREAM_POOL_MB pool gets up to 256 MB beyond its limit; 0: never", requires STREAM_POOL_MB;
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,

@@ -10,7 +10,7 @@
 // crates/winmac-game/src/pager.rs, which name the budgets and the pager's own data.
 
 use crate::resolution::{Patched, Place, matches};
-use baremetal_core::switches::STREAM_POOL_MB;
+use baremetal_core::switches::{STREAM_POOL_GO_ON, STREAM_POOL_MB};
 
 /// The title's functions that name the places in [`Books`].
 const CODE: [Place; 7] = [
@@ -84,6 +84,89 @@ pub struct Books {
     pub unlock: usize,
 }
 
+/// What the title's streaming regulator stops the program by. Once a pass it throws out what matters least, if a request
+/// did not fit. When it has found nothing to throw out for [`Stop::PASSES`] passes, a pass may end in an `int3`: if the
+/// title holds its world until things have come, and those neither get fewer nor load.
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    /// A pointer to the regulator, null while there is none.
+    pub regulator: usize,
+    /// Why the title holds its world (one byte): from 2 on for things that must come first.
+    pub held: usize,
+    /// Not 0 while the title loads and waits for it on the spot (one byte).
+    pub forced: usize,
+}
+
+impl Stop {
+    /// In the regulator, four bytes each: the passes in which it found nothing to throw out, and the things missing at
+    /// the last look.
+    pub const VAIN: usize = 0xdf0;
+    pub const MISSING: usize = 0xdf8;
+    pub const PASSES: u32 = 3;
+}
+
+/// The two functions the title calls by pointer that run a pass of the regulator, as image offsets.
+pub const REGULATOR_PASSES: [u32; 2] = [0xca_3370, 0x110_c740];
+
+/// The functions that name what is in [`Stop`].
+const STOP_CODE: [Place; 5] = [
+    Place {
+        at: 0x227_9a30,
+        what: "the streaming regulator's stop",
+        len: 0x37d,
+        sum: 0x2d4f_42f3_ea5d_0fe9,
+    },
+    Place {
+        at: 0x227_9e50,
+        what: "what the streaming regulator throws out",
+        len: 0x4cf,
+        sum: 0xbd49_8663_0e85_673d,
+    },
+    Place {
+        at: 0x48_ebc0,
+        what: "why the world is held",
+        len: 7,
+        sum: 0x4c2d_7ed6_9bc6_a7f0,
+    },
+    Place {
+        at: REGULATOR_PASSES[0] as usize,
+        what: "a pass of the streaming regulator",
+        len: 0x25,
+        sum: 0x30d8_49a7_9eaf_be7d,
+    },
+    Place {
+        at: REGULATOR_PASSES[1] as usize,
+        what: "a pass of the streaming regulator while the title waits",
+        len: 0x21,
+        sum: 0xb690_7890_ff5b_954a,
+    },
+];
+
+/// [`Stop`] in the title's image of `size` bytes at `base`; `None` with STREAM_POOL_GO_ON or the smaller pool off. Prints
+/// what was refused.
+///
+/// # Safety
+/// The image is mapped.
+pub unsafe fn stop(base: usize, size: usize) -> Option<Stop> {
+    if !STREAM_POOL_GO_ON.on() || STREAM_POOL_MB.var().is_err() {
+        return None;
+    }
+    // SAFETY: the caller's mapped image.
+    unsafe { known(base, size, &STOP_CODE) }
+        .inspect_err(|why| {
+            eprintln!(
+                "baremetal: {}: {why}; the title may stop itself in a full streaming pool",
+                STREAM_POOL_GO_ON.name
+            )
+        })
+        .ok()?;
+    Some(Stop {
+        regulator: base + 0x745_5e68,
+        held: base + 0x744_6278,
+        forced: base + 0xab7_31e0,
+    })
+}
+
 /// The title's categories of streamed things, each with a budget.
 pub const CATEGORIES: usize = 10;
 
@@ -140,12 +223,21 @@ fn megabytes(value: &str) -> Option<[usize; 2]> {
 /// # Safety
 /// The image is mapped.
 unsafe fn find(base: usize, size: usize) -> Result<Books, String> {
+    // SAFETY: the caller's mapped image.
+    unsafe { known(base, size, &CODE) }.map(|()| at(base))
+}
+
+/// Whether the image has all of `code`, or the first place that differs.
+///
+/// # Safety
+/// The image is mapped.
+unsafe fn known(base: usize, size: usize, code: &[Place]) -> Result<(), String> {
     // SAFETY: the caller's mapped image; `matches` checks the bounds.
-    match CODE
+    match code
         .iter()
         .find(|&&place| unsafe { matches(base, size, place) } != Patched::Done)
     {
-        None => Ok(at(base)),
+        None => Ok(()),
         Some(place) => Err(format!(
             "the code for {} at title+{:#x} is not the one expected (another build?)",
             place.what, place.at
@@ -181,6 +273,8 @@ mod tests {
         let image = vec![0u8; CODE[4].at + CODE[4].len];
         // SAFETY: the vector, whole.
         assert!(unsafe { find(image.as_ptr() as usize, image.len()) }.is_err());
+        // SAFETY: as above.
+        assert!(unsafe { known(image.as_ptr() as usize, image.len(), &STOP_CODE) }.is_err());
         // SAFETY: as above.
         assert_eq!(
             unsafe { matches(image.as_ptr() as usize, image.len(), CODE[4]) },

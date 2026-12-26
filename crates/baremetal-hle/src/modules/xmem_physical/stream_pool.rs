@@ -16,11 +16,15 @@
 //! A title that waits for something too large does not load in circles, it stands still: the map never came up in a
 //! full pool, as nothing makes room while the world is not drawn. A thread of ours looks for that ([`Watch`]) and
 //! hands out more, a little beyond the larger size too (`BAREMETAL_STREAM_POOL_STARVED`).
+//!
+//! And a title that stands still until things have come, in a full pool with nothing left to throw out, gives up: it
+//! ends the program by an `int3`. Just before, it gets a step of the same reserve and waits on ([`go_on`],
+//! `BAREMETAL_STREAM_POOL_GO_ON`).
 
 use super::{FRAMES, PAGE, Physical, Pool, Slice, map, physical};
 use baremetal_core::switches::STREAM_POOL_STARVED;
 use baremetal_gpu::frame_time::{Metric, count, maximum};
-use baremetal_loader::stream_pool::{Books, CATEGORIES};
+use baremetal_loader::stream_pool::{Books, CATEGORIES, Stop};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -228,6 +232,7 @@ pub(super) fn lower() {
                         pages: *first,
                         most: *most,
                         limit: all.min(*most + Growth::EXTRA * Growth::STEP),
+                        fed: None,
                         since: Instant::now(),
                         vain: 0,
                     });
@@ -340,6 +345,75 @@ fn watch() {
     }
 }
 
+/// The regulator whose next pass may end the program, which the calling thread is about to run. The two last conditions
+/// of the title are not looked at: that the things missing have not become fewer, and that none of them loads.
+///
+/// # Safety
+/// `hold`'s promise, for `stop` too.
+unsafe fn stopping(books: &Books, stop: &Stop) -> Option<usize> {
+    // SAFETY: the caller's promise; the title makes the regulator before it sets the pointer.
+    unsafe {
+        let waits = read::<u8>(stop.held) >= 2 || read::<u8>(stop.forced) != 0;
+        let regulator = read::<usize>(stop.regulator);
+        (waits
+            && read::<u8>(books.refused) != 0
+            && regulator != 0
+            && read::<u32>(regulator + Stop::VAIN) >= Stop::PASSES)
+            .then_some(regulator)
+    }
+}
+
+/// Whether the title may stop itself in the pass of its regulator that the calling thread is about to run.
+pub fn about_to_stop(stop: &Stop) -> bool {
+    // SAFETY: `hold`'s promise.
+    ASKED
+        .get()
+        .is_some_and(|(_, books)| unsafe { stopping(books, stop) }.is_some())
+}
+
+/// Lets the title wait on instead, for as long as it takes, and gives it more pages while there are some to give. Before
+/// the pass, on the thread that runs it, with no lock of ours held.
+pub fn go_on(stop: &Stop) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let Some((_, books)) = ASKED.get() else {
+        return;
+    };
+    // SAFETY: `hold`'s promise.
+    let Some(regulator) = (unsafe { stopping(books, stop) }) else {
+        return;
+    };
+    count(Metric::StreamPoolStops, 1);
+    // Not waited for, as in `lower`. What a step let in needs time to load before the next one.
+    let more = GROWTH.try_lock().ok().and_then(|mut growth| {
+        let growth = growth.as_mut()?;
+        if growth.fed.is_some_and(|at| at.elapsed() < Watch::LOOK) {
+            return None;
+        }
+        growth.fed = Some(Instant::now());
+        // SAFETY: as above. The title's lock counts how often a thread takes it.
+        unsafe { growth.feed(books) }
+    });
+    // SAFETY: as above.
+    let [budget, used, missing, held] = unsafe {
+        [
+            read::<u64>(books.budget) >> 20,
+            read::<u64>(books.used) >> 20,
+            read::<u32>(regulator + Stop::MISSING).into(),
+            read::<u8>(stop.held).into(),
+        ]
+    };
+    if more.is_some() || !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            "stream pool: the title was about to stop itself: it stands still ({held}) until things have come that do not fit, \
+             {missing} missing at its last look, and nothing is left to throw out of {used} MiB in use. It waits on, with \
+             {budget} MiB now: the picture stands until they are there"
+        );
+    }
+    // The passes in vain count from the start again.
+    // SAFETY: as above; only the regulator's passes use this, on this thread.
+    unsafe { ((regulator + Stop::VAIN) as *mut u32).write_volatile(0) };
+}
+
 /// What the pool hands out while the title needs more than that.
 struct Growth {
     /// The title's own budgets, for `all` pages.
@@ -350,6 +424,8 @@ struct Growth {
     most: usize,
     /// The same for a title that starves.
     limit: usize,
+    /// When it was last fed as it was about to stop itself.
+    fed: Option<Instant>,
     /// The mapping calls while a request was refused, since then.
     since: Instant,
     vain: u32,
@@ -623,6 +699,7 @@ mod tests {
             pages: 5000,
             most: 6500,
             limit: 9000,
+            fed: None,
             since: start,
             vain: 0,
         };
@@ -742,6 +819,30 @@ mod tests {
         assert_eq!(locked.fetch_add(1, AcqRel) % 2, 1);
     }
 
+    /// The part of the title's regulator that counts and stops, as far as [`Stop`] names it.
+    #[repr(C)]
+    struct Regulator {
+        before: [u8; Stop::VAIN],
+        vain: u32,
+        other: u32,
+        missing: u32,
+    }
+
+    impl Regulator {
+        /// A pass in which a request did not fit, nothing can be thrown out and `missing` things neither come nor load:
+        /// whether the title stops itself, as its code does it.
+        fn pass(&mut self, missing: u32, held: u8) -> bool {
+            if self.vain >= Stop::PASSES {
+                let before = std::mem::replace(&mut self.missing, missing);
+                if before != 0 && missing >= before && held >= 2 {
+                    return true;
+                }
+            }
+            self.vain += 1;
+            false
+        }
+    }
+
     /// The title's start: `ALL` pages, shown to itself, all free but those in `used`.
     fn start(title: *mut Title, used: u32) -> (Vec<usize>, *mut c_void) {
         let free: Vec<u32> = (used..ALL as u32).collect();
@@ -769,6 +870,8 @@ mod tests {
     const KEPT: usize = 16;
     const MOST: usize = 32;
     const LIMIT: usize = 40;
+    /// One step before it.
+    const FED: usize = 36;
 
     #[test]
     fn the_title_gets_every_number_and_lives_with_fewer_pages() {
@@ -853,16 +956,66 @@ mod tests {
             let mut growth = GROWTH.lock().unwrap();
             let growth = growth.as_mut().unwrap();
             assert_eq!(growth.limit, ALL);
-            growth.limit = LIMIT;
+            growth.limit = FED;
             // SAFETY: as above.
             unsafe {
-                assert_eq!(growth.feed(&books), Some(LIMIT));
-                assert_eq!((*title).budgets[0], (LIMIT * PAGE) as u64);
-                assert_eq!((*title).free, [2, 39, 38]);
+                assert_eq!(growth.feed(&books), Some(FED));
+                assert_eq!((*title).budgets[0], (FED * PAGE) as u64);
+                assert_eq!((*title).free, [2, 35, 34]);
                 assert_eq!((*title).locked.load(Acquire), 6);
                 assert_eq!(growth.feed(&books), None);
                 assert_eq!((*title).locked.load(Acquire), 6);
             }
+            growth.limit = LIMIT;
+        }
+
+        // It holds its world for 7 things that do not fit: by itself it stops in the fifth pass.
+        let regulator = Box::leak(Box::new(Regulator {
+            before: [0; Stop::VAIN],
+            vain: 0,
+            other: 0,
+            missing: 0,
+        })) as *mut Regulator;
+        let [pointer, held] = [regulator as usize, 2].map(|value| Box::leak(Box::new(value)) as *mut usize);
+        let stop = Stop {
+            regulator: pointer as usize,
+            held: held as usize,
+            forced: held as usize + 1,
+        };
+        // SAFETY: the test's own, for good.
+        unsafe {
+            (*title).refused = 1;
+            assert_eq!((1..=9).find(|_| (*regulator).pass(7, 2)), Some(5));
+            ((*regulator).vain, (*regulator).missing) = (0, 0);
+            // With us it waits for ever, gets the last step at once, and nothing beyond the limit.
+            let mut stops = 0;
+            for _ in 0..1000 {
+                if about_to_stop(&stop) {
+                    go_on(&stop);
+                    stops += 1;
+                    assert_eq!((*title).budgets[0], (LIMIT * PAGE) as u64);
+                }
+                assert!(!(*regulator).pass(7, 2));
+            }
+            assert_eq!(stops, 333);
+            assert_eq!((*title).free, [2, 39, 38]);
+            assert_eq!((*title).locked.load(Acquire), 8);
+            // Left alone: a world that is not held, no request that did not fit, no regulator, and fewer passes in vain.
+            (*regulator).vain = Stop::PASSES;
+            assert!(about_to_stop(&stop));
+            held.write(1);
+            assert!(!about_to_stop(&stop));
+            held.write(1 << 8);
+            assert!(about_to_stop(&stop), "it waits on the spot");
+            pointer.write(0);
+            assert!(!about_to_stop(&stop));
+            pointer.write(regulator as usize);
+            (*title).refused = 0;
+            assert!(!about_to_stop(&stop));
+            (*title).refused = 1;
+            (*regulator).vain = Stop::PASSES - 1;
+            assert!(!about_to_stop(&stop));
+            (*title).refused = 0;
         }
         assert!(mapped(at(view, LIMIT - 1)) && !mapped(at(view, LIMIT)));
         assert_eq!(scatter(at(own, 3), pages[LIMIT - 1]), 1);

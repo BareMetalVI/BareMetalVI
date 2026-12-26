@@ -99,10 +99,14 @@ mod imp {
     pub fn attach(file: &str, image: &NativeImage) -> Result<()> {
         let unit = unit_of(file)
             .with_context(|| format!("no recompiled unit for {file} in BAREMETAL_LIFT_DIR"))?;
+        let main = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if main {
+            crate::stream_stop::install(&unit, image)?;
+        }
         // SAFETY: the image is mapped (headers at its base) and stays mapped for the life of the process;
         // `attach_unit` checks that the unit was lifted from it.
         unsafe { baremetal_rt::attach_unit(&unit, image.base() as *mut u8, image.len())? };
-        if IMAGES.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if main {
             // SAFETY: the main image's own cells; its unit is never unloaded.
             unsafe { baremetal_gpu::native::told_slots::install(baremetal_rt::told_cells(&unit)) };
         }

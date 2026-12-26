@@ -129,7 +129,9 @@ if (( ram_bytes < 24 * 1073741824 )); then
   settings=(
     # The title's own memory: a smaller streaming pool, and its pools in pieces of 8 MiB, of which only the used ones count.
     # The streaming pool grows by up to 256 MB more by itself when the title gets stuck in it, as in its fade to the map.
-    BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_TABLE_PAGES=1 BAREMETAL_OWN_RANGE=1
+    # GO_ON: after a jump the title would end itself when nothing in the pool can make room; it waits instead.
+    BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_STREAM_POOL_GO_ON=1
+    BAREMETAL_POOL_CHUNKS=3 BAREMETAL_TABLE_PAGES=1 BAREMETAL_OWN_RANGE=1
     # By itself the program names title memory to the GPU as one set only from 48 GB on.
     BAREMETAL_METAL_RESIDENCY_SETS=pool
     # Textures: only the levels that are shown, under a limit. Below 3,500 MiB it would throw away what is on the screen.

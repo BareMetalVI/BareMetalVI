@@ -20,6 +20,8 @@ mod run;
 mod shader;
 #[cfg(target_os = "macos")]
 mod start_pool;
+#[cfg(target_os = "macos")]
+mod stream_stop;
 mod translate_native;
 #[cfg(target_os = "macos")]
 mod warm;
