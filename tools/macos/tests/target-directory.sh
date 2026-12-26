@@ -799,14 +799,14 @@ test_hardware_rays() {
     for setting in $small BAREMETAL_SLOT_RUNS=1; do
       grep -Fxq -- "$setting" "$RECORD" || fail "$bytes bytes did not get $setting"
     done
-    ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS)=' "$RECORD" || fail "$bytes bytes got the small pools"
+    ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|SLOT_PIECES|SLOT_COPIES)=' "$RECORD" || fail "$bytes bytes got the small pools"
   done
   LAUNCH_TEST_RAM_BYTES=25769803776 BAREMETAL_TARGETS_LET_GO=0 run_script run-native.sh --hardware-rays "$input"
   grep -Fxq BAREMETAL_TARGETS_LET_GO=0 "$RECORD" || fail "a value set by hand was lost with 24 GB"
   for bytes in 34359738368 51539607552; do
     LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
     [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
-    for setting in $small; do
+    for setting in $small BAREMETAL_SLOT_PIECES BAREMETAL_SLOT_COPIES; do
       ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}"
     done
   done
@@ -839,10 +839,14 @@ test_low_memory_settings() {
     for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
       grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting: $arguments"
     done
-    [[ $(grep -c '^BAREMETAL_METAL_RT=1$' "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong rays: $arguments"
+    for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1; do
+      [[ $(grep -c "^$setting\$" "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong $setting: $arguments"
+    done
     # The interface's plane reaches the title only: a lift made for it would be a second one.
     ! grep -q INTERFACE_PLANE "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" || fail "the plane asked for a lift of its own"
   done
+  LAUNCH_TEST_CHIP='Apple M3' LAUNCH_TEST_RAM_BYTES=17179869184 BAREMETAL_SLOT_PIECES=0 run_script run-native.sh --hardware-rays "$input"
+  grep -Fxq BAREMETAL_SLOT_PIECES=0 "$RECORD" || fail "SLOT_PIECES set by hand was lost"
   LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
   [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
   ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
