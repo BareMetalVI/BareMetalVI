@@ -104,13 +104,30 @@ struct Allocation<R> {
     /// Already queued in `Dense::dirty_ids` for the next reconciliation.
     dirty: bool,
     /// Already queued in `Dense::sticky_ids` (was `committed && count == 0`).
-    sticky: bool,
+    sticky: Option<std::num::NonZeroU32>, // one-based position for O(1) removal
+}
+
+pub(crate) type Deaths = std::rc::Rc<std::cell::RefCell<Vec<u32>>>;
+
+#[derive(Default)]
+struct DeadList {
+    queue: Deaths,
+    verify: bool,
+}
+
+impl DeadList {
+    fn fast(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::metal::residency_walk() { return false; }
+        !self.verify
+    }
 }
 
 /// Whether a resource held by [`Dense`] is still live outside the heap (for sticky residency).
 /// Resources that have already been destroyed/evicted outside the heap return `false` so
 /// retiring their last descriptor slot marks the heap dirty immediately.
 pub(crate) trait StickyAlive {
+    fn watch(&self, _queue: &Deaths, _id: u32) {}
     #[inline]
     fn is_alive(&self) -> bool {
         true
@@ -162,6 +179,7 @@ pub(crate) struct Dense<R, V> {
     dirty_ids: Vec<u32>,
     /// Committed allocation ids that dropped to `count == 0` (candidates for lazy/sticky removal).
     sticky_ids: Vec<u32>,
+    deaths: Option<DeadList>,
     /// Allocation ids confirmed non-resident by reconciliation, waiting for [`Self::finish_commit`].
     retired_ids: Vec<u32>,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
@@ -199,6 +217,7 @@ impl<R, V> Dense<R, V> {
             sticky_count: 0,
             dirty_ids: Vec::new(),
             sticky_ids: Vec::new(),
+            deaths: None,
             retired_ids: Vec::new(),
             keep_retired,
         }
@@ -275,8 +294,17 @@ impl<R, V> Dense<R, V> {
     pub fn uncommitted_retired(&self) -> usize { self.retired.saturating_sub(self.sticky_count) }
     pub fn retired_views(&self) -> usize { self.retired_views_count }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn track_deaths(&mut self, verify: bool) {
+        self.deaths = Some(DeadList { verify, ..Default::default() });
+    }
+
     /// Whether any sticky-retired allocation (`committed && count == 0`) satisfies `pred`.
     pub fn has_sticky_matching(&self, mut pred: impl FnMut(usize, &R) -> bool) -> bool {
+        // A stale notification can only request an extra reconciliation.
+        if let Some(list) = &self.deaths && list.fast() {
+            return !list.queue.borrow().is_empty();
+        }
         self.sticky_ids.iter().any(|&id| {
             self.allocations[id as usize]
                 .as_ref()
@@ -313,7 +341,7 @@ impl<R, V> Dense<R, V> {
                     count: 0,
                     committed: false,
                     dirty: false,
-                    sticky: false,
+                    sticky: None,
                 });
                 let id = match self.free.pop() {
                     Some(id) => {
@@ -494,9 +522,13 @@ impl<R, V> Dense<R, V> {
                     change.was_committed = true;
                     change.retired_dead = !a.resource.is_alive();
                     self.sticky_count += 1;
-                    if self.keep_retired && !a.sticky {
-                        a.sticky = true;
+                    if self.keep_retired && a.sticky.is_none() {
                         self.sticky_ids.push(old_id);
+                        a.sticky = std::num::NonZeroU32::new(self.sticky_ids.len() as u32);
+                        if let Some(list) = &self.deaths { a.resource.watch(&list.queue, old_id); }
+                    } else if change.retired_dead && let Some(list) = &self.deaths {
+                        // Death while rebound may already have been consumed.
+                        list.queue.borrow_mut().push(old_id);
                     }
                 } else if self.keep_retired && !a.dirty {
                     a.dirty = true;
@@ -675,7 +707,7 @@ impl<R, V> Dense<R, V> {
     /// allocation with entries the set does not hold, one `remove` for each it holds that has none.
     /// The caller publishes the set (if either count is not 0) and only then calls [`Self::finish_commit`].
     pub fn reconcile(&mut self, add: impl FnMut(&R), remove: impl FnMut(&R)) -> (u64, u64) {
-        self.reconcile_sticky(add, remove, |_, _| true)
+        self.reconcile_mode(add, remove, |_, _| true, true)
     }
 
     /// Brings Metal's membership up to date in O(changed + sticky) time, removing a committed
@@ -684,9 +716,19 @@ impl<R, V> Dense<R, V> {
     /// ring-heap `1 -> 0 -> 1` overwrites trigger zero residency-set commits.
     pub fn reconcile_sticky(
         &mut self,
+        add: impl FnMut(&R),
+        remove: impl FnMut(&R),
+        should_remove: impl FnMut(usize, &R) -> bool,
+    ) -> (u64, u64) {
+        self.reconcile_mode(add, remove, should_remove, false)
+    }
+
+    fn reconcile_mode(
+        &mut self,
         mut add: impl FnMut(&R),
         mut remove: impl FnMut(&R),
         mut should_remove: impl FnMut(usize, &R) -> bool,
+        eager: bool,
     ) -> (u64, u64) {
         let (mut adds, mut removes) = (0, 0);
         for id in self.dirty_ids.drain(..) {
@@ -708,39 +750,74 @@ impl<R, V> Dense<R, V> {
                         a.committed = false;
                         self.sticky_count -= 1;
                         self.retired_ids.push(id);
-                    } else if !a.sticky {
-                        a.sticky = true;
+                    } else if a.sticky.is_none() {
                         self.sticky_ids.push(id);
+                        a.sticky = std::num::NonZeroU32::new(self.sticky_ids.len() as u32);
                     }
                 }
                 (true, true) => {}
             }
         }
+        let mut queue = self.deaths.as_ref().map(|list| list.queue.borrow_mut());
+        let fast = !eager && self.deaths.as_ref().is_some_and(DeadList::fast);
+        if let Some(ids) = &mut queue {
+            #[cfg(target_os = "macos")]
+            {
+                use crate::frame_time::{Metric, count};
+                count(Metric::ResidencyDeadListed, ids.len() as u64);
+                if fast { count(Metric::ResidencyWalkSkipped, 1); }
+            }
+            if !fast {
+                if !eager && self.deaths.as_ref().is_some_and(|list| list.verify) {
+                    let mut dead = |&id: &u32| self.allocations[id as usize].as_ref()
+                        .is_some_and(|a| a.committed && a.count == 0 && should_remove(a.key, &a.resource));
+                    let listed: std::collections::HashSet<_> = ids.iter().copied().filter(&mut dead).collect();
+                    let walked = self.sticky_ids.iter().copied().filter(dead).collect();
+                    let differences = listed.symmetric_difference(&walked).count();
+                    #[cfg(target_os = "macos")]
+                    crate::frame_time::count(crate::frame_time::Metric::ResidencyDeadMismatch, differences as u64);
+                    #[cfg(not(target_os = "macos"))]
+                    assert_eq!(differences, 0);
+                }
+                ids.clear();
+            }
+        }
         let mut i = 0;
-        while i < self.sticky_ids.len() {
-            let id = self.sticky_ids[i];
+        loop {
+            let id = if fast {
+                let Some(id) = queue.as_mut().and_then(|ids| ids.pop()) else { break };
+                id
+            } else {
+                let Some(&id) = self.sticky_ids.get(i) else { break };
+                id
+            };
+            // A sweep can free and recycle a watched id. Always recheck the current occupant.
             let Some(a) = self.allocations[id as usize].as_mut() else {
-                self.sticky_ids.swap_remove(i);
+                assert!(fast, "sticky allocation already released");
                 continue;
             };
-            if a.count != 0 {
-                // Re-used while still resident: leave committed, drop from sticky list.
-                a.sticky = false;
-                self.sticky_ids.swap_remove(i);
-            } else if !a.committed {
-                a.sticky = false;
+            let Some(position) = a.sticky else {
+                assert!(fast, "missing sticky position");
+                continue;
+            };
+            if a.count == 0 {
+                if a.committed {
+                    if !should_remove(a.key, &a.resource) {
+                        if !fast { i += 1; }
+                        continue;
+                    }
+                    remove(&a.resource);
+                    removes += 1;
+                    a.committed = false;
+                    self.sticky_count -= 1;
+                }
                 self.retired_ids.push(id);
-                self.sticky_ids.swap_remove(i);
-            } else if should_remove(a.key, &a.resource) {
-                remove(&a.resource);
-                removes += 1;
-                a.committed = false;
-                a.sticky = false;
-                self.sticky_count -= 1;
-                self.retired_ids.push(id);
-                self.sticky_ids.swap_remove(i);
-            } else {
-                i += 1;
+            }
+            a.sticky = None;
+            let at = position.get() as usize - 1;
+            self.sticky_ids.swap_remove(at);
+            if let Some(&moved) = self.sticky_ids.get(at) {
+                self.allocations[moved as usize].as_mut().expect("sticky allocation").sticky = Some(position);
             }
         }
         (adds, removes)
@@ -785,6 +862,48 @@ mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
     use std::{collections::HashSet, rc::Rc};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deaths_survive_rebinding_and_ignore_recycled_ids() {
+        use crate::metal::Alive;
+        struct Root(Alive);
+        impl StickyAlive for Root {
+            fn is_alive(&self) -> bool { self.0.is_alive() }
+            fn watch(&self, queue: &Deaths, id: u32) { self.0.watch(queue, id); }
+        }
+        for verify in [false, true] {
+            let mut heap = Dense::<Root, Rc<usize>>::new(3, true);
+            heap.track_deaths(verify);
+            let commit = |heap: &mut Dense<Root, Rc<usize>>| {
+                let counts = heap.reconcile_sticky(|_| {}, |r| assert!(!r.is_alive()), |_, r| !r.is_alive());
+                assert_eq!(heap.finish_commit().0.len(), counts.1 as usize);
+                counts
+            };
+            let (a, b, c) = (Alive::new(), Alive::new(), Alive::new());
+            heap.set(0, Some(1), || Root(a.clone()), None);
+            heap.set(1, Some(2), || Root(b.clone()), None);
+            assert_eq!(commit(&mut heap), (2, 0));
+            heap.set(0, None, || unreachable!(), None);
+            heap.set(1, None, || unreachable!(), None);
+            heap.set(2, Some(1), || unreachable!(), None);
+            a.mark_dead();
+            a.mark_dead();
+            assert_eq!(commit(&mut heap), (0, 0));
+            assert!(heap.set(2, None, || unreachable!(), None).retired_dead);
+            assert_eq!(commit(&mut heap), (0, 1));
+            assert_eq!(heap.reconcile(|_| unreachable!(), |_| {}), (0, 1));
+            heap.finish_commit();
+            heap.set(0, Some(3), || Root(c.clone()), None);
+            assert_eq!(commit(&mut heap), (1, 0));
+            heap.set(0, None, || unreachable!(), None);
+            b.mark_dead();
+            assert_eq!(commit(&mut heap), (0, 0));
+            c.mark_dead();
+            assert!(heap.has_sticky_matching(|_, r| !r.is_alive()));
+            assert_eq!(commit(&mut heap), (0, 1));
+        }
+    }
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.

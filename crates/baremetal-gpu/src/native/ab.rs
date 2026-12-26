@@ -96,11 +96,12 @@ pub(super) enum Switch {
     TextureSplit,
     RoadEdge,
     PlacedIndex,
+    ResidencyDeadList,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 82] = [
+    const ALL: [(Self, switches::Switch); 83] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -183,6 +184,7 @@ impl Switch {
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
         (Self::PlacedIndex, switches::PLACED_INDEX),
+        (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
     ];
 
     /// The switch whose full name is `name`.
@@ -364,6 +366,7 @@ impl Schedule {
                 Switch::TitleQos => TitleQos::configured() == TitleQos::Fixed,
                 // A plain event is made with the shared event it stands in for.
                 Switch::FastOrder => baremetal_metal::gfx::fast_order_at_launch(),
+                Switch::ResidencyDeadList => registered.value() == "1",
                 // 1 is the scale of the launch, 0 the title's own.
                 Switch::DrawDistance | Switch::CrowdDensity | Switch::TrafficDensity => {
                     super::title_scales::holds_for(registered.name)
@@ -555,6 +558,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
+        baremetal_metal::metal::set_residency_walk(Switch::ResidencyDeadList.selected(overrides) == Some(false));
         baremetal_metal::gfx::set_queue_fence(Switch::QueueFence.selected(overrides));
         baremetal_metal::present::set_interpolation(Switch::PresentInterpolation.selected(overrides));
         baremetal_metal::present::set_display_sync(Switch::DisplaySync.selected(overrides));

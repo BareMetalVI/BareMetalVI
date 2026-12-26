@@ -98,6 +98,7 @@ pub(super) struct SlotRuns<F> {
     declared: RefCell<Vec<(*const (), Range<usize>)>>,
     early: RefCell<early_reuse::Early<F>>,
     traced: RefCell<draw_tables::Traced>,
+    trace_word: Cell<usize>,
 }
 
 type SlotBytes = Vec<(usize, Option<GuestSlot>)>;
@@ -130,6 +131,7 @@ impl<F> SlotRuns<F> {
             kept: RefCell::default(), declared: RefCell::default(),
             early: RefCell::new(early_reuse::Early::new(baremetal_core::switches::TRACE_EARLY_REUSE.on())),
             traced: RefCell::new(draw_tables::Traced::from_switch()),
+            trace_word: Cell::new(0),
         }
     }
 
@@ -357,6 +359,55 @@ impl<B: DescriptorBackend> Gathered<B> {
     }
 }
 
+// Sample whole words, advancing across submissions even for heaps of just one word.
+// At four boundaries per slot, 100,000 slots cost about 1,600 clock reads at this rate.
+const EVERY: usize = 256;
+
+fn sample_word(n: usize, bits: u64, helpers: bool) -> bool {
+    // Stamp check, cache miss, named fallback, write. Helpers can do three more
+    // reads per slot in verify. The fixed part covers raw reads and bookkeeping.
+    let slots = u64::from(bits.count_ones());
+    n.is_multiple_of(EVERY) && frame_time::slot_budget(if helpers { 10 + 11 * slots } else { 4 + 8 * slots })
+}
+
+#[derive(Default)]
+struct SlotClock {
+    since: Option<Instant>,
+    ns: [u64; 5],
+}
+
+impl SlotClock {
+    fn start(&mut self, sample: bool) {
+        self.since = sample.then(Instant::now);
+    }
+
+    fn resume(&mut self) {
+        if self.since.is_some() { self.start(true); }
+    }
+
+    #[inline]
+    fn end(&mut self, part: usize) {
+        if let Some(start) = self.since {
+            let now = Instant::now();
+            self.ns[part] += (now - start).as_nanos() as u64;
+            self.since = Some(now);
+        }
+    }
+
+    fn report(&self) {
+        let parts = [Metric::SlotRaw, Metric::SlotLookup, Metric::SlotMake, Metric::SlotWrite, Metric::SlotBooks];
+        for (metric, ns) in parts.into_iter().zip(self.ns) {
+            if ns != 0 { frame_time::count(metric, ns * EVERY as u64); }
+        }
+    }
+}
+
+const RAW: usize = 0;
+const LOOKUP: usize = 1;
+const MAKE: usize = 2;
+const WRITE: usize = 3;
+const BOOKS: usize = 4;
+
 /// What a scan leaves to do once the heap's state is no longer borrowed, and its counts.
 #[derive(Default)]
 struct Found {
@@ -378,10 +429,23 @@ struct Found {
     light: u64,
     named: u64,
     let_go: u64,
+    empty_before: u64,
+    unchanged: u64,
+    changed: u64,
+    /// Tagged slots needing the full mirror path without a matching stamp. Overlaps the prior-state counts.
+    need_view: u64,
     behind: u64,
     overtaken: u64,
     /// Entries of something else that still counted as showing an image.
     old_images: u64,
+}
+
+impl Found {
+    fn kinds(&mut self, wanted: u64, old: u64, same: u64) {
+        self.empty_before += u64::from((wanted & !old).count_ones());
+        self.unchanged += u64::from((old & same).count_ones());
+        self.changed += u64::from((old & !same).count_ones());
+    }
 }
 
 /// Whether an entry is a texel buffer, as far as it shows that of the view `tail`. The GPU sees a pool at a multiple of its
@@ -412,12 +476,14 @@ struct Look {
     emptied: u64,
     /// For them: the entries that something is kept of besides, and the title ranges.
     held: u64,
+    same_pure: u64,
+    sample: bool,
     titles: Option<super::super::list::LentTitles>,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Self { heads: [[0; 16]; 64], tails: [[0; 16]; 64], tagged: 0, checked: 0, valid: 0, written: 0, emptied: 0, held: 0, titles: None }
+        Self { heads: [[0; 16]; 64], tails: [[0; 16]; 64], tagged: 0, checked: 0, valid: 0, written: 0, emptied: 0, held: 0, same_pure: 0, sample: false, titles: None }
     }
 }
 
@@ -473,6 +539,22 @@ impl<B: DescriptorBackend> Rows<'_, B> {
         if let Some(pages) = self.strides { NativeHost::<B>::write_stride_words(pages, index, stride, image); }
     }
 
+    // Compare before a helper overwrites a pure buffer. A missing address row gives no evidence of equality.
+    fn same_buffers(&self, word: usize, pure: u64, look: &Look) -> u64 {
+        let Some(pages) = self.addresses else { return 0 };
+        let mut bits = pure & look.valid;
+        let mut same = 0;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            // SAFETY: as in write, in the thread that owns this word.
+            let old = unsafe { pages.ptr().cast::<[u32; 8]>().add(word * 64 + i).read_volatile() };
+            let v = words(&look.tails[i]);
+            if old[..4] == (if v == NULL_VSHARP { [0; 4] } else { v }) { same |= 1 << i; }
+        }
+        same
+    }
+
     /// Writes entry `index` for the buffer view `v`.
     #[inline]
     fn write_buffer(&self, index: usize, v: [u32; 4], entry: [u64; 3], stride: u32) {
@@ -519,6 +601,8 @@ struct Scan<'a, B: DescriptorBackend> {
     windows: Option<RefMut<'a, typed_once::Windows<B::Descriptor>>>,
     deps: table_clean::Dependencies,
     found: Found,
+    trace: bool,
+    clock: SlotClock,
 }
 
 impl<B: DescriptorBackend> Scan<'_, B> {
@@ -539,7 +623,27 @@ impl<B: DescriptorBackend> Scan<'_, B> {
         pure = pure & !look.emptied | look.written;
         self.found.ranges += u64::from(look.written.count_ones());
         self.found.empty += u64::from(look.emptied.count_ones());
-        self.found.let_go += u64::from((look.emptied & !held).count_ones());
+        if self.trace {
+            let old = wanted & (held | self.pure[word]);
+            let mut same = look.same_pure & old;
+            let mut check = old & (lit | stamps | guest) & look.tagged;
+            while check != 0 {
+                let i = check.trailing_zeros() as usize;
+                check &= check - 1;
+                let (index, bit, head) = (first + i, 1u64 << i, look.heads[i]);
+                let matches = if guest & bit != 0 && look.valid & bit != 0 {
+                    self.guest.holds(index, &std::array::from_fn(|j| if j < 16 { head[j] } else { look.tails[i][j - 16] }))
+                } else {
+                    self.views.shows_record(index, &head[..12])
+                        || self.stamps.get(&index).is_some_and(|s| s.record == head[..12])
+                };
+                if matches { same |= bit; }
+            }
+            self.found.kinds(wanted, old, same);
+            self.clock.resume();
+        } else {
+            self.found.let_go += u64::from((look.emptied & !held).count_ones());
+        }
         while bits != 0 {
             let i = bits.trailing_zeros() as usize;
             bits &= bits - 1;
@@ -554,12 +658,15 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 if !view && self.light {
                     if held || notes & bit != 0 {
                         pure &= !bit;
-                        self.empty(index);
+                        self.empty(index, (stamps | notes | guest | lit) & bit != 0);
                     }
                 } else if held || !(record == [0; 12] || is_freelist_slot(&record, self.heap.count)) {
                     self.found.overtaken += u64::from(view && self.handed.unfinished(index));
                     // One that is stamped for the same view stays so: a shader may take it by its index each time.
+                    if stamps & bit != 0 { self.clock.end(BOOKS); }
                     let stamp = if stamps & bit != 0 { self.stamps.get(&index).filter(|s| s.record == record) } else { None };
+                    if stamps & bit != 0 { self.clock.end(LOOKUP); }
+                    let needs_view = view && stamp.is_none();
                     if let Some(stamp) = stamp {
                         self.found.same += 1;
                         // Today's scan of it changes nothing either.
@@ -579,6 +686,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                             Err(why) => self.found.long[why as usize] += 1,
                         }
                     }
+                    if self.trace && needs_view { self.found.need_view += 1; }
                     self.found.left.push(index);
                 }
                 continue;
@@ -587,6 +695,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 // The writer of a direct record is not done.
                 if guest_descriptors::direct_record(&record) { continue; }
                 if self.guest.deactivate(index) { self.host.backend.clear_guest_active(&self.heap.heap, index); }
+                if self.trace { self.found.need_view += 1; }
                 self.found.left.push(index);
                 continue;
             }
@@ -620,6 +729,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
                 GuestClaim::TypedPromoted => {}
                 // The GPU refused these bytes before.
                 _ => {
+                    if self.trace { self.found.need_view += 1; }
                     self.found.left.push(index);
                     continue;
                 }
@@ -636,6 +746,7 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// [`Self::plain`] with the entry that `made` gives for the plain one's words and the stride, if it does.
     #[inline]
     fn buffer(&mut self, index: usize, tail: &[u8; 16], made: impl FnOnce(&mut Self, [u64; 3], u32) -> Option<[u64; 3]>) -> bool {
+        self.clock.end(BOOKS);
         let v = words(tail);
         let (entry, stride) = if v == NULL_VSHARP {
             self.title.remove(&index);
@@ -649,7 +760,9 @@ impl<B: DescriptorBackend> Scan<'_, B> {
             self.found.ranges += 1;
             (entry, stride)
         };
+        self.clock.end(MAKE);
         self.rows.write_buffer(index, v, entry, stride);
+        self.clock.end(WRITE);
         true
     }
 
@@ -657,7 +770,10 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     /// else is still kept of the entry.
     #[inline]
     fn cached(&mut self, index: usize, record: &[u8; 12], typed: bool, noted: bool) -> Result<(), Long> {
-        let id = self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.rows.entries)?;
+        self.clock.end(BOOKS);
+        let id = self.host.light_view(self.heap, &mut self.views, record, typed, self.deps, self.rows.entries);
+        self.clock.end(LOOKUP);
+        let id = id?;
         if noted { self.forget(index); }
         let view = self.views.view(id);
         let (entry, address, strides, title) = (view.entry, view.address, view.strides, view.title);
@@ -665,7 +781,9 @@ impl<B: DescriptorBackend> Scan<'_, B> {
             Some(range) => self.title.insert(index, range),
             None => self.title.remove(&index),
         };
+        self.clock.end(BOOKS);
         self.rows.write(index, entry, &address, strides);
+        self.clock.end(WRITE);
         self.host.backend.words_copied(&self.heap.heap, index, || self.heap.pin(id).expect("made with one"));
         self.views.put(index, id);
         self.found.light += 1;
@@ -677,28 +795,39 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     fn by_record(&mut self, index: usize, record: [u8; 12], noted: bool) -> bool {
         // A pure one has no job: the next submission would write a direct view here before that job has run.
         if self.handed.unfinished(index) { return false; }
+        self.clock.end(BOOKS);
         let kind = NativeHost::<B>::classify(crate::descriptor::view_records().get(record), &self.host.resources.borrow());
+        self.clock.end(LOOKUP);
         let Quick::Buffer { addr, size, words: Some((address, stride)), .. } = kind else { return false };
         let Some(gpu) = self.pages.gpu(self.host, self.heap, addr, size.into()) else { return false };
         if noted { self.forget(index); }
         self.title.insert(index, (addr, size.into(), None));
+        self.clock.end(MAKE);
         self.rows.write(index, [gpu, 0, size.into()], &address, [stride, 0]);
+        self.clock.end(WRITE);
         self.found.named += 1;
         true
     }
 
     /// The title's slot `index` holds no view: a free-list link, zeros or what is past a table's end. Its entry then shows
     /// nothing, as when the title ends a view that the GPU translated.
-    fn empty(&mut self, index: usize) {
+    fn empty(&mut self, index: usize, held: bool) {
         self.found.empty += 1;
-        self.forget(index);
+        if !self.trace || held { self.found.let_go += 1; }
+        self.drop_state(index);
         self.title.remove(&index);
+        self.clock.end(BOOKS);
         self.rows.write(index, [0; 3], &[0; 8], [0; 2]);
+        self.clock.end(WRITE);
     }
 
     /// Drops what a stamp, a note, a cached view or the GPU's translation still says of entry `index`.
     fn forget(&mut self, index: usize) {
         self.found.let_go += 1;
+        self.drop_state(index);
+    }
+
+    fn drop_state(&mut self, index: usize) {
         self.views.end(index);
         let (stamp, image) = (self.stamps.remove(&index), self.images.of.contains_key(&index));
         self.found.old_images += u64::from(image && stamp.as_ref().is_none_or(|s| s.quick_buffer));
@@ -860,6 +989,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The pages looked up for one heap give addresses for all, but each needs its own pool pairs.
         if !self.ensure_pairs_written(heap) { return self.read_tables(heap, wanted); }
         let Some((entries, _)) = self.direct_pool_slots(heap) else { return false };
+        let trace = frame_time::streaming_submit();
+        let first = self.slots.trace_word.get();
+        if trace { self.slots.trace_word.set(first.wrapping_add(wanted.list.len())); }
         let (threads, compare) = self.slots.threads.now(&wanted.list);
         let before = (compare || self.slots.mode == PrepMode::Verify).then(|| self.slot_bytes(heap, wanted));
         #[cfg(test)]
@@ -879,13 +1011,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest.sync_promoted_memory(deps.memory);
             let old = before.as_ref().filter(|_| compare).map(|before| (rows.all(&title, before), Instant::now()));
             let looks = threads.then(|| {
-                self.slots.threads.lend(&wanted.list, |word| {
+                let mut next = first;
+                self.slots.threads.lend(&wanted.list, |word, bits| {
                     let held = stamps.word(word) | notes.word(word) | images.of.word(word) | guest.word(word) | views.word(word);
-                    (held, title.lend(word).expect("`reads_heap` wants dense entries"))
+                    let sample = trace && sample_word(next, bits, true);
+                    next = next.wrapping_add(1);
+                    (held, title.lend(word).expect("`reads_heap` wants dense entries"), sample)
                 });
                 let shared = slot_threads::Shared {
                     start: heap.start, before: before.as_ref(), rows: &rows, title: &title, pages: &pages, handed: &handed,
-                    pure: &pure, typed: &wanted.typed, light, once: windows.is_some(),
+                    pure: &pure, typed: &wanted.typed, light, once: windows.is_some(), trace,
                 };
                 let looks = self.slots.threads.read(&shared, &wanted.list);
                 for (look, &(word, _)) in looks.iter().zip(&wanted.list) {
@@ -897,25 +1032,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut scan = Scan {
                 host: self, heap, rows, pages: &mut pages, stamps, notes, guest, images, title, pure, views,
                 handed, light, named: light && self.slots.names(), windows, deps, found: Found::default(),
+                trace, clock: SlotClock::default(),
             };
             let mut own = Look::default();
             for (n, &(word, slots)) in wanted.list.iter().enumerate() {
                 let (word, typed) = (word as usize, wanted.typed[word as usize]);
+                let sample = trace && match &looks {
+                    Some(looks) => looks[n].sample,
+                    None => sample_word(first.wrapping_add(n), slots, false),
+                };
+                if sample { frame_time::count(Metric::SlotSamples, 1); }
+                scan.clock.start(sample);
                 let look = match &looks {
                     Some(looks) if twice.is_none() => &looks[n],
                     _ => {
                         own.read(heap.start, before.as_ref(), word, slots);
+                        scan.clock.end(RAW);
+                        if trace { own.same_pure = scan.rows.same_buffers(word, scan.pure[word], &own); }
                         &own
                     }
                 };
                 scan.read(word, slots, typed, look);
+                scan.clock.end(BOOKS);
             }
+            if trace { scan.clock.report(); }
             if let (Some(looks), Some(twice), Some(before)) = (&looks, &twice, &before) { scan.compare(looks, &wanted.list, before, twice); }
             scan.found
         };
+        if trace {
+            frame_time::count(Metric::SlotEmptyBefore, found.empty_before);
+            frame_time::count(Metric::SlotUnchanged, found.unchanged);
+            frame_time::count(Metric::SlotChanged, found.changed);
+            frame_time::count(Metric::SlotNeedView, found.need_view);
+        }
+        let books = frame_time::slot_timer(Metric::SlotBooks);
         self.finish_direct_overwrites(heap, &found.release, &found.cleanup);
         self.forget_guest_stamps(heap, &found.stale);
+        drop(books);
         let failed = self.finish_slots(heap, &found.left, TypedPromote::Slots(&wanted.typed), before.as_ref());
+        let books = frame_time::slot_timer(Metric::SlotBooks);
         self.sweep(heap, &mut heap.light.borrow_mut());
         let mut runs = 0;
         if self.batch_dependencies() == deps {
@@ -925,6 +1080,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
             for &index in &failed { self.clean_tables.invalidate(heap.start, index, index + 1); }
         }
+        drop(books);
         for (metric, n) in [
             (Metric::SlotRuns, runs),
             (Metric::SlotReads, wanted.list.iter().map(|w| u64::from(w.1.count_ones())).sum()),
@@ -958,7 +1114,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Mirrors the slots `left` as a table's scan does, by their bytes in `before` if it is given. Returns those that failed:
     /// they keep their old view.
     fn finish_slots(&self, heap: &NativeHeap<B>, mut left: &[usize], typed: TypedPromote, before: Option<&SlotBytes>) -> Vec<usize> {
+        let books = frame_time::slot_timer(Metric::SlotBooks);
         self.settle_each(heap, left);
+        drop(books);
         let mut failed = Vec::new();
         let mut views = self.quick_views.replace(quick_run::Views::new());
         let (mut quick, mut cached) = (self.quick.take(), self.quick_cached.take());
@@ -971,10 +1129,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mode = self.quick_run.mode(false);
             let fast = if mode == PrepMode::On { self.remirror_fast.mode(false) } else { PrepMode::Off };
             let saved = (mode != PrepMode::Off && (heap.addresses.borrow().is_some() || heap.strides.borrow().is_some())).then_some(&mut views);
+            let lookup = frame_time::slot_timer(Metric::SlotLookup);
             self.classify_changes(heap, left.iter().copied(), deps, &mut quick, Some(&mut cached), saved, |index| {
                 let slot = before.and_then(|b| noted(b, index));
                 self.scan_record(heap, index, slot.is_none(), slot.map(|s| &s[..]), true)
             });
+            drop(lookup);
+            let _make = frame_time::slot_timer(Metric::SlotMake);
             let stopped = self.run_quick(heap, &quick, &cached, &views, (memory, epoch), (mode, fast), typed, |(index, record, kind)| {
                 let result = self.mirror_quick(heap, index, record, kind, memory, epoch).unwrap_or_else(|| {
                     if self.cache_mirrors {
@@ -1235,6 +1396,14 @@ mod tests {
     use crate::descriptor::View;
     use crate::native::memory::{PoolInfo, PoolObserver};
     use PrepMode::{Off, On, Verify};
+
+    #[test]
+    fn slot_kinds_partition_wanted_slots_before_overwriting() {
+        let mut found = Found::default();
+        found.kinds(0b1111, 0b1110, 0b1010);
+        found.kinds(1 << 63, 0, 0);
+        assert_eq!((found.empty_before, found.unchanged, found.changed), (2, 2, 1));
+    }
 
     /// `0..n`, repeatable by seed.
     pub(super) fn random(seed: u64) -> impl FnMut(u64) -> u64 {

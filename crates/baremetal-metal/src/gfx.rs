@@ -75,6 +75,8 @@ pub(crate) struct DenseAlloc {
 }
 
 impl crate::dense::StickyAlive for DenseAlloc {
+    fn watch(&self, queue: &crate::dense::Deaths, id: u32) { self.alive.watch(queue, id); }
+
     #[inline]
     fn is_alive(&self) -> bool {
         self.alive.is_alive()
@@ -1994,7 +1996,13 @@ impl Metal {
         let sticky = dense && set.is_some();
         let marks = if sticky && kind == HeapKind::Resource { marks::Marks::at_launch(self)? } else { None };
         let heap = Heap {
-            dense: dense.then(|| RefCell::new(crate::dense::Dense::new(count, set.is_some()))),
+            dense: dense.then(|| {
+                let mut table = crate::dense::Dense::new(count, set.is_some());
+                if sticky && let Some(verify) = crate::metal::dead_list() {
+                    table.track_deaths(verify);
+                }
+                RefCell::new(table)
+            }),
             marks,
             buf: Some(buf),
             contents,

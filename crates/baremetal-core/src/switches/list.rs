@@ -848,6 +848,8 @@ super::switches! {
         "1: the command buffers of a queue order their encoders with one fence, not a new one each (#1023, expires 2027-01-08)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    RESIDENCY_DEAD_LIST: Enum = "off", Metal, Experimental, Value,
+        "1 queues sticky deaths (AB_SCHEDULE); verify compares and uses the walk (#530, expires 14 days after merge)";
     TEXBUF_WINDOW: Bool = "on", Metal, KillSwitch, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
@@ -867,7 +869,7 @@ super::switches! {
     TRACE_RESIDENCY: Bool = "off", Metal, Diagnostic, Number,
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
     TRACE_STREAMING: Bool = "off", Metal, Diagnostic, Number,
-        "Splits submit_held by lock use and times late loads, texture growth and the slot prepass on the submit thread", requires TRACE_FRAME_TIME;
+        "Splits submit_held, loads, growth and slot prepass (sampled phases, prior slot state and view misses)", requires TRACE_FRAME_TIME;
 
     // Shader
     DEBUG_MISSING: Bool = "off", Shader, Diagnostic, Set,

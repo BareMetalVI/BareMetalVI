@@ -21,20 +21,61 @@ pub(crate) fn evicted_gen() -> u64 {
 /// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
 /// Dropping the owning resource marks it dead and bumps `EVICTED_GEN` so heaps reclaim it.
 #[derive(Clone)]
-pub(crate) struct Alive(std::rc::Rc<std::cell::Cell<bool>>);
+pub(crate) struct Alive(std::rc::Rc<Life>);
+
+type Watch = (std::rc::Weak<std::cell::RefCell<Vec<u32>>>, u32);
+
+#[derive(Default)]
+struct Life {
+    dead: std::cell::Cell<bool>,
+    heaps: std::cell::RefCell<Vec<Watch>>,
+}
+
+// An off phase still collects deaths. It drains the queue with the normal walk, so
+// resuming the list needs no rescan and a death either side of a turn is covered.
+static WALK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn dead_list() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::RESIDENCY_DEAD_LIST.value().as_str() {
+        "1" => Some(false),
+        "verify" => Some(true),
+        _ => None,
+    })
+}
+
+pub fn set_residency_walk(walk: bool) { WALK.store(walk, Ordering::Relaxed); }
+
+pub(crate) fn residency_walk() -> bool { WALK.load(Ordering::Relaxed) }
 
 impl Alive {
     pub(crate) fn new() -> Self {
-        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+        Self(Default::default())
     }
 
     #[inline]
     pub(crate) fn is_alive(&self) -> bool {
-        self.0.get()
+        !self.0.dead.get()
+    }
+
+    pub(crate) fn watch(&self, queue: &crate::dense::Deaths, id: u32) {
+        if !self.is_alive() {
+            queue.borrow_mut().push(id);
+            return;
+        }
+        let weak = std::rc::Rc::downgrade(queue);
+        let mut heaps = self.0.heaps.borrow_mut();
+        heaps.retain(|(q, _)| q.strong_count() != 0);
+        if !heaps.iter().any(|(q, i)| *i == id && q.ptr_eq(&weak)) {
+            heaps.push((weak, id));
+        }
     }
 
     pub(crate) fn mark_dead(&self) {
-        if self.0.replace(false) {
+        if !self.0.dead.replace(true) {
+            for (heap, id) in self.0.heaps.take() {
+                if let Some(queue) = heap.upgrade() { queue.borrow_mut().push(id); }
+            }
             EVICTED_GEN.fetch_add(1, Ordering::Relaxed);
         }
     }
