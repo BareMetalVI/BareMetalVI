@@ -13,7 +13,7 @@ use super::guest_descriptors::is_typed_candidate_v;
 use super::light_views::Long;
 use super::quick_run::{TypedPromote, TypedReads};
 use super::*;
-use baremetal_backend::guest_descriptor::{GuestCompactEntry, NULL_VSHARP, VIEW_TAG, slots_hold, vsharp_range};
+use baremetal_backend::guest_descriptor::{GuestCompactEntry, NULL_VSHARP, VIEW_TAG, slots_hold, valid_slot, vsharp_range};
 use baremetal_shader::emit::FixedReads;
 use std::cell::{Ref, RefMut};
 use std::collections::VecDeque;
@@ -1092,6 +1092,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 !guest_descriptors::unpublished_direct(record, Some(slot))
                     && (todays.handed || read.contains(&Some(record)) || read == [None; 2] && !todays.guest && slot[..4] != VIEW_TAG.to_le_bytes())
             });
+            // The mark of a slot that the GPU has or has refused goes from the same bytes only while their writer has the check
+            // away, but for a direct view that the CPU writes itself.
+            let met = ours.guest && !todays.guest && todays.stamp.is_none_or(|s| !s.1) && slot.as_ref().is_some_and(valid_slot);
+            let same_slot = same_slot && !met;
             let left = slot.as_ref().filter(|_| plain && todays.handed);
             if let Some(slot) = left { todays = translated(slot, &ours); }
             // `BAREMETAL_TYPED_ONCE` compares the rest of a texel buffer at the first command that reads it. That of a cached view
@@ -1897,6 +1901,24 @@ mod tests {
                 assert_eq!(world.shown(1).0.0, [0x3000_0400, 0, 2044], "today's result stays");
             }
         }
+    }
+
+    /// The title writes the view that is there once more, and today's scan comes while its check is away.
+    #[test]
+    fn verify_lets_off_a_refused_slot_that_is_being_written_again() {
+        let mut world = World::new((Verify, false));
+        // The GPU of these tests refuses such a view.
+        write_guest_slot(&mut world.records[0], 1, 1, struct_vsharp(0x7000_0400, 32, 8));
+        for _ in 0..2 { world.submit(&[(0, 1, None)]); }
+        assert!(world.by_cpu(0));
+        let (check, mut scans) = ((world.heap.start + 12) as *mut u32, 0);
+        world.host.slots.meanwhile.replace(Some(Box::new(move || {
+            scans += 1;
+            // SAFETY: a slot of the test's heap, which only this thread uses.
+            if scans == 2 { unsafe { check.write(0) }; }
+        })));
+        world.submit(&[(0, 1, None)]);
+        assert_eq!((world.host.slots.differs.get(), world.host.slots.rewritten.get()), (0, 1), "{}", world.host.slots.last.borrow());
     }
 
     #[test]
