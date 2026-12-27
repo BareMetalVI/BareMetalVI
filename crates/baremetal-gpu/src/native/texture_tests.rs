@@ -1063,7 +1063,7 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
 #[test]
 fn a_mark_of_half_a_write_costs_one_more_read_at_most() {
     let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pool) = pool(9128, (8 << 20) / page_size() + 1) else { return };
+    let Some(pool) = pool(9597, (8 << 20) / page_size() + 1) else { return };
     let res = crate::resource::test_texture_at(pool.va(0), (2048, 1024), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
