@@ -81,6 +81,7 @@ impl Interpolator {
     /// MetalFX frame interpolation, a size is 0 or over 16384, or MetalFX would not make one for
     /// these formats.
     pub fn new(dev: &ProtocolObject<dyn MTLDevice>, desc: InterpolateDesc) -> Result<Self, String> {
+        crate::anr::on(); // it has to load before an interpolator is made
         // SAFETY: a class method taking the device.
         if !unsafe { MTLFXFrameInterpolatorDescriptor::supportsDevice(dev) } {
             return Err(format!(
@@ -111,19 +112,26 @@ impl Interpolator {
         &self.desc
     }
 
-    /// The least usage MetalFX needs of the colour (and previous colour), depth, motion and
-    /// output textures.
+    /// The least usage MetalFX (and ANR in its place) needs of the colour (and previous colour),
+    /// depth, motion and output textures.
     pub fn usage(&self) -> [MTLTextureUsage; 4] {
         let s = &self.it;
         // SAFETY: plain properties of a live interpolator.
-        unsafe {
+        let mut usage = unsafe {
             [
                 s.colorTextureUsage(),
                 s.depthTextureUsage(),
                 s.motionTextureUsage(),
                 s.outputTextureUsage(),
             ]
+        };
+        if crate::anr::on() {
+            for input in &mut usage[..3] {
+                *input |= MTLTextureUsage::ShaderRead;
+            }
+            usage[3] |= MTLTextureUsage::ShaderWrite;
         }
+        usage
     }
 
     /// Encodes the picture between `frame.prev_color` and `frame.color` into `cb`, or says why
