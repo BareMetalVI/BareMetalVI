@@ -240,10 +240,15 @@ if [[ -n "$hardware_rays" ]]; then
   )
   # The sun's shadow for one pixel of each pair, by the title's own means. Below 24 GB not driven yet.
   (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_SUN_SHADOW_CHECKER=1)
+  # Slots stay as a submission read them while the title maps pages. Fewer slow pictures when driving: over 100 ms 5 a minute,
+  # not 22, with 16 GB; over 66 ms a quarter fewer with 48 GB.
+  settings+=(BAREMETAL_COVER_HOLD=1)
   if (( ram_bytes >= 24 * 1073741824 )); then
     # The map's fade over the whole screen, not half; slots stay read over a submission; a clear is done by the pass that
     # draws next; blank textures share one. Below 24 GB not yet: no drive had them together with the pools in pieces.
     settings+=(BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_KEEP_COVER=1 BAREMETAL_RENDER_FOLD_CLEARS=1 BAREMETAL_BLANK_SHARE=1)
+    # The title's own upscaler in two passes: the same picture, 1.4 ms less at 4K. With FSR 4 it does not run at all.
+    settings+=(BAREMETAL_SPLIT_TAPS=1)
   else
     # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
     settings+=(BAREMETAL_SLOT_PIECES=1)
@@ -251,8 +256,6 @@ if [[ -n "$hardware_rays" ]]; then
     # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
     # They go there bit by bit, the least important first: else a wall in front of a player who stands still blurs again and again.
     settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64)
-    # Slots stay as a submission read them while the title maps pages: 5 pictures over 100 ms a minute of driving, not 22.
-    settings+=(BAREMETAL_COVER_HOLD=1)
     # More that goes back when nothing uses it, and guest stacks in pages of their own.
     settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
     # After a slow picture the updates in place stop for 5 s at first, not for 60.
