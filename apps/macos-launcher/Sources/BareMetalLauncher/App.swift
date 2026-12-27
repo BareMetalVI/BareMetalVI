@@ -176,11 +176,16 @@ final class AppModel {
         return plan
     }
 
-    /// What FSR 4 does in the next start.
-    var fsr4Line: String {
+    /// Replaced in tests and pictures.
+    var fsr4Places = Fsr4.places
+
+    var knowsFsr4: Bool { choiceContext.knownSwitches.contains("BAREMETAL_FSR4") }
+
+    /// What FSR 4 does in the next start; looks for the app anew each time.
+    var fsr4State: Fsr4.State {
         let plan = launchPlan
-        return Fsr4.line(arguments: plan.arguments, switches: plan.switches, mac: mac,
-                         installed: Fsr4.installed(), gaveUp: Fsr4.gaveUp(cache: settings.cacheDirectory))
+        return Fsr4.state(arguments: plan.arguments, switches: plan.switches, mac: mac,
+                         installed: Fsr4.installed(in: fsr4Places), gaveUp: Fsr4.gaveUp(cache: settings.cacheDirectory))
     }
 
     /// Why the next start takes long; nil when it does not.

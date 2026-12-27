@@ -137,23 +137,31 @@ final class ChoicesTests: XCTestCase {
         XCTAssertEqual([sent(nil), sent("auto"), sent("off")], [nil, nil, "0"])
     }
 
-    func testTheLineUnderFsr4FollowsTheProgramsRules() {
-        func line(_ switches: [String: String] = [:], rays: Bool = true, chip: String = "Apple M4 Pro", memory: Int = 24, installed: String? = "5.3", gaveUp: Bool = false) -> String {
-            Fsr4.line(arguments: rays ? ["--hardware-rays"] : [], switches: switches,
-                      mac: Mac(chip: chip, gpuCores: nil, memoryGB: memory), installed: installed, gaveUp: gaveUp)
+    func testFsr4FollowsTheProgramsRules() {
+        func state(_ switches: [String: String] = [:], rays: Bool = true, chip: String = "Apple M4 Pro", memory: Int = 24, installed: String? = "5.3",
+                   gaveUp: Bool = false, macOS: Int = 26) -> Fsr4.State {
+            Fsr4.state(arguments: rays ? ["--hardware-rays"] : [], switches: switches,
+                       mac: Mac(chip: chip, gpuCores: nil, memoryGB: memory), installed: installed, gaveUp: gaveUp, macOS: macOS)
         }
-        XCTAssertEqual(line(), "On: FSR4Mac 5.3 found")
-        XCTAssertEqual(line(["BAREMETAL_METAL_RT": "0", "BAREMETAL_RENDER_SCALE": "0.5"]), "On: FSR4Mac 5.3 found")
-        XCTAssertEqual(line(installed: nil), "Install FSR4Mac 5.3 to use it")
-        for other in ["5.4", ""] { XCTAssertTrue(line(installed: other).hasPrefix("Works only with FSR4Mac 5.3")) }
-        XCTAssertEqual(line(memory: 23), "Off by itself on Macs under 24 GB")
-        XCTAssertTrue(line(rays: false, memory: 16, installed: nil).hasPrefix("Needs ray tracing"))
-        for chip in ["Apple M1", "Apple M2 Max"] { XCTAssertEqual(line(rays: false, chip: chip), "Needs an M3 or newer") }
-        XCTAssertTrue(line(["BAREMETAL_UPSCALER": "7"]).hasPrefix("Needs ray tracing"))
-        XCTAssertTrue(line(["BAREMETAL_RENDER_SCALE": "1"]).hasPrefix("Off by itself at the scale"))
-        XCTAssertTrue(line(gaveUp: true).hasPrefix("Off by itself: the last two starts"))
-        XCTAssertEqual(line(["BAREMETAL_FSR4": "0"]), "Off")
-        XCTAssertEqual(line(["BAREMETAL_FSR4": "/else"], memory: 16, installed: nil), "Uses the folder set under Advanced")
+        XCTAssertEqual(state(), .on)
+        XCTAssertEqual(state(["BAREMETAL_METAL_RT": "0", "BAREMETAL_RENDER_SCALE": "0.5"]), .on)
+        XCTAssertEqual(state(installed: nil), .missing)
+        for other in ["5.4", ""] { XCTAssertEqual(state(installed: other), .otherVersion) }
+        XCTAssertEqual(state(gaveUp: true), .gaveUp)
+        // Where it cannot run the reason stands alone, and nothing is offered.
+        XCTAssertEqual(state(memory: 23, installed: nil), .off("Off by itself on Macs under 24 GB"))
+        XCTAssertEqual(state(installed: nil, macOS: 15), .off("Needs macOS 26 or newer"))
+        for chip in ["Apple M1", "Apple M2 Max"] { XCTAssertEqual(state(rays: false, chip: chip, installed: nil), .off("Needs an M3 or newer")) }
+        for lacking in [state(rays: false, memory: 16, installed: nil), state(["BAREMETAL_UPSCALER": "7"], installed: nil)] {
+            XCTAssertTrue(lacking.line.hasPrefix("Needs ray tracing"))
+            XCTAssertFalse(lacking.canRun || lacking.offersApp)
+        }
+        XCTAssertTrue(state(["BAREMETAL_RENDER_SCALE": "1"]).line.hasPrefix("Off by itself at the scale"))
+        XCTAssertEqual(state(["BAREMETAL_FSR4": "0"]), .off("Off"))
+        XCTAssertEqual(state(["BAREMETAL_FSR4": "/else"], memory: 16, installed: nil), .off("Uses the folder set under Advanced"))
+        XCTAssertEqual([.missing, .otherVersion, .gaveUp, .on].map(\Fsr4.State.offersApp), [true, true, false, false])
+        XCTAssertEqual([.missing, .otherVersion, .gaveUp, .on].map(\Fsr4.State.canRun), [true, true, true, true])
+        XCTAssertTrue(Fsr4.State.otherVersion.line.contains("probably updated"))
     }
 
     func testLooksForFsr4WhereTheProgramDoes() throws {

@@ -69,6 +69,9 @@ struct SetupView: View {
             if let item = model.setup.report?.items.first(where: { $0.id == "prepare" && $0.value == "at_start" }) {
                 Label(item.detail, systemImage: "clock")
             }
+            if model.knowsFsr4, model.fsr4State.canRun {
+                Text("FSR 4 is optional. You find it later under More Options.").foregroundStyle(.secondary)
+            }
         }
     }
 

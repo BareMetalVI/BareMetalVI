@@ -9,9 +9,8 @@ struct ChoicesView: View {
     var body: some View {
         // Not offered at all before the version can do it.
         let _ = returns
-        let fsr4 = model.picks[.fsr4] == "auto" ? model.fsr4Line : nil
+        let fsr4 = model.picks[.fsr4] == "auto" ? model.fsr4State : nil
         let knowsButtons = model.choiceContext.knownSwitches.contains("BAREMETAL_BUTTON_HINTS")
-        let knowsFsr4 = model.choiceContext.knownSwitches.contains("BAREMETAL_FSR4")
         let byHand = model.settings.data.switchValues
         Form {
             Section {
@@ -37,7 +36,10 @@ struct ChoicesView: View {
             }
             ForEach(Choices.table.filter { $0.inPreset && !$0.isToggle && $0.options.contains { $0.fps != nil } }) { ChoiceList(choice: $0) }
             Section {
-                if knowsFsr4 { ForEach(Choices.table.filter { $0.id == .fsr4 }) { ChoiceRow(choice: $0, line: fsr4) } }
+                if model.knowsFsr4 {
+                    ForEach(Choices.table.filter { $0.id == .fsr4 }) { ChoiceRow(choice: $0, line: fsr4?.line) }
+                    if let fsr4, fsr4.canRun { Fsr4Help(state: fsr4) }
+                }
                 ForEach(Choices.table.filter { $0.inPreset && ($0.isToggle || !$0.options.contains { $0.fps != nil }) }) { ChoiceRow(choice: $0) }
             }
             Section("Window and Sound") { ForEach(Choices.table.filter { !$0.inPreset && $0.id != .fsr4 && ($0.id != .buttons || knowsButtons) }) { ChoiceRow(choice: $0) } }
@@ -53,6 +55,30 @@ struct ChoicesView: View {
                 .padding(8)
                 .background(.bar)
         }
+    }
+}
+
+/// Under the FSR 4 row: how to get the app that it needs, and that the app must stay as it is.
+struct Fsr4Help: View {
+    var state: Fsr4.State
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if state.offersApp {
+                Text("FSR4Mac is an app by others. It is not ours and not included.")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("1. Download **FSR4-Installer-v5.3.dmg** from the page that opens.")
+                    Text("2. Open it and drag **FSR4Mac** into Applications.")
+                    Text("3. Open FSR4Mac once. If macOS blocks it: System Settings > Privacy & Security > Open Anyway.")
+                    Text("4. If it offers an update, do not take it. Close it and come back here.")
+                }
+                Button("Get FSR4Mac \(Fsr4.version)", systemImage: "arrow.up.right.square") { NSWorkspace.shared.open(Fsr4.page) }
+                    .help("Opens the page of FSR4Mac \(Fsr4.version) in your browser")
+            }
+            Label("Don't update FSR4Mac. Only version \(Fsr4.version) works for now.", systemImage: "exclamationmark.triangle")
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
