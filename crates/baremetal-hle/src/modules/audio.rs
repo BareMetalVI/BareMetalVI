@@ -572,6 +572,9 @@ impl Xma {
             }
         }
         let took = start.elapsed();
+        if active > 0 {
+            crate::sound::XMA.add(took);
+        }
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -584,6 +587,12 @@ fn pump(context: Context, voice: &mut Voice) {
     if size == 0 {
         return;
     }
+    // Room, and nothing left to read: the title took all of it before we came.
+    let dry = voice.trace.produced > 0
+        && !voice.ended
+        && context.field(1, 31, 1) == 1
+        && context.field(0, 27, 5) % size == context.field(9, 0, 5) % size;
+    crate::sound::XMA_DRY.add(u64::from(dry));
     while context.field(1, 31, 1) == 1 {
         if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
             return;
@@ -752,6 +761,9 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("baremetal XMA decoder".into())
                 .spawn(|| {
+                    if crate::sound::first() {
+                        baremetal_platform::thread::raise_sound_thread();
+                    }
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz

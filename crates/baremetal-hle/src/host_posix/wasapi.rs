@@ -249,11 +249,68 @@ struct State {
     since_event: usize,
     /// Frames the device has played, for `IAudioClock`.
     position: u64,
-    /// Frames the title released and their peak since the last log line.
+    /// Since the last log line ([`Shared::log`]).
+    heard: Heard,
+    /// The title's own mix, before the queue.
+    mix: Holes,
+    /// When the title last added frames, and the device last asked for some.
+    pushed: Option<Instant>,
+    rendered: Option<Instant>,
+    /// Samples for `BAREMETAL_WASAPI_WAV`, written by the log's thread: the device's must not wait for a disk.
+    recorded: Option<Vec<f32>>,
+}
+
+/// What a second of sound was like.
+#[derive(Default)]
+struct Heard {
+    /// Frames the title released and their peak.
     released: u64,
     peak: f32,
-    logged: Instant,
-    wav: Option<Wav>,
+    /// Frames the device asked for that the queue did not have, played as silence; in how many calls; the most in one.
+    missing: usize,
+    gaps: u32,
+    longest: usize,
+    /// The shortest the queue was when the device asked.
+    least: Option<usize>,
+    /// The longest between two passes of the title, and between two calls of the device.
+    pass: Duration,
+    device: Duration,
+}
+
+/// Counts holes in sound that goes on: 1 to 250 ms of frames that are exactly zero, after a loud part and before more
+/// sound. A mixer that is late leaves these; sound that ends by itself fades, or stays away for longer.
+#[derive(Default)]
+struct Holes {
+    /// The peak of late, falling to a tenth in about 10 ms.
+    level: f32,
+    /// Zero frames so far.
+    run: usize,
+    count: u32,
+    frames: usize,
+    longest: usize,
+}
+
+impl Holes {
+    fn look(&mut self, stereo: &[f32]) {
+        const LOUD: f32 = 0.003;
+        for frame in stereo.chunks_exact(DEVICE_CHANNELS) {
+            let peak = frame[0].abs().max(frame[1].abs());
+            if peak == 0.0 {
+                self.run += 1;
+                continue;
+            }
+            if (MIX_RATE as usize / 1000..=MIX_RATE as usize / 4).contains(&self.run) && self.level > LOUD {
+                self.count += 1;
+                self.frames += self.run;
+                self.longest = self.longest.max(self.run);
+            }
+            if self.run > 0 {
+                // What was before a pause says nothing about the next.
+                (self.run, self.level) = (0, 0.0);
+            }
+            self.level = peak.max(self.level * 0.9952);
+        }
+    }
 }
 
 /// What the title's objects and CoreAudio's thread share.
@@ -276,10 +333,11 @@ impl Shared {
                 event: 0,
                 since_event: 0,
                 position: 0,
-                released: 0,
-                peak: 0.0,
-                logged: Instant::now(),
-                wav: baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p)),
+                heard: Heard::default(),
+                mix: Holes::default(),
+                pushed: None,
+                rendered: None,
+                recorded: None,
             }),
             format,
             buffer_frames,
@@ -331,9 +389,62 @@ impl Shared {
     /// Queues stereo frames for the device.
     pub fn push(&self, stereo: &[f32]) {
         let mut state = lock(&self.state);
-        state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
-        state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
+        let now = Instant::now();
+        let since = state.pushed.replace(now).map_or(Duration::ZERO, |last| now - last);
+        let heard = &mut state.heard;
+        heard.pass = heard.pass.max(since);
+        heard.released += (stereo.len() / DEVICE_CHANNELS) as u64;
+        heard.peak = stereo.iter().fold(heard.peak, |p, s| p.max(s.abs()));
+        state.mix.look(stereo);
         state.ring.push(stereo);
+    }
+
+    /// Starts the thread that says once a second what the sound was like, and writes the recording, until `self` goes.
+    fn log(self: &Arc<Self>) {
+        let shared = Arc::downgrade(self);
+        let mut wav = baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p));
+        lock(&self.state).recorded = wav.is_some().then(Vec::new);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(shared) = shared.upgrade() else { return };
+                let (heard, mix, padding, samples) = {
+                    let mut state = lock(&shared.state);
+                    let mix = &mut state.mix;
+                    let holes = (mix.count, mix.frames, mix.longest);
+                    (mix.count, mix.frames, mix.longest) = (0, 0, 0);
+                    let samples = state.recorded.as_mut().map(std::mem::take).unwrap_or_default();
+                    (std::mem::take(&mut state.heard), holes, state.ring.frames(), samples)
+                };
+                // A stream that does not play leaves the file to the one that does.
+                if let Some(wav) = wav.as_mut().filter(|_| !samples.is_empty()) {
+                    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    if wav.file.write_all(&bytes).is_ok() {
+                        wav.frames += (samples.len() / DEVICE_CHANNELS) as u64;
+                    }
+                    let _ = wav.header();
+                }
+                if heard.released == 0 {
+                    continue;
+                }
+                tracing::info!(
+                    frames = heard.released,
+                    peak = heard.peak,
+                    padding,
+                    least = heard.least.unwrap_or(0),
+                    missing = heard.missing,
+                    gaps = heard.gaps,
+                    gap_most = heard.longest,
+                    holes = mix.0,
+                    hole_frames = mix.1,
+                    hole_most = mix.2,
+                    pass_us = heard.pass.as_micros() as u64,
+                    device_us = heard.device.as_micros() as u64,
+                    "WASAPI: render client released frames in the last second{}",
+                    crate::sound::said()
+                );
+            }
+        });
     }
 
     /// One tick of the clock of a title's event: the event to set, if the
@@ -369,27 +480,21 @@ impl Shared {
             return None;
         }
         let frames = out.len() / DEVICE_CHANNELS;
-        state.ring.pull(out);
-        state.position += frames as u64;
-        if let Some(wav) = &mut state.wav {
-            let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
-            if wav.file.write_all(&bytes).is_ok() {
-                wav.frames += frames as u64;
-            }
+        let now = Instant::now();
+        let since = state.rendered.replace(now).map_or(Duration::ZERO, |last| now - last);
+        let waiting = state.ring.frames();
+        let missing = frames - state.ring.pull(out);
+        let heard = &mut state.heard;
+        heard.device = heard.device.max(since);
+        heard.least = Some(heard.least.map_or(waiting, |l| l.min(waiting)));
+        if missing > 0 {
+            heard.missing += missing;
+            heard.gaps += 1;
+            heard.longest = heard.longest.max(missing);
         }
-        if state.logged.elapsed().as_secs() >= 1 {
-            if state.released > 0 {
-                tracing::info!(
-                    frames = state.released,
-                    peak = state.peak,
-                    padding = state.ring.frames(),
-                    "WASAPI: render client released frames in the last second"
-                );
-            }
-            (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
-            if let Some(wav) = &mut state.wav {
-                let _ = wav.header();
-            }
+        state.position += frames as u64;
+        if let Some(samples) = &mut state.recorded {
+            samples.extend_from_slice(out);
         }
         state.since_event += frames;
         if state.since_event >= self.period {
@@ -858,6 +963,7 @@ fn initialize(
         (duration.max(0) as u128 * u128::from(format.rate)).div_ceil(10_000_000) as usize;
     let frames = requested.max(period * 2);
     let shared = Shared::new(format, frames, period);
+    shared.log();
     let render = shared.clone();
     let output = open(
         format.rate,
@@ -1318,6 +1424,35 @@ mod tests {
         let mut out = [0.0; 2];
         shared.render(&mut out);
         assert_eq!(out, [0.5, -0.5]);
+    }
+
+    #[test]
+    fn holes_in_sound_are_counted_and_its_ends_are_not() {
+        let tone = |n: usize| (0..n).flat_map(|i| [0.2 * (i as f32 * 0.05 + 1.0).sin(); 2]).collect::<Vec<f32>>();
+        let mut holes = Holes::default();
+        // A late block (480 frames), one frame of zero in a tone, a pause of a second, and a fade before a stop.
+        for part in [tone(960), vec![0.0; 960], tone(960), vec![0.0; 2], tone(960), vec![0.0; 96_000], tone(960)] {
+            holes.look(&part);
+        }
+        assert_eq!((holes.count, holes.frames, holes.longest), (1, 480, 480));
+        let fade: Vec<f32> = tone(4800).iter().enumerate().map(|(i, s)| s * (-(i as f32) / 900.0).exp()).collect();
+        for part in [fade, vec![0.0; 960], tone(960)] {
+            holes.look(&part);
+        }
+        assert_eq!(holes.count, 1, "sound that had faded away");
+    }
+
+    #[test]
+    fn a_dry_queue_is_counted() {
+        let shared = Shared::new(STEREO_F32, 960, 480);
+        lock(&shared.state).running = true;
+        shared.push(&[0.25; 2 * 700]);
+        for _ in 0..3 {
+            shared.render(&mut [0.0; 2 * 480]);
+        }
+        let state = lock(&shared.state);
+        let h = &state.heard;
+        assert_eq!((h.missing, h.gaps, h.longest, h.least), (740, 2, 480, Some(0)));
     }
 
     #[test]

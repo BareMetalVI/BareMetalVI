@@ -32,10 +32,11 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export, sound};
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -701,6 +702,8 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    sound::title_thread("mixer");
+    let start = Instant::now();
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
@@ -746,6 +749,10 @@ pub extern "system" fn XDspSubmitCommand(
                 convolver.process(input, command.gains, out);
             }
         } else {
+            // SAFETY: the title's input buffer, if any, holds one block of the stream.
+            let sound_in = !command.input.is_null()
+                && unsafe { std::slice::from_raw_parts(command.input, samples) }.iter().any(|&s| s != 0.0);
+            sound::DSP_SILENCED.add(u64::from(sound_in));
             // SAFETY: the title's output buffer holds one block of the stream.
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
@@ -755,6 +762,7 @@ pub extern "system" fn XDspSubmitCommand(
         let out = unsafe { std::slice::from_raw_parts(command.output, samples) };
         dump_output(dir, *n, written, out);
     }
+    sound::DSP.add(start.elapsed());
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
     // SAFETY: the status block is read by title code on other threads.

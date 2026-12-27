@@ -206,6 +206,8 @@ pub fn self_counts() -> Option<[[u64; 4]; 2]> {
 /// Of `BAREMETAL_TITLE_QOS=fixed`: above the title's threads, below what the system's own
 /// interface needs (macOS gives the interactive class 47 in the app in front).
 const FIXED_PRIORITY: i32 = 45;
+/// Of `BAREMETAL_SOUND_THREADS`: a late picture is seen less than a late block of sound is heard.
+const SOUND_PRIORITY: i32 = 46;
 /// Where macOS starts a thread, and keeps one of any class in an app without a window.
 const DEFAULT_PRIORITY: i32 = 31;
 static FIXED: AtomicBool = AtomicBool::new(true);
@@ -235,8 +237,13 @@ pub fn keep_priority_for(mode: super::TitleQos, on: bool) -> Option<i32> {
     if mode != super::TitleQos::Fixed || ON.replace(on) == on {
         return None;
     }
-    // `SCHED_RR` keeps its priority under load, `SCHED_OTHER` sinks as every other thread does.
-    let (policy, priority) = if on { (2, FIXED_PRIORITY) } else { (1, DEFAULT_PRIORITY) };
+    set_priority(if on { FIXED_PRIORITY } else { DEFAULT_PRIORITY });
+    Some(current_priority())
+}
+
+/// `SCHED_RR` keeps its priority under load, `SCHED_OTHER` (for the default one) sinks as every other thread does.
+fn set_priority(priority: i32) {
+    let policy = if priority == DEFAULT_PRIORITY { 1 } else { 2 };
     // SAFETY: libSystem's documented calls, for this process and the calling thread only.
     unsafe {
         // The kernel takes the niceness off, which the title's threads do not feel: they are in a
@@ -244,7 +251,12 @@ pub fn keep_priority_for(mode: super::TitleQos, on: bool) -> Option<i32> {
         let asked = (priority + getpriority(0, 0)).min(62);
         pthread_setschedparam(pthread_self(), policy, &[asked, 0]);
     }
-    Some(current_priority())
+}
+
+/// Keeps the calling thread at [`SOUND_PRIORITY`] for good; what the kernel made of it.
+pub fn raise_sound_thread() -> i32 {
+    set_priority(SOUND_PRIORITY);
+    current_priority()
 }
 
 /// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).
@@ -327,6 +339,13 @@ mod tests {
         .join()
         .unwrap();
         assert!(late < Duration::from_millis(1), "{late:?} late");
+    }
+
+    #[test]
+    fn a_sound_thread_stands_above_the_submit_thread() {
+        let got = std::thread::spawn(raise_sound_thread).join().unwrap();
+        // Niceness (the build gate's) can take up to 4 off: the kernel stops at 63.
+        assert!((SOUND_PRIORITY - 4..=SOUND_PRIORITY).contains(&got), "{got}");
     }
 
     #[test]
