@@ -43,7 +43,11 @@ fn holds_zeros(UploadTarget { tex, format }: &UploadTarget, piece: &mut Vec<u8>)
         (0..layers * d).all(|at| {
             (0..high).step_by(rows).all(|y| {
                 let region = MTLRegion {
-                    origin: MTLOrigin { x: 0, y: y * block, z: at % d },
+                    origin: MTLOrigin {
+                        x: 0,
+                        y: y * block,
+                        z: at % d,
+                    },
                     size: size([w, (rows * block).min(h - y * block), 1]),
                 };
                 let to = NonNull::from(piece.as_mut_slice()).cast();
@@ -118,17 +122,32 @@ mod tests {
                 ..target(Format::Rgba16Float, 160, 90)
             },
             // One of each class that `BAREMETAL_BLANK_SHARE` shares: not written by a shader, nor drawn to.
-            TextureDesc { mips: 7, ..TextureDesc::d2(Format::Rgba8UnormSrgb, 100, 60) },
-            TextureDesc { mips: 8, ..TextureDesc::d2(Format::Bc1Srgb, 132, 68) },
-            TextureDesc { mips: 8, ..TextureDesc::d2(Format::Bc4, 128, 128) },
-            TextureDesc { mips: 9, ..TextureDesc::d2(Format::Bc7Srgb, 256, 256) },
+            TextureDesc {
+                mips: 7,
+                ..TextureDesc::d2(Format::Rgba8UnormSrgb, 100, 60)
+            },
+            TextureDesc {
+                mips: 8,
+                ..TextureDesc::d2(Format::Bc1Srgb, 132, 68)
+            },
+            TextureDesc {
+                mips: 8,
+                ..TextureDesc::d2(Format::Bc4, 128, 128)
+            },
+            TextureDesc {
+                mips: 9,
+                ..TextureDesc::d2(Format::Bc7Srgb, 256, 256)
+            },
             TextureDesc {
                 dim: TexDim::D2Array,
                 depth_or_layers: 3,
                 mips: 3,
                 ..TextureDesc::d2(Format::Bc5, 64, 32)
             },
-            TextureDesc { mips: 4, ..TextureDesc::d2(Format::Rgb9e5Float, 64, 64) },
+            TextureDesc {
+                mips: 4,
+                ..TextureDesc::d2(Format::Rgb9e5Float, 64, 64)
+            },
         ] {
             let layers = if desc.dim == TexDim::D2Array {
                 desc.depth_or_layers

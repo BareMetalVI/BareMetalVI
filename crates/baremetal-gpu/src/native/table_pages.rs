@@ -394,16 +394,27 @@ mod tests {
         let mut host = host(PrepMode::On);
         host.pool_chunks.set_chunk_bytes_for_test(PIECE as u64);
         let heap = host.host_heap().unwrap();
-        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * PIECE + PAGE, memory_entry: None };
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 2 * PIECE + PAGE,
+            memory_entry: None,
+        };
         let again = VA + (64 << 20);
         host.memory.mapped(VA, pool.len, &pool, 0);
         host.memory.mapped(again, PIECE, &pool, PIECE);
         let shown = |table: &Pages<Recording>, at: usize| {
             // SAFETY: the buffer holds that many words, and nobody writes them meanwhile.
-            let words = unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), table.byte_len() / 4) };
+            let words = unsafe {
+                std::slice::from_raw_parts(table.ptr().cast::<u32>(), table.byte_len() / 4)
+            };
             addr::lookup(words, at as u64).is_some()
         };
-        let pages = |table: &Pages<Recording>, at: usize| (0..=2 * PIECE / PAGE).filter(|n| shown(table, at + n * PAGE)).collect::<Vec<_>>();
+        let pages = |table: &Pages<Recording>, at: usize| {
+            (0..=2 * PIECE / PAGE)
+                .filter(|n| shown(table, at + n * PAGE))
+                .collect::<Vec<_>>()
+        };
         let of = PIECE / PAGE;
 
         // The last page of the second piece, named by one address of two.

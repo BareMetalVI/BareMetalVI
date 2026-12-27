@@ -132,7 +132,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if let Some(index) = indexed {
                 count(Metric::PlacedIndexed, 1);
                 if (verify || mode == PrepMode::Verify)
-                    && self.find_placed_over(address, key, end, false, Some(index)).0 != over
+                    && self
+                        .find_placed_over(address, key, end, false, Some(index))
+                        .0
+                        != over
                 {
                     count(Metric::PlacedIndexMismatch, 1);
                 }
@@ -249,13 +252,9 @@ mod tests {
             let ways = [false, true]
                 .map(|by_size| f.title.find_placed_over(address, key, end, by_size, None));
             assert_eq!(ways[0].0, ways[1].0);
-            let indexed = f.title.find_placed_over(
-                address,
-                key,
-                end,
-                false,
-                f.title.placed_index.as_deref(),
-            );
+            let indexed =
+                f.title
+                    .find_placed_over(address, key, end, false, f.title.placed_index.as_deref());
             assert_eq!(ways[1], indexed);
             found += ways[0].0.len();
             looked = [looked[0] + ways[0].1, looked[1] + ways[1].1];

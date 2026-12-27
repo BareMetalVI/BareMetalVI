@@ -45,7 +45,12 @@ pub fn install(unit: &Path, image: &NativeImage) -> Result<()> {
         replace(unit, REGULATOR_PASSES[0], stand_in::<0>)?,
         replace(unit, REGULATOR_PASSES[1], stand_in::<1>)?,
     ];
-    let _ = PASS.set(Pass { stop, squeeze, own, go_on });
+    let _ = PASS.set(Pass {
+        stop,
+        squeeze,
+        own,
+        go_on,
+    });
     Ok(())
 }
 
@@ -227,7 +232,10 @@ mod tests {
                 .output()
                 .unwrap();
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
-            eprintln!("-- with {go_on}, floor {floor}, step {step}: {}\n{said}", out.status);
+            eprintln!(
+                "-- with {go_on}, floor {floor}, step {step}: {}\n{said}",
+                out.status
+            );
             assert!(said.contains("the pass begins"));
             (out.status.success(), said)
         };

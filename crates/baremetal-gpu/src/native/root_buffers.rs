@@ -58,7 +58,10 @@ pub(super) struct RootBuffers {
 
 impl RootBuffers {
     pub(super) fn from_env() -> Self {
-        Self { show_stretches: baremetal_core::switches::ROOT_STRETCH.on(), ..Self::default() }
+        Self {
+            show_stretches: baremetal_core::switches::ROOT_STRETCH.on(),
+            ..Self::default()
+        }
     }
 
     /// Object `key` is a buffer at `place` (address, length), or none any more.
@@ -69,16 +72,25 @@ impl RootBuffers {
         if let Some((start, len)) = place.filter(|p| p.1 <= LONGEST) {
             let range = start..start.saturating_add(len);
             let place = self.by_address.insert(range.start, range.end, key);
-            self.buffers.insert(key, Buffer { place, range, named: false, marked: 0 });
+            self.buffers.insert(
+                key,
+                Buffer {
+                    place,
+                    range,
+                    named: false,
+                    marked: 0,
+                },
+            );
         }
     }
 
     /// The buffer that holds address `a`; of several the one that goes on the farthest.
     fn holding(&mut self, a: u64) -> Option<&mut Buffer> {
         let (buffers, mut farthest) = (&mut self.buffers, None);
-        self.by_address.for_each_overlapping(&[(a as usize, a as usize + 1)], |key| {
-            farthest = farthest.max(Some((buffers[&key].range.end, key)));
-        });
+        self.by_address
+            .for_each_overlapping(&[(a as usize, a as usize + 1)], |key| {
+                farthest = farthest.max(Some((buffers[&key].range.end, key)));
+            });
         farthest.and_then(|(_, key)| buffers.get_mut(&key))
     }
 
@@ -89,7 +101,15 @@ impl RootBuffers {
             Some((&start, s)) if a < s.end => start,
             _ => {
                 let Range { start, end } = memory.stretch(a, LONGEST)?;
-                self.stretches.insert(start, Stretch { end, named: false, marked: 0, looked: 0 });
+                self.stretches.insert(
+                    start,
+                    Stretch {
+                        end,
+                        named: false,
+                        marked: 0,
+                        looked: 0,
+                    },
+                );
                 start
             }
         };
@@ -98,7 +118,12 @@ impl RootBuffers {
 
     /// Forgets the stretches that a change of `[from, to)` may have made shorter, longer or other memory.
     fn forget_stretches(&mut self, from: u64, to: u64) {
-        while let Some((&start, _)) = self.stretches.range(..=to).next_back().filter(|(_, s)| s.end >= from) {
+        while let Some((&start, _)) = self
+            .stretches
+            .range(..=to)
+            .next_back()
+            .filter(|(_, s)| s.end >= from)
+        {
             self.stretches.remove(&start);
         }
     }
@@ -137,29 +162,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn name_root_data(&self, a: u64) {
         let mut roots = self.known_roots();
         let data = match roots.holding(a) {
-            Some(b) if b.named && (self.pool_chunks.marks.is_none() || b.marked == picture()) => return,
+            Some(b) if b.named && (self.pool_chunks.marks.is_none() || b.marked == picture()) => {
+                return;
+            }
             Some(b) => {
                 (b.named, b.marked) = (true, picture());
                 b.range.clone()
             }
-            None => if let Some((range, s)) = self.unknown_root(&mut roots, a) {
-                if s.named && (self.pool_chunks.marks.is_none() || s.marked == picture()) { return; }
-                (s.named, s.marked) = (true, picture());
-                range
-            } else {
-                if let Some(m) = self.memory.mapping_at(a) {
-                    self.pool_chunks.note_mapping_addr(&m, a);
-                    if !roots.show_stretches { return; }
-                    let around = (m.offset + (a - m.at)) & !(AROUND - 1);
-                    self.named_as(ROOT, || self.pool_chunks.note_touched(m.pool, m.pool_len as usize, around as usize, AROUND as usize));
+            None => {
+                if let Some((range, s)) = self.unknown_root(&mut roots, a) {
+                    if s.named && (self.pool_chunks.marks.is_none() || s.marked == picture()) {
+                        return;
+                    }
+                    (s.named, s.marked) = (true, picture());
+                    range
+                } else {
+                    if let Some(m) = self.memory.mapping_at(a) {
+                        self.pool_chunks.note_mapping_addr(&m, a);
+                        if !roots.show_stretches {
+                            return;
+                        }
+                        let around = (m.offset + (a - m.at)) & !(AROUND - 1);
+                        self.named_as(ROOT, || {
+                            self.pool_chunks.note_touched(
+                                m.pool,
+                                m.pool_len as usize,
+                                around as usize,
+                                AROUND as usize,
+                            )
+                        });
+                    }
+                    return;
                 }
-                return;
             }
         };
         drop(roots);
         self.note_guest_ranges(std::iter::once((a, 1)));
         let named = self.pool_chunks.table_generation(0);
-        self.named_as(ROOT, || self.note_guest_ranges(std::iter::once((data.start, data.end - data.start))));
+        self.named_as(ROOT, || {
+            self.note_guest_ranges(std::iter::once((data.start, data.end - data.start)))
+        });
         #[cfg(target_os = "macos")]
         if self.pool_chunks.table_generation(0) != named {
             frame_time::count(Metric::RootAcross, 1);
@@ -171,28 +213,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title's buffers, with the pieces of those named whose pages lie elsewhere by now named again.
     fn known_roots(&self) -> std::cell::RefMut<'_, RootBuffers> {
         let mut roots = self.root_buffers.borrow_mut();
-        self.named_as(ROOT, || self.note_guest_ranges(roots.moved(&self.memory).into_iter()));
+        self.named_as(ROOT, || {
+            self.note_guest_ranges(roots.moved(&self.memory).into_iter())
+        });
         roots
     }
 
     /// Counts `a`, an address in no buffer that the title told of. Its stretch, with `BAREMETAL_ROOT_STRETCH`.
-    fn unknown_root<'a>(&self, roots: &'a mut RootBuffers, a: u64) -> Option<(Range<u64>, &'a mut Stretch)> {
+    fn unknown_root<'a>(
+        &self,
+        roots: &'a mut RootBuffers,
+        a: u64,
+    ) -> Option<(Range<u64>, &'a mut Stretch)> {
         let (show, marks) = (roots.show_stretches, &self.pool_chunks.marks);
-        let mut found = if show || marks.is_some() { roots.stretch(&self.memory, a) } else { None };
+        let mut found = if show || marks.is_some() {
+            roots.stretch(&self.memory, a)
+        } else {
+            None
+        };
         if let Some(marks) = marks {
             let unnamed = match &mut found {
                 Some((range, s)) if s.looked != picture() => {
                     s.looked = picture();
-                    self.pool_chunks.unnamed(&self.memory.pool_ranges(range.start, range.end - range.start))
+                    self.pool_chunks.unnamed(
+                        &self
+                            .memory
+                            .pool_ranges(range.start, range.end - range.start),
+                    )
                 }
                 _ => Vec::new(),
             };
             let range = found.as_ref().map(|(range, _)| range);
-            marks.unknown_root(self.memory.mapping_at(a).map_or(0, |m| m.pool), a, range, unnamed);
+            marks.unknown_root(
+                self.memory.mapping_at(a).map_or(0, |m| m.pool),
+                a,
+                range,
+                unnamed,
+            );
         }
         let found = found.filter(|_| show);
         #[cfg(target_os = "macos")]
-        frame_time::count(if found.is_some() { Metric::RootStretch } else { Metric::RootUnknown }, 1);
+        frame_time::count(
+            if found.is_some() {
+                Metric::RootStretch
+            } else {
+                Metric::RootUnknown
+            },
+            1,
+        );
         found
     }
 
@@ -212,7 +280,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let told = roots.holding(a).map(|b| b.range.clone());
         let show = roots.show_stretches;
-        let known = told.clone().or_else(|| self.unknown_root(&mut roots, a).map(|(range, _)| range));
+        let known = told
+            .clone()
+            .or_else(|| self.unknown_root(&mut roots, a).map(|(range, _)| range));
         drop(roots);
         let whole = known.filter(|d| {
             let whole = self.memory.resolve(d.start, d.end - d.start).is_some();
@@ -228,7 +298,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 start..start + AROUND + addr::PAGE
             }
         };
-        let (pairs, piece) = (&mut self.contract.borrow_mut().pairs, self.pool_chunks.chunk_bytes());
+        let (pairs, piece) = (
+            &mut self.contract.borrow_mut().pairs,
+            self.pool_chunks.chunk_bytes(),
+        );
         let view = addr::long_root_view(m, pairs, heap.count as u32, a, &data, piece)?;
         #[cfg(target_os = "macos")]
         frame_time::count(Metric::RootLong, 1);
@@ -255,7 +328,12 @@ mod tests {
         let mut h = NativeHost::new(Recording::default());
         h.pool_chunks.set_chunk_bytes_for_test(PIECE);
         h.root_buffers.borrow_mut().show_stretches = false;
-        let pool = PoolInfo { id: 88, base: 0x3000_0000, len: 4 * PIECE as usize, memory_entry: None };
+        let pool = PoolInfo {
+            id: 88,
+            base: 0x3000_0000,
+            len: 4 * PIECE as usize,
+            memory_entry: None,
+        };
         h.memory.pool_created(&pool);
         h.memory.mapped(VA as usize, pool.len, &pool, 0);
         let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
@@ -383,11 +461,19 @@ mod tests {
 
     /// The title passes the address of a streamed mesh and makes no buffer: 256 KiB of memory with holes around them, half
     /// in one piece of the pool and half in the next.
-    fn streamed(show: bool) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>, PoolInfo, Range<u64>) {
+    fn streamed(
+        show: bool,
+    ) -> (
+        NativeHost<Recording>,
+        Rc<NativeHeap<Recording>>,
+        PoolInfo,
+        Range<u64>,
+    ) {
         let (h, heap, pool) = world();
         h.root_buffers.borrow_mut().show_stretches = show;
         let mesh = VA + PIECE - 0x2_0000..VA + PIECE + 0x2_0000;
-        h.memory.unmapped((mesh.start - 0x1_0000) as usize, 0x1_0000);
+        h.memory
+            .unmapped((mesh.start - 0x1_0000) as usize, 0x1_0000);
         h.memory.unmapped(mesh.end as usize, 0x1_0000);
         (h, heap, pool, mesh)
     }
@@ -395,7 +481,11 @@ mod tests {
     #[test]
     fn a_root_address_in_no_buffer_names_the_mapped_memory_around_it() {
         let (h, heap, _, mesh) = streamed(false);
-        assert_eq!(found(&h, &heap, mesh.start + 0x100, &[mesh.start, mesh.end - 4]), [true, false], "today");
+        assert_eq!(
+            found(&h, &heap, mesh.start + 0x100, &[mesh.start, mesh.end - 4]),
+            [true, false],
+            "today"
+        );
         let (h, heap, pool, mesh) = streamed(true);
         let (a, half) = (mesh.start + 0x100, 0x2_0000);
         let at = [mesh.start, mesh.end - 4, mesh.end, VA + 2 * PIECE];
@@ -403,10 +493,12 @@ mod tests {
         // Its second half goes, and comes back on other pages.
         h.memory.unmapped((VA + PIECE) as usize, half);
         assert_eq!(found(&h, &heap, a, &at), [true, false, false, false]);
-        h.memory.mapped((VA + PIECE) as usize, half, &pool, 3 * PIECE as usize);
+        h.memory
+            .mapped((VA + PIECE) as usize, half, &pool, 3 * PIECE as usize);
         assert_eq!(found(&h, &heap, a, &at), [true, true, false, false]);
         // It grows by a page of a piece that nobody has named.
-        h.memory.mapped(mesh.end as usize, 0x1_0000, &pool, 2 * PIECE as usize);
+        h.memory
+            .mapped(mesh.end as usize, 0x1_0000, &pool, 2 * PIECE as usize);
         assert_eq!(found(&h, &heap, a, &at), [true, true, true, true]);
         // All of it goes.
         h.memory.unmapped(mesh.start as usize, 0x5_0000);
@@ -425,7 +517,8 @@ mod tests {
         };
         assert_eq!(shown(mesh.start + 0x100), mesh.end - mesh.start - 0x100);
         // Pages that do not follow each other in the pool: no view shows them, so the piece as before.
-        h.memory.mapped((VA + PIECE) as usize, 0x2_0000, &pool, 3 * PIECE as usize);
+        h.memory
+            .mapped((VA + PIECE) as usize, 0x2_0000, &pool, 3 * PIECE as usize);
         assert_eq!(shown(mesh.start + 0x100), 0x2_0000 + addr::PAGE - 0x100);
     }
 
@@ -436,8 +529,14 @@ mod tests {
         let piece = 1 << 20;
         h.pool_chunks.set_chunk_bytes_for_test(piece);
         let a = VA + piece + 0x100;
-        assert_eq!(found(&h, &heap, a, &[VA, a, VA + 2 * piece]), [false, true, false]);
-        assert!(h.long_root_view(&heap, &h.memory.mapping_at(a).unwrap(), a).is_none());
+        assert_eq!(
+            found(&h, &heap, a, &[VA, a, VA + 2 * piece]),
+            [false, true, false]
+        );
+        assert!(
+            h.long_root_view(&heap, &h.memory.mapping_at(a).unwrap(), a)
+                .is_none()
+        );
     }
 
     /// With stretch on, even a mapping too long to be a buffer shows 8 MiB around the address.
@@ -447,18 +546,33 @@ mod tests {
             let (mut h, _, pool) = world();
             h.root_buffers.borrow_mut().show_stretches = true;
             for i in 1..=8 {
-                h.memory.mapped(VA as usize + i * pool.len, pool.len, &pool, 0);
+                h.memory
+                    .mapped(VA as usize + i * pool.len, pool.len, &pool, 0);
             }
             h.pool_chunks.set_chunk_bytes_for_test(piece);
             h.contract.borrow_mut().pairs = addr::Pairs::with_limit(addr::pairs_for(piece));
             let heap = h.heap(HeapKind::Resource, 0x2000, 8).unwrap();
             let a = VA + AROUND + (5 << 20) + 0x100;
-            let at = [VA + AROUND - 4, VA + AROUND, a, VA + 2 * AROUND - 4, VA + 2 * AROUND];
-            assert_eq!(found(&h, &heap, a, &at), [false, true, true, true, false], "{piece:#x}");
+            let at = [
+                VA + AROUND - 4,
+                VA + AROUND,
+                a,
+                VA + 2 * AROUND - 4,
+                VA + 2 * AROUND,
+            ];
+            assert_eq!(
+                found(&h, &heap, a, &at),
+                [false, true, true, true, false],
+                "{piece:#x}"
+            );
             let (view, offset) = h.root_view(&heap, a);
             h.write_pairs(&heap).unwrap();
             let (ptr, size) = heap.heap.borrow()[&(view as usize)];
-            assert_eq!((ptr, offset), (pool.base + AROUND as usize, 0x50_0100), "{piece:#x}");
+            assert_eq!(
+                (ptr, offset),
+                (pool.base + AROUND as usize, 0x50_0100),
+                "{piece:#x}"
+            );
             assert_eq!(u64::from(size), AROUND + addr::PAGE, "{piece:#x}");
         }
     }

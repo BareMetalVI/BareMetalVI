@@ -474,18 +474,31 @@ pub fn before_pass(squeeze: &Squeeze) {
         if let (true, Some((since, began))) = (on, last.squeezed) {
             squeezed = Some((since, began));
             count(Metric::StreamSqueezeMs, (now - last.at).as_millis() as u64);
-            maximum(Metric::StreamSqueezeLongest, (now - since).as_millis() as u64);
+            maximum(
+                Metric::StreamSqueezeLongest,
+                (now - since).as_millis() as u64,
+            );
         }
-        for (i, metric) in [Metric::StreamLevelsOut, Metric::StreamOthersOut].into_iter().enumerate() {
+        for (i, metric) in [Metric::StreamLevelsOut, Metric::StreamOthersOut]
+            .into_iter()
+            .enumerate()
+        {
             count(metric, last.held[i].saturating_sub(held[i]) >> 10);
         }
     }
     count(Metric::StreamRefusedPasses, refused.into());
-    *last = Some(Pass { at: now, squeezed, held });
+    *last = Some(Pass {
+        at: now,
+        squeezed,
+        held,
+    });
     let [floor, step] = *VALUES.get_or_init(|| {
         let bytes = |mb: Option<String>| Some(u64::from(mb?.trim().parse::<u32>().ok()?) << 20);
         // A step of 0 would keep all levels for ever.
-        [bytes(STREAM_SQUEEZE_FLOOR_MB.var().ok()), bytes(STREAM_SQUEEZE_STEP_MB.var().ok()).filter(|&step| step != 0)]
+        [
+            bytes(STREAM_SQUEEZE_FLOOR_MB.var().ok()),
+            bytes(STREAM_SQUEEZE_STEP_MB.var().ok()).filter(|&step| step != 0),
+        ]
     });
     let floor = floor.unwrap_or(0);
     let ours = floor != 0 || step.is_some();
@@ -816,7 +829,10 @@ mod tests {
     fn texture_levels_give_way_at_once_or_bit_by_bit() {
         let keep = |step, ms| keep(500 << 20, 256 << 20, step, Duration::from_millis(ms)) >> 20;
         assert_eq!([0, 100, 60_000].map(|ms| keep(None, ms)), [256; 3]);
-        assert_eq!([0, 500, 2000, 4000, 60_000].map(|ms| keep(Some(64 << 20), ms)), [500, 468, 372, 256, 256]);
+        assert_eq!(
+            [0, 500, 2000, 4000, 60_000].map(|ms| keep(Some(64 << 20), ms)),
+            [500, 468, 372, 256, 256]
+        );
     }
 
     #[test]
@@ -1145,7 +1161,8 @@ mod tests {
             other: 0,
             missing: 0,
         })) as *mut Regulator;
-        let [pointer, held] = [regulator as usize, 2].map(|value| Box::leak(Box::new(value)) as *mut usize);
+        let [pointer, held] =
+            [regulator as usize, 2].map(|value| Box::leak(Box::new(value)) as *mut usize);
         let stop = Stop {
             regulator: pointer as usize,
             held: held as usize,
@@ -1156,7 +1173,11 @@ mod tests {
             (*title).refused = 1;
             assert_eq!((1..=9).find(|_| (*regulator).pass(7, 2)), Some(5));
             ((*regulator).vain, (*regulator).missing) = (0, 0);
-            assert_eq!((1..=9).find(|_| (*regulator).pass(0, 2)), Some(4), "nothing counted as missing");
+            assert_eq!(
+                (1..=9).find(|_| (*regulator).pass(0, 2)),
+                Some(4),
+                "nothing counted as missing"
+            );
             ((*regulator).vain, (*regulator).missing) = (0, 0);
             // With us it waits for ever, gets the last step at once, and the next only after 2 s.
             let mut stops = 0;

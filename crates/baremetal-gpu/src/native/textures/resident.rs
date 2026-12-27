@@ -184,8 +184,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// free once they have.
     pub(super) fn make_grown_resident(&mut self, owners: &[usize]) -> Vec<usize> {
         // The way of a blank texture to its own rests on it.
-        let mode = if self.blank_share.on() { Mode::On } else { now(Switch::GrownResident, self.grown_resident.grown) };
-        let Some(mark) = self.work_to_spare(mode, owners.len(), [Metric::GrownResident, Metric::GrownEarly]) else {
+        let mode = if self.blank_share.on() {
+            Mode::On
+        } else {
+            now(Switch::GrownResident, self.grown_resident.grown)
+        };
+        let Some(mark) = self.work_to_spare(
+            mode,
+            owners.len(),
+            [Metric::GrownResident, Metric::GrownEarly],
+        ) else {
             return Vec::new();
         };
         let _join = Timer::new(Metric::GrownJoin);
@@ -213,7 +221,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Entries that show nothing are about to show the texture of `key`, which had been let go. Returns the slots to free
     /// once they do.
     pub(super) fn make_again_resident(&mut self, key: usize) -> Vec<usize> {
-        let Some(mark) = self.work_to_spare(Mode::On, 1, [Metric::GrownResident, Metric::GrownEarly]) else {
+        let Some(mark) =
+            self.work_to_spare(Mode::On, 1, [Metric::GrownResident, Metric::GrownEarly])
+        else {
             return Vec::new();
         };
         let _join = Timer::new(Metric::GrownJoin);
@@ -322,7 +332,11 @@ mod tests {
             f.title.sync_dirty();
             assert_eq!(f.entry(&heap).0, *f.title.textures[&key].texture);
             // `BAREMETAL_BLANK_SHARE=1` takes this way whatever the switch says.
-            let mode = if f.title.blank_share.on() { Mode::On } else { mode };
+            let mode = if f.title.blank_share.on() {
+                Mode::On
+            } else {
+                mode
+            };
             check(&mut f, old, mode);
         }
     }

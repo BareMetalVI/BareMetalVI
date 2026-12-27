@@ -10,10 +10,10 @@
 
 use super::{PAGE, Physical, Pool, physical};
 use baremetal_core::switches::TRACE_POOL_PAGES;
-use baremetal_platform::mem::{self, Protect};
-use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use baremetal_gpu::native::pool_marks::{self, ENTRY, NAMED, ROOT, SPAN, TEXTURE, VIEW};
+use baremetal_platform::mem::{self, Protect};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,13 +98,19 @@ impl Split {
                 self.idle[2] += usize::from(page.owned && !page.zero && page.kinds == 0);
                 *match page {
                     Page { owned: false, .. } => &mut self.given_back,
-                    Page { zero: true, kinds, .. } => &mut self.zero[match kinds & NAMED {
-                        0 => 0,
-                        TEXTURE => 1,
-                        k if k & VIEW == 0 => 2,
-                        _ => 3,
-                    }],
-                    Page { ago: IDLE.., kinds, .. } => &mut self.idle[usize::from(kinds & ENTRY != 0)],
+                    Page {
+                        zero: true, kinds, ..
+                    } => {
+                        &mut self.zero[match kinds & NAMED {
+                            0 => 0,
+                            TEXTURE => 1,
+                            k if k & VIEW == 0 => 2,
+                            _ => 3,
+                        }]
+                    }
+                    Page {
+                        ago: IDLE.., kinds, ..
+                    } => &mut self.idle[usize::from(kinds & ENTRY != 0)],
                     _ => &mut self.used,
                 } += 1;
             }
@@ -135,7 +141,11 @@ impl std::fmt::Display for Split {
         )?;
         for (size, held) in PIECES.iter().zip(self.held) {
             let [all, empty, now, now_empty] = held.map(mib);
-            write!(f, ", {} KiB: {all} ({empty}) {now} ({now_empty})", size * 64)?;
+            write!(
+                f,
+                ", {} KiB: {all} ({empty}) {now} ({now_empty})",
+                size * 64
+            )?;
         }
         Ok(())
     }
@@ -208,7 +218,12 @@ fn report() {
         {
             let marks = pool_marks::of_pool(*id, zero.len());
             let of = Arc::as_ptr(pool) as usize;
-            let page = |(i, (&zero, (kinds, ago)))| Page { owned: owned.contains(&(of, i)), zero, kinds, ago };
+            let page = |(i, (&zero, (kinds, ago)))| Page {
+                owned: owned.contains(&(of, i)),
+                zero,
+                kinds,
+                ago,
+            };
             let pages: Vec<_> = zero.iter().zip(marks).enumerate().map(page).collect();
             let mut own = Split::default();
             own.add(&pages);
@@ -343,24 +358,74 @@ fn written_pages_are_told_from_untouched_and_zeroed_ones() {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn what_the_pieces_hold_is_split_by_page() {
-    let page = Page { owned: true, zero: false, kinds: 0, ago: u32::MAX };
+    let page = Page {
+        owned: true,
+        zero: false,
+        kinds: 0,
+        ago: u32::MAX,
+    };
     let mut pages = vec![page; 5 * 128];
     // The first piece: one page in use, one a view names that nobody wrote, one given back, one shown by an entry, one a root
     // address may reach.
     pages[..6].copy_from_slice(&[
-        Page { kinds: VIEW, ago: 0, ..page },
-        Page { kinds: VIEW, ago: 0, zero: true, ..page },
-        Page { owned: false, zero: true, kinds: SPAN, ..page },
-        Page { kinds: VIEW | ENTRY, ago: 900, ..page },
+        Page {
+            kinds: VIEW,
+            ago: 0,
+            ..page
+        },
+        Page {
+            kinds: VIEW,
+            ago: 0,
+            zero: true,
+            ..page
+        },
+        Page {
+            owned: false,
+            zero: true,
+            kinds: SPAN,
+            ..page
+        },
+        Page {
+            kinds: VIEW | ENTRY,
+            ago: 900,
+            ..page
+        },
         Page { zero: true, ..page },
-        Page { kinds: ROOT | TEXTURE, ago: 0, zero: true, ..page },
+        Page {
+            kinds: ROOT | TEXTURE,
+            ago: 0,
+            zero: true,
+            ..page
+        },
     ]);
     // The third: a texture read it long ago. Of the fourth a span holds one page, of the fifth nobody anything.
-    pages[2 * 128 + 70] = Page { kinds: TEXTURE, ago: IDLE, ..page };
-    pages[3 * 128] = Page { kinds: SPAN, ..page };
+    pages[2 * 128 + 70] = Page {
+        kinds: TEXTURE,
+        ago: IDLE,
+        ..page
+    };
+    pages[3 * 128] = Page {
+        kinds: SPAN,
+        ..page
+    };
     let mut split = Split::default();
     split.add(&pages);
-    let held = [[257, 4, 129, 4], [129, 4, 65, 4], [65, 4, 33, 4], [33, 4, 17, 4], [13, 4, 9, 4], [7, 3, 6, 3]];
-    let is = Split { given_back: 1, zero: [1, 0, 1, 1], idle: [250, 1, 249], used: 1, spanned: 1, idle_pieces: 128, held };
+    let held = [
+        [257, 4, 129, 4],
+        [129, 4, 65, 4],
+        [65, 4, 33, 4],
+        [33, 4, 17, 4],
+        [13, 4, 9, 4],
+        [7, 3, 6, 3],
+    ];
+    let is = Split {
+        given_back: 1,
+        zero: [1, 0, 1, 1],
+        idle: [250, 1, 249],
+        used: 1,
+        spanned: 1,
+        idle_pieces: 128,
+        held,
+    };
     assert_eq!(split, is);
 }
