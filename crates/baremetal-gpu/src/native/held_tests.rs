@@ -3,7 +3,7 @@
 
 use super::*;
 use baremetal_metal::gfx::{
-    hold_encode_thread, set_encode_dispatches, set_encode_draws, set_encode_passes,
+    hold_encode_thread, set_barrier_after, set_encode_dispatches, set_encode_draws, set_encode_passes,
     set_encode_submission, set_encode_thread,
 };
 
@@ -16,6 +16,7 @@ impl Drop for Switched {
         set_encode_dispatches(None);
         set_encode_passes(None);
         set_encode_submission(None);
+        set_barrier_after(None);
     }
 }
 
@@ -43,6 +44,13 @@ fn submissions_whose_passes_are_still_to_be_made_keep_what_they_need() {
 fn submissions_ahead(whole: bool, later: bool) {
     let Some(h) = host() else { return };
     let _switched = Switched;
+    // Only with these two does a submission go to the encode thread with its passes still to be made.
+    let h = if later {
+        set_barrier_after(Some(true));
+        Host::new(Metal::for_shader_test().unwrap().with_residency_sets(true))
+    } else {
+        h
+    };
     set_encode_thread(Some(true));
     set_encode_draws(Some(!whole));
     set_encode_dispatches(Some(!whole));
