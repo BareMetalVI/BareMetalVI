@@ -53,25 +53,30 @@ pub(super) struct Twin<B: GraphicsBackend> {
     pub newer: Cell<u8>,
 }
 
+/// A view's dimension, and its first slice and their number.
+pub(super) type Shape = (Option<ViewDim>, Option<(u32, u32)>);
+
 pub(super) fn preserve_view() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::DEPTH_TWIN_VIEWS)
 }
 
-/// `dim`: the title view's own dimension. An array view of a depth texture with one slice (a spot
-/// light's shadow map) stays one over the twin, or the shader's writes to it are lost.
-pub(super) fn plane_view(format: Format, dim: Option<ViewDim>, mips: Option<(u32, u32)>, swizzle: [u8; 4]) -> ViewDesc {
+/// `shape` (`BAREMETAL_LAMP_SHADOWS`): the title view's own dimension and slices; without it, slice 0.
+/// An array view of a depth texture with one slice (a spot light's shadow map) stays one over the
+/// twin, or the shader's writes to it are lost.
+pub(super) fn plane_view(format: Format, shape: Option<Shape>, mips: Option<(u32, u32)>, swizzle: [u8; 4]) -> ViewDesc {
     let (mips, swizzle) = if preserve_view() {
         (mips.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)), swizzle)
     } else {
         ((0, 1), ViewDesc::IDENTITY)
     };
-    // Every slice: the backend cuts the range to the twin's layers (one for a plain 2D twin).
-    ViewDesc { format, dim, mips, slices: (0, usize::MAX), swizzle }
+    let (dim, slices) = shape.unwrap_or((None, Some((0, 1))));
+    let slices = slices.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize));
+    ViewDesc { format, dim, mips, slices, swizzle }
 }
 
 /// The dimension of an unordered view of a twin's plane. The console's copy of a lamp's still
-/// shadows stores through a 2D array instruction whatever the view, and Metal drops a store to a
-/// view of another dimension.
+/// shadows stores through a 2D array instruction whatever the view, and what a store to a view
+/// of another dimension does is undefined in Metal: the author saw it dropped (#1154), an M5 Pro keeps it.
 /// shortcut: every 2D view of 16-bit depth is taken for that copy's, until a title stores to one
 /// with a plain 2D instruction (#853).
 pub(super) fn plane_dim(format: Format, dim: Option<ViewDim>) -> Option<ViewDim> {
@@ -300,6 +305,39 @@ mod tests {
             metal.read_texture(&twin.planes[1].texture, mip, 0, &mut s, side, 0);
             assert!(d.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == (mip + 1) as f32 / 8.0));
             assert!(s.iter().all(|&p| p == 80 + mip as u8));
+        }
+    }
+
+    /// Each slice of a lamp's map goes into the depth texture and back, to its own place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_depth_arrays_twin_copies_every_slice_both_ways() {
+        use baremetal_backend::backend::ComputeBackend;
+        use baremetal_metal::metal::Metal;
+
+        let metal = Metal::new().expect("Metal device");
+        let desc = TextureDesc {
+            dim: TexDim::D2Array, depth_or_layers: 3, render_target: true, ..TextureDesc::d2(Format::D16Unorm, 8, 8)
+        };
+        let depth = Rc::new(metal.create_texture(&desc).unwrap());
+        let twin = Twin::new(&metal, &depth, &desc).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let slice_of = |n: usize| (0..64u16).flat_map(|i| (i * 7 + n as u16 * 1000).to_ne_bytes()).collect::<Vec<u8>>();
+        for (to_depth, value) in [(true, 1), (false, 2)] {
+            for n in 0..3 {
+                let texels = if to_depth { slice_of(n) } else { vec![0; 128] };
+                metal.upload_texture(&twin.planes[0].texture, 0, n, &texels, 16, 0);
+            }
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes: &[Pass::Blit(twin.copy(to_depth))], signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 10_000));
+        }
+        for n in 0..3 {
+            let mut out = vec![0; 128];
+            metal.read_texture(&twin.planes[0].texture, 0, n, &mut out, 16, 0);
+            assert!(out == slice_of(n), "slice {n}");
         }
     }
 

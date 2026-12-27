@@ -237,6 +237,10 @@ metrics! {
     TwinFastMismatch => ("twin_fast_mismatch", Count),
     // Commands whose twins `BAREMETAL_TWIN_BITS` looked up; `twin` is the time.
     TwinBits => ("twin_bits", Count),
+    // Copies between a 16-bit depth texture (a lamp's shadow map) and its twin, with and without `BAREMETAL_LAMP_SHADOWS`;
+    // the store views it made arrays, 0 without it.
+    LampCopies => ("lamp_copies", Count),
+    LampArrays => ("lamp_arrays", Count),
     EnsureFastRefreshed => ("ensure_fast_refreshed", Count),
     SyncSnapshot => ("sync_snapshot", Ms),
     SubmitPrepTitle => ("submit_segments", Ms),
@@ -1410,7 +1414,7 @@ impl Metric {
                     | Self::RtAgainEqual | Self::RtAgainDiffers
                     | Self::RtCopiedMb | Self::RtForced | Self::RtGivenUp | Self::RtMisread | Self::RtOutGone | Self::RtOutLost | Self::RtOutNone
                     | Self::RefreshesLeft | Self::FenceOfflockHits
-                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::TwinFastMismatch
+                    | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::LampCopies | Self::LampArrays | Self::TwinFastMismatch
                     | Self::PassesCompute | Self::PassesRender | Self::PassesBlit | Self::PassesClear
                     | Self::ClearsFolded | Self::GateEncoders
                     | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag

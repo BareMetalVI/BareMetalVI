@@ -372,6 +372,8 @@ super::switches! {
         "1: also over slots of memory not noted and maps during the read; verify compares each slot (exp. 2027-01-26)", requires KEEP_COVER;
     KEEP_TYPED_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a table read again can make a typed view that an earlier command reads a plain buffer (expires 14 days after merge)";
+    LAMP_SHADOWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: lamps' shadow maps lose still shadows in arrays, and lighting misses what is drawn on top (#1154, exp. 2027-01-27)";
     LIGHT_LAYERS: Bool = "off", Gpu, Experimental, Number,
         "Each light of a light volume pass is drawn into a layer of its own, so that the GPU overlaps them (expires 2027-01-25)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,

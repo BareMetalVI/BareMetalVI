@@ -4652,7 +4652,7 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
         let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
         let expected = ViewDesc {
-            format: Format::R32Float, dim: Some(ViewDim::D2), mips, slices: (0, usize::MAX), swizzle: [4, 5, 0, 1],
+            format: Format::R32Float, dim: None, mips, slices: (0, 1), swizzle: [4, 5, 0, 1],
         };
         assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
     }
@@ -4673,7 +4673,8 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
 #[test]
 fn a_depth_array_written_through_an_array_view_gets_an_array_twin() {
     use crate::descriptor::View;
-    let h = NativeHost::new(Recording::default());
+    let mut h = NativeHost::new(Recording::default());
+    h.lamp_shadows = true;
     let records = [0u32; 8];
     let start = records.as_ptr() as u64;
     let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
@@ -4695,13 +4696,50 @@ fn a_depth_array_written_through_an_array_view_gets_an_array_twin() {
     crate::descriptor::forget(key);
 }
 
+/// `BAREMETAL_LAMP_SHADOWS`: a view of some slices stores to these, not to the first ones; without the
+/// switch an array has no twin and a map of one slice is stored to as 2D, as before.
+#[test]
+fn a_view_of_some_slices_of_a_depth_array_shows_these_in_the_twin() {
+    use crate::descriptor::View;
+    for (on, layers, view, expected) in [
+        (true, 6, [56, 5, 0, 2, 3, 0, 0, 0, 0, 0], Some((Some(ViewDim::D2Array), (2, 3)))),
+        (true, 1, [56, 4, 0, 0, 0, 0, 0, 0, 0, 0], Some((Some(ViewDim::D2Array), (0, 1)))),
+        (false, 6, [56, 5, 0, 2, 3, 0, 0, 0, 0, 0], None),
+        (false, 1, [56, 4, 0, 0, 0, 0, 0, 0, 0, 0], Some((None, (0, 1)))),
+    ] {
+        let mut h = NativeHost::new(Recording::default());
+        h.lamp_shadows = on;
+        h.backend.capture_details.set(true);
+        let records = [0u32; 8];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        let key = start as usize;
+        let dim = if layers > 1 { TexDim::D2Array } else { TexDim::D2 };
+        let desc = TextureDesc { dim, depth_or_layers: layers, ..TextureDesc::d2(Format::D16Unorm, 8, 8) };
+        let depth = h.texture(&desc).unwrap();
+        h.register_texture(key, &depth);
+        h.register_depth(key, &depth, &desc);
+        crate::descriptor::record(start, View::Unordered(key, 0, Some(view)));
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(h.twins.borrow().get(&key).is_some_and(Option::is_some), expected.is_some());
+        if let Some((dim, slices)) = expected {
+            let EntryDetail::Image(Some(view), _) = *h.backend.capture_descriptor(&heap.heap, 0).2.unwrap() else {
+                panic!("a view of the twin");
+            };
+            assert_eq!((view.format, view.dim, view.slices), (Format::R16Unorm, dim, slices));
+        }
+        crate::descriptor::forget(key);
+    }
+}
+
 /// A lamp's shadow map of one slice: the title views it as 2D for writing, and its copy stores with
 /// a 2D array instruction. Lighting reads the depth texture, which later draws add to.
 #[test]
 fn a_one_slice_shadow_map_is_written_as_an_array_and_read_as_depth() {
     use crate::descriptor::View;
     for dimension in [4, 5] {
-        let h = NativeHost::new(Recording::default());
+        let mut h = NativeHost::new(Recording::default());
+        h.lamp_shadows = true;
         h.backend.capture_details.set(true);
         let records = [0u32; 16];
         let start = records.as_ptr() as u64;
