@@ -508,6 +508,13 @@ metrics! {
     CoverChecked => ("cover_checked", Count),
     // `BAREMETAL_KEEP_COVER`: commands that found a span or a resource made or gone since their slots were read, and readings.
     CoverMade => ("cover_made", Count),
+    // `BAREMETAL_COVER_AGAIN`: readings of the tables of all commands to come, their time (in `slot_time` and `prep_remirror`
+    // too), and the commands these covered; `verify`: those compared with their own scan, and the slots that differ.
+    CoverAgain => ("cover_again", Count),
+    CoverAgainMs => ("cover_again_ms", Ms),
+    CoverAgainUsed => ("cover_again_used", Count),
+    CoverAgainChecked => ("cover_again_checked", Count),
+    CoverAgainDiffers => ("cover_again_differs", Count),
     // KEEP_COVER_LOCAL: commands by first loss, then clean candidates and verification differences.
     LateWritten => ("late_written", Count),
     LateIncomplete => ("late_incomplete", Count),
@@ -1346,7 +1353,7 @@ impl Metric {
                     | Self::SlotThreadsTime | Self::SlotThreadsUsed | Self::SlotThreadsAlone | Self::SlotThreadsDiffer | Self::SlotThreadsByChip
                     | Self::Spans | Self::SpanLooks | Self::SpanDiffers | Self::SpanOther
                     | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
-                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
+                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::CoverAgain | Self::CoverAgainMs | Self::CoverAgainUsed | Self::CoverAgainChecked | Self::CoverAgainDiffers | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
                     | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::CacheEvictions | Self::CacheKept | Self::MirrorIndexTrims | Self::MirrorIndexWrong

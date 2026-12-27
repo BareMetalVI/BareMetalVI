@@ -20,6 +20,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+#[path = "cover_again.rs"]
+mod cover_again;
 #[path = "draw_tables.rs"]
 mod draw_tables;
 #[path = "early_reuse.rs"]
@@ -74,6 +76,8 @@ pub(super) struct SlotRuns<F> {
     /// `BAREMETAL_KEEP_COVER_LOCAL` at the start ([`Self::local`]).
     local: PrepMode,
     loss: Cell<Option<Metric>>,
+    /// `BAREMETAL_COVER_AGAIN`.
+    again: cover_again::Again,
     reach: RefCell<keep_cover::Reach>,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
@@ -119,7 +123,7 @@ impl<F> SlotRuns<F> {
             copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
             threads: slot_threads::Threads::launch(), pieces: baremetal_core::switches::SLOT_PIECES.on(),
             keep: baremetal_core::switches::KEEP_COVER.on(),
-            local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None),
+            local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None), again: cover_again::Again::new(),
             wide: PrepMode::read(&baremetal_core::switches::KEEP_COVER_WIDE), reach: RefCell::default(),
             on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
@@ -896,6 +900,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if on {
             self.read_slots(lists);
         } else {
+            self.slots.again.forget();
             self.claim_queued_guest_views();
             self.read_picked(lists);
         }
@@ -925,7 +930,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             *reads
         });
         let mut picks = let_go_again::Picks::new();
+        let mut tables = self.slots.again.begin();
+        let mut commands = 0;
         for (root, binding) in self.table_commands(lists) {
+            commands += 1;
             self.note_picks(root, binding, &mut picks);
             let typed = TypedReads::of(binding);
             for (slot, r) in root.iter().enumerate() {
@@ -937,9 +945,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // Without a binding a command makes a texel buffer of each one it can.
                 let typed = if binding.is_none() { TypedPromote::All } else { typed.table(slot, *first) };
-                if !span.is_empty() { gathered.of(self, heap).2.add(span, typed); }
+                if span.is_empty() { continue; }
+                gathered.of(self, heap).2.add(span.clone(), typed);
+                if let Some(tables) = &mut tables { tables.push((commands - 1, gathered.last as u32, span.start as u32..span.end as u32)); }
             }
         }
+        drop(tables);
+        self.slots.again.gathered(commands);
         for (heap, slot) in &picks.slots { gathered.of(self, heap).2.add(*slot..slot + 1, TypedPromote::None); }
         let Gathered { mut heaps, spare, .. } = gathered;
         heaps.iter_mut().for_each(|h| h.2.sort());
