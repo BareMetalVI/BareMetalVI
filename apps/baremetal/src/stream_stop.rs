@@ -72,7 +72,7 @@ unsafe extern "C" fn aside(_c: *mut Cpu) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baremetal_core::switches::{LIFT_DIR, STREAM_POOL_MB};
+    use baremetal_core::switches::{LIFT_DIR, STREAM_POOL_MB, STREAM_SQUEEZE_STEP_MB};
     use baremetal_hle::modules::xmem_physical::stream_pool;
 
     /// One pass of the title's own regulator, called as the title calls it, on the title's own image with the data made by
@@ -211,27 +211,33 @@ mod tests {
     #[test]
     #[ignore = "needs the lifted title: BAREMETAL_LIFT_DIR, with the file it was lifted from in input/"]
     fn the_title_stops_itself_without_the_cure_only() {
-        let run = |go_on: &str, floor: &str| {
+        let run = |go_on: &str, floor: &str, step: &str| {
             let test = "stream_stop::tests::a_pass_in_a_full_pool";
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "--nocapture", test])
                 .env(STREAM_POOL_MB.name, "2000")
                 .env(STREAM_POOL_GO_ON.name, go_on)
                 .env(STREAM_SQUEEZE_FLOOR_MB.name, floor)
+                .env(STREAM_SQUEEZE_STEP_MB.name, step)
                 .output()
                 .unwrap();
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
-            eprintln!("-- with {go_on}, floor {floor}: {}\n{said}", out.status);
+            eprintln!("-- with {go_on}, floor {floor}, step {step}: {}\n{said}", out.status);
             assert!(said.contains("the pass begins"));
             (out.status.success(), said)
         };
-        let (went_on, said) = run("0", "0");
+        let (went_on, said) = run("0", "0", "");
         assert!(!went_on && said.contains("int3/ud2 (in f_2279a30"));
         assert!(said.contains("a worker has counted what is missing"));
-        let (went_on, said) = run("1", "0");
+        let (went_on, said) = run("1", "0", "");
         assert!(went_on && said.contains("the pass has ended, 0 in vain"));
         assert!(said.contains("texture levels give way by 2000 MiB"));
-        let (went_on, said) = run("1", "256");
+        let (went_on, said) = run("1", "256", "");
+        assert!(went_on && said.contains("texture levels give way by 0 MiB"));
+        // With a lower floor than there is: down to it at once, or not yet.
+        let (went_on, said) = run("1", "100", "");
+        assert!(went_on && said.contains("texture levels give way by 70 MiB"));
+        let (went_on, said) = run("1", "100", "64");
         assert!(went_on && said.contains("texture levels give way by 0 MiB"));
     }
 }
