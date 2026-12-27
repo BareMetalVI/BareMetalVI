@@ -202,10 +202,10 @@ final class ChoicesTests: XCTestCase {
         }
     }
 
-    func testAnM4MaxStartsWithoutRays() {
+    func testAnM4MaxStartsWithRays() {
         let mac = Mac(chip: "Apple M4 Max", gpuCores: 40, memoryGB: 64)
-        XCTAssertEqual(Preset.recommended(for: mac).preset, .speed)
-        XCTAssertFalse(Choices.hasRays(ChoiceContext(mac: mac)))
+        XCTAssertEqual(Preset.recommended(for: mac).preset, .quality)
+        XCTAssertTrue(Choices.hasRays(ChoiceContext(mac: mac)))
     }
 
     func testEachChoiceIsOneLine() {

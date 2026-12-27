@@ -83,7 +83,7 @@ Our own estimates, not measurements, for version 11 with `--hardware-rays`. Last
 | Loading into the world | `████████░░` | 80% | The first start is long, because code and shaders are made once |
 | Picture in the world | `████████░░` | 85% | An object can be black or missing for one picture, rarely. In about 1 of 60 starts some near plants are missing |
 | Light | `████████░░` | 80% | Works indoors and outdoors with ray tracing. Without it, indoors is still dark |
-| Stability in the world | `███████░░░` | 70% | No GPU error in our latest drives. An M4 Max hangs with ray tracing, and rare crashes remain |
+| Stability in the world | `███████░░░` | 70% | No GPU error in our latest drives. One M4 Max hung with ray tracing in an earlier version, and rare crashes remain |
 | Frame rate in the world | `████████░░` | 78% | 23.5 fps on average over the four places above; the goal is 30 |
 | Macs with 16 and 18 GB | `██████░░░░` | 65% | It fits in our test. Stutters in the city are next |
 | Native arm64 (translated title) | `█████████░` | 90% | Every start runs on it. The one-time translation is slow |
@@ -91,7 +91,7 @@ Our own estimates, not measurements, for version 11 with `--hardware-rays`. Last
 
 ### Known problems
 
-- **M4 Max: play without `--hardware-rays` for now.** On a tester's M4 Max (40 GPU cores, 48 GB) the graphics chip hangs about a minute into the world with it, and does not without it. We are working on it.
+- **M4 Max: `--hardware-rays` is on again.** On one tester's M4 Max (40 GPU cores, 48 GB) the graphics chip hung about a minute into the world with it in an earlier version. Others play with it. If yours hangs, turn ray tracing off and send us the log.
 - A few short gaps in the sound while driving, more when something heavy runs beside the title.
 - "Couldn't autosave" can appear in a new game. Save by hand from the pause menu.
 - An object can be black or missing for one picture, and the background of a help text can have a wrong colour. In about 1 of 60 starts some near plants are missing, and in some sessions plants are stretched.
@@ -142,7 +142,7 @@ The script checks the Xcode command line tools, rustup and the Metal Shader Conv
 tools/macos/run-native.sh --hardware-rays "/path/to/your/title/folder"
 ```
 
-**With an M1 or M2, and with an M4 Max for now**, start without the option:
+**With an M1 or M2**, start without the option:
 
 ```bash
 tools/macos/run-native.sh "/path/to/your/title/folder"

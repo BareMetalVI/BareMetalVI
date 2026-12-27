@@ -8,9 +8,6 @@ struct Mac: Equatable {
     var gpuCores: Int?
     var memoryGB: Int
 
-    /// A tester's M4 Max stopped with a graphics fault about a minute into the world with ray tracing, and did not
-    /// without it (README, known problems). Delete this when it is cured.
-    var raysHang: Bool { chip == "Apple M4 Max" }
     /// The number after the M; 0 for a name of another form.
     var generation: Int { chip.firstMatch(of: /^Apple M(\d+)/).flatMap { Int($0.1) } ?? 0 }
     var text: String {
@@ -90,7 +87,6 @@ enum Choices {
                          blocked: { context in
                              if !context.hasHardwareRays { return "This build is too old for it. Get a newer one in Settings, Builds." }
                              if context.mac.generation < 3 { return "Needs an M3 or newer: older chips cannot trace rays in hardware." }
-                             if context.mac.raysHang { return "For now the graphics chip of an M4 Max can hang with it." }
                              return context.mac.memoryGB < 16 ? "Needs at least 16 GB of memory." : nil
                          }),
         ]),
@@ -312,7 +308,6 @@ enum Preset: String, Codable, CaseIterable, Identifiable {
             return (.speed, "For Macs with less than 24 GB this is a first test version: expect stutters, pauses, and that the game may quit by itself.")
         }
         if mac.generation < 3 { return (.speed, "This chip cannot trace rays in hardware.") }
-        if mac.raysHang { return (.speed, "For now the graphics chip of an M4 Max can hang with ray tracing.") }
         if mac.memoryGB < 32 || (mac.gpuCores ?? 0) < 14 { return (.balanced, "It leaves the graphics chip and the memory more room than Best Picture.") }
         return (.quality, "We test on a Mac like this.")
     }
