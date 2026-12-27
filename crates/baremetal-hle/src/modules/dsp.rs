@@ -9,28 +9,22 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed from the title's own impulse
-//! response: the hardware takes it already in its own partitioned
-//! frequency-domain layout, which is not known, so `StreamDesc::ir` is not
-//! read. With `BAREMETAL_GUESS_DSP=1`, a convolution stream instead gets a
-//! short synthetic decaying-noise tail (see `synthetic_ir`), carried across
-//! blocks so it does not reset at every block boundary; this is a CPU
-//! fallback approximation of reverb coloration, not the title's actual
-//! effect, and without the variable set the output is silence as before.
-//! Other block transforms stay silent either way: their shape is unknown.
+//! A mono convolution stream is computed with the title's own impulse response, which it hands over as
+//! spectra (`title_spectra`) and fills in between activation and the first command. A response of
+//! another layout, a stereo stream (the title asks for none) and the other block transforms, whose shape
+//! is unknown, stay silent; `BAREMETAL_GUESS_DSP=1` gives such a convolution stream a short synthetic
+//! decaying-noise tail (`synthetic_ir`) instead.
 //!
 //! With `BAREMETAL_DUMP_DSP=<dir>` set at activation, each stream's own
-//! impulse response is captured to `<dir>/stream<n>_ir.f32` and every
+//! impulse response is, at its first command, captured to `<dir>/stream<n>_ir.f32` and every
 //! command's gains, input block and output block are appended to
 //! `<dir>/stream<n>_blocks.f32` / `_out.f32`, so the guessed convolution can
 //! be checked against what the title actually sends and hears. The capture
 //! files are the title's own audio data: never commit, attach or post them,
 //! as for the shader dumps; each stream's block and output capture stops at
 //! 64 MiB.
-// shortcut: convolution streams get one fixed synthetic decay instead of the
-// title's impulse response, behind BAREMETAL_GUESS_DSP=1 since it is unverified
-// against a real run; other transform kinds stay silent regardless. Upgrade
-// once the hardware's partitioned IR layout is documented.
+// shortcut: every partition is convolved over all its bins; the table that ends a response names fewer for the
+// later ones. Read it if the reverb costs too much of the audio thread.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -90,10 +84,11 @@ pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
-    kind: u32,
     /// Uniformly partitioned overlap-save FFT convolver for `CONVOLUTION`
     /// streams (preallocated at activation, zero allocations per block).
     convolver: Option<PartitionedConvolver>,
+    /// The title's impulse response, until the first command: the title fills it only after activation.
+    ir: Option<(*const f32, usize)>,
     /// Capture directory and stream number when `BAREMETAL_DUMP_DSP` is set.
     dump: Option<(PathBuf, u32, std::cell::Cell<u64>)>,
     status: Box<Status>,
@@ -163,28 +158,12 @@ fn append_ir(path: &std::path::Path, floats: &[f32]) {
     let _ = file.write_all(&bytes);
 }
 
-/// Writes a convolution stream's own impulse response - the title's bytes,
-/// not the synthetic tail - to `<dir>/stream<n>_ir.f32`, to help settle
-/// the hardware's partitioned IR layout (see `trace_ir`). Off by default;
-/// reads are bounded by `ir_floats` and `DUMP_IR_MAX`.
-fn dump_ir(dir: &std::path::Path, n: u32, desc: &StreamDesc) {
-    let (kind, ir_floats) = (desc.kind, desc.ir_floats as usize);
-    if kind != CONVOLUTION || desc.ir.is_null() {
-        tracing::info!(n, kind, "audio DSP stream has no IR to dump");
-        return;
-    }
-    let len = ir_floats.min(DUMP_IR_MAX);
-    if len < ir_floats {
-        tracing::warn!(ir_floats, dumped = len, "IR dump truncated");
-    }
-    // SAFETY: `len` is bounded by the title's own `ir_floats` count.
-    let ir = unsafe { std::slice::from_raw_parts(desc.ir, len) };
-    append_ir(&dir.join(format!("stream{n}_ir.f32")), ir);
-    tracing::info!(
-        n,
-        ir_floats,
-        "dumped audio DSP stream's own impulse response"
-    );
+/// Writes a convolution stream's own impulse response - the title's bytes, not the synthetic tail - to
+/// `<dir>/stream<n>_ir.f32`, bounded by `DUMP_IR_MAX`.
+fn dump_ir(dir: &std::path::Path, n: u32, ir: &[f32]) {
+    let kept = &ir[..ir.len().min(DUMP_IR_MAX)];
+    append_ir(&dir.join(format!("stream{n}_ir.f32")), kept);
+    tracing::info!(n, ir_floats = ir.len(), dumped = kept.len(), "dumped audio DSP stream's own impulse response");
 }
 
 /// Appends one command's gains and input block to
@@ -215,6 +194,23 @@ fn dump_output(dir: &std::path::Path, n: u32, written: &std::cell::Cell<u64>, ou
 /// at 48 kHz, convolved in the frequency domain via uniformly partitioned
 /// overlap-save FFT so the audio thread pays O(N log N) instead of O(N * TAPS).
 const TAPS: usize = 4800;
+
+/// First word of the `2 * block` floats that end a response; a table of partitions and bands follows, which is not
+/// needed to convolve them all.
+const IR_END: u32 = 0xFFFF_ACE1;
+
+/// What the result is multiplied by. A guess (issue #26), by ear: at 1 a radio in the world was too quiet beside its
+/// surroundings and beside a vehicle's radio.
+const RESPONSE_GAIN: f32 = 2.0;
+
+/// The spectra in a mono stream's impulse response, laid out as [`PartitionedConvolver`] takes them. (Read from the
+/// title's own responses, issue #26: neighbours agree on the block they share, and the first begins with zeros.)
+fn title_spectra(floats: &[f32], block: usize) -> Option<&[f32]> {
+    let size = block * 2;
+    let (parts, end) = floats.split_at(floats.len().checked_sub(size)?);
+    let known = !parts.is_empty() && parts.len() % size == 0 && end[0].to_bits() == IR_END;
+    (known && parts.iter().all(|v| v.is_finite())).then_some(parts)
+}
 
 fn synthetic_ir(len: usize) -> Vec<f32> {
     let mut seed = 0x9E37_79B9_u32;
@@ -341,54 +337,68 @@ impl FftPlan {
     }
 }
 
-/// Uniformly partitioned overlap-save FFT convolver: exact causal FIR
-/// convolution per channel with zero heap allocations on the audio path.
+/// Uniformly partitioned FFT convolver: exact causal FIR convolution per channel with zero heap
+/// allocations on the audio path.
+///
+/// The response is one real FFT of `2 * block` samples for each block, over that block and the one before it. Times the
+/// spectrum of an input block with zeros behind it, its second half is that input's share of a later output block.
+/// Spectra are the bins below `block`, real parts and imaginary parts apart, for the compiler to vectorize; bin `block` is
+/// real, as bin 0 is, and lies in the imaginary part of bin 0.
 struct PartitionedConvolver {
     block: usize,
     channels: usize,
     partitions: usize,
     plan: FftPlan,
-    /// `partitions * fft_size` precomputed IR partition spectra.
-    ir_spectra: Vec<Complex>,
-    /// Per-channel frequency-domain delay line: `channels * partitions * fft_size`.
-    fdl: Vec<Complex>,
+    /// `partitions * 2 * block`: the response.
+    ir_spectra: Vec<f32>,
+    /// Per-channel frequency-domain delay line: `channels * partitions * 2 * block`.
+    fdl: Vec<f32>,
     /// Current write slot in the circular delay line (`0..partitions`).
     cursor: usize,
-    /// Previous `block` input samples per channel (`channels * block`).
-    prev_input: Vec<f32>,
-    /// Reusable FFT/accumulation scratch buffers (`fft_size` each).
+    /// Reusable accumulation (one spectrum) and FFT scratch buffers.
+    acc: Vec<f32>,
     fft_buf: Vec<Complex>,
-    acc_buf: Vec<Complex>,
 }
 
 impl PartitionedConvolver {
+    /// `ir` in samples.
     fn new(block: usize, channels: usize, ir: &[f32]) -> Self {
+        let plan = FftPlan::new(block * 2);
+        let blocks = ir.len().div_ceil(block).max(1);
+        let mut padded = vec![0.0; (blocks + 2) * block];
+        padded[block..block + ir.len()].copy_from_slice(ir);
+        let mut pairs = Vec::with_capacity((blocks + 1) * block * 2);
+        for part in 0..=blocks {
+            let window = &padded[part * block..(part + 2) * block];
+            let mut bins: Vec<_> = window.iter().map(|&v| Complex::new(v, 0.0)).collect();
+            plan.transform(&mut bins, false);
+            bins[0].im = bins[block].re;
+            pairs.extend(bins[..block].iter().flat_map(|c| [c.re, c.im]));
+        }
+        Self::from_spectra(block, channels, &pairs)
+    }
+
+    /// `spectra` as pairs `(re, im)`.
+    fn from_spectra(block: usize, channels: usize, spectra: &[f32]) -> Self {
         debug_assert!(block.is_power_of_two() && block >= 1);
         debug_assert!((1..=2).contains(&channels));
-        let fft_size = block * 2;
-        let partitions = ir.len().div_ceil(block).max(1);
-        let plan = FftPlan::new(fft_size);
-        let mut ir_spectra = vec![Complex::default(); partitions * fft_size];
-        for p in 0..partitions {
-            let dst = &mut ir_spectra[p * fft_size..(p + 1) * fft_size];
-            let start = p * block;
-            let end = (start + block).min(ir.len());
-            for (i, &h) in ir[start..end].iter().enumerate() {
-                dst[i] = Complex::new(h, 0.0);
-            }
-            plan.transform(dst, false);
+        let size = block * 2;
+        let partitions = spectra.len() / size;
+        let mut ir_spectra = Vec::with_capacity(partitions * size);
+        for pairs in spectra.chunks_exact(size) {
+            ir_spectra.extend(pairs.iter().step_by(2));
+            ir_spectra.extend(pairs.iter().skip(1).step_by(2));
         }
         Self {
             block,
             channels,
             partitions,
-            plan,
+            plan: FftPlan::new(size),
             ir_spectra,
-            fdl: vec![Complex::default(); channels * partitions * fft_size],
+            fdl: vec![0.0; channels * partitions * size],
             cursor: 0,
-            prev_input: vec![0.0; channels * block],
-            fft_buf: vec![Complex::default(); fft_size],
-            acc_buf: vec![Complex::default(); fft_size],
+            acc: vec![0.0; size],
+            fft_buf: vec![Complex::default(); size],
         }
     }
 
@@ -409,7 +419,7 @@ impl PartitionedConvolver {
             for (c, &gain) in gains.iter().enumerate().take(channels) {
                 self.load_and_convolve_channel(c, |i| buf[i * channels + c]);
                 for i in 0..block {
-                    buf[i * channels + c] = self.acc_buf[block + i].re * gain;
+                    buf[i * channels + c] = self.fft_buf[block + i].re * gain;
                 }
             }
         self.cursor = (self.cursor + 1) % self.partitions;
@@ -426,45 +436,50 @@ impl PartitionedConvolver {
         for (c, &gain) in gains.iter().enumerate().take(channels) {
             self.load_and_convolve_channel(c, |i| read_in(c, i, channels));
             for i in 0..block {
-                write_out(c, i, channels, self.acc_buf[block + i].re * gain);
+                write_out(c, i, channels, self.fft_buf[block + i].re * gain);
             }
         }
         self.cursor = (self.cursor + 1) % self.partitions;
     }
 
+    /// Leaves the output block in the second half of `fft_buf`.
     fn load_and_convolve_channel(&mut self, c: usize, read_sample: impl Fn(usize) -> f32) {
-        let block = self.block;
-        let fft_size = block * 2;
-        let partitions = self.partitions;
-
-        let prev = &mut self.prev_input[c * block..(c + 1) * block];
-        for (i, &s) in prev.iter().enumerate() {
-            self.fft_buf[i] = Complex::new(s, 0.0);
-        }
-        for (i, p) in prev.iter_mut().enumerate() {
-            let s = read_sample(i);
-            self.fft_buf[block + i] = Complex::new(s, 0.0);
-            *p = s;
+        let (block, size, partitions) = (self.block, self.block * 2, self.partitions);
+        for (i, bin) in self.fft_buf.iter_mut().enumerate() {
+            *bin = Complex::new(if i < block { read_sample(i) } else { 0.0 }, 0.0);
         }
         self.plan.transform(&mut self.fft_buf, false);
 
-        let fdl_base = c * partitions * fft_size;
-        let slot_start = fdl_base + self.cursor * fft_size;
-        self.fdl[slot_start..slot_start + fft_size].copy_from_slice(&self.fft_buf);
+        let fdl = &mut self.fdl[c * partitions * size..(c + 1) * partitions * size];
+        let (re, im) = fdl[self.cursor * size..(self.cursor + 1) * size].split_at_mut(block);
+        for ((re, im), bin) in re.iter_mut().zip(im.iter_mut()).zip(&self.fft_buf) {
+            (*re, *im) = (bin.re, bin.im);
+        }
+        im[0] = self.fft_buf[block].re;
 
-        self.acc_buf.fill(Complex::default());
-        for p in 0..partitions {
+        self.acc.fill(0.0);
+        let (acc_re, acc_im) = self.acc.split_at_mut(block);
+        let (mut first, mut last) = (0.0, 0.0);
+        for (p, h) in self.ir_spectra.chunks_exact(size).enumerate() {
             let slot = (self.cursor + partitions - p) % partitions;
-            let x = &self.fdl[fdl_base + slot * fft_size..fdl_base + (slot + 1) * fft_size];
-            let h = &self.ir_spectra[p * fft_size..(p + 1) * fft_size];
-            for k in 0..fft_size {
-                let prod = x[k].mul(h[k]);
-                self.acc_buf[k].re += prod.re;
-                self.acc_buf[k].im += prod.im;
+            let (x_re, x_im) = fdl[slot * size..(slot + 1) * size].split_at(block);
+            let (h_re, h_im) = h.split_at(block);
+            first += x_re[0] * h_re[0];
+            last += x_im[0] * h_im[0];
+            for k in 0..block {
+                acc_re[k] += x_re[k] * h_re[k] - x_im[k] * h_im[k];
+                acc_im[k] += x_re[k] * h_im[k] + x_im[k] * h_re[k];
             }
         }
 
-        self.plan.transform(&mut self.acc_buf, true);
+        // Input and response are real: the upper bins mirror the lower ones.
+        self.fft_buf[0] = Complex::new(first, 0.0);
+        self.fft_buf[block] = Complex::new(last, 0.0);
+        for k in 1..block {
+            self.fft_buf[k] = Complex::new(acc_re[k], acc_im[k]);
+            self.fft_buf[size - k] = Complex::new(acc_re[k], -acc_im[k]);
+        }
+        self.plan.transform(&mut self.fft_buf, true);
     }
 }
 
@@ -621,7 +636,6 @@ pub extern "system" fn XDspActivate(
     let dump = dump_dir().map(|dir| {
         if std::fs::create_dir_all(&dir).is_ok() {
             let n = DUMP_ID.fetch_add(1, Ordering::Relaxed);
-            dump_ir(&dir, n, desc);
             Some((dir, n, std::cell::Cell::new(0u64)))
         } else {
             tracing::warn!(?dir, "audio DSP dump directory unusable");
@@ -638,7 +652,7 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let convolver = (kind == CONVOLUTION).then(|| {
+    let convolver = (kind == CONVOLUTION && guess_dsp()).then(|| {
         let ir = synthetic_ir(TAPS);
         PartitionedConvolver::new(frames as usize, channels as usize, &ir)
     });
@@ -646,8 +660,8 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        kind,
         convolver,
+        ir: (kind == CONVOLUTION && !desc.ir.is_null()).then_some((desc.ir, desc.ir_floats as usize)),
         dump,
         status: Box::new(Status {
             submitted: 0,
@@ -699,10 +713,24 @@ pub extern "system" fn XDspSubmitCommand(
         };
         dump_block(dir, *n, written, command.gains, input);
     }
+    if let Some((ir, len)) = stream.ir.take() {
+        // SAFETY: the title's response, which its stream reads for as long as it is active.
+        let ir = unsafe { std::slice::from_raw_parts(ir, len) };
+        if let Some((dir, n, _)) = &stream.dump {
+            dump_ir(dir, *n, ir);
+        }
+        let block = stream.frames as usize;
+        match title_spectra(ir, block).filter(|_| stream.channels == 1) {
+            Some(spectra) => {
+                let mut convolver = PartitionedConvolver::from_spectra(block, 1, spectra);
+                convolver.ir_spectra.iter_mut().for_each(|v| *v *= RESPONSE_GAIN);
+                stream.convolver = Some(convolver);
+            }
+            None => tracing::warn!(len, block, "audio DSP: the layout of this impulse response is not known"),
+        }
+    }
     if !command.output.is_null() {
-        if guess_dsp()
-            && stream.kind == CONVOLUTION
-            && !command.input.is_null()
+        if !command.input.is_null()
             && let Some(convolver) = stream.convolver.as_mut()
         {
             if std::ptr::eq(command.input, command.output) {
@@ -968,6 +996,53 @@ mod tests {
         assert_eq!(XDspDisconnect(dsp), S_OK);
         DUMP_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A response as the title hands it over, filled in after activation: what comes back is the convolution with it.
+    #[test]
+    fn a_mono_stream_convolves_with_the_titles_own_response() {
+        const BLOCK: usize = 0x200;
+        let noise = |seed: u32, len: usize| -> Vec<f32> {
+            let mut s = seed;
+            (0..len).map(|_| { s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); (s >> 16) as f32 / 65_536.0 - 0.5 }).collect()
+        };
+        let ir = noise(7, 3 * BLOCK);
+        let plan = FftPlan::new(2 * BLOCK);
+        let padded = [vec![0.0; BLOCK], ir.clone(), vec![0.0; BLOCK]].concat();
+        let mut spectra = Vec::new();
+        for at in (0..=ir.len()).step_by(BLOCK) {
+            let mut bins: Vec<_> = padded[at..at + 2 * BLOCK].iter().map(|&v| Complex::new(v, 0.0)).collect();
+            plan.transform(&mut bins, false);
+            bins[0].im = bins[BLOCK].re;
+            spectra.extend(bins[..BLOCK].iter().flat_map(|c| [c.re, c.im]));
+        }
+        spectra.push(f32::from_bits(IR_END));
+        spectra.resize(5 * 2 * BLOCK, 0.0);
+
+        let mut dsp = std::ptr::null_mut();
+        let mut memory = 0u64;
+        let base = std::ptr::from_mut(&mut memory).cast();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base, 0x1_0000, 30, 1, 1, &mut dsp), S_OK);
+        let mut held = vec![0f32; spectra.len()];
+        let desc = StreamDesc {
+            kind: CONVOLUTION, options: 0, frames: BLOCK as u32, channels: 1, ir_floats: held.len() as u32, ir: held.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        held.copy_from_slice(&spectra);
+        let input = noise(9, 5 * BLOCK);
+        let mut output = vec![1f32; input.len()];
+        for (input, output) in input.chunks(BLOCK).zip(output.chunks_mut(BLOCK)) {
+            let command = Command { gains: [1.0; 2], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
+            assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+        }
+        let mut expected = vec![0f32; input.len()];
+        convolve_merged(&input, 0, 1, &ir, [RESPONSE_GAIN; 2], &mut expected);
+        let worst = output.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-3, "off by {worst}");
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+        assert!(title_spectra(&spectra[..spectra.len() - 1], BLOCK).is_none(), "another layout");
     }
 
     #[test]

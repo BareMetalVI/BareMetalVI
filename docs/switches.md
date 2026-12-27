@@ -91,7 +91,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DSTORAGE_REUSE_FILE_INPUT` | bool | off | only 1 | experimental | Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15) |
 | `BAREMETAL_DUMP_BCPACK` | string | unset | value | diagnostic | Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded |
 | `BAREMETAL_DUMP_DSP` | string | unset | value | diagnostic | Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files |
-| `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent |
+| `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | A synthetic reverb tail for convolution streams whose own impulse response cannot be read; off: silence |
 | `BAREMETAL_HANDLES_RWLOCK` | bool | on | unless 0 | kill switch | Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824) |
 | `BAREMETAL_INPUT_LATCH` | bool | off | value | experimental | Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off |
 | `BAREMETAL_KEYS` | list | unset | value | stable | Scripted input: &lt;seconds&gt;:&lt;key&gt;[:&lt;held&gt;],... holds each key that long (0.2 s) at that time after input starts |
