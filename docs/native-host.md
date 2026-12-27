@@ -896,7 +896,7 @@ cached; compositing needs no intermediate texture, per-frame resource allocation
 
 <a name="reverb-and-convolution-dsp-chaddll-a-cpu-fallback-baremetal_guess_dsp1"></a>
 
-[Reverb and convolution DSP (`chad.dll`), a CPU fallback (`BAREMETAL_GUESS_DSP=1`)](native-host-platform.md#reverb-and-convolution-dsp-chaddll-a-cpu-fallback-baremetal_guess_dsp1)
+[Reverb and convolution DSP (`chad.dll`)](native-host-platform.md#reverb-and-convolution-dsp-chaddll)
 
 <a name="depth-stencil-textures-are-not-watched-or-uploaded-from-cpu-memory"></a>
 

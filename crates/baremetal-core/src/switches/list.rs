@@ -116,7 +116,7 @@ super::switches! {
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,
-        "Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent";
+        "A synthetic reverb tail for convolution streams whose own impulse response cannot be read; off: silence";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
         "Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824)";
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
@@ -137,6 +137,8 @@ super::switches! {
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
+    SOUND_THREADS: Enum = "0", Hle, Experimental, Value,
+        "Real-time sound clock, title's sound threads at priority 46 (1) or 44, below submit and encode (2) (expires 2027-01-10)";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
     STREAM_POOL_GO_ON: Bool = "off", Hle, Experimental, OnlyOne,

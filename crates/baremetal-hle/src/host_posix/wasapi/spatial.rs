@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
+use crate::sound;
+
 use super::{
     DEVICE_CHANNELS, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, IID_UNKNOWN,
     MIX_RATE, Output, S_OK, STEREO, Shared, Simple, coreaudio, guid, leak, lock, parse_format, put,
@@ -238,6 +240,7 @@ impl Clock {
         let thread = std::thread::spawn(move || {
             let mut next = Instant::now();
             while !flag.load(Ordering::Acquire) {
+                sound::keep_priority(true);
                 let (event, wait) = shared.tick();
                 if let Some(event) = event {
                     signal(event);
@@ -245,6 +248,7 @@ impl Clock {
                 // A late tick does not bring the next one closer than half a wait.
                 next = (next + wait).max(Instant::now() + wait / 2);
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                sound::CLOCK_LATE.add(next.elapsed());
             }
         });
         Clock {
@@ -300,6 +304,7 @@ extern "efiapi" fn activate_stream(
         return super::AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
     let shared = Shared::new(STEREO, PERIOD * 5, PERIOD);
+    shared.log();
     lock(&shared.state).event = event;
     let render = shared.clone();
     let output = coreaudio::open_default(
@@ -440,6 +445,7 @@ extern "efiapi" fn stream_end(this: *mut Stream) -> HRESULT {
     if !s.updating.swap(false, Ordering::AcqRel) {
         return SPTLAUDCLNT_E_OUT_OF_ORDER;
     }
+    sound::title_thread("output");
     let (mixed, ended_dynamic) = {
         let mut objects = lock(&s.objects);
         let (mixed, ended_dynamic) = mix_pass(&objects);
@@ -453,6 +459,8 @@ extern "efiapi" fn stream_end(this: *mut Stream) -> HRESULT {
     // grow the queue without bound.
     if s.shared.padding() < PERIOD * 8 {
         s.shared.push(&mixed);
+    } else {
+        sound::DROPPED.add(1);
     }
     S_OK
 }
