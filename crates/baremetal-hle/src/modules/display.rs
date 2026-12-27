@@ -121,15 +121,6 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
 
 extern "system" fn close_deferral(_: This, _handle: *mut c_void) {}
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `baremetal_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::info!("screenshot not taken");
-    NOT_SUPPORTED
-}
-
 static HDR_VTABLE: Methods<5> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -151,15 +142,27 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),    // 0x18 diagnostic screenshot
-    missing::<4> as *const (),    // 0x20 diagnostic clip
-    take_screenshot as *const (), // 0x28
+    missing::<3> as *const (),            // 0x18 diagnostic screenshot
+    missing::<4> as *const (),            // 0x20 diagnostic clip
+    super::screenshot::take as *const (), // 0x28
 ]);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn the_title_reaches_the_screenshot_call() {
+        use super::super::screenshot::Taken;
+        type Take = extern "system" fn(This, *const c_void, *mut Taken) -> HRESULT;
+        let take = method::<Take>(&CAPTURE_OBJECT, 0x28);
+        let null = std::ptr::null();
+        assert_eq!(
+            take(&CAPTURE_OBJECT, null, std::ptr::null_mut()),
+            super::super::xasync::E_INVALIDARG
+        );
+    }
 
     #[test]
     fn sdr_and_display_deferrals() {
