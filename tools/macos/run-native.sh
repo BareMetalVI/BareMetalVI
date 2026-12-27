@@ -212,6 +212,8 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1
     # A film's texture is looked at with one read of its last page, not hashed.
     BAREMETAL_FILMS_FAST_LOOK=1
+    # The sound clock keeps its beat, and the title's mixer goes ahead of its other jobs: else the sound is choppy.
+    BAREMETAL_SOUND_THREADS=2
     # Made pictures on a queue of their own. Without frame generation it does nothing.
     BAREMETAL_PRESENT_BESIDE=2
     # The screen: a picture waits for the next refresh, so none is torn. The controls answer about 16 ms later.
