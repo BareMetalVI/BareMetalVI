@@ -841,7 +841,7 @@ test_low_memory_settings() {
     for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
       grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting: $arguments"
     done
-    for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_FRESH_PAGES=1; do
+    for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64 BAREMETAL_FRESH_PAGES=1; do
       [[ $(grep -c "^$setting\$" "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong $setting: $arguments"
     done
     # The interface's plane reaches the title only: a lift made for it would be a second one.

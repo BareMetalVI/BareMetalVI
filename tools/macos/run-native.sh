@@ -230,7 +230,8 @@ if [[ -n "$hardware_rays" ]]; then
     settings+=(BAREMETAL_SLOT_PIECES=1)
     settings+=(BAREMETAL_BLANK_SHARE=1) # as from 24 GB on
     # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
-    settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256)
+    # They go there bit by bit, the least important first: else a wall in front of a player who stands still blurs again and again.
+    settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64)
     # More that goes back when nothing uses it, and guest stacks in pages of their own.
     settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
     # After a slow picture the updates in place stop for 5 s at first, not for 60.
