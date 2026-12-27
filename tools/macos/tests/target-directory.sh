@@ -734,6 +734,18 @@ test_lift_settings_key() {
   [[ "$a" == "$b" ]] || fail "equal patches got different lift folders"
   b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=0.75 BAREMETAL_UPSCALER=7 default_lift_dir "$input")
   [[ "$a" != "$b" ]] || fail "another render scale reused the lift folder"
+  # The loader trims each number, but never joins digits across a space.
+  a=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_OUTPUT=1280x720 default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_OUTPUT='  +01280 X 0720 ' default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "equivalent dimensions got different lift folders"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_OUTPUT='12 80x720' default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "an invalid width reused the 720p lift"
+  a=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE=' 0.75 ' default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_RENDER_SCALE='0.7 5' default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "an invalid render scale reused a scaled lift"
+  a=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=0.125 default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA='0.1 25' default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "an invalid delta reused a patched lift"
   # The frame delta clamp: the title's own (or none) keeps the key, each patching value has its own.
   a=$(source "$repo/tools/macos/native-binary.sh" && default_lift_dir "$input")
   b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=0.0667 default_lift_dir "$input")

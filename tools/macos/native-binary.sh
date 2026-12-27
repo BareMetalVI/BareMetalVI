@@ -56,13 +56,18 @@ lift_root() {
 # patch the same bytes share a key: 1 and 1.0, upscaler 7, 9 and 9-check. Empty: not patched.
 lift_settings() {
   local output scale upscaler watchdog=1 delta
-  local ws='[[:space:]]*' float='^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$'
-  output=$(printf '%s' "${BAREMETAL_OUTPUT:-1280x720}" | tr -d '[:space:]' | tr X x)
+  local ws='[[:space:]]*' dimension='[+]?0*([1-9][0-9]*)'
+  local float='[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?'
+  # Like resolution.rs, trim around each number. Removing all whitespace turns
+  # invalid input such as '12 80x720' into the key of a valid patch.
+  output=
+  if [[ ${BAREMETAL_OUTPUT:-1280x720} =~ ^${ws}${dimension}${ws}[xX]${ws}${dimension}${ws}$ ]]; then
+    output="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
+  fi
   case $output in 1920x1080|2560x1440|1280x720|1664x936|3840x2160) ;; *) output= ;; esac
-  scale=$(printf '%s' "${BAREMETAL_RENDER_SCALE:-}" | tr -d '[:space:]')
   # The f32 the patch writes, in the 9 digits that name it.
-  if [[ $scale =~ $float ]]; then
-    scale=$(/usr/bin/perl -e '$s = unpack("f", pack("f", $ARGV[0])); printf("%.9g", $s) if $s >= 0.5 && $s <= 1' "$scale")
+  if [[ ${BAREMETAL_RENDER_SCALE-} =~ ^${ws}($float)${ws}$ ]]; then
+    scale=$(/usr/bin/perl -e '$s = unpack("f", pack("f", $ARGV[0])); printf("%.9g", $s) if $s >= 0.5 && $s <= 1' "${BASH_REMATCH[1]}")
   else
     scale=
   fi
@@ -80,9 +85,8 @@ lift_settings() {
   printf 'BAREMETAL_UPSCALER=%s\n' "$upscaler"
   printf 'BAREMETAL_NO_HANG_WATCHDOG=%s\n' "$watchdog"
   # Experimental (frame_delta.rs): only a patching value is named, so lifts without it keep their key.
-  delta=$(printf '%s' "${BAREMETAL_MAX_FRAME_DELTA:-}" | tr -d '[:space:]')
-  if [[ $delta =~ $float ]]; then
-    delta=$(/usr/bin/perl -e 'for (qw(0.1 0.125 0.1333 0.2 0.25)) { if (abs($ARGV[0] - $_) < 0.0005) { print; last } }' "$delta")
+  if [[ ${BAREMETAL_MAX_FRAME_DELTA-} =~ ^${ws}($float)${ws}$ ]]; then
+    delta=$(/usr/bin/perl -e 'for (qw(0.1 0.125 0.1333 0.2 0.25)) { if (abs($ARGV[0] - $_) < 0.0005) { print; last } }' "${BASH_REMATCH[1]}")
     [[ -z $delta ]] || printf 'BAREMETAL_MAX_FRAME_DELTA=%s\n' "$delta"
   fi
   # Experimental too (resolution.rs), and named only when it patches.
