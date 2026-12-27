@@ -19,6 +19,10 @@
 //!
 //! The lists of a frame wait only for values that lists of the same frame write, so frames with the byte at 0
 //! and at 1 can be on the GPU together.
+//!
+//! Each recording thread keeps its context for the second queue, linked to the one for the first. With the byte
+//! at 0 the title no longer opens it, and only opening clears its mark for work. The map flushes both, and with
+//! the mark left at 1 it wrote to a list that is not there (#1190). So a change to 0 clears the marks.
 
 use super::ab::Switch;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
@@ -35,6 +39,10 @@ struct Places {
     /// A fence and a recording context of the second queue. The title makes these once and only with the byte
     /// set, so a 0 before them would leave a later 1 without.
     made: [&'static AtomicUsize; 2],
+    /// The recording threads' contexts of the second queue, the first of them in `made` too.
+    contexts: [&'static AtomicUsize; THREADS],
+    /// Where a context has its mark for work, a byte.
+    work: usize,
     /// The handle of the semaphore released with a frame's draw lists.
     built: Field,
     /// The count of the render graph's first node, 16 bits.
@@ -42,6 +50,11 @@ struct Places {
     /// When a wait last ended at [`LIMIT`].
     late: Mutex<Option<Instant>>,
 }
+
+/// The title's recording threads.
+pub const THREADS: usize = 5;
+/// From what the title keeps of one of them to the next.
+pub const THREAD_SIZE: usize = 0x40;
 
 static PLACES: OnceLock<Places> = OnceLock::new();
 
@@ -61,8 +74,9 @@ impl Places {
 /// # Safety
 /// The addresses of the byte, of the handle, and of the pointers to the fence, the context, the draw lists and
 /// the render graph, aligned, readable and writable for as long as the process lives. The last two each come
-/// with an offset, and point to an object with that field for as long as they are not null.
-pub unsafe fn hold([byte, recorded, fence, context, lists, built, graph, first]: [usize; 8]) {
+/// with an offset, and point to an object with that field for as long as they are not null. The context's is the
+/// first of [`THREADS`], [`THREAD_SIZE`] apart, and the last offset is that of a byte in each of those.
+pub unsafe fn hold([byte, recorded, fence, context, lists, built, graph, first, work]: [usize; 9]) {
     // SAFETY: the caller's promise.
     let places = unsafe {
         let pointer = |at: usize| AtomicUsize::from_ptr(at as *mut usize);
@@ -70,6 +84,8 @@ pub unsafe fn hold([byte, recorded, fence, context, lists, built, graph, first]:
             byte: AtomicU8::from_ptr(byte as *mut u8),
             recorded: pointer(recorded),
             made: [pointer(fence), pointer(context)],
+            contexts: std::array::from_fn(|thread| pointer(context + thread * THREAD_SIZE)),
+            work,
             built: (pointer(lists), built),
             graph: (pointer(graph), first),
             late: Mutex::new(None),
@@ -116,6 +132,14 @@ pub fn change(idle: bool) {
     let on = wanted();
     if idle {
         p.byte.store(on, Relaxed);
+        if on == 0 {
+            for context in p.contexts.map(|context| context.load(Relaxed)) {
+                if context != 0 {
+                    // SAFETY: `hold`'s promise. The frame is recorded, so no thread uses its context.
+                    unsafe { AtomicU8::from_ptr((context + p.work) as *mut u8) }.store(0, Relaxed);
+                }
+            }
+        }
     }
     *p.late() = (!idle).then(Instant::now);
     tracing::info!(on, idle, "title async compute");
