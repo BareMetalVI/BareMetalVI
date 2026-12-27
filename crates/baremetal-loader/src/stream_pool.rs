@@ -99,6 +99,9 @@ pub struct Stop {
     pub forced: usize,
 }
 
+const HELD: usize = 0x744_6278;
+const FORCED: usize = 0xab7_31e0;
+
 impl Stop {
     /// In the regulator, four bytes: the passes in which it found nothing to throw out.
     pub const VAIN: usize = 0xdf0;
@@ -162,8 +165,8 @@ pub unsafe fn stop(base: usize, size: usize) -> Option<Stop> {
         .ok()?;
     Some(Stop {
         regulator: base + 0x745_5e68,
-        held: base + 0x744_6278,
-        forced: base + 0xab7_31e0,
+        held: base + HELD,
+        forced: base + FORCED,
     })
 }
 
@@ -176,6 +179,9 @@ pub struct Squeeze {
     pub on: usize,
     /// Eight bytes behind the budgets of [`CATEGORIES`] that nothing else reads.
     pub room: usize,
+    /// As in [`Stop`].
+    pub held: usize,
+    pub forced: usize,
 }
 
 const SQUEEZE_CODE: [Place; 3] = [
@@ -217,6 +223,8 @@ pub unsafe fn squeeze(base: usize, size: usize) -> Option<Squeeze> {
     Some(Squeeze {
         on: base + 0x98c_c2a6,
         room: base + 0x98d_2730,
+        held: base + HELD,
+        forced: base + FORCED,
     })
 }
 

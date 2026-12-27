@@ -27,11 +27,13 @@
 //! `BAREMETAL_STREAM_SQUEEZE_FLOOR_MB`): which levels, the title still chooses by what matters most. Down to that part they
 //! go at once, though, and come back when a pass goes without a refusal, which fills the pool again: the wall in front of
 //! a player who stands still lost and got its detail every few seconds. With `BAREMETAL_STREAM_SQUEEZE_STEP_MB` they give
-//! way bit by bit ([`keep`]), so that only the least important go and the others stay.
+//! way bit by bit ([`keep`]), so that only the least important go and the others stay; not while the title holds its world
+//! until things have come: those need the room at once, or [`go_on`] would make the pool larger for them.
 
 use super::{FRAMES, PAGE, Physical, Pool, Slice, map, physical};
 use baremetal_core::switches::STREAM_POOL_STARVED;
-use baremetal_core::switches::{STREAM_SQUEEZE_FLOOR_MB, STREAM_SQUEEZE_STEP_MB, Switch};
+use baremetal_core::switches::STREAM_SQUEEZE_FLOOR_MB;
+use baremetal_core::switches::STREAM_SQUEEZE_STEP_MB;
 use baremetal_gpu::frame_time::{Metric, count, maximum};
 use baremetal_loader::stream_pool::{Books, CATEGORIES, Squeeze, Stop};
 use std::ops::Range;
@@ -354,6 +356,15 @@ fn watch() {
     }
 }
 
+/// Whether the title holds its world until things have come, by [`Stop::held`] and [`Stop::forced`].
+///
+/// # Safety
+/// `hold`'s promise, for both.
+unsafe fn waits(held: usize, forced: usize) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { read::<u8>(held) >= 2 || read::<u8>(forced) != 0 }
+}
+
 /// The regulator whose next pass may end the program, which the calling thread is about to run. The title's other
 /// conditions are not looked at, as they are known in the pass only: how many things are missing, and whether one loads.
 ///
@@ -362,7 +373,7 @@ fn watch() {
 unsafe fn stopping(books: &Books, stop: &Stop) -> Option<usize> {
     // SAFETY: the caller's promise; the title makes the regulator before it sets the pointer.
     unsafe {
-        let waits = read::<u8>(stop.held) >= 2 || read::<u8>(stop.forced) != 0;
+        let waits = waits(stop.held, stop.forced);
         let regulator = read::<usize>(stop.regulator);
         (waits
             && read::<u8>(books.refused) != 0
@@ -472,17 +483,20 @@ pub fn before_pass(squeeze: &Squeeze) {
     count(Metric::StreamRefusedPasses, refused.into());
     *last = Some(Pass { at: now, squeezed, held });
     let [floor, step] = *VALUES.get_or_init(|| {
-        let bytes = |switch: &Switch| Some(u64::from(switch.var().ok()?.trim().parse::<u32>().ok()?) << 20);
+        let bytes = |mb: Option<String>| Some(u64::from(mb?.trim().parse::<u32>().ok()?) << 20);
         // A step of 0 would keep all levels for ever.
-        [bytes(&STREAM_SQUEEZE_FLOOR_MB), bytes(&STREAM_SQUEEZE_STEP_MB).filter(|&step| step != 0)]
+        [bytes(STREAM_SQUEEZE_FLOOR_MB.var().ok()), bytes(STREAM_SQUEEZE_STEP_MB.var().ok()).filter(|&step| step != 0)]
     });
     let floor = floor.unwrap_or(0);
+    let ours = floor != 0 || step.is_some();
+    // SAFETY: `hold`'s promise.
+    let step = step.filter(|_| !unsafe { waits(squeeze.held, squeeze.forced) });
     let (since, began) = squeezed.unwrap_or((now, levels));
     let keep = keep(began, floor, step, now - since);
     if on {
         maximum(Metric::StreamLevelsSparedMb, (keep - floor) >> 20);
     }
-    if keep != 0 {
+    if ours {
         // SAFETY: as above; the title only reads it.
         unsafe { (squeeze.room as *mut u64).write_volatile(room(budget, used, levels, keep)) };
     }
