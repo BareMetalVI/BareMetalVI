@@ -5169,6 +5169,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         out
     }
 
+    /// The job for `key` of a submission that took the marks just before the scanner, which had read
+    /// `hash` there, marked it.
+    #[cfg(test)]
+    pub(super) fn job_marked_late(&mut self, key: usize, hash: crate::native::content_hash::Hash) -> Vec<Job> {
+        let _taken = self.begin_sync();
+        watch(|w| {
+            w.saw(key, hash);
+            w.dirty.insert(key);
+        });
+        self.jobs(vec![key])
+    }
+
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
         let Title {

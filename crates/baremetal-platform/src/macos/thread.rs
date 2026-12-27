@@ -381,6 +381,11 @@ mod tests {
         // Niceness (the build gate's) can take a few off: the kernel stops at 63.
         let near = |got: i32, asked: i32| (asked - 4..=asked).contains(&got);
         let threads = moves(false);
+        // A process held at utility or below (taskpolicy -c) gets 20 at most, whatever it asks for.
+        if threads[0].is_some_and(|(_, got)| got <= 20) {
+            eprintln!("the whole process is held down: no level to look at");
+            return;
+        }
         for (got, asked) in threads.iter().zip([Some(46), None, Some(44), Some(31), Some(44), Some(46), Some(31)]) {
             assert_eq!(got.and_then(|(asked, _)| asked), asked, "{threads:?}");
             assert!(got.is_none_or(|(asked, got)| near(got, asked.unwrap())), "{threads:?}");

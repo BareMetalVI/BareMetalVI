@@ -1046,6 +1046,9 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
     // Within a few submissions (other tests' blank textures share the probe's time budget), this
     // test's or another's.
     assert!((1..=4).any(|_| submit().1 == 2), "written, so uploaded again");
+    // The scanner takes no lock: it may have read half of the write, and marked that just before the
+    // upload's job was made. Such a mark costs one more read (the test below), and no other can follow.
+    assert_eq!(submit().1, 2, "uploaded again though nothing was written");
     for _ in 0..20 {
         // Time for a round of the scanner.
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1053,6 +1056,36 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
     }
     write(&[1u8; 16]);
     assert!((1..=4).any(|_| submit().1 == 3), "a write is seen");
+}
+
+/// The scanner read half of a write and marked the texture after a submission took the marks, before it
+/// made the texture's job: the mark can outlive the upload, for one more read at most and no upload.
+#[test]
+fn a_mark_of_half_a_write_costs_one_more_read_at_most() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9128, (8 << 20) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (2048, 1024), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    let reads = with_title(|t| {
+        assert!(t.realize(key));
+        let first = t.sync_jobs();
+        t.sync(first);
+        pool.write(0, &vec![0xABu8; info.size]);
+        let jobs = t.job_marked_late(key, crate::native::content_hash::hash(b"half of a write"));
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(key), 2);
+        [(); 2].map(|()| {
+            let jobs = t.sync_jobs();
+            let read = jobs.iter().any(|j| j.key == key);
+            t.sync(jobs);
+            assert_eq!(t.uploads_of(key), 2, "nothing was written");
+            read
+        })
+    });
+    // The first is false only if the scanner read the texture again meanwhile.
+    let [_, second] = reads.unwrap();
+    assert!(!second, "read a second time: {reads:?}");
 }
 
 /// A texture whose memory was partly unreadable when first uploaded (a page the title had not
