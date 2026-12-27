@@ -160,8 +160,9 @@ if (( ram_bytes < 24 * 1073741824 )); then
     BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
     # What nothing uses any more goes back.
     BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60
-    # For the tester's report: memory by kind (a stutter of 0.1 to 0.2 s each time) and the time of every picture.
-    BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3
+    # For the tester's report: the time of every picture. BAREMETAL_TRACE_MEMORY=30 adds memory by kind, but each line is a
+    # stutter of 0.1 to 0.2 s, so only when a report asks for it.
+    BAREMETAL_TRACE_FRAME_TIME=3
   )
   preset "below 24 GB" "${settings[@]}"
 fi
@@ -258,12 +259,12 @@ if [[ -n "$hardware_rays" ]]; then
     settings+=(BAREMETAL_METAL_RT_REFIT_PAUSE=grow)
     settings+=(BAREMETAL_MIRROR_INDEX_TRIM=1) # that index stays as small as its cache
   fi
-  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
+  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same trace for the
   # tester's report. The pools stay whole and full size: a smaller one costs time.
   # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
   if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
     settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2
-      BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3)
+      BAREMETAL_TRACE_FRAME_TIME=3)
   fi
   preset "--hardware-rays" "${settings[@]}"
 fi

@@ -844,7 +844,7 @@ test_hardware_rays() {
   grep -Fxq BAREMETAL_METAL_TEXTURE_BUDGET_MB=4096 "$RECORD" || fail "24 GB got the texture limit of 48 GB"
 
   # From 24 GB to one byte below 32 it gives back what nothing uses, with whole pools. Neither other sizes nor a plain start.
-  small='BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3'
+  small='BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_TRACE_FRAME_TIME=3'
   for bytes in 25769803776 34359738367; do
     LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
     [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
@@ -926,7 +926,7 @@ test_low_memory_settings() {
     grep -Fxq '# set by hand: BAREMETAL_MALLOC_FLUSH_S=7' "${log[0]}" || fail "the log does not have what was set by hand"
     line=$(sed -n 's/^# below 24 GB: //p' "${log[0]}")
     for setting in BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_STREAM_POOL_GO_ON=1 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
-      BAREMETAL_METAL_TEXTURE_BUDGET_MB=$([[ -z "$arguments" ]] && echo 3584 || echo 2400) BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_TRACE_MEMORY=30; do
+      BAREMETAL_METAL_TEXTURE_BUDGET_MB=$([[ -z "$arguments" ]] && echo 3584 || echo 2400) BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_TRACE_FRAME_TIME=3; do
       [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
     done
     for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
