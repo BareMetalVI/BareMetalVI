@@ -14,6 +14,7 @@ mod synchronized;
 mod exchanges;
 mod legacy_mul;
 mod own_checks;
+mod own_fences;
 mod same_lanes;
 mod reuse;
 #[cfg(test)]
@@ -228,6 +229,8 @@ pub(crate) struct Module {
     /// Barriers whose only purpose is to order an LDS atomic after the
     /// previous LDS access (`elide_order_fences`).
     order_fences: Vec<u32>,
+    /// The translator's own barriers that fence writable views too (`own_fences.rs`).
+    own_fences: Vec<u32>,
     /// First-lane reads `drop_same_lane_reads` may take the hand-over out of.
     wave_reads: Vec<same_lanes::WaveRead>,
     types: Vec<TypeDef>,

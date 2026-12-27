@@ -5,6 +5,7 @@ use super::*;
 const PICTURE: Picture = Picture {
     size: [1920, 1080],
     format: 70,
+    input: None,
 };
 
 fn ms(n: u64) -> Duration {
@@ -28,6 +29,7 @@ fn the_switch_values_parse_and_others_are_refused() {
     assert_eq!(Mode::parse(Some("check")), Ok(Mode::Check));
     assert_eq!(Mode::parse(Some("on")), Ok(Mode::On));
     assert_eq!(Mode::parse(Some("1")), Ok(Mode::On));
+    assert_eq!(Mode::parse(Some("scene")), Ok(Mode::Scene));
     let err = Mode::parse(Some("yes")).unwrap_err();
     assert!(err.contains("yes") && err.contains("check"), "{err}");
 }
@@ -58,7 +60,7 @@ fn the_second_frame_encodes_with_a_reset() {
         Step::Encode {
             reset: true,
             delta: ms(100),
-            ready: None
+            ready: false
         }
     );
     assert_eq!(pair.counters.encodes, 1);
@@ -75,10 +77,10 @@ fn two_warm_up_encodes_are_not_ready_and_the_third_is() {
         .iter()
         .map(|s| match s {
             Step::Encode { ready, .. } => *ready,
-            _ => None,
+            _ => false,
         })
         .collect();
-    assert_eq!(ready, vec![None, None, None, Some(ms(50)), Some(ms(50))]);
+    assert_eq!(ready, vec![false, false, false, true, true]);
     assert_eq!(pair.counters.encodes, 4);
     assert_eq!(pair.counters.warm_up, 2);
     assert_eq!(pair.counters.ready, 2);
@@ -113,30 +115,9 @@ fn there_is_no_pace_until_two_gaps() {
     assert_eq!(pace.half_interval(), Some(ms(50)));
 }
 
-/// Warm, but the pace was lost: the encode happens, the generated picture is not shown.
+/// A gap over [`STALL`] (loading, a pause): the history is dropped and the warm-up starts again.
 #[test]
-fn warm_without_a_pace_is_not_ready() {
-    let mut pair = PresentPair::new(Mode::On);
-    let t = Instant::now();
-    feed(&mut pair, t, &[0, 100, 200, 300]);
-    pair.pace.clear();
-    // One gap only after the clear.
-    let step = pair.real_frame(t + ms(400), PICTURE);
-    assert_eq!(
-        step,
-        Step::Encode {
-            reset: false,
-            delta: ms(100),
-            ready: None
-        }
-    );
-    assert_eq!(pair.counters.skipped_pace, 1);
-}
-
-/// A gap over [`STALL`] (loading, a pause) is not halved: the history is dropped and the warm-up
-/// starts again.
-#[test]
-fn a_long_stall_resets_and_is_not_halved() {
+fn a_long_stall_resets() {
     let mut pair = PresentPair::new(Mode::On);
     let t = Instant::now();
     feed(&mut pair, t, &[0, 100, 200, 300]);
@@ -146,7 +127,7 @@ fn a_long_stall_resets_and_is_not_halved() {
         Step::Encode {
             reset: true,
             delta: STALL,
-            ready: None
+            ready: false
         }
     );
     assert!(
@@ -154,20 +135,20 @@ fn a_long_stall_resets_and_is_not_halved() {
             steps[1],
             Step::Encode {
                 reset: false,
-                ready: None,
+                ready: false,
                 ..
             }
         ),
         "{:?}",
         steps[1]
     );
-    // The third encode after the reset, with two gaps since the stall: ready again.
+    // The third encode after the reset: ready again.
     assert_eq!(
         steps[2],
         Step::Encode {
             reset: false,
             delta: ms(100),
-            ready: Some(ms(50))
+            ready: true
         }
     );
     assert_eq!(steps[3], steps[2]);
@@ -190,7 +171,7 @@ fn a_size_change_drops_the_previous_picture() {
         Step::Encode {
             reset: true,
             delta: ms(100),
-            ready: None
+            ready: false
         }
     );
     assert_eq!(pair.counters.resets, 2);
@@ -212,7 +193,7 @@ fn a_format_change_drops_the_previous_picture() {
     ));
 }
 
-/// A cut the caller knows of (a camera cut, a menu): the next encode resets, the pace stays.
+/// A cut the caller knows of (a camera cut, a menu): the next encode resets.
 #[test]
 fn a_scene_cut_resets_the_next_encode() {
     let mut pair = PresentPair::new(Mode::On);
@@ -225,40 +206,44 @@ fn a_scene_cut_resets_the_next_encode() {
         Step::Encode {
             reset: true,
             delta: ms(100),
-            ready: None
+            ready: false
         }
     );
-    assert!(matches!(steps[1], Step::Encode { ready: None, .. }));
+    assert!(matches!(steps[1], Step::Encode { ready: false, .. }));
     assert_eq!(
         steps[2],
         Step::Encode {
             reset: false,
             delta: ms(100),
-            ready: Some(ms(50))
+            ready: true
         }
     );
 }
 
+/// A frame `scene` does not know the parts of is counted and not kept: the next ones start anew.
+#[test]
+fn a_frame_without_inputs_drops_the_history() {
+    let mut pair = PresentPair::new(Mode::Scene);
+    let t = Instant::now();
+    feed(&mut pair, t, &[0, 100, 200, 300]);
+    assert_eq!(pair.skip(t + ms(400)), ms(100));
+    let steps = feed(&mut pair, t, &[500, 600, 700, 800]);
+    assert_eq!(steps[0], Step::Keep);
+    let ready = |s: &Step| matches!(s, Step::Encode { ready: true, .. });
+    assert_eq!(steps[1..].iter().map(ready).collect::<Vec<_>>(), [false, false, true]);
+    let c = pair.counters;
+    assert_eq!((c.real, c.no_inputs, c.encodes, c.stalls), (9, 1, 6, 0));
+}
+
 /// `check` decides as `on` does (so its counters say what `on` would show) but never shows.
 #[test]
-fn check_is_ready_as_on_and_the_caller_counts_what_it_shows() {
+fn check_is_ready_as_on() {
     let t = Instant::now();
     let mut check = PresentPair::new(Mode::Check);
     let mut on = PresentPair::new(Mode::On);
     let times = [0, 100, 200, 300, 400];
     assert_eq!(feed(&mut check, t, &times), feed(&mut on, t, &times));
-    on.shown();
-    on.no_drawable();
-    on.failed();
-    assert_eq!(
-        (
-            on.counters.shown,
-            on.counters.skipped_no_drawable,
-            on.counters.failed
-        ),
-        (1, 1, 1)
-    );
-    assert_eq!(check.counters.shown, 0);
+    assert_eq!(check.counters, on.counters);
 }
 
 /// MetalFX takes the seconds between the two pictures; after a stall that is capped.
@@ -272,7 +257,7 @@ fn the_delta_is_the_gap_capped_at_the_stall() {
         Step::Encode {
             reset: true,
             delta: ms(33),
-            ready: None
+            ready: false
         }
     );
     assert_eq!(
@@ -280,7 +265,7 @@ fn the_delta_is_the_gap_capped_at_the_stall() {
         Step::Encode {
             reset: true,
             delta: STALL,
-            ready: None
+            ready: false
         }
     );
 }
@@ -295,9 +280,9 @@ fn a_detected_cut_is_counted_and_resets_the_next_encode() {
     let before = pair.counters.resets;
     pair.cut();
     let steps = feed(&mut pair, t, &[400, 500, 600]);
-    assert!(matches!(steps[0], Step::Encode { reset: true, ready: None, .. }), "{steps:?}");
-    assert!(matches!(steps[1], Step::Encode { ready: None, .. }));
-    assert!(matches!(steps[2], Step::Encode { ready: Some(_), .. }));
+    assert!(matches!(steps[0], Step::Encode { reset: true, ready: false, .. }), "{steps:?}");
+    assert!(matches!(steps[1], Step::Encode { ready: false, .. }));
+    assert!(matches!(steps[2], Step::Encode { ready: true, .. }));
     assert_eq!((pair.counters.cuts, pair.counters.resets), (1, before + 1));
 }
 
@@ -323,4 +308,150 @@ fn a_difference_above_the_threshold_is_a_cut() {
     assert!(is_cut(CUT + 0.01));
     assert!(is_cut(1.0));
     assert!(!is_cut(f32::NAN), "an unknown difference is no cut");
+}
+
+/// What goes on screen, in ms from the start: the generated picture of a pair or its real one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shown {
+    Generated(usize, u64),
+    Real(usize, u64),
+}
+use Shown::{Generated, Real};
+
+impl Shown {
+    fn at(self) -> u64 {
+        let (Generated(_, at) | Real(_, at)) = self;
+        at
+    }
+}
+
+/// What the drawable worker does with pairs the GPU finished at `done` (ms), told 1 ms later.
+fn play(done: &[u64]) -> Vec<Shown> {
+    let start = Instant::now();
+    let since = |t: Instant| (t - start).as_millis() as u64;
+    let (mut spacing, mut shown) = (Spacing::default(), Vec::new());
+    for (n, at) in done.iter().enumerate() {
+        let now = start + ms(at + 1);
+        if let Some(due) = spacing.due().filter(|due| *due <= now) {
+            shown.push(Real(spacing.real(due).unwrap(), since(due)));
+        }
+        let (before, stands) = spacing.finished(n, start + ms(*at), now, true);
+        shown.extend(before.map(|n| Real(n, at + 1)));
+        shown.extend(stands.map(|_| Generated(n, at + 1)));
+        // Half an interval at most, and it was told 1 ms late.
+        assert!(spacing.due().unwrap() <= now + STALL / 2);
+    }
+    let due = spacing.due().unwrap();
+    shown.push(Real(spacing.real(due).unwrap(), since(due)));
+    // Whatever the times: each real picture once, in order, none before the GPU finished it, and
+    // no later than the next pair is finished: at most one waits.
+    let real: Vec<_> = shown.iter().filter(|s| matches!(s, Real(..))).collect();
+    assert_eq!(real.len(), done.len());
+    for (n, r) in real.iter().enumerate() {
+        assert!(matches!(r, Real(m, _) if *m == n), "{shown:?}");
+        assert!(r.at() > done[n] && done.get(n + 1).is_none_or(|next| r.at() <= next + 1), "{shown:?}");
+    }
+    assert!(shown.is_sorted_by_key(|s| s.at()), "{shown:?}");
+    shown
+}
+
+/// The times from each generated picture to its real one.
+fn gaps(shown: &[Shown]) -> Vec<u64> {
+    let pairs = shown.windows(2).filter(|w| matches!(w, [Generated(a, _), Real(b, _)] if a == b));
+    pairs.map(|w| w[1].at() - w[0].at()).collect()
+}
+
+/// Finish times with these gaps between them, from 47 ms on.
+fn finished(gaps: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut at = 47;
+    std::iter::once(at).chain(gaps.into_iter().map(|gap| { at += gap; at })).collect()
+}
+
+/// A GPU that finishes each pair 47 ms after the title's present call, at 40 ms a frame: a whole
+/// frame behind. Timed from the call, the real picture is due before the generated one exists;
+/// timed from the finish it follows half a frame later, and the next one half a frame after it.
+#[test]
+fn a_gpu_one_frame_behind_still_gives_even_pictures() {
+    let calls: Vec<u64> = (0..20).map(|n| 40 * n).collect();
+    let done: Vec<u64> = calls.iter().map(|at| at + 47).collect();
+    assert!(calls.iter().zip(&done).all(|(call, done)| call + 40 / 2 < *done));
+    let shown = play(&done);
+    assert_eq!(gaps(&shown), [20; 18], "all but the first two, which have no pace yet");
+    // From the third pair's generated picture on, 20 ms between any two pictures.
+    let steady: Vec<_> = shown[2..].windows(2).map(|w| w[1].at() - w[0].at()).collect();
+    assert_eq!(steady, vec![20; steady.len()], "{shown:?}");
+}
+
+/// Frames of 30 and 50 ms in turn, and frames that get slower and faster again: a generated
+/// picture stands as long as meant or is left out, and no delay builds up (see [`play`]).
+#[test]
+fn uneven_frames_keep_the_gap_and_build_up_no_delay() {
+    let shown = play(&finished((0..40).map(|n| if n % 2 == 0 { 30 } else { 50 })));
+    let even = gaps(&shown);
+    assert!(even.len() >= 38 && even.iter().skip(3).all(|gap| *gap == 20), "{even:?}");
+    let slope = (0..80u64).map(|n| 20 + if n < 40 { n } else { 80 - n });
+    let even = gaps(&play(&finished(slope)));
+    assert!(even.len() >= 75 && even.iter().all(|gap| (10..=30).contains(gap)), "{even:?}");
+}
+
+/// One frame of 200 ms among those of 40: its own pair and the next are spaced as before it.
+#[test]
+fn one_hitch_changes_no_other_pair() {
+    let shown = play(&finished((0..20).map(|n| if n == 9 { 200 } else { 40 })));
+    assert_eq!(gaps(&shown), [20; 19], "{shown:?}");
+}
+
+/// After a pause over [`STALL`] the pace is learned anew; a pause is never halved.
+#[test]
+fn a_pause_starts_the_pace_anew() {
+    let shown = play(&finished((0..12).map(|n| if n == 5 { 3000 } else { 40 })));
+    assert_eq!(gaps(&shown), [20; 9], "13 pairs without the first two and the two after the pause: {shown:?}");
+}
+
+/// Three pairs at nearly the same time, as after a hitch: their real pictures are shown at once,
+/// without generated ones between them, and the next pair is spaced as usual.
+#[test]
+fn a_burst_shows_the_real_pictures_and_catches_up() {
+    let shown = play(&finished([40, 40, 40, 40, 2, 2, 40, 40, 40]));
+    let burst: Vec<_> = shown.iter().filter(|s| (208..240).contains(&s.at())).collect();
+    assert!(burst.iter().filter(|s| matches!(s, Generated(..))).count() <= 1, "{shown:?}");
+    let last = shown.last().unwrap();
+    assert!(matches!(last, Real(9, at) if at - finished([40, 40, 40, 40, 2, 2, 40, 40, 40])[9] <= 21), "{shown:?}");
+}
+
+/// A pair the worker hears of too late for its generated picture shows the real one in time.
+#[test]
+fn a_pair_handled_late_shows_only_the_real_picture() {
+    let start = Instant::now();
+    let mut spacing = Spacing::default();
+    for n in 0..4 {
+        spacing.finished(n, start + ms(40 * n), start + ms(40 * n), true);
+    }
+    let (before, stands) = spacing.finished(4, start + ms(160), start + ms(171), true);
+    assert_eq!((before, stands), (Some(3), None));
+    assert_eq!(spacing.due(), Some(start + ms(180)));
+    // One without a generated picture (the warm-up) is due as any other.
+    spacing.real(start + ms(180));
+    assert_eq!(spacing.finished(5, start + ms(200), start + ms(200), false), (None, None));
+    assert_eq!(spacing.due(), Some(start + ms(220)));
+}
+
+/// The gap runs from the generated picture to its real one; one more than half off is late. A real
+/// picture alone is no pair, and one the screen never showed spoils its pair.
+#[test]
+fn the_evenness_is_that_of_whole_pairs() {
+    let mut even = Evenness::default();
+    assert_eq!(even.take(), None);
+    even.shown(1.0, None);
+    // Called at 1.0, shown at 1.048 and 1.068; called at 1.04, shown back to back.
+    for (at, called) in [(1.048, 1.0), (1.088, 1.04)] {
+        even.shown(at, Some((called, 0.02)));
+        even.shown(if called == 1.0 { 1.068 } else { 1.088 }, None);
+    }
+    even.shown(1.128, Some((1.08, 0.02)));
+    even.shown(0.0, None);
+    let m = even.take().unwrap();
+    assert!((m.lag_ms - 48.0).abs() < 0.01 && (m.gap_ms - 10.0).abs() < 0.01, "{m:?}");
+    assert_eq!((m.late, m.unseen), (1, 1));
+    assert_eq!(even.take(), None, "nothing shown since");
 }

@@ -258,6 +258,34 @@ pub(crate) fn detile_from_pool_raw(
     dst: &ProtocolObject<dyn MTLTexture>,
     plan: &DetilePlan,
 ) -> bool {
+    detile_batch(dev, &[(src, src_base_offset, dst, plan)])
+}
+
+pub(crate) type Input<'a> = (
+    &'a ProtocolObject<dyn MTLBuffer>,
+    usize,
+    &'a ProtocolObject<dyn MTLTexture>,
+    &'a DetilePlan,
+);
+
+struct PlannedCopy<'a> {
+    src: &'a ProtocolObject<dyn MTLBuffer>,
+    dst: &'a ProtocolObject<dyn MTLTexture>,
+    params: DetileParams,
+    dst_offset: usize,
+    row_pitch: usize,
+    slice_bytes: usize,
+    host_mip: usize,
+    host_slice: usize,
+    tex_w: usize,
+    tex_h: usize,
+}
+
+fn append_copies<'a>(
+    (src, src_base_offset, dst, plan): Input<'a>,
+    copies: &mut Vec<PlannedCopy<'a>>,
+    staging_cursor: &mut usize,
+) -> bool {
     if plan.mips.is_empty()
         || !matches!(plan.element_bytes, 1 | 2 | 4 | 8 | 16)
         || (plan.rotate_b4g4r4a4 && plan.element_bytes != 2)
@@ -295,20 +323,6 @@ pub(crate) fn detile_from_pool_raw(
     let block_w_log2 = plan.block_w.trailing_zeros();
     let block_h_log2 = plan.block_h.trailing_zeros();
     let elem_bytes = plan.element_bytes as usize;
-
-    struct PlannedCopy {
-        params: DetileParams,
-        dst_offset: usize,
-        row_pitch: usize,
-        slice_bytes: usize,
-        host_mip: usize,
-        host_slice: usize,
-        tex_w: usize,
-        tex_h: usize,
-    }
-
-    let mut copies = Vec::with_capacity(plan.mips.len());
-    let mut staging_cursor: usize = 0;
 
     for m in &plan.mips {
         if m.elem_w == 0
@@ -348,7 +362,7 @@ pub(crate) fn detile_from_pool_raw(
         if next_cursor > MAX_STAGING_BYTES {
             return false;
         }
-        staging_cursor = next_cursor;
+        *staging_cursor = next_cursor;
 
         let params = DetileParams {
             src_base: src_mip_base,
@@ -370,6 +384,8 @@ pub(crate) fn detile_from_pool_raw(
             y_bits: plan.y_bits,
         };
         copies.push(PlannedCopy {
+            src,
+            dst,
             params,
             dst_offset,
             row_pitch,
@@ -379,6 +395,18 @@ pub(crate) fn detile_from_pool_raw(
             tex_w: m.tex_w as usize,
             tex_h: m.tex_h as usize,
         });
+    }
+    true
+}
+
+/// Validate the whole batch before encoding. Each mip gets disjoint staging space.
+pub(crate) fn detile_batch(dev: &ProtocolObject<dyn MTLDevice>, inputs: &[Input<'_>]) -> bool {
+    let mut copies = Vec::with_capacity(inputs.iter().map(|i| i.3.mips.len()).sum());
+    let mut staging_cursor = 0;
+    for &input in inputs {
+        if !append_copies(input, &mut copies, &mut staging_cursor) {
+            return false;
+        }
     }
 
     if staging_cursor == 0 {
@@ -395,12 +423,17 @@ pub(crate) fn detile_from_pool_raw(
             let enc = cb.computeCommandEncoder()?;
             enc.setComputePipelineState(&pipeline);
             unsafe {
-                enc.setBuffer_offset_atIndex(Some(src), 0, 0);
                 enc.setBuffer_offset_atIndex(Some(&staging), 0, 1);
             }
             let tg = MTLSize { width: 16, height: 16, depth: 1 };
+            let mut bound = None;
             for copy in &copies {
                 unsafe {
+                    let source = std::ptr::from_ref(copy.src);
+                    if bound != Some(source) {
+                        enc.setBuffer_offset_atIndex(Some(copy.src), 0, 0);
+                        bound = Some(source);
+                    }
                     enc.setBytes_length_atIndex(
                         NonNull::from(&copy.params).cast(),
                         std::mem::size_of::<DetileParams>(),
@@ -427,7 +460,7 @@ pub(crate) fn detile_from_pool_raw(
                         copy.row_pitch,
                         copy.slice_bytes,
                         MTLSize { width: copy.tex_w, height: copy.tex_h, depth: 1 },
-                        dst,
+                        copy.dst,
                         copy.host_slice,
                         copy.host_mip,
                         origin,
@@ -879,5 +912,32 @@ mod tests {
             base_xor: 0,
         });
         assert!(!detile_from_pool_raw(&dev, &buf, 4096, &tex, &oob));
+
+        // At offset zero this plan reads the first element everywhere. Different
+        // pool buffers catch both a stale source binding and overlapping staging.
+        let other = dev.newBufferWithLength_options(65_536, MTLResourceOptions::StorageModeShared).unwrap();
+        let second = dev.newTextureWithDescriptor(&td).unwrap();
+        // SAFETY: both shared buffers are fresh and have 65536 writable bytes.
+        unsafe {
+            buf.contents().as_ptr().cast::<u8>().write_bytes(0x31, 65_536);
+            other.contents().as_ptr().cast::<u8>().write_bytes(0x72, 65_536);
+        }
+        let pair: [Input<'_>; 2] = [(&buf, 0, &tex, &oob), (&other, 0, &second, &oob)];
+        assert!(detile_batch(&dev, &pair));
+        assert!(!detile_batch(&dev, &[pair[1], (&buf, 4096, &tex, &oob)]));
+        for (dst, byte) in [(&tex, 0x31), (&second, 0x72)] {
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: 64, height: 64, depth: 1 },
+            };
+            // SAFETY: the batch completed and the output covers the full RGBA8 mip.
+            unsafe {
+                dst.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                    NonNull::new(pixels.as_mut_ptr().cast()).unwrap(), 256, pixels.len(), region, 0, 0,
+                );
+            }
+            assert!(pixels.iter().all(|&b| b == byte));
+        }
     }
 }

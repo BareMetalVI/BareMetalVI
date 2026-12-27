@@ -47,6 +47,28 @@ pub fn slot_check(record_id: &[u8], v_bytes: &[u8]) -> u32 {
     h | 1
 }
 
+/// Which of the slots `wanted` hold the [`slot_check`] of their own bytes, given in halves. That sum goes byte by byte, each
+/// step waiting for the one before: here 16 slots take theirs side by side.
+pub fn slots_hold(wanted: u64, heads: &[[u8; 16]; 64], tails: &[[u8; 16]; 64]) -> u64 {
+    let word = |half: &[u8; 16], at: usize| u32::from_le_bytes(half[at..at + 4].try_into().expect("4 bytes"));
+    let mut hold = 0;
+    for group in (0..64).step_by(16).filter(|group| wanted >> group & 0xffff != 0) {
+        let mut same = 0;
+        for i in 0..16 {
+            let (head, tail) = (&heads[group + i], &tails[group + i]);
+            let mut sum = 0x811c9dc5u32;
+            for word in [word(head, 4), word(head, 8), word(tail, 0), word(tail, 4), word(tail, 8), word(tail, 12)] {
+                for shift in [0, 8, 16, 24] {
+                    sum = (sum ^ (word >> shift & 0xff)).wrapping_mul(0x01000193);
+                }
+            }
+            same |= u64::from(sum | 1 == word(head, 12)) << i;
+        }
+        hold |= same << group;
+    }
+    hold & wanted
+}
+
 pub fn checked_words(record_id: [u32; 2], words: [u32; 4]) -> [u32; 5] {
     let mut id_bytes = [0; 8];
     for (out, word) in id_bytes.chunks_exact_mut(4).zip(record_id) {
@@ -259,4 +281,41 @@ pub struct GuestFeedback {
     pub differences: Vec<GuestDifference>,
     /// Kernel rejections by [`GuestReject`] (index `reason as usize`).
     pub reasons: [u64; 5],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random bytes, some with their check, some with one bit of it wrong; every number of slots from none to 64, and any of them.
+    #[test]
+    fn sixteen_slots_at_once_hold_what_slot_check_says_of_each() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..4000 {
+            let (mut heads, mut tails) = ([[0; 16]; 64], [[0; 16]; 64]);
+            for (head, tail) in heads.iter_mut().zip(&mut tails) {
+                for half in [&mut *head, &mut *tail] {
+                    *half = (u128::from(random()) << 64 | u128::from(random())).to_le_bytes();
+                }
+                let check = slot_check(&head[4..12], tail);
+                match random() % 4 {
+                    0 => {}
+                    1 => head[12..].copy_from_slice(&(check ^ 1 << (random() % 32)).to_le_bytes()),
+                    _ => head[12..].copy_from_slice(&check.to_le_bytes()),
+                }
+            }
+            for wanted in [u64::MAX.checked_shr(64 - round % 65).unwrap_or(0), random(), random() & random() & random()] {
+                let alone = (0..64)
+                    .filter(|&i| wanted >> i & 1 != 0 && heads[i][12..] == slot_check(&heads[i][4..12], &tails[i]).to_le_bytes())
+                    .fold(0, |bits, i| bits | 1 << i);
+                assert_eq!(slots_hold(wanted, &heads, &tails), alone);
+            }
+        }
+    }
 }

@@ -1,7 +1,8 @@
 //! The title's index and vertex formats that no Metal structure build takes, decoded ahead of the
 //! build (`structures.rs`). A read past `limit` words gives 0; a triangle with an index of `most` or
 //! more becomes 0 0 0; a position that is not finite or lies past `FAR` becomes NaN, which Metal
-//! leaves out of a full build, or for a refit, which must not meet one, 0 0 0.
+//! leaves out of a full build, or for a refit, which must not meet one, 0 0 0; with `tiny` a number
+//! that is another job's word (`refit::tiny`) becomes 0.
 //!
 //! Ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), tools/macos/metal-bridge.sh.
 
@@ -13,8 +14,9 @@ using namespace metal;
 constant float FAR = 100000.0f;
 
 // `count` triangles or vertices; `arg` the corner swap or the vertex stride; `bias` the bytes from
-// the bound offset to the source; `most` the vertices, or the bits of a position that is not good.
-struct Args { uint count, arg, bias, limit, most; };
+// the bound offset to the source; `most` the vertices, or the bits of a position that is not good;
+// `tiny` the bits of the largest number that becomes 0.
+struct Args { uint count, arg, bias, limit, most, tiny; };
 
 static uint word(const device uint *src, constant Args &a, uint byte) {
     uint i = (a.bias + byte) >> 2;
@@ -35,7 +37,8 @@ static void pair(device uint *out, uint p, uint3 x, uint3 y) {
     out[3u * p + 2u] = y.y | (y.z << 16);
 }
 
-// `REPORT` (`structures_refit.rs`): every pass adds up its indices and counts the positions it drops.
+// `REPORT` (`structures_refit.rs`): every pass adds up its indices and counts the positions it drops,
+// and from bit 20 on those that lie closer than 1e-30 to 0 0 0, but not on it.
 #if REPORT
 #define REPORT_ARG , device atomic_uint *report [[buffer(3)]]
 #define TELL(at, n) do { uint all = simd_sum(n); if (simd_is_first() && all != 0u) atomic_fetch_add_explicit(&report[at], all, memory_order_relaxed); } while (0)
@@ -53,11 +56,12 @@ static uint mixed(uint, uint3) { return 0u; }
 
 static uint position(device uint *out, constant Args &a, uint v, float3 p) {
     bool good = all(isfinite(p)) && all(abs(p) <= FAR);
-    uint3 bits = good ? as_type<uint3>(p) : uint3(a.most);
+    uint3 bits = as_type<uint3>(p), size = (bits & 0x7FFFFFFFu) - 1u;
+    bits = good ? select(bits, uint3(0u), size < a.tiny) : uint3(a.most);
     out[3u * v] = bits.x;
     out[3u * v + 1u] = bits.y;
     out[3u * v + 2u] = bits.z;
-    return good ? 0u : 1u;
+    return (good ? 0u : 1u) + (any(size < 0x0DA24260u) && all(size + 1u <= 0x0DA24260u) ? 1u << 20 : 0u);
 }
 
 // Packed indices: a 12-byte header (dword 0 bits 16:0 the block records, dword 1 the triangle
@@ -122,5 +126,11 @@ kernel void rt_float3(const device uint *src [[buffer(0)]], device uint *out [[b
                       constant Args &a [[buffer(2)]] REPORT_ARG, uint v [[thread_position_in_grid]]) {
     float3 p = as_type<float3>(uint3(word(src, a, a.arg * v), word(src, a, a.arg * v + 4u), word(src, a, a.arg * v + 8u)));
     TELL(1, position(out, a, v, p));
+}
+
+// The words a level is built from, for `sum` of `structures_again.rs`, which only a report needs.
+kernel void rt_sum(const device uint *src [[buffer(0)]] REPORT_ARG, uint i [[thread_position_in_grid]]) {
+    uint h = (src[i] ^ (i * 0x9E3779B9u)) * 0x85EBCA6Bu;
+    TELL(0, (h ^ (h >> 15)) * 0xC2B2AE35u);
 }
 "#;

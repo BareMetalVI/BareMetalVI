@@ -168,7 +168,7 @@ pub(super) fn compare(
 
 /// Whether `encode_render_draws_slice` may refuse the pass for `d`: only the submitting thread can
 /// still tell its caller.
-fn refused(d: &Draw<'_, Metal>) -> bool {
+pub(super) fn refused(d: &Draw<'_, Metal>) -> bool {
     (d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }))
         || (d.indirect.is_some()
             && d.index_buffer.is_none()
@@ -356,10 +356,12 @@ pub(super) mod tests {
         changed(&draws, "the blend factor");
         draws[1].pipeline = &other;
         changed(&draws, "the pipeline");
-        draws[1].vertex_buffers = vec![(0, &buf, at.cast_const())].leak();
+        draws[1].vertex_buffers = vec![(0, &buf, at.cast_const(), None)].leak();
         changed(&draws, "a vertex buffer");
-        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const())].leak();
+        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const(), None)].leak();
         changed(&draws, "its offset");
+        draws[1].vertex_buffers = vec![(0, &buf, at.wrapping_add(16).cast_const(), Some(24))].leak();
+        changed(&draws, "its stride");
         draws[1].index_buffer = Some((&buf, at));
         draws[1].call = INDEXED;
         changed(&draws, "the call");
@@ -381,6 +383,8 @@ pub(super) mod tests {
     /// have made, and lets go of them before the GPU is done.
     #[test]
     fn draws_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
@@ -397,7 +401,7 @@ pub(super) mod tests {
                 }],
                 depth: None,
                 draws: &[left],
-                barrier_before: crate::backend::BarrierBefore::Title,
+                barrier_before: true,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),
@@ -433,6 +437,8 @@ pub(super) mod tests {
     /// gates of its indirect draws may be on their way to the encode thread by then.
     #[test]
     fn a_pass_the_loop_refuses_stays_with_the_submitting_thread() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
@@ -454,7 +460,7 @@ pub(super) mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: crate::backend::BarrierBefore::Title,
+                barrier_before: true,
             })];
             let work = PassSubmission {
                 waits: &[],

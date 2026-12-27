@@ -107,7 +107,7 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
-        dxil: lowered.dxil,
+        dxil: lowered.dxil.into(),
         user_data: lowered.user_data,
         static_samplers: lowered
             .samplers
@@ -218,7 +218,7 @@ fn gathers_at_a_level_match_the_hardware() {
     let input: Vec<u32> = records.iter().flatten().copied().collect();
     let shader = build(&program(true)).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     let views = [
@@ -370,7 +370,7 @@ fn check_permute(wave64: bool) {
     ], wave64)
     .expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     let want: Vec<u32> = (0..lanes)
@@ -439,7 +439,7 @@ fn check_permute(wave64: bool) {
 
 /// A lane mask joined with data at a uniform loop's header, as the title's
 /// wave-uniform BVH walks push lane masks to memory and pop them
-/// (`shadowmask:CS_TraceShadowRays_Checkerboard`): the register holds the
+/// (`559d9f0184e15fe3`): the register holds the
 /// mask on entry and a number from the back edge, read both as a number and
 /// as a mask.
 #[test]
@@ -473,7 +473,7 @@ fn a_mask_joined_with_data_at_a_uniform_loop_is_its_number() {
     ])
     .expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     let views = [
@@ -544,7 +544,7 @@ fn a_compare_mask_joined_with_data_on_the_skip_edge_is_0_there() {
     ];
     let shader = build(&words).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     let views = [
@@ -599,7 +599,7 @@ fn a_compare_mask_joined_with_data_on_the_skip_edge_is_0_there() {
 }
 
 /// A register array (v3-v14) indexed through M0 in waterfall loops, as
-/// `tiled_lighting:CS_PrescalarizeLightLoop` builds its per-tile light
+/// the title's `11eeb27c2d15980d` builds its per-tile light
 /// masks: each lane's index (clamped to 0-11 by `v_med3_u32`) becomes M0 in
 /// the loop pass that handles the lanes holding it; a `v_movrels` reads the
 /// lane's array element, a `v_movreld` writes it back with the lane's bit
@@ -654,7 +654,7 @@ fn relative_moves_in_waterfall_loops_reach_each_lane_s_element() {
     w.push(0xBF81_0000); // s_endpgm
     let shader = build(&w).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     let views = [
@@ -769,7 +769,7 @@ fn ordered_pixel_sections_use_rasterizer_ordered_views() {
     let l = lowered(&native(1 << 16)).expect("lower");
     assert!(l.rovs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut l.dxil.clone())
+        v.validate(&mut l.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     // Without the ordered mode the collision id is no value the host has.

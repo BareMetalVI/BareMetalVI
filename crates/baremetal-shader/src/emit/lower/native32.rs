@@ -165,7 +165,7 @@ pub(crate) fn refusal(x: &Parts) -> Option<Why> {
         } else {
             once
         };
-        if super::split_wave_barriers_in(p, &uniform).is_none_or(|b| !b.is_empty()) {
+        if super::split_wave_barriers_in(p, x.st, &uniform).is_none_or(|b| !b.is_empty()) {
             return Some("LDS passed between lanes of one console wave");
         }
     }

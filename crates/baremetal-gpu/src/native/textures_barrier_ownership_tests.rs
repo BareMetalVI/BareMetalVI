@@ -171,6 +171,8 @@ fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
     use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
     use baremetal_formats::texture::{Desc, Swizzle};
 
+    // Entries get the finer texture before the work, which this test leaves out.
+    let _off = switch::force_off(switch::LOADED_ENTRIES);
     let pools = Arc::new(PoolTable::default());
     let layout = Layout::new(&Desc {
         dimension: Dimension::Tex2d,
@@ -331,6 +333,25 @@ fn unmapped_heir_loses_pool_origin_and_splits_remaining_alias() {
     assert_eq!(promoted_origin, None, "the heir is unmapped at promotion");
     t.texture_released(2);
     t.texture_released(3);
+}
+
+/// `BAREMETAL_COLD_HEAP_EVICT=1` panicked the graphics driver (#1070), and a released launcher
+/// still sets it: it must change nothing. Tested in a process of its own that has it.
+#[test]
+fn the_cold_heap_switch_is_ignored() {
+    let switch = &baremetal_core::switches::COLD_HEAP_EVICT;
+    if switch.on() {
+        let t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        assert!(!t.cold_heap_evict);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native::textures::barrier_ownership_tests::the_cold_heap_switch_is_ignored"])
+        .env(switch.name, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
 }
 
 #[test]

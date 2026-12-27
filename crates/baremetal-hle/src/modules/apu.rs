@@ -12,6 +12,7 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 
@@ -22,7 +23,7 @@ type HANDLE = *mut c_void;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export, sound};
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -251,6 +252,7 @@ pub extern "system" fn XApuEnqueueCommand(
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    sound::title_thread("mixer");
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let mut state = lock(connection);
@@ -305,10 +307,13 @@ pub extern "system" fn XApuEnqueueCommand(
         PROCESS => {
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
+            let start = Instant::now();
             match decoder {
                 Some(d) => process(d, connection.options, &command, pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
             }
+            sound::OPUS.add(start.elapsed());
+            sound::OPUS_FAILED.add(u64::from(result.error != S_OK));
         }
         _ => return INVALID_COMMAND,
     }

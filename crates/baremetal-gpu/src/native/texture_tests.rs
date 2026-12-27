@@ -1046,6 +1046,9 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
     // Within a few submissions (other tests' blank textures share the probe's time budget), this
     // test's or another's.
     assert!((1..=4).any(|_| submit().1 == 2), "written, so uploaded again");
+    // The scanner takes no lock: it may have read half of the write, and marked that just before the
+    // upload's job was made. Such a mark costs one more read (the test below), and no other can follow.
+    assert_eq!(submit().1, 2, "uploaded again though nothing was written");
     for _ in 0..20 {
         // Time for a round of the scanner.
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1053,6 +1056,36 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
     }
     write(&[1u8; 16]);
     assert!((1..=4).any(|_| submit().1 == 3), "a write is seen");
+}
+
+/// The scanner read half of a write and marked the texture after a submission took the marks, before it
+/// made the texture's job: the mark can outlive the upload, for one more read at most and no upload.
+#[test]
+fn a_mark_of_half_a_write_costs_one_more_read_at_most() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9597, (8 << 20) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (2048, 1024), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    let reads = with_title(|t| {
+        assert!(t.realize(key));
+        let first = t.sync_jobs();
+        t.sync(first);
+        pool.write(0, &vec![0xABu8; info.size]);
+        let jobs = t.job_marked_late(key, crate::native::content_hash::hash(b"half of a write"));
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(key), 2);
+        [(); 2].map(|()| {
+            let jobs = t.sync_jobs();
+            let read = jobs.iter().any(|j| j.key == key);
+            t.sync(jobs);
+            assert_eq!(t.uploads_of(key), 2, "nothing was written");
+            read
+        })
+    });
+    // The first is false only if the scanner read the texture again meanwhile.
+    let [_, second] = reads.unwrap();
+    assert!(!second, "read a second time: {reads:?}");
 }
 
 /// A texture whose memory was partly unreadable when first uploaded (a page the title had not
@@ -1302,7 +1335,7 @@ fn replacing_a_placed_alias_or_releasing_its_pool_keeps_its_owner() {
     with_title(|t| {
         t.sync_dirty();
         assert!(!t.host.knows(key));
-        assert!(!t.placed.contains_key(&pool.va(0)));
+        assert!(!t.placed.contains_key(&pool.va(0)) && !t.placed_sizes.contains_key(&pool.va(0)));
         assert!(t.host.knows(object as usize));
         assert!(t.texture_of(object as usize).is_some());
     }).unwrap();
@@ -2404,17 +2437,9 @@ fn described_rectangle_lists_select_the_expanded_pipeline_direct_and_indirect() 
     glue::pipeline_released(pipeline);
 }
 
-/// A described stream whose vertex shader takes stage-in attributes draws topology 17 as a
-/// guessed pipeline does: the rectangle variant of the shader (three corners an instance), a
-/// four-vertex strip instance a rectangle from rectangle `first / 3`, and an indirect list as
-/// `DrawCall::Rects`, whose record the backend rewrites on the GPU. Ordinary topologies keep the
-/// ordinary pipeline and the title's arguments.
-#[test]
-fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
-    use std::rc::Rc;
+/// A described stream whose vertex shader takes stage-in attributes, for one target of `format`.
+pub(super) fn stage_in_pipeline(format: u32) -> This {
     use baremetal_shader::native::synthetic;
-    let Some(pool) = pool(9206, 4) else { return };
-    let rt = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
     let (vs, ps) = (synthetic::rect_vertex(), synthetic::rect_pixel());
     // The input layout: POSITION and TEXCOORD, two floats each (R32G32_FLOAT), in slot 0.
     let names = [c"POSITION", c"TEXCOORD"];
@@ -2437,7 +2462,7 @@ fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
     stream[56..64].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
     stream[64..68].copy_from_slice(&2u32.to_le_bytes());
     stream[72..76].copy_from_slice(&15u32.to_le_bytes()); // RT formats
-    stream[76..80].copy_from_slice(&28u32.to_le_bytes());
+    stream[76..80].copy_from_slice(&format.to_le_bytes());
     stream[108..112].copy_from_slice(&1u32.to_le_bytes()); // one RT
     let pipeline = crate::pipeline::test_stream(&stream);
     // Other tests may already have exhausted this frame's translation budget.
@@ -2445,6 +2470,20 @@ fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
         shader.native().unwrap();
         if stage == "vertex" { shader.native_rect().unwrap(); }
     }
+    pipeline
+}
+
+/// A described stream whose vertex shader takes stage-in attributes draws topology 17 as a
+/// guessed pipeline does: the rectangle variant of the shader (three corners an instance), a
+/// four-vertex strip instance a rectangle from rectangle `first / 3`, and an indirect list as
+/// `DrawCall::Rects`, whose record the backend rewrites on the GPU. Ordinary topologies keep the
+/// ordinary pipeline and the title's arguments.
+#[test]
+fn described_stage_in_rectangle_lists_are_drawn_as_strip_instances() {
+    use std::rc::Rc;
+    let Some(pool) = pool(9206, 4) else { return };
+    let rt = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
+    let pipeline = stage_in_pipeline(28);
     let list = crate::list::test_list(false, std::ptr::null());
     glue::set_pipeline(list, pipeline);
     let heap = crate::descriptor::test_heap(false, 4);
@@ -4113,6 +4152,8 @@ fn show(t: &mut Title<baremetal_metal::metal::Metal>, views: &[u32], key: usize)
 fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     let Some((mut t, pool)) = budget_title() else { return };
     t.covered_clear = false; // Preserve this regression's upstream wait semantics.
+    // Its textures have no views of their own, which would make their notes go.
+    let _notes_stay = crate::descriptor::reclaim::force(false);
     let old = budget_placed(&mut t, &pool, 0, 32, 0x44);
     let shown = budget_placed(&mut t, &pool, 0x4000, 32, 0x33);
     let old_weak = std::rc::Rc::downgrade(&t.host.texture_at(old).unwrap());
@@ -4473,7 +4514,10 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
 /// its entry shows it, and it is kept from being given up again while such draws name it.
 #[test]
 fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
+    use super::super::textures::switch;
     use crate::native::list::Root;
+    // The entries are written before the work, which this test leaves out.
+    let _off = switch::force_off(switch::LOADED_ENTRIES);
     let Some((mut t, pool)) = budget_title() else { return };
     let key = budget_placed(&mut t, &pool, 0, 32, 0x44);
     let info = t.info_of(key).unwrap().clone();
@@ -5080,6 +5124,8 @@ fn submission_sync_prepares_table_textures(exact: bool) {
     };
     use std::rc::Rc;
 
+    // The entries are written before the work, which this test leaves out.
+    let _off = switch::force_off(switch::LOADED_ENTRIES);
     let Some((mut t, pool)) = budget_title() else { return };
     let views = vec![0u32; 64 * 8];
     let at = views.as_ptr() as u64;
@@ -5426,7 +5472,7 @@ fn the_heir_of_a_gpu_written_copy_keeps_it() {
 
 #[test]
 fn bake_scan_fast_and_ensure_fast_match_legacy() {
-    use super::super::textures::bake::{FastMode, HeapDrawScan, Work};
+    use super::super::textures::{bake::{FastMode, HeapDrawScan, Work}, switch};
     use crate::descriptor::View;
     use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem, StageTextureIndex};
     use baremetal_backend::resources::{
@@ -5434,6 +5480,8 @@ fn bake_scan_fast_and_ensure_fast_match_legacy() {
     };
     use std::rc::Rc;
 
+    // The entries are written before the work, which this test leaves out.
+    let _off = switch::force_off(switch::LOADED_ENTRIES);
     let Some((mut t, pool)) = budget_title() else { return };
     let views = vec![0u32; 64 * 8];
     let at = views.as_ptr() as u64;
@@ -5772,6 +5820,183 @@ fn a_list_scan_on_several_threads_finds_what_one_does() {
     assert!(kinds.iter().all(|&n| n > 40), "every kind of view was scanned: {kinds:?}");
 }
 
+/// The log line of a mismatch names the buffer in which the index stands that a scan lacked ([`list_split::holder`]).
+#[test]
+fn a_mismatch_names_the_buffer_that_holds_the_index() {
+    use super::super::textures::bake::{HeapDrawScan, list_split};
+    use crate::descriptor::{View, forget, record};
+    use crate::native::list::{Binding, ComputePso, StageHeapAccess, StageHeapElem};
+    use std::rc::Rc;
+
+    let Some((t, pool)) = budget_title() else { return };
+    pool.write(0, &[7, 9, 11, 13]);
+    let memory = vec![0u32; 16 * 8];
+    let heap = t.host.heap(HeapKind::Resource, memory.as_ptr() as u64, 16).unwrap();
+    let buffer = memory.as_ptr() as usize ^ 0x4400;
+    record(heap.start, View::Shader(buffer, None));
+    t.host.register_buffer(buffer, pool.va(0), 16);
+    let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let element = StageHeapElem::Table { slot: 0, offset: 0, writes: false };
+    let access = StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: vec![element] };
+    let binding = Binding { heap: true, table_entries: vec![(0, 1)], ps_heap_access: Some(access), ..Default::default() };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&Rc::new(ComputePso { binding: Some(binding), ..Rc::into_inner(made).unwrap() }));
+    list.set_compute_root_table(0, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+    let mut scan = HeapDrawScan::new_fast(t.host.memory(), true);
+    scan.visit_native_list(&t, &list);
+    assert_eq!(list_split::holder(&scan, (true, heap.start, 11)), Some((pool.va(0), 16, 8)));
+    assert_eq!(list_split::holder(&scan, (true, heap.start, 8)), None);
+    t.host.release_resource(buffer);
+    forget(buffer);
+}
+
+/// The title's data can come to lie over the second half of a slot, while the first still names the view that was there.
+/// A scan that kept this view goes on reading its buffer. The one on several threads looks at both halves, so `verify`
+/// compares it with a scan that has forgotten such views.
+#[test]
+fn a_kept_view_is_read_on_when_its_slots_second_half_was_written_over() {
+    use super::super::list_local::recorded_for_test;
+    use super::super::textures::bake::{HeapDrawScan, list_split};
+    use crate::descriptor::{View, try_record_direct_guest_in};
+    use crate::native::list::{Binding, ComputePso};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.host.set_guest_mode_on_for_tests();
+    let memory = vec![0u32; 16 * 8];
+    let heap = t.host.heap(HeapKind::Resource, memory.as_ptr() as u64, 16).unwrap();
+    // Whole 64 KiB pages of the pool, which such a view needs.
+    let at = pool.va(0).next_multiple_of(1 << 16);
+    pool.write((at - pool.va(0)) as usize, &[7, 9, 11, 13]);
+    let slot = heap.start + 5 * 32;
+    assert!(try_record_direct_guest_in(slot, &View::Constant(at, 16), &t.host.memory()));
+    let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    // The table has one entry, but the scans read at least 16.
+    let binding = Binding { heap: true, table_entries: vec![(0, 1)], ..Default::default() };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&Rc::new(ComputePso { binding: Some(binding), ..Rc::into_inner(made).unwrap() }));
+    list.set_compute_root_table(0, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+    let recorded = recorded_for_test(&t, &list);
+    let count = |[_, dispatches]: [Vec<(u64, Vec<usize>)>; 2]| dispatches.iter().map(|(_, indices)| indices.len()).sum::<usize>();
+    let found = |t: &mut Title<_>| {
+        let mut kept = t.take_bake_scan_scratch(true);
+        kept.visit_native_list(t, &list);
+        let one = count(kept.found_sorted_by_work());
+        t.restore_bake_scan_scratch(kept);
+        let mut new = HeapDrawScan::new_fast(t.host.memory(), true);
+        new.visit_native_list(t, &list);
+        [one, count(new.found_sorted_by_work()), count(list_split::found(t, &[&recorded], 1))]
+    };
+    assert_eq!(found(&mut t), [4, 4, 4]);
+    // SAFETY: the second half of a slot in `memory`, which nothing else uses now.
+    unsafe { ((slot + 16) as *mut [u32; 4]).write([1; 4]) };
+    assert_eq!(found(&mut t), [4, 0, 0], "kept, new, on several threads");
+    let verify = |t: &mut Title<_>, forget: bool| {
+        let first = list_split::found(t, &[&recorded], 1);
+        let mut scan = t.take_bake_scan_scratch(true);
+        if forget {
+            scan.forget_guest_bufs();
+        }
+        scan.visit_native_list(t, &list);
+        let differs = list_split::compare(t, &[&recorded], 1, &first, &scan, || scan.found_sorted_by_work());
+        t.restore_bake_scan_scratch(scan);
+        differs
+    };
+    let alarm = list_split::Differs { raced: false, textures: 0, buffers: 0, roots: 0 };
+    assert_eq!(verify(&mut t, false), Some(alarm), "a mismatch, though the split lacks nothing that is there");
+    assert_eq!(verify(&mut t, true), None);
+}
+
+/// The title writes a buffer just after the scan on several threads has read it: `verify` counts the entries it names
+/// then, each kind apart, if a shader declares the buffer. The scans also read table entries past the declared ones: what
+/// the title writes there is for others, and does not count. Nor does an entry that shows nothing.
+#[test]
+fn verify_counts_what_a_shader_declares_and_the_scan_on_several_threads_lacked() {
+    use super::super::list_local::recorded_for_test;
+    use super::super::textures::bake::{HeapDrawScan, list_split::{self, Differs}};
+    use crate::descriptor::{View, try_record_direct_guest_in};
+    use crate::native::list::{Binding, ComputePso, View as RootView};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.host.set_guest_mode_on_for_tests();
+    let memory = vec![0u32; 16 * 8];
+    let heap = t.host.heap(HeapKind::Resource, memory.as_ptr() as u64, 16).unwrap();
+    // Entry 5 is the buffer that names others; 7 shows a texture, 9 a buffer, 11 nothing.
+    let at = pool.va(0).next_multiple_of(1 << 16);
+    for (entry, view) in [(5, View::Constant(at, 16)), (9, View::Constant(at + 4096, 256))] {
+        assert!(try_record_direct_guest_in(heap.start + entry * 32, &view, &t.host.memory()));
+    }
+    budget_placed(&mut t, &pool, 0x20000, 32, 0x44);
+    let texture = crate::resource::test_texture_at(pool.va(0x20000), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    placed_srv(pool.va(0x20000), &crate::resource::texture_desc(texture).unwrap(), heap.start + 7 * 32);
+    // Entries the shader declares in the table, whether it has the buffer as a root constant buffer too, whether the
+    // list was recorded under the lock, and what is to be counted: textures, buffers, by a root constant buffer alone.
+    for (declared, root, locked, [textures, buffers, roots]) in [
+        (6, false, false, [1, 1, 0]),
+        (6, false, true, [1, 1, 0]),
+        (6, true, false, [1, 1, 0]),
+        (1, true, false, [0, 0, 2]),
+        (1, false, false, [0; 3]),
+        (1, false, true, [0; 3]),
+    ] {
+        let case = format!("{declared} entries declared, root {root}, locked {locked}");
+        let views = if root { vec![(1, RootView::Cbv)] } else { Vec::new() };
+        let binding = Binding { heap: true, table_entries: vec![(0, declared)], views, ..Default::default() };
+        let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&Rc::new(ComputePso { binding: Some(binding), ..Rc::into_inner(made).unwrap() }));
+        list.set_compute_root_table(0, &heap, 0);
+        if root {
+            list.set_compute_root_view(1, at);
+        }
+        list.dispatch(1, 1, 1).unwrap();
+        let mut recorded = glue::MetalList::default();
+        if locked {
+            recorded.list = list.snapshot();
+        } else {
+            recorded = recorded_for_test(&t, &list);
+        }
+        let today = || {
+            let mut scan = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan.visit_native_list(&t, &list);
+            scan
+        };
+        let again = || today().found_sorted_by_work();
+        // What the buffer holds for the first scan, for today's, and from then on.
+        let verify = |[before, between, after]: [[u32; 4]; 3]| {
+            pool.write((at - pool.va(0)) as usize, &before);
+            let first = list_split::found(&t, &[&recorded], 1);
+            pool.write((at - pool.va(0)) as usize, &between);
+            let scan = today();
+            pool.write((at - pool.va(0)) as usize, &after);
+            list_split::compare(&t, &[&recorded], 1, &first, &scan, again)
+        };
+        let (names, none) = ([7, 9, 11, 0], [0; 4]);
+        assert_eq!(verify([names; 3]), None, "{case}: nothing written in between");
+        let differs = Some(Differs { raced: true, textures, buffers, roots });
+        assert_eq!(verify([none, names, names]), differs, "{case}");
+        let nothing = Some(Differs { raced: true, textures: 0, buffers: 0, roots: 0 });
+        assert_eq!(verify([names, none, none]), nothing, "{case}: named no more");
+        assert_eq!(verify([none, names, none]), nothing, "{case}: named for a moment, which only today's scan saw");
+        assert_eq!(verify([names, none, names]), nothing, "{case}: not named for a moment");
+        // A scan that leaves out what stands there all the time is wrong, not raced.
+        pool.write((at - pool.va(0)) as usize, &names);
+        let empty = HeapDrawScan::new_fast(t.host.memory(), true);
+        let found = list_split::found(&t, &[&recorded], 1);
+        let less = list_split::compare(&t, &[&recorded], 1, &found, &empty, || empty.found_sorted_by_work());
+        assert_eq!(less, Some(Differs { raced: false, textures: 0, buffers: 0, roots: 0 }), "{case}");
+        let [draws, dispatches] = found;
+        let differs = list_split::compare(&t, &[&recorded], 1, &[dispatches, draws], &empty, again);
+        assert_eq!(differs, nothing, "{case}: found for a draw, which will do for the dispatch");
+    }
+}
+
 /// The title may empty a table and write the same views again just while a waiting list's scan
 /// reads it, or a view's second half may come late. What that scan did not see is not kept
 /// (`BAREMETAL_BAKE_HELD_FIRST`).
@@ -5985,6 +6210,37 @@ fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
     assert_eq!(t.uploads_of(k2), 1);
 }
 
+/// `BAREMETAL_BLANK_SHARE` with the device: two blank textures show one, and the bytes that a thread loads off the title's lock
+/// go into the texture that is made for them. The common one still holds zeros after that.
+#[test]
+fn first_bytes_loaded_off_the_lock_leave_the_common_texture_blank() {
+    use std::rc::Rc;
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.blank_share.switch_on();
+    let keys = [0, 0x8000].map(|at| budget_texture(&mut t, &pool, at, 0, 0));
+    t.sync_dirty();
+    (1..100).for_each(|frame| t.share_blank(frame));
+    let texture = |t: &Title<baremetal_metal::metal::Metal>, key: usize| t.textures[&key].texture.clone();
+    let common = texture(&t, keys[0]);
+    assert!(Rc::ptr_eq(&common, &texture(&t, keys[1])) && Rc::ptr_eq(&common, &t.host.texture_at(keys[1]).unwrap()));
+    let size = t.info_of(keys[1]).unwrap().size;
+    pool.write(0x8000, &vec![0x77u8; size]);
+    let jobs = t.jobs(vec![keys[1]]);
+    let pending = t.begin_sync_apply(crate::native::textures::prepare(&jobs));
+    assert!(pending.has_uploads());
+    crate::native::textures::execute_sync_uploads(&pending);
+    t.finish_sync_apply(pending);
+    let own = texture(&t, keys[1]);
+    assert!(!Rc::ptr_eq(&own, &common) && Rc::ptr_eq(&common, &t.host.texture_at(keys[1]).unwrap()), "not shown yet");
+    t.show_grown();
+    assert!(Rc::ptr_eq(&own, &t.host.texture_at(keys[1]).unwrap()));
+    for (texture, byte) in [(&common, 0), (&own, 0x77)] {
+        let mut texels = vec![1u8; 16 * 16 * 4];
+        t.host.backend.read_texture(texture, 0, 0, &mut texels, 64, 1024);
+        assert!(texels.iter().all(|&b| b == byte), "{byte:#x}");
+    }
+}
+
 /// End-to-end differential test: bucketed `refresh_pool_aliases()` produces the exact same
 /// `pool_origin`, `at_pool`, and `copies_of` alias state as a linear-scan oracle across pool
 /// remaps, unmaps, and cross-VA pool-aliased sharers.
@@ -6057,13 +6313,48 @@ fn bucketed_refresh_pool_aliases_matches_linear_oracle() {
     drop(mem);
 }
 
+/// A draw names an entry by its number whose view the title wrote itself since: the entry goes on showing
+/// the texture before until the new one is read (`BAREMETAL_LOADED_ENTRIES`).
+#[test]
+fn a_draw_that_names_an_entry_shows_no_texture_before_it_is_loaded() {
+    use super::super::textures::bake::{FastMode, Work};
+    use super::super::textures::switch;
+
+    for (mode, on) in [(FastMode::On, true), (FastMode::Off, true), (FastMode::On, false), (FastMode::Off, false)] {
+        let _on = if on { switch::force(switch::LOADED_ENTRIES) } else { switch::force_off(switch::LOADED_ENTRIES) };
+        let Some((mut t, pool)) = budget_title() else { return };
+        let views = vec![0u32; 32];
+        let at = views.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, at, 4).unwrap();
+        let view = |t: &mut Title<baremetal_metal::metal::Metal>, offset: usize| {
+            let key = budget_placed(t, &pool, offset, 32, 0x33);
+            let res = crate::resource::test_texture_at(pool.va(offset), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+            assert_eq!(placed_srv(pool.va(offset), &crate::resource::texture_desc(res).unwrap(), at), key);
+            key
+        };
+        let old = view(&mut t, 0);
+        assert!(t.host.mirror(at).unwrap());
+        t.sync_textures();
+        assert_eq!(t.host.shows_at(&heap, 0), Some(old));
+        let new = view(&mut t, 0x8000);
+        t.ensure_sources_with_fast(&heap, &[0], "test", 1, Work::Draws, Some(false), mode);
+        assert_eq!(t.host.shows_at(&heap, 0), Some(if on { old } else { new }));
+        t.sync_textures();
+        t.show_loaded();
+        t.ensure_sources_with_fast(&heap, &[0], "test", 1, Work::Draws, Some(false), mode);
+        assert_eq!((t.host.shows_at(&heap, 0), t.uploads_of(new)), (Some(new), 1));
+    }
+}
+
 /// Differential test comparing `ensure_sources_with_fast(..., FastMode::On)` (inline epoch +
 /// mirrored_gen memo) against `FastMode::Off` across record rewrites, replacements, evictions,
 /// manual mirror removal, and advancing `sync_serial`.
 #[test]
 fn epoch_memo_invalidation_matches_full_ensure_across_mutations() {
-    use super::super::textures::bake::{FastMode, Work};
+    use super::super::textures::{bake::{FastMode, Work}, switch};
 
+    // The entries are written before the work, which this test leaves out.
+    let _off = switch::force_off(switch::LOADED_ENTRIES);
     let Some((mut t_fast, pool_f)) = budget_title() else { return };
     let Some((mut t_ref, pool_r)) = budget_title() else { return };
 
@@ -6508,6 +6799,10 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
     }
 
     struct MockDetileBackend {
+        batches: Cell<usize>,
+        /// What the title does while a batch runs.
+        during_batch: RefCell<Option<Box<dyn FnOnce()>>>,
+        reads: Cell<usize>,
         allow_detile: Cell<bool>,
         detile_calls: Cell<usize>,
         cpu_uploads: Cell<usize>,
@@ -6519,6 +6814,9 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
     impl MockDetileBackend {
         fn new(allow_detile: bool) -> Self {
             Self {
+                batches: Cell::new(0),
+                during_batch: RefCell::default(),
+                reads: Cell::new(0),
                 allow_detile: Cell::new(allow_detile),
                 detile_calls: Cell::new(0),
                 cpu_uploads: Cell::new(0),
@@ -6628,7 +6926,18 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
             }
             true
         }
-        fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {}
+        fn detile_batch(&self, uploads: &[PoolUpload<MockBuf, usize>]) -> bool {
+            self.batches.set(self.batches.get() + 1);
+            assert_eq!(uploads.len(), 2);
+            if let Some(title) = self.during_batch.take() { title(); }
+            self.allow_detile.get() && uploads.iter().all(|u| {
+                self.detile_from_pool(&u.buffer, u.title, &u.texture, &u.plan)
+            })
+        }
+        fn read_texture(&self, tex: &usize, mip: usize, slice: usize, out: &mut [u8], _: usize, _: usize) {
+            self.reads.set(self.reads.get() + 1);
+            out.copy_from_slice(&self.tex_data.borrow()[&(*tex, mip, slice)]);
+        }
         fn create_sampler(&self, _: &SamplerDesc) -> Result<(), String> { Ok(()) }
         fn write_buffer_batch(&self, _: &(), _: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {}
     }
@@ -6659,9 +6968,9 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
     let mut title = Title::new(backend, Default::default());
     let pools = title.host.memory();
 
-    // Map a 1 MiB persistent pool directly over a host allocation (va == host address so
+    // Map a 2 MiB persistent pool directly over a host allocation (va == host address so
     // CPU fallback `read_into` / `safe_read` reads the exact same bytes).
-    let mut backing = vec![0u8; 1 << 20];
+    let mut backing = vec![0u8; 2 << 20];
     let pool_base = backing.as_ptr() as usize;
     let pool_info = PoolInfo { id: 9201, base: pool_base, len: backing.len(), memory_entry: None };
     pools.pool_created(&pool_info);
@@ -6811,6 +7120,72 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
                 "hinted partial write uploaded dirty row band on CPU"
             );
         });
+    }
+
+    // Two blank ones share a texture (`BAREMETAL_BLANK_SHARE`): the GPU detiles the first bytes into one that is made for them.
+    title.host.backend.allow_detile.set(true);
+    title.blank_share.switch_on();
+    let blank = [(0x1006usize, 640 * 1024), (0x1007, 704 * 1024)];
+    for (key, at) in blank {
+        title.texture_created(key, make_info(at, 128, 128, Swizzle(25)));
+        title.realize(key);
+    }
+    title.sync_dirty();
+    (1..100).for_each(|frame| title.share_blank(frame));
+    let common = *title.textures[&blank[0].0].texture;
+    assert_eq!(*title.textures[&blank[1].0].texture, common);
+    backing[blank[1].1..blank[1].1 + 64 * 1024].fill(0x21);
+    title.forget_parts(blank[1].0);
+    let calls = title.host.backend.detile_calls.get();
+    title.sync_textures();
+    let own = *title.textures[&blank[1].0].texture;
+    assert!(own != common && title.host.backend.detile_calls.get() == calls + 1);
+    let written: Vec<usize> = title.host.backend.tex_data.borrow().keys().map(|k| k.0).collect();
+    assert!(written.contains(&own) && !written.contains(&common), "{written:?}");
+
+    // A short final batch completes before load_with returns, even on CPU fallback.
+    use crate::native::command_verify::PrepMode;
+    assert_eq!(title.host.backend.batches.get(), 0);
+    for (i, mode) in [PrepMode::Verify, PrepMode::On].into_iter().enumerate() {
+        let keys = [0x1010 + i * 2, 0x1011 + i * 2];
+        for (j, key) in keys.into_iter().enumerate() {
+            let at = (12 + i * 2 + j) << 16;
+            backing[at..at + 65536].fill(0x30 + j as u8);
+            title.texture_created(key, make_info(at, 128, 128, Swizzle(25)));
+            title.realize(key);
+        }
+        let cpu = title.host.backend.cpu_uploads.get();
+        title.host.backend.allow_detile.set(i == 0);
+        title.load_with(keys.to_vec(), mode);
+        assert_eq!(title.host.backend.batches.get(), i + 1);
+        assert_eq!(title.host.backend.reads.get(), 4);
+        assert_eq!(title.host.backend.cpu_uploads.get(), cpu + i * 2);
+        for (j, key) in keys.into_iter().enumerate() {
+            let t = &title.textures[&key];
+            assert_eq!(t.uploads, 1);
+            assert!(title.host.backend.tex_data.borrow()[&(*t.texture, 0, 0)].iter().all(|&b| b == 0x30 + j as u8));
+        }
+    }
+
+    // Pages mapped meanwhile: elsewhere they change nothing, under one of the two only that one is read again.
+    for (i, under) in [false, true].into_iter().enumerate() {
+        let keys = [0x1020 + i * 2, 0x1021 + i * 2];
+        let ats = [0, 1].map(|j| (16 + i * 2 + j) << 16);
+        for (key, at) in keys.into_iter().zip(ats) {
+            backing[at..at + 65536].fill(0x40);
+            title.texture_created(key, make_info(at, 128, 128, Swizzle(25)));
+            title.realize(key);
+        }
+        title.host.backend.allow_detile.set(true);
+        let page = if under { pool_base + ats[1] } else { 0x7100_0000 };
+        let (memory, info) = (title.host.memory(), pool_info.clone());
+        title.host.backend.during_batch.replace(Some(Box::new(move || memory.mapped(page, 0x1_0000, &info, ats[1]))));
+        let cpu = title.host.backend.cpu_uploads.get();
+        title.load_with(keys.to_vec(), PrepMode::On);
+        assert_eq!(title.host.backend.cpu_uploads.get(), cpu + usize::from(under));
+        for key in keys {
+            assert_eq!(title.textures[&key].uploads, 1);
+        }
     }
 
     pools.pool_released(&pool_info);

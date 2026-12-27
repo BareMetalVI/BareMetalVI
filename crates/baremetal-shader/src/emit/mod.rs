@@ -306,13 +306,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use container::{FixedReads, Notes};
 pub use heap_access::{StageHeapAccess, classify_heap_access};
-pub use lower::check_same_lanes;
+pub use lower::{check_same_lanes, count_outside};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE,
-    VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
-    VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
+    OUTSIDE_AT, OUTSIDE_SLOTS, ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE,
+    VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
 /// The loop limit without an override: 2^14.
@@ -394,12 +394,55 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// A program's bytes, read as a slice: made here, or a part of the cache file they lie in, as the host maps it.
+#[derive(Clone)]
+pub struct Code {
+    of: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    at: std::ops::Range<usize>,
+}
+
+impl Code {
+    /// Bytes `at` of these, sharing them.
+    pub fn part(&self, at: std::ops::Range<usize>) -> Code {
+        assert!(at.start <= at.end && at.end <= self.len(), "{at:?} of {}", self.len());
+        Code { of: self.of.clone(), at: self.at.start + at.start..self.at.start + at.end }
+    }
+}
+
+impl<T: AsRef<[u8]> + Send + Sync + 'static> From<T> for Code {
+    fn from(bytes: T) -> Self {
+        let at = 0..bytes.as_ref().len();
+        Code { of: std::sync::Arc::new(bytes), at }
+    }
+}
+
+impl std::ops::Deref for Code {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &(*self.of).as_ref()[self.at.clone()]
+    }
+}
+
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Code {}
+
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
-    pub dxil: Vec<u8>,
+    pub dxil: Code,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -653,7 +696,8 @@ pub struct Options {
     pub lone_skips: bool,
     /// Bits of `BAREMETAL_SHADER_OPT` this translation has whatever the variable says
     /// (`lower/shader_opt.rs`): the inexact maths, 2048, 4194304, 8388608 and 16777216, the
-    /// real branches, 33554432, and the range checks of its own, 4096 and 8192.
+    /// real branches, 33554432, the native halves of compute, 65536, the range checks of its
+    /// own, 4096 and 8192, its own barriers, 8, and the shorter legacy multiply, 524288.
     pub shader_opt: u32,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
@@ -1808,7 +1852,7 @@ fn emit_fast(
     }
     Ok(HostShader {
         stage: native.stage,
-        dxil: l.dxil,
+        dxil: l.dxil.into(),
         user_data: l.user_data,
         static_samplers: l
             .samplers
@@ -2286,7 +2330,7 @@ mod tests {
                 if let Ok(mut validator) =
                     validator::Validator::load(validator::Validator::default_path().as_deref())
                 {
-                    let mut dxil = shader.dxil;
+                    let mut dxil = shader.dxil.to_vec();
                     validator.validate(&mut dxil).unwrap();
                     eprintln!("synthetic {case:?} SDK valid bytes={}", dxil.len());
                 }
@@ -2361,7 +2405,7 @@ mod tests {
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut out.dxil.clone()).unwrap();
+            v.validate(&mut out.dxil.to_vec()).unwrap();
         }
         let host = Container::parse(&out.dxil).unwrap();
         let sfi0 = host.part(FourCC::SFI0).unwrap().data;
@@ -2457,7 +2501,7 @@ mod tests {
         #[cfg(windows)]
         if let Some(path) = super::validator::Validator::default_path() {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
-            v.validate(&mut out.dxil.clone()).unwrap();
+            v.validate(&mut out.dxil.to_vec()).unwrap();
         }
     }
 
@@ -2540,7 +2584,7 @@ mod tests {
             splits: Vec::new(),
             table_entries: Vec::new(),
             stage: crate::HwStage::Ps,
-            dxil: constant_color(),
+            dxil: constant_color().into(),
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
@@ -2560,7 +2604,7 @@ mod tests {
                 splits: Vec::new(),
                 table_entries: Vec::new(),
                 stage,
-                dxil: std::fs::read(p).unwrap(),
+                dxil: std::fs::read(p).unwrap().into(),
                 user_data: Vec::new(),
                 samplers: Vec::new(),
                 static_samplers: Vec::new(),
@@ -2582,7 +2626,7 @@ mod tests {
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut vs.dxil.clone()).unwrap();
+            v.validate(&mut vs.dxil.to_vec()).unwrap();
         }
         host.pipeline(&vs, &ps).unwrap();
         // The runtime checks the container hash: no hash or a wrong one is
@@ -2602,8 +2646,9 @@ mod tests {
         wrong[0] ^= 1;
         let digests: &[&[u8]] = if wine { &[] } else { &[&[0u8; 16], &wrong] };
         for &digest in digests {
-            let mut other = ps.clone();
-            other.dxil[4..20].copy_from_slice(digest);
+            let mut dxil = ps.dxil.to_vec();
+            dxil[4..20].copy_from_slice(digest);
+            let other = super::HostShader { dxil: dxil.into(), ..ps.clone() };
             assert!(
                 host.pipeline(&vs, &other).is_err(),
                 "digest {digest:02x?} accepted"
@@ -3202,7 +3247,7 @@ mod tests {
             let _ = &ms;
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
-                v.validate(&mut ms.dxil.clone())
+                v.validate(&mut ms.dxil.to_vec())
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
@@ -3351,7 +3396,7 @@ mod tests {
             if let Ok(mut v) = super::validator::Validator::load(
                 super::validator::Validator::default_path().as_deref(),
             ) {
-                v.validate(&mut out.dxil.clone()).unwrap();
+                v.validate(&mut out.dxil.to_vec()).unwrap();
             }
             let host = super::Container::parse(&out.dxil).unwrap();
             host.part(super::FourCC::PSV0).unwrap().data.to_vec()
@@ -3411,7 +3456,7 @@ mod tests {
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut out.dxil.clone()).unwrap();
+            v.validate(&mut out.dxil.to_vec()).unwrap();
         }
         Ok(out)
     }

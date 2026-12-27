@@ -100,6 +100,9 @@ fn shorter_legacy_products_give_the_full_forms_bits() {
     let made = |short_legacy_mul| translate_io(PRODUCTS, 4, 0, 64, Options { short_legacy_mul, ..shaders::options() });
     let (full, short) = (made(false), made(true));
     assert_ne!(short.dxil, full.dxil);
+    // BAREMETAL_SHADER_OPT_B's way to it.
+    let second = translate_io(PRODUCTS, 4, 0, 64, Options { shader_opt: 524288, ..shaders::options() });
+    assert_eq!(second.dxil, short.dxil);
     // Every pair of edges, then random pairs, one in four of them multiplying to about the
     // smallest normal float.
     let mut cases: Vec<[u32; 2]> = EDGES.iter().flat_map(|&a| EDGES.iter().map(move |&b| [a, b])).collect();

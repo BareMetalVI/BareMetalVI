@@ -489,7 +489,10 @@ static inline u32 h_pcmpstr(X128 a, X128 b, long long la, long long lb, int imm,
  * same FPCR (rounding mode, flush-to-zero and default-NaN apply to scalar and vector instructions alike).
  * Float arithmetic takes the vector path only when no input lane is NaN: then the only NaN a lane can
  * produce is an invalid operation, which becomes the x86 default NaN as the scalar fix-up does. A NaN
- * input goes to the scalar helper, which keeps the x86 NaN choice. tests/neon_helpers.rs compares each
+ * input goes to the scalar helper, which keeps the x86 NaN choice. The packed single forms look at the
+ * result instead: a NaN input always gives a NaN lane, one test stands for all inputs and the next
+ * operation does not wait for it (a 9-tap filter of a title: 3.7 ns, was 15). Their scalar fallbacks take
+ * vector registers, or the compiler keeps every operand in general ones for them. tests/neon_helpers.rs compares each
  * pair bit for bit. The fast paths are always inlined; the scalar fallbacks stay out of line.
  * rcpps/rsqrtps stay scalar: a table lookup, four lanes at a time, measured no faster than the formulas. */
 #if defined(RT_NEON_HELPERS) && defined(__aarch64__)
@@ -502,7 +505,7 @@ RT_NHI X128 nh_f2x(float32x4_t v) { X128 r; memcpy(&r, &v, 16); return r; }
 RT_NHI X128 nh_g2x(float64x2_t v) { X128 r; memcpy(&r, &v, 16); return r; }
 RT_NHI X128 nh_u2x(uint32x4_t v) { X128 r; memcpy(&r, &v, 16); return r; }
 /* All lanes ordered (no NaN): one fcmeq per input, then one reduction. */
-RT_NHI int nh_ord2f(float32x4_t a, float32x4_t b) { return vminvq_u32(vandq_u32(vceqq_f32(a, a), vceqq_f32(b, b))) != 0; }
+RT_NHI int nh_ord1f(float32x4_t a) { return vminvq_u32(vceqq_f32(a, a)) != 0; }
 RT_NHI int nh_ord2g(float64x2_t a, float64x2_t b) {
   return vminvq_u32(vreinterpretq_u32_u64(vandq_u64(vceqq_f64(a, a), vceqq_f64(b, b)))) != 0;
 }
@@ -533,16 +536,17 @@ RT_NHI float64x2_t nh_xnang(float64x2_t r) {
 }
 
 /* FMA: fma(ng ? -a : a, b, sc ? -c : c) with one rounding, as fmaf/fma. */
-RT_NHS X128 nh_fma_ps_slow(X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_ps_scalar(a, b, c, ng, sc); }
+RT_NHS float32x4_t nh_fma_ps_slow(float32x4_t a, float32x4_t b, float32x4_t c, int ng, int sc) {
+  return nh_x2f(h_fma_ps_scalar(nh_f2x(a), nh_f2x(b), nh_f2x(c), ng, sc));
+}
 RT_NHS X128 nh_fma_pd_slow(X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_pd_scalar(a, b, c, ng, sc); }
 RT_NHS X128 nh_fma_ss_slow(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_ss_scalar(d, a, b, c, ng, sc); }
 RT_NHS X128 nh_fma_sd_slow(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_sd_scalar(d, a, b, c, ng, sc); }
 RT_NHI X128 h_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) {
   float32x4_t va = nh_x2f(a), vb = nh_x2f(b), vc = nh_x2f(c);
-  if (__builtin_expect(!nh_ord3f(va, vb, vc), 0)) return nh_fma_ps_slow(a, b, c, ng, sc);
-  if (ng) va = vnegq_f32(va);
-  if (sc) vc = vnegq_f32(vc);
-  return nh_f2x(nh_xnanf(vfmaq_f32(vc, va, vb)));
+  float32x4_t r = vfmaq_f32(sc ? vnegq_f32(vc) : vc, ng ? vnegq_f32(va) : va, vb);
+  if (__builtin_expect(!nh_ord1f(r), 0)) r = nh_fma_ps_slow(va, vb, vc, ng, sc);
+  return nh_f2x(r);
 }
 RT_NHI X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) {
   float64x2_t va = nh_x2g(a), vb = nh_x2g(b), vc = nh_x2g(c);
@@ -569,13 +573,14 @@ RT_NHI X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   return d;
 }
 
-/* add/sub/mul/div ps and haddps: the vector operation when both inputs are ordered. */
+/* add/sub/mul/div ps and haddps: the vector operation when its result is ordered. */
 #define NH_FB(nm, vop) \
-  RT_NHS X128 nh_v##nm##ps_slow(X128 a, X128 b) { return h_v##nm##ps_scalar(a, b); } \
+  RT_NHS float32x4_t nh_v##nm##ps_slow(float32x4_t a, float32x4_t b) { return nh_x2f(h_v##nm##ps_scalar(nh_f2x(a), nh_f2x(b))); } \
   RT_NHI X128 h_v##nm##ps(X128 a, X128 b) { \
     float32x4_t va = nh_x2f(a), vb = nh_x2f(b); \
-    if (__builtin_expect(!nh_ord2f(va, vb), 0)) return nh_v##nm##ps_slow(a, b); \
-    return nh_f2x(nh_xnanf(vop(va, vb))); \
+    float32x4_t r = vop(va, vb); \
+    if (__builtin_expect(!nh_ord1f(r), 0)) r = nh_v##nm##ps_slow(va, vb); \
+    return nh_f2x(r); \
   }
 NH_FB(add, vaddq_f32) NH_FB(sub, vsubq_f32) NH_FB(mul, vmulq_f32) NH_FB(div, vdivq_f32) NH_FB(hadd, vpaddq_f32)
 

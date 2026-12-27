@@ -671,6 +671,15 @@ impl Shader {
         crate::native::shaders::translate_layers(&self.container_again()?, step, first)
     }
 
+    /// This mesh program, its container changed by `change`, linked to `pixel` as
+    /// [`Self::native_linked`] does; only the disk cache keeps it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn link_changed(&self, pixel: Option<&Shader>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<Linked> {
+        let mesh = change(&self.container_again().ok()?)?;
+        let pixel = pixel.map(Shader::container_again).transpose().ok()?;
+        link_cached(&mesh, pixel.as_deref(), true).1
+    }
+
     /// Whether [`Self::translate_targets`] would find its translation on disk.
     pub(crate) fn targets_cached(&self, integer: u8) -> bool {
         self.container_again().is_ok_and(|c| crate::native::shaders::targets_cached(&c, integer))
@@ -746,6 +755,11 @@ pub(crate) fn native_stages(
     let p = pipeline(this);
     let stages = p.shaders.iter().map(|s| (s.stage, s.clone())).collect();
     Some((stages, p.graphics.as_deref().cloned()))
+}
+
+/// Whether `this` has a shader of one of `hashes`; copies nothing, so it can be asked at every draw.
+pub(crate) fn has_shader(this: This, hashes: &[String]) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
 }
 
 /// Off-lock shader work needed before a mesh dispatch acquires `TITLE`: either linking a

@@ -5,6 +5,12 @@ use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 use baremetal_backend::guest_descriptor::GuestEntry;
 
+#[cfg(target_os = "macos")]
+#[path = "exact_order_tests.rs"]
+mod exact_order_tests;
+#[path = "frozen_tests.rs"]
+mod frozen_tests;
+
 #[derive(Default)]
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
@@ -20,17 +26,25 @@ pub(in crate::native) struct Recording {
     kernel_late: Cell<bool>,
     late_jobs: RefCell<Vec<(Vec<GuestEntry>, Vec<u32>, u32)>>,
     guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
-    host_buffers: Cell<usize>,
+    pub(super) host_buffers: Cell<usize>,
     writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
     pub(super) capture_details: Cell<bool>,
-    wraps: RefCell<Vec<(usize, usize)>>,
+    pub(in crate::native) wraps: RefCell<Vec<(usize, usize)>>,
+    /// The GPU sees title memory at another address in each buffer over it: that of the nth is `n << 32` above the host's.
+    pub(in crate::native) apart: Cell<bool>,
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
-    work: Cell<Option<(u64, u64)>>,
+    pub(in crate::native) work: Cell<Option<(u64, u64)>>,
+    /// The entries of a heap at each [`GraphicsBackend::join_heap`], with the host textures they name.
+    pub(in crate::native) joins: RefCell<Vec<Vec<(usize, usize)>>>,
+    /// The host textures that do not hold only zeros.
+    pub(in crate::native) filled: RefCell<std::collections::HashSet<usize>>,
+    /// Whether what textures hold packs well.
+    pub(in crate::native) packs: Cell<bool>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
@@ -55,6 +69,10 @@ pub(in crate::native) struct Recording {
     /// Captured full pass sequences when `capture_passes` is enabled (for arena parity tests).
     capture_passes: Cell<bool>,
     captured_passes: RefCell<Vec<CapturedPass>>,
+    /// What the passes of the next submission wait for, where the host says it.
+    waits: RefCell<Option<Vec<Vec<usize>>>>,
+    /// When set, the passes of a submission are made later: what it does with what makes them.
+    later: RefCell<Option<Box<dyn Fn(frozen_tests::Later)>>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedPass {
@@ -62,7 +80,7 @@ enum CapturedPass {
     Render {
         color: Vec<(usize, Option<[u64; 4]>)>,
         depth: Option<usize>,
-        barrier_before: BarrierBefore,
+        barrier_before: bool,
         draws: Vec<CapturedDraw>,
     },
     Blit(Vec<CapturedBlit>),
@@ -119,6 +137,8 @@ impl Drop for ReleaseToken {
 pub(in crate::native) struct RecordedBuffer {
     _memory: Option<Box<[u32]>>,
     release: Option<Rc<ReleaseToken>>,
+    /// What the GPU's addresses in it are above the host's, with [`Recording::apart`].
+    above: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::native) enum EntryDetail {
@@ -212,6 +232,25 @@ impl DescriptorBackend for Recording {
         let detail = self.capture_details.get().then(|| Rc::new(self.details.borrow()[&(heap as *const _ as usize, index)]));
         RecordedEntry(a, b, detail)
     }
+    fn look_for_zeros<'a>(&self, textures: impl Iterator<Item = &'a usize>) -> std::sync::mpsc::Receiver<Vec<bool>> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        answer.send(textures.map(|t| !self.filled.borrow().contains(t)).collect()).unwrap();
+        answered
+    }
+    /// A texture that holds something packs to one byte.
+    fn pack_textures<'a>(&self, textures: impl Iterator<Item = &'a usize>) -> std::sync::mpsc::Receiver<Vec<Option<Packed>>> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let pack = |t| self.packs.get().then(|| Packed { pieces: vec![[u8::from(self.filled.borrow().contains(t))].into()], bytes: 1 });
+        answer.send(textures.map(pack).collect()).unwrap();
+        answered
+    }
+    fn unpack_texture(&self, packed: &Packed, texture: &usize) -> bool {
+        if packed.pieces[0][0] != 0 { self.filled.borrow_mut().insert(*texture); }
+        true
+    }
+    fn holds_packed(&self, packed: &Packed, texture: &usize) -> bool {
+        (packed.pieces[0][0] != 0) == self.filled.borrow().contains(texture)
+    }
     fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Self::Descriptor) {
         self.writes.set(self.writes.get() + 1);
         self.replays.set(self.replays.get() + 1);
@@ -244,7 +283,8 @@ impl ComputeBackend for Recording {
             remap();
         }
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: None })
+        let above = if self.apart.get() { (self.wraps.borrow().len() as u64) << 32 } else { 0 };
+        Ok(RecordedBuffer { _memory: None, release: None, above })
     }
     fn wrap_title_memory_tracked(
         &self,
@@ -253,7 +293,7 @@ impl ComputeBackend for Recording {
         released: Arc<AtomicBool>,
     ) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))) })
+        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))), above: 0 })
     }
     fn reclaim_completed(&self) {
         self.reclaims.set(self.reclaims.get() + 1);
@@ -264,7 +304,10 @@ impl ComputeBackend for Recording {
     }
     fn wrap_title_span(&self, n: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(RecordedBuffer, *mut u8), String> {
         self.spans.borrow_mut().push(pieces.iter().map(|&(at, p, len)| (at, p as usize, len)).collect());
-        self.host_buffer(n)
+        let (mut buf, ptr) = self.host_buffer(n)?;
+        // An entry holds this, as Metal's heap holds the buffer.
+        buf.release = Some(Rc::new(ReleaseToken(Arc::default())));
+        Ok((buf, ptr))
     }
     fn work_mark(&self) -> Option<u64> {
         self.work.get().map(|(mark, _)| mark)
@@ -280,12 +323,13 @@ impl ComputeBackend for Recording {
             RecordedBuffer {
                 _memory: Some(memory),
                 release: None,
+                above: 0,
             },
             ptr,
         ))
     }
-    fn gpu_address(&self, _: &RecordedBuffer, p: *const u8) -> u64 {
-        p as u64
+    fn gpu_address(&self, b: &RecordedBuffer, p: *const u8) -> u64 {
+        p as u64 + b.above
     }
     fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
         unreachable!()
@@ -355,6 +399,9 @@ impl ResourceBackend for Recording {
         self.replace_slot_buf(h, i, None);
         self.detail(h, i, EntryDetail::Clear);
     }
+    fn join_heap(&self, h: &Heap) {
+        self.joins.borrow_mut().push(h.borrow().iter().map(|(&i, e)| (i, e.0)).collect());
+    }
     fn flush_heap(&self, h: &Heap) {
         self.flush_calls.set(self.flush_calls.get() + 1);
         let hid = h as *const Heap as usize;
@@ -368,6 +415,13 @@ impl ResourceBackend for Recording {
     fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
         self.textures.set(self.textures.get() + 1);
         Ok(self.textures.get())
+    }
+    fn texture_id(&self, t: &usize) -> Option<usize> {
+        let view = t.checked_sub(1usize << 63);
+        Some(view.map_or(*t, |view| self.views.borrow()[view - 1].0))
+    }
+    fn entry_texture_id(&self, h: &Heap, i: usize) -> Option<usize> {
+        h.borrow().get(&i).filter(|entry| entry.1 == u32::MAX).map(|entry| entry.0)
     }
     fn create_texture_view(&self, t: &usize, view: &ViewDesc) -> Result<usize, String> {
         let mut views = self.views.borrow_mut();
@@ -402,6 +456,9 @@ impl GraphicsBackend for Recording {
     type RenderPipeline = ();
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
         unreachable!()
+    }
+    fn order_passes(&self, waits: Vec<Vec<usize>>) {
+        self.waits.replace(Some(waits));
     }
     fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         if self.refuse_submits.get() {
@@ -502,7 +559,7 @@ impl GraphicsBackend for Recording {
                                     vertex_buffers: d
                                         .vertex_buffers
                                         .iter()
-                                        .map(|&(slot, _, p)| (slot, p as usize))
+                                        .map(|&(slot, _, p, _)| (slot, p as usize))
                                         .collect(),
                                     index_ptr: d.index_buffer.map(|(_, p)| p as usize),
                                     indirect_ptr: d.indirect.map(|(_, p)| p as usize),
@@ -543,6 +600,12 @@ impl GraphicsBackend for Recording {
             }
         }
         Ok(())
+    }
+    fn takes_passes_later(&self, _: usize) -> bool {
+        self.later.borrow().is_some()
+    }
+    unsafe fn submit_passes_later(&self, _: &(), later: LaterPasses<'_, Self>) -> Result<(), SubmitFailure> {
+        self.send_later(later)
     }
 }
 
@@ -785,7 +848,7 @@ fn dense_table_workloads_benchmark() {
     // What the recording backend's own entry write (a hash map insert) costs in these numbers.
     let mut alone = Vec::new();
     for _ in 0..7 {
-        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None });
+        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None, above: 0 });
         let now = Instant::now();
         for i in 0..TABLES * 16 {
             backend.write_buffer(black_box(&heap), i, &buffer, (0x3000_0000 + i * 32) as *const u8, 32);
@@ -852,6 +915,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
     let hosts: Vec<_> = [true, false].into_iter().map(|dense| {
         let mut h = NativeHost::new(Recording::default());
         (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean) = (dense, true, true, true, true);
+        h.slots.named = false; // its stamps say more than a quick mirror's
         let heap = h.heap(HeapKind::Resource, start, N).unwrap();
         h.memory.mapped(A as usize, 65536, &pools[0], 0);
         h.memory.mapped(B as usize, 65536, &pools[1], 0);
@@ -1488,7 +1552,8 @@ fn unchanged_uav_follows_remaps_and_recovers_after_an_unmapped_attempt() {
 
 #[test]
 fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
-    let h = NativeHost::new(Recording::default());
+    let mut h = NativeHost::new(Recording::default());
+    h.table_pages = super::super::command_verify::PrepMode::Off; // It asks for a new table each time.
     let heap = h.host_heap().unwrap();
     let first = h.memory_table(&heap).unwrap();
     first.write(&[0x1234abcd]);
@@ -2098,6 +2163,8 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
     use baremetal_formats::texture::Swizzle;
     let mut t = Title::new(Recording::default(), Default::default());
     t.covered_clear = false; // Pin upstream's wait; the default clearing path is tested below.
+    // Its textures have no views of their own, which would make their notes go.
+    let _notes_stay = crate::descriptor::reclaim::force(false);
     let memory = vec![0x44u32; 16384];
     let base = memory.as_ptr() as usize;
     let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
@@ -2153,8 +2220,11 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
 /// Synthetic title memory and descriptors; Recording never asks for a Metal device.
 pub(in crate::native) struct CoveredCopies {
     pub(in crate::native) title: crate::native::title::Title<Recording>,
-    memory: Vec<u32>,
-    records: [u32; 8],
+    pub(in crate::native) memory: Vec<u32>,
+    /// Boxed: entries know them by address, and a test may move this.
+    records: Box<[u32; 8]>,
+    /// Its textures have no views of their own, which would make their notes go (`textures::dead_notes`).
+    _notes_stay: crate::descriptor::reclaim::Forced,
 }
 
 impl CoveredCopies {
@@ -2166,7 +2236,7 @@ impl CoveredCopies {
         let base = memory.as_ptr() as usize;
         let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
         title.host.memory.mapped(base, pool.len, &pool, 0);
-        Self { title, memory, records: [0; 8] }
+        Self { title, memory, records: Box::new([0; 8]), _notes_stay: crate::descriptor::reclaim::force(false) }
     }
 
     pub(in crate::native) fn place(&mut self, at: usize, size: u32) -> usize {
@@ -2211,12 +2281,17 @@ impl CoveredCopies {
         let start = self.records.as_ptr() as u64;
         let there = self.title.host.heap_at(start).map(|(heap, _)| heap);
         let heap = there.unwrap_or_else(|| self.title.host.heap(HeapKind::Resource, start, 1).unwrap());
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, first, count);
-        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        self.write_view(key, first, count);
         self.title.host.backend.capture_details.set(true);
         self.title.host.mirror(start).unwrap();
         heap
+    }
+
+    /// The title's part of [`Self::show_from`] only: the host has not looked at the entry yet.
+    pub(in crate::native) fn write_view(&mut self, key: usize, first: u32, count: u32) {
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, first, count);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, self.records.as_ptr() as u64);
     }
 
     /// The host texture that the entry shows, and its first level shown and their number.
@@ -2226,7 +2301,7 @@ impl CoveredCopies {
         (heap.heap.borrow()[&0].0, view.mips)
     }
 
-    fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
+    pub(in crate::native) fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
         let mut list = NativeList::default();
         let pso = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
         list.set_compute_pipeline(&pso);
@@ -2253,7 +2328,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     let old = f.place(0, 32);
     let heap = f.show(old);
     let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
-    let record = f.records;
+    let record = *f.records;
     let new = f.place(0x800, 16);
     // Both retry caches must be discarded, including a pending attempt on a shown entry.
     heap.pending_mirror.borrow_mut().insert(0, ([7; 12], 0, 0));
@@ -2299,7 +2374,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     assert!(heap.shows_texture(old));
     assert_eq!(heap.heap.borrow()[&0].1, u32::MAX);
     assert_eq!(f.title.uploads_of(old), 1);
-    assert_eq!(f.records, record, "the title never rewrote its record");
+    assert_eq!(*f.records, record, "the title never rewrote its record");
     assert_eq!(f.title.covered_history.ping_pong, 1);
 }
 
@@ -3271,7 +3346,7 @@ fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
     let mut h = NativeHost::new(Recording::default());
     h.fast_buffers = false;
     h.mirror_cache_limit = super::mirror_cache::CACHE_LIMIT;
-    h.cache_mirrors = true;
+    (h.cache_mirrors, h.mirror_cache_keep) = (true, false);
     let records = [0u32; 16];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
@@ -3290,6 +3365,104 @@ fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
     }
     assert_eq!(h.backend.replays.get(), hits + 1, "evicted view is decoded then reusable again");
     assert_eq!(heap.heap.borrow()[&1], (0x3000_0000, 4));
+}
+
+/// `BAREMETAL_MIRROR_INDEX_TRIM`: views cached again and again, in a cache that never fills, leave no more notes than its bound
+/// allows, and an entry still goes with its texture and its mapping.
+#[test]
+fn the_index_of_a_mirror_cache_that_never_fills_stays_small() {
+    use crate::descriptor::View;
+    let most = |mode, unmap: bool| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_mirrors, h.fast_buffers, h.mirror_index_trim, h.mirror_cache_limit, h.slots.named) = (true, false, mode, 8, false);
+        let records = [0u32; 8 * 4];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+        h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+        let key = start as usize;
+        h.register_texture(key, &Rc::new(11));
+        crate::descriptor::record(start, View::Shader(key, None));
+        crate::descriptor::record(start + 32, View::Constant(0x7000_0000, 256));
+        let mut most = 0;
+        for _ in 0..100 * mirror_cache::INDEX_ROUNDS {
+            for (index, at) in [start, start + 32].into_iter().enumerate() {
+                h.mirror_cache.borrow_mut().remove(&record_at(at));
+                heap.mirrored.borrow_mut().remove(&index);
+                assert!(h.mirror(at).unwrap());
+            }
+            most = most.max(h.mirror_cache_index.borrow().notes());
+        }
+        assert_eq!(h.mirror_cache.borrow().len(), 2);
+        if unmap {
+            h.memory.unmapped(0x7000_0000, 65536);
+            h.refresh_spans();
+            assert!(!h.mirror_cache.borrow().contains_key(&record_at(start + 32)));
+        } else {
+            h.release_resource(key);
+            assert!(!h.mirror_cache.borrow().contains_key(&record_at(start)));
+        }
+        crate::descriptor::forget(key);
+        most
+    };
+    let rounds = 100 * mirror_cache::INDEX_ROUNDS;
+    for unmap in [false, true] {
+        assert!(most(mirror_cache::PrepMode::Off, unmap) >= 2 * rounds, "without it every time is noted");
+        for mode in [mirror_cache::PrepMode::On, mirror_cache::PrepMode::Verify] {
+            // An entry has three notes at most.
+            assert!(most(mode, unmap) <= 3 * (mirror_cache::INDEX_ROUNDS * 8 + 1));
+        }
+    }
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP`: what the last frames used stays in a full cache, three quarters of its room at most, and still goes
+/// with its texture and its mapping.
+#[test]
+fn a_full_mirror_cache_keeps_what_the_last_frames_used() {
+    use crate::descriptor::View;
+    for (keep, unmap) in [(false, false), (true, false), (true, true)] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_mirrors, h.fast_buffers, h.mirror_cache_keep, h.mirror_cache_limit, h.slots.named) = (true, false, keep, 8, false);
+        let records = [0u32; 8 * 16];
+        let start = records.as_ptr() as u64;
+        let _heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+        h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+        let key = start as usize;
+        h.register_texture(key, &Rc::new(11));
+        let write = |index: u64, view: View| {
+            crate::descriptor::record(start + index * 32, view);
+            assert!(h.mirror(start + index * 32).unwrap());
+            record_at(start + index * 32)
+        };
+        let buffer = |index: u64| View::Constant(0x7000_0000 + index * 256, 256);
+        let has = |record: &[u8; 12]| h.mirror_cache.borrow().contains_key(record);
+        let (image, in_use) = (write(0, View::Shader(key, None)), write(1, buffer(1)));
+        let old: Vec<_> = (2..8).map(|i| write(i, buffer(i))).collect();
+        for record in &old {
+            h.mirror_cache.borrow().get(record).unwrap().used.set(crate::frame::current().wrapping_sub(mirror_cache::KEPT_FRAMES + 1));
+        }
+        // One of the old ones is used again.
+        write(8, buffer(2));
+        let new = write(9, buffer(9));
+        assert_eq!([image, in_use, old[0], new].map(|r| has(&r)), [keep, keep, keep, true]);
+        assert!(old[1..].iter().all(|r| !has(r)));
+        assert_eq!(h.mirror_cache.borrow().len(), if keep { 4 } else { 1 });
+
+        // All of these are in use: three quarters of the room go to them.
+        for i in 10..15 { write(i, buffer(i)); }
+        assert_eq!(h.mirror_cache.borrow().len(), if keep { 7 } else { 6 });
+        assert_eq!((has(&image), has(&in_use)), (keep, keep));
+        if unmap {
+            h.memory.unmapped(0x7000_0000, 65536);
+            h.refresh_spans();
+            assert_eq!((h.mirror_cache.borrow().len(), has(&image)), (1, true), "what was kept goes with its mapping");
+        } else {
+            h.release_resource(key);
+            assert!(h.mirror_cache.borrow().is_empty(), "and with its texture, or with any if it names none");
+        }
+        crate::descriptor::forget(key);
+    }
 }
 
 #[test]
@@ -4647,6 +4820,26 @@ fn null_view_entries_are_tried_again_only_where_their_memory_changed() {
     drop(own);
 }
 
+/// The interface's vertices lie all over one mapping: with the pools in pieces each draw needs the piece that holds its own.
+#[test]
+fn a_vertex_buffer_gets_the_piece_it_lies_in() {
+    const PIECE: usize = 8 << 20;
+    const VA: u64 = 0x23_5000_0000;
+    for piece in [0, PIECE] {
+        let mut h = NativeHost::new(Recording::default());
+        h.pool_chunks.set_chunk_bytes_for_test(piece as u64);
+        let pool = PoolInfo { id: 88, base: 0x3000_0000, len: 4 * PIECE, memory_entry: None };
+        h.memory.pool_created(&pool);
+        h.memory.mapped(VA as usize, pool.len, &pool, 0);
+        for at in [0x100, 0x200, PIECE + 0x100, 3 * PIECE - 64, 0x100, 2 * PIECE] {
+            let (addr, len) = (VA + at as u64, 256);
+            let (buf, ptr) = h.resolve_span_fast(addr, len).unwrap();
+            let (holds, start) = h.resolve(addr, len).unwrap();
+            assert!(Rc::ptr_eq(&buf, &holds) && ptr == start, "{at:#x} with pieces of {piece:#x} bytes");
+        }
+    }
+}
+
 #[test]
 fn pool_release_clears_pairs_mirror_cache_and_zeroed_title_views_before_unmap() {
     let mut h = NativeHost::new(Recording::default());
@@ -5344,6 +5537,63 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.submissions.set(3);
     h.refresh_spans();
     assert!(span1_weak.upgrade().is_none(), "retired span and mirror_cache entry are released after work completes");
+}
+
+/// `BAREMETAL_LOST_WRAPS`: the entry of a slot the title emptied keeps its span buffer alive without the switch. With it the
+/// entry is cleared, but only once the work submitted before has finished, and not if the title has a view there again.
+#[test]
+fn an_emptied_slot_lets_its_span_go_after_the_work_before_it() {
+    const VA: u64 = 0x5_0000_0000;
+    const PAGE: usize = 0x1_0000;
+    for on in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.lost_wraps = on.then(Default::default);
+        let pools = [1, 2].map(|id| PoolInfo { id, base: id * 0x1000_0000, len: PAGE, memory_entry: None });
+        for i in 0..5 {
+            for (p, pool) in pools.iter().enumerate() { h.memory.mapped(VA as usize + (2 * i + p) * PAGE, PAGE, pool, 0); }
+        }
+        let mut records = vec![0u32; 8 * 5];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 5).unwrap();
+        let slot = |i: usize| start + 32 * i as u64;
+        let show = |i: usize| {
+            crate::descriptor::record(slot(i), crate::descriptor::View::Constant(VA + (2 * i * PAGE) as u64, 2 * PAGE as u32));
+            assert!(h.mirror(slot(i)).unwrap());
+            Rc::downgrade(h.spans.borrow()[&((VA as usize) + 2 * i * PAGE, 2 * PAGE)].buf.release.as_ref().unwrap())
+        };
+        // SAFETY: slot `i` lies in `records`, which outlives the loop's turn.
+        let write = |i: usize, link: u32| unsafe { (slot(i) as *mut [u32; 3]).write_volatile([link, 0, 0]) };
+        let submit = |n: u64, work: (u64, u64)| {
+            h.submissions.set(n);
+            h.backend.work.set(Some(work));
+            h.refresh_spans();
+            for heap in h.heaps.borrow().iter() { h.backend.flush_heap(&heap.heap); }
+            h.backend.reclaim_completed();
+        };
+        let spans: Vec<_> = (0..5).map(show).collect();
+        // Zeros, a free-list link and one that gets a view again; the last two are not read by any table.
+        for (i, link) in [(0, 0), (1, 3), (2, u32::MAX)] {
+            write(i, link);
+            assert!(!h.mirror(slot(i)).unwrap());
+        }
+        write(3, 4);
+        // As the idle spans' limit does.
+        for i in 0..4 { h.spans.borrow_mut().remove(&((VA as usize) + 2 * i * PAGE, 2 * PAGE)); }
+        let alive = || spans.iter().map(|s| s.upgrade().is_some()).collect::<Vec<_>>();
+        submit(super::span_pruning::LOOK, (7, 6));
+        submit(super::span_pruning::LOOK + 1, (8, 6));
+        assert_eq!(alive(), [true; 5], "work that may read the entries is not done");
+        assert!(show(2).upgrade().is_some());
+        submit(super::span_pruning::LOOK + 2, (9, 8));
+        submit(super::span_pruning::LOOK + 3, (10, 9));
+        submit(super::span_pruning::LOOK + 4, (11, 10));
+        assert_eq!(alive(), if on { [false, false, false, false, true] } else { [true, true, false, true, true] }, "on: {on}");
+        assert_eq!([0, 1, 3].map(|i| heap.heap.borrow()[&i] == (0, 0)), [on; 3]);
+        for i in [2, 4] {
+            assert!(heap.spanned.borrow().contains_key(&i));
+            assert_eq!(heap.heap.borrow()[&i].1, 2 * PAGE as u32, "an entry with a view stays");
+        }
+    }
 }
 
 #[test]
@@ -6301,7 +6551,7 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
         ],
         heaps: (None, None),
         targets: Targets { color: Rc::from([rt.clone()]), depth: Some(depth.clone()) },
-        vertex: vec![(0, va_base as u64 + 0x6000, 1024)],
+        vertex: vec![(0, va_base as u64 + 0x6000, 1024, 32)],
         index: Some((va_base as u64 + 0x7000, 512, false)),
         state: DrawState::default(),
         call: DrawCall::Indexed {
@@ -6326,7 +6576,7 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
         ],
         heaps: (None, None),
         targets: Targets { color: Rc::from([rt.clone()]), depth: Some(depth) },
-        vertex: vec![(0, va_base as u64 + 0x6000, 1024)],
+        vertex: vec![(0, va_base as u64 + 0x6000, 1024, 32)],
         index: Some((va_base as u64 + 0x7000, 512, false)),
         state: DrawState::default(),
         call: DrawCall::Indexed {
@@ -6600,6 +6850,7 @@ fn intrusive_freelist_slots_bypass_pending_mirror_and_re_clear_on_free() {
 fn memory_table_ring_absorbs_streaming_burst_without_evicting_inflight_slots() {
     let mut h = NativeHost::new(Recording::default());
     h.memory_table_fast = super::super::command_verify::PrepMode::On;
+    h.table_pages = super::super::command_verify::PrepMode::Off; // It asks for a new table each time.
     let heap = h.host_heap().unwrap();
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * 1024 * 1024, memory_entry: None };
     let base = 0x7000_0000usize;
@@ -7050,7 +7301,7 @@ fn prepared_draw_benchmark() {
             ],
             heaps: (Some(heap.clone()), None),
             targets: targets.clone(),
-            vertex: vec![(0, 0x7004_0000, 1024), (1, 0x7005_0000, 1024)],
+            vertex: vec![(0, 0x7004_0000, 1024, 32), (1, 0x7005_0000, 1024, 32)],
             index: Some((0x7006_0000, 512, false)),
             state: DrawState::default(),
             call: DrawCall::Indexed {
@@ -7140,7 +7391,7 @@ fn prepared_draw_benchmark() {
     });
     median("two vertex buffers and an index buffer", &mut |c| {
         let Cmd::Draw { vertex, index: Some((at, len, _)), .. } = c else { unreachable!() };
-        for &(_, at, len) in vertex {
+        for &(_, at, len, _) in vertex {
             black_box(h.resolve_span_fast(at, u64::from(len)).unwrap());
         }
         black_box(h.resolve_span_fast(*at, u64::from(*len)).unwrap());

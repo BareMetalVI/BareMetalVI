@@ -2,8 +2,8 @@
 //! finished ([`Metal::keep_until_done`]) are dropped on the encode thread, right after the next
 //! commit there. Metal takes 1 to 10 us for each, and some frames let go of a thousand.
 //!
-//! Metal's objects may be released on any thread, and they have left the heaps' residency sets
-//! before they are kept. Two things stay with the submitting thread: a dropped heap, whose entries
+//! Metal's objects may be released on any thread. Heaps retain their own references independently
+//! of extra placement references. Two things stay with the submitting thread: a dropped heap, whose entries
 //! count references, and the wait before memory that a dropped buffer wrapped is unmapped
 //! ([`settled`]).
 
@@ -18,7 +18,7 @@ pub fn set_encode_let_go(on: Option<bool>) {
     LIVE.store(on.map_or(0, |on| 1 + u8::from(on)), Relaxed);
 }
 
-fn on() -> bool {
+pub(in crate::gfx) fn on() -> bool {
     match LIVE.load(Relaxed) {
         0 => baremetal_core::switch_on!(baremetal_core::switches::ENCODE_LET_GO),
         live => live == 2,
@@ -33,7 +33,11 @@ pub(super) struct Moved(Vec<KeptEntry>);
 impl Drop for Moved {
     fn drop(&mut self) {
         let _time = Timer::new(Metric::EncodeLetGo);
+        let placed = self.0.iter().map(|e| e.placed).sum::<usize>();
         self.0.clear();
+        if placed != 0 {
+            frame_time::count(Metric::PlacedFreed, placed as u64);
+        }
         UNDER_WAY.fetch_sub(1, Release);
     }
 }
@@ -41,7 +45,7 @@ impl Drop for Moved {
 impl Metal {
     /// [`Self::let_go_of_done`], or with the switch on what it would have dropped, for [`hand_over`].
     pub(in crate::gfx) fn done_for_encode_thread(&self) -> Vec<KeptEntry> {
-        if on() {
+        if on() || super::encode_passes::mode() != super::encode_draws::Mode::Off {
             return self.take_done();
         }
         self.let_go_of_done();
@@ -78,6 +82,7 @@ pub(crate) fn settled() -> bool {
 mod tests {
     use super::super::{hold_encode_thread, set_encode_thread};
     use super::*;
+    use super::super::encode_draws::tests::Switched;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -94,6 +99,8 @@ mod tests {
     /// its memory is told so. Off, the submission frees it.
     #[test]
     fn the_encode_thread_frees_what_finished_command_buffers_held() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_residency_sets(true);
         let q = m.create_queue().unwrap();

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Summarise a run log: fps, shader work, dropped work, audio, GPU errors, how it ended.
+# Summarise a run log: the run in short, fps, shader work, dropped work, audio, GPU errors, how it ended.
 # Usage: run-summary.sh [runs/<date>/baremetal.log]   (default: newest log under runs/)
 #        run-summary.sh --compare <before.log> <after.log>   (a before/after table for an issue)
 #        run-summary.sh --kv <log>   (the --compare rows of one log, tab-separated: kind, key, value)
@@ -108,14 +108,15 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
 }
 {
   ts = ""
-  if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = $1; t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }
+  if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = substr($0, 1, 27); t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }
   line = $0
-  if (mode != "kv" && match(line, /ab phase [0-9]+: /)) {
+  isft = index(line, "frame time: wall=") # most of a long log, so each search in these lines counts
+  if (!isft && mode != "kv" && match(line, /ab phase [0-9]+: /)) {
     abp = substr(line, RSTART + 9, RLENGTH - 11) + 0
     if (!(abp in ab_label)) ab_order[++ab_phases] = abp
     ab_label[abp] = substr(line, RSTART + RLENGTH)
   }
-  if (mode != "kv" && line ~ /frame time: wall=.* ab_settled=1 /) {
+  if (isft && mode != "kv" && line ~ / ab_settled=1 /) {
     abp = kvnum(line, "ab_phase")
     abw = ab_value(line, "wall")
     if (abp > 0 && abw > 0) {
@@ -128,7 +129,7 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
       }
     }
   }
-  if (mode != "kv" && line ~ /frame time: wall=.* union_settled=1( |$)/) {
+  if (isft && mode != "kv" && line ~ / union_settled=1( |$)/) {
     # Clock fields belong to the earlier window, which can be in a different phase.
     abp = kvnum(line, "union_phase")
     if (abp > 0) {
@@ -144,9 +145,27 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
   }
   # BAREMETAL_TRACE_FRAME_TIME frames in the world, for the regression gate (tools/macos/gate.sh, #58): from the
   # first frame of 1000 draws or more (menus and loading draw a few dozen; the world thousands) to the end.
-  if (line ~ /frame time: wall=/ && (fw_n || kvnum(line, "draws") >= 1000)) {
-    fw_n++
-    for (k = 1; k <= fw_terms; k++) fw[fw_keys[k], fw_n] = ab_value(line, fw_keys[k]) + 0
+  if (isft) {
+    if (ts != "") lastt = t
+    if (fw_n || kvnum(line, "draws") >= 1000) {
+      if (!fw_n) fw_t0 = lastt
+      fw_n++; fw_t1 = lastt
+      for (k = 1; k <= fw_terms; k++) fw[fw_keys[k], fw_n] = ab_value(line, fw_keys[k]) + 0
+      if (fw_n > 1 && (k = fw["wall", fw_n]) > 1000) { nstill++; still += k; if (k > still_max) { still_max = k; still_t = lastt } }
+    }
+    next # nothing below reads these lines
+  }
+  if (line ~ /memory owners: the whole|native draws so far/) {
+    peak("metal", kvnum(line, "metal_mb")); peak("footprint", kvnum(line, "footprint_mb")); peak("need", kvnum(line, "need_mb"))
+  }
+  # The world without frame time lines: from the first 64 frames with 1000 draws or more each.
+  if (line ~ /native draws so far/ && ts != "") {
+    bl_f1 = kvnum(line, "frame"); bl_r1 = kvnum(line, "recorded")
+    if (bl_f1 > bl_f && bl_f && (bl_n || bl_r1 - bl_r >= 1000 * (bl_f1 - bl_f))) {
+      if (!bl_n) bl_t0 = bl_t
+      bl[++bl_n] = 1000 * (t - bl_t) / (bl_f1 - bl_f); bl_t1 = t; bl_frames += bl_f1 - bl_f
+    }
+    bl_f = bl_f1; bl_r = bl_r1; bl_t = t
   }
   if (match(line, /frame=[0-9]+/)) {
     f = substr(line, RSTART + 6, RLENGTH - 6) + 0
@@ -278,7 +297,13 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
     refl = curframe
     nref++
   }
-  if (line ~ /command buffer failed/ || line ~ /out of memory/ || line ~ /OutOfMemory/) {
+  if (line ~ /baremetal: stopping/ && stop_t == "") {
+    stop_t = ts != "" ? t : lastt
+    if (match(line, /signal=[0-9]+/)) stopsig = substr(line, RSTART + 7, RLENGTH - 7)
+  }
+  if (line ~ /^rt_trap: / && trap == "") { trap = line; sub(/^rt_trap: /, "", trap); sub(/, \/.*/, ")", trap) }
+  # A stop leaves command buffers behind and says so: not an error of the GPU.
+  if (line ~ /command buffer failed/ && !(stop_t != "" && line ~ /was left at a stop/) || line ~ /out of memory/ || line ~ /OutOfMemory/) {
     kind = "Other"
     if (line ~ /ErrorHang/) kind = "Hang"
     else if (line ~ /ErrorInnocentVictim/) kind = "InnocentVictim"
@@ -310,11 +335,14 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
   if (line ~ /render client released frames in the last second/) nmix++
   if (line ~ /audio DSP connected/) ndsp++
   if (line ~ /audio DSP stream activated/) ndstream++
-  if (line ~ /[Ww]atchdog|[Kk]illed|[Tt]erminated|timed out|time limit/ && line !~ /BacktraceBreakpad|GPU Timeout|dstorage|command buffer failed/) {
+  if (line ~ /[Ww]atchdog|[Kk]illed|[Tt]erminated|timed out|time limit/ && line !~ /BacktraceBreakpad|GPU Timeout|dstorage|command buffer failed|^hang watchdog  off /) {
     if (++nend <= 3) endl[nend] = substr(line, 1, 160)
   }
   # Lines only the --compare table reads (run-native.sh writes the "# " ones).
   if (line ~ /^# commit /) commit = $3
+  if (line ~ /^# .* GB, console=/) { mac = substr(line, 3); sub(/, console=.*/, "", mac) }
+  if (line ~ /^# set by hand:/) byhand = substr(line, 15)
+  if (line ~ /^# (--hardware-rays|below 24 GB):/) { x = substr(line, 3); sub(/:.*/, "", x); option = option (option == "" ? "" : ", ") x }
   if (line ~ /^# .*console=/ && console == "") { console = line; sub(/.*console=/, "", console) }
   if (line ~ /^console  /) { console = line; sub(/^console +/, "", console) }
   if (line ~ /^# exit code /) exitcode = $4
@@ -333,7 +361,7 @@ function top(arr, n, outn, idx,   i, j, best, bi, used) { # selection sort of ar
   return i - 1
 }
 function emit(kind, key, value) { gsub(/\t/, " ", key); printf "%s\t%s\t%s\n", kind, key, value }
-function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, one per line
+function metrics(   i, k, w, nw, v, r, u, kd, d) { # the --compare rows, one per line
   emit("row", "commit", commit == "" ? "-" : commit)
   emit("row", "console", console == "" ? "-" : console)
   emit("row", "run length (s)", sprintf("%.1f", tlast - t0))
@@ -394,14 +422,62 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   emit("gpu", "Timeout", gk["Timeout"] + 0); emit("gpu", "OutOfMemory", gk["OutOfMemory"] + 0)
   for (kd in gk) if (kd != "Timeout" && kd != "OutOfMemory") emit("gpu", kd, gk[kd])
   for (d in drop) emit("drop", d, drop[d])
-  if (exc != "") { end = exc; sub(/.* at /, "", end); sub(/ .*/, "", end); end = "fault at " end }
-  else if (fatal != "") { end = fatal; sub(/^baremetal: /, "", end); sub(/ at address /, " at ", end) }
-  else if (exitcode == 139) end = "SIGSEGV"
-  else if (timedout) end = "time limit"
-  else if (nend) end = "watchdog/kill line"
-  else if (exitcode != "") end = "exit code " exitcode
-  else end = "unknown (no exit line)"
-  emit("row", "ended", end)
+  emit("row", "ended", ended())
+}
+function ended(   end) {
+  if (exc != "") { end = exc; sub(/.* at /, "", end); sub(/ .*/, "", end); return "fault at " end }
+  if (fatal != "") { end = fatal; sub(/^baremetal: /, "", end); sub(/ at address /, " at ", end); return end }
+  if (trap != "") return "trap: " trap
+  if (exitcode == 139) return "SIGSEGV"
+  if (timedout) return "time limit"
+  if (nend) return "watchdog/kill line"
+  if (exitcode != "") return "exit code " exitcode
+  if (stopsig != "") return "stopped by signal " stopsig
+  return "unknown (no exit line)"
+}
+function peak(k, mb) { if (mb > peak_mb[k]) { peak_mb[k] = mb; peak_t[k] = ts != "" ? t : lastt } }
+function mins(s) { return sprintf("%.1f", s / 60) }
+function mem(k, name) { return peak_mb[k] ? sprintf("%s %d MB at %s min", name, peak_mb[k], mins(peak_t[k] - t0)) : "" }
+function hand(s,   i, n, w, name, v, out) { # values that are paths stay out: they can name a person
+  n = split(s, w, " ")
+  for (i = 1; i <= n + 1; i++) {
+    if (i > n || w[i] ~ /^BAREMETAL_[A-Z0-9_]+=/) {
+      if (name != "") out = out " " name "=" (v ~ /\// ? "<path>" : v)
+      if (i <= n) { name = v = w[i]; sub(/=.*/, "", name); sub(/^[^=]*=/, "", v) }
+    } else v = v " " w[i]
+  }
+  return out == "" ? " none in the log" : out
+}
+function in_short(   a, i, kd, s, tail) { # tester-report.sh puts this part on top of its text
+  print "-- in short (times in minutes count from the start)"
+  printf "  Mac:             %s\n", (mac == "" ? "not in the log" : mac)
+  printf "  commit:          %s\n", (commit == "" ? "not in the log" : commit)
+  printf "  console:         %s\n", (console == "" ? "not in the log" : console)
+  printf "  option:          %s\n", (option == "" ? "none" : option)
+  printf "  set by hand:    %s\n", hand(byhand)
+  if (fw_n) {
+    printf "  in the world:    %s min, from %s min on, %d real pictures\n", mins(fw_t1 - fw_t0), mins(fw_t0 - t0), fw_n
+    printf "  picture time:    median %s ms, the slowest tenth %s ms or more\n", fw_stat("wall", 50), fw_stat("wall", 90)
+  } else if (bl_n) {
+    printf "  in the world:    %s min, from %s min on, %d real pictures\n", mins(bl_t1 - bl_t0), mins(bl_t0 - t0), bl_frames
+    for (i = 1; i <= bl_n; i++) a[i] = bl[i]
+    ab_sort(a, 1, bl_n)
+    printf "  picture time:    median %.1f ms, the slowest tenth %.1f ms or more (means of 64 pictures: no time of each in this log)\n", ab_median(a, bl_n), a[int((90 * bl_n + 99) / 100)]
+  } else print "  in the world:    " (world == "" ? "never reached" : "reached, no picture times in this log")
+  s = mem("footprint", "program"); i = mem("metal", "Metal"); if (i != "") s = s (s == "" ? "" : ", ") i
+  i = mem("need", "needed by the title"); if (i != "") s = s (s == "" ? "" : ", ") i
+  i = once["run totals"]; if (match(i, /peak_footprint_mb=[0-9]+/)) s = s (s == "" ? "" : ", ") "program at most " substr(i, RSTART + 18, RLENGTH - 18) " MB by the count at the end"
+  printf "  highest memory:  %s\n", (s == "" ? "not in the log" : s)
+  if (fw_n) {
+    s = nstill ? sprintf("%d, together %.1f s, the longest %.1f s at %s min", nstill, still / 1000, still_max / 1000, mins(still_t - t0)) : "none"
+    tail = (stop_t != "" ? stop_t : tlast) - fw_t1
+    if (tail > 1) s = s sprintf("; no new picture in the last %.1f s of the log", tail)
+  } else s = bl_n ? "not in this log" : "-"
+  printf "  stood still over 1 s: %s\n", s
+  s = ""; for (kd in gk) s = s " " kd "=" gk[kd]
+  if (s != "") { sub(/^ */, "", s); i = gl[1]; sub(/^.*t=\+/, "", i); s = s ", the first at " mins(i + 0) " min" }
+  printf "  GPU errors:      %s\n", (s == "" ? "none" : s)
+  printf "  ended:           %s\n\n", ended()
 }
 END {
   n = 0; for (f in ft) fr[++n] = f + 0
@@ -410,6 +486,7 @@ END {
 
   printf "== %s\n", file
   printf "lines %d, log span %.1fs, last frame %d\n\n", nlines, tlast - t0, curframe
+  in_short()
   ab_report()
 
   if (w_off || w_tr_seen || w_cp_seen || n >= 1 || world != "") {

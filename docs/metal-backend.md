@@ -404,8 +404,7 @@ Resources reached only through a heap entry are **not** resident unless named. M
 residency set nor `useResource`, every heap test returns wrong data (Apple Silicon does not make an
 unnamed resource work by luck).
 
-On a Mac with 32 GiB of memory or more (`hw.memsize`), and on any Mac with
-`BAREMETAL_METAL_RESIDENCY_SETS=heap`, a heap carries its own `MTLResidencySet`: the heap buffer and
+Unless `BAREMETAL_METAL_RESIDENCY_SETS=0`, a heap carries its own `MTLResidencySet`: the heap buffer and
 each allocation its entries name. After deferred entry-level adds/removes preceded an IOGPUGroupMemory
 kernel panic ("Memory object not found in fMemoryCountedSet or fPendingMemorySet"), entry edits now
 only update `alloc_counts` and retain retired allocations/views; at the next `use_heap_cb` (or above
@@ -418,11 +417,11 @@ entry (zero bytes, nothing kept): the host clears the entries of a texture the t
 what the heap keeps alive and wired does not grow with play time.
 
 `BAREMETAL_METAL_RESIDENCY_SETS=0` names every allocation a heap names to every encoder with
-`useResource` instead, which is also what a Mac with less than 32 GiB does when the switch is unset.
-The 32 GiB line is a guess, not a measurement: the world's heap set holds 17 to 18 GB (`heap_set_mb`
-on the frame line), more than all the memory of a 16 or 18 GB Mac, and no such Mac has run it yet;
-the process's footprint was the same either way on 48 GB, so it may well be safe, and `heap` is there
-to find out. The choice is logged once at start-up (`metal: residency of what descriptor heaps name`,
+`useResource` instead. Until 26 December 2026 a Mac with less than 24 GiB did so when the switch was unset,
+on the guess that it cannot hold the world's heap set. It cannot hold less by naming: a bindless pass names
+the whole heap, and the one 16 GB Mac that ran both ran out of GPU memory after 260 s with the sets and after
+242 s without (#8). What a small Mac needs is a smaller heap. Series S, standing outdoors, M5 Pro: 4,356 ms a
+picture with naming, 88 ms with the sets, 14.2 GB of GPU memory either way. The choice is logged once at start-up (`metal: residency of what descriptor heaps name`,
 with the mode, the Mac's memory and the switch). In the title's world the heap names about 37,000
 allocations (130,000 entries), and the kernel took about 155 ms to take that list for each render pass
 that draws (10 ms for a compute pass), whatever the pass's shaders, with the GPU idle. Measured with
@@ -451,8 +450,8 @@ command buffer: on a 48 GB M5 Pro, 8 of 17 default runs stayed in that slow mode
 360-540 ms a frame instead of about 270, Metal's kernel time 280-780 ms above GPU time), against 0 of 7
 with the pool set, at the same GPU memory in use. `BAREMETAL_TRACE_FRAME_TIME=1` shows it as `kernel`
 far above `gpu`. Guess: 32 to 47 GiB Macs keep the encoders' naming (a 32 GB Mac ran the world slower
-with the set, #530). `BAREMETAL_METAL_RESIDENCY_SETS=heap` goes back to the previous default on any
-Mac. Full diagnosis on #530.
+with the set, #530). `BAREMETAL_METAL_RESIDENCY_SETS=heap` keeps the pool's set away on any
+Mac; `pool` gives it to any, also at 16 GiB, where `1` leaves it out and hardware rays do not start without it. Full diagnosis on #530.
 
 With a heap's set, Metal's hazard tracking no longer sees what a pass reaches through the heap, so the
 host orders the queue's work itself (the queue event and the fence under **Residency** below).

@@ -10,10 +10,10 @@
 //!
 //! The compact descriptors' own dispatches, fences and residency sets stay with that thread.
 
-use super::super::check_early::Ahead;
 use super::super::compute_hazards::PlannedPass;
 use super::super::*;
 use super::encode_draws::{Live, Mode, compare};
+use super::encode_passes;
 use super::{Buf, CommandBuffer, ComputeEncoder, Encoder, Recorder, noted, recorder_of};
 use crate::encode_parallel::{INLINE_TABLE, encode_gate_core, encode_gates_core};
 use baremetal_core::switches;
@@ -78,7 +78,7 @@ impl Way<'_> {
 type Kernel = ProtocolObject<dyn MTLComputePipelineState>;
 
 /// What gating records on the encode thread takes.
-struct Gates {
+pub(super) struct Gates {
     gate: Retained<Kernel>,
     gates: Retained<Kernel>,
     /// For tables too long to go inline, one behind the other, and how much is there.
@@ -89,7 +89,7 @@ struct Gates {
 
 impl Gates {
     /// A wave's records at once; `at`: where in `tables` a long table goes.
-    fn encode(
+    pub(super) fn encode(
         &self,
         e: &ComputeEncoder,
         records: &[GateRecord<'_>],
@@ -132,7 +132,6 @@ fn pass_loop(
     planned: PlannedPass<'_, '_>,
     pass: ComputePass,
     gate_out: Option<(Retained<Buf>, usize)>,
-    ahead: Vec<Ahead<'_>>,
     gates: Gates,
 ) -> impl Fn(&ComputeEncoder) -> Result<(), String> {
     move |e| {
@@ -142,12 +141,10 @@ fn pass_loop(
             &planned,
             pass,
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
-            &ahead,
             |op| match op {
                 ComputeGateOp::Batch(records, out, early) => {
                     gates.encode(e, records, out, early.is_none(), &mut at)
                 }
-                ComputeGateOp::Ahead(records, out) => gates.encode(e, records, out, false, &mut at),
                 ComputeGateOp::Single(count, record, pipe, out) => encode_gate_core(
                     &gates.gate,
                     None,
@@ -173,7 +170,10 @@ fn pass_loop(
 impl Metal {
     /// None: the submitting thread makes the calls, as without the switch.
     fn way<'a>(&self, cb: &'a CommandBuffer, reader: Option<&Arc<()>>) -> Option<Way<'a>> {
-        let mode = DISPATCHES.mode();
+        let mode = match DISPATCHES.mode() {
+            Mode::Off => encode_passes::mode(),
+            mode => mode,
+        };
         // The traces of failed command buffers and of gates are kept by that thread.
         if mode == Mode::Off || self.trace_fails || self.gate_stats.is_some() {
             return None;
@@ -186,7 +186,7 @@ impl Metal {
         })
     }
 
-    fn gates_for(&self, records: usize, set_on_queue: bool) -> Result<Gates, String> {
+    pub(super) fn gates_for(&self, records: usize, set_on_queue: bool) -> Result<Gates, String> {
         let bytes = records * GATE_STRIDE;
         // Each table there is over 4 KiB: rounding up its place takes less than a sixteenth more.
         let room = bytes + bytes / 16;
@@ -219,14 +219,11 @@ impl Metal {
         pass: ComputePass,
         records: usize,
         gate_out: &Option<(Retained<Buf>, usize)>,
-        ahead: &mut [Ahead<'_>],
         mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     ) -> Result<bool, String> {
         let Some(way) = self.way(cb, reader) else {
             return Ok(false);
         };
-        let ahead: Vec<_> = ahead.iter_mut().filter_map(Ahead::take).collect();
-        let records = records + ahead.iter().map(|a| a.records.len()).sum::<usize>();
         let gates = self.gates_for(records, pass.set_on_queue)?;
         let mut heaps = None;
         for (d, _) in &planned.active {
@@ -235,13 +232,7 @@ impl Metal {
             }
         }
         let n = planned.active.len();
-        let make = pass_loop(
-            std::mem::take(planned),
-            pass,
-            gate_out.clone(),
-            ahead,
-            gates,
-        );
+        let make = pass_loop(std::mem::take(planned), pass, gate_out.clone(), gates);
         // SAFETY: the caller's.
         unsafe { way.hand_over(n, make) };
         Ok(true)
@@ -274,7 +265,7 @@ impl Metal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::encode_draws::{
         DRAWS,
         tests::{Reader, Switched, target, triangle},
@@ -296,7 +287,7 @@ mod tests {
             root.out[at] = root.out[at] * 3 + uint(root.n);
         }";
 
-    fn step(metal: &Metal) -> Pipeline {
+    pub(in crate::gfx::rec) fn step(metal: &Metal) -> Pipeline {
         let source = NSString::from_str(STEP);
         let library = metal.dev.newLibraryWithSource_options_error(&source, None);
         let function = library
@@ -309,7 +300,7 @@ mod tests {
     }
 
     /// `out[at] = out[at] * 3 + n`, after everything before it.
-    fn dispatch<'a>(
+    pub(in crate::gfx::rec) fn dispatch<'a>(
         metal: &Metal,
         pipeline: &'a Pipeline,
         (out, at): (&'a Buffer, *mut u8),
@@ -344,12 +335,11 @@ mod tests {
         let of = |n| dispatch(&metal, &first, (&buf, at), n);
         let mut pass = vec![of(1), of(2)];
         let out = metal.gate_buffer(pass.len()).unwrap();
-        let (early, draws) = (Cell::new(None), Cell::new(0));
+        let early = Cell::new(None);
         let notes = |pass: &[Dispatch<'_, Metal>]| {
             let planned = PlannedPass {
                 active: pass.iter().map(|d| (d, d.barrier_before)).collect(),
                 buffer_only_synthetic: vec![false; pass.len()],
-                trailing: BarrierBefore::None,
             };
             let settings = ComputePass {
                 barriers: ComputeBarriers::new(Narrow, &planned.active, true),
@@ -362,20 +352,7 @@ mod tests {
                 early: early.get(),
             };
             let gates = metal.gates_for(pass.len(), false).unwrap();
-            let records = |_| Ahead {
-                gates: Vec::new(),
-                records: vec![GateRecord {
-                    count: None,
-                    record: (&buf, at.cast_const()),
-                    words: 4,
-                    kind: 0,
-                    pipe: 0,
-                }],
-                behind: ("a draw pass", BarrierBefore::None),
-                early: Some((out.clone(), out.1)),
-            };
-            let ahead = (0..draws.get()).map(records).collect();
-            let make = pass_loop(planned, settings, Some(out.clone()), ahead, gates);
+            let make = pass_loop(planned, settings, Some(out.clone()), gates);
             noted(&cb, |e: &ComputeEncoder| make(e).unwrap()).1
         };
         let mut last = notes(&pass);
@@ -407,8 +384,6 @@ mod tests {
         changed(&pass, "the barrier that makes no arguments");
         early.set(Some(out.1));
         changed(&pass, "a check one wave early");
-        draws.set(1);
-        changed(&pass, "a draw pass whose records are checked here");
         pass.swap(0, 1);
         changed(&pass, "the order");
         pass.pop();
@@ -419,6 +394,8 @@ mod tests {
     /// would have made, and lets go of them before the GPU is done.
     #[test]
     fn dispatches_are_made_by_the_encode_thread_which_then_lets_go_of_them() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         /// More records behind one barrier than a table that goes inline has.
         const MANY: usize = 150;
         // With `verify` in the environment the loop would stay with the submitting thread.
@@ -481,6 +458,8 @@ mod tests {
     /// The same of the gates of a render pass, whose draws stay here.
     #[test]
     fn gates_of_draws_are_made_by_the_encode_thread() {
+        // Alone: ENCODE_PASSES hands these over as well.
+        let _passes = Switched::to(&crate::gfx::rec::encode_passes::PASSES, 1);
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let metal = Metal::new().unwrap();
         let green = green_pipeline(&metal, false, None);
@@ -500,7 +479,7 @@ mod tests {
                 }],
                 depth: None,
                 draws: &[draw],
-                barrier_before: BarrierBefore::Title,
+                barrier_before: true,
             })];
             let (queue, fence) = (
                 metal.create_queue().unwrap(),

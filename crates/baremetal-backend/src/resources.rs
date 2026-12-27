@@ -1,7 +1,7 @@
 //! Descriptor heaps, textures, samplers and render passes: the second slice of the seam (`backend`
 //! has queues, fences and compute). Platform neutral, no Metal types.
 
-use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
+use crate::backend::{ComputeBackend, Dispatch, HeapAccess, Heaps, RootLayout};
 
 /// Which descriptor heap type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,14 +157,20 @@ impl Format {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TexDim {
     D2,
     D2Array,
     D3,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// What a texture holds, packed: its pieces, and their bytes in all.
+pub struct Packed {
+    pub pieces: Vec<Box<[u8]>>,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TextureDesc {
     pub dim: TexDim,
     pub format: Format,
@@ -374,6 +380,14 @@ pub struct DetilePlan {
     pub mips: Vec<DetileMip>,
 }
 
+/// One pool upload. Keep both resources alive through command completion.
+pub struct PoolUpload<Buffer, Texture> {
+    pub buffer: std::rc::Rc<Buffer>,
+    pub title: *const u8,
+    pub texture: std::rc::Rc<Texture>,
+    pub plan: DetilePlan,
+}
+
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
 /// `IRDescriptorTableEntry`; a root descriptor table is the address of its first entry
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
@@ -441,6 +455,9 @@ pub trait ResourceBackend: ComputeBackend {
     /// be bound in another submission), so cleared entries can be released once in-flight work
     /// completes.
     fn flush_heap(&self, _heap: &Self::Heap) {}
+    /// What the entries of `heap` name is resident from now on, for work under way as well. Unlike
+    /// [`Self::flush_heap`] it takes nothing away that still lives.
+    fn join_heap(&self, _heap: &Self::Heap) {}
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0
@@ -537,6 +554,11 @@ pub trait ResourceBackend: ComputeBackend {
         false
     }
 
+    /// Complete all uploads together. On failure the caller retries each one.
+    fn detile_batch(&self, _uploads: &[PoolUpload<Self::Buffer, Self::Texture>]) -> bool {
+        false
+    }
+
     fn read_texture(
         &self,
         tex: &Self::Texture,
@@ -620,6 +642,10 @@ pub struct VertexAttr {
     pub slot: usize,
     pub offset: usize,
 }
+
+/// The [`VertexStream::stride`] of a pipeline that leaves it to each draw ([`Draw::vertex_buffers`]):
+/// Metal's `MTLBufferLayoutStrideDynamic`.
+pub const STRIDE_OF_DRAW: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct VertexStream {
@@ -914,8 +940,9 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
     pub resources: &'a [&'a B::Buffer],
-    /// `(input slot, buffer, title address)` for each bound vertex stream.
-    pub vertex_buffers: &'a [(usize, &'a B::Buffer, *const u8)],
+    /// `(input slot, buffer, title address, stride)` for each bound vertex stream; the stride only where
+    /// the pipeline leaves it to the draw ([`STRIDE_OF_DRAW`]).
+    pub vertex_buffers: &'a [(usize, &'a B::Buffer, *const u8, Option<u32>)],
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,
     pub call: DrawCall,
     /// `ExecuteIndirect`: the call's counts are read on the GPU from this title address (the
@@ -930,9 +957,8 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
     pub draws: &'a [Draw<'a, B>],
-    /// The barrier or pipeline sync the title recorded before this pass. One between its draws orders
-    /// nothing here, but counts in `makes_arguments`.
-    pub barrier_before: BarrierBefore,
+    /// True when the title recorded a barrier or pipeline sync before this pass.
+    pub barrier_before: bool,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.
@@ -1062,12 +1088,28 @@ pub struct UpscalePass<T> {
     pub left_out: bool,
 }
 
+/// What a frame interpolation takes of a frame besides the picture presented
+/// (`BAREMETAL_PRESENT_INTERPOLATION=scene`).
+#[derive(Clone)]
+pub struct FrameInputs<T> {
+    /// The finished picture without the title's interface.
+    pub scene: T,
+    /// The interface: a layer that goes over `scene` by its alpha, and whether its colours are
+    /// multiplied by that already. `None`: the title presents it as a plane of its own.
+    pub interface: Option<(T, bool)>,
+    /// The texture both were drawn on: the presented one, or `scene` is not what is presented.
+    pub drawn_on: T,
+    pub depth: T,
+    /// Where each pixel was the frame before minus where it is, in pixels of this texture.
+    pub motion: T,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
     /// What [`GraphicsBackend::prepare_structures`] made.
-    Structures(std::rc::Rc<dyn std::any::Any>),
+    Structures(&'a dyn std::any::Any),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
@@ -1083,6 +1125,28 @@ pub struct PassSubmission<'a, B: GraphicsBackend + ?Sized> {
     pub passes: &'a [Pass<'a, B>],
     pub signals: &'a [(&'a B::Fence, u64)],
 }
+
+/// A submission whose passes are made on the thread that encodes them, when it comes to them
+/// ([`GraphicsBackend::submit_passes_later`]). Beside `make` it holds what the calling thread needs
+/// of them.
+pub struct LaterPasses<'a, B: GraphicsBackend + ?Sized> {
+    pub waits: &'a [(&'a B::Fence, u64)],
+    pub signals: &'a [(&'a B::Fence, u64)],
+    /// How many passes `make` makes.
+    pub passes: usize,
+    /// The heaps they name.
+    pub heaps: &'a [&'a B::Heap],
+    /// The [`BlitOp::Fill`]s among the passes, in order.
+    pub fills: Vec<BlitOp<'a, B>>,
+    /// What the [`Pass::Structures`] hold, in order.
+    pub structures: &'a [&'a dyn std::any::Any],
+    /// Makes the passes and gives them to the function, which tells which it refused.
+    pub make: MakePasses<B>,
+}
+
+/// [`LaterPasses::make`].
+pub type MakePasses<B> =
+    Box<dyn Fn(&mut dyn FnMut(&[Pass<'_, B>]) -> Option<SubmitFailure>)>;
 
 /// Why a submission was not made as submitted, and what of it did not run: the caller pays for
 /// the lost work (a dropped pass's value writes never happen, and a queue waiting on one has no
@@ -1122,7 +1186,7 @@ impl std::fmt::Display for SubmitFailure {
 
 impl std::error::Error for SubmitFailure {}
 
-pub trait GraphicsBackend: ResourceBackend {
+pub trait GraphicsBackend: ResourceBackend + 'static {
     type RenderPipeline;
 
     /// Makes the ray-tracing structures the title's builder is asked for in `ops`, for a
@@ -1162,11 +1226,16 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
-    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws and
-    /// dispatches on another thread, as long as it holds a clone of `reader`; without one it may not.
+    /// Which passes before it each pass of the next submission waits for; without this, and in a
+    /// backend that takes no notice, each waits until the one before it has ended.
+    fn order_passes(&self, _waits: Vec<Vec<usize>>) {}
+    /// [`Self::submit_passes`], after which the backend may go on reading the passes' draws,
+    /// dispatches and targets on another thread, as long as it holds a clone of `reader`; without one
+    /// it may not.
     ///
     /// # Safety
-    /// Until then the draws and dispatches, and all they borrow, stay where and as they are.
+    /// Until then the draws, dispatches and targets, and all they borrow, stay where and as they are
+    /// (the passes themselves need not).
     unsafe fn submit_passes_kept(
         &self,
         queue: &Self::Queue,
@@ -1174,6 +1243,23 @@ pub trait GraphicsBackend: ResourceBackend {
         _reader: Option<&std::sync::Arc<()>>,
     ) -> Result<(), SubmitFailure> {
         self.submit_passes(queue, work)
+    }
+    /// Whether the next submission, of `passes` passes, can go to [`Self::submit_passes_later`].
+    fn takes_passes_later(&self, _passes: usize) -> bool {
+        false
+    }
+    /// [`Self::submit_passes`] for passes that another thread makes and encodes: `Ok` is without
+    /// those refused, which `make` is told of.
+    ///
+    /// # Safety
+    /// `make` may run on another thread, more than once, and is dropped there: until then what it
+    /// reads stays as it is.
+    unsafe fn submit_passes_later(
+        &self,
+        _queue: &Self::Queue,
+        _later: LaterPasses<'_, Self>,
+    ) -> Result<(), SubmitFailure> {
+        unreachable!("`takes_passes_later` says no")
     }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
@@ -1194,6 +1280,9 @@ pub trait PresentBackend: GraphicsBackend {
     /// A surface over the app's drawable layer (`CAMetalLayer` on Metal), passed by address; the
     /// layer must stay alive while the surface does.
     fn create_surface(&self, layer: *mut std::ffi::c_void) -> Result<Self::Surface, String>;
+    /// What the frame whose present is tried next was made from, for an interpolation of it; `None`
+    /// if that is not known. The default does nothing.
+    fn frame_inputs(&self, _surface: &Self::Surface, _inputs: Option<FrameInputs<std::rc::Rc<Self::Texture>>>) {}
     /// Attempts presentation without blocking drawable acquisition. False keeps the FIFO head
     /// pending; callers must retry before submitting later work on this queue.
     fn try_present(&self, queue: &Self::Queue, surface: &Self::Surface, sources: &[&Self::Texture]) -> Result<bool, String> {

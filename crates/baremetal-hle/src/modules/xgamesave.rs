@@ -960,7 +960,17 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    let hr = get(update).map_or(E_INVALIDARG, |u| {
+        let hr = u.submit();
+        let bytes: usize = u.changes.iter().filter_map(|(_, d)| d.as_ref()).map(|d| d.len()).sum();
+        // The title says only that it could not save, never why.
+        if hr == S_OK {
+            tracing::info!(container = %u.name, bytes, "game save kept");
+        } else {
+            tracing::warn!(container = %u.name, bytes, hr = format_args!("{hr:#x}"), "game save refused");
+        }
+        hr
+    });
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {

@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
     fn dlclose(handle: *mut c_void) -> i32;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
 }
 
 /// Mirror of the runtime's `Cpu` (rt.h): the architectural state lifted functions share.
@@ -52,7 +53,25 @@ pub mod reg {
     pub const R9: usize = 9;
 }
 
-type RtFn = Option<unsafe extern "C" fn(*mut Cpu)>;
+/// A lifted function, or a host function that stands in for one.
+pub type Lifted = unsafe extern "C" fn(*mut Cpu);
+type RtFn = Option<Lifted>;
+
+/// Mirror of `RtEntry` (rt.h): a lifted function in its unit's dispatch table, which is sorted by `rva`.
+#[repr(C)]
+struct RtEntry {
+    rva: u32,
+    func: RtFn,
+    pad: u32,
+}
+
+/// Mirror of `RtUnit` (rt.h).
+#[repr(C)]
+struct RtUnit {
+    img: *const *mut u8,
+    tab: *mut RtEntry,
+    n: *const u32,
+}
 
 /// Mirror of `RtImport` (rt.h).
 #[repr(C)]
@@ -128,7 +147,9 @@ struct Rt {
     image_of_pc: ImageOfPc,
     callback_context: CallbackContext,
     unresolved_caller: UnresolvedCount,
+    dispatch: Dispatch,
 }
+type Dispatch = unsafe extern "C" fn(*mut Cpu, u64);
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
 type FaultInstall = unsafe extern "C" fn(unsafe extern "C" fn(*const Fault));
@@ -308,6 +329,7 @@ pub fn open(dylib: &Path) -> Result<()> {
             unresolved_caller: std::mem::transmute::<*mut c_void, UnresolvedCount>(sym(
                 "rt_unresolved_caller",
             )?),
+            dispatch: std::mem::transmute::<*mut c_void, Dispatch>(sym("rt_dispatch")?),
         }
     };
     if RT.set(rt).is_err() {
@@ -339,6 +361,21 @@ pub unsafe fn attach_image(base: *mut u8, len: usize) -> Result<()> {
 /// `base..base+len` is a mapped PE image (headers at `base`, relocations applied), and stays mapped.
 pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> {
     let rt = RT.get().context("no host loaded")?;
+    let lib = load_unit(unit)?;
+    // SAFETY: lib is a live handle; base..base+len is a mapped image.
+    if let Err(e) = unsafe { check_image_id(lib, base, len) } {
+        // SAFETY: lib is a live handle, and nothing of the unit has been used.
+        unsafe { dlclose(lib) };
+        return Err(e.context(format!("cannot attach {}", unit.display())));
+    }
+    let record = unit_record(lib, unit)?;
+    // SAFETY: `rt_unit` is the RtUnit record of rt_unit.c.
+    unsafe { (rt.image_add)(base, len as u64, record.cast()) };
+    note_image(base as usize, len);
+    Ok(())
+}
+
+fn load_unit(unit: &Path) -> Result<*mut c_void> {
     let path = CString::new(unit.to_str().context("unit path")?)?;
     // SAFETY: plain dlopen of a library we just built; local, so its function names stay its own.
     let lib = unsafe { dlopen(path.as_ptr(), 2 | 4) };
@@ -347,12 +384,10 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
         let e = unsafe { std::ffi::CStr::from_ptr(dlerror()) };
         bail!("dlopen {}: {}", unit.display(), e.to_string_lossy());
     }
-    // SAFETY: lib is a live handle; base..base+len is a mapped image.
-    if let Err(e) = unsafe { check_image_id(lib, base, len) } {
-        // SAFETY: lib is a live handle, and nothing of the unit has been used.
-        unsafe { dlclose(lib) };
-        return Err(e.context(format!("cannot attach {}", unit.display())));
-    }
+    Ok(lib)
+}
+
+fn unit_record(lib: *mut c_void, unit: &Path) -> Result<*const RtUnit> {
     // SAFETY: lib is a live handle.
     let record = unsafe { dlsym(lib, c"rt_unit".as_ptr()) };
     if record.is_null() {
@@ -361,10 +396,60 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
             unit.display()
         );
     }
-    // SAFETY: `rt_unit` is the RtUnit record of rt_unit.c.
-    unsafe { (rt.image_add)(base, len as u64, record) };
-    note_image(base as usize, len);
-    Ok(())
+    Ok(record.cast())
+}
+
+/// The dispatch table entry of the lifted function at `rva` in `unit`, which is never unloaded.
+fn entry(unit: &Path, rva: u32) -> Result<*mut RtEntry> {
+    // SAFETY: the record and the table it names are data of a loaded unit.
+    let table = unsafe {
+        let record = &*unit_record(load_unit(unit)?, unit)?;
+        std::ptr::slice_from_raw_parts_mut(record.tab, *record.n as usize)
+    };
+    // SAFETY: as above; nothing writes the table meanwhile.
+    let i = unsafe { &*table }.binary_search_by_key(&rva, |e| e.rva);
+    let i = i.ok().with_context(|| format!("no lifted function at {rva:#x} in {}", unit.display()))?;
+    // SAFETY: i is in the table.
+    Ok(unsafe { table.cast::<RtEntry>().add(i) })
+}
+
+/// Whether `unit` has a lifted function that starts at `rva`: a guest call to any other address ends the program.
+pub fn is_lifted(unit: &Path, rva: u32) -> bool {
+    entry(unit, rva).is_ok()
+}
+
+/// Puts `f` in the place of the lifted function at `rva` of `unit` and returns that function, which `f` ends by running.
+/// Before [`attach_unit`], which reads the table. Seen are the calls by pointer; one whose target the lifter knew goes
+/// straight to the lifted function.
+pub fn replace(unit: &Path, rva: u32, f: Lifted) -> Result<Lifted> {
+    const PAGE: usize = 0x4000;
+    let entry = entry(unit, rva)?;
+    // SAFETY: the entry is live data of the unit; its page is made writable first (the table is constant data).
+    unsafe {
+        let slot = &raw mut (*entry).func;
+        let page = (slot as usize & !(PAGE - 1)) as *mut c_void;
+        if mprotect(page, PAGE, 1 | 2) != 0 {
+            bail!("mprotect of the dispatch table: {}", std::io::Error::last_os_error());
+        }
+        (*slot).replace(f).context("an empty dispatch table entry")
+    }
+}
+
+/// Runs the host function behind `thunk` ([`import_thunk`]) as if the title had called it where it called the function that
+/// [`replace`] put a host function in the place of: [`call_guest`] works below the title's live frame then. The registers
+/// are afterwards what they were.
+///
+/// # Safety
+/// `c` is what the host function was entered with, and it has not run the lifted function yet.
+pub unsafe fn call_aside(c: *mut Cpu, thunk: u64) {
+    let rt = RT.get().expect("no host loaded");
+    // SAFETY: the caller's Cpu; the runtime takes the return address off the stack again.
+    unsafe {
+        let before = (*c).clone();
+        (*c).r[reg::RSP] -= 8;
+        (rt.dispatch)(c, thunk);
+        *c = before;
+    }
 }
 
 /// The attached unit's `rt_told`, which its descriptor stores mark by, if it was lifted with any such store.

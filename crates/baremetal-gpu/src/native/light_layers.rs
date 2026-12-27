@@ -30,17 +30,20 @@ pub(super) const STEP: u32 = VOLUMES.len() as u32;
 /// The most layers a pass can have on every GPU family.
 pub(super) const MOST: u32 = 2048;
 
+/// The second form of a pipeline, by the address of the title's, which stays here so that no other
+/// pipeline gets that address.
+pub(super) type Forms<P> = HashMap<usize, (Rc<P>, Rc<P>)>;
+
 /// The pipelines made in both forms.
 pub(super) struct Layers<P> {
     pub(super) on: bool,
-    /// The one with layers, by the address of the title's, which stays here so that no other
-    /// pipeline gets that address.
-    made: HashMap<usize, (Rc<P>, Rc<P>)>,
+    /// The ones with layers. Submissions whose passes are still to be made have them too (`frozen`).
+    made: Rc<Forms<P>>,
 }
 
 impl<P> Default for Layers<P> {
     fn default() -> Self {
-        Layers { on: LIGHT_LAYERS.on(), made: HashMap::default() }
+        Layers { on: LIGHT_LAYERS.on(), made: Rc::default() }
     }
 }
 
@@ -51,31 +54,33 @@ impl<P> Layers<P> {
     }
 
     pub(super) fn add(&mut self, title: &Rc<P>, layered: Rc<P>) {
-        self.made.insert(Rc::as_ptr(title) as usize, (title.clone(), layered));
+        Rc::make_mut(&mut self.made).insert(Rc::as_ptr(title) as usize, (title.clone(), layered));
     }
 
-    /// Lets a pass without targets draw each light into a layer of its own, if every draw of it
-    /// has a pipeline for that.
-    pub(super) fn spread<'a, B: GraphicsBackend<RenderPipeline = P>>(&'a self, draws: &mut [Draw<'a, B>]) {
-        if self.made.is_empty() || !Switch::LightLayers.enabled(self.on) {
-            return;
-        }
-        let layered = |d: &Draw<'a, B>| self.made.get(&(std::ptr::from_ref(d.pipeline) as usize)).map(|(_, p)| &**p);
-        let lights = draws.iter().map(|d| match d.call {
-            DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. }
-                if d.indirect.is_none() && instance_count <= MOST / STEP && layered(d).is_some() =>
-            {
-                Some(u64::from(instance_count))
-            }
-            _ => None,
-        });
-        let Some(lights) = lights.sum::<Option<u64>>().filter(|&lights| lights > 1) else { return };
-        for d in draws {
-            d.pipeline = layered(d).unwrap_or(d.pipeline);
-        }
-        frame_time::count(Metric::LightLayersPasses, 1);
-        frame_time::count(Metric::LightLayers, lights);
+    /// What a submission's passes are [`spread`] with, if at all.
+    pub(super) fn forms(&self) -> Option<Rc<Forms<P>>> {
+        (!self.made.is_empty() && Switch::LightLayers.enabled(self.on)).then(|| self.made.clone())
     }
+}
+
+/// Lets a pass without targets draw each light into a layer of its own, if every draw of it
+/// has a pipeline for that.
+pub(super) fn spread<'a, B: GraphicsBackend>(made: &'a Forms<B::RenderPipeline>, draws: &mut [Draw<'a, B>]) {
+    let layered = |d: &Draw<'a, B>| made.get(&(std::ptr::from_ref(d.pipeline) as usize)).map(|(_, p)| &**p);
+    let lights = draws.iter().map(|d| match d.call {
+        DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. }
+            if d.indirect.is_none() && instance_count <= MOST / STEP && layered(d).is_some() =>
+        {
+            Some(u64::from(instance_count))
+        }
+        _ => None,
+    });
+    let Some(lights) = lights.sum::<Option<u64>>().filter(|&lights| lights > 1) else { return };
+    for d in draws {
+        d.pipeline = layered(d).unwrap_or(d.pipeline);
+    }
+    frame_time::count(Metric::LightLayersPasses, 1);
+    frame_time::count(Metric::LightLayers, lights);
 }
 
 /// Makes the form with layers of the title's pipeline `made`, if it draws lights as above.

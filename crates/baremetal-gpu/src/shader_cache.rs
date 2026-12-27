@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use baremetal_pipeline::{Cache, Converter};
-use baremetal_shader::emit::{HostShader, StaticSampler, UserData};
+use baremetal_shader::emit::{Code, HostShader, StaticSampler, UserData};
 use baremetal_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -228,7 +228,7 @@ pub fn counts() -> (u64, u64) {
 /// translation settings: the loop limit, which a diagnostics build can
 /// change at run time, and the translator's environment switches
 /// ([`baremetal_shader::emit::TRANSLATION_SWITCHES`]).
-fn build() -> &'static [u8; 32] {
+pub(crate) fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = baremetal_shader::emit::loop_limit();
@@ -437,7 +437,7 @@ fn cached(
                 break;
             }
         };
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        if let Some(shader) = entry(&path).and_then(|e| decode(&unseal(&e)?)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if hit {
                 (&HITS, "from the cache")
@@ -454,6 +454,21 @@ fn cached(
     MISSES.fetch_add(1, Ordering::Relaxed);
     ((converter.translate)(container), false)
 }
+
+/// The bytes of cache entry `path`, mapped from its file: the programs in it are parts of that, and take no
+/// memory of ours (#8). Entries are replaced whole, by renaming.
+#[cfg(target_os = "macos")]
+pub(crate) fn entry(path: &std::path::Path) -> Option<Code> {
+    baremetal_metal::mem::FileMap::open(path).ok().map(Code::from)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn entry(path: &std::path::Path) -> Option<Code> {
+    std::fs::read(path).ok().map(Code::from)
+}
+
+/// A program lies at a multiple of this in its entry, as one in memory of its own does.
+pub(crate) const PROGRAM_AT: usize = 16;
 
 const MAGIC: &[u8; 4] = b"VSH3";
 /// A container that does not translate: the reason follows.
@@ -526,7 +541,8 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
     let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
     word(&mut out, stage);
     word(&mut out, dxil.len() as u32);
-    out.extend(dxil);
+    out.resize(out.len().next_multiple_of(PROGRAM_AT), 0);
+    out.extend(&dxil[..]);
     word(&mut out, user_data.len() as u32);
     for u in user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
@@ -591,18 +607,25 @@ fn seal(encoding: Vec<u8>) -> Vec<u8> {
 }
 
 /// The encoding in an entry; `None` if the sum does not match (a damaged or cut-short file).
-fn unseal(entry: &[u8]) -> Option<&[u8]> {
+fn unseal(entry: &Code) -> Option<Code> {
     let (sum, encoding) = entry.split_at_checked(32)?;
-    (blake3::hash(encoding).as_bytes() == sum).then_some(encoding)
+    (blake3::hash(encoding).as_bytes() == sum).then(|| entry.part(32..entry.len()))
 }
 
-fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
-    struct Reader<'a>(&'a [u8]);
+fn decode(bytes: &Code) -> Option<Result<HostShader, String>> {
+    /// The encoding and how far it is read.
+    struct Reader<'a>(&'a Code, usize);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
+            let taken = self.0.get(self.1..self.1.checked_add(n)?)?;
+            self.1 += n;
+            Some(taken)
+        }
+        fn program(&mut self) -> Option<Code> {
+            let n = self.word()? as usize;
+            let at = self.1.next_multiple_of(PROGRAM_AT);
+            self.take(at - self.1 + n)?;
+            Some(self.0.part(at..at + n))
         }
         fn word(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
@@ -615,12 +638,12 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     if let Some(reason) = bytes.strip_prefix(REFUSED) {
         return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
     }
-    let mut r = Reader(bytes);
+    let mut r = Reader(bytes, 0);
     if r.take(4)? != MAGIC {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
+    let dxil = r.program()?;
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -664,7 +687,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     for _ in 0..n {
         table_entries.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(Ok(HostShader {
+    (r.1 == bytes.len()).then_some(Ok(HostShader {
         splits,
         table_entries,
         stage,
@@ -694,7 +717,7 @@ mod tests {
             splits: vec![(3, 9), (4, 10)],
             table_entries: vec![(1, 7), (5, 130)],
             stage: HwStage::Ps,
-            dxil: b"DXBC and the rest".to_vec(),
+            dxil: b"DXBC and the rest".into(),
             user_data: vec![UserData {
                 index: 8,
                 slot: 1,
@@ -751,6 +774,11 @@ mod tests {
             (Ok(shader()), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
+        // The program stays in the entry's file, and outlives it.
+        let program = cached(&cache, &build, container, translate).0.unwrap().dxil;
+        assert_eq!(program.as_ptr() as usize % PROGRAM_AT, 0);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert_eq!(program, shader().dxil);
 
         // Another build translates again.
         assert_eq!(
@@ -971,6 +999,7 @@ mod tests {
     #[test]
     fn entries_round_trip_and_reject_damage() {
         let bytes = encode(&Ok(shader()));
+        let decode = |bytes: &[u8]| decode(&bytes.to_vec().into());
         assert_eq!(decode(&bytes), Some(Ok(shader())));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);

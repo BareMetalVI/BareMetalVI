@@ -2,6 +2,16 @@
 //! switch, so part of the shader cache key), exact but for the four loose ones. A bitmask, decimal
 //! or `0x` hex:
 //!
+//! - **16, early ends** (#745): with bit 33554432, a compute group of several console waves whose lanes
+//!   may end early, at a skip to the end of the program, takes that form too. Before, such lanes were
+//!   kept to the end (`ir::keep_lanes_to_end`), and with those skips went what shows that a group votes
+//!   there and that one lane of a wave is alone behind them. For tests: some programs run slower.
+//! - **4, same stores** (#745): stores of one and the same constant to group memory need no group
+//!   barrier between them where the host splits a console wave: a dword that two of them reach holds
+//!   that constant in either order (`same_stores`). Before, each such store met all lanes.
+//! - **8, own barriers without a needless fence** (after WinMac, sahib453/WinMac): a group barrier
+//!   the translator adds fences writable views only where no other fence keeps
+//!   the order of the accesses on either side of it (`bitcode/own_fences.rs`).
 //! - **64, wide loads** (64bitMango `759c4d6b`, carried by the Halfwave fork line,
 //!   0xjohnnydev/VIctory-macOS-halfwave50, GPL-3.0): the dwords of one console load
 //!   (`s_buffer_load_dwordx2` to `x16` from a raw view, `global_load_dwordx2` to `x4`) are read
@@ -27,10 +37,20 @@
 //! - **4096, own range checks in a draw** (#745): a vertex or mesh program that reads the title's memory
 //!   asks at each of its buffer reads what the converter would ask, and is converted without the
 //!   converter's checks, which keep an address of 64 bits alive for each (`bitcode/own_checks.rs`).
-//! - **8192, own range checks** (#745): a compute program that writes a typed buffer checks its
-//!   buffer reads itself, but for those at fixed offsets, whose views the host looks at before each
-//!   dispatch (`bitcode/own_checks.rs`). For `BAREMETAL_SHADER_OPT_B`: a second form is converted
+//! - **8192, own range checks** (#745): a compute program that writes a buffer checks its buffer
+//!   reads and atomics itself, but for reads at fixed offsets, whose views the host looks at before
+//!   each dispatch (`bitcode/own_checks.rs`). For `BAREMETAL_SHADER_OPT_B`: a second form is converted
 //!   without the converter's checks, a first form would have both.
+//! - **256, writes outside a view counted** (#745), and slots past the heap's end, for the host's
+//!   log (`Lower::note_past`).
+//! - **16384, held rows** (#745): a store or atomic in a structured view asks for no row whose bytes
+//!   start past 4 GiB. The converter's own range check counts in 32 bits: such a row, which the
+//!   console drops, could pass it and be written, by an atomic even outside the view
+//!   (`Lower::written_row`). Nor is one of the host's own tables read past the heap's last slot
+//!   (`Lower::table_index`).
+//! - **65536, native halves in compute** (#745): `Options::native_f16` for compute programs only, so
+//!   that `BAREMETAL_SHADER_OPT_B` can compare it inside one run. A 16-bit multiply-add rounds once, as
+//!   the console's does; without the bit it rounds twice.
 //! - **131072, one wave votes** (#745): with bit 33554432, a compute group of exactly one console wave
 //!   that bit alone refuses votes on each branch its lanes cannot take apart, and all of them go the
 //!   way of the wave there (`walk::one_wave`, `apart.rs`). Before, such a program ran in step.
@@ -71,10 +91,13 @@
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
-//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bits 4096, 8192, 131072, 262144,
+//! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bit 16384 drops writes the console drops.
+//! Bit 256 only counts.
+//! Bits 1, 4, 8, 16, 4096, 8192, 131072, 262144,
 //! 524288, 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits
 //! 2048, 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the
-//! programs that place a vertex or write depth. Other bits mean nothing yet.
+//! programs that place a vertex or write depth. Bit 65536 gives the console's value where it is
+//! another one than today's. Other bits mean nothing yet.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -111,14 +134,30 @@ pub(super) const REAL_BRANCHES: u32 = 33554432;
 pub(super) const SAME_LANES: u32 = 67108864;
 /// The bit of the joins that take what a branch has chosen (`Module::settle_joins`).
 pub(super) const SETTLED_JOINS: u32 = 134217728;
+/// The bit of the rows held below 4 GiB where a structured view is written (`Lower::written_row`).
+pub(super) const HELD_ROWS: u32 = 16384;
+/// The bit of the native halves in compute (`Lower::native16`).
+pub(super) const NATIVE_HALVES: u32 = 65536;
 /// The bit of the votes of a group that is one console wave (`walk::one_wave`), with [`REAL_BRANCHES`].
 pub(super) const ONE_WAVE: u32 = 131072;
+/// The bit of real branches for groups of several waves whose lanes may end early, with
+/// [`REAL_BRANCHES`]: for tests.
+pub(super) const EARLY_ENDS: u32 = 16;
+/// The bit of the group memory stores of one constant (`same_stores`).
+pub(super) const SAME_STORES: u32 = 4;
+/// The bit of the barriers of our own that lose a needless fence (`bitcode/own_fences.rs`).
+pub(super) const OWN_BARRIERS: u32 = 8;
 /// The bit of the barriers on every way (`lockstep.rs`).
 const EVERY_WAY: u32 = 1073741824;
 
 /// Whether lockstep's paired form takes the barriers bit 1073741824 proves.
 pub(in crate::emit) fn every_way() -> bool {
     on(EVERY_WAY)
+}
+
+/// Whether programs count the buffer writes that miss their view (bit 256).
+pub fn count_outside() -> bool {
+    on(256)
 }
 
 /// Whether a mesh program counts the lanes that hold another value than the first one where bit

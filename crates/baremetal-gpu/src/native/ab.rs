@@ -1,5 +1,6 @@
 //! Opt-in A/B phases. Publish all overrides together, between presents and submissions.
 
+use super::command_verify::PrepMode;
 use super::textures::bake::list_split;
 use super::textures::bake::named_offlock::{Mode, offlock_launch};
 use baremetal_core::switches::{self, AB_SCHEDULE};
@@ -42,10 +43,12 @@ pub(super) enum Switch {
     MetalRtRefitBunch,
     BvhSkip,
     MetalRtHold,
+    MetalRtZeroTiny,
     ListTargetsLocal,
     FenceOfflock,
     TwinBits,
     CoveredLevels,
+    LoadedEntries,
     CoveredNamed,
     RayQueries,
     TypedOnce,
@@ -57,11 +60,57 @@ pub(super) enum Switch {
     LightLayers,
     KeepTypedViews,
     EncodeDispatches,
+    EncodePasses,
+    EncodeSubmission,
     SlotCopies,
+    SyncNamedAhead,
+    SlotNamed,
+    SlotThreads,
+    MirrorCacheKeep,
+    KeepCover,
+    KeepCoverWide,
+    OneAddress,
+    PresentInterpolation,
+    FramePace,
+    OwnRange,
+    PlacedSizes,
+    DisplaySync,
+    WholeWires,
+    WrittenBeforeSync,
+    TexelsStay,
+    TablePages,
+    LowerEdge,
+    PresentBeside,
+    PresentAside,
+    GrownResident,
+    LoadedResident,
+    TextureAtUseFast,
+    TextureAtUseShared,
+    VertexStride,
+    TextureAtUseRest,
+    SpanIndex,
+    PassByProgram,
+    BvhSkipAll,
+    SunShadowChecker,
+    PlacedLetGo,
+    LoadedBatch,
+    KeepCoverLocal,
+    CoverAgain,
+    TextureHashReuse,
+    TextureSplit,
+    RoadEdge,
+    PlacedIndex,
+    ResidencyDeadList,
+    ExactOrder,
+    ExactFences,
+    FilmsFastLook,
+    SoundThreads,
+    SoundBelow,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 45] = [
+    /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
+    const ALL: [(Self, switches::Switch); 92] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -90,11 +139,14 @@ impl Switch {
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
         (Self::BvhSkip, switches::BVH_SKIP),
+        (Self::BvhSkipAll, switches::BVH_SKIP),
         (Self::MetalRtHold, switches::METAL_RT_HOLD),
+        (Self::MetalRtZeroTiny, switches::METAL_RT_ZERO_TINY),
         (Self::ListTargetsLocal, switches::LIST_TARGETS_LOCAL),
         (Self::FenceOfflock, switches::FENCE_OFFLOCK),
         (Self::TwinBits, switches::TWIN_BITS),
         (Self::CoveredLevels, switches::COVERED_LEVELS),
+        (Self::LoadedEntries, switches::LOADED_ENTRIES),
         (Self::CoveredNamed, switches::COVERED_NAMED),
         (Self::RayQueries, switches::RAY_QUERIES),
         (Self::TypedOnce, switches::TYPED_ONCE),
@@ -106,7 +158,51 @@ impl Switch {
         (Self::LightLayers, switches::LIGHT_LAYERS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
         (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
+        (Self::EncodePasses, switches::ENCODE_PASSES),
+        (Self::EncodeSubmission, switches::ENCODE_SUBMISSION),
         (Self::SlotCopies, switches::SLOT_COPIES),
+        (Self::SyncNamedAhead, switches::SYNC_NAMED_AHEAD),
+        (Self::SlotNamed, switches::SLOT_NAMED),
+        (Self::SlotThreads, switches::SLOT_THREADS),
+        (Self::MirrorCacheKeep, switches::MIRROR_CACHE_KEEP),
+        (Self::KeepCover, switches::KEEP_COVER),
+        (Self::KeepCoverWide, switches::KEEP_COVER_WIDE),
+        (Self::OneAddress, switches::ONE_ADDRESS),
+        (Self::PresentInterpolation, switches::PRESENT_INTERPOLATION),
+        (Self::FramePace, switches::FRAME_PACE_TARGET),
+        (Self::OwnRange, switches::OWN_RANGE),
+        (Self::PlacedSizes, switches::PLACED_SIZES),
+        (Self::DisplaySync, switches::DISPLAY_SYNC),
+        (Self::WholeWires, switches::WHOLE_WIRES),
+        (Self::WrittenBeforeSync, switches::WRITTEN_BEFORE_SYNC),
+        (Self::TexelsStay, switches::TEXELS_STAY),
+        (Self::TablePages, switches::TABLE_PAGES),
+        (Self::LowerEdge, switches::PRESENT_LOWER_EDGE),
+        (Self::PresentBeside, switches::PRESENT_BESIDE),
+        (Self::PresentAside, switches::PRESENT_BESIDE),
+        (Self::GrownResident, switches::GROWN_RESIDENT),
+        (Self::LoadedResident, switches::LOADED_RESIDENT),
+        (Self::TextureAtUseFast, switches::TEXTURE_AT_USE_FAST),
+        (Self::TextureAtUseShared, switches::TEXTURE_AT_USE_FAST),
+        (Self::TextureAtUseRest, switches::TEXTURE_AT_USE_FAST),
+        (Self::SpanIndex, switches::SPAN_INDEX),
+        (Self::VertexStride, switches::VERTEX_STRIDE),
+        (Self::PassByProgram, switches::PASS_TIMING_BY_PROGRAM),
+        (Self::SunShadowChecker, switches::SUN_SHADOW_CHECKER),
+        (Self::PlacedLetGo, switches::PLACED_LET_GO),
+        (Self::LoadedBatch, switches::LOADED_BATCH),
+        (Self::KeepCoverLocal, switches::KEEP_COVER_LOCAL),
+        (Self::CoverAgain, switches::COVER_AGAIN),
+        (Self::TextureHashReuse, switches::TEXTURE_HASH_REUSE),
+        (Self::TextureSplit, switches::TEXTURE_SPLIT),
+        (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
+        (Self::PlacedIndex, switches::PLACED_INDEX),
+        (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
+        (Self::ExactOrder, switches::EXACT_ORDER),
+        (Self::ExactFences, switches::EXACT_FENCES),
+        (Self::FilmsFastLook, switches::FILMS_FAST_LOOK),
+        (Self::SoundThreads, switches::SOUND_THREADS),
+        (Self::SoundBelow, switches::SOUND_THREADS),
     ];
 
     /// The switch whose full name is `name`.
@@ -125,10 +221,29 @@ impl Switch {
         Self::in_word(OVERRIDES[word].load(Relaxed), bit, launch)
     }
 
+    /// The mode of a switch that was `launch` at the start: a phase that turns it on keeps its `verify`.
+    #[inline]
+    pub(super) fn mode(self, launch: PrepMode) -> PrepMode {
+        match (self.enabled(launch != PrepMode::Off), launch) {
+            (false, _) => PrepMode::Off,
+            (true, PrepMode::Off) => PrepMode::On,
+            (true, launch) => launch,
+        }
+    }
+
     /// Its value in `overrides`, when they select it.
     fn selected(self, overrides: Overrides) -> Option<bool> {
         let [off, on] = [false, true].map(|launch| Self::resolve(overrides, self, launch));
         (off == on).then_some(on)
+    }
+
+    /// [`Self::selected`], but off in a phase with `BAREMETAL_EXACT_FENCES`, whose fences the encode
+    /// thread does not know.
+    fn unfenced(self, overrides: Overrides) -> Option<bool> {
+        if Self::ExactFences.selected(overrides) == Some(true) {
+            return Some(false);
+        }
+        self.selected(overrides)
     }
 
     fn resolve(overrides: Overrides, switch: Self, launch: bool) -> bool {
@@ -147,8 +262,9 @@ impl Switch {
 }
 
 // 32 switches a word. High half selects switches to override. Low half holds their values.
-type Overrides = [u64; 2];
-static OVERRIDES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const WORDS: usize = Switch::ALL.len().div_ceil(32);
+type Overrides = [u64; WORDS];
+static OVERRIDES: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
 
 /// The programs whose second form (`BAREMETAL_SHADER_OPT_B`) a phase runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,9 +367,10 @@ impl Schedule {
                 .split_once('=')
                 .ok_or("expected SWITCH=0 or SWITCH=1")?;
             let name = name.trim();
-            let Some(&(switch, registered)) = Switch::ALL.iter().find(|(_, registered)| {
+            let levels: Vec<_> = Switch::ALL.iter().filter(|(_, registered)| {
                 registered.name.strip_prefix("BAREMETAL_") == Some(name) || registered.name == name
-            }) else {
+            }).collect();
+            let Some(&&(switch, registered)) = levels.first() else {
                 return Err(format!(
                     "{name:?} is launch-only or unavailable in this build"
                 ));
@@ -262,13 +379,21 @@ impl Schedule {
                 // Only a run started with it on keeps the buffer registry its scan reads.
                 Switch::SyncNamedOfflock => offlock_launch() != Mode::Off,
                 // `1` stands for the number of threads it was started with.
-                Switch::SyncNamedThreads => list_split::Mode::launch().threads != 0,
+                Switch::SyncNamedThreads | Switch::SyncNamedAhead => {
+                    list_split::Mode::launch().threads != 0
+                }
                 // And here for the lead it was started with.
                 Switch::SubmitLead => super::glue::submit_lead() != 0,
+                // And for the number of command buffers it was started with, `0` for the default.
+                Switch::FramePace => {
+                    super::glue::frame_pace_at_launch()
+                        != baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS
+                }
                 // `1` is `fixed`, `0` the default priority: a thread cannot return to a QoS class.
                 Switch::TitleQos => TitleQos::configured() == TitleQos::Fixed,
                 // A plain event is made with the shared event it stands in for.
                 Switch::FastOrder => baremetal_metal::gfx::fast_order_at_launch(),
+                Switch::ResidencyDeadList => registered.value() == "1",
                 // 1 is the scale of the launch, 0 the title's own.
                 Switch::DrawDistance | Switch::CrowdDensity | Switch::TrafficDensity => {
                     super::title_scales::holds_for(registered.name)
@@ -278,33 +403,52 @@ impl Schedule {
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
-                Switch::MetalRtRefit | Switch::MetalRtRefitBunch | Switch::MetalRtHold => {
-                    registered.on()
-                }
+                Switch::MetalRtRefit
+                | Switch::MetalRtRefitBunch
+                | Switch::MetalRtHold
+                | Switch::MetalRtZeroTiny => registered.on(),
                 Switch::MetalRtTopRefit => structures::top_refits() != 0,
-                // Its programs are looked at from the start.
-                Switch::BvhSkip => super::bvh_skip::at_launch(),
+                // Its programs are looked at from the start, and what `2` leaves out is never built later.
+                Switch::BvhSkip => {
+                    super::bvh_skip::at_launch()
+                        && (value.trim() != "2" || super::bvh_skip::all_at_launch())
+                }
                 // The registry of fences is made as the title starts; a heap's maps are made fast or not with the heap.
                 Switch::FenceOfflock => registered.on(),
-                Switch::TwinBits => registered.value() != "0",
+                // Only a run started with it logs when its pictures came up, or what it changed in them.
+                Switch::DisplaySync | Switch::LowerEdge | Switch::RoadEdge => registered.on(),
+                // The index takes in the placements from the start on.
+                Switch::PlacedIndex => PrepMode::read(&switches::PLACED_INDEX) != PrepMode::Off,
+                // An Enum: only `1` hands anything over, and only with the switch that frees on that thread.
+                Switch::PlacedLetGo => registered.value() == "1" && switches::ENCODE_LET_GO.on(),
+                // The pipelines of a run with `count` note the strides of their layouts too, and `1` stands for the number of threads
+                // that the run was started with.
+                Switch::TwinBits | Switch::VertexStride | Switch::SlotThreads => registered.value() != "0",
                 // The title's own walks are made before it starts.
                 Switch::RayQueries => super::shaders::walks_in_turn(),
                 // 1 is the title's own, and only a run started with 0 has looked for its byte.
                 Switch::TitleAsync => super::title_async::held(),
+                // 0 is the title's own.
+                Switch::SunShadowChecker => super::title_knobs::sun_held(),
+                // 1 is the mode it is started with, `on` or `scene`, with its layer and window title.
+                Switch::PresentInterpolation => {
+                    use baremetal_metal::present_pair::Mode;
+                    Mode::parse(registered.var().ok().as_deref()).is_ok_and(Mode::shows)
+                }
                 _ => true,
             };
             if !ready {
                 return Err(format!("{name} must also be on at launch"));
             }
-            let (word, bit) = switch.place();
-            if overrides[word] & (bit << 32) != 0 {
+            if switch.selected(overrides).is_some() {
                 return Err(format!("{name} appears twice"));
             }
-            overrides[word] |= bit << 32;
-            match value.trim() {
-                "0" => {}
-                "1" => overrides[word] |= bit,
-                _ => return Err(format!("expected 0 or 1 for {name}")),
+            let Some(level) = value.trim().parse().ok().filter(|&level: &usize| level <= levels.len()) else {
+                return Err(format!("expected 0 to {} for {name}", levels.len()));
+            };
+            for (i, (switch, _)) in levels.into_iter().enumerate() {
+                let (word, bit) = switch.place();
+                overrides[word] |= bit << 32 | if i < level { bit } else { 0 };
             }
         }
         Ok(overrides)
@@ -328,9 +472,11 @@ impl Schedule {
 
     fn label(&self, overrides: Overrides) -> String {
         Switch::ALL
-            .iter()
-            .filter_map(|&(switch, entry)| {
-                Some(format!("{}={}", entry.name, u8::from(switch.selected(overrides)?)))
+            .chunk_by(|a, b| a.1.name == b.1.name)
+            .filter_map(|levels| {
+                levels[0].0.selected(overrides)?;
+                let level = levels.iter().take_while(|(switch, _)| switch.selected(overrides) == Some(true)).count();
+                Some(format!("{}={level}", levels[0].1.name))
             })
             .collect::<Vec<_>>()
             .join(",")
@@ -434,11 +580,25 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
         baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
+        baremetal_metal::gfx::set_encode_passes(Switch::EncodePasses.unfenced(overrides));
+        baremetal_metal::gfx::set_encode_submission(Switch::EncodeSubmission.unfenced(overrides));
         baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));
         baremetal_metal::gfx::set_fast_order(Switch::FastOrder.selected(overrides));
+        baremetal_metal::metal::set_residency_walk(Switch::ResidencyDeadList.selected(overrides) == Some(false));
         baremetal_metal::gfx::set_queue_fence(Switch::QueueFence.selected(overrides));
+        baremetal_metal::present::set_interpolation(Switch::PresentInterpolation.selected(overrides));
+        baremetal_metal::present::set_display_sync(Switch::DisplaySync.selected(overrides));
+        baremetal_metal::present::set_beside(
+            Switch::PresentBeside.selected(overrides).map(|on| u8::from(on) + u8::from(Switch::PresentAside.selected(overrides) == Some(true))),
+        );
+        baremetal_metal::present::set_lower_edge(Switch::LowerEdge.selected(overrides));
+        baremetal_metal::gfx::hold_placed_let_go(Switch::PlacedLetGo.selected(overrides) == Some(false));
+        baremetal_metal::present::set_road_edge(Switch::RoadEdge.selected(overrides));
+        thread::set_sound_level(
+            Switch::SoundThreads.selected(overrides).map(|on| u8::from(on) + u8::from(Switch::SoundBelow.selected(overrides) == Some(true))),
+        );
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         let held = |switch: Switch| switch.selected(overrides) == Some(false);
         structures::hold_refits(
@@ -446,6 +606,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
             held(Switch::MetalRtTopRefit),
             held(Switch::MetalRtRefitBunch),
             held(Switch::MetalRtHold),
+            held(Switch::MetalRtZeroTiny),
         );
         controller.phase = Some(next);
     } else {
@@ -551,6 +712,39 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_with_levels_takes_turns_in_all_of_them() {
+        use Switch::{TextureAtUseFast, TextureAtUseRest, TextureAtUseShared};
+        let name = "TEXTURE_AT_USE_FAST";
+        let schedule = Schedule::parse(&format!("{name}=0/{name}=1/{name}=2,ARG_PLAN=1/{name}=3;2s")).unwrap();
+        let levels = [1, 2, 3, 4].map(|number| {
+            let set = schedule.overrides(Phase { number, started: Instant::now() });
+            let on = [TextureAtUseFast, TextureAtUseShared, TextureAtUseRest].map(|s| s.selected(set).unwrap());
+            (on, schedule.label(set).rsplit(',').next().unwrap().to_owned())
+        });
+        let expected = [[false, false, false], [true, false, false], [true, true, false], [true, true, true]];
+        for (level, (got, on)) in levels.into_iter().zip(expected).enumerate() {
+            assert_eq!(got, (on, format!("BAREMETAL_{name}={level}")));
+        }
+        for wrong in ["TEXTURE_AT_USE_FAST=4;2s", "ARG_PLAN=2;2s", "ARG_PLAN=x;2s", "TEXTURE_AT_USE_FAST=1,TEXTURE_AT_USE_FAST=2;2s"] {
+            assert!(Schedule::parse(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn leaving_out_every_structure_build_must_be_the_value_of_the_launch() {
+        use super::super::bvh_skip::{TEST_ALL, TEST_MODE};
+        TEST_MODE.set(Some(super::super::command_verify::PrepMode::On));
+        let taken = |all, spec| {
+            TEST_ALL.set(all);
+            Schedule::parse(spec).is_ok()
+        };
+        assert!(taken(false, "BVH_SKIP=1;2s") && !taken(false, "BVH_SKIP=2/BVH_SKIP=1;2s"));
+        assert!(taken(true, "BVH_SKIP=2/BVH_SKIP=1;2s"));
+        TEST_ALL.set(false);
+        TEST_MODE.set(None);
+    }
+
+    #[test]
     fn slot_runs_can_change_inside_a_run() {
         let schedule = Schedule::parse("SLOT_RUNS=1;15s").unwrap();
         let [on, off] = [1, 2].map(|number| schedule.overrides(Phase { number, started: Instant::now() }));
@@ -602,6 +796,7 @@ mod tests {
             "DRAW_DISTANCE=1;60s",
             "TRAFFIC_DENSITY=1;60s",
             "TITLE_ASYNC=1;60s",
+            "PRESENT_INTERPOLATION=1;60s",
             "SHADER_OPT=1;60s",
             "ENCODE_THREAD=2;60s",
             "TEXTURE_HELPERS=2;60s",
@@ -618,6 +813,10 @@ mod tests {
         for (spec, on) in [
             ("FAST_ORDER=0;60s", baremetal_metal::gfx::fast_order_at_launch()),
             ("SUBMIT_LEAD=1;60s", crate::native::glue::submit_lead() != 0),
+            (
+                "FRAME_PACE_TARGET=1;60s",
+                crate::native::glue::frame_pace_at_launch() != baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS,
+            ),
             ("TITLE_QOS=1;60s", TitleQos::configured() == TitleQos::Fixed),
             ("VALUE_EVENTS=1;60s", crate::native::title::value_events_at_launch() != 0),
             ("SHADER_OPT_B=1;60s", crate::native::shaders::second_bits() != 0),
@@ -626,6 +825,21 @@ mod tests {
             ("RAY_QUERIES=0;60s", crate::native::shaders::walks_in_turn()),
         ] {
             assert_eq!(Schedule::parse(spec).is_ok(), on, "{spec}: only in a run started with it on");
+        }
+    }
+
+    #[test]
+    fn exact_fences_keep_the_passes_with_the_submitting_thread() {
+        for (set, passes) in [
+            ("ENCODE_PASSES=1,ENCODE_SUBMISSION=1", Some(true)),
+            ("ENCODE_PASSES=1,ENCODE_SUBMISSION=1,EXACT_FENCES=0", Some(true)),
+            ("ENCODE_PASSES=1,ENCODE_SUBMISSION=1,EXACT_FENCES=1", Some(false)),
+            ("EXACT_FENCES=1", Some(false)),
+            ("EXACT_FENCES=0", None),
+        ] {
+            for switch in [Switch::EncodePasses, Switch::EncodeSubmission] {
+                assert_eq!(switch.unfenced(Schedule::parse_set(set).unwrap()), passes, "{set}");
+            }
         }
     }
 

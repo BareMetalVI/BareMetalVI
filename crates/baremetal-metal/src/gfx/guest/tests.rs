@@ -211,7 +211,7 @@ fn poll_feedback(
 
 /// `test` gets the heap, a verify job, and a writer that points heap entry 1 at a pool offset
 /// (size 64), as a CPU mirror does. Entry 1's V# names offset 64; the setup points it at 256.
-fn with_verify_job(
+pub(in crate::gfx) fn with_verify_job(
     metal: &Metal,
     test: impl FnOnce(&Heap, &GuestJob<'_, Buffer>, &dyn Fn(usize)),
 ) {
@@ -767,6 +767,8 @@ fn pair_entries_follow_pool_chunks_switch() {
     assert_eq!(pair_entries_for(Some("1")), CHUNKED_PAIR_ENTRIES);
     assert_eq!(pair_entries_for(Some("2")), CHUNKED_PAIR_ENTRIES);
     assert_eq!(pair_entries_for(Some("3")), CHUNKED_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("4")), SMALL_PAIR_ENTRIES);
+    assert_eq!(pair_entries_for(Some("5")), SMALL_PAIR_ENTRIES);
 }
 
 #[test]

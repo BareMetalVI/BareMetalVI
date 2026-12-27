@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use baremetal_pipeline::{Cache, CacheKey, Converter};
-use baremetal_shader::emit::{Fitted, FittedMesh, HostShader, StaticSampler, UserData};
+use baremetal_shader::emit::{Code, Fitted, FittedMesh, HostShader, StaticSampler, UserData};
 use baremetal_shader::{HwStage, RootType};
+
+use crate::shader_cache::{PROGRAM_AT, entry};
 
 const MAGIC: &[u8; 4] = b"VLK2";
 const REFUSED: &[u8; 4] = b"VLKE";
@@ -193,7 +195,7 @@ fn cached_in(
                 break;
             }
         };
-        if let Some(decoded) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        if let Some(decoded) = entry(&path).and_then(|e| decode(&unseal(&e)?)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             return (decoded, hit);
         }
@@ -240,9 +242,9 @@ fn seal(encoding: Vec<u8>) -> Vec<u8> {
     [blake3::hash(&encoding).as_bytes().as_slice(), &encoding].concat()
 }
 
-fn unseal(entry: &[u8]) -> Option<&[u8]> {
+fn unseal(entry: &Code) -> Option<Code> {
     let (sum, encoding) = entry.split_at_checked(32)?;
-    (blake3::hash(encoding).as_bytes() == sum).then_some(encoding)
+    (blake3::hash(encoding).as_bytes() == sum).then(|| entry.part(32..entry.len()))
 }
 
 fn root_code(r: RootType) -> u32 {
@@ -293,6 +295,7 @@ fn encode_shader(out: &mut Vec<u8>, s: &HostShader) {
     let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
     word(out, stage);
     word(out, dxil.len() as u32);
+    out.resize(out.len().next_multiple_of(PROGRAM_AT), 0);
     out.extend_from_slice(dxil);
     word(out, user_data.len() as u32);
     for u in user_data {
@@ -395,13 +398,20 @@ fn encode(linked: &Result<FittedMesh, String>) -> Vec<u8> {
     out
 }
 
-struct Reader<'a>(&'a [u8]);
+/// The encoding and how far it is read.
+struct Reader<'a>(&'a Code, usize);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, rest) = self.0.split_at_checked(n)?;
-        self.0 = rest;
-        Some(head)
+        let taken = self.0.get(self.1..self.1.checked_add(n)?)?;
+        self.1 += n;
+        Some(taken)
+    }
+    fn program(&mut self) -> Option<Code> {
+        let n = self.word()? as usize;
+        let at = self.1.next_multiple_of(PROGRAM_AT);
+        self.take(at - self.1 + n)?;
+        Some(self.0.part(at..at + n))
     }
     fn byte(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
@@ -417,7 +427,7 @@ impl<'a> Reader<'a> {
 
 fn decode_shader(r: &mut Reader<'_>) -> Option<HostShader> {
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
+    let dxil = r.program()?;
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -482,11 +492,11 @@ fn decode_shader(r: &mut Reader<'_>) -> Option<HostShader> {
     })
 }
 
-fn decode(bytes: &[u8]) -> Option<Result<FittedMesh, String>> {
+fn decode(bytes: &Code) -> Option<Result<FittedMesh, String>> {
     if let Some(reason) = bytes.strip_prefix(REFUSED) {
         return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
     }
-    let mut r = Reader(bytes);
+    let mut r = Reader(bytes, 0);
     if r.take(4)? != MAGIC {
         return None;
     }
@@ -520,7 +530,7 @@ fn decode(bytes: &[u8]) -> Option<Result<FittedMesh, String>> {
         1 => Some(decode_shader(&mut r)?),
         _ => return None,
     };
-    r.0.is_empty().then_some(Ok(FittedMesh { passes, pixel, fit }))
+    (r.1 == bytes.len()).then_some(Ok(FittedMesh { passes, pixel, fit }))
 }
 
 #[cfg(test)]
@@ -531,7 +541,7 @@ mod tests {
     fn sample_shader(stage: HwStage, tag: &[u8]) -> HostShader {
         HostShader {
             stage,
-            dxil: tag.to_vec(),
+            dxil: tag.to_vec().into(),
             user_data: vec![UserData {
                 index: 3,
                 slot: 2,

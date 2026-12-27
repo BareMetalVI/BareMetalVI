@@ -926,6 +926,7 @@ fn probe_round_wraparound_removals_visit_each_live_entry_once() {
     let make_tracked = |hot_until: u64| Tracked::<Capture> {
         #[cfg(target_os = "macos")]
         write_watch: Default::default(),
+        film_token: None,
         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
         used: 0,
         info: TextureInfo {
@@ -1095,6 +1096,7 @@ fn bench_hot_texture_serial_cooling_under_probe_budget() {
                 Tracked {
                     #[cfg(target_os = "macos")]
                     write_watch: Default::default(),
+                    film_token: None,
                     texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
                     used: 0,
                     info: TextureInfo {

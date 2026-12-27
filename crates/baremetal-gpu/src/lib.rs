@@ -52,14 +52,23 @@ pub mod native;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::gfx::stop_gpu;
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::{mem::flush_malloc, memory_owners::follow_malloc};
+/// Gives compiles ten times as long, while no frame waits for them.
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::PATIENT;
 /// Writes the pipelines still queued for the archives before the process exits
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
 
+/// The counters of the frame line, for the system layer.
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::frame_time;
+
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::present::{
-    dump_next_generated, first_window_drawable_presented, set_window_hidden,
+    dump_next_generated, first_window_drawable_presented, set_window_hidden, set_window_screen,
     watch_first_window_drawable,
 };

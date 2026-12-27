@@ -365,6 +365,15 @@ fn only_title_qos_submit_promotes_the_submit_thread() {
 #[test]
 fn title_qos_fixed_moves_a_thread_to_the_priority_the_kernel_reports_and_back() {
     use thread::{TitleQos, keep_priority_for};
+    // GitHub's Mac gives 20 at most, as `taskpolicy -c utility` does here: the system holds such a
+    // process down, with all its threads.
+    let usual = thread::spawn("usual", 1 << 20, || thread::current_priority() as u32)
+        .unwrap()
+        .join();
+    if usual < 31 {
+        eprintln!("skipped: the system holds this process at priority {usual}");
+        return;
+    }
     std::thread::spawn(|| {
         for mode in [TitleQos::Off, TitleQos::Frame, TitleQos::All, TitleQos::Submit] {
             assert_eq!(keep_priority_for(mode, true), None, "{mode:?}");

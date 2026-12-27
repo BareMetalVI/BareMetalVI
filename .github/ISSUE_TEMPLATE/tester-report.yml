@@ -7,12 +7,13 @@ body:
     attributes:
       value: |
         Thanks for testing! Please never attach or link game files.
+        After you quit, `tools/macos/tester-report.sh` prints a text with most of these answers and packs your log.
   - type: input
     id: mac
     attributes:
       label: Mac
-      description: Chip, RAM and macOS version
-      placeholder: "M3 Max, 64 GB, macOS 15.6"
+      description: Chip, memory and macOS version
+      placeholder: "M3, 16 GB, macOS 27.2"
     validations:
       required: true
   - type: input
@@ -28,22 +29,32 @@ body:
       label: How far did it get?
       options:
         - Setup or build failed
-        - Crashed before anything showed
-        - Window opened, stayed black
-        - Stopped at about 19 seconds (breakpoint / int3)
-        - Something visible on screen
-        - Further than that
+        - Ended before the title picture
+        - Ended while loading
+        - Reached the world, then ended
+        - Played, with faults
+        - Played, all fine
     validations:
       required: true
+  - type: input
+    id: fps
+    attributes:
+      label: Frames per second
+      description: From the window's title bar, indoors and outdoors
+      placeholder: "indoors 15, outdoors 11"
+  - type: input
+    id: minutes
+    attributes:
+      label: Minutes played in the world
   - type: textarea
     id: what
     attributes:
       label: What happened
-      description: Anything you noticed, plus any BAREMETAL_* variables you set.
+      description: What looked wrong, and where. Long pauses, crashes, how the Mac felt. Any BAREMETAL_* variables you set.
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: Drag in the `runs/<date>/baremetal.log` file that run-native.sh saved.
+      description: Drag in the `.log.gz` file that `tools/macos/tester-report.sh` put into `~/baremetal-reports`. Your user and computer name are taken out of it. Without the script, use `runs/<date>/baremetal.log`.
     validations:
       required: true

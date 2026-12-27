@@ -60,7 +60,7 @@ fn main() -> Result<()> {
     // `ret`: a static lift decodes the whole function, and the old bytes past the new `ret` decode as
     // stray instructions (the lifter stubs the function). NOPs there; nothing reaches them.
     let p = resolution::PICKER;
-    let site = p.at..p.at + p.bytes.len();
+    let site = p.at..p.at + p.len;
     let mut known = String::new();
     if image[site.clone()] != original[site.clone()] {
         let end = site.clone().rev().find(|&i| image[i] != original[i]).map_or(p.at, |i| i + 1);

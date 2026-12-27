@@ -548,7 +548,7 @@ fn depth_bias_resets_between_draws_in_the_same_pass() {
 }
 
 /// A depth texture that a compute shader writes through unordered access and draws then test
-/// EQUAL against (the title's material depth: `tiled_lighting` writes a material number per
+/// EQUAL against (the title's material depth: `f0c91b4d2578f5bf` writes a material number per
 /// texel as depth and draws each material's tiles at that depth). Metal's depth textures take
 /// no shader writes, so the views show a writable twin (`native/twin.rs`) and the contents move
 /// between the two: the cleared depth and stencil into the twin before the dispatch, what the

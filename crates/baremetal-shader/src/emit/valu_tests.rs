@@ -157,7 +157,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
-        dxil: lowered.dxil,
+        dxil: lowered.dxil.into(),
         user_data: lowered.user_data,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
@@ -173,7 +173,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
+        let mut copy = shader.dxil.to_vec();
         let ours = copy[4..20].to_vec();
         v.validate(&mut copy).expect("DXIL validation failed");
         assert_eq!(copy[4..20], ours[..], "container hash mismatch");
@@ -1399,7 +1399,7 @@ fn lower_cs32_with(
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
-        dxil: lowered.dxil,
+        dxil: lowered.dxil.into(),
         user_data: lowered.user_data,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
@@ -1417,7 +1417,7 @@ fn lower_cs32_with(
         validate,
         validator::Validator::load(validator::Validator::default_path().as_deref()),
     ) {
-        v.validate(&mut shader.dxil.clone())
+        v.validate(&mut shader.dxil.to_vec())
             .expect("DXIL validation failed");
     }
     shader
