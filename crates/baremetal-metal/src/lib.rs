@@ -31,6 +31,8 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod metalfx_temporal;
 #[cfg(target_os = "macos")]
+mod anr;
+#[cfg(target_os = "macos")]
 pub mod metalfx_interpolate;
 #[cfg(target_os = "macos")]
 pub mod memory_owners;

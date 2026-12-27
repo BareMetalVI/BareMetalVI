@@ -842,6 +842,8 @@ super::switches! {
         "1 logs the slowest passes by GPU time every 10 s; summary files all of it by pass class (summary/8: one frame in 8)";
     PLACED_LET_GO: Enum = "off", Metal, Experimental, Value,
         "1: keep retired placed textures for release on the encode thread; verify: compare retained objects (expires 2027-01-26)", requires ENCODE_LET_GO;
+    PRESENT_ANR: String = "unset", Metal, Experimental, Value,
+        "Folder tools/macos/anr-setup.sh made: the ANR model makes the generated pictures, not MetalFX (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
     PRESENT_INTERPOLATION: Enum = "off", Metal, Experimental, Value,
         "MetalFX picture before each present; check: count, on: show, scene: made without UI (#153, expires 14 days after merge)";
     PRESENT_LOWER_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
