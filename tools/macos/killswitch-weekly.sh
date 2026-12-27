@@ -300,7 +300,7 @@ build_run_cmd() {
   for other in "${seeded_switches[@]}"; do
     if [[ "$other" != "$target_sw" ]]; then cmd+=(-u "$other"); fi
   done
-  # Reference command switches (README step 3).
+  # Reference command switches.
   cmd+=(
     "BAREMETAL_CONSOLE_PIPELINES=0" "BAREMETAL_METAL_RESIDENCY_SETS=1"
     "BAREMETAL_TEXTURE_DROP_TOP_MIP=0" "BAREMETAL_OUTPUT=1920x1080"
