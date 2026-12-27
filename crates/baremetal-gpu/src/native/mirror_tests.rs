@@ -4652,7 +4652,8 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
         let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
         let expected = ViewDesc {
-            format: Format::R32Float, dim: None, mips, slices: (0, 1), swizzle: [4, 5, 0, 1],
+            format: Format::R32Float, dim: h.lamp_shadows.then_some(ViewDim::D2), mips, slices: (0, 1),
+            swizzle: [4, 5, 0, 1],
         };
         assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
     }
