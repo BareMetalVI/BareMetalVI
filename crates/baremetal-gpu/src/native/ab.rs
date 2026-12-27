@@ -106,11 +106,12 @@ pub(super) enum Switch {
     FilmsFastLook,
     SoundThreads,
     SoundBelow,
+    Fsr4,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 92] = [
+    const ALL: [(Self, switches::Switch); 93] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -203,6 +204,7 @@ impl Switch {
         (Self::FilmsFastLook, switches::FILMS_FAST_LOOK),
         (Self::SoundThreads, switches::SOUND_THREADS),
         (Self::SoundBelow, switches::SOUND_THREADS),
+        (Self::Fsr4, switches::FSR4),
     ];
 
     /// The switch whose full name is `name`.
@@ -428,6 +430,8 @@ impl Schedule {
                 Switch::RayQueries => super::shaders::walks_in_turn(),
                 // 1 is the title's own, and only a run started with 0 has looked for its byte.
                 Switch::TitleAsync => super::title_async::held(),
+                // The runtime is loaded before the title starts; 0 is the title's own upscaler.
+                Switch::Fsr4 => super::fsr4::active(),
                 // 0 is the title's own.
                 Switch::SunShadowChecker => super::title_knobs::sun_held(),
                 // 1 is the mode it is started with, `on` or `scene`, with its layer and window title.

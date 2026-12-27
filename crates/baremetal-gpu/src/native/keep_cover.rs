@@ -78,7 +78,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
     ) -> bool {
         let cause = self.slots.loss.get().unwrap_or_else(|| {
-            if self.clean_tables.covered.get().is_none() && self.clean_tables.uncovered.get().is_some() {
+            if self.clean_tables.covered.get().is_none()
+                && self.clean_tables.uncovered.get().is_some()
+            {
                 Metric::LateWritten
             } else {
                 Metric::LateUncovered
@@ -90,7 +92,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let verify = self.slots.local() == PrepMode::Verify;
         let mut clean = true;
         for (slot, r) in root.iter().enumerate() {
-            let Some(Root::Table(heap, first)) = r else { continue };
+            let Some(Root::Table(heap, first)) = r else {
+                continue;
+            };
             if matches!(heap.records.get(), crate::native::list::Records::Released) {
                 return false;
             }
@@ -161,9 +165,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             known
         });
         let changed = self.memory.changed_since(was.memory).filter(|_| known);
-        let clear = changed.as_ref()
+        let clear = changed
+            .as_ref()
             .is_some_and(|changed| !changed.iter().any(|&(from, to)| reach.shows(from, to)));
-        let kept = clear && (self.slots.wide != PrepMode::Verify || self.shows_present(&reach, now));
+        let kept =
+            clear && (self.slots.wide != PrepMode::Verify || self.shows_present(&reach, now));
         if !kept {
             self.lost_cover(if !known {
                 Metric::LateUnknown
@@ -725,14 +731,18 @@ mod tests {
             host.take_slots(&[&list]);
             assert!(host.clean_tables.covered.get().is_some());
             host.clean_tables.invalidate(world.heap.start, 0, 1);
-            let answers: Vec<_> = host.table_commands(&[&list])
+            let answers: Vec<_> = host
+                .table_commands(&[&list])
                 .map(|(root, binding)| host.locally_covered(root, binding))
                 .collect();
             assert_eq!(answers, [false, mode == On]);
             assert_eq!(host.slots.loss.get(), Some(Metric::LateWritten));
             assert!(host.clean_tables.covered.get().is_none());
             map(&world, ELSEWHERE, 1);
-            assert!(host.table_commands(&[&list]).all(|(root, binding)| !host.locally_covered(root, binding)));
+            assert!(
+                host.table_commands(&[&list])
+                    .all(|(root, binding)| !host.locally_covered(root, binding))
+            );
         }
     }
 
@@ -797,7 +807,12 @@ mod tests {
                 assert_eq!(world.shown(1).0.2, 8);
                 world.heap.title_views.borrow_mut().remove(&1);
                 // SAFETY: a slot of the test's heap, which only this thread uses.
-                write_guest_slot(unsafe { &mut *slot }, u32::MAX, 1, struct_vsharp(0x7001_0400, 16, 16));
+                write_guest_slot(
+                    unsafe { &mut *slot },
+                    u32::MAX,
+                    1,
+                    struct_vsharp(0x7001_0400, 16, 16),
+                );
                 if mapped {
                     map(&world, ELSEWHERE, 1);
                 }
@@ -925,12 +940,23 @@ mod tests {
             let pages = if seed > 60 { 1 + seed % 2 } else { 0 };
             let (kept, ended, wide) = &mut counts[usize::from(pages != 0)];
             let mut random = random(seed);
-            let mut worlds = [(On, false), (On, true), (Verify, true), (On, true), (On, true), (Verify, true), (On, false)]
-                .map(|(mode, keep)| cut(world(mode, keep), pages));
+            let mut worlds = [
+                (On, false),
+                (On, true),
+                (Verify, true),
+                (On, true),
+                (On, true),
+                (Verify, true),
+                (On, false),
+            ]
+            .map(|(mode, keep)| cut(world(mode, keep), pages));
             worlds[3].host.slots.wide = Verify;
             // These read the tables of the commands to come again (`BAREMETAL_COVER_AGAIN`), the first and the last comparing.
             for (n, mode) in [(4, Verify), (5, On), (6, On)] {
-                (worlds[n].host.slots.again.mode, worlds[n].host.slots.again.least) = (mode, 1);
+                (
+                    worlds[n].host.slots.again.mode,
+                    worlds[n].host.slots.again.least,
+                ) = (mode, 1);
             }
             for step in 0..50 {
                 for _ in 0..random(24) {
@@ -1028,7 +1054,8 @@ mod tests {
                     for (slot, &(index, old)) in command.iter().enumerate() {
                         // An older view's entry can outlive it in an empty slot, by the way each host last wrote it.
                         let view = worlds[0].records[index][0] == VIEW_TAG;
-                        for (world, new) in [1, 2, 3, 4, 5, 6].map(|world| (world, found[world][n][slot].1))
+                        for (world, new) in
+                            [1, 2, 3, 4, 5, 6].map(|world| (world, found[world][n][slot].1))
                         {
                             assert!(
                                 old.zip(new).is_none_or(|(old, new)| old == new)

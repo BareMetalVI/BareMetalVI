@@ -77,6 +77,8 @@ pub(in crate::native) struct Recording {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedPass {
     Compute(Vec<CapturedDispatch>),
+    /// Why FSR 4 cannot make it, and the title's own dispatches.
+    TitleUpscale(Option<&'static str>, Vec<CapturedDispatch>),
     Render {
         color: Vec<(usize, Option<[u64; 4]>)>,
         depth: Option<usize>,
@@ -523,9 +525,8 @@ impl GraphicsBackend for Recording {
             let mut out = self.captured_passes.borrow_mut();
             for pass in work.passes {
                 match pass {
-                    Pass::Compute(dispatches) => {
-                        out.push(CapturedPass::Compute(
-                            dispatches
+                    Pass::Compute(dispatches) | Pass::TitleUpscale(_, dispatches) => {
+                        let dispatches = dispatches
                                 .iter()
                                 .map(|d| CapturedDispatch {
                                     pipeline: std::ptr::from_ref(d.pipeline) as usize,
@@ -537,8 +538,13 @@ impl GraphicsBackend for Recording {
                                     count: d.count.map(|(_, p, idx)| (p as usize, idx)),
                                     barrier_before: d.barrier_before,
                                 })
-                                .collect(),
-                        ));
+                                .collect();
+                        out.push(match pass {
+                            Pass::TitleUpscale(upscale, _) => {
+                                CapturedPass::TitleUpscale(upscale.parts.as_ref().err().copied(), dispatches)
+                            }
+                            _ => CapturedPass::Compute(dispatches),
+                        });
                     }
                     Pass::Render(render) => {
                         out.push(CapturedPass::Render {

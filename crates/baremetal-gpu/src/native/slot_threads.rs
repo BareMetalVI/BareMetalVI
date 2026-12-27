@@ -249,7 +249,9 @@ impl<B: DescriptorBackend> Shared<'_, B> {
                 clock.end(WRITE);
             }
         }
-        if look.sample { clock.report(); }
+        if look.sample {
+            clock.report();
+        }
     }
 }
 
@@ -535,7 +537,11 @@ mod tests {
         world.host.slots.threads.during.replace(Some(Box::new(run)));
         world.submit(&[(0, 200, None)]);
         assert!(world.host.slots.threads.during.borrow().is_none());
-        assert_eq!(world.shown(0).0.0, world.entry_of(v), "as the chip wrote it");
+        assert_eq!(
+            world.shown(0).0.0,
+            world.entry_of(v),
+            "as the chip wrote it"
+        );
         let threads = &world.host.slots.threads;
         assert_eq!((threads.differs.get(), threads.by_chip.get()), (0, 1));
         // An entry that no job has is still compared.

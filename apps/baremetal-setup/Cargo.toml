@@ -1,0 +1,19 @@
+[package]
+name = "baremetal-setup"
+description = "Checks a Mac for the launcher and does the steps to a first start."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+clap.workspace = true
+libc = "0.2"
+memchr.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

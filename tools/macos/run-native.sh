@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs the game natively (arm64, on the lifted title) and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--hardware-rays] [--prepare] [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
+# Usage: tools/macos/run-native.sh [--hardware-rays] [--prepare] [--lift-only|--lift-state] [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --hardware-rays       ray tracing on the graphics chip, with the settings tested together with it, at 1280x720
 #                         scaled up to 1080p. For an M3 or newer with 16 GB or more (below 24 GB: a first test).
@@ -8,13 +8,16 @@
 #   --prepare             do not start the title: make the shaders ahead that earlier runs met, for the settings of
 #                         this command line, so that later runs stop less. Can take an hour; Ctrl-C stops it, and
 #                         the next call goes on from there.
+#   --lift-only           do not start the title: make its lift if it is missing (see below), then end
+#   --lift-state          say whether the lift is there (ready), needs only what a size changes (size) or all (whole)
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       override the saved console (Automatic lets the runtime choose)
 #   --lifted DIR          use the lift in DIR (default: one per game build and baked settings, shared by checkouts)
 #   --relift              run tools/macos/lift-all.sh before the run even when a lift exists (incremental)
-# Without a lift, the run first lifts the title with tools/macos/lift-all.sh: about 40 minutes, once per game build
-# and BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG/MAX_FRAME_DELTA/INTERFACE_PLANE values, which the lift bakes in.
+# Without a lift, the run first lifts the title with tools/macos/lift-all.sh: about 40 minutes, once per game build.
+# Another size starts from the lift that is there and takes about a minute. There is one folder for each set of
+# BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG/MAX_FRAME_DELTA/INTERFACE_PLANE values, which the lift bakes in.
 # Below 24 GB of memory every start gets settings that save memory, and two traces for your report.
 # From 24 to below 32 GB --hardware-rays gets some of them, and the traces.
 # Extra BAREMETAL_* variables in your environment are passed through
@@ -30,6 +33,7 @@ initial_directory="$PWD"
 launch_args=("$@")
 hardware_rays=""
 prepare=""
+lift_only=""
 headless=()
 seconds=0
 console=""
@@ -39,6 +43,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --hardware-rays) hardware_rays=1; shift ;;
     --prepare) prepare=1; shift ;;
+    --lift-only|--lift-state) lift_only="$1"; shift ;;
     --headless) headless=(--headless); shift ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
@@ -55,7 +60,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$lifted" == /* ]] || lifted="$initial_directory/$lifted"
       shift 2 ;;
     --relift) relift=1; shift ;;
-    -h|--help) sed -n 2,22p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,24p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -63,7 +68,7 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,22p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,24p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
 # What the person (or the launcher) set, for the log. A restart from the settings panel inherits the first start's exports.
@@ -103,6 +108,17 @@ if [[ -d "$target" ]]; then
   target=$(cd "$target" && pwd) || exit 2
 else
   target="$exe"
+fi
+# BAREMETAL_PROTECT_GAME_DIR: nothing here may write into that folder. The program locks itself, as it needs one lock for
+# more than this; the steps before it run inside `fence`. The launcher looks for the variable's name in this file.
+fence=()
+if [[ -n "${BAREMETAL_PROTECT_GAME_DIR+x}" ]]; then
+  if [[ ! -d "$BAREMETAL_PROTECT_GAME_DIR" ]] || ! protect=$(/bin/realpath "$BAREMETAL_PROTECT_GAME_DIR"); then
+    echo "Not started: the game folder to protect is not there: $BAREMETAL_PROTECT_GAME_DIR" >&2
+    exit 2
+  fi
+  export BAREMETAL_PROTECT_GAME_DIR="$protect"
+  fence=(/usr/bin/sandbox-exec -D "GAME=$protect" -p '(version 1)(allow default)(deny file-write* (subpath (param "GAME")))')
 fi
 cd "$script_dir/../.." || exit 2
 
@@ -250,28 +266,52 @@ fi
 # Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE: no seam at
 # the edges of made pictures at speed.
 [[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_PRESENT_ROAD_EDGE=1
+# Most 2D parts of the title have fixed sizes, made for 3840x2160: below that the map, the menus and the hints come out twice too
+# large. A plane of their own of that size mends it. The lift bakes it in, so it is set before the lift is looked up; at
+# 3840x2160 nothing changes. Series S has the plane already (see below). Automatic from 32 GB on may be either console:
+# on Series S the patch writes what is there anyway.
+output=$(lift_settings | sed -n 's/^BAREMETAL_OUTPUT=//p')
+if [[ -n "$output" && "$output" != 3840x2160 ]] &&
+    { [[ "$console" == series-x ]] || { [[ "$console" == automatic ]] && (( ram_bytes >= 32 * 1073741824 )); }; }; then
+  preset "Series X below 4K" BAREMETAL_INTERFACE_PLANE=1
+fi
+if [[ "$lift_only" == --lift-state ]]; then
+  lift=$(default_lift_dir "$exe") || exit 2
+  state=whole
+  for other in "${lift%-*}"-????????; do [[ ! -f "$other/.inputs" ]] || state=size; done
+  [[ ! -f "$lift/.inputs" ]] || state=ready
+  echo "$state"
+  exit 0
+fi
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
 if [[ -n "$prepare" ]]; then
   echo "Making the shaders ahead that earlier runs met. This can take an hour. Ctrl-C stops it; the next call goes on."
   export BAREMETAL_GAME_DIR="${BAREMETAL_GAME_DIR:-$(dirname "$exe")}" # BAREMETAL_FIRST_DRIVE reads the shaders there
-  exec nice -n 15 "$bin" translate --cache --pipelines
+  exec ${fence[@]+"${fence[@]}"} nice -n 15 "$bin" translate --cache --pipelines
 fi
 lift="${lifted:-${BAREMETAL_LIFT_DIR:-}}"
 if [[ -z "$lift" ]]; then
   lift=$(default_lift_dir "$exe") || { echo "Cannot hash $exe to find its lift" >&2; exit 2; }
   mkdir -p "$(lift_root)" || exit 1
-  # Migration: a new key starts from this checkout's lift of the old layout, cloned (APFS: no
-  # copy, the original stays where the launcher reads it). lift-all.sh then relifts the clone for
-  # these settings: only what they change is lifted and compiled again.
+  # A new key starts from a finished lift of the same game build with other settings (another size
+  # changes 3 of its units), or from this checkout's lift of the old layout: the newest, cloned (APFS: no
+  # copy, the original stays as it is). lift-all.sh then relifts the clone for these settings:
+  # only what they change is compiled again.
   legacy=$(checkout_lift_dir "$PWD")
+  from=""
+  if [[ -f "$legacy/.inputs" ]]; then from=$legacy; fi
+  for other in "${lift%-*}"-????????; do
+    if [[ -f "$other/.inputs" && ( -z "$from" || "$other/.inputs" -nt "$from/.inputs" ) ]]; then from=$other; fi
+  done
   # The clone drops the old stamp first: lift-all.sh removes it only after its builds, so an
   # interrupted migration would otherwise leave a folder that looks lifted for these settings.
   # perl's rename(2) fails if another run's migration got there first (mv would move into it).
-  if [[ ! -e "$lift" && -f "$legacy/.inputs" ]] && clone=$(mktemp -d "$lift.XXXXXX"); then
-    if /bin/cp -c -pR "$legacy/." "$clone/" 2>/dev/null && rm -f "$clone/.inputs" "$clone/.settings" &&
+  if [[ ! -e "$lift" && -n "$from" ]] && clone=$(mktemp -d "$lift.XXXXXX"); then
+    if /bin/cp -c -pR "$from/." "$clone/" 2>/dev/null && rm -f "$clone/.inputs" "$clone/.settings" &&
         /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$clone" "$lift"; then
-      echo "Starting from this checkout's earlier lift in $legacy"
+      if [[ "$from" == "$legacy" ]]; then echo "Starting from this checkout's earlier lift in $legacy"
+      else echo "Starting from the lift with other settings in $from"; fi
       relift=1
     else
       rm -rf "$clone"
@@ -287,8 +327,14 @@ if (( relift )) || [[ ! -f "$lift/.inputs" ]]; then
     echo "Lifting the title for the arm64 host into $lift"
     echo "This takes about 40 minutes, once per game build. Later runs reuse the lift."
   fi
-  nice -n 15 /bin/bash tools/macos/lift-all.sh "$(dirname "$exe")" "$lift" ||
+  warn_unknown_title "$exe" >&2
+  # Warnings of our own code would bury an error; cargo builds the same without them.
+  CARGO_BUILD_WARNINGS=${CARGO_BUILD_WARNINGS:-allow} ${fence[@]+"${fence[@]}"} nice -n 15 /bin/bash tools/macos/lift-all.sh "$(dirname "$exe")" "$lift" ||
     { echo "The lift failed: see the output above. Run again to continue (the lift is incremental)." >&2; exit 1; }
+fi
+if [[ -n "$lift_only" ]]; then
+  echo "The lift is ready in $lift"
+  exit 0
 fi
 export BAREMETAL_LIFT_DIR="$lift"
 # The lift bakes these switches in; a run that asks for others runs slower or looks wrong (#7).
@@ -302,15 +348,14 @@ elif [[ $(cat "$lift/.settings") != "$(lift_settings)" ]]; then
 fi
 [[ -z "$lift_warning" ]] || echo "Warning: $lift_warning" >&2
 # Series S draws the map, the money and the texts on a plane of their own, in colours already multiplied. Only the program
-# is told: with the switch in this shell the lift would be made again, for a patch that Series X needs.
-# shortcut: from 32 GB on, automatic may be either console, and it is left as it was; the program would have to say which.
+# is told: with the switch in this shell the lift would be made again, for a patch that only Series X needs.
 interface_plane=()
 if [[ -z "${BAREMETAL_INTERFACE_PLANE+x}" ]] &&
     { [[ "$console" == series-s ]] || { [[ "$console" == automatic ]] && (( ram_bytes < 32 * 1073741824 )); }; }; then
   interface_plane=(env BAREMETAL_INTERFACE_PLANE=1)
   presets+=("Series S: BAREMETAL_INTERFACE_PLANE=1")
 fi
-app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
+app_bin=$(${fence[@]+"${fence[@]}"} /bin/bash -c 'source "$1" && stage_native_bundle "$2"' bash "$script_dir/native-binary.sh" "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
 
 mkdir -p runs || exit 1
 run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
@@ -351,7 +396,9 @@ fi
 echo "Running $exe (console=$console)"
 echo "Log: $log"
 
-${interface_plane[@]+"${interface_plane[@]}"} "$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
+# A program of before the variable does not lock itself: it stays inside the fence.
+if grep -aqF BAREMETAL_PROTECT_GAME_DIR "$app_bin"; then fence=(); fi
+${fence[@]+"${fence[@]}"} ${interface_plane[@]+"${interface_plane[@]}"} "$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
 pid=$!
 timer=""
 if (( decimal_seconds > 0 )); then

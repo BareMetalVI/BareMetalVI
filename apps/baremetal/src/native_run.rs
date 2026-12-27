@@ -222,6 +222,18 @@ fn load_late(
     })
 }
 
+/// Takes the program's one lock: no writes into `protect`, and with `alone` no other programs and no network.
+fn lock(protect: Option<&Path>, alone: bool) -> Result<(), String> {
+    baremetal_platform::lock::take(protect, alone).map_err(|why| match protect {
+        Some(_) => format!("the game folder could not be protected, so the game was not started: {why}"),
+        None => why,
+    })?;
+    if let Some(folder) = protect {
+        tracing::info!(?folder, "the game folder is protected: neither this program nor its children can write there");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     exe: &Path,
@@ -234,7 +246,27 @@ pub fn run(
     headless: bool,
 ) -> Result<u32> {
     let loading = totals_clock();
-    let resolution = execute.then(resolution::Requested::from_switches);
+    // First of all: nothing of the title is open yet, and nothing else is loaded.
+    let protect = baremetal_core::switches::PROTECT_GAME_DIR.var().ok().map(std::path::PathBuf::from);
+    if !execute {
+        lock(protect.as_deref(), false).map_err(anyhow::Error::msg)?;
+    }
+    let resolution = execute.then(|| {
+        let asked = resolution::Requested::from_switches();
+        let (output, scale) = asked.picture();
+        // Only upscaler 6 is the one whose place FSR 4 takes, at the size asked for.
+        let own = resolution::asked_upscaler() == Some(6);
+        let notes = baremetal_core::Config::load().and_then(|cfg| cfg.cache_subdir("fsr4")).ok();
+        let runtime = baremetal_gpu::native::fsr4::find(scale, own, notes.as_deref());
+        let locked = lock(protect.as_deref(), runtime.is_some());
+        if protect.is_some() {
+            locked.clone().map_err(anyhow::Error::msg)?;
+        }
+        if let Some(runtime) = runtime {
+            baremetal_gpu::native::fsr4::start(runtime, output, scale, locked);
+        }
+        Ok::<_, anyhow::Error>(asked)
+    }).transpose()?;
     baremetal_gpu::clock::initialize();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let bytes = load_time::TOTALS

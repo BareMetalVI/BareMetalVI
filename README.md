@@ -174,22 +174,22 @@ It copies the newest log, takes your user and computer name out, packs the copy 
 
 ### The launcher app
 
-A Mac app that starts the title with the choices you make: Speed, Balanced or Quality, or your own mix of ray tracing, sharpness, frame generation, console profile and screen sync. It says what each one costs, and which preset fits your Mac. Choose **Main** or **Beta** above Play: the launcher fetches and builds the version you choose, and **Get the newest** updates it.
+A Mac app that leads you from your copy of the title to playing it, one step at a time, and then has one big Play button. Choose Smooth, Balanced or Best Picture; it says what each means on your Mac and which one fits it. Ray tracing, sharpness up to 4K, frame generation, the console profile, screen sync and the Main or Beta version are under **More Options**.
 
 **Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not signed with a developer account, so macOS stops it the first time: try to open it, then choose **Open Anyway** in **System Settings → Privacy & Security** (on macOS 14 a right-click and **Open** also works). Apple Silicon and macOS 14 or newer.
 
-**Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
+**Or build it** from the repository root. This needs rustup and full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
 
 ```bash
 apps/macos-launcher/build-app.sh
 open "apps/macos-launcher/build/BareMetalVI Launcher.app"
 ```
 
-The launcher builds and runs the runtime from a checkout of this repository: the downloaded app makes its own the first time you choose a version. To use your own clone, choose it in **Settings → Builds**. It needs the same tools as a build by hand (see [Get it running](#get-it-running)) and names the one that is missing.
+The launcher builds and runs the runtime from a checkout of this repository: the downloaded app makes its own the first time you choose a version. To use your own clone, choose it in **Settings → Versions**. It needs the same tools as a build by hand (see [Get it running](#get-it-running)) and names the one that is missing.
 
-On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+On first launch, follow the steps on the screen. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
 
-Choose **Main** or **Beta**, then a preset, and press **Play**. The first start takes long; the launcher says how long before it begins. See the [launcher guide](apps/macos-launcher/README.md) for every choice and for tester reports.
+The first start takes long; the launcher says so before it begins. See the [launcher guide](apps/macos-launcher/README.md) for every choice and for tester reports.
 
 ### Controls
 

@@ -13,6 +13,7 @@ use crate::resources::*;
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
+pub(crate) mod title_upscale;
 mod buffer_batch;
 pub(crate) mod fast_order;
 pub use fast_order::{fast_order_at_launch, set_fast_order, set_queue_fence};
@@ -3149,6 +3150,10 @@ impl ResourceBackend for Metal {
         view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
     }
 
+    fn texture_size(&self, t: &Texture) -> [usize; 2] {
+        [t.tex.width(), t.tex.height()]
+    }
+
     fn texture_id(&self, t: &Texture) -> Option<usize> {
         (t.root_ptr != 0).then_some(t.root_ptr)
     }
@@ -3635,6 +3640,10 @@ impl Metal {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
+                Pass::TitleUpscale(upscale, title) => self.encode_title_upscale(&cb, upscale, order, || {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    self.encode_compute(&cb, title, reader, set_on_queue, order, &mut attached_heaps, None)
+                }),
                 Pass::Structures(prepared) => self.encode_structures(&cb, *prepared, order),
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {

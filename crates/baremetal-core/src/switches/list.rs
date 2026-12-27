@@ -53,6 +53,8 @@ super::switches! {
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
+    PROTECT_GAME_DIR: String = "unset", App, Stable, Value,
+        "Folder of the game that neither run-native.sh's steps nor the program may write to; no start if it cannot be locked";
     SETTINGS_BINARY: String = "unset", App, Stable, Value,
         "Set by run-native.sh: the binary the in-game Settings window applies a new name or icon to";
     SETTINGS_HUD_PATH: String = "unset", App, Stable, Value,
@@ -84,7 +86,7 @@ super::switches! {
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
     INTERFACE_PLANE: Bool = "off", Loader, Experimental, OnlyOne,
-        "Lift input and run: the interface in a plane of its own, laid out for 2160 lines at any OUTPUT (expires 2027-01-25)";
+        "Lift input and run: the interface in a plane of its own for 2160 lines; run-native.sh sets it on Series X below 4K";
     MAX_FRAME_DELTA: Float = "unset", Loader, Experimental, Value,
         "Lift input: title's frame step clamp 0.1, 0.125, 0.1333, 0.2 or 0.25 s (1/15 unset) (#153; expires 2026-12-20)";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
@@ -766,6 +768,12 @@ super::switches! {
     // Metal
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
+    FSR4: String = "unset", Metal, Experimental, Value,
+        "FSR 4 runtime in place of the title's upscaler: its folder, or 0 for none; unset takes an installed FSR4Mac";
+    FSR4_BOTH: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Makes the title's own upscale beside FSR 4's, so that both keep their history when AB_SCHEDULE turns FSR4", requires FSR4;
+    FSR4_MODEL: String = "full", Metal, Experimental, Value,
+        "Model of the FSR 4 runtime: lite, lite-rg, full or full-rg";
     CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
         "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
     COMPILE_AGAIN: Bool = "off", Metal, Experimental, OnlyOne,
@@ -942,6 +950,8 @@ super::switches! {
         "Uses the D3D12 WARP software adapter instead of hardware (Windows host only)";
 
     // Diag
+    UPSCALE_FRAMES: List = "unset", Diag, Diagnostic, Value,
+        "Test input: `<in>,<out>`: kept frames for the ignored test that upscales them, and the folder for its pictures";
     BCPACK_CASES: String = "unset", Diag, Diagnostic, Value,
         "Test input: folder of packed BCn chunks with reference outputs for the ignored bcpack reference test";
     BCPACK_TABLES: String = "unset", Diag, Diagnostic, Value,

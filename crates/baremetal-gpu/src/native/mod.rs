@@ -68,6 +68,8 @@ pub(crate) mod rec_trace;
 mod present_dump;
 #[cfg(target_os = "macos")]
 mod metalfx;
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::fsr4;
 pub mod prep_error;
 #[cfg(target_os = "macos")]
 mod root_words;

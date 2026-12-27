@@ -380,6 +380,12 @@ impl Requested {
         }
     }
 
+    /// The output's size on a Series X, and the scale the title's own upscaler renders it at.
+    pub fn picture(&self) -> ([u32; 2], f32) {
+        let (w, h) = self.output.unwrap_or((3840, 2160));
+        ([w, h], self.render_scale.unwrap_or(2.0 / 3.0))
+    }
+
     #[cfg(target_os = "macos")]
     fn groups(self) -> Vec<(Group, String)> {
         let mut asked = Vec::new();
@@ -621,6 +627,27 @@ mod tests {
         assert_eq!(target(49), SET_SCREEN_SIZE as i64);
         assert_eq!((c[52], 54 + c[53] as usize), (0x74, c.len()));
         assert_eq!(target(61), HEIGHT_CHANGED as i64);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_1080p_lift_maps_two_interface_pixels_to_one_on_each_axis() {
+        let request = Requested {
+            output: Some((1920, 1080)),
+            interface_plane: true,
+            render_scale: Some(2.0 / 3.0),
+            upscaler: None,
+            max_frame_delta: None,
+        };
+        let groups = request.groups();
+        let (sites, _) = &groups[0];
+        let (_, code) = &sites[0];
+        // Read the plane and output dimensions from the instructions selected for the lift.
+        for (plane, output) in [(14, 23), (20, 31)] {
+            let pixels = u16::from_le_bytes(code[plane..plane + 2].try_into().unwrap());
+            let displayed = u32::from_le_bytes(code[output..output + 4].try_into().unwrap());
+            assert_eq!(u32::from(pixels), 2 * displayed);
+        }
     }
 
     /// For 1920x1080, a Series S's output, the pool is the 82 MB the title itself gives it.

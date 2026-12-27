@@ -1005,6 +1005,12 @@ impl HudCorner {
     }
 }
 
+/// For the Settings window: whether what starts another program is refused.
+#[unsafe(no_mangle)]
+extern "C" fn bm_program_locked() -> std::ffi::c_int {
+    baremetal_platform::lock::alone().into()
+}
+
 unsafe extern "C" {
     fn bm_settings_take_hud_change() -> std::ffi::c_int;
     fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;

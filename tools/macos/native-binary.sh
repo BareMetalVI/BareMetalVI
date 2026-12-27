@@ -93,6 +93,19 @@ lift_settings() {
   [[ ${BAREMETAL_INTERFACE_PLANE-} != 1 ]] || printf 'BAREMETAL_INTERFACE_PLANE=1\n'
 }
 
+# The executables of KNOWN_BUILDS (crates/baremetal-game/src/lib.rs), by the first 12 digits of their SHA-256.
+# The launcher has the same list (TitleFile.known).
+KNOWN_TITLES="e95020b2fa4a"
+
+# Says it when the executable is none of them: another version, or a damaged file. It may be tried all the same.
+warn_unknown_title() {
+  local print
+  print=$(/usr/bin/shasum -a 256 "$1" | /usr/bin/cut -c1-12) || return 0
+  [[ " $KNOWN_TITLES " == *" $print "* ]] && return 0
+  echo "This copy of the game is not the version this program was made for, or the file is damaged. Copy the game again; if it stays, it will probably not start."
+  echo "Its fingerprint is $print (known: $KNOWN_TITLES), its size $(/usr/bin/stat -f %z "$1") bytes. Going on anyway."
+}
+
 # run-native.sh's lift folder: keyed by the game build (the executable's SHA-256) and the
 # baked settings, never by checkout, so every checkout and worktree shares one lift.
 # The lift holds game-derived code, so it stays outside every repository.

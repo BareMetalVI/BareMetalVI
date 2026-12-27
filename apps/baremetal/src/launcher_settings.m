@@ -454,10 +454,16 @@ static NSTabViewItem *settingsTab(NSString *identifier, NSString *title, NSView 
     return item;
 }
 
-static void openProjectPage(NSString *path) {
-    NSString *url = [@"https://github.com/BareMetalVI/BareMetalVI/" stringByAppendingString:path];
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+static NSString *projectPage(NSString *path) {
+    return [@"https://github.com/BareMetalVI/BareMetalVI/" stringByAppendingString:path];
 }
+
+// Whether this program can no longer start others, nor have macOS open something (window.rs).
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+extern int bm_program_locked(void);
+#else
+static int bm_program_locked(void) { return 0; }
+#endif
 
 static void copyText(NSString *text) {
     NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
@@ -504,7 +510,30 @@ static int pendingSilentMode = -1;
     [alert beginSheetModalForWindow:self.window completionHandler:nil];
 }
 
+// While the program is locked: says so, with the text that would have been opened, to copy. NO if it is not.
+- (BOOL)refusedWithText:(NSString *)text {
+    if (!bm_program_locked()) return NO;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Not available while FSR 4 is on";
+    alert.informativeText = text ? @"You can copy this and open it yourself:" : @"Turn FSR 4 off and start the game again to change this.";
+    if (text) {
+        NSTextField *field = [NSTextField wrappingLabelWithString:text];
+        field.selectable = YES;
+        field.preferredMaxLayoutWidth = 260;
+        field.frame = NSMakeRect(0, 0, 260, field.intrinsicContentSize.height);
+        alert.accessoryView = field;
+    }
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    return YES;
+}
+
+- (void)openPage:(NSString *)path {
+    NSString *url = projectPage(path);
+    if (![self refusedWithText:url]) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+}
+
 - (void)chooseIcon:(id)sender {
+    if ([self refusedWithText:nil]) return;
     (void)sender;
     NSOpenPanel *picker = [NSOpenPanel openPanel];
     picker.title = @"Choose an App Icon";
@@ -543,6 +572,7 @@ static int pendingSilentMode = -1;
 
 - (void)applySettings:(id)sender {
     (void)sender;
+    if ([self refusedWithText:nil]) return;
     NSError *error = nil;
     NSURL *directory = self.pendingIcon ? iconScratchDirectory() : nil;
     NSURL *candidate = [directory URLByAppendingPathComponent:@"AppIcon.icns"];
@@ -567,6 +597,7 @@ static int pendingSilentMode = -1;
 
 - (void)applyAppName:(id)sender {
     (void)sender;
+    if ([self refusedWithText:nil]) return;
     NSString *name = [self.appNameField.stringValue
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSError *error = nil;
@@ -588,6 +619,7 @@ static int pendingSilentMode = -1;
 }
 
 - (void)restoreAppName:(id)sender {
+    if ([self refusedWithText:nil]) return;
     self.appNameField.stringValue = @"baremetal";
     [self applyAppName:sender];
 }
@@ -787,12 +819,12 @@ static int pendingSilentMode = -1;
 
 - (void)openContributors:(id)sender {
     (void)sender;
-    openProjectPage(@"graphs/contributors");
+    [self openPage:@"graphs/contributors"];
 }
 
 - (void)openLicense:(id)sender {
     (void)sender;
-    openProjectPage(@"blob/dev/LICENSE");
+    [self openPage:@"blob/dev/LICENSE"];
 }
 
 - (NSView *)creditsSettings {
@@ -999,6 +1031,7 @@ static int pendingSilentMode = -1;
 - (void)openLatestLog:(id)sender {
     (void)sender;
     NSURL *log = self.latestLog;
+    if (log && [self refusedWithText:log.path]) return;
     if (log && ![NSWorkspace.sharedWorkspace openURL:log]) {
         [self showError:@"Couldn’t open the log" details:@"Check that the session log is still available."];
     }

@@ -4,31 +4,43 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, builds, switches, storage, runs
+    case picture, general, builds, runs, storage, switches
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .picture: "Picture and Sound"
         case .general: "General"
-        case .builds: "Builds"
-        case .switches: "Switches"
-        case .storage: "Saves and cache"
-        case .runs: "Runs"
+        case .builds: "Versions"
+        case .runs: "History"
+        case .storage: "Storage"
+        case .switches: "Advanced"
         }
     }
     var symbol: String {
         switch self {
-        case .general: "slider.horizontal.3"
-        case .builds: "hammer"
-        case .switches: "switch.2"
-        case .storage: "externaldrive"
+        case .picture: "display"
+        case .general: "gearshape"
+        case .builds: "shippingbox"
         case .runs: "clock.arrow.circlepath"
+        case .storage: "internaldrive"
+        case .switches: "wrench.and.screwdriver"
         }
     }
 }
 
-struct LaunchProblem: Equatable {
-    var text: String
-    var page: SettingsPage?
+/// The areas of the main window.
+enum Area: String, CaseIterable, Identifiable {
+    case play, controls, saves, help
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var symbol: String {
+        switch self {
+        case .play: "play.circle"
+        case .controls: "gamecontroller"
+        case .saves: "clock.arrow.circlepath"
+        case .help: "questionmark.circle"
+        }
+    }
 }
 
 @MainActor @Observable
@@ -39,13 +51,22 @@ final class AppModel {
     let runner = GameRunner()
     let storage = StorageStore()
 
-    init(settings: SettingsStore? = nil, firstRunDemo: Bool = LaunchOptions.firstRunDemo) {
+    let setup: SetupModel
+    let controllers = ControllerWatch()
+
+    init(settings: SettingsStore? = nil, firstRunDemo: Bool = LaunchOptions.firstRunDemo, setup: SetupService? = nil) {
+        self.setup = SetupModel(service: setup)
         self.firstRunDemo = firstRunDemo
         self.settings = settings ?? SettingsStore(persisting: !firstRunDemo)
     }
-    /// The open Settings page; nil when the sheet is closed.
-    var settingsPage: SettingsPage?
+    var area: Area? = .play
+    /// The page the Settings window shows, now or when it is opened next.
+    var settingsPage = SettingsPage.picture
+    /// Set to open the Settings window; the main window does it, which has the action.
+    var opensSettings = false
     var showingSaves = false
+    /// The versions on this Mac were looked up at least once.
+    var knowsBuilds = false
     var saveMessage: String?
     var switches: [SwitchInfo] = []
     var art = GameArt.empty
@@ -55,9 +76,43 @@ final class AppModel {
         return built.first { $0.id == settings.data.selectedBuild } ?? built.first
     }
 
+    /// The version being fetched and built from the main screen.
+    var gettingChannel: Channel?
+
+    /// The launcher's own checkout of the branch, else a clone of the player that stands on it.
+    func build(for channel: Channel) -> BuildInfo? {
+        let own = settings.worktreeRoot.appendingPathComponent(channel.source.slug).standardizedFileURL.path
+        let built = builds.builtBuilds
+        return built.first { $0.path.standardizedFileURL.path == own } ?? built.first { $0.branch == channel.rawValue }
+    }
+
+    /// The version that Play starts; nil for any other build.
+    var channel: Channel? { Channel.allCases.first { channel in selectedBuild.map { $0.id == build(for: channel)?.id } ?? false } }
+
+    /// Switches to the version, and gets it first when it is not on this Mac.
+    func use(_ channel: Channel) {
+        if let build = build(for: channel) { settings.data.selectedBuild = build.id } else { getNewest(channel) }
+    }
+
+    func getNewest(_ channel: Channel) {
+        guard builds.job == nil, !runner.isActive, !firstRunDemo else { return }
+        gettingChannel = channel
+        builds.build(channel.source, repository: settings.repository, worktreeRoot: settings.worktreeRoot,
+                     jobs: settings.data.buildJobs, converter: settings.data.switchValues["BAREMETAL_MSC_DYLIB"]) { [weak self] in
+            guard let self else { return }
+            // After a failure the build that was chosen stays.
+            if !builds.jobFailed, let build = build(for: channel) { settings.data.selectedBuild = build.id }
+            gettingChannel = nil
+            loadSwitches()
+            if builds.jobFailed { return }
+            updateReady = false
+            Notifier.tell("The newest version is ready", "Open the launcher to play.")
+        }
+    }
+
     func refreshBuilds() async {
-        settings.loadPresets()
         await builds.refresh(repository: settings.repository, worktreeRoot: settings.worktreeRoot)
+        knowsBuilds = true
         loadSwitches()
     }
 
@@ -65,26 +120,11 @@ final class AppModel {
     func loadSwitches() {
         let source = selectedBuild?.path ?? settings.repository
         switches = SwitchCatalog.load(from: source)
+        loadKeys()
     }
 
-    var buildHasMute: Bool { missingSwitches(["BAREMETAL_MUTE"]).isEmpty }
-
-    var seriesXUnavailable: Bool {
-        ConsoleModel.seriesXUnavailable(physicalMemory: ProcessInfo.processInfo.physicalMemory,
-                                        override: effectiveSwitches[ConsoleModel.lowMemoryOverride])
-    }
-
-    var automaticConsole: (console: ConsoleModel, label: String) {
-        ConsoleModel.automaticProfile(physicalMemory: ProcessInfo.processInfo.physicalMemory,
-                                      gpuCores: ConsoleModel.appleGPUCores)
-    }
-
-    var consoleLaunchArgument: String {
-        let supportsMemoryPolicy = switches.contains { $0.name == ConsoleModel.lowMemoryOverride }
-        return settings.data.console.launchArgument(automatic: automaticConsole.console,
-                                                    supportsMemoryPolicy: supportsMemoryPolicy,
-                                                    seriesXUnavailable: seriesXUnavailable)
-    }
+    /// Replaced in tests and pictures, to show another Mac.
+    var mac = Mac.current
 
     /// The names the selected build's registry lacks (none when its list could not be read).
     func missingSwitches<S: Sequence>(_ names: S) -> [String] where S.Element == String {
@@ -93,25 +133,93 @@ final class AppModel {
         return names.filter { !known.contains($0) }.sorted()
     }
 
-    var availablePresets: [LauncherPreset] {
-        settings.presets.filter { missingSwitches($0.allSwitches().keys).isEmpty }
+    var recommended: (preset: Preset, reason: String) { Preset.recommended(for: mac) }
+    var preset: Preset { settings.data.preset ?? recommended.preset }
+
+    /// The context without picks: `Choices.resolve` fills those in.
+    var choiceContext: ChoiceContext {
+        ChoiceContext(mac: mac, hasHardwareRays: selectedBuild?.hasHardwareRays ?? true,
+                      allowsSeriesX: settings.data.switchValues[ConsoleModel.lowMemoryOverride] == "1",
+                      knownSwitches: Set(switches.map(\.name)))
     }
 
-    var activePreset: LauncherPreset? {
-        availablePresets.first { $0.id == settings.data.presetID }
+    /// What a start uses now.
+    var picks: [Choice.ID: String] {
+        var wanted = settings.data.picks
+        if preset != .custom { wanted.merge(preset.picks(for: mac)) { _, own in own } }
+        return Choices.resolve(wanted, choiceContext)
     }
 
-    var effectiveSwitches: [String: String] {
-        let values = settings.effectiveSwitches
-        let missing = Set(missingSwitches(values.keys))
-        return values.filter { !missing.contains($0.key) }
+    func blocked(_ option: ChoiceOption) -> String? {
+        var context = choiceContext
+        context.picks = picks
+        return Choices.blocked(option, context)
     }
+
+    func choose(_ preset: Preset) {
+        // Custom starts from what is on the screen.
+        if preset == .custom { settings.data.picks = picks }
+        settings.data.preset = preset
+    }
+
+    func pick(_ option: String, for choice: Choice) {
+        guard picks[choice.id] != option else { return }
+        if choice.inPreset { choose(.custom) }
+        settings.data.picks[choice.id] = option
+    }
+
+    /// Options and switches of the next start; the Switches page wins over the choices.
+    var launchPlan: (arguments: [String], switches: [String: String]) {
+        var plan = Choices.launch(picks, choiceContext)
+        plan.switches.merge(settings.data.switchValues) { _, own in own }
+        for name in missingSwitches(plan.switches.keys) { plan.switches[name] = nil }
+        return plan
+    }
+
+    /// What FSR 4 does in the next start.
+    var fsr4Line: String {
+        let plan = launchPlan
+        return Fsr4.line(arguments: plan.arguments, switches: plan.switches, mac: mac,
+                         installed: Fsr4.installed(), gaveUp: Fsr4.gaveUp(cache: settings.cacheDirectory))
+    }
+
+    /// Why the next start takes long; nil when it does not.
+    var longStart: LongStart? {
+        guard let build = selectedBuild, !firstRunDemo else { return nil }
+        let plan = launchPlan
+        let translate = LongStart.translation(switches: plan.switches, rays: plan.arguments.contains("--hardware-rays"),
+                                              root: Shell.supportDirectory.appendingPathComponent("lift"), reuses: build.reusesTranslation)
+        let seen = settings.history.contains {
+            $0.reachedWorld == true && $0.commit == build.commit
+                && ($0.arguments ?? []).contains("--hardware-rays") == plan.arguments.contains("--hardware-rays")
+                && $0.switches["BAREMETAL_BVH_BUILDER"] == plan.switches["BAREMETAL_BVH_BUILDER"] // other shaders without rays
+        }
+        return translate != nil || !seen ? LongStart(translate: translate != nil, shaders: !seen, small: translate == .size) : nil
+    }
+    var showingLongStart = false
+    var showingFailure = false
+    /// What stopped the last start or preparation before the title.
+    var startFailure: StartFailure? { setup.problem ?? runner.failure }
+    /// Said before a long preparation; not empty while the question is open.
+    var warnings: [String] = []
+    var updateReady = false
+    /// The keyboard of the chosen version; nil when there is none yet.
+    var keyMap: KeyMap?
+    /// Folders found by "Look for It"; nil before it was pressed.
+    var foundGames: [URL]?
+    var searching = false
+    var backups: [SaveBackup] = []
+    var backupMessage: String?
 
     var theme: Theme { Theme.named(LaunchOptions.value("--theme") ?? settings.data.theme) }
 
     /// Whether the game folder holds an executable; checked off the main thread, because the
     /// first read of a protected folder (Downloads, Desktop) waits on macOS's permission prompt.
     var gameFolderChecked: (path: String, hasExecutable: Bool)?
+    /// Why the chosen folder cannot be read, when it is there.
+    var gameFolderProblem: String?
+    /// Which copy of the game it is; nil until it is read.
+    var title: TitleFile?
     var isCheckingSelection = false
     var selectionMessage: String?
     var demoSetupComplete = false
@@ -119,24 +227,26 @@ final class AppModel {
     var needsGameFolder: Bool { gameFolderReady != true }
 
     var gameFolderMessage: String? {
-        selectionMessage ?? (gameFolderReady == false ? "Choose the folder that contains the game executable." : nil)
+        selectionMessage ?? (gameFolderReady == false ? gameFolderProblem ?? "The game is not in this folder any more. Choose it again." : nil)
     }
 
     nonisolated static func hasExecutable(_ folder: URL) -> Bool {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isRegularFileKey]
         )) ?? []
-        return files.contains { url in
-            // Match the case-insensitive game executable pattern in tools/macos/run-native.sh.
-            let name = url.lastPathComponent.lowercased()
-            return name.hasPrefix("game_") && name.hasSuffix("master.exe") &&
-                (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-        }
+        return files.contains(where: isGameFile)
+    }
+
+    nonisolated static func isGameFile(_ url: URL) -> Bool {
+        // Match the case-insensitive game executable pattern in tools/macos/run-native.sh.
+        let name = url.lastPathComponent.lowercased()
+        return name.hasPrefix("game_") && name.hasSuffix("master.exe") &&
+            (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 
     func chooseGameFolder() {
         guard !isCheckingSelection,
-              let folder = Panels.chooseFolder(message: "Choose your game folder.", start: settings.gameFolder)
+              let folder = Panels.chooseFolder(message: "Choose the folder with your copy of the game.", start: settings.gameFolder)
         else { return }
         Task { await selectGameFolder(folder) }
     }
@@ -146,8 +256,16 @@ final class AppModel {
         selectionMessage = nil
         isCheckingSelection = true
         defer { isCheckingSelection = false }
-        guard await Task.detached(operation: { Self.hasExecutable(folder) }).value else {
-            selectionMessage = "Choose the folder that contains the game executable."
+        // The folder around it, or the game's own file, is meant as well.
+        let start = Self.isGameFile(folder) ? folder.deletingLastPathComponent() : folder
+        let found = await Task.detached(operation: { GameFinder.find(in: [start], depth: 2) }).value
+        if found.count > 1 {
+            foundGames = found
+            selectionMessage = "This folder holds more than one copy of the game. Choose the folder of the one you want to play."
+            return
+        }
+        guard let folder = found.first else {
+            selectionMessage = "The game is not in this folder. Choose the one that holds the files of your copy."
             return
         }
         settings.data.gameFolder = folder.path
@@ -156,9 +274,17 @@ final class AppModel {
 
     func checkGameFolder() async {
         guard let folder = settings.gameFolder else { gameFolderChecked = nil; return }
-        let found = await Task.detached { Self.hasExecutable(folder) }.value
+        let (found, refused) = await Task.detached {
+            let found = Self.hasExecutable(folder)
+            return (found, found ? nil : StartFailure.unreadable(in: folder))
+        }.value
         guard !Task.isCancelled, folder == settings.gameFolder else { return }
+        gameFolderProblem = refused.flatMap { StartFailure.cause([$0], game: folder.path, free: nil) { FileManager.default.fileExists(atPath: $0) } }
         gameFolderChecked = (folder.path, found)
+        title = nil
+        guard found else { return }
+        let read = await Task.detached { TitleFile.read(in: folder) }.value
+        if folder == settings.gameFolder { title = read }
     }
 
     var gameFolderReady: Bool? {
@@ -179,26 +305,18 @@ final class AppModel {
         art = loaded
     }
 
-    var launchProblem: LaunchProblem? {
-        if firstRunDemo { return nil }
-        guard !needsGameFolder else { return nil }
-        guard let build = selectedBuild else {
-            return LaunchProblem(text: builds.loading ? "Looking for builds…" : "No build yet.", page: builds.loading ? nil : .builds)
-        }
-        if !build.isRunnable {
-            return LaunchProblem(text: build.sourceSupportsArm64 ? "This build has no arm64 binary." :
-                                    "This checkout predates the arm64 path: choose a newer build.",
-                                 page: .builds)
-        }
-        if !build.liftReady {
-            return LaunchProblem(text: "The lifted title is missing: build this checkout.", page: .builds)
-        }
-        return nil
-    }
+    /// Whether Play can start the chosen version.
+    var canLaunch: Bool { !needsGameFolder && (firstRunDemo || selectedBuild?.isRunnable == true) }
 
     func openSaves() {
         saveMessage = nil
+        area = .saves
         showingSaves = true
+    }
+
+    func openSettings(_ page: SettingsPage) {
+        settingsPage = page
+        opensSettings = true
     }
 
     @discardableResult
@@ -238,51 +356,62 @@ final class AppModel {
         saveMessage = nil
     }
 
+    /// Play: a long start is explained first.
+    func play() {
+        if canLaunch, !runner.isActive, longStart != nil { showingLongStart = true } else { launch() }
+    }
+
     func launch() {
         guard !needsGameFolder, !runner.isActive else { return }
         if firstRunDemo {
             demoSetupComplete = true
             return
         }
-        guard launchProblem == nil, let build = selectedBuild, let folder = settings.gameFolder else { return }
+        guard canLaunch, let build = selectedBuild, let folder = settings.gameFolder else { return }
         if let save = settings.selectedSaveProfile?.folder,
            let problem = SaveDirectory.problem(at: save, gameFolder: folder) {
+            openSaves()
             saveMessage = problem
-            showingSaves = true
             return
         }
         saveMessage = nil
         let data = settings.data
+        let plan = launchPlan
         // The window mode lives in the runtime's own settings, which run-native.sh reads.
         let runtimeSettings = Shell.runtimeSettingsDirectory
         try? FileManager.default.createDirectory(at: runtimeSettings, withIntermediateDirectories: true)
-        try? data.quick.windowMode.rawValue.write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
-        runner.launch(.init(
-            build: build, gameFolder: folder, console: consoleLaunchArgument,
-            switches: effectiveSwitches, presetName: activePreset?.name ?? "Custom",
+        try? (picks[.window] ?? "windowed").write(to: runtimeSettings.appendingPathComponent("WindowMode"), atomically: true, encoding: .utf8)
+        let start = GameRunner.Launch(
+            build: build, gameFolder: folder, arguments: plan.arguments,
+            switches: plan.switches, presetName: preset.title,
             protectGameFolder: data.protectGameFolder,
             captureEvery: data.captureWindow ? data.captureEvery : nil,
             dataDirectory: data.dataDirectory.map { URL(fileURLWithPath: $0) },
             cacheDirectory: data.cacheDirectory.map { URL(fileURLWithPath: $0) },
-            saveProfile: settings.selectedSaveProfile), store: settings)
+            saveProfile: settings.selectedSaveProfile)
+        setup.problem = nil
+        Task {
+            // Off the main thread: macOS may ask here whether the launcher may read that drive.
+            let refused = await Task.detached { StartFailure.unreadable(in: folder) }.value
+            if let refused { runner.refuse(refused, game: folder) } else { runner.launch(start, store: settings) }
+        }
     }
 
     /// Test hook: `--autoplay <seconds>` presses Play once the launcher is ready and Stop after
     /// that many seconds, through the same calls as the buttons.
     func autoplay() async {
         guard let seconds = LaunchOptions.value("--autoplay").flatMap(Double.init) else { return }
-        for _ in 0..<60 where needsGameFolder || launchProblem != nil { try? await Task.sleep(for: .seconds(1)) }
+        for _ in 0..<60 where !canLaunch { try? await Task.sleep(for: .seconds(1)) }
         launch()
         try? await Task.sleep(for: .seconds(seconds))
         runner.stop()
     }
 
     func applyAppearance() {
-        let choice = LaunchOptions.value("--appearance") ?? settings.data.appearance
-        switch choice {
+        switch LaunchOptions.value("--appearance") {
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        case "system": NSApp.appearance = nil
-        default: NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp.appearance = nil // as the Mac is set
         }
     }
 }
@@ -290,47 +419,74 @@ final class AppModel {
 @main
 struct LauncherApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = AppModel()
+    @State private var model = AppModel(setup: SetupServices.bundled)
 
     var body: some Scene {
         Window("BareMetalVI Launcher", id: "main") {
             RootView()
                 .environment(model)
-                .frame(minWidth: 1100, minHeight: 700)
+                .frame(minWidth: 820, minHeight: 600)
                 .task {
+                    delegate.model = model
                     model.applyAppearance()
-                    if model.firstRunDemo {
-                        model.settings.loadPresets()
-                    } else {
-                        if let page = LaunchOptions.value("--page") {
-                            await model.checkGameFolder()
-                            if !model.needsGameFolder {
-                                if page == "saves" { model.openSaves() }
-                                else { model.settingsPage = SettingsPage(rawValue: page) }
-                            }
-                        }
-                        await model.refreshBuilds()
-                        await model.autoplay()
+                    model.controllers.start()
+                    guard !model.firstRunDemo else { return }
+                    if let page = LaunchOptions.value("--page") {
+                        if let page = SettingsPage(rawValue: page) { model.openSettings(page) } else { model.area = Area(rawValue: page) }
                     }
+                    await model.refreshBuilds()
+                    await model.lookForUpdate()
+                    await model.autoplay()
                 }
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1280, height: 800)
-        .commands {
-            CommandGroup(replacing: .newItem) {}
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { model.settingsPage = .general }
-                    .keyboardShortcut(",")
-                    .disabled(model.needsGameFolder)
-                Button("Saves…") { model.openSaves() }
-                    .disabled(model.needsGameFolder)
-            }
+        .defaultSize(width: 1000, height: 720)
+        .commands { LauncherCommands(model: model) }
+
+        Settings {
+            SettingsWindow().environment(model).environment(\.theme, model.theme)
         }
     }
 }
 
-/// Test hooks: `--page <name>` opens a Settings page, `--theme <id>` and `--appearance
-/// light|dark|system` force the look (for screenshots), `--autoplay <seconds>` runs once.
+struct LauncherCommands: Commands {
+    var model: AppModel
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("Choose Game Folder…") { model.chooseGameFolder() }
+                .keyboardShortcut("o")
+                .disabled(model.runner.isActive)
+            Button("Set Up Again…") { model.beginSetup() }
+                .disabled(model.runner.isActive)
+        }
+        CommandMenu("Game") {
+            let state = model.homeState
+            Button(state.button) { model.act() }
+                .keyboardShortcut(.return)
+                .disabled(state.action == .wait || model.showsSetup)
+            Button("Close the Game") { model.runner.stop() }
+                .keyboardShortcut(".")
+                .disabled(!model.runner.isActive || model.runner.state == .stopping)
+            Divider()
+            Button("Look for Updates") { Task { await model.lookForUpdate() } }
+                .disabled(model.builds.job != nil)
+        }
+        SidebarCommands()
+        CommandGroup(after: .sidebar) {
+            ForEach(Array(Area.allCases.enumerated()), id: \.element) { index, area in
+                Button(area.title) { model.area = area }.keyboardShortcut(KeyEquivalent(Character("\(index + 1)")))
+            }
+            Divider()
+        }
+        CommandGroup(replacing: .help) {
+            Button("BareMetalVI Launcher Help") { model.area = .help }.keyboardShortcut("?")
+            Button("Controls") { model.area = .controls }
+        }
+    }
+}
+
+/// Test hooks: `--page <name>` opens a Settings page or an area of the window, `--theme <id>` and `--appearance
+/// light|dark` force the look (for screenshots), `--autoplay <seconds>` runs once.
 enum LaunchOptions {
     static func value(_ flag: String) -> String? {
         let arguments = CommandLine.arguments
@@ -343,18 +499,40 @@ enum LaunchOptions {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // A bare SwiftPM executable starts as a background process: make it a regular app.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Closing the window never stops work: the app stays in the Dock until it is done.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { model?.isBusy != true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, model.isBusy else { return .terminateNow }
+        let playing = model.homeState == .inGame
+        let alert = NSAlert()
+        alert.messageText = playing ? "The game is still running." : "The game is not ready yet."
+        alert.informativeText = playing ? "Save in the game first. Quitting closes the game too." : "If you quit now, it goes on where it stopped the next time."
+        alert.addButton(withTitle: playing ? "Keep Playing" : "Keep Going")
+        alert.addButton(withTitle: playing ? "Close the Game and Quit" : "Quit")
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        model.stopWork()
+        Task {
+            while model.isBusy { try? await Task.sleep(for: .milliseconds(200)) }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 }
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
 
     private struct ArtKey: Equatable {
         var gameFolder: String?
@@ -364,176 +542,70 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var model = model
-        HomeView()
-            .environment(\.theme, model.theme)
-            .tint(model.theme.accent)
-            .sheet(item: $model.settingsPage) { _ in
-                SettingsSheet().environment(model)
-                    .environment(\.theme, model.theme)
-                    .tint(model.theme.accent)
-                    .accentColor(model.theme.accent)
+        Group {
+            if model.showsSetup { SetupView() } else { MainView() }
+        }
+        .environment(\.theme, model.theme)
+        .sheet(isPresented: $model.showingSaves) { SavesView().environment(model) }
+        .sheet(isPresented: $model.showingLongStart) {
+            if let start = model.longStart {
+                LongStartView(start: start, title: model.title) { model.showingLongStart = false; model.launch() } cancel: { model.showingLongStart = false }
             }
-            .sheet(isPresented: $model.showingSaves) {
-                SavesView()
-                    .environment(model)
-                    .tint(model.theme.accent)
-            }
-            .alert("Setup complete", isPresented: $model.demoSetupComplete) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("The folder is selected and Play is ready. This demo leaves the game closed.")
-            }
-            .task(id: model.settings.data.gameFolder) {
-                await model.checkGameFolder()
-            }
-            .task(id: ArtKey(
-                gameFolder: model.settings.data.gameFolder,
-                backgroundStyle: model.settings.data.backgroundStyle,
-                backgroundImage: model.settings.data.backgroundImage
-            )) {
-                await model.loadArt()
-            }
-            .onChange(of: model.settings.data.appearance) { model.applyAppearance() }
-            .onChange(of: model.settings.data.selectedBuild) { model.loadSwitches() }
+        }
+        .sheet(isPresented: $model.showingFailure) {
+            if let failure = model.startFailure { StartFailureSheet(failure: failure) { model.showingFailure = false }.environment(model) }
+        }
+        .alert("Prepare now?", isPresented: Binding(get: { !model.warnings.isEmpty }, set: { if !$0 { model.warnings = [] } })) {
+            Button("Not Now", role: .cancel) {}
+            Button("Prepare Anyway") { Task { await model.prepare() } }
+        } message: {
+            Text(model.warnings.joined(separator: " "))
+        }
+        .alert("Setup complete", isPresented: $model.demoSetupComplete) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The folder is selected and Play is ready. This demo leaves the game closed.")
+        }
+        .task(id: model.settings.data.gameFolder) { await model.checkGameFolder() }
+        .task(id: ArtKey(
+            gameFolder: model.settings.data.gameFolder,
+            backgroundStyle: model.settings.data.backgroundStyle,
+            backgroundImage: model.settings.data.backgroundImage
+        )) { await model.loadArt() }
+        .onChange(of: model.settings.data.selectedBuild) { model.loadSwitches() }
+        .onChange(of: model.opensSettings, initial: true) {
+            if model.opensSettings { openSettings(); model.opensSettings = false }
+        }
     }
 }
 
-/// Settings: every tester and developer control, one page at a time.
-struct SettingsSheet: View {
+/// More options: every choice and every tester and developer control, one pane at a time.
+struct SettingsWindow: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.theme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let page = model.settingsPage ?? .general
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Settings")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 18)
-                    .padding(.bottom, 12)
-
-                ForEach(SettingsPage.allCases) { item in
-                    let selected = item == page
-                    Button {
-                        model.settingsPage = item
-                    } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: item.symbol)
-                                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? (colorScheme == .dark ? theme.accentSoft : theme.accent) : .secondary)
-                                .frame(width: 18)
-                            Text(item.title)
-                                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.84))
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            selected ? theme.accent.opacity(colorScheme == .dark ? 0.18 : 0.12) : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-                RunBadge().padding(.bottom, 12)
-            }
-            .padding(.horizontal, 10)
-            .frame(width: 214)
-            .background(sidebarBackground)
-
-            Rectangle()
-                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.09))
-                .frame(width: 1)
-
-            VStack(spacing: 0) {
-                HStack(alignment: .center) {
-                    Text(page.title)
-                        .font(.system(size: 17, weight: .semibold))
-                    Spacer()
-                    Button("Done") { model.settingsPage = nil }
-                        .keyboardShortcut(.cancelAction)
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(.horizontal, 22)
-                .frame(height: 54)
-
-                Hairline()
-
-                Group {
-                    switch page {
-                    case .general: GeneralView()
-                    case .builds: BuildsView()
-                    case .switches: SwitchesView()
-                    case .storage: StorageView()
-                    case .runs: RunsView()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        @Bindable var model = model
+        TabView(selection: $model.settingsPage) {
+            ForEach(SettingsPage.allCases) { page in
+                SettingsPane(page: page).tabItem { Label(page.title, systemImage: page.symbol) }.tag(page)
             }
         }
-        .frame(minWidth: 960, idealWidth: 1040, minHeight: 620, idealHeight: 700)
-        .background(sheetBackground)
-    }
-
-    private var sheetBackground: Color {
-        colorScheme == .dark ? theme.sheetDark : Color(nsColor: .windowBackgroundColor)
-    }
-
-    private var sidebarBackground: Color {
-        colorScheme == .dark ? theme.sidebarDark : Color(nsColor: .underPageBackgroundColor)
+        .frame(width: 960, height: 640)
     }
 }
 
-/// The Settings sidebar's footer: what is running now.
-struct RunBadge: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var colorScheme
+struct SettingsPane: View {
+    var page: SettingsPage
 
     var body: some View {
-        let runner = model.runner
-        if runner.isActive {
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(runner.state == .stopping ? Color(hex: 0xE89B42) : Color(hex: 0x45C47A))
-                    .frame(width: 7, height: 7)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(runner.phase)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
-                    Text(runner.fps.map { String(format: "%.1f fps", $0) } ?? "Waiting for frames")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(10)
-            .background(badgeFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(badgeBorder, lineWidth: 1))
-        } else if let job = model.builds.job {
-            HStack(spacing: 9) {
-                ProgressView().controlSize(.small)
-                Text(job).font(.system(size: 11.5)).lineLimit(2)
-                Spacer(minLength: 0)
-            }
-            .padding(10)
-            .background(badgeFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(badgeBorder, lineWidth: 1))
+        switch page {
+        case .picture: ChoicesView()
+        case .general: GeneralView()
+        case .builds: BuildsView()
+        case .switches: SwitchesView()
+        case .storage: StorageView()
+        case .runs: RunsView()
         }
-    }
-
-    private var badgeFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
-    }
-
-    private var badgeBorder: Color {
-        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
     }
 }
 
@@ -605,6 +677,10 @@ struct LogView: View {
     @Environment(\.colorScheme) private var colorScheme
     var lines: [String]
     var minHeight: CGFloat = 160
+    /// Inside another scroll view: without it the box grows as long as its text, and its end cannot be reached.
+    var height: CGFloat?
+    var limit = 800
+    var opensAtEnd = true
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -616,7 +692,7 @@ struct LogView: View {
         ScrollViewReader { proxy in
             ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(lines.suffix(800).enumerated()), id: \.offset) { index, line in
+                    ForEach(Array(lines.suffix(limit).enumerated()), id: \.offset) { index, line in
                         Text(line.isEmpty ? " " : line)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(ink)
@@ -627,11 +703,12 @@ struct LogView: View {
                 }
                 .padding(10)
             }
-            .frame(minHeight: minHeight)
+            .defaultScrollAnchor(opensAtEnd ? .bottomLeading : .topLeading)
+            .frame(minHeight: height ?? minHeight, maxHeight: height)
             .background(fill, in: shape)
             .overlay(shape.strokeBorder(border, lineWidth: 1))
             .onChange(of: lines.count) {
-                proxy.scrollTo(min(lines.count, 800) - 1, anchor: .bottom)
+                proxy.scrollTo(min(lines.count, limit) - 1, anchor: .bottomLeading)
             }
         }
     }
@@ -641,9 +718,8 @@ extension Date {
     var shortText: String { formatted(date: .abbreviated, time: .shortened) }
 }
 
-/// A clean inset selectable list using the theme's accent rather than neon outlines.
+/// An inset selectable list in the accent colour of the Mac.
 struct ThemedList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
-    @Environment(\.theme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     var items: [Item]
     @Binding var selection: Item.ID?
@@ -660,11 +736,14 @@ struct ThemedList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
-                            selected ? theme.accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : .clear,
+                            selected ? Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.16) : .clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                         )
                         .contentShape(Rectangle())
                         .onTapGesture { selection = item.id }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                        .accessibilityAction { selection = item.id }
                 }
             }
             .padding(6)

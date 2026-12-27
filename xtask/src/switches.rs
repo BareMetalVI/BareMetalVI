@@ -74,6 +74,42 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "BAREMETAL_TEST_ENV_5E2B",
         "a variable the Win32 environment test sets and reads",
     ),
+    (
+        "BAREMETAL_TEST_LOCK",
+        "a variable the lock test sets for its own child process",
+    ),
+    (
+        "BAREMETAL_TEST_ALONE",
+        "a variable the lock test sets for its own child process",
+    ),
+    (
+        "BAREMETAL_TEST_FSR4_LOCKED",
+        "a variable the FSR 4 test sets for its own child process",
+    ),
+    (
+        "BAREMETAL_HARDWARE_RAYS_WANTED",
+        "the launcher's word to its setup program",
+    ),
+    (
+        "BAREMETAL_PROTECT_GAME_DIR_WANTED",
+        "the launcher's word to its setup program",
+    ),
+    (
+        "BAREMETAL_BUTTON_HINTS",
+        "a switch of later versions: the launcher offers it to a version that lists it",
+    ),
+    (
+        "BAREMETAL_PRESENT_INTERPOLATION_FACTOR",
+        "a switch of later versions: the launcher offers it to a version that lists it",
+    ),
+    (
+        "BAREMETAL_KEYMAP",
+        "a switch of later versions: the launcher shows the keys of a version that has it",
+    ),
+    (
+        "BAREMETAL_CONTROLS_FILE",
+        "a switch of later versions: the launcher shows the keys of a version that has it",
+    ),
 ];
 
 /// `cargo xtask switches`: writes `docs/switches.md`.

@@ -31,8 +31,9 @@ FIXTURE
 cat > "$tmp/target/release/baremetal-recomp" <<'FIXTURE'
 #!/bin/bash
 set -eu
+if [[ -e "$fixture/refuse" ]]; then echo 'warning: noise'; echo 'Error: 3 stubbed functions not in the known list' >&2; exit 1; fi
 header="$3/rt.h"
-cmp -s "$fixture/header" "$header" || cp "$fixture/header" "$header"
+cmp -s "$fixture/header" "$header" || { cp "$fixture/header" "$header"; sleep 1; } # macOS's bash compares whole seconds
 for file in tu_00000.c table.c rt_unit.c; do
   [[ -f "$3/$file" ]] || touch "$3/$file"
 done
@@ -43,6 +44,7 @@ cat > "$tmp/bin/clang" <<'FIXTURE'
 set -eu
 if [[ $1 == --version ]]; then echo "fixture clang"; exit; fi
 printf '%s\n' "$*" >> "$fixture/clang.log"
+if [[ -e "$fixture/fail" && "$*" == *" -c "*/rt_unit.c* ]]; then exit 1; fi
 for arg in "$@"; do
   [[ "$arg" != */obsolete.o ]] || exit 9
   if [[ ${output:-} == next ]]; then printf 'dylib or object\n' > "$arg"; exit; fi
@@ -88,4 +90,42 @@ grep -F -- "-c $lift/sample/tu_00000.c" "$tmp/clang.log" >/dev/null
 rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
+
+# Another size in a finished lift compiles only the units it changes, and links with no abandoned part.
+rm "$tmp/clang.log"
+sleep 1
+printf 'other size\n' > "$lift/sample/tu_00000.c"
+sleep 1
+rm "$lift/.inputs"
+run_lift
+[[ $(grep -c -- ' -c ' "$tmp/clang.log") == 1 ]]
+grep -qF -- "-c $lift/sample/tu_00000.c" "$tmp/clang.log"
+grep -qF 'compile 1 of 6 units' "$tmp/output"
+[[ -z $(find "$lift" -name '*.part') ]]
+
+# A lift that was cut off leaves an empty object, newer than its source: never reused.
+rm "$tmp/clang.log" "$lift/.inputs"
+: > "$lift/helper/table.o"
+run_lift
+[[ $(grep -c -- ' -c ' "$tmp/clang.log") == 1 && -s "$lift/helper/table.o" ]]
+grep -qF -- "-c $lift/helper/table.c" "$tmp/clang.log"
+
+# Another compiler reuses nothing, and a lift stopped halfway goes on where it was.
+rm "$lift/.inputs"
+sed -i '' 's/fixture clang/newer clang/' "$tmp/bin/clang"
+touch "$tmp/fail"
+if run_lift 2>/dev/null; then echo 'a failed compile was accepted' >&2; exit 1; fi
+grep -qF 'compile 6 of 6 units' "$tmp/output"
+[[ ! -e "$lift/.inputs" ]]
+rm "$tmp/fail"
+run_lift
+grep -qF 'compile 4 of 6 units' "$tmp/output"
+
+# A translator that stops says why in its own file: the output shows the end of it.
+rm "$lift/.inputs"
+touch "$tmp/refuse"
+if run_lift 2>/dev/null; then echo 'a failed lift was accepted' >&2; exit 1; fi
+grep -qF 'lift FAILED ' "$tmp/output"
+[[ $(tail -1 "$tmp/output") == 'Error: 3 stubbed functions not in the known list' ]] || exit 1
+! grep -qF noise "$tmp/output" || exit 1
 echo 'lift-all fixture passed'

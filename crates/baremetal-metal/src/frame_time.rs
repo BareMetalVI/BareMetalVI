@@ -1002,6 +1002,16 @@ metrics! {
     CheckEarlyDiffers => ("check_early_differs", Count),
     Commit => ("commit", Ms),
     EncodeReplay => ("encode_replay", Ms),
+    // `BAREMETAL_FSR4`: pictures it made in place of the title's own upscaler, those it was to make and
+    // the title's made, those whose jitter the GPU read otherwise than the processor did, and its time
+    // on the processor and (some frames late) on the GPU.
+    Fsr4 => ("fsr4", Count),
+    Fsr4Fallback => ("fsr4_fallback", Count),
+    Fsr4Late => ("fsr4_late", Count),
+    Fsr4CpuUs => ("fsr4_cpu_us", Count),
+    Fsr4GpuUs => ("fsr4_gpu_us", Count),
+    // Of it, our own passes before and behind the model.
+    Fsr4OwnUs => ("fsr4_own_us", Count),
     EncodeReplays => ("encode_replays", Count),
     // Freeing what finished command buffers held: this thread's time, and the encode thread's
     // (`BAREMETAL_ENCODE_LET_GO`) with the objects it was given.
@@ -1380,7 +1390,7 @@ impl Metric {
                     | Self::TypedViewKept | Self::TypedViewLost | Self::TypedViewPast | Self::TypedPlain | Self::TypedBeyond
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
-                    | Self::EveryWayDispatches
+                    | Self::EveryWayDispatches | Self::Fsr4 | Self::Fsr4Fallback | Self::Fsr4Late | Self::Fsr4CpuUs | Self::Fsr4GpuUs | Self::Fsr4OwnUs
                     | Self::CornerDraws | Self::CornerOpen | Self::StridesDiffer | Self::StridesRepaired
                     | Self::DrawTablesSeen | Self::DrawTablesDiffer | Self::DrawTablesChanged
                     | Self::MissDeadView | Self::MissUnregistered | Self::MissUnregisteredAgain

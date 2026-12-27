@@ -103,7 +103,12 @@ for i in "${!inputs[@]}"; do
   fi
   if [[ $pe == "$LIFT/input/"* ]]; then args+=(--known "$pe.known"); fi
   log "lift $stem"
-  "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
+  "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || {
+      log "lift FAILED $stem (see $dir/lift.log)"
+      echo "The end of $dir/lift.log:"
+      grep -v '^warning' "$dir/lift.log" | tail -n 20
+      exit 1
+    }
   # Only the shared runtime defines rt_host.c.
   rm -f "$dir/rt_host.c"
 done
@@ -113,25 +118,28 @@ cp "$runtime/rt_host.c" "$LIFT/rt/rt_host.c"
 cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
 clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
-log "compile with $JOBS jobs"
 export CF_BASE="${CFLAGS_BASE[*]}"
 export MISCHED_MAX_BYTES
-# A changed compiler invalidates the objects, including after an interrupted
-# rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
-reuse=false
-if [[ -f "$LIFT/.compiler" && $(cat "$LIFT/.compiler") == "$compiler_key" ]]; then reuse=true; fi
-if ! $reuse; then rm -f "$LIFT/.compiler"; fi
-{
-  for stem in "${stems[@]}"; do
-    dir="$LIFT/$stem"
-    for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
-      o=${c%.c}.o
-      if ! $reuse || [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
-        printf '%s\0' "$c"
-      fi
-    done
+# A changed compiler invalidates the objects. Earlier lifts without a compiler stamp also need this
+# one-time rebuild. The stamp is written once they are gone, so a lift that is stopped goes on where it was.
+if [[ ! -f "$LIFT/.compiler" || $(cat "$LIFT/.compiler") != "$compiler_key" ]]; then
+  for stem in "${stems[@]}"; do rm -f "$LIFT/$stem"/*.o; done
+  printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
+fi
+units=0
+todo=()
+for stem in "${stems[@]}"; do
+  dir="$LIFT/$stem"
+  for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
+    o=${c%.c}.o
+    units=$((units + 1))
+    # -s: a lift that was cut off can leave an empty object, newer than its source.
+    if [[ ! -s "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then todo+=("$c"); fi
   done
-} | xargs -0 -P "$JOBS" -n 1 sh -c '
+done
+# The launcher reads this line for its progress.
+log "compile ${#todo[@]} of $units units with $JOBS jobs"
+(( ${#todo[@]} == 0 )) || printf '%s\0' "${todo[@]}" | xargs -0 -P "$JOBS" -n 1 sh -c '
   [ "$#" -gt 0 ] || exit 0
   sz=$(wc -c < "$1")
   if [ "$sz" -gt "$MISCHED_MAX_BYTES" ]; then
@@ -139,8 +147,9 @@ if ! $reuse; then rm -f "$LIFT/.compiler"; fi
   else
     ms="-mllvm -enable-misched=true"
   fi
-  clang $CF_BASE $ms -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
-    { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
+  # Renamed only when whole, so a compiler that is stopped halfway leaves no object to reuse.
+  clang $CF_BASE $ms -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o.part" && mv -f "${1%.c}.o.part" "${1%.c}.o" ||
+    { rm -f "${1%.c}.o" "${1%.c}.o.part"; echo "COMPILE FAILED $1" >&2; exit 255; }
 ' sh
 
 for stem in "${stems[@]}"; do
@@ -150,7 +159,6 @@ for stem in "${stems[@]}"; do
   log "link $stem"
   clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
-printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 lift_settings > "$LIFT/.settings"
 mv -f "$stamp" "$LIFT/.inputs"
 log "done: tools/macos/run-native.sh --lifted $LIFT $GAME"

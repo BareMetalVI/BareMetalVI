@@ -149,7 +149,10 @@ extern "C" fn on_malloc(
         LOST.fetch_add(bytes as u64 * blocks, Relaxed);
         return;
     };
-    place.bytes.store(bytes as u64 * blocks | if bytes > 2 << 20 { HUGE } else { 0 }, Relaxed);
+    place.bytes.store(
+        bytes as u64 * blocks | if bytes > 2 << 20 { HUGE } else { 0 },
+        Relaxed,
+    );
     for (to, from) in place.frames.iter().zip(own_frames()) {
         to.store(from, Relaxed);
     }
@@ -378,7 +381,10 @@ pub(crate) fn of_malloc() -> (Owners, u64, [u64; 2]) {
     let mut huge = [0; 2];
     let held = BLOCKS.iter().filter_map(|b| {
         let at = b.address.load(Relaxed);
-        let (frames, bytes) = (b.frames.each_ref().map(|f| f.load(Relaxed)), b.bytes.load(Relaxed));
+        let (frames, bytes) = (
+            b.frames.each_ref().map(|f| f.load(Relaxed)),
+            b.bytes.load(Relaxed),
+        );
         if at <= 1 || b.address.load(Relaxed) != at {
             return None;
         }

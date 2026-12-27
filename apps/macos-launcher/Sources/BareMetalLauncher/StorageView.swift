@@ -56,7 +56,7 @@ struct StorageView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     if !storage.warmLog.isEmpty {
-                        LogView(lines: storage.warmLog, minHeight: 140)
+                        LogView(lines: storage.warmLog, height: 140)
                     }
                 }
 

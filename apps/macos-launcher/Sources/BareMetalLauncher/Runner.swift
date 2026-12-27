@@ -16,16 +16,19 @@ final class GameRunner {
     var state: State = .idle
     var logTail: [String] = []
     var output: [String] = []
-    var fps: Double?
-    var fpsSamples: [FPSSample] = []
-    var frame = 0
-    var phase = ""
+    var progress = RunProgress()
+    /// When the last 64 real pictures were done.
+    var lastPictures: Date?
     var started: Date?
     var logURL: URL?
     var summary = ""
     var screenshots: [URL] = []
     var record: RunRecord?
     var reportMessage: String?
+    /// Set when a run ended by itself before the title started.
+    var failure: StartFailure?
+    /// Everything the script of the last run said; `output` holds only the end of a very long one.
+    nonisolated static var outputFile: URL { StartFailure.logs.appendingPathComponent("start.log") }
 
     var isActive: Bool { state == .starting || state == .running || state == .stopping }
     /// Stop was pressed: run-native.sh then exits 130 after the game's clean stop, which is no failure.
@@ -34,13 +37,20 @@ final class GameRunner {
     /// Whether a finished run ended as intended: on its own with 0, or by Stop with 130.
     func endedWell(_ code: Int32) -> Bool { code == 0 || (stoppedByLauncher && code == 130) }
 
+    /// How the last game went, in words for a player; nil before one has ended.
+    var story: String? {
+        guard case .finished(let code) = state else { return nil }
+        return RunProgress.story(RunProgress.inShort(summary), started: logURL != nil, well: endedWell(code) || stoppedByLauncher)
+    }
+
     private var process: StreamingProcess?
     private var tailTimer: Timer?
     private var captureTimer: Timer?
     private var logHandle: FileHandle?
+    private var outputHandle: FileHandle?
+    private var game: String?
     private var partial = Data()
-    private var lastFrame: (time: Double, frame: Int)?
-    private var firstTime: Double?
+    private var ticks = 0
     private var environment: [String: String] = [:]
     private var checkout: URL?
     private var runSaveDirectory: URL?
@@ -48,7 +58,7 @@ final class GameRunner {
     struct Launch {
         var build: BuildInfo
         var gameFolder: URL
-        var console: String?
+        var arguments: [String]
         var switches: [String: String]
         var presetName: String
         var protectGameFolder: Bool
@@ -79,47 +89,36 @@ final class GameRunner {
             } catch {
                 reset()
                 output.append("Could not prepare \(profile.name): \(error.localizedDescription)")
-                phase = "Not started"
                 state = .finished(-1)
                 return
             }
         }
+        let (executable, arguments) = Self.command(launch, environment: &env)
         environment = env
         checkout = launch.build.path
 
-        var arguments = ["tools/macos/run-native.sh"]
-        if let console = launch.console { arguments += ["--console", console] }
-        arguments += ["--lifted", launch.build.liftDirectory.path]
-        arguments.append(launch.gameFolder.path)
-        var executable = "/bin/bash"
-        if launch.protectGameFolder {
-            // The same guard as a plain `sandbox-exec` launch: no process of the run may write into
-            // the game folder. exec keeps one process, so the stop signal still reaches run-native.sh.
-            let quoted = launch.gameFolder.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            arguments = ["-p", "(version 1) (allow default) (deny file-write* (subpath \"\(quoted)\"))", "/bin/bash"] + arguments
-            executable = "/usr/bin/sandbox-exec"
-        }
-
         reset()
+        openOutput(game: launch.gameFolder)
         state = .starting
         started = Date()
         record = RunRecord(buildName: launch.build.label, buildPath: launch.build.path.path, commit: launch.build.commit,
                            preset: launch.presetName, started: Date(), logPath: nil,
-                           shotsPath: shots.path, switches: launch.switches)
+                           shotsPath: shots.path, switches: launch.switches, arguments: launch.arguments)
         let process = StreamingProcess(executable: executable, arguments: arguments, directory: launch.build.path, environment: env)
         self.process = process
-        output.append("$ " + ([executable] + arguments).joined(separator: " "))
+        keep("$ " + ([executable] + arguments).joined(separator: " "))
         do {
             try process.start(onLine: { [weak self] line in self?.scriptLine(line) },
                               onExit: { [weak self] status in self?.finished(status, store: store) })
         } catch {
-            output.append("Could not start: \(error.localizedDescription)")
+            keep("Could not start: \(error.localizedDescription)")
+            failure = StartFailure(lines: output, file: Self.outputFile, game: game)
             state = .finished(-1)
             clearRunSaveDirectory()
             return
         }
         tailTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.readLog() }
+            Task { @MainActor in self?.tick() }
         }
         if let every = launch.captureEvery, every > 0 {
             captureTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(every), repeats: true) { [weak self] _ in
@@ -128,32 +127,140 @@ final class GameRunner {
         }
     }
 
+    /// What starts the script. A script that knows BAREMETAL_PROTECT_GAME_DIR guards the game folder by itself, and its
+    /// program refuses to start inside another sandbox; an older one is wrapped in sandbox-exec. Never both.
+    nonisolated static func command(_ launch: Launch, environment: inout [String: String]) -> (executable: String, arguments: [String]) {
+        // No --lifted: the script finds or makes the translation for these settings itself.
+        let script = "tools/macos/run-native.sh"
+        let arguments = [script] + launch.arguments + [launch.gameFolder.path]
+        // Also when it came from the player's own switches.
+        environment.removeValue(forKey: "BAREMETAL_PROTECT_GAME_DIR")
+        guard launch.protectGameFolder else { return ("/bin/bash", arguments) }
+        let text = (try? String(contentsOf: launch.build.path.appendingPathComponent(script), encoding: .utf8)) ?? ""
+        if text.contains("BAREMETAL_PROTECT_GAME_DIR") {
+            environment["BAREMETAL_PROTECT_GAME_DIR"] = launch.gameFolder.path
+            return ("/bin/bash", arguments)
+        }
+        // No process of the run may write into the game folder. exec keeps one process, so the stop signal still
+        // reaches run-native.sh.
+        let quoted = launch.gameFolder.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return ("/usr/bin/sandbox-exec",
+                ["-p", "(version 1) (allow default) (deny file-write* (subpath \"\(quoted)\"))", "/bin/bash"] + arguments)
+    }
+
     /// The clean stop: SIGTERM to run-native.sh, whose trap passes it to the game; the game wakes
     /// and drains its GPU work (freeing the GPU memory it holds) and exits. Sent once only.
     func stop() {
         guard state == .running || state == .starting else { return }
         state = .stopping
         stoppedByLauncher = true
-        phase = "Stopping: draining the GPU's work"
+        // Before the title starts the script has no trap: its compilers would go on alone.
+        if logURL == nil, let process { Self.children(of: process.pid).forEach { kill($0, SIGTERM) } }
         process?.signal(SIGTERM)
+    }
+
+    /// Brings the game's own window to the front.
+    func showGame() {
+        guard let process else { return }
+        Self.children(of: process.pid).lazy.compactMap { NSRunningApplication(processIdentifier: $0) }
+            .first { $0.activationPolicy == .regular }?.activate()
+    }
+
+    /// The processes below one of ours, from `ps`.
+    private static func children(of root: Int32) -> [Int32] {
+        let ps = Process()
+        let pipe = Pipe()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,ppid="]
+        ps.standardOutput = pipe
+        guard (try? ps.run()) != nil else { return [] }
+        let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return descendants(of: root, in: text)
+    }
+
+    nonisolated static func descendants(of root: Int32, in ps: String) -> [Int32] {
+        let pairs = ps.split(separator: "\n").map { $0.split(separator: " ").compactMap { Int32($0) } }.filter { $0.count == 2 }
+        var found = [root], next = 0
+        while next < found.count {
+            found += pairs.filter { $0[1] == found[next] && !found.contains($0[0]) }.map { $0[0] }
+            next += 1
+        }
+        return Array(found.dropFirst())
     }
 
     private func reset() {
         stoppedByLauncher = false
-        logTail = []; output = []; fps = nil; fpsSamples = []; frame = 0; phase = "Starting"
+        logTail = []; output = []; progress = RunProgress(); lastPictures = nil; ticks = 0
         summary = ""; screenshots = []; logURL = nil; logHandle = nil; partial = Data()
-        lastFrame = nil; firstTime = nil; reportMessage = nil
+        reportMessage = nil; failure = nil; outputHandle = nil
+    }
+
+    /// The game cannot be read: said in place of a start that would only fail later.
+    func refuse(_ problem: String, game: URL) {
+        guard !isActive else { return }
+        reset()
+        openOutput(game: game)
+        keep(problem)
+        failure = StartFailure(lines: output, file: Self.outputFile, game: self.game)
+        outputHandle = nil
+        state = .finished(-1)
+    }
+
+    private func openOutput(game: URL) {
+        self.game = game.path
+        try? FileManager.default.createDirectory(at: StartFailure.logs, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: Self.outputFile.path, contents: nil)
+        outputHandle = try? FileHandle(forWritingTo: Self.outputFile)
+    }
+
+    private func keep(_ line: String) {
+        output.append(line)
+        if output.count > 20_000 { output.removeFirst(5_000) }
+        try? outputHandle?.write(contentsOf: Data((line + "\n").utf8))
     }
 
     private func scriptLine(_ line: String) {
-        output.append(line)
-        if output.count > 400 { output.removeFirst(100) }
+        keep(line)
         if line.hasPrefix("Log: "), let checkout {
             let path = String(line.dropFirst(5))
             logURL = path.hasPrefix("/") ? URL(fileURLWithPath: path) : checkout.appendingPathComponent(path)
             record?.logPath = logURL?.path
             if state == .starting { state = .running }
-            phase = "Loading"
+            if progress.fraction != nil { Notifier.tell("The game is prepared", "It starts now. The window stays dark for a while the first time.") }
+        }
+        progress.scriptLine(line)
+    }
+
+    /// What the run does now, or how it ended.
+    var stageTitle: String {
+        switch state {
+        case .idle: ""
+        case .starting, .running: progress.stage.title
+        case .stopping: "The game is closing"
+        case .finished(let code): endedWell(code) ? (stoppedByLauncher ? "Stopped" : "Ended") : "Ended with a fault (code \(code))"
+        }
+    }
+
+    /// Real and shown pictures a second, always as two numbers.
+    var fpsText: String? {
+        guard let real = progress.realFPS, let shown = progress.shownFPS else { return nil }
+        return String(format: "%.1f real fps, %.1f shown", real, shown)
+    }
+
+    private func tick() {
+        readLog()
+        ticks += 1
+        // Every 10 s: the parts of the translation that are done. A build whose script does not say how many it
+        // compiles tells it only for a first one.
+        if ticks % 20 == 0, progress.stage == .translate, let folder = progress.translation, !progress.translationLength.isEmpty {
+            let compiling = progress.compiling
+            Task {
+                let parts = await Task.detached { RunProgress.translated(in: folder, since: compiling?.since) }.value
+                let all = compiling?.parts ?? parts.all
+                guard progress.stage == .translate, all > 0 else { return }
+                progress.fraction = Double(min(parts.done, all)) / Double(all)
+                progress.detail = "\(min(parts.done, all)) of \(all) parts done. \(progress.translationLength)"
+            }
         }
     }
 
@@ -174,31 +281,8 @@ final class GameRunner {
 
     private func logLine(_ line: String) {
         logTail.append(line.count > 400 ? String(line.prefix(400)) + "…" : line)
-        if line.contains("Preparing shaders") || line.contains("translating last runs") { phase = "Preparing shaders" }
-        if line.contains("the world's first frame") { phase = "In the world" }
-        // "native draws so far frame=N" comes every 64 presented frames: the fps run-summary.sh reads.
-        guard line.contains("native draws so far"), let range = line.range(of: "frame=[0-9]+", options: .regularExpression),
-              let value = Int(line[range].dropFirst(6)), let time = Self.seconds(line) else { return }
-        frame = value
-        if firstTime == nil { firstTime = time }
-        if let last = lastFrame, time > last.time, value > last.frame {
-            let current = Double(value - last.frame) / (time - last.time)
-            fps = current
-            fpsSamples.append(FPSSample(seconds: time - (firstTime ?? time), fps: current))
-            if fpsSamples.count > 600 { fpsSamples.removeFirst(100) }
-        }
-        lastFrame = (time, value)
-        if phase == "Loading" || phase == "Starting" { phase = "Running" }
-    }
-
-    /// Seconds of the day from the log's ISO timestamp (wraps at midnight, like run-summary.sh).
-    private static func seconds(_ line: String) -> Double? {
-        guard line.count > 26, line.dropFirst(10).first == "T" else { return nil }
-        let characters = Array(line.prefix(26))
-        let hours = Double(String(characters[11...12])) ?? 0
-        let minutes = Double(String(characters[14...15])) ?? 0
-        let seconds = Double(String(characters[17...25])) ?? 0
-        return hours * 3600 + minutes * 60 + seconds
+        progress.logLine(line)
+        if line.contains("native draws so far") { lastPictures = Date() }
     }
 
     private func finished(_ status: Int32, store: SettingsStore) {
@@ -206,11 +290,18 @@ final class GameRunner {
         clearRunSaveDirectory()
         tailTimer?.invalidate(); tailTimer = nil
         captureTimer?.invalidate(); captureTimer = nil
+        // Stopped before the script had its trap: the same as its 130 later on.
+        let status = stoppedByLauncher && logURL == nil ? 130 : status
+        if logURL == nil, !endedWell(status) {
+            StartFailure.translatorLog(output).forEach(keep)
+            failure = StartFailure(lines: output, file: Self.outputFile, game: game)
+        }
+        outputHandle = nil
         state = .finished(status)
-        phase = stoppedByLauncher && status == 130 ? "Stopped" : (status == 0 ? "Ended" : "Ended with exit code \(status)")
         record?.ended = Date()
         record?.exitCode = status
         record?.stopped = stoppedByLauncher
+        record?.reachedWorld = progress.stage == .world
         if let record { store.history.insert(record, at: 0) }
         Task {
             await loadSummary()

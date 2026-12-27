@@ -11,9 +11,13 @@ struct BuildInfo: Identifiable, Hashable {
     var commitDate: Date?
     /// Modification time of target/release/baremetal (the native arm64 host).
     var arm64Built: Date?
-    /// run-native.sh of this checkout takes --lifted and it has tools/macos/lift-all.sh.
-    /// Older checkouts ran only under Rosetta, which the launcher no longer runs.
+    /// run-native.sh of this checkout keeps and makes the translated title by itself (one folder per
+    /// game build and size). Older checkouts do not start from this launcher.
     var sourceSupportsArm64: Bool
+    /// run-native.sh of this checkout knows `--hardware-rays`.
+    var hasHardwareRays = false
+    /// run-native.sh of this checkout starts another size from the translation that is there.
+    var reusesTranslation = false
     var managed: Bool
 
     var name: String { path.lastPathComponent }
@@ -25,16 +29,6 @@ struct BuildInfo: Identifiable, Hashable {
 
     /// The checkout has the arm64 path and its host is built.
     var isRunnable: Bool { arm64Built != nil && sourceSupportsArm64 }
-
-    /// The lift folder the launcher keeps for this checkout (game-derived: outside every repository).
-    var liftDirectory: URL {
-        let key = path.path.replacingOccurrences(of: "/", with: "_")
-        return Shell.supportDirectory.appendingPathComponent("lift/\(key)", isDirectory: true)
-    }
-
-    var liftReady: Bool {
-        FileManager.default.fileExists(atPath: liftDirectory.appendingPathComponent(".inputs").path)
-    }
 }
 
 struct RemoteBranch: Identifiable, Hashable {
@@ -53,6 +47,20 @@ struct PullRequest: Identifiable, Hashable, Decodable {
     var isDraft: Bool
     var updatedAt: String
     var id: Int { number }
+}
+
+/// The two versions the main screen offers. Each is a branch of the repository.
+enum Channel: String, CaseIterable, Identifiable {
+    case main, beta
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var gives: String {
+        switch self {
+        case .main: "The calmer version. New things come here last."
+        case .beta: "The newest fixes and settings. Less tested."
+        }
+    }
+    var source: BuildSource { .branch(rawValue) }
 }
 
 enum BuildSource: Hashable {
@@ -92,6 +100,8 @@ final class BuildStore {
     var compiled = 0
     var expectedCrates = 0
     var jobFailed = false
+    /// Why the last job failed, where the player can do something about it.
+    var jobProblem: String?
     private var process: StreamingProcess?
     private var cancelled = false
 
@@ -100,6 +110,11 @@ final class BuildStore {
     func refresh(repository: URL, worktreeRoot: URL) async {
         loading = true
         defer { loading = false }
+        guard !Shell.needsDownload(repository) else {
+            builds = []
+            message = nil
+            return
+        }
         let list = await Shell.git(["worktree", "list", "--porcelain"], in: repository)
         guard list.status == 0 else {
             builds = []
@@ -139,20 +154,25 @@ final class BuildStore {
             (try? FileManager.default.attributesOfItem(atPath: url.appendingPathComponent(relative).path))?[.modificationDate] as? Date
         }
         let runNative = (try? String(contentsOf: url.appendingPathComponent("tools/macos/run-native.sh"), encoding: .utf8)) ?? ""
-        let arm64Source = runNative.contains("--lifted")
-            && FileManager.default.fileExists(atPath: url.appendingPathComponent("tools/macos/lift-all.sh").path)
         return BuildInfo(
             path: url, branch: branch,
             commit: parts.first ?? "?",
             subject: parts.count > 2 ? parts[2] : "",
             commitDate: parts.count > 1 ? ISO8601DateFormatter().date(from: parts[1]) : nil,
             arm64Built: mtime("target/release/baremetal"),
-            sourceSupportsArm64: arm64Source, managed: managed)
+            sourceSupportsArm64: runNative.contains("default_lift_dir"),
+            hasHardwareRays: runNative.contains("--hardware-rays"),
+            reusesTranslation: runNative.contains("Starting from the lift with other settings"), managed: managed)
     }
 
     func loadBranches(repository: URL) async {
         loading = true
         defer { loading = false }
+        guard !Shell.needsDownload(repository) else {
+            // Before the first download the two versions are what there is to choose.
+            branches = Channel.allCases.map { RemoteBranch(name: $0.rawValue, date: "", subject: "Downloaded when you build it") }
+            return
+        }
         let fetch = await Shell.git(Shell.fetchArguments(["--prune", "origin"]),
                                     in: repository, environment: Shell.fetchEnvironment())
         if fetch.status == 0 {
@@ -198,18 +218,21 @@ final class BuildStore {
         return slug
     }
 
-    /// Fetches the source, creates or moves its worktree, lifts the title, then builds the arm64 host.
+    /// Fetches the source, creates or moves its worktree, then builds the arm64 host. The first start translates the title.
     func build(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-               gameFolder: URL?, jobs: Int, done: @escaping @MainActor () -> Void) {
+               jobs: Int, converter: String?, done: @escaping @MainActor () -> Void) {
         guard job == nil else { return }
         job = "Building \(source.title)"
         jobLog = []
         jobFailed = false
+        jobProblem = nil
         cancelled = false
         compiled = 0
         Task {
-            let ok = await runJob(source, repository: repository, worktreeRoot: worktreeRoot,
-                                  gameFolder: gameFolder, jobs: max(1, jobs))
+            jobProblem = await Shell.missingTool(converter: converter)
+            if let jobProblem { note(jobProblem) }
+            let ok = jobProblem == nil
+                ? await runJob(source, repository: repository, worktreeRoot: worktreeRoot, jobs: max(1, jobs)) : false
             jobFailed = !ok
             jobStep = ok ? "Finished" : (cancelled ? "Cancelled" : "Failed: see the log")
             job = nil
@@ -227,12 +250,19 @@ final class BuildStore {
     private func note(_ line: String) { jobLog.append(line); if jobLog.count > 4000 { jobLog.removeFirst(500) } }
 
     private func runJob(_ source: BuildSource, repository: URL, worktreeRoot: URL,
-                        gameFolder: URL?, jobs: Int) async -> Bool {
+                        jobs: Int) async -> Bool {
         var worktree: URL
         switch source {
         case .worktree(let url):
             worktree = url
         case .branch, .pullRequest:
+            if Shell.needsDownload(repository) {
+                jobStep = "Downloading the project, once"
+                guard await clone(Shell.projectAddress, into: repository) else {
+                    if !cancelled { jobProblem = "The project could not be downloaded. Check the internet connection, then try again." }
+                    return false
+                }
+            }
             jobStep = "Fetching"
             let ref: String
             if case .pullRequest(let number) = source {
@@ -261,19 +291,27 @@ final class BuildStore {
         let env = Shell.environment(extraPath: bin.map { [$0] } ?? [])
         let lock = (try? String(contentsOf: worktree.appendingPathComponent("Cargo.lock"), encoding: .utf8)) ?? ""
         expectedCrates = lock.components(separatedBy: "\nname = ").count - 1
-        guard let gameFolder else { note("A build lifts the title from your game folder: choose it on the Play page first."); return false }
-        let info = await Self.inspect(worktree, branch: nil, managed: false)
-        guard info?.sourceSupportsArm64 == true, let info else {
-            note("This checkout predates the arm64 path (tools/macos/lift-all.sh and run-native.sh --lifted) and ran only under Rosetta, which the launcher no longer runs.")
+        guard await Self.inspect(worktree, branch: nil, managed: false)?.sourceSupportsArm64 == true else {
+            note("This version is too old for this launcher: its run-native.sh does not translate the game by itself. Choose a newer one.")
             return false
         }
-        jobStep = "Lifting the title (the first lift takes about 40 minutes)"
-        try? FileManager.default.createDirectory(at: info.liftDirectory, withIntermediateDirectories: true)
-        guard await step(["/usr/bin/nice", "-n", "15", "/bin/bash", "tools/macos/lift-all.sh", gameFolder.path, info.liftDirectory.path, "3"],
-                         in: worktree, env: env) else { return false }
         jobStep = "Compiling (arm64)"
         return await step(["/usr/bin/nice", "-n", "15", "cargo", "build", "--release", "--locked", "-j", "\(jobs)", "-p", "baremetal"],
                           in: worktree, env: env, counting: true)
+    }
+
+    /// Clones beside the target and moves it there when complete: a stopped download is never taken for a clone.
+    func clone(_ address: String, into repository: URL) async -> Bool {
+        let part = repository.deletingLastPathComponent().appendingPathComponent(repository.lastPathComponent + ".part")
+        try? FileManager.default.removeItem(at: part)
+        guard await step(["/usr/bin/git", "clone", "--no-checkout", address, part.path], env: Shell.fetchEnvironment()) else { return false }
+        do {
+            try FileManager.default.moveItem(at: part, to: repository)
+            return true
+        } catch {
+            note(error.localizedDescription)
+            return false
+        }
     }
 
     private func fetch(_ arguments: [String], in repository: URL) async -> Bool {

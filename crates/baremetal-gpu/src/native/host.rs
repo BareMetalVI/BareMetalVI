@@ -320,6 +320,9 @@ mod arena;
 mod held;
 #[path = "frozen.rs"]
 mod frozen;
+#[cfg(target_os = "macos")]
+#[path = "title_upscale.rs"]
+pub(super) mod title_upscale;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
 #[path = "exact_fences.rs"]
@@ -951,6 +954,9 @@ enum Group {
     Upscale(usize),
     #[cfg(target_os = "macos")]
     Structures(usize),
+    /// The dispatch of the title's own upscaler, with `BAREMETAL_FSR4`.
+    #[cfg(target_os = "macos")]
+    TitleUpscale(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -962,7 +968,7 @@ impl Group {
     fn span(&self) -> (usize, usize) {
         match *self {
             #[cfg(target_os = "macos")]
-            Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) => (a, a + 1),
+            Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) | Group::TitleUpscale(a) => (a, a + 1),
             Group::Clear(a) => (a, a + 1),
             Group::Compute(a, b) | Group::Blit(a, b) | Group::Render(a, b) => (a, b),
         }
@@ -8225,12 +8231,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let build = Timer::new(Metric::Build);
         {
             let mut i = 0;
+            #[cfg(target_os = "macos")]
+            for k in if title_upscale::on() { 0..cmds.len() } else { 0..0 } {
+                if title_upscale::is(cmds[k]) {
+                    arena.prep.cut[k] = true;
+                    if let Some(next) = arena.prep.cut.get_mut(k + 1) {
+                        *next = true;
+                    }
+                }
+            }
             while i < cmds.len() {
                 let mut j = i + 1;
                 while j < cmds.len() && !arena.prep.cut[j] && same(cmds[i], cmds[j]) {
                     j += 1;
                 }
                 arena.prep.groups.push(match cmds[i] {
+                    #[cfg(target_os = "macos")]
+                    cmd if title_upscale::is(cmd) => Group::TitleUpscale(i),
                     Cmd::Dispatch { .. } => Group::Compute(i, j),
                     Cmd::Copy { .. }
                     | Cmd::Fill { .. }

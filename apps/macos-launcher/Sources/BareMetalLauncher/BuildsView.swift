@@ -17,6 +17,7 @@ struct BuildsView: View {
         let store = model.builds
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                SettingsSection("Main or Beta") { VersionPicker() }
                 SettingsSection("Source") {
                     PathRow(
                         title: "Repository",
@@ -83,7 +84,7 @@ struct BuildsView: View {
                             .disabled(store.job != nil || currentSource == nil)
                     }
 
-                    Text("A build first lifts the title from your game folder into the launcher's own folder (about 40 minutes the first time, then incremental), then builds the native arm64 host.")
+                    Text("This builds the program from its source, in a few minutes. The first Play after it translates the game's code from your game folder, about 40 minutes the first time.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -133,8 +134,8 @@ struct BuildsView: View {
             source,
             repository: settings.repository,
             worktreeRoot: settings.worktreeRoot,
-            gameFolder: settings.gameFolder,
-            jobs: settings.data.buildJobs
+            jobs: settings.data.buildJobs,
+            converter: settings.data.switchValues["BAREMETAL_MSC_DYLIB"]
         ) {
             model.loadSwitches()
         }
@@ -234,7 +235,6 @@ struct BuildsView: View {
                 HStack(spacing: 6) {
                     Button("Use", systemImage: "checkmark.circle") {
                         model.settings.data.selectedBuild = build.id
-                        model.settingsPage = nil
                     }
                     .labelStyle(.iconOnly)
                     .help("Use this build")

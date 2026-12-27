@@ -41,7 +41,9 @@ FIXTURE
   printf 'not a game\n' > "$input"
   printf '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n' > "$repo/Cargo.toml"
   printf 'fn main() {}\n' > "$repo/src/main.rs"
-  lift=$(finished_lift "$input")
+  # For Series S, and for a plain start with 32 GB (Series X or automatic: with the interface's plane).
+  finished_lift "$input" > /dev/null
+  lift=$(BAREMETAL_INTERFACE_PLANE=1 finished_lift "$input")
   cd "$root"
 }
 
@@ -470,6 +472,7 @@ test_launch_preferences() {
   fixture "$default"
   printf 'fixture\n' > "$game/game_TESTmaster.exe"
   finished_lift "$game/game_TESTmaster.exe" >/dev/null
+  BAREMETAL_INTERFACE_PLANE=1 finished_lift "$game/game_TESTmaster.exe" >/dev/null
 
   run_script run-native.sh
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
@@ -639,6 +642,22 @@ test_lift_when_missing() {
   run_script run-native.sh --relift "$input"
   [[ "$rc" == 0 && -e "$RECORD.lift" ]] || fail "--relift did not run lift-all.sh"
 }
+# The launcher asks for the lift alone: nothing starts, and no game path is remembered.
+test_lift_only() {
+  lift_stub
+  lift_env_fixture
+  run_script run-native.sh --lift-state "$input"
+  contains ready
+  rm "${lift%-*}"-*/.inputs
+  run_script run-native.sh --lift-state "$input"
+  [[ "$rc" == 0 && ! -e "$RECORD.lift" ]] || fail "--lift-state changed something"
+  contains whole
+  run_script run-native.sh --lift-only "$input"
+  [[ "$rc" == 0 && -e "$RECORD.lift" && -f "$lift/.inputs" && ! -e "$RECORD" ]] || fail "--lift-only did not only lift"
+  [[ ! -e "$HOME/Library/Application Support/BareMetalVI/GamePath" ]] || fail "--lift-only remembered the game path"
+  BAREMETAL_OUTPUT=3840x2160 run_script run-native.sh --lift-state "$input"
+  contains size
+}
 test_lift_failure() {
   lift_stub
   lift_env_fixture
@@ -725,6 +744,25 @@ test_lift_migration_interrupted() {
   rm "$RECORD.lift"
   run_script run-native.sh "$input"
   [[ "$rc" == 0 && -e "$RECORD.lift" && $(cat "$RECORD") == "$lift" ]] || fail "the next run did not lift again"
+}
+# Another size starts from the finished lift of the same game build, never from an unfinished one or
+# from another build's; the one it starts from stays as it is.
+test_lift_other_size() {
+  lift_stub
+  lift_env_fixture
+  printf 'forty minutes\n' > "$lift/part"
+  local before other_build="${lift%/*}/000000000000-${lift##*-}" unfinished="${lift%-*}-ffffffff"
+  mkdir -p "$other_build" "$unfinished"
+  sleep 1
+  : > "$other_build/.inputs"
+  : > "$lift/.inputs"
+  before=$(cat "$lift/.settings")
+  BAREMETAL_OUTPUT=3840x2160 BAREMETAL_RENDER_SCALE=0.5 run_script run-native.sh "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") != "$lift" && -e "$RECORD.lift" ]] || fail "another size did not get its own lift"
+  contains "lift with other settings in $lift"
+  [[ $(cat "$(cat "$RECORD")/part") == 'forty minutes' ]] || fail "the finished lift was not reused"
+  grep -qx 'BAREMETAL_OUTPUT=3840x2160' "$(cat "$RECORD")/.settings" || fail "the clone was not relifted"
+  [[ -f "$lift/.inputs" && $(cat "$lift/.settings") == "$before" ]] || fail "the finished lift was changed"
 }
 # Values that patch the same bytes share a lift (resolution.rs): 1 and 1.0, upscaler 9 and 7.
 test_lift_settings_key() {
@@ -833,6 +871,42 @@ test_hardware_rays() {
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started with 8 GB"
 }
 
+# Series X below 3840x2160 gets the interface's plane, in the title and in the lift. An old lift is updated, not used as it is.
+test_series_x_interface_plane() {
+  local size line='BAREMETAL_INTERFACE_PLANE=1'
+  lift_stub
+  fixture "$default"
+  printf '#!/bin/bash\nenv > "$RECORD"\n' > "$default/release/baremetal"
+  settings_of_run() { cat "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings"; }
+
+  # The lift of a version before this one, for the same size.
+  BAREMETAL_INTERFACE_PLANE=0 BAREMETAL_OUTPUT=1920x1080 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch with the plane off failed"
+  ! settings_of_run | grep -q "$line" || fail "a plane turned off by hand was made"
+  grep -Fxq BAREMETAL_INTERFACE_PLANE=0 "$RECORD" || fail "a value set by hand was lost"
+  lift=$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")
+  BAREMETAL_OUTPUT=1920x1080 run_script run-native.sh --console series-x "$input"
+  settings_of_run | grep -Fxq "$line" || fail "the lift was not made for the plane"
+  contains "Starting from the lift with other settings in"
+  ! grep -q Warning "$root/output" || fail "the lift does not fit the run"
+  grep -Fxq "$line" "$RECORD" || fail "the title was not told of the plane"
+
+  # Automatic from 32 GB on may be Series X. No size given: the lift is made for 1280x720.
+  run_script run-native.sh --console automatic "$input"
+  settings_of_run | grep -Fxq "$line" || fail "automatic with 32 GB has no plane"
+
+  # 4K, and a size that is no size of the title's (it stays at 4K): as before.
+  for size in 3840x2160 1000x1000; do
+    BAREMETAL_OUTPUT=$size run_script run-native.sh --console series-x "$input"
+    ! settings_of_run | grep -q "$line" || fail "$size asked for another lift"
+    ! grep -q '^BAREMETAL_INTERFACE_PLANE=' "$RECORD" || fail "$size got the plane"
+  done
+  # Series S: only the program is told.
+  BAREMETAL_OUTPUT=1920x1080 run_script run-native.sh --console series-s "$input"
+  ! settings_of_run | grep -q "$line" || fail "Series S got a lift of its own"
+  grep -Fxq "$line" "$RECORD" || fail "Series S lost its plane's colours"
+}
+
 # Below 24 GB every start gets the settings that save memory, and they win over the option's. From 24 GB on: none.
 test_low_memory_settings() {
   local log line setting arguments
@@ -863,7 +937,7 @@ test_low_memory_settings() {
   grep -Fxq BAREMETAL_SLOT_PIECES=0 "$RECORD" || fail "SLOT_PIECES set by hand was lost"
   LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
   [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
-  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
+  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
@@ -873,8 +947,8 @@ if [[ $# == 0 ]]; then
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
     launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
-    lift_when_missing lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
-    lift_migration_interrupted lift_settings_key hardware_rays low_memory_settings
+    lift_when_missing lift_only lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
+    lift_migration_interrupted lift_other_size lift_settings_key hardware_rays low_memory_settings series_x_interface_plane
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")
