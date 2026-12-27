@@ -280,7 +280,8 @@ final class GameRunner {
     }
 
     private func logLine(_ line: String) {
-        logTail.append(line.count > 400 ? String(line.prefix(400)) + "…" : line)
+        // The names of damaged files are for the player: all of them.
+        logTail.append(line.count > 400 && StartFailure.damagedFiles([line]) == nil ? String(line.prefix(400)) + "…" : line)
         progress.logLine(line)
         if line.contains("native draws so far") { lastPictures = Date() }
     }
@@ -295,6 +296,8 @@ final class GameRunner {
         if logURL == nil, !endedWell(status) {
             StartFailure.translatorLog(output).forEach(keep)
             failure = StartFailure(lines: output, file: Self.outputFile, game: game)
+        } else if let logURL, !endedWell(status), let line = StartFailure.damagedFiles(logTail) {
+            failure = StartFailure(cause: line.prefix(1).uppercased() + line.dropFirst(), reason: [line], file: logURL)
         }
         outputHandle = nil
         state = .finished(status)

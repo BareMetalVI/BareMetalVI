@@ -140,7 +140,8 @@ final class AppModel {
     var choiceContext: ChoiceContext {
         ChoiceContext(mac: mac, hasHardwareRays: selectedBuild?.hasHardwareRays ?? true,
                       allowsSeriesX: settings.data.switchValues[ConsoleModel.lowMemoryOverride] == "1",
-                      knownSwitches: Set(switches.map(\.name)))
+                      knownSwitches: Set(switches.map(\.name)),
+                      knowsMacBookSize: switches.contains { $0.name == "BAREMETAL_OUTPUT" && $0.purpose.contains("3456x2160") })
     }
 
     /// What a start uses now.

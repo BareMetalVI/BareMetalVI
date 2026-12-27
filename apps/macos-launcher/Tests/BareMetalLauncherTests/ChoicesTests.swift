@@ -113,6 +113,19 @@ final class ChoicesTests: XCTestCase {
         }
     }
 
+    func testTheMacBookSizeNeedsSeriesXAndAVersionThatKnowsIt() {
+        func sent(_ mac: Mac, console: String, knows: Bool) -> [String?] {
+            let context = ChoiceContext(mac: mac, knowsMacBookSize: knows)
+            let plan = Choices.launch(Choices.resolve([.rays: "on", .console: console, .sharpness: "3456x2160@0.5"], context), context)
+            return [plan.switches["BAREMETAL_OUTPUT"], plan.switches["BAREMETAL_RENDER_SCALE"]]
+        }
+        let size = ["3456x2160", "0.5"]
+        XCTAssertEqual(sent(Self.m5Pro, console: "series-x", knows: true), size)
+        XCTAssertNotEqual(sent(Self.m5Pro, console: "series-x", knows: false), size)
+        XCTAssertNotEqual(sent(Self.m5Pro, console: "series-s", knows: true), size)
+        XCTAssertNotEqual(sent(Self.m3, console: "series-x", knows: true), size)
+    }
+
     func testNoChoiceSetsAMemoryValue() {
         let allowed: Set = ["BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE", "BAREMETAL_PRESENT_INTERPOLATION", "BAREMETAL_PRESENT_INTERPOLATION_FACTOR", "BAREMETAL_DISPLAY_SYNC",
                             "BAREMETAL_MUTE", "BAREMETAL_STATS_HUD", "BAREMETAL_METAL_RT", "BAREMETAL_BVH_BUILDER", "BAREMETAL_BUTTON_HINTS", "BAREMETAL_FSR4"]

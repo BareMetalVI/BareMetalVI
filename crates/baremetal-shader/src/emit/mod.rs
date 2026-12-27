@@ -304,7 +304,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bitcode::split_taps::{HEAD as TAPS_HEAD, Part};
 pub use container::{FixedReads, Notes};
+/// The root slot of the texels' store between the two programs of [`Options::split_taps`].
+pub const TAPS_SLOT: u8 = 63;
 pub use heap_access::{StageHeapAccess, classify_heap_access};
 pub use lower::{check_same_lanes, count_outside};
 pub use sampler::StaticSampler;
@@ -747,6 +750,9 @@ pub struct Options {
     /// it stores nothing and a count of EXEC leaves it out.
     /// Guess: that is what the console's lanes past the count do (`docs/native-host.md`).
     pub thread_counts: bool,
+    /// Make one of the two programs of a filter that works on the texels round each of its pixels
+    /// (`bitcode/split_taps.rs`). [`Notes::split_taps`] is 0 where the program is no such filter.
+    pub split_taps: Option<Part>,
     /// A pixel program's colour targets of integer formats (bit n: `SV_Target` n): their outputs
     /// are declared uint and store the exported dwords' bits as they are. D3D12 wants a target's
     /// output type to match its format, and the console exports integer bits in float registers.
@@ -801,6 +807,7 @@ impl Default for Options {
             extra_params: 0,
             copy_params: [0; 32],
             thread_counts: false,
+            split_taps: None,
             integer_targets: 0,
             pixel_reads: None,
             sampler_words: true,

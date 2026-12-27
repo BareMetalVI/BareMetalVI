@@ -364,7 +364,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
             Err(ShaderError::Unsupported { what: what @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
                 if (eligible && console::retry_reason(what)
                     || (predicate::eligible(parts)
-                        || on(shader_opt::EARLY_ENDS) && predicate::eligible_kept(parts))
+                        || (on(shader_opt::ALL_EARLY_ENDS)
+                            || on(shader_opt::EARLY_ENDS) && walk::ends_early(&parts.native.code))
+                            && predicate::eligible_kept(parts))
                         && predicate::enabled(parts, options))
                     && let Some(lowered) = walked() => return Ok(lowered),
             Err(ShaderError::Unsupported { what, .. })
@@ -464,6 +466,7 @@ fn lower_program_with(
             HwStage::Ps => false,
             _ => bit(shader_opt::OWN_DRAW_CHECKS),
         };
+        lower.s.split_taps = options.split_taps;
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;

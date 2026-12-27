@@ -36,6 +36,8 @@ struct ChoiceContext {
     var allowsSeriesX = false
     /// The switches the build knows; empty when its list could not be read.
     var knownSwitches: Set<String> = []
+    /// BAREMETAL_OUTPUT of the build takes 3456x2160.
+    var knowsMacBookSize = false
     var picks: [Choice.ID: String] = [:]
 }
 
@@ -119,6 +121,15 @@ enum Choices {
                  more: "Best with 32 GB of memory or more. " + largeSize,
                  fps: "about 18 fps", measured: "M5 Pro, 48 GB, ray tracing: about 18 fps in and around a house, one short try. Expect less in the city. The graphics chip was at 100 %, and about 20 GB of memory were in use.",
                  blocked: { $0.mac.memoryGB < 24 ? "Needs at least 24 GB of memory." : nil }),
+            size("3456x2160", "0.5", title: "MacBook full screen, no black bars", gives: "Nearly as sharp as 4K, in the shape of a MacBook screen. For full screen.",
+                 more: "Best with 32 GB of memory or more. The map and the texts come out a little narrower. The game draws 1728 × 1080 and enlarges it.",
+                 fps: "not measured", measured: "Not measured.",
+                 blocked: { context in
+                     if context.mac.memoryGB < 24 { return "Needs at least 24 GB of memory." }
+                     // An older version takes the size for a mistake; Series S has no room for it.
+                     if !context.knowsMacBookSize { return "This version does not have it yet." }
+                     return context.picks[.console] == "series-x" ? nil : "Works only with the Series X profile."
+                 }),
         ]),
         Choice(id: .frames, title: "Frame generation", symbol: "square.stack.3d.forward.dottedline", options: [
             ChoiceOption(id: "off", title: "Off", gives: "Every frame you see is a real one.", fps: "23 to 26 fps"),

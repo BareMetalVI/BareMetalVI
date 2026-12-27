@@ -226,6 +226,8 @@ if [[ -n "$hardware_rays" ]]; then
     BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1
     # Whole passes on the encode thread; lists in place of walks for memory that is gone and for placed textures.
     BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1
+    # Textures that go leave the lists of probes in one walk, not one each: the lists grow for as long as one plays.
+    BAREMETAL_KEY_LISTS=1
     # A film's texture is looked at with one read of its last page, not hashed.
     BAREMETAL_FILMS_FAST_LOOK=1
     # The sound clock keeps its beat, and the title's mixer goes ahead of its other jobs: else the sound is choppy.
@@ -248,6 +250,8 @@ if [[ -n "$hardware_rays" ]]; then
     # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
     # They go there bit by bit, the least important first: else a wall in front of a player who stands still blurs again and again.
     settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64)
+    # Slots stay as a submission read them while the title maps pages: 5 pictures over 100 ms a minute of driving, not 22.
+    settings+=(BAREMETAL_COVER_HOLD=1)
     # More that goes back when nothing uses it, and guest stacks in pages of their own.
     settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
     # After a slow picture the updates in place stop for 5 s at first, not for 60.

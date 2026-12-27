@@ -383,6 +383,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
     /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
     pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
+    /// The two programs in place of one, by the address of the one (`split_taps.rs`).
+    pub(super) splits: RefCell<CacheMap<usize, super::split_taps::Split<B>>>,
     #[cfg(target_os = "macos")]
     pub(super) light_layers: RefCell<super::light_layers::Layers<B::RenderPipeline>>,
     /// What the frame under way is made from (`BAREMETAL_PRESENT_INTERPOLATION=scene`).
@@ -723,6 +725,8 @@ pub(super) struct Contract<B: GraphicsBackend> {
     null: Option<Rc<Pages<B>>>,
     /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
     locks: Option<Rc<Pages<B>>>,
+    /// The texels' store of a split program, and what its count of differences was last (`split_taps.rs`).
+    taps: Option<(Rc<Pages<B>>, u32)>,
     /// Shared zeroed 32 KiB fallback sampler-words table when a shader reads `t3, space 2`
     /// without a bound sampler heap.
     pub(super) sampler_words: Option<Rc<Pages<B>>>,
@@ -736,6 +740,7 @@ impl<B: GraphicsBackend> Default for Contract<B> {
             pairs: Pairs::default(),
             null: None,
             locks: None,
+            taps: None,
             sampler_words: None,
             heap: None,
         }
@@ -1192,6 +1197,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             backend,
             second_forms: RefCell::default(),
             own_walks: RefCell::default(),
+            splits: RefCell::default(),
             #[cfg(target_os = "macos")]
             light_layers: RefCell::default(),
             frame_inputs: RefCell::default(),
@@ -1866,6 +1872,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.clear_lost_wraps(now);
         {
             let mut retired = self.retired_spans.borrow_mut();
+            // Its later slots still showed a buffer replaced amid it.
+            #[cfg(target_os = "macos")]
+            if self.slots.held() {
+                let mark = self.backend.work_mark();
+                retired.iter_mut().rev().take_while(|r| r.0 + 1 >= now).for_each(|r| r.1 = mark);
+            }
             // Marks only grow, so the oldest goes first.
             while retired.front().is_some_and(|&(at, mark, _)| span_may_go(at, mark, now, |m| self.backend.work_done(m))) {
                 retired.pop_front();
@@ -6395,6 +6407,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(c.locks.clone().expect("made above"))
     }
 
+    /// Makes room for a split program's texels, and tells how many pixels its check has counted since last.
+    pub(super) fn taps_store(&self, bytes: usize) -> Result<u32, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.taps.as_ref().is_none_or(|(store, _)| store.byte_len() < bytes) {
+            // Running work keeps the old one through its command buffer.
+            c.taps = Some((Rc::new(Pages::new(&self.backend, bytes)?), 0));
+        }
+        let (store, last) = c.taps.as_mut().expect("made above");
+        // SAFETY: the store's first dword, aligned; the GPU adds to it whenever it likes.
+        let now = unsafe { store.ptr().cast::<u32>().read_volatile() };
+        Ok(now.wrapping_sub(std::mem::replace(last, now)))
+    }
+
+    /// What the programs of a split one are given last ([`Binding::split_taps`]): the store's address.
+    fn taps_store_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
+        let c = self.contract.borrow();
+        let (store, _) = c.taps.as_ref().ok_or("a split program without its store")?;
+        bufs.push(store.buf.clone());
+        p.untracked_resources = true;
+        p.root = std::mem::take(&mut p.root).address(self.backend.gpu_address(&store.buf, store.ptr()));
+        Ok(())
+    }
+
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
         let locks = self.lock_words()?;
@@ -7726,6 +7761,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+                    }
+                    if b.split_taps != 0 {
+                        self.taps_store_args(p, bufs)?;
                     }
                     if self.backend.reads_dispatch_ranges() {
                         let bh = p.heap.clone().or_else(|| heaps.0.clone());

@@ -59,6 +59,42 @@ final class StartFailureTests: XCTestCase {
         XCTAssertEqual(StartFailure.withoutWarnings(["warning: x", #"12 |  "Permission denied""#]), [])
     }
 
+    func testFindsTheLineAboutDamagedFiles() {
+        let line = "these game files are damaged, copy these again: a.rpf, b.rpf"
+        XCTAssertEqual(StartFailure.damagedFiles(["build          known", "Error: " + line, "", "# exit code 1"]), line)
+        XCTAssertNil(StartFailure.damagedFiles(["Error: something else", "# exit code 1"]))
+    }
+
+    /// The launcher's own start, with a script in place of the game that refuses 22 files, as run-native.sh would log it.
+    @MainActor
+    func testTheNamesOfAllDamagedFilesReachThePlayer() async throws {
+        let checkout = FileManager.default.temporaryDirectory.appendingPathComponent("damaged \(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: checkout) }
+        try FileManager.default.createDirectory(at: checkout.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        let names = (0..<22).map { "a folder/another folder/archive number \($0).rpf" }
+        let line = "these game files are damaged, copy these again: " + names.joined(separator: ", ")
+        try """
+            log="$PWD/run.log"
+            echo "Log: $log"
+            echo "Error: \(line)" >> "$log"
+            echo "# exit code 1" >> "$log"
+            exit 1
+            """.write(to: checkout.appendingPathComponent("tools/macos/run-native.sh"), atomically: true, encoding: .utf8)
+        // The launcher's own folder goes there too: a real start's output is not to be replaced.
+        let home = getenv("CFFIXED_USER_HOME").map { String(cString: $0) }
+        setenv("CFFIXED_USER_HOME", checkout.path, 1)
+        defer { if let home { setenv("CFFIXED_USER_HOME", home, 1) } else { unsetenv("CFFIXED_USER_HOME") } }
+        try XCTSkipUnless(Shell.supportDirectory.path.contains(checkout.lastPathComponent))
+        let runner = GameRunner()
+        let build = BuildInfo(path: checkout, commit: "abc", subject: "", sourceSupportsArm64: true, managed: false)
+        runner.launch(.init(build: build, gameFolder: checkout, arguments: [], switches: [:], presetName: "", protectGameFolder: false),
+                      store: SettingsStore(persisting: false))
+        for _ in 0..<100 where runner.isActive { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(runner.state, .finished(1))
+        XCTAssertEqual(runner.failure?.cause, "T" + line.dropFirst())
+        XCTAssertEqual(runner.failure?.reason, [line])
+    }
+
     func testKnownCauses() {
         let file = "/Volumes/New SSD/Game/a.dll"
         XCTAssertTrue(cause(["cat: \(file): Operation not permitted"])!.contains("Files & Folders"))

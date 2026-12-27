@@ -274,6 +274,10 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         let layer = layer.cast::<AnyObject>();
         let _: () = msg_send![layer, setFrame: rect];
         let _: () = msg_send![layer, setAutoresizingMask: 18u32]; // width and height sizable
+        // Black bars, never a stretched picture, where the window has another shape.
+        let _: () = msg_send![layer, setContentsGravity: &*NSString::from_str("resizeAspect")];
+        let black: Retained<AnyObject> = msg_send![class!(NSColor), blackColor];
+        let _: () = msg_send![&*window, setBackgroundColor: &*black];
         let _: () = msg_send![view, setLayer: layer];
         let _: () = msg_send![view, setWantsLayer: Bool::YES];
         let _: () = msg_send![&*window, center];

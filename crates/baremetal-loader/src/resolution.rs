@@ -57,13 +57,15 @@ pub enum Patched {
     Failed(&'static str),
 }
 
-/// Sizes the title has a display mode for (its own list, +0x615c0c0).
-pub const MODES: [(u32, u32); 5] = [
+/// Sizes the title has a display mode for (its own list, +0x615c0c0), and one it is given
+/// ([`MODE_4K`]): a 16:10 MacBook screen below the notch.
+pub const MODES: [(u32, u32); 6] = [
     (1280, 720),
     (1664, 936),
     (1920, 1080),
     (2560, 1440),
     (3840, 2160),
+    (3456, 2160),
 ];
 
 /// `BAREMETAL_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
@@ -73,7 +75,7 @@ pub fn asked_output() -> Option<(u32, u32)> {
     let size = parse_output(&spec);
     if size.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+            "baremetal: BAREMETAL_OUTPUT={spec}: expected 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160 or 3456x2160"
         );
     }
     size
@@ -186,6 +188,19 @@ pub const POOL_CHECK: Site = Site {
     what: "back buffer pool's left-over check",
     bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
 };
+
+/// Width and height of the list's 3840x2160 row. A size the list lacks takes this place: the title
+/// (+0x5c46eb0) would else go back to the nearest size it has, whose buffers do not fit the pool.
+pub const MODE_4K: Site = Site {
+    at: 0x615c100,
+    what: "display mode list's last row",
+    bytes: &[0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00],
+};
+
+/// What goes at [`MODE_4K`] for `width` x `height`; `None` for a size in the title's own list.
+pub fn mode_code(width: u32, height: u32) -> Option<Vec<u8>> {
+    (!MODES[..5].contains(&(width, height))).then(|| [width.to_le_bytes(), height.to_le_bytes()].concat())
+}
 
 /// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
 pub fn pool_check_code() -> Vec<u8> {
@@ -395,6 +410,9 @@ impl Requested {
             if (w, h) != (3840, 2160) {
                 group.push(((&POOL_CHECK).into(), pool_check_code()));
             }
+            if let Some(code) = mode_code(w, h) {
+                group.push(((&MODE_4K).into(), code));
+            }
             let mut value = format!("{w}x{h}");
             if self.interface_plane {
                 group[0].1 = output_and_plane_code(w, h);
@@ -485,6 +503,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_size_the_title_lacks_takes_a_row_of_its_list() {
+        assert_eq!(mode_code(3840, 2160), None);
+        assert_eq!(mode_code(1920, 1080), None);
+        let code = mode_code(3456, 2160).expect("not in the title's list");
+        assert_eq!(code, [0x80, 0x0d, 0, 0, 0x70, 0x08, 0, 0]);
+        assert_eq!(code.len(), MODE_4K.bytes.len());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_patch_groups_validate_every_site_before_writing() {
@@ -566,6 +593,7 @@ mod tests {
     fn switches_parse() {
         assert_eq!(parse_output("1920x1080"), Some((1920, 1080)));
         assert_eq!(parse_output(" 2560X1440 "), Some((2560, 1440)));
+        assert_eq!(parse_output("3456x2160"), Some((3456, 2160)));
         assert_eq!(parse_output("1600x900"), None);
         assert_eq!(parse_output("1080p"), None);
         assert_eq!(parse_render_scale("0.67"), Some(0.67));

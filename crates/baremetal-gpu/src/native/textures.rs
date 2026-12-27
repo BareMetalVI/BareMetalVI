@@ -49,6 +49,7 @@ pub(super) mod blank_share;
 pub(super) mod covered;
 pub(super) mod loaded;
 mod late_batch;
+pub(super) mod key_list;
 pub(super) mod placed_sizes;
 #[cfg(target_os = "macos")]
 mod dead_notes;
@@ -3361,8 +3362,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             self.trimmed.remove(&owner);
         }
-        self.hot_keys.retain(|&k| k != owner);
-        self.blank_keys.retain(|&k| k != owner);
+        self.hot_keys.leave(owner);
+        self.blank_keys.leave(owner);
         remove_from_round(&mut self.glyph_keys, &mut self.glyph_cursor, &[owner]);
         watch(|w| w.released(owner));
         self.unloaded.insert(owner);
@@ -3681,8 +3682,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         self.pending.remove(&key);
         self.unloaded.remove(&key);
-        self.hot_keys.retain(|&k| k != key);
-        self.blank_keys.retain(|&k| k != key);
+        self.hot_keys.leave(key);
+        self.blank_keys.leave(key);
         remove_from_round(&mut self.glyph_keys, &mut self.glyph_cursor, &[key]);
         watch(|w| w.released(key));
         if let Some(placed) = follow
@@ -4260,7 +4261,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     &mut self.textures,
                     &mut self.glyph_keys,
                     &mut self.glyph_cursor,
-                    &mut self.blank_keys,
+                    self.blank_keys.now(),
                     &mut self.blank_cursor,
                     self.sync_serial,
                     &mut self.probe_buf,
@@ -4284,16 +4285,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // shortcut: a texture write is noticed up to a frame late (the scanner may catch it first).
         let budget = budget.map(|b| self.round_probe_budget(frame, b));
         let until = budget.map(|budget| started + budget);
-        probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
+        probe_round(&pools, &mut self.textures, self.hot_keys.now(), &mut self.hot_cursor, until, Some(self.sync_serial), &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
         let hot = std::time::Instant::now();
         let until = budget.map(|budget| hot + budget);
-        probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
+        probe_round(&pools, &mut self.textures, self.blank_keys.now(), &mut self.blank_cursor, until, None, &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
         sync_phase(lock_traced(), 3, phase_started);
         let probe_spent = [(hot - started) + glyph_elapsed[0], hot.elapsed() + glyph_elapsed[1]];
         self.record_probe_time(frame, probe_spent[0] + probe_spent[1]);
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
-            SyncCost { probe: probe_spent, hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
+            SyncCost { probe: probe_spent, hot: self.hot_keys.now().len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
         let keys = self.try_gpu_detile_keys(keys_to_sync(&unloaded, &dirty));
@@ -4626,26 +4627,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
         #[cfg(target_os = "macos")]
         let _snapshot = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncSnapshot);
+        use super::command_verify::PrepMode;
         let serial = self.sync_serial;
-        self.hot_keys.retain(|key| {
+        let films_each = switch::on(switch::FILMS_EACH_SUBMISSION);
+        let lists = key_list::mode();
+        // Whether the planes are noted as the lists are walked below, or in a walk of their own before the second.
+        let on_the_way = films_each && lists != PrepMode::Off;
+        let note_plane = |planes: &mut Vec<usize>, key: usize, t: &Tracked<B>| {
+            if film_plane(t) && !planes.contains(&key) {
+                planes.push(key);
+            }
+        };
+        let before = (on_the_way && lists == PrepMode::Verify).then(|| (self.film_keys.clone(), self.blank_keys.now().clone()));
+        self.hot_keys.now().retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };
             if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
+            if on_the_way && t.hot_until != 0 { note_plane(&mut self.film_keys, *key, t); }
             t.hot_until != 0
         });
-        if switch::on(switch::FILMS_EACH_SUBMISSION) {
-            for key in self.hot_keys.iter().chain(&self.blank_keys) {
-                if self.textures.get(key).is_some_and(film_plane) && !self.film_keys.contains(key) {
-                    self.film_keys.push(*key);
-                }
+        if films_each && !on_the_way {
+            for key in self.hot_keys.now().iter().chain(self.blank_keys.now().iter()) {
+                if let Some(t) = self.textures.get(key) { note_plane(&mut self.film_keys, *key, t); }
             }
         }
         let films_first = switch::on(switch::BLANK_FILMS_FIRST);
         let mut films = Vec::new();
-        self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| {
+        self.blank_keys.now().retain(|key| self.textures.get(key).is_some_and(|t| {
+            if on_the_way { note_plane(&mut self.film_keys, *key, t); }
             let keep = t.blank && !t.kept_from_memory();
             if keep && films_first && awaits_first_write(&t.info) { films.push(*key); }
             keep
         }));
+        if let Some((mut planes, blank)) = before {
+            for key in self.hot_keys.now().iter().chain(&blank) {
+                if let Some(t) = self.textures.get(key) { note_plane(&mut planes, *key, t); }
+            }
+            if !key_list::same(&planes, &self.film_keys) {
+                self.film_keys = planes;
+            }
+        }
         // The newest: a movie's planes are made as it begins, among thousands that a world streams in.
         films.drain(..films.len().saturating_sub(FILMS_FIRST));
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::FilmsFirst, films.len() as u64);
@@ -4704,8 +4724,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let jobs = ProbeJobs {
             memory: self.host.memory(), serial, frame, budget, glyphs,
             rounds: [
-                snapshot(&[], &self.hot_keys, self.hot_cursor),
-                snapshot(&films, &self.blank_keys, self.blank_cursor),
+                snapshot(&[], self.hot_keys.now(), self.hot_cursor),
+                snapshot(&films, self.blank_keys.now(), self.blank_cursor),
             ],
         };
         (initial, jobs)
@@ -4740,7 +4760,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             {
                 self.glyph_cursor = (pos + 1) % self.glyph_keys.len();
             }
-            remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
+            remove_from_round(self.blank_keys.now(), &mut self.blank_cursor, &blank_written);
         }
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
@@ -4758,8 +4778,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     remove.insert(job.key);
                 }
             }
-            let (keys, cursor) = if round == 0 { (&mut self.hot_keys, &mut self.hot_cursor) }
-                else { (&mut self.blank_keys, &mut self.blank_cursor) };
+            let (keys, cursor) = if round == 0 { (self.hot_keys.now(), &mut self.hot_cursor) }
+                else { (self.blank_keys.now(), &mut self.blank_cursor) };
             let resume = last.and_then(|last| keys.iter().position(|k| *k == last)).map(|i| i + 1);
             if let Some(resume) = resume {
                 *cursor = keys[..resume].iter().filter(|k| !remove.contains(k)).count();
@@ -4770,7 +4790,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
         }
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
-            SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
+            SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.now().len() as u64, ..Default::default() }
                 .log(self.shared.len());
         }
         self.jobs(dirty.into_iter().collect())
@@ -5442,8 +5462,8 @@ fn apply_uploaded_metadata(
     t: &mut Tracked<baremetal_metal::metal::Metal>,
     barrier_mapped: &mut FastSet<usize>,
     sync_serial: u64,
-    hot_keys: &mut Vec<usize>,
-    blank_keys: &mut Vec<usize>,
+    hot_keys: &mut key_list::KeyList,
+    blank_keys: &mut key_list::KeyList,
     glyph_keys: &mut Vec<usize>,
     stats: &mut super::title::Stats,
     write_audit: &mut write_watch::Audit,

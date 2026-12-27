@@ -344,7 +344,7 @@ impl Audit {
         mut writes: Writes,
         textures: &mut Textures<B>,
         dirty: &mut FastSet<usize>,
-        hot: &mut Vec<usize>,
+        hot: &mut super::key_list::KeyList,
         serial: u64,
     ) {
         self.events += writes.count as u64;
@@ -730,7 +730,7 @@ mod tests {
             1,
         );
         assert!(dirty.contains(&0));
-        assert_eq!(title.hot_keys, [0]);
+        assert_eq!(*title.hot_keys, [0]);
         assert!(title.textures[&0].hot_until > 1);
         assert!(!watch(|w| w.event_covered.contains(&0)));
     }

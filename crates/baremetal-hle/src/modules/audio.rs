@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -428,10 +428,16 @@ impl Context {
     fn get(self, word: usize) -> u32 {
         // SAFETY: inside the context array; the title reads and writes it
         // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        let value = unsafe { self.0.add(word).read_volatile() };
+        // What the title wrote before this word (a packet before its valid bit) is seen from here on.
+        fence(Ordering::Acquire);
+        value
     }
 
     fn set(self, word: usize, value: u32) {
+        // The samples written before the write block moves on are there when the title sees it move: x86 does that by
+        // itself, arm64 may show the title old samples.
+        fence(Ordering::Release);
         // SAFETY: as above.
         unsafe { self.0.add(word).write_volatile(value) }
     }
@@ -567,7 +573,7 @@ impl Xma {
                 self.context(index),
                 &mut *lock(&self.voices[index as usize]),
             ) {
-                pump(context, voice);
+                pump(index, context, voice);
                 active += 1;
             }
         }
@@ -582,7 +588,7 @@ impl Xma {
     }
 }
 
-fn pump(context: Context, voice: &mut Voice) {
+fn pump(index: u32, context: Context, voice: &mut Voice) {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return;
@@ -606,11 +612,16 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
+        let (mut full, mut heard) = (0, [0f32; SAMPLES_PER_BLOCK]);
+        for (pair, heard) in out.as_chunks_mut::<2>().0.iter_mut().zip(&mut heard) {
             let sample = voice.pcm.pop_front().unwrap_or(0);
             voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+            *heard = f32::from(sample) / 32_768.0;
+            full += u64::from(sample.saturating_abs() == i16::MAX);
             pair.copy_from_slice(&sample.to_le_bytes());
         }
+        crate::sound::XMA_FULL.add(full);
+        crate::sound::XMA_OUT.heard(index, &heard);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -677,6 +688,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
+        crate::sound::XMA_BAD.add(1);
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
@@ -1761,7 +1773,7 @@ mod tests {
                 ended_ms: None,
             },
         };
-        pump(context, &mut voice);
+        pump(0, context, &mut voice);
         {
             let mut heap = lock(&HEAP);
             heap.by_apu.remove(&low_apu);

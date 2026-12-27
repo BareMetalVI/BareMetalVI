@@ -844,14 +844,17 @@ mod tests {
     /// The buffer of a view over two pools is made for the second command, which has the third read its table again.
     #[test]
     fn a_table_read_again_leaves_what_an_earlier_command_found() {
-        for mode in [On, Verify] {
+        for (mode, hold) in [(On, Off), (Verify, Off), (On, On), (Verify, On)] {
             let mut world = world(mode, 8, 256);
+            world.host.slots.hold.mode = hold;
             show(&mut world, 0, view(0));
             world.host.memory.mapped(0x7001_0000, 0x1_0000, &pool(3), 0);
             let over_two = struct_vsharp(0x7000_ff00, 128, 4);
             write_guest_slot(&mut world.records[100], u32::MAX, 1, over_two);
             let mark = submit(&world, &[(0, 1, Some(1)), (100, 1, Some(1)), (0, 1, None)]);
-            assert!(!world.heap.is_pure(0), "the third read nothing again");
+            // With `BAREMETAL_COVER_HOLD` it does not: the entry stays as it was read.
+            assert_eq!(world.heap.is_pure(0), hold != Off, "{hold:?}");
+            assert!(living(&world, texture_at(&world, 0)).is_some());
             finish(&world, mark);
             assert_eq!(texture_at(&world, 0), 1, "the GPU wrote over it");
             assert_eq!(world.host.typed_once.differs.get(), 0);
@@ -876,8 +879,9 @@ mod tests {
     /// the slots of the first again.
     #[test]
     fn a_title_thread_that_maps_pages_takes_no_typed_buffer() {
-        for mode in [Off, On, Verify] {
+        for (mode, hold) in [(Off, Off), (On, Off), (Verify, Off), (Off, On), (On, On), (Verify, On)] {
             let mut world = world(mode, 64, 256);
+            world.host.slots.hold.mode = hold;
             let shifted = map_shifted(&world);
             for index in 0..8 {
                 let pool = if index % 2 == 0 { 0x7000_0000 } else { shifted };
@@ -900,7 +904,7 @@ mod tests {
                     }
                 });
                 for n in 0..100_000 {
-                    if n >= 500 && (mode != Off || plain != 0) {
+                    if n >= 500 && (mode != Off || hold != Off || plain != 0) {
                         break;
                     }
                     let mark = submit(&world, &[(0, 9, Some(0x1ff)), (0, 9, None)]);
@@ -915,7 +919,9 @@ mod tests {
             let once = &world.host.typed_once;
             assert_eq!(once.lost.get(), plain, "{mode:?}: not all were counted");
             assert_eq!(counted, plain, "{mode:?}: not all were seen");
-            assert_eq!(plain != 0, mode == Off, "{mode:?}: {plain} were lost");
+            // Held slots are not looked at again, so none is lost either way.
+            let lost = mode == Off && hold == Off;
+            assert_eq!(plain != 0, lost, "{mode:?}, {hold:?}: {plain} were lost");
             assert_eq!(once.differs.get(), 0);
         }
     }

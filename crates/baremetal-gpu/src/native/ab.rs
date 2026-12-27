@@ -38,6 +38,7 @@ pub(super) enum Switch {
     ValueEvents,
     SlotViews,
     ShaderOptB,
+    SplitTaps,
     MetalRtRefit,
     MetalRtTopRefit,
     MetalRtRefitBunch,
@@ -96,6 +97,7 @@ pub(super) enum Switch {
     LoadedBatch,
     KeepCoverLocal,
     CoverAgain,
+    CoverHold,
     TextureHashReuse,
     TextureSplit,
     RoadEdge,
@@ -107,11 +109,12 @@ pub(super) enum Switch {
     SoundThreads,
     SoundBelow,
     Fsr4,
+    KeyLists,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 93] = [
+    const ALL: [(Self, switches::Switch); 96] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -136,6 +139,7 @@ impl Switch {
         (Self::ValueEvents, switches::VALUE_EVENTS),
         (Self::SlotViews, switches::SLOT_VIEWS),
         (Self::ShaderOptB, switches::SHADER_OPT_B),
+        (Self::SplitTaps, switches::SPLIT_TAPS),
         (Self::MetalRtRefit, switches::METAL_RT_REFIT),
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
@@ -194,6 +198,7 @@ impl Switch {
         (Self::LoadedBatch, switches::LOADED_BATCH),
         (Self::KeepCoverLocal, switches::KEEP_COVER_LOCAL),
         (Self::CoverAgain, switches::COVER_AGAIN),
+        (Self::CoverHold, switches::COVER_HOLD),
         (Self::TextureHashReuse, switches::TEXTURE_HASH_REUSE),
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
@@ -205,6 +210,7 @@ impl Switch {
         (Self::SoundThreads, switches::SOUND_THREADS),
         (Self::SoundBelow, switches::SOUND_THREADS),
         (Self::Fsr4, switches::FSR4),
+        (Self::KeyLists, switches::KEY_LISTS),
     ];
 
     /// The switch whose full name is `name`.
@@ -404,6 +410,7 @@ impl Schedule {
                 Switch::ValueEvents => super::title::value_events_at_launch() != 0,
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
+                Switch::SplitTaps => super::split_taps::at_launch(),
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
                 Switch::MetalRtRefit
                 | Switch::MetalRtRefitBunch

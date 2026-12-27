@@ -90,7 +90,7 @@ super::switches! {
     MAX_FRAME_DELTA: Float = "unset", Loader, Experimental, Value,
         "Lift input: title's frame step clamp 0.1, 0.125, 0.1333, 0.2 or 0.25 s (1/15 unset) (#153; expires 2026-12-20)";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
-        "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
+        "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160 or 3456x2160; other values warn";
     PEEK: List = "unset", Loader, Diagnostic, Value,
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
@@ -266,6 +266,8 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVER_AGAIN: Enum = "off", Gpu, Experimental, Value,
         "1: slots out of date amid a submission are read again in one go for all commands to come; verify (expires 2027-01-27)", requires SLOT_RUNS;
+    COVER_HOLD: Enum = "off", Gpu, Experimental, Value,
+        "1: a submission keeps the slots as they were read, whatever pages the title maps meanwhile; verify (expires 2027-01-10)", requires SLOT_RUNS;
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
@@ -372,6 +374,8 @@ super::switches! {
         "1: also over slots of memory not noted and maps during the read; verify compares each slot (exp. 2027-01-26)", requires KEEP_COVER;
     KEEP_TYPED_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a table read again can make a typed view that an earlier command reads a plain buffer (expires 14 days after merge)";
+    KEY_LISTS: Enum = "off", Gpu, Experimental, Value,
+        "1: one walk takes all textures that went out of the lists of probes; verify compares the lists (expires 2027-01-27)";
     LAMP_SHADOWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: lamps' shadow maps lose still shadows in arrays, and lighting misses what is drawn on top (#1154, exp. 2027-01-27)";
     LIGHT_LAYERS: Bool = "off", Gpu, Experimental, Number,
@@ -556,6 +560,8 @@ super::switches! {
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
+    SPLIT_TAPS: Enum = "off", Gpu, Experimental, Value,
+        "1: the title's upscaler works on each input texel once, in a pass before; verify: counts what differs (exp. 2027-01-27)";
     SYNC_NAMED_AHEAD: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SYNC_NAMED_THREADS, all 6 threads scan a submission, and are woken when it begins (expires 2027-01-25)", requires SYNC_NAMED_THREADS;
     SYNC_NAMED_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
@@ -824,6 +830,8 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
+    LOSSLESS_TARGETS: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: colour targets no program may write are made so that the chip compresses them without loss (expires 2027-01-26)";
     MARK_UNREADY: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Entries whose texture is not resident for running work yet name one of a colour that tells why (exp. 2027-01-26)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,

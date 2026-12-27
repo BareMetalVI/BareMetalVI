@@ -266,6 +266,8 @@ struct Heard {
     /// Frames the title released and their peak.
     released: u64,
     peak: f32,
+    /// Samples that were NaN or infinite, which `peak` does not show.
+    broken: usize,
     /// Frames the device asked for that the queue did not have, played as silence; in how many calls; the most in one.
     missing: usize,
     gaps: u32,
@@ -275,6 +277,16 @@ struct Heard {
     /// The longest between two passes of the title, and between two calls of the device.
     pass: Duration,
     device: Duration,
+}
+
+impl Heard {
+    /// Counts the seconds in a row that reached full scale; true in the third. Music and shots do not do that, a mix
+    /// that is stuck in noise does, for the rest of the session.
+    fn stuck(&self, seconds: &mut u32) -> bool {
+        let full = self.peak >= 0.999 || self.broken > 0;
+        *seconds = if full { *seconds + 1 } else { 0 };
+        *seconds == 3
+    }
 }
 
 /// Counts holes in sound that goes on: 1 to 250 ms of frames that are exactly zero, after a loud part and before more
@@ -395,6 +407,7 @@ impl Shared {
         heard.pass = heard.pass.max(since);
         heard.released += (stereo.len() / DEVICE_CHANNELS) as u64;
         heard.peak = stereo.iter().fold(heard.peak, |p, s| p.max(s.abs()));
+        heard.broken += stereo.iter().filter(|s| !s.is_finite()).count();
         state.mix.look(stereo);
         state.ring.push(stereo);
     }
@@ -405,6 +418,7 @@ impl Shared {
         let mut wav = baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p));
         lock(&self.state).recorded = wav.is_some().then(Vec::new);
         std::thread::spawn(move || {
+            let mut full_scale = 0;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(shared) = shared.upgrade() else { return };
@@ -427,9 +441,16 @@ impl Shared {
                 if heard.released == 0 {
                     continue;
                 }
+                let stuck = heard.stuck(&mut full_scale);
+                let sources = crate::sound::said();
+                if stuck {
+                    tracing::warn!("WASAPI: the title's mix has been at full scale for 3 seconds; its sources:{sources}");
+                }
                 tracing::info!(
                     frames = heard.released,
                     peak = heard.peak,
+                    broken = heard.broken,
+                    full_scale,
                     padding,
                     least = heard.least.unwrap_or(0),
                     missing = heard.missing,
@@ -440,8 +461,7 @@ impl Shared {
                     hole_most = mix.2,
                     pass_us = heard.pass.as_micros() as u64,
                     device_us = heard.device.as_micros() as u64,
-                    "WASAPI: render client released frames in the last second{}",
-                    crate::sound::said()
+                    "WASAPI: render client released frames in the last second{sources}"
                 );
             }
         });
@@ -1299,6 +1319,18 @@ mod tests {
         // SAFETY: the staging buffer holds the frames asked for.
         unsafe { std::ptr::copy_nonoverlapping(frames.as_ptr().cast::<u8>(), p, frames.len() * 4) };
         assert_eq!(shared.release(n, 0), S_OK);
+    }
+
+    #[test]
+    fn a_mix_at_full_scale_is_told_once_in_its_third_second() {
+        let mut seconds = 0;
+        let told: Vec<bool> = [0.2, 1.0, 1.0, 0.3, 1.0, 1.0, 1.0, 1.0]
+            .into_iter()
+            .map(|peak| Heard { peak, ..Heard::default() }.stuck(&mut seconds))
+            .collect();
+        assert_eq!(told, [false, false, false, false, false, false, true, false]);
+        assert!(!Heard { broken: 1, ..Heard::default() }.stuck(&mut seconds));
+        assert_eq!(seconds, 5, "a NaN is no quiet second");
     }
 
     #[test]

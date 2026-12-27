@@ -1129,6 +1129,8 @@ pub struct Binding {
     pub typed_unchecked: bool,
     /// Whether `BAREMETAL_SHADER_OPT` bit 1073741824 changed the program (its dispatches are counted).
     pub every_way: bool,
+    /// The dwords a texel takes in the store the program shares with another (`split_taps.rs`); 0 without one.
+    pub split_taps: u32,
     /// The buffer reads nothing checks where the converter does not, of a program that checks its others itself
     /// (`BAREMETAL_SHADER_OPT` bit 8192, and 4096 for a draw's programs, where there are none).
     pub fixed_reads: Option<Vec<baremetal_shader::emit::FixedReads>>,
@@ -1179,6 +1181,7 @@ impl Default for Binding {
             has_typed_buffer_uav: false,
             typed_unchecked: false,
             every_way: false,
+            split_taps: 0,
             fixed_reads: None,
             bake_buf_masks: None,
             index_words: None,
@@ -1542,6 +1545,7 @@ impl Binding {
             has_typed_buffer_uav: info.has_typed_buffer_uav,
             typed_unchecked: baremetal_core::switches::TYPED_WRITES_UNCHECKED.on(),
             every_way: notes.every_way,
+            split_taps: notes.split_taps,
             fixed_reads: notes.own_checks,
             bake_buf_masks: info.bake_buf_masks,
             index_words: info.index_words,
@@ -1594,6 +1598,11 @@ impl Binding {
                 register: baremetal_shader::emit::VIEW_WRITES,
                 space: MEMORY_SPACE,
             });
+        }
+        if self.split_taps != 0 {
+            let (register, space) = (u32::from(baremetal_shader::emit::TAPS_SLOT), ROOT_CBV_SPACE);
+            // The pass over the texels writes it, and so does the check; both have a buffer to write.
+            params.push(if self.has_buffer_uav { RootParam::Uav { register, space } } else { RootParam::Srv { register, space } });
         }
         let bounds_checked = self.needs_bounds_check();
         if self.has_typed_buffer_uav && !bounds_checked {

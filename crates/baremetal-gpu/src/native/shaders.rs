@@ -558,6 +558,12 @@ pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(
     None
 }
 
+/// The two programs that take the place of compute program `name` under `BAREMETAL_SPLIT_TAPS`, if it is
+/// one of those (`split_taps.rs`).
+pub fn split_forms(container: &[u8], name: &str, first: &HostShader) -> Vec<(String, HostShader)> {
+    super::split_taps::forms(name, first, |part| translate_cached(container, Options { split_taps: Some(part), ..options() }))
+}
+
 /// A compute program's second form, and what `BAREMETAL_SHADER_OPT_B_PICK` knows it by.
 pub(super) struct SecondForm<B: GraphicsBackend> {
     pub(super) pso: Rc<ComputePso<B>>,
@@ -850,7 +856,7 @@ fn compute_key(name: &str, shader: &HostShader) -> [u8; 32] {
 
 /// What the host binds compute program `name` by; `bits` are the [`second_bits`].
 pub(super) fn compute_binding(name: &str, shader: &HostShader, bits: u32) -> Binding {
-    let mut binding = Binding { name: name.into(), role: Role::of(name, &[]), ..Binding::of(shader) };
+    let mut binding = Binding { name: name.into(), role: Role::of(name, &[]).filter(|_| !super::split_taps::is_work(name)), ..Binding::of(shader) };
     // (A program with fixed reads makes its other checks itself, those of its atomics too, and `SecondForm::fits` looks
     // at the fixed ones.)
     let second = name.ends_with(SECOND);
@@ -1002,6 +1008,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let program = hash.and_then(|hash| u32::from_str_radix(hash, 16).ok()).unwrap_or(0);
                 let second = SecondForm { pso: second.clone(), program, place: 0, told: Default::default() };
                 self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second);
+            }
+        }
+        for pair in made.windows(2).filter(|pair| super::split_taps::is_work(&pair[0].0)) {
+            let of = |name: &str| made.iter().find(|m| m.0 == name).and_then(|m| self.libraries.compute.get(&compute_key(&m.0, &m.1)));
+            let name = super::split_taps::whole(&pair[0].0);
+            if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(work)), Some(Pipe::Compute(read))) = (of(name), of(&pair[0].0), of(&pair[1].0)) {
+                self.host.pair_split(name, first, work, read);
+                tracing::info!("{name} runs in two passes (BAREMETAL_SPLIT_TAPS)");
             }
         }
         let mut forms = self.host.second_forms.borrow_mut();

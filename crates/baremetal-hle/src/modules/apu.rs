@@ -370,7 +370,11 @@ fn process(
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
+    let kept = &mut pcm[first * channels..(first + frames) * channels];
+    if sound::OPUS_OUT.guard(command.id.stream, kept) {
+        let _ = decoder.reset_state();
+    }
+    let kept = &*kept;
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;

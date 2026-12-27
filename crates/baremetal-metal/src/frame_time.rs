@@ -519,6 +519,22 @@ metrics! {
     CoverAgainUsed => ("cover_again_used", Count),
     CoverAgainChecked => ("cover_again_checked", Count),
     CoverAgainDiffers => ("cover_again_differs", Count),
+    // `BAREMETAL_COVER_HOLD`: mappings that commands were covered over, and that readings of a submission were; `verify`:
+    // commands compared with their own scan, slots with other pages by now (as meant), and slots that differ for no such reason.
+    CoverHeld => ("cover_held", Count),
+    CoverHeldRead => ("cover_held_read", Count),
+    CoverHeldChecked => ("cover_held_checked", Count),
+    CoverHeldMoved => ("cover_held_moved", Count),
+    CoverHeldDiffers => ("cover_held_differs", Count),
+    // Slots the title wrote since they were read, and those that show the same memory through another buffer over it.
+    CoverHeldWritten => ("cover_held_written", Count),
+    CoverHeldSame => ("cover_held_same", Count),
+    // The control: one in eight commands covered before any mapping, where the switch does nothing, compared in the same way.
+    CoverFreeChecked => ("cover_free_checked", Count),
+    CoverFreeWritten => ("cover_free_written", Count),
+    CoverFreeSame => ("cover_free_same", Count),
+    CoverFreeMoved => ("cover_free_moved", Count),
+    CoverFreeDiffers => ("cover_free_differs", Count),
     // KEEP_COVER_LOCAL: commands by first loss, then clean candidates and verification differences.
     LateWritten => ("late_written", Count),
     LateIncomplete => ("late_incomplete", Count),
@@ -819,6 +835,10 @@ metrics! {
     // entries that still show the common one after that (must be 0); and with `verify` (shares none) the textures read, those
     // that held something (must be 0), and those that a submission's tables named while blank.
     BlankShared => ("blank_shared", Count),
+    // `BAREMETAL_LOSSLESS_TARGETS`: colour targets made so that the chip may compress them, and views of such a
+    // target in another component layout, which were refused (must be 0: whatever asked for one shows nothing).
+    TargetsLossless => ("targets_lossless", Count),
+    TargetViewsRefused => ("target_views_refused", Count),
     BlankShareMb => ("blank_share_mb", Count),
     BlankShareMs => ("blank_share_ms", Ms),
     BlankOwn => ("blank_own", Count),
@@ -919,6 +939,16 @@ metrics! {
     PlacedFreed => ("placed_freed", Count),
     PlacedChecked => ("placed_checked", Count),
     PlacedWrong => ("placed_wrong", Count),
+    // The two lists that the rounds of probes go through: keys out of them (a texture that goes or is made
+    // again is out of both), the walks that took them out and the time of those, whichever way, and the
+    // longest list walked. `BAREMETAL_KEY_LISTS`: walks saved, and with `verify` the lists that were not as
+    // the old way makes them (must be 0).
+    KeysOut => ("keys_out", Count),
+    KeyWalks => ("key_walks", Count),
+    KeyLists => ("key_lists", Ms),
+    KeyListLen => ("key_list_len", Count),
+    KeyWalksSaved => ("key_walks_saved", Count),
+    KeyListsDiffer => ("key_lists_differs", Count),
     // `BAREMETAL_BVH_SKIP`: builds of the title's own ray structures left out, and software walks
     // dispatched; `verify`: draws and dispatches given such a structure, the builder's own, others, and
     // those that are given it for their ray queries but can also read memory by address.
@@ -1247,6 +1277,11 @@ metrics! {
     RtTopFullDue => ("rt_top_full_due", Count),
     // Dispatches of the programs `BAREMETAL_SHADER_OPT` bit 1073741824 has changed.
     EveryWayDispatches => ("every_way_dispatches", Count),
+    // `BAREMETAL_SPLIT_TAPS`: dispatches of the upscaler made as two, those left whole for want of a texture or room, and
+    // with `verify` the pixels where a texel's stored dwords are not what the old way gives (must be 0).
+    SplitTaps => ("split_taps", Count),
+    SplitTapsMissed => ("split_taps_missed", Count),
+    SplitTapsDiffer => ("split_taps_differ", Count),
     // `BAREMETAL_TRACE_DRAW_CORNERS`: draws of the named programs, and those that are no whole rectangle in title memory.
     CornerDraws => ("corner_draws", Count),
     CornerOpen => ("corner_open", Count),
@@ -1296,6 +1331,7 @@ impl Metric {
                     | Self::PrepCpu | Self::PrepSystem | Self::PrepSlowCore | Self::PrepInstructions | Self::PrepCycles
                     | Self::PrepValueWrites | Self::TranslateGuests | Self::RefreshSpans | Self::Released | Self::Resident
                     | Self::Segments | Self::SyncJobs | Self::SyncApplyProbes | Self::SyncUpload
+                    | Self::SyncBegin | Self::SyncPoolAliases | Self::SyncBudget | Self::SyncSnapshot
                     | Self::SyncHashReusedBytes | Self::SyncHashDiffs
                     | Self::SyncSplitPieces | Self::SyncSplitDiffs
                     | Self::SubmitBusy | Self::SubmitPriority | Self::SubmitIdle | Self::SubmitQueueDepth | Self::SubmitEnqueue
@@ -1368,6 +1404,8 @@ impl Metric {
                     | Self::PlacedFind | Self::PlacedAlloc | Self::PlacedView | Self::PlacedSet
                     | Self::PlacedCommit | Self::PlacedDrop | Self::CoveredSweep
                     | Self::PlacedKept | Self::PlacedFreed | Self::PlacedChecked | Self::PlacedWrong
+                    | Self::KeysOut | Self::KeyWalks | Self::KeyLists | Self::KeyListLen
+                    | Self::KeyWalksSaved | Self::KeyListsDiffer
                     | Self::BvhSkip | Self::BvhSkipWalks | Self::BvhSkipOwn | Self::BvhSkipReaders | Self::BvhSkipQueryViews
                     | Self::BvhSkipFirst | Self::BvhSkipSized | Self::BvhSkipSizes | Self::BvhSkipCopies | Self::BvhSkipWrong
                     | Self::BvhOwnCalls | Self::RtLaidOver
@@ -1382,7 +1420,7 @@ impl Metric {
                     | Self::SlotThreadsTime | Self::SlotThreadsUsed | Self::SlotThreadsAlone | Self::SlotThreadsDiffer | Self::SlotThreadsByChip
                     | Self::Spans | Self::SpanLooks | Self::SpanDiffers | Self::SpanOther
                     | Self::SlotSame | Self::SlotUncached | Self::SlotMore | Self::SlotUntexelled
-                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::CoverAgain | Self::CoverAgainMs | Self::CoverAgainUsed | Self::CoverAgainChecked | Self::CoverAgainDiffers | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
+                    | Self::SlotRanges | Self::SlotEmpty | Self::SlotLight | Self::SlotNamed | Self::SlotSettled | Self::SlotLetGo | Self::SlotLate | Self::CoverKept | Self::CoverTouched | Self::CoverUnsure | Self::CoverKnown | Self::CoverRead | Self::CoverChecked | Self::CoverMade | Self::CoverAgain | Self::CoverAgainMs | Self::CoverAgainUsed | Self::CoverAgainChecked | Self::CoverAgainDiffers | Self::CoverHeld | Self::CoverHeldRead | Self::CoverHeldChecked | Self::CoverHeldMoved | Self::CoverHeldDiffers | Self::CoverHeldWritten | Self::CoverHeldSame | Self::CoverFreeChecked | Self::CoverFreeWritten | Self::CoverFreeSame | Self::CoverFreeMoved | Self::CoverFreeDiffers | Self::SlotDiffers | Self::SlotRewritten | Self::SlotOthersTexels
                     | Self::LateWritten | Self::LateIncomplete | Self::LateResources | Self::LateSpans | Self::LateUnknown | Self::LateHistory | Self::LateTouched | Self::LateMismatch | Self::LateUncovered | Self::LateClean | Self::LateDiffers
                     | Self::SlotRaced | Self::SlotRacedUsed | Self::SlotBehind | Self::SlotOvertaken | Self::SlotOldImage
                     | Self::CacheEvictions | Self::CacheKept | Self::MirrorIndexTrims | Self::MirrorIndexWrong
@@ -1395,6 +1433,7 @@ impl Metric {
                     | Self::ValueEventEarly | Self::ValueEventsOwn
                     | Self::ValueWaitsAhead | Self::ValueAheadSaved
                     | Self::EveryWayDispatches | Self::Fsr4 | Self::Fsr4Fallback | Self::Fsr4Late | Self::Fsr4CpuUs | Self::Fsr4GpuUs | Self::Fsr4OwnUs
+                    | Self::SplitTaps | Self::SplitTapsMissed | Self::SplitTapsDiffer
                     | Self::CornerDraws | Self::CornerOpen | Self::StridesDiffer | Self::StridesRepaired
                     | Self::DrawTablesSeen | Self::DrawTablesDiffer | Self::DrawTablesChanged
                     | Self::MissDeadView | Self::MissUnregistered | Self::MissUnregisteredAgain
@@ -1423,6 +1462,7 @@ impl Metric {
                     | Self::OverNeedMb | Self::OverMetalMb
                     | Self::TargetsLetGo | Self::TargetsMadeAgain | Self::TargetsKeptForContents | Self::TargetsLetGoMb | Self::TargetsPickedMb
                     | Self::TargetsLetGoWrong
+                    | Self::TargetsLossless | Self::TargetViewsRefused
                     | Self::BlankShared | Self::BlankShareMb | Self::BlankShareMs | Self::BlankOwn | Self::BlankOwnMs
                     | Self::BlankShareStale | Self::BlankShareLooked | Self::BlankShareWrong | Self::BlankNamed
                     | Self::TargetsPacked | Self::TargetsPackPoor | Self::TargetsUnpacked | Self::TargetsUnpackMostUs

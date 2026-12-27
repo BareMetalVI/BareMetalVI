@@ -6122,7 +6122,19 @@ fn with_compute_dispatch(
                     record(t, l, Pipe::Compute(other), lookup_started);
                     l.list.barrier();
                 }
-                Pipe::Compute(pso)
+                let split = matches!(kind, ComputeDispatch::Groups).then(|| t.host.split(&pso, l.list.compute_args())).flatten();
+                Pipe::Compute(match split {
+                    Some((work, [x, y, z], read)) => {
+                        // In the title's order: behind what it waited for, and the program behind this.
+                        l.list.set_compute_pipeline(&work);
+                        if let Err(e) = l.list.dispatch(x, y, z) {
+                            tracing::warn!(error = %e, "dispatch over the texels");
+                        }
+                        l.list.barrier();
+                        read
+                    }
+                    None => pso,
+                })
             }
             refused => refused,
         };

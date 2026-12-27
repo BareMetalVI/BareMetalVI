@@ -10,13 +10,14 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! A mono convolution stream is computed with the title's own impulse response, which it hands over as
-//! spectra (`title_spectra`) and fills in between activation and the first command. A response of
+//! spectra (`title_parts`) and which is copied at activation (`Stream::read_response`). A response of
 //! another layout, a stereo stream (the title asks for none) and the other block transforms, whose shape
 //! is unknown, stay silent; `BAREMETAL_GUESS_DSP=1` gives such a convolution stream a short synthetic
 //! decaying-noise tail (`synthetic_ir`) instead.
 //!
 //! With `BAREMETAL_DUMP_DSP=<dir>` set at activation, each stream's own
-//! impulse response is, at its first command, captured to `<dir>/stream<n>_ir.f32` and every
+//! impulse response is captured to `<dir>/stream<n>_ir.f32` (at the first
+//! command, if it was not there at activation) and every
 //! command's gains, input block and output block are appended to
 //! `<dir>/stream<n>_blocks.f32` / `_out.f32`, so the guessed convolution can
 //! be checked against what the title actually sends and hears. The capture
@@ -30,8 +31,8 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -88,11 +89,65 @@ pub struct Stream {
     /// Uniformly partitioned overlap-save FFT convolver for `CONVOLUTION`
     /// streams (preallocated at activation, zero allocations per block).
     convolver: Option<PartitionedConvolver>,
-    /// The title's impulse response, until the first command: the title fills it only after activation.
-    ir: Option<(*const f32, usize)>,
+    /// The title's impulse response, and whether it still has to be read.
+    ir: Option<*const [f32]>,
+    unread: bool,
+    /// How strong it was when read (`strength`).
+    strength: f32,
     /// Capture directory and stream number when `BAREMETAL_DUMP_DSP` is set.
     dump: Option<(PathBuf, u32, std::cell::Cell<u64>)>,
     status: Box<Status>,
+}
+
+impl Stream {
+    /// Copies the title's response into the convolver once its end mark is there: at activation, or at the first `late`
+    /// command that finds it.
+    ///
+    /// The title frees a response when every stream that wants it is active, often before the first command, and its heap
+    /// then writes two addresses into the first four floats. As numbers they are anything up to 1e38, and a stream that
+    /// takes them for bins turns all its input into noise at full scale (issue #26). Late, those four are left out: the
+    /// lowest two bins and the highest of the response's first block, which nobody hears.
+    fn read_response(&mut self, late: bool) {
+        let block = self.frames as usize;
+        // SAFETY: the title's response; late, whatever is in its place in the heap, which stays mapped.
+        let Some(ir) = self.ir.map(|ir| unsafe { &*ir }) else { return };
+        let Some(parts) = title_parts(ir, block) else { return };
+        let mut parts = parts.to_vec();
+        if late {
+            parts[..4].fill(0.0);
+        }
+        let strength = strength(&parts, block);
+        sound::DSP_RESPONSE.fetch_max(strength.to_bits().into(), Ordering::Relaxed);
+        if strength <= STRONGEST {
+            let mut convolver = PartitionedConvolver::from_spectra(block, 1, &parts);
+            convolver.ir_spectra.iter_mut().for_each(|v| *v *= RESPONSE_GAIN);
+            (self.convolver, self.strength, self.unread) = (Some(convolver), strength, false);
+            sound::DSP_LATE.add(late.into());
+        } else if late {
+            self.unread = false;
+            sound::DSP_REFUSED.add(1);
+            tracing::warn!(len = ir.len(), block, strength, "audio DSP: no impulse response is this strong; its stream stays silent");
+        }
+    }
+
+    /// At the first command: counts a response whose memory no longer holds what was read at activation.
+    fn count_freed(&self) {
+        // SAFETY: as in `read_response`.
+        let Some(ir) = self.ir.filter(|_| self.strength > 0.0).map(|ir| unsafe { &*ir }) else { return };
+        let block = self.frames as usize;
+        let now = title_parts(ir, block).map_or(f32::NAN, |parts| strength(parts, block));
+        if now != self.strength {
+            sound::DSP_FREED.add(1);
+            sound::DSP_FREED_RESPONSE.fetch_max(now.to_bits().into(), Ordering::Relaxed);
+        }
+    }
+
+    fn dump_response(&self) {
+        if let (Some((dir, n, _)), Some(ir)) = (&self.dump, self.ir) {
+            // SAFETY: as in `read_response`.
+            dump_ir(dir, *n, unsafe { &*ir });
+        }
+    }
 }
 
 /// Streams activated so far under `BAREMETAL_DUMP_DSP`, numbering capture
@@ -204,13 +259,23 @@ const IR_END: u32 = 0xFFFF_ACE1;
 /// surroundings and beside a vehicle's radio.
 const RESPONSE_GAIN: f32 = 2.0;
 
-/// The spectra in a mono stream's impulse response, laid out as [`PartitionedConvolver`] takes them. (Read from the
-/// title's own responses, issue #26: neighbours agree on the block they share, and the first begins with zeros.)
-fn title_spectra(floats: &[f32], block: usize) -> Option<&[f32]> {
+/// The strongest response that is believed. A guess (issue #26): the title's own have 0.5 to 2.7, so this leaves them 15 dB,
+/// and wrong ones cannot make noise of what a room is given.
+const STRONGEST: f32 = 16.0;
+
+/// The spectra in a mono stream's impulse response, laid out as [`PartitionedConvolver`] takes them; none before the
+/// title has written the end mark, which it does last.
+fn title_parts(floats: &[f32], block: usize) -> Option<&[f32]> {
     let size = block * 2;
     let (parts, end) = floats.split_at(floats.len().checked_sub(size)?);
-    let known = !parts.is_empty() && parts.len() % size == 0 && end[0].to_bits() == IR_END;
-    (known && parts.iter().all(|v| v.is_finite())).then_some(parts)
+    (!parts.is_empty() && parts.len() % size == 0 && end[0].to_bits() == IR_END).then_some(parts)
+}
+
+/// The root of the energy of a response in `parts`: how much louder white noise comes out than it went in. Each block of the
+/// response is in two parts, and these hold half of the bins.
+fn strength(parts: &[f32], block: usize) -> f32 {
+    let bins: f64 = parts.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    (bins / (2 * block) as f64).sqrt() as f32
 }
 
 fn synthetic_ir(len: usize) -> Vec<f32> {
@@ -401,6 +466,11 @@ impl PartitionedConvolver {
             acc: vec![0.0; size],
             fft_buf: vec![Complex::default(); size],
         }
+    }
+
+    /// Forgets the input so far.
+    fn clear(&mut self) {
+        self.fdl.fill(0.0);
     }
 
     /// Processes one interleaved block (`block * channels` floats) into `out`.
@@ -657,12 +727,16 @@ pub extern "system" fn XDspActivate(
         let ir = synthetic_ir(TAPS);
         PartitionedConvolver::new(frames as usize, channels as usize, &ir)
     });
-    let new = Box::new(Stream {
+    let ir = (kind == CONVOLUTION && !desc.ir.is_null())
+        .then(|| std::ptr::slice_from_raw_parts(desc.ir, desc.ir_floats as usize));
+    let mut new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
         convolver,
-        ir: (kind == CONVOLUTION && !desc.ir.is_null()).then_some((desc.ir, desc.ir_floats as usize)),
+        ir,
+        unread: ir.is_some() && channels == 1,
+        strength: 0.0,
         dump,
         status: Box::new(Status {
             submitted: 0,
@@ -671,6 +745,12 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
     });
+    if new.unread {
+        new.read_response(false);
+    }
+    if !new.unread {
+        new.dump_response();
+    }
     // SAFETY: checked non-null.
     unsafe {
         status.write(&*new.status);
@@ -707,6 +787,7 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
+    let id = stream.ir.map_or(0, |ir| ir.len() as u32);
     if let Some((dir, n, written)) = &stream.dump {
         let input = if command.input.is_null() {
             &[][..]
@@ -716,23 +797,26 @@ pub extern "system" fn XDspSubmitCommand(
         };
         dump_block(dir, *n, written, command.gains, input);
     }
-    if let Some((ir, len)) = stream.ir.take() {
-        // SAFETY: the title's response, which its stream reads for as long as it is active.
-        let ir = unsafe { std::slice::from_raw_parts(ir, len) };
-        if let Some((dir, n, _)) = &stream.dump {
-            dump_ir(dir, *n, ir);
+    let first = stream.status.submitted == 0;
+    if stream.unread {
+        if first {
+            stream.dump_response();
         }
-        let block = stream.frames as usize;
-        match title_spectra(ir, block).filter(|_| stream.channels == 1) {
-            Some(spectra) => {
-                let mut convolver = PartitionedConvolver::from_spectra(block, 1, spectra);
-                convolver.ir_spectra.iter_mut().for_each(|v| *v *= RESPONSE_GAIN);
-                stream.convolver = Some(convolver);
-            }
-            None => tracing::warn!(len, block, "audio DSP: the layout of this impulse response is not known"),
+        stream.read_response(true);
+        if first && stream.unread {
+            tracing::warn!(len = id, block = stream.frames, "audio DSP: this impulse response is not there yet or its layout is not known");
         }
+    } else if first {
+        stream.count_freed();
     }
     if !command.output.is_null() {
+        let loudest_in = if command.input.is_null() {
+            0.0
+        } else {
+            // SAFETY: the title's input buffer holds one block of the stream.
+            let input = unsafe { std::slice::from_raw_parts(command.input, samples) };
+            sound::DSP_IN.heard(id, input)
+        };
         if !command.input.is_null()
             && let Some(convolver) = stream.convolver.as_mut()
         {
@@ -748,11 +832,15 @@ pub extern "system" fn XDspSubmitCommand(
                 let out = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
                 convolver.process(input, command.gains, out);
             }
+            // SAFETY: `command.output` holds `samples` floats for one block.
+            let out = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+            if sound::DSP_OUT.guard(id, out) {
+                convolver.clear();
+                static SAID: Once = Once::new();
+                SAID.call_once(|| tracing::warn!(len = id, loudest_in, "audio DSP: a block that is no sound became silence, its stream starts afresh"));
+            }
         } else {
-            // SAFETY: the title's input buffer, if any, holds one block of the stream.
-            let sound_in = !command.input.is_null()
-                && unsafe { std::slice::from_raw_parts(command.input, samples) }.iter().any(|&s| s != 0.0);
-            sound::DSP_SILENCED.add(u64::from(sound_in));
+            sound::DSP_SILENCED.add(u64::from(loudest_in != 0.0));
             // SAFETY: the title's output buffer holds one block of the stream.
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
@@ -764,6 +852,8 @@ pub extern "system" fn XDspSubmitCommand(
     }
     sound::DSP.add(start.elapsed());
     let status = &mut *stream.status;
+    // Title code on another thread that sees the ticket also sees the block.
+    fence(Ordering::Release);
     let next = status.submitted.wrapping_add(1);
     // SAFETY: the status block is read by title code on other threads.
     unsafe {
@@ -833,7 +923,7 @@ mod tests {
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
         let mut output = vec![1f32; 0x800];
-        let input = vec![0.5f32; 0x800];
+        let input = vec![0.05f32; 0x800];
         let command = Command {
             gains: [1.0, 1.0],
             input: input.as_ptr(),
@@ -1006,51 +1096,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A response as the title hands it over, filled in after activation: what comes back is the convolution with it.
-    #[test]
-    fn a_mono_stream_convolves_with_the_titles_own_response() {
-        const BLOCK: usize = 0x200;
-        let noise = |seed: u32, len: usize| -> Vec<f32> {
-            let mut s = seed;
-            (0..len).map(|_| { s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); (s >> 16) as f32 / 65_536.0 - 0.5 }).collect()
+    const BLOCK: usize = 0x200;
+
+    /// As loud as what the title sends to its reverb.
+    fn noise(mut seed: u32, len: usize) -> Vec<f32> {
+        let next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as f32 / 3_276_800.0 - 0.01
         };
-        let ir = noise(7, 3 * BLOCK);
+        std::iter::repeat_with(next).take(len).collect()
+    }
+
+    /// About as strong as the title's.
+    fn response(len: usize) -> Vec<f32> {
+        noise(7, len).iter().map(|v| v * 10.0).collect()
+    }
+
+    /// The response `ir` as the title hands it over.
+    fn laid_out(ir: &[f32]) -> Vec<f32> {
         let plan = FftPlan::new(2 * BLOCK);
-        let padded = [vec![0.0; BLOCK], ir.clone(), vec![0.0; BLOCK]].concat();
+        let padded = [&[0.0; BLOCK], ir, &[0.0; BLOCK]].concat();
         let mut spectra = Vec::new();
-        for at in (0..=ir.len()).step_by(BLOCK) {
-            let mut bins: Vec<_> = padded[at..at + 2 * BLOCK].iter().map(|&v| Complex::new(v, 0.0)).collect();
+        for window in padded.windows(2 * BLOCK).step_by(BLOCK) {
+            let mut bins: Vec<_> = window.iter().map(|&v| Complex::new(v, 0.0)).collect();
             plan.transform(&mut bins, false);
             bins[0].im = bins[BLOCK].re;
             spectra.extend(bins[..BLOCK].iter().flat_map(|c| [c.re, c.im]));
         }
         spectra.push(f32::from_bits(IR_END));
-        spectra.resize(5 * 2 * BLOCK, 0.0);
+        spectra.resize(spectra.len() - 1 + 2 * BLOCK, 0.0);
+        spectra
+    }
 
+    /// What the title's heap writes over a response it frees: the addresses of the free blocks beside it in its list.
+    fn free(ir: &mut [f32]) {
+        ir[..4].copy_from_slice(&[0, 0, 0xD2F5_0040, 0x71].map(f32::from_bits));
+    }
+
+    /// What a stream makes of `input` with the response in `ir`, which `title` may change before each command.
+    fn drive(ir: &mut [f32], input: &[f32], mut title: impl FnMut(usize, &mut [f32])) -> Vec<f32> {
         let mut dsp = std::ptr::null_mut();
         let mut memory = 0u64;
         let base = std::ptr::from_mut(&mut memory).cast();
         assert_eq!(XDspConnectWithMaximumStreamLimit(base, 0x1_0000, 30, 1, 1, &mut dsp), S_OK);
-        let mut held = vec![0f32; spectra.len()];
         let desc = StreamDesc {
-            kind: CONVOLUTION, options: 0, frames: BLOCK as u32, channels: 1, ir_floats: held.len() as u32, ir: held.as_ptr(),
+            kind: CONVOLUTION, options: 0, frames: BLOCK as u32, channels: 1, ir_floats: ir.len() as u32, ir: ir.as_ptr(),
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
-        held.copy_from_slice(&spectra);
-        let input = noise(9, 5 * BLOCK);
         let mut output = vec![1f32; input.len()];
-        for (input, output) in input.chunks(BLOCK).zip(output.chunks_mut(BLOCK)) {
+        for (at, (input, output)) in input.chunks(BLOCK).zip(output.chunks_mut(BLOCK)).enumerate() {
+            title(at, ir);
             let command = Command { gains: [1.0; 2], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
             assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
         }
-        let mut expected = vec![0f32; input.len()];
-        convolve_merged(&input, 0, 1, &ir, [RESPONSE_GAIN; 2], &mut expected);
-        let worst = output.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert!(worst < 1e-3, "off by {worst}");
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
-        assert!(title_spectra(&spectra[..spectra.len() - 1], BLOCK).is_none(), "another layout");
+        output
+    }
+
+    /// The loudest difference of `output` from the convolution of `input` with `ir`.
+    fn off(output: &[f32], input: &[f32], ir: &[f32]) -> f32 {
+        let mut expected = vec![0f32; input.len()];
+        convolve_merged(input, 0, 1, ir, [RESPONSE_GAIN; 2], &mut expected);
+        output.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    }
+
+    /// The title frees a response when its streams are active: the first command comes too late to read it.
+    #[test]
+    fn a_mono_stream_convolves_with_the_response_the_title_had_at_activation() {
+        let (ir, input) = (response(3 * BLOCK), noise(9, 5 * BLOCK));
+        let output = drive(&mut laid_out(&ir), &input, |_, ir| free(ir));
+        assert!(off(&output, &input, &ir) < 1e-5);
+        let output = drive(&mut laid_out(&ir), &input, |_, ir| ir.fill(f32::NAN));
+        assert!(off(&output, &input, &ir) < 1e-5, "the memory is somebody else's");
+
+        let title = laid_out(&ir);
+        let parts = title_parts(&title, BLOCK).unwrap();
+        let mut plain = PartitionedConvolver::from_spectra(BLOCK, 1, parts);
+        plain.ir_spectra.iter_mut().for_each(|v| *v *= RESPONSE_GAIN);
+        let mut bare = vec![0f32; input.len()];
+        for (input, bare) in input.chunks(BLOCK).zip(bare.chunks_mut(BLOCK)) {
+            plain.process(input, [1.0; 2], bare);
+        }
+        assert_eq!(output, bare, "the checks change no bit of real sound");
+        assert!(title_parts(&title[..title.len() - 1], BLOCK).is_none(), "another layout");
+        let energy: f32 = ir.iter().map(|v| v * v).sum();
+        assert!((strength(parts, BLOCK) / energy.sqrt() - 1.0).abs() < 0.01);
+    }
+
+    /// The title writes a response in order. One it loads again can be written, and freed, while its stream runs.
+    #[test]
+    fn a_response_not_there_at_activation_is_read_once_its_end_mark_is() {
+        let (ir, input) = (response(3 * BLOCK), noise(9, 8 * BLOCK));
+        let whole = laid_out(&ir);
+        let output = drive(&mut vec![0f32; whole.len()], &input, |at, ir| match at {
+            0 => ir[..3 * BLOCK].copy_from_slice(&whole[..3 * BLOCK]),
+            1 => ir[3 * BLOCK..8 * BLOCK].copy_from_slice(&whole[3 * BLOCK..8 * BLOCK]),
+            3 => {
+                ir[8 * BLOCK..].copy_from_slice(&whole[8 * BLOCK..]);
+                free(ir);
+            }
+            _ => {}
+        });
+        assert!(output[..3 * BLOCK].iter().all(|&s| s == 0.0));
+        let off = off(&output[3 * BLOCK..], &input[3 * BLOCK..], &ir);
+        let loudest = output.iter().fold(0f32, |most, s| most.max(s.abs()));
+        assert!(off < 0.05 * loudest, "off by {off} of {loudest}");
+    }
+
+    #[test]
+    fn a_response_stronger_than_any_room_stays_silent() {
+        for gain in [10.0, 1e30, f32::NAN] {
+            let ir: Vec<f32> = response(3 * BLOCK).iter().map(|v| v * gain).collect();
+            let output = drive(&mut laid_out(&ir), &noise(9, 5 * BLOCK), |_, _| {});
+            assert!(output.iter().all(|&s| s == 0.0), "{gain}");
+        }
+    }
+
+    #[test]
+    fn a_stream_recovers_from_a_block_that_is_no_sound() {
+        let ir = response(BLOCK);
+        for bad in [f32::NAN, f32::INFINITY, 1e12] {
+            let mut input = noise(9, 6 * BLOCK);
+            input[2 * BLOCK + 7] = bad;
+            let output = drive(&mut laid_out(&ir), &input, |_, _| {});
+            assert!(output[2 * BLOCK..3 * BLOCK].iter().all(|&s| s == 0.0), "{bad}");
+            assert!(off(&output[3 * BLOCK..], &input[3 * BLOCK..], &ir) < 1e-5, "{bad}");
+        }
     }
 
     #[test]

@@ -212,6 +212,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.pool_buffer_span_raw(id, base, pool_len, off, len)
     }
 
+    /// Whether GPU addresses `a` and `b` are both that of the title's `len` bytes at `addr`: a view over the border of two
+    /// pieces has a buffer of its own, so its pages lie at two addresses.
+    #[cfg(target_os = "macos")]
+    pub(super) fn one_memory(&self, (addr, len): (u64, u64), a: u64, b: u64) -> bool {
+        let Some(m) = self.memory.mapping_at(addr).filter(|m| addr.saturating_add(len) <= m.at.saturating_add(m.len)) else { return false };
+        let off = (m.offset + (addr - m.at)) as usize;
+        let chunks = self.pool_chunks.buffers.borrow();
+        let shows = |gpu: u64| chunks.iter().any(|(&(pool, start, size), buf)| {
+            pool == m.pool && start <= off && off + len as usize <= start + size
+                && self.backend.gpu_address(buf, (m.base + off) as *const u8) == gpu
+        });
+        shows(a) && shows(b)
+    }
+
     pub(super) fn pool_buf_at(&self, id: usize, base: usize, pool_len: usize, ptr: *const u8, len: u64) -> Result<Rc<B::Buffer>, String> {
         Ok(self.pool_buffer_span(id, base, pool_len, (ptr as usize).saturating_sub(base), len as usize)?.0)
     }

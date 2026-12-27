@@ -21,6 +21,11 @@ struct StartFailure: Equatable {
         self.file = file
     }
 
+    /// The game's own line when it refuses to start with damaged files, from the end of its log.
+    static func damagedFiles(_ log: [String]) -> String? {
+        log.last { $0.hasPrefix("Error: ") && $0.contains("copy these again") }.map { String($0.dropFirst("Error: ".count)) }
+    }
+
     static func read(_ file: URL) -> [String] {
         guard let data = try? Data(contentsOf: file), !data.isEmpty else { return [] }
         return Shell.stripEscapes(String(decoding: data, as: UTF8.self)).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)

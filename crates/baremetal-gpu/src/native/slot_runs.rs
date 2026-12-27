@@ -22,6 +22,8 @@ use std::time::Instant;
 
 #[path = "cover_again.rs"]
 mod cover_again;
+#[path = "cover_hold.rs"]
+mod cover_hold;
 #[path = "draw_tables.rs"]
 mod draw_tables;
 #[path = "early_reuse.rs"]
@@ -78,6 +80,8 @@ pub(super) struct SlotRuns<F> {
     loss: Cell<Option<Metric>>,
     /// `BAREMETAL_COVER_AGAIN`.
     again: cover_again::Again,
+    /// `BAREMETAL_COVER_HOLD`.
+    pub(super) hold: cover_hold::Hold,
     reach: RefCell<keep_cover::Reach>,
     /// Whether this submission goes the new way.
     pub(super) on: Cell<bool>,
@@ -117,13 +121,18 @@ impl<F> SlotRuns<F> {
         crate::native::ab::Switch::KeepCoverLocal.mode(self.local)
     }
 
+    /// Whether `BAREMETAL_COVER_HOLD` kept slots over a mapping in the last submission.
+    pub(super) fn held(&self) -> bool {
+        self.hold.held.get()
+    }
+
     pub(super) fn new(mode: PrepMode, light: bool) -> Self {
         Self {
             mode, light, named: baremetal_core::switches::SLOT_NAMED.on(), anew: Cell::new(false),
             copies: baremetal_core::switches::SLOT_COPIES.on(), copied: RefCell::default(),
             threads: slot_threads::Threads::launch(), pieces: baremetal_core::switches::SLOT_PIECES.on(),
             keep: baremetal_core::switches::KEEP_COVER.on(),
-            local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None), again: cover_again::Again::new(),
+            local: PrepMode::read(&baremetal_core::switches::KEEP_COVER_LOCAL), loss: Cell::new(None), again: cover_again::Again::new(), hold: cover_hold::Hold::new(),
             wide: PrepMode::read(&baremetal_core::switches::KEEP_COVER_WIDE), reach: RefCell::default(),
             on: Cell::new(false), pages: RefCell::default(), wanted: RefCell::default(), commands: Cell::new(0),
             differs: Cell::new(0),
@@ -963,6 +972,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let deps = self.batch_dependencies();
             let mut clean = true;
             self.slots.kept.borrow_mut().clear();
+            self.slots.hold.reading(deps.memory);
+            self.note_held(&heaps);
             for (heap, reads, wanted) in &heaps {
                 clean &= if *reads { self.read_heap(heap, wanted) } else { self.read_tables(heap, wanted) };
             }
@@ -973,7 +984,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if clean { self.clean_tables.cover(deps); }
                 break;
             }
-            if clean && self.cover_read(&heaps, deps) { break; }
+            if clean && (self.hold_read(&heaps, deps, round == 2) || self.cover_read(&heaps, deps)) { break; }
         }
         if let Some(rounds) = &rounds { self.tell_rounds(rounds); }
         self.early_read(lists, &heaps);

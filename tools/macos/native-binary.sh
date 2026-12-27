@@ -64,7 +64,7 @@ lift_settings() {
   if [[ ${BAREMETAL_OUTPUT:-1280x720} =~ ^${ws}${dimension}${ws}[xX]${ws}${dimension}${ws}$ ]]; then
     output="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
   fi
-  case $output in 1920x1080|2560x1440|1280x720|1664x936|3840x2160) ;; *) output= ;; esac
+  case $output in 1920x1080|2560x1440|1280x720|1664x936|3840x2160|3456x2160) ;; *) output= ;; esac
   # The f32 the patch writes, in the 9 digits that name it.
   if [[ ${BAREMETAL_RENDER_SCALE-} =~ ^${ws}($float)${ws}$ ]]; then
     scale=$(/usr/bin/perl -e '$s = unpack("f", pack("f", $ARGV[0])); printf("%.9g", $s) if $s >= 0.5 && $s <= 1' "${BASH_REMATCH[1]}")

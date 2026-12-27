@@ -601,7 +601,7 @@ fn a_blank_texture_leaving_after_the_wrap_does_not_skip_another() {
                 assert!(t.realize(key));
             }
             t.sync_dirty_without_probe_deadline();
-            let others = std::mem::replace(&mut t.blank_keys, keys.clone());
+            let others = std::mem::replace(&mut *t.blank_keys, keys.clone());
             t.blank_cursor = 3;
             for &i in written {
                 pool.write(at(i), &[1u8; SIZE]);

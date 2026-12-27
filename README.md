@@ -174,7 +174,7 @@ It copies the newest log, takes your user and computer name out, packs the copy 
 
 ### The launcher app
 
-A Mac app that leads you from your copy of the title to playing it, one step at a time, and then has one big Play button. Choose Smooth, Balanced or Best Picture; it says what each means on your Mac and which one fits it. Ray tracing, sharpness up to 4K, frame generation, the console profile, screen sync and the Main or Beta version are under **More Options**.
+A Mac app that leads you from your copy of the title to playing it, one step at a time, and then has one big Play button. Choose Smooth, Balanced or Best Picture; it says what each means on your Mac and which one fits it. Ray tracing, sharpness up to 4K and the shape of a MacBook screen, frame generation, the console profile, screen sync and the Main or Beta version are under **More Options**.
 
 **Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not signed with a developer account, so macOS stops it the first time: try to open it, then choose **Open Anyway** in **System Settings → Privacy & Security** (on macOS 14 a right-click and **Open** also works). Apple Silicon and macOS 14 or newer.
 

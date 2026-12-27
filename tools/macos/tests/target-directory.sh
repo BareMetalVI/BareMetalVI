@@ -891,6 +891,11 @@ test_series_x_interface_plane() {
   ! grep -q Warning "$root/output" || fail "the lift does not fit the run"
   grep -Fxq "$line" "$RECORD" || fail "the title was not told of the plane"
 
+  # The shape of a MacBook screen is a size like the others.
+  BAREMETAL_OUTPUT=3456x2160 BAREMETAL_RENDER_SCALE=0.5 run_script run-native.sh --console series-x "$input"
+  settings_of_run | grep -Fxq BAREMETAL_OUTPUT=3456x2160 || fail "the lift was not made for 3456x2160"
+  settings_of_run | grep -Fxq "$line" || fail "3456x2160 has no plane"
+
   # Automatic from 32 GB on may be Series X. No size given: the lift is made for 1280x720.
   run_script run-native.sh --console automatic "$input"
   settings_of_run | grep -Fxq "$line" || fail "automatic with 32 GB has no plane"
@@ -927,7 +932,7 @@ test_low_memory_settings() {
     for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
       grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting: $arguments"
     done
-    for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64 BAREMETAL_FRESH_PAGES=1; do
+    for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64 BAREMETAL_COVER_HOLD=1 BAREMETAL_FRESH_PAGES=1; do
       [[ $(grep -c "^$setting\$" "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong $setting: $arguments"
     done
     # The interface's plane reaches the title only: a lift made for it would be a second one.
