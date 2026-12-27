@@ -991,3 +991,82 @@ fn halves_go_there_and_back() {
     }
     assert_eq!(to_half(1e-7), 0);
 }
+
+/// Where the time of a made picture goes: the GPU time each pass takes in a row of 64, with nothing beside it.
+#[test]
+#[ignore = "a measurement, for an optimised program"]
+fn what_a_made_picture_costs() {
+    let Some((m, q)) = gpu() else { return };
+    let each = |f: &mut dyn FnMut(&ProtocolObject<dyn MTLCommandBuffer>, usize)| {
+        let cbs: Vec<_> = (0..96)
+            .map(|n| {
+                let cb = q.commandBuffer().unwrap();
+                f(&cb, n);
+                cb.commit();
+                cb
+            })
+            .collect();
+        let ends: Vec<f64> = cbs
+            .iter()
+            .map(|cb| {
+                cb.waitUntilCompleted();
+                assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+                cb.GPUEndTime()
+            })
+            .collect();
+        // From end to end: a buffer's own time counts what it waits for those before it.
+        (ends[95] - ends[31]) / 64.0 * 1e3
+    };
+    let color = MTLPixelFormat::RGBA8Unorm;
+    for (out, input, color) in [
+        ([1920, 1080], [1280, 720], color),
+        ([2560, 1440], [1920, 1080], color),
+        ([2560, 1440], [1280, 720], color),
+        ([2560, 1440], [960, 540], color),
+        ([2560, 1440], [1920, 1080], MTLPixelFormat::RGB10A2Unorm),
+        ([2560, 1440], [1920, 1080], color),
+        ([2560, 1440], [1920, 1080], MTLPixelFormat::RGBA16Float),
+        ([3840, 2160], [1920, 1080], color),
+    ] {
+        let wants = InterpolateDesc { input, output: out, color, output_format: color, depth: MTLPixelFormat::R32Float, ..desc(color) };
+        let it = Interpolator::new(&m.dev, wants).unwrap();
+        let tex = |f, size| texture(&m, f, size, all_usage(), MTLStorageMode::Private);
+        let p = [tex(color, out), tex(color, out)];
+        let small = picture(&m, &q, out, |x, y| ((x * 7 + y * 13) % 256) as u8);
+        if color == MTLPixelFormat::RGBA8Unorm {
+            let cb = q.commandBuffer().unwrap();
+            let b = cb.blitCommandEncoder().unwrap();
+            // SAFETY: the same format and size.
+            p.iter().for_each(|p| unsafe { b.copyFromTexture_toTexture(&small, p) });
+            b.endEncoding();
+            cb.commit();
+        }
+        let f = Fixed { depth: filled(&m, &q, MTLPixelFormat::R32Float, input, &0.01f32.to_le_bytes().repeat(input[0] * input[1])), output: tex(color, out) };
+        // The road comes nearer: more the lower it is.
+        let mv = motion(&m, &q, input, |x, y| [(x as f32 / input[0] as f32 - 0.5) * -40.0, -40.0 * y as f32 / input[1] as f32]);
+        let to = motion(&m, &q, input, |_, _| [0.0; 2]);
+        let mut cut = crate::present_cut::CutDetector::new(&m.dev).unwrap();
+        let metalfx = each(&mut |cb, n| it.encode(cb, &f.frame(&p[n % 2], &p[(n + 1) % 2], &mv, CAMERA, n == 0)).unwrap());
+        let copied = each(&mut |cb, n| {
+            let b = cb.blitCommandEncoder().unwrap();
+            // SAFETY: the same format and size.
+            unsafe { b.copyFromTexture_toTexture(&f.output, &p[n % 2]) };
+            b.endEncoding();
+        });
+        let moved = each(&mut |cb, _| cut.motion(cb, &mv, &to).unwrap());
+        let luma = each(&mut |cb, n| {
+            cut.luma(cb, &p[n % 2], n % 2).unwrap();
+            cut.compare(cb, n % 2).unwrap();
+        });
+        let mut hold = |edge: bool| {
+            each(&mut |cb, n| {
+                let edge = edge.then(|| crate::present_cut::LowerEdge { older: &p[(n + 1) % 2], newer: &p[n % 2], motion: &mv, part: 1.0, slot: Some(n % 2), road: true });
+                cut.hold(cb, &p[n % 2], &f.output, edge).unwrap();
+            })
+        };
+        let (plain, road) = (hold(false), hold(true));
+        eprintln!(
+            "cost {out:?} from {input:?} {color:?}: MetalFX {metalfx:.2}, copy of a picture {copied:.2}, motion {moved:.2}, luma and compare {luma:.2}, hold {plain:.2}, with the road {road:.2} ms"
+        );
+    }
+}

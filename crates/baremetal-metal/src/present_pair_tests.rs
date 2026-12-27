@@ -95,24 +95,24 @@ fn the_half_interval_is_half_the_median_of_the_last_four_gaps() {
         pace.note(t + ms(at));
     }
     // Last four gaps: 100, 60, 140, 100 -> sorted 60, 100, 100, 140, median 100.
-    assert_eq!(pace.half_interval(), Some(ms(50)));
+    assert_eq!(pace.interval().map(|all| all / 2), Some(ms(50)));
     // Two more gaps of 40 push out the oldest two (100, 60): 140, 100, 40, 40 -> median 70.
     pace.note(t + ms(440));
     pace.note(t + ms(480));
-    assert_eq!(pace.half_interval(), Some(ms(35)));
+    assert_eq!(pace.interval().map(|all| all / 2), Some(ms(35)));
 }
 
 #[test]
 fn there_is_no_pace_until_two_gaps() {
     let mut pace = Pace::default();
     let t = Instant::now();
-    assert_eq!(pace.half_interval(), None);
+    assert_eq!(pace.interval().map(|all| all / 2), None);
     pace.note(t);
-    assert_eq!(pace.half_interval(), None);
+    assert_eq!(pace.interval().map(|all| all / 2), None);
     pace.note(t + ms(100));
-    assert_eq!(pace.half_interval(), None);
+    assert_eq!(pace.interval().map(|all| all / 2), None);
     pace.note(t + ms(200));
-    assert_eq!(pace.half_interval(), Some(ms(50)));
+    assert_eq!(pace.interval().map(|all| all / 2), Some(ms(50)));
 }
 
 /// A gap over [`STALL`] (loading, a pause): the history is dropped and the warm-up starts again.
@@ -335,7 +335,7 @@ fn play(done: &[u64]) -> Vec<Shown> {
         if let Some(due) = spacing.due().filter(|due| *due <= now) {
             shown.push(Real(spacing.real(due).unwrap(), since(due)));
         }
-        let (before, stands) = spacing.finished(n, start + ms(*at), now, true);
+        let (before, stands) = spacing.finished(n, start + ms(*at), now, 1);
         shown.extend(before.map(|n| Real(n, at + 1)));
         shown.extend(stands.map(|_| Generated(n, at + 1)));
         // Half an interval at most, and it was told 1 ms late.
@@ -425,14 +425,14 @@ fn a_pair_handled_late_shows_only_the_real_picture() {
     let start = Instant::now();
     let mut spacing = Spacing::default();
     for n in 0..4 {
-        spacing.finished(n, start + ms(40 * n), start + ms(40 * n), true);
+        spacing.finished(n, start + ms(40 * n), start + ms(40 * n), 1);
     }
-    let (before, stands) = spacing.finished(4, start + ms(160), start + ms(171), true);
+    let (before, stands) = spacing.finished(4, start + ms(160), start + ms(171), 1);
     assert_eq!((before, stands), (Some(3), None));
     assert_eq!(spacing.due(), Some(start + ms(180)));
     // One without a generated picture (the warm-up) is due as any other.
     spacing.real(start + ms(180));
-    assert_eq!(spacing.finished(5, start + ms(200), start + ms(200), false), (None, None));
+    assert_eq!(spacing.finished(5, start + ms(200), start + ms(200), 0), (None, None));
     assert_eq!(spacing.due(), Some(start + ms(220)));
 }
 
@@ -454,4 +454,107 @@ fn the_evenness_is_that_of_whole_pairs() {
     assert!((m.lag_ms - 48.0).abs() < 0.01 && (m.gap_ms - 10.0).abs() < 0.01, "{m:?}");
     assert_eq!((m.late, m.unseen), (1, 1));
     assert_eq!(even.take(), None, "nothing shown since");
+}
+
+/// What the worker shows of pairs with `made` generated pictures, finished at `done` (ms) and told 1 ms
+/// later: the pair, its picture (`made`: the real one) and when. And how many were left out.
+fn play_many(done: &[u64], made: usize) -> (Vec<(usize, usize, f64)>, u64) {
+    let start = Instant::now();
+    let since = |t: Instant| (t - start).as_secs_f64() * 1e3;
+    let (mut spacing, mut shown) = (Spacing::default(), Vec::new());
+    let wait = |spacing: &mut Spacing<usize>, until: Option<Instant>, shown: &mut Vec<_>| {
+        while let Some(due) = spacing.due().filter(|due| until.is_none_or(|until| *due <= until)) {
+            let (n, which) = spacing.next(due).unwrap();
+            shown.push((n, which.map_or(made, |(k, _)| k), since(due)));
+        }
+    };
+    for (n, at) in done.iter().enumerate() {
+        let now = start + ms(at + 1);
+        wait(&mut spacing, Some(now), &mut shown);
+        let (before, stands) = spacing.finished(n, start + ms(*at), now, made);
+        shown.extend(before.map(|n| (n, made, since(now))));
+        shown.extend(stands.map(|_| (n, 0, since(now))));
+    }
+    wait(&mut spacing, None, &mut shown);
+    let real: Vec<_> = shown.iter().filter(|s| s.1 == made).map(|s| s.0).collect();
+    assert_eq!(real, (0..done.len()).collect::<Vec<_>>(), "each real picture once, in order");
+    assert!(shown.is_sorted_by(|a, b| (a.0, a.1) < (b.0, b.1) && a.2 <= b.2), "{shown:?}");
+    assert_eq!(shown.len() - done.len() + spacing.left_out as usize, made * done.len(), "{shown:?}");
+    (shown, spacing.left_out)
+}
+
+/// 3 and 4 pictures a real frame of 48 ms: each stands 16 or 12 ms, across the real ones too.
+#[test]
+fn three_and_four_pictures_are_spread_evenly() {
+    let done = finished([48; 20]);
+    for made in [2, 3] {
+        let (shown, left_out) = play_many(&done, made);
+        assert_eq!(left_out, 2 * made as u64, "the first two pairs have no pace yet");
+        let step = 48.0 / (made + 1) as f64;
+        for w in shown[2..].windows(2) {
+            assert!((w[1].2 - w[0].2 - step).abs() < 0.01, "{made}: {w:?}");
+        }
+    }
+}
+
+/// Real frames of 40 and 56 ms in turn, one of 200, and three at once: no picture stands for less than half
+/// its time but a real one that the next pair pushes on, and the real one is never held back.
+#[test]
+fn uneven_frames_leave_generated_pictures_out_but_no_real_one() {
+    let (shown, left_out) = play_many(&finished((0..40).map(|n| if n % 2 == 0 { 40 } else { 56 })), 3);
+    assert!(left_out <= 6 + 40, "{left_out}: {shown:?}");
+    for w in shown[2..].windows(2).filter(|w| w[0].0 == w[1].0) {
+        assert!((5.9..=18.1).contains(&(w[1].2 - w[0].2)), "{w:?}");
+    }
+    let done = finished([48, 48, 48, 48, 200, 2, 2, 48, 48, 48]);
+    let (shown, _) = play_many(&done, 3);
+    let last = shown.last().unwrap();
+    assert!(last.2 - done[10] as f64 <= 37.1, "no delay is left: {shown:?}");
+}
+
+/// A worker that comes late shows the picture that is due now, not all it missed.
+#[test]
+fn pictures_whose_time_is_over_are_left_out() {
+    let start = Instant::now();
+    let mut spacing = Spacing::default();
+    for n in 0..4 {
+        spacing.finished(n, start + ms(48 * n), start + ms(48 * n), 3);
+    }
+    spacing.left_out = 0;
+    // Pair 3 at 144: due at 156, 168 and the real one at 180.
+    assert_eq!(spacing.next(start + ms(169)), Some((3, Some((2, ms(12))))));
+    assert_eq!((spacing.left_out, spacing.due()), (1, Some(start + ms(180))));
+    assert_eq!(spacing.next(start + ms(180)), Some((3, None)));
+    assert_eq!((spacing.left_out, spacing.due()), (1, None));
+}
+
+#[test]
+fn no_more_pictures_are_made_than_the_screen_shows() {
+    let at = |factor, interval, hz: f64| per_real(factor, Some(ms(interval)), Some(1.0 / hz));
+    // 20 real pictures a second: six refreshes of 120, three of 60.
+    assert_eq!([3, 4].map(|f| at(f, 50, 120.0)), [3, 4]);
+    assert_eq!([3, 4].map(|f| at(f, 50, 60.0)), [3, 3]);
+    // 30 a second: four of 120, two of 60. 50 a second: 2.4 of 120.
+    assert_eq!([3, 4].map(|f| at(f, 33, 120.0)), [3, 4]);
+    assert_eq!([3, 4].map(|f| at(f, 33, 60.0)), [2, 2]);
+    assert_eq!([3, 4].map(|f| at(f, 20, 120.0)), [2, 2]);
+    // Never fewer than without the factor; all of them without a window; two before there is a pace.
+    assert_eq!(at(2, 10, 60.0), 2);
+    assert_eq!((per_real(4, Some(ms(50)), None), per_real(4, None, Some(0.01))), (4, 2));
+    assert_eq!([" 2", "", "3", "4"].map(parse_factor), [Ok(2), Ok(2), Ok(3), Ok(4)]);
+    assert!(parse_factor("5").unwrap_err().contains('5'));
+    assert_eq!(["", "75", " 100"].map(parse_made_size), [Ok(100), Ok(75), Ok(100)]);
+    assert!(["49", "101", "x"].iter().all(|v| parse_made_size(v).is_err()));
+}
+
+/// With several generated pictures the gaps between all of them count, the lag to the first.
+#[test]
+fn the_evenness_counts_every_step_of_a_pair() {
+    let mut even = Evenness::default();
+    for (at, made) in [(1.050, true), (1.062, true), (1.086, true), (1.098, false)] {
+        even.shown(at, made.then_some((1.0, 0.012)));
+    }
+    let m = even.take().unwrap();
+    assert!((m.lag_ms - 50.0).abs() < 0.01 && (m.gap_ms - 16.0).abs() < 0.01, "{m:?}");
+    assert_eq!(m.late, 1);
 }

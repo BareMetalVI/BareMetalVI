@@ -1159,6 +1159,10 @@ metrics! {
     InterpEncodes => ("interp_encodes", Count),
     InterpShown => ("interp_shown", Count),
     InterpGpu => ("interp_gpu", Ms),
+    // Generated pictures made beside the one halfway (`BAREMETAL_PRESENT_INTERPOLATION_FACTOR`).
+    InterpMore => ("interp_more", Count),
+    // Real frames whose made pictures are smaller (`BAREMETAL_PRESENT_MADE_SIZE`).
+    InterpSmaller => ("interp_smaller", Count),
     // Planes of the title's laid over the first one (`BAREMETAL_INTERFACE_PLANE`).
     PlanesOver => ("planes_over", Count),
     // `BAREMETAL_PRESENT_BESIDE`: generated pictures made from a copy of the title's depth (1) or on a queue of their own (2),
@@ -1456,7 +1460,7 @@ impl Metric {
                     | Self::TimerFences | Self::CopyBack | Self::Twin | Self::TwinBits | Self::LampCopies | Self::LampArrays | Self::TwinFastMismatch
                     | Self::PassesCompute | Self::PassesRender | Self::PassesBlit | Self::PassesClear
                     | Self::ClearsFolded | Self::GateEncoders
-                    | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::PresentLag
+                    | Self::InterpEncodes | Self::InterpShown | Self::InterpGpu | Self::InterpMore | Self::InterpSmaller | Self::PresentLag
                     | Self::PlanesOver | Self::InterpEdgePx | Self::InterpRoadPx
                     | Self::InterpBeside | Self::InterpWaits | Self::InterpHeld | Self::InterpShared
                     | Self::OverNeedMb | Self::OverMetalMb

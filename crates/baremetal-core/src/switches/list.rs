@@ -879,11 +879,17 @@ super::switches! {
     PRESENT_BESIDE: Enum = "off", Metal, Experimental, Value,
         "Lets the title work beside made pictures. 1: they read a copy of its depth; 2: on a queue of their own (exp. 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_INTERPOLATION: Enum = "off", Metal, Experimental, Value,
-        "MetalFX picture before each present; check: count, on: show, scene: made without UI (#153, expires 14 days after merge)";
+        "Made pictures. check: count, on: show (MetalFX), scene: by the title's motion, no UI (#153, expires 14 days after merge)";
+    PRESENT_INTERPOLATION_FACTOR: Int = "2", Metal, Experimental, Value,
+        "Pictures shown for each real one, itself counted: 2, 3 or 4 (expires 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_LOWER_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: with scene, a shadow that stands still shows no second edge at the bottom of made pictures (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+        "1: with MORE_METALFX, a still shadow has no second edge at the bottom of made pictures (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+    PRESENT_MORE_METALFX: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: with scene MetalFX makes the pictures, as before: 2 to 4 times the cost at 2x, 5 to 8 at 3x, 4x (expires 2027-01-27)", requires PRESENT_INTERPOLATION;
+    PRESENT_MADE_SIZE: Int = "100", Metal, Experimental, Value,
+        "Width and height of made pictures in percent of the real ones, 50 to 100: cheaper and softer (expires 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_ROAD_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: with scene, mends the edges of made pictures at speed; replaces the lower edge (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+        "1: with MORE_METALFX, mends the edges of made pictures at speed; replaces the lower edge (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
     QUEUE_FENCE: Bool = "off", Metal, Experimental, OnlyOne,
         "1: the command buffers of a queue order their encoders with one fence, not a new one each (#1023, expires 2027-01-08)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,

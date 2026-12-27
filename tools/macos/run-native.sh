@@ -271,8 +271,8 @@ if [[ -n "$hardware_rays" ]]; then
   fi
   preset "--hardware-rays" "${settings[@]}"
 fi
-# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE: no seam at
-# the edges of made pictures at speed.
+# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE
+# counts only where MetalFX makes the pictures (PRESENT_MORE_METALFX=1): no seam at their edges at speed.
 [[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_PRESENT_ROAD_EDGE=1
 # Most 2D parts of the title have fixed sizes, made for 3840x2160: below that the map, the menus and the hints come out twice too
 # large. A plane of their own of that size mends it. The lift bakes it in, so it is set before the lift is looked up; at

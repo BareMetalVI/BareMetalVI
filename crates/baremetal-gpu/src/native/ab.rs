@@ -101,6 +101,8 @@ pub(super) enum Switch {
     TextureHashReuse,
     TextureSplit,
     RoadEdge,
+    PresentFactor,
+    PresentMadeSize,
     PlacedIndex,
     ResidencyDeadList,
     ExactOrder,
@@ -114,7 +116,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 96] = [
+    const ALL: [(Self, switches::Switch); 98] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -202,6 +204,8 @@ impl Switch {
         (Self::TextureHashReuse, switches::TEXTURE_HASH_REUSE),
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
+        (Self::PresentFactor, switches::PRESENT_INTERPOLATION_FACTOR),
+        (Self::PresentMadeSize, switches::PRESENT_MADE_SIZE),
         (Self::PlacedIndex, switches::PLACED_INDEX),
         (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
         (Self::ExactOrder, switches::EXACT_ORDER),
@@ -426,6 +430,10 @@ impl Schedule {
                 Switch::FenceOfflock => registered.on(),
                 // Only a run started with it logs when its pictures came up, or what it changed in them.
                 Switch::DisplaySync | Switch::LowerEdge | Switch::RoadEdge => registered.on(),
+                // 1 is the value of the launch, 0 is 100.
+                Switch::PresentMadeSize => !matches!(registered.value().trim(), "" | "100"),
+                // 1 is the value of the launch, 0 is 2.
+                Switch::PresentFactor => matches!(registered.value().trim(), "3" | "4"),
                 // The index takes in the placements from the start on.
                 Switch::PlacedIndex => PrepMode::read(&switches::PLACED_INDEX) != PrepMode::Off,
                 // An Enum: only `1` hands anything over, and only with the switch that frees on that thread.
@@ -607,6 +615,8 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::present::set_lower_edge(Switch::LowerEdge.selected(overrides));
         baremetal_metal::gfx::hold_placed_let_go(Switch::PlacedLetGo.selected(overrides) == Some(false));
         baremetal_metal::present::set_road_edge(Switch::RoadEdge.selected(overrides));
+        baremetal_metal::present::set_made_size(Switch::PresentMadeSize.selected(overrides));
+        baremetal_metal::present::set_factor(Switch::PresentFactor.selected(overrides));
         thread::set_sound_level(
             Switch::SoundThreads.selected(overrides).map(|on| u8::from(on) + u8::from(Switch::SoundBelow.selected(overrides) == Some(true))),
         );
