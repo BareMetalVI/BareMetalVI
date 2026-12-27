@@ -24,11 +24,16 @@
 //!
 //! From the first refusal to the next pass without one the title also takes all texture levels away that it can, new ones
 //! included. In a pool that stays full that is minutes of flat roads, so they may keep a part of it ([`before_pass`],
-//! `BAREMETAL_STREAM_SQUEEZE_FLOOR_MB`): which levels, the title still chooses by what matters most.
+//! `BAREMETAL_STREAM_SQUEEZE_FLOOR_MB`): which levels, the title still chooses by what matters most. Down to that part they
+//! go at once, though, and come back when a pass goes without a refusal, which fills the pool again: the wall in front of
+//! a player who stands still lost and got its detail every few seconds. With `BAREMETAL_STREAM_SQUEEZE_STEP_MB` they give
+//! way bit by bit ([`keep`]), so that only the least important go and the others stay; not while the title holds its world
+//! until things have come: those need the room at once, or [`go_on`] would make the pool larger for them.
 
 use super::{FRAMES, PAGE, Physical, Pool, Slice, map, physical};
 use baremetal_core::switches::STREAM_POOL_STARVED;
 use baremetal_core::switches::STREAM_SQUEEZE_FLOOR_MB;
+use baremetal_core::switches::STREAM_SQUEEZE_STEP_MB;
 use baremetal_gpu::frame_time::{Metric, count, maximum};
 use baremetal_loader::stream_pool::{Books, CATEGORIES, Squeeze, Stop};
 use std::ops::Range;
@@ -351,6 +356,15 @@ fn watch() {
     }
 }
 
+/// Whether the title holds its world until things have come, by [`Stop::held`] and [`Stop::forced`].
+///
+/// # Safety
+/// `hold`'s promise, for both.
+unsafe fn waits(held: usize, forced: usize) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { read::<u8>(held) >= 2 || read::<u8>(forced) != 0 }
+}
+
 /// The regulator whose next pass may end the program, which the calling thread is about to run. The title's other
 /// conditions are not looked at, as they are known in the pass only: how many things are missing, and whether one loads.
 ///
@@ -359,7 +373,7 @@ fn watch() {
 unsafe fn stopping(books: &Books, stop: &Stop) -> Option<usize> {
     // SAFETY: the caller's promise; the title makes the regulator before it sets the pointer.
     unsafe {
-        let waits = read::<u8>(stop.held) >= 2 || read::<u8>(stop.forced) != 0;
+        let waits = waits(stop.held, stop.forced);
         let regulator = read::<usize>(stop.regulator);
         (waits
             && read::<u8>(books.refused) != 0
@@ -429,8 +443,8 @@ pub fn go_on(stop: &Stop) {
 /// What the last pass of the title's regulator found.
 struct Pass {
     at: Instant,
-    /// Since when the title takes texture levels away, if it does.
-    squeezed: Option<Instant>,
+    /// Since when the title takes texture levels away, if it does, and how many bytes of them there were.
+    squeezed: Option<(Instant, u64)>,
     /// Bytes of texture levels and of everything else in the pool.
     held: [u64; 2],
 }
@@ -439,7 +453,7 @@ struct Pass {
 /// regulator, on the thread that runs it.
 pub fn before_pass(squeeze: &Squeeze) {
     static LAST: Mutex<Option<Pass>> = Mutex::new(None);
-    static FLOOR: OnceLock<u64> = OnceLock::new();
+    static VALUES: OnceLock<[Option<u64>; 2]> = OnceLock::new();
     let (Some((_, books)), Ok(mut last)) = (ASKED.get(), LAST.try_lock()) else {
         return;
     };
@@ -455,10 +469,10 @@ pub fn before_pass(squeeze: &Squeeze) {
     };
     let now = Instant::now();
     let held = [levels, used.saturating_sub(levels)];
-    let mut squeezed = on.then_some(now);
+    let mut squeezed = on.then_some((now, levels));
     if let Some(last) = &*last {
-        if let (true, Some(since)) = (on, last.squeezed) {
-            squeezed = Some(since);
+        if let (true, Some((since, began))) = (on, last.squeezed) {
+            squeezed = Some((since, began));
             count(Metric::StreamSqueezeMs, (now - last.at).as_millis() as u64);
             maximum(Metric::StreamSqueezeLongest, (now - since).as_millis() as u64);
         }
@@ -468,17 +482,33 @@ pub fn before_pass(squeeze: &Squeeze) {
     }
     count(Metric::StreamRefusedPasses, refused.into());
     *last = Some(Pass { at: now, squeezed, held });
-    let floor = *FLOOR.get_or_init(|| {
-        STREAM_SQUEEZE_FLOOR_MB
-            .var()
-            .ok()
-            .and_then(|mb| mb.trim().parse::<u32>().ok())
-            .map_or(0, |mb| u64::from(mb) << 20)
+    let [floor, step] = *VALUES.get_or_init(|| {
+        let bytes = |mb: Option<String>| Some(u64::from(mb?.trim().parse::<u32>().ok()?) << 20);
+        // A step of 0 would keep all levels for ever.
+        [bytes(STREAM_SQUEEZE_FLOOR_MB.var().ok()), bytes(STREAM_SQUEEZE_STEP_MB.var().ok()).filter(|&step| step != 0)]
     });
-    if floor != 0 {
-        // SAFETY: as above; the title only reads it.
-        unsafe { (squeeze.room as *mut u64).write_volatile(room(budget, used, levels, floor)) };
+    let floor = floor.unwrap_or(0);
+    let ours = floor != 0 || step.is_some();
+    // SAFETY: `hold`'s promise.
+    let step = step.filter(|_| !unsafe { waits(squeeze.held, squeeze.forced) });
+    let (since, began) = squeezed.unwrap_or((now, levels));
+    let keep = keep(began, floor, step, now - since);
+    if on {
+        maximum(Metric::StreamLevelsSparedMb, (keep - floor) >> 20);
     }
+    if ours {
+        // SAFETY: as above; the title only reads it.
+        unsafe { (squeeze.room as *mut u64).write_volatile(room(budget, used, levels, keep)) };
+    }
+}
+
+/// How many bytes of texture levels may stay `passed` after the title began to take them away, when there were `began`:
+/// `floor` at once, or `step` fewer each second down to it.
+fn keep(began: u64, floor: u64, step: Option<u64>, passed: Duration) -> u64 {
+    step.map_or(floor, |step| {
+        let gone = (u128::from(step) * passed.as_millis() / 1000) as u64;
+        began.saturating_sub(gone).max(floor)
+    })
 }
 
 /// [`Squeeze::room`] with which `levels` bytes of texture levels shrink to `floor` and no further. Never more than the pool
@@ -780,6 +810,13 @@ mod tests {
         assert_eq!(change(1980, 170, 256), 20);
         assert_eq!(change(1800, 170, 256), 86);
         assert_eq!(change(100, 170, 1), -100);
+    }
+
+    #[test]
+    fn texture_levels_give_way_at_once_or_bit_by_bit() {
+        let keep = |step, ms| keep(500 << 20, 256 << 20, step, Duration::from_millis(ms)) >> 20;
+        assert_eq!([0, 100, 60_000].map(|ms| keep(None, ms)), [256; 3]);
+        assert_eq!([0, 500, 2000, 4000, 60_000].map(|ms| keep(Some(64 << 20), ms)), [500, 468, 372, 256, 256]);
     }
 
     #[test]

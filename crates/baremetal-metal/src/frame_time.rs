@@ -1141,6 +1141,8 @@ metrics! {
     StreamRefusedPasses => ("stream_refused_passes", Count),
     StreamLevelsOut => ("stream_levels_out_kib", Count),
     StreamOthersOut => ("stream_others_out_kib", Count),
+    // `BAREMETAL_STREAM_SQUEEZE_STEP_MB`: how much more than the floor the levels may keep while they are taken away.
+    StreamLevelsSparedMb => ("stream_levels_spared_mb", Count),
     // `BAREMETAL_POOL_CHUNKS`: pieces of the title's pools made into Metal buffers, and how long that took.
     PieceWrap => ("piece_wrap", Ms),
     PiecesWrapped => ("pieces_wrapped", Count),
@@ -1400,7 +1402,10 @@ impl Metric {
                     | Self::TargetsPackReadKb | Self::TargetsPackedMb | Self::TargetsPackSavedMb | Self::TargetsPackWrong
                     | Self::FollowTrimmedKb | Self::RtRoomsMade | Self::RtRoomsFreedKb
                     | Self::LostWraps | Self::LostWrapsKept | Self::LostWrapsUnseen
-                    | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved | Self::PieceWrap | Self::PiecesWrapped
+                    | Self::StreamPoolOut | Self::StreamPoolFull | Self::StreamPoolUnforeseen | Self::StreamPoolStarved
+                    | Self::StreamPoolStops | Self::StreamPoolBeyond | Self::StreamSqueezeMs | Self::StreamSqueezeLongest
+                    | Self::StreamRefusedPasses | Self::StreamLevelsOut | Self::StreamOthersOut | Self::StreamLevelsSparedMb
+                    | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
                     | Self::FreshPagesMb
                     | Self::ExactOrder | Self::ExactOrderLeft | Self::ExactOrderMissing | Self::ExactOrderUnseen

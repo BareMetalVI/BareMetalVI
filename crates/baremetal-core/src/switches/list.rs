@@ -147,6 +147,8 @@ super::switches! {
         "A title stuck without a world in a full STREAM_POOL_MB pool gets up to 256 MB beyond its limit; 0: never", requires STREAM_POOL_MB;
     STREAM_SQUEEZE_FLOOR_MB: Int = "unset", Hle, Experimental, Value,
         "MB of texture levels the title keeps when a full pool makes it drop them; 0: only counted (expires 2027-01-26)", requires STREAM_POOL_MB;
+    STREAM_SQUEEZE_STEP_MB: Int = "unset", Hle, Experimental, Value,
+        "MB of texture levels a full pool takes in a second, down to that floor; else all at once (expires 2027-01-27)", requires STREAM_SQUEEZE_FLOOR_MB;
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
         "Logs the first 8 floats of each convolution DSP stream's own impulse response at activation";
     TRACE_DSTORAGE_FILES: Bool = "off", Hle, Diagnostic, Set,
