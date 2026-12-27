@@ -804,6 +804,8 @@ super::switches! {
         "1: the encode thread frees the textures and buffers finished command buffers held (#1023, expires 2027-01-08)", requires ENCODE_THREAD;
     ENCODE_PASSES: Enum = "off", Metal, Experimental, Value,
         "1: with ENCODE_THREAD, it makes whole render passes, dispatches and frees; verify: compares (expires 2027-01-25)";
+    ENCODE_SUBMISSION: Enum = "off", Metal, Experimental, Value,
+        "1: that thread builds a submission's pass lists and encodes them whole; verify: compares (expires 2027-01-27)", requires ENCODE_THREAD;
     ENCODE_THREAD: Enum = "off", Metal, Experimental, Value,
         "1: a thread makes and commits the Metal calls a submission records; inline: at commit (#1023, expires 2027-01-07)";
     FAST_ORDER: Enum = "0", Metal, Experimental, Value,

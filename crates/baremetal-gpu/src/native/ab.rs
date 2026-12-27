@@ -61,6 +61,7 @@ pub(super) enum Switch {
     KeepTypedViews,
     EncodeDispatches,
     EncodePasses,
+    EncodeSubmission,
     SlotCopies,
     SyncNamedAhead,
     SlotNamed,
@@ -109,7 +110,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 91] = [
+    const ALL: [(Self, switches::Switch); 92] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -158,6 +159,7 @@ impl Switch {
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
         (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
         (Self::EncodePasses, switches::ENCODE_PASSES),
+        (Self::EncodeSubmission, switches::ENCODE_SUBMISSION),
         (Self::SlotCopies, switches::SLOT_COPIES),
         (Self::SyncNamedAhead, switches::SYNC_NAMED_AHEAD),
         (Self::SlotNamed, switches::SLOT_NAMED),
@@ -235,12 +237,13 @@ impl Switch {
         (off == on).then_some(on)
     }
 
-    /// Off in a phase with `BAREMETAL_EXACT_FENCES`, whose fences the encode thread does not know.
-    fn encode_passes(overrides: Overrides) -> Option<bool> {
+    /// [`Self::selected`], but off in a phase with `BAREMETAL_EXACT_FENCES`, whose fences the encode
+    /// thread does not know.
+    fn unfenced(self, overrides: Overrides) -> Option<bool> {
         if Self::ExactFences.selected(overrides) == Some(true) {
             return Some(false);
         }
-        Self::EncodePasses.selected(overrides)
+        self.selected(overrides)
     }
 
     fn resolve(overrides: Overrides, switch: Self, launch: bool) -> bool {
@@ -577,7 +580,8 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
         baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
-        baremetal_metal::gfx::set_encode_passes(Switch::encode_passes(overrides));
+        baremetal_metal::gfx::set_encode_passes(Switch::EncodePasses.unfenced(overrides));
+        baremetal_metal::gfx::set_encode_submission(Switch::EncodeSubmission.unfenced(overrides));
         baremetal_metal::gfx::set_encode_let_go(Switch::EncodeLetGo.selected(overrides));
         baremetal_metal::gfx::set_barrier_after(Switch::BarrierAfter.selected(overrides));
         baremetal_metal::gfx::set_check_early(Switch::CheckEarly.selected(overrides));
@@ -827,13 +831,15 @@ mod tests {
     #[test]
     fn exact_fences_keep_the_passes_with_the_submitting_thread() {
         for (set, passes) in [
-            ("ENCODE_PASSES=1", Some(true)),
-            ("ENCODE_PASSES=1,EXACT_FENCES=0", Some(true)),
-            ("ENCODE_PASSES=1,EXACT_FENCES=1", Some(false)),
+            ("ENCODE_PASSES=1,ENCODE_SUBMISSION=1", Some(true)),
+            ("ENCODE_PASSES=1,ENCODE_SUBMISSION=1,EXACT_FENCES=0", Some(true)),
+            ("ENCODE_PASSES=1,ENCODE_SUBMISSION=1,EXACT_FENCES=1", Some(false)),
             ("EXACT_FENCES=1", Some(false)),
             ("EXACT_FENCES=0", None),
         ] {
-            assert_eq!(Switch::encode_passes(Schedule::parse_set(set).unwrap()), passes, "{set}");
+            for switch in [Switch::EncodePasses, Switch::EncodeSubmission] {
+                assert_eq!(switch.unfenced(Schedule::parse_set(set).unwrap()), passes, "{set}");
+            }
         }
     }
 

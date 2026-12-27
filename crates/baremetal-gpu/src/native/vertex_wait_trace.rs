@@ -7,7 +7,7 @@ thread_local! {
     pub(in crate::native) static CAPTURE: RefCell<Option<Vec<Metric>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn enabled() -> bool {
+pub(in crate::native) fn enabled() -> bool {
     #[cfg(test)]
     if CAPTURE.with_borrow(Option::is_some) {
         return true;

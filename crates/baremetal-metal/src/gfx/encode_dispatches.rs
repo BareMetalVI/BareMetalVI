@@ -265,7 +265,7 @@ impl Metal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::encode_draws::{
         DRAWS,
         tests::{Reader, Switched, target, triangle},
@@ -287,7 +287,7 @@ mod tests {
             root.out[at] = root.out[at] * 3 + uint(root.n);
         }";
 
-    fn step(metal: &Metal) -> Pipeline {
+    pub(in crate::gfx::rec) fn step(metal: &Metal) -> Pipeline {
         let source = NSString::from_str(STEP);
         let library = metal.dev.newLibraryWithSource_options_error(&source, None);
         let function = library
@@ -300,7 +300,7 @@ mod tests {
     }
 
     /// `out[at] = out[at] * 3 + n`, after everything before it.
-    fn dispatch<'a>(
+    pub(in crate::gfx::rec) fn dispatch<'a>(
         metal: &Metal,
         pipeline: &'a Pipeline,
         (out, at): (&'a Buffer, *mut u8),

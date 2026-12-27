@@ -1018,6 +1018,17 @@ metrics! {
     EncodePassesMoved => ("encode_passes_moved", Count),
     EncodePassesChecked => ("encode_passes_checked", Count),
     EncodePassesDiffers => ("encode_passes_differs", Count),
+    // `BAREMETAL_ENCODE_SUBMISSION`: submissions whose passes the encode thread made and encoded, its
+    // time for them (it has the `enc_` ones in it), how long the submitting thread waited because too
+    // many were on their way, those it encoded itself all the same, and those with a pass refused
+    // once it was too late to say so. `verify`: passes compared, and submissions encoded differently.
+    Frozen => ("frozen", Count),
+    FrozenMs => ("frozen_ms", Ms),
+    FrozenWait => ("frozen_wait", Ms),
+    FrozenNot => ("frozen_not", Count),
+    FrozenLate => ("frozen_late", Count),
+    FrozenChecked => ("frozen_checked", Count),
+    FrozenChanged => ("frozen_changed", Count),
     EncodeDraws => ("encode_draws", Ms),
     EncodeDrawsMoved => ("encode_draws_moved", Count),
     EncodeDrawsBack => ("encode_draws_back", Ms),
@@ -1310,6 +1321,8 @@ impl Metric {
                     | Self::HeapSets | Self::SetCommit | Self::SetAdds | Self::SetRemoves
                     | Self::ResidencyDeadListed | Self::ResidencyWalkSkipped | Self::ResidencyDeadMismatch
                     | Self::EncodePassesChecked | Self::EncodePassesDiffers
+                    | Self::Frozen | Self::FrozenMs | Self::FrozenWait | Self::FrozenNot | Self::FrozenLate
+                    | Self::FrozenChecked | Self::FrozenChanged
                     | Self::HitSkip | Self::HitSkipChecked | Self::HitSkipAsked | Self::SecondForm | Self::SecondShort
                     | Self::LightLayersPasses | Self::LightLayers | Self::WholeWires
                     | Self::CoveredGone | Self::NotesGone | Self::CoveredLevels | Self::CoveredUnsure | Self::CoveredDispatch | Self::CoveredDraw

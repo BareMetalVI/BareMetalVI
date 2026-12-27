@@ -142,7 +142,7 @@ impl Bench {
     /// Submits `made`, to run once `waits` are at their values.
     pub(super) fn send(&self, made: Rc<dyn Any>, waits: &[(&Fence, u64)]) {
         self.serial.set(self.serial.get() + 1);
-        let passes = [Pass::Structures(made)];
+        let passes = [Pass::Structures(&*made)];
         let work = PassSubmission {
             waits,
             passes: &passes,
@@ -353,12 +353,14 @@ fn a_ray_query_finds_the_title_s_triangles_through_the_header() {
     finds_the_title_s_triangles();
 }
 
-/// `BAREMETAL_ENCODE_THREAD`: its recorder must answer every call a structure encoder gets.
+/// `BAREMETAL_ENCODE_THREAD`: its recorder must answer every call a structure encoder gets. With
+/// `BAREMETAL_ENCODE_SUBMISSION` that thread makes these calls itself.
 #[test]
 fn builds_made_on_the_encode_thread_are_found_too() {
-    set_encode_thread(Some(true));
-    finds_the_title_s_triangles();
-    set_encode_thread(None);
+    for live in [1, 2, 3] {
+        let _whole = rec::encode_submission::tests::Whole::at(live);
+        finds_the_title_s_triangles();
+    }
 }
 
 fn finds_the_title_s_triangles() {
@@ -1317,14 +1319,16 @@ fn is_refitted_alike_on_the_encode_thread(rounds: u32) {
         .collect();
     let mut without = None;
     for round in 0..=rounds {
-        set_encode_thread(Some(round > 0));
+        // From the second on the encode thread makes the calls, then the passes as well.
+        let live = 1 + (round.saturating_sub(1) % 3) as u8;
+        let whole = (round > 0).then(|| rec::encode_submission::tests::Whole::at(live));
         let a = Bench::refitting().expect("as the one above");
         for (t, full) in full.iter().enumerate() {
             let flags = if t == 0 { ALLOW_UPDATE } else { UPDATE };
             let met = a.frame(flags, sheet(&a, time(t)));
             assert_same(&met, full, &format!("round {round}, update {t}"));
         }
-        set_encode_thread(None);
+        drop(whole);
         let c = a.refits();
         assert!(c.refits > 0 && c.full(refit::Why::Due) > 0, "{c}");
         let c = c.to_string();
@@ -1334,7 +1338,7 @@ fn is_refitted_alike_on_the_encode_thread(rounds: u32) {
 
 #[test]
 fn a_refit_made_on_the_encode_thread_hits_the_same() {
-    is_refitted_alike_on_the_encode_thread(1);
+    is_refitted_alike_on_the_encode_thread(3);
 }
 
 #[test]

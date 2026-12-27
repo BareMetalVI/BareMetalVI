@@ -8,6 +8,8 @@ use baremetal_backend::guest_descriptor::GuestEntry;
 #[cfg(target_os = "macos")]
 #[path = "exact_order_tests.rs"]
 mod exact_order_tests;
+#[path = "frozen_tests.rs"]
+mod frozen_tests;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
@@ -69,6 +71,8 @@ pub(in crate::native) struct Recording {
     captured_passes: RefCell<Vec<CapturedPass>>,
     /// What the passes of the next submission wait for, where the host says it.
     waits: RefCell<Option<Vec<Vec<usize>>>>,
+    /// When set, the passes of a submission are made later: what it does with what makes them.
+    later: RefCell<Option<Box<dyn Fn(frozen_tests::Later)>>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedPass {
@@ -596,6 +600,12 @@ impl GraphicsBackend for Recording {
             }
         }
         Ok(())
+    }
+    fn takes_passes_later(&self, _: usize) -> bool {
+        self.later.borrow().is_some()
+    }
+    unsafe fn submit_passes_later(&self, _: &(), later: LaterPasses<'_, Self>) -> Result<(), SubmitFailure> {
+        self.send_later(later)
     }
 }
 

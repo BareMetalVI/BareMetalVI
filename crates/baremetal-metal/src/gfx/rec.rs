@@ -33,6 +33,8 @@ pub(super) mod encode_draws;
 pub(crate) mod encode_let_go;
 #[path = "encode_passes.rs"]
 pub(super) mod encode_passes;
+#[path = "encode_submission.rs"]
+pub(super) mod encode_submission;
 
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
@@ -232,6 +234,7 @@ define_class!(
         }
         #[unsafe(method_id(computeCommandEncoderWithDispatchType:))]
         fn begin_compute_typed(&self, kind: MTLDispatchType) -> Option<Retained<Self>> {
+            self.note([kind.0 as u64]);
             self.push(move |p| {
                 p.begin(
                     p.cb.computeCommandEncoderWithDispatchType(kind)
@@ -264,6 +267,7 @@ define_class!(
         }
         #[unsafe(method_id(blitCommandEncoder))]
         fn begin_blit(&self) -> Option<Retained<Self>> {
+            self.note([]);
             self.push(|p| p.begin(p.cb.blitCommandEncoder().map(Encoder::Blit)));
             Some(self.retain())
         }
@@ -282,6 +286,7 @@ define_class!(
         }
         #[unsafe(method_id(accelerationStructureCommandEncoder))]
         fn begin_structures(&self) -> Option<Retained<Self>> {
+            self.note([]);
             self.push(|p| {
                 p.begin(
                     p.cb.accelerationStructureCommandEncoder()
@@ -302,6 +307,7 @@ define_class!(
         }
         #[unsafe(method(useResidencySet:))]
         fn use_residency_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+            self.note([at(set)]);
             let set = set.retain();
             self.push(move |p| p.cb.useResidencySet(&set));
         }
@@ -445,7 +451,8 @@ define_class!(
             size: usize,
         ) {
             let (from, to) = (from.retain(), to.retain());
-            self.blit(move |e| unsafe {
+            let with = [at(&*from), from_offset as u64, at(&*to), to_offset as u64, size as u64];
+            self.blit(with, move |e| unsafe {
                 e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                     &from,
                     from_offset,
@@ -458,7 +465,8 @@ define_class!(
         #[unsafe(method(fillBuffer:range:value:))]
         fn fill_buffer(&self, buf: &Buf, range: NSRange, value: u8) {
             let buf = buf.retain();
-            self.blit(move |e| e.fillBuffer_range_value(&buf, range, value));
+            let with = [at(&*buf), range.location as u64, range.length as u64, value.into()];
+            self.blit(with, move |e| e.fillBuffer_range_value(&buf, range, value));
         }
         #[unsafe(method(copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:))]
         fn copy_to_texture(
@@ -474,8 +482,10 @@ define_class!(
             origin: MTLOrigin,
             options: MTLBlitOption,
         ) {
+            let with = [offset as u64, row as u64, image as u64, at(to), slice as u64, level as u64, options.0 as u64];
+            let with = with.into_iter().chain(self::size(size)).chain(place(origin)).chain(alike(from));
             let (from, to) = (from.retain(), to.retain());
-            self.blit(move |e| unsafe {
+            self.blit(with, move |e| unsafe {
                 e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                     &from, offset, row, image, size, &to, slice, level, origin, options)
             });
@@ -494,8 +504,10 @@ define_class!(
             image: usize,
             options: MTLBlitOption,
         ) {
+            let with = [at(from), slice as u64, level as u64, offset as u64, row as u64, image as u64, options.0 as u64];
+            let with = with.into_iter().chain(self::size(size)).chain(place(origin)).chain(alike(to));
             let (from, to) = (from.retain(), to.retain());
-            self.blit(move |e| unsafe {
+            self.blit(with, move |e| unsafe {
                 e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                     &from, slice, level, origin, size, &to, offset, row, image, options)
             });
@@ -514,7 +526,9 @@ define_class!(
             to_origin: MTLOrigin,
         ) {
             let (from, to) = (from.retain(), to.retain());
-            self.blit(move |e| unsafe {
+            let with = [from_slice as u64, from_level as u64, at(&*to), to_slice as u64, to_level as u64];
+            let with = with.into_iter().chain(place(from_origin)).chain(self::size(size)).chain(place(to_origin)).chain(shown(&from));
+            self.blit(with, move |e| unsafe {
                 e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                     &from, from_slice, from_level, from_origin, size, &to, to_slice, to_level, to_origin)
             });
@@ -803,8 +817,27 @@ fn at<T: ?Sized>(object: &T) -> u64 {
     std::ptr::from_ref(object).cast::<u8>() as u64
 }
 
+/// [`at`] for a buffer of a texture copy. One only the GPU sees is the scratch of a depth plane,
+/// which is made for the pass: its length has to do.
+fn alike(buf: &Buf) -> impl Iterator<Item = u64> {
+    std::iter::once_with(move || match buf.storageMode() {
+        MTLStorageMode::Private => buf.length() as u64,
+        _ => at(buf),
+    })
+}
+
+/// [`at`] for the texture of a copy, which may be a view of another format made for that copy.
+fn shown(t: &Tex) -> [u64; 2] {
+    let format = |parent: &Tex| [at(parent), t.pixelFormat().0 as u64];
+    t.parentTexture().map_or([at(t), 0], |parent| format(&parent))
+}
+
 fn size(s: MTLSize) -> [u64; 3] {
     [s.width, s.height, s.depth].map(|v| v as u64)
+}
+
+fn place(o: MTLOrigin) -> [u64; 3] {
+    [o.x, o.y, o.z].map(|v| v as u64)
 }
 
 /// What of a render pass's descriptor `gfx` sets, for the notes.
@@ -881,7 +914,9 @@ impl Recorder {
         });
     }
 
-    fn blit(&self, call: impl FnOnce(&BlitEncoder)) {
+    #[track_caller]
+    fn blit(&self, with: impl IntoIterator<Item = u64>, call: impl FnOnce(&BlitEncoder)) {
+        self.note(with);
         self.push(move |p| {
             if let Encoder::Blit(e) = &p.on {
                 call(e)
@@ -942,14 +977,21 @@ fn noted<E>(cb: &CommandBuffer, make: impl FnOnce(&E)) -> (Calls, Vec<u64>) {
     )
 }
 
-/// Makes the `call`s of an encoder of structures: now, or when it is replayed.
-pub(super) fn structures(e: &StructureEncoder, call: impl FnOnce(&StructureEncoder) + 'static) {
+/// Makes the `call`s of an encoder of structures: now, or when it is replayed. `with`: what tells
+/// them apart, for the notes.
+#[track_caller]
+pub(super) fn structures(
+    e: &StructureEncoder,
+    with: impl IntoIterator<Item = u64>,
+    call: impl FnOnce(&StructureEncoder) + 'static,
+) {
     let object: &objc2::runtime::AnyObject = e.as_ref();
     if object.class() != Recorder::class() {
         return call(e);
     }
     // SAFETY: `e` is a `Recorder`, by its class.
     let this = unsafe { &*std::ptr::from_ref(e).cast::<Recorder>() };
+    this.note(with);
     this.push(move |p| {
         if let Encoder::Structures(e) = &p.on {
             call(e)
@@ -1063,8 +1105,28 @@ pub fn hold_encode_thread() -> mpsc::Sender<()> {
     release
 }
 
+/// Tests: runs `call` on the encode thread, behind what was handed off before.
+#[cfg(test)]
+fn on_encode_thread(call: impl FnOnce() + 'static) {
+    let queue = MTLCreateSystemDefaultDevice().unwrap().newCommandQueue();
+    let cb = record(queue.unwrap().commandBuffer().unwrap(), Mode::Thread);
+    recorder_of(&cb).unwrap().push(move |_| call());
+    cb.commit();
+}
+
+/// Waits until `done`, asked again whenever the encoder thread is through with a command buffer.
+pub fn wait_handed_off(mut done: impl FnMut() -> bool) {
+    let mut pending = PENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !done() {
+        // The limit is for work that a test's backend keeps instead of the encoder thread.
+        let woken = PENDING.1.wait_timeout(pending, Duration::from_millis(100));
+        pending = woken.unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
 /// Waits until everything handed off is committed, at most `limit`; whether it is. The encoder
-/// thread takes no lock of ours but [`PENDING`]'s, so any may be held here.
+/// thread takes no lock of ours but [`PENDING`]'s and [`super::flights`]', under which nobody waits
+/// for it, so any other may be held here.
 pub(super) fn drain(limit: Duration) -> bool {
     let pending = PENDING.0.lock().unwrap_or_else(|e| e.into_inner());
     if *pending == 0 {

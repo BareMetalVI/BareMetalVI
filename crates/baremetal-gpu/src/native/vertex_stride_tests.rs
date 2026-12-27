@@ -10,7 +10,7 @@ use crate::native::host::NativeHost;
 use crate::native::list::{Binding, Cmd, NativeList};
 use crate::native::memory::{PoolInfo, PoolObserver};
 use crate::native::shaders::translate;
-use crate::native::vertex_stride::{FADES, again, layout_streams, pair};
+use crate::native::vertex_stride::{FADES, again, form, layout_streams, pair};
 use crate::native::vertex_tests::Capture;
 use crate::object::{This, slot};
 use baremetal_backend::resources::*;
@@ -138,8 +138,7 @@ fn a_draw_that_meets_another_stride_asks_for_the_open_form_and_takes_it_once_mad
 
     host.met_strides
         .borrow_mut()
-        .forms
-        .insert(own.0, (first.clone(), Some(open.clone())));
+        .insert(&first, Some(open.clone()));
     let opened = |strides: [u32; 2]| (Rc::as_ptr(&open) as usize, strides.map(Some).to_vec());
     assert_eq!(plain([24, 8]), opened([24, 8]));
     assert_eq!(
@@ -217,7 +216,7 @@ fn the_open_form_is_made_while_the_title_records_with_the_first() {
             let met = t.host.met_strides.borrow();
             assert_eq!(met.asked.len(), usize::from(!taken));
             assert_eq!(
-                std::ptr::eq(met.form(pso, taken), &**pso),
+                std::ptr::eq(form(&met.forms, pso, taken), &**pso),
                 !taken,
                 "the open form is another pipeline"
             );

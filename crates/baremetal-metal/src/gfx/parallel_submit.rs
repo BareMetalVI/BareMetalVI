@@ -4,17 +4,19 @@ use crate::backend::BarrierBefore;
 use crate::pass_timing::{Class, Facts};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
-struct WorkerShared<'a> {
-    dev: &'a ProtocolObject<dyn MTLDevice>,
-    gate_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
-    gates_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
-    default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
-    set_on_queue: bool,
-    fence_on_barrier: bool,
-    narrow_mode: compute_barriers::Mode,
-    batch_gates: bool,
-    concurrent: bool,
-    dedup: bool,
+pub(super) struct WorkerShared<'a> {
+    pub(super) dev: &'a ProtocolObject<dyn MTLDevice>,
+    pub(super) gate_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) gates_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
+    pub(super) set_on_queue: bool,
+    pub(super) fence_on_barrier: bool,
+    pub(super) narrow_mode: compute_barriers::Mode,
+    pub(super) batch_gates: bool,
+    pub(super) concurrent: bool,
+    pub(super) dedup: bool,
+    pub(super) early: check_early::Mode,
+    pub(super) log_targetless: bool,
 }
 
 // SAFETY: Every reference in `WorkerShared` points to a thread-safe Metal object (`MTLDevice`,
@@ -384,6 +386,8 @@ impl Metal {
             batch_gates,
             concurrent,
             dedup: encode_dedup(),
+            early: check_early::Mode::Off,
+            log_targetless: false,
         };
         let queue_event = crate::encode_parallel::SendRef(&*queue.2);
         let passes_ref = crate::encode_parallel::SendRef(work.passes);
@@ -518,6 +522,75 @@ impl Metal {
     }
 }
 
+/// Encodes `passes` in turn: which were refused, the first one's error, and the fills among them.
+pub(super) fn encode_each<'a>(
+    order: Ordering<'_>,
+    passes: impl Iterator<Item = (usize, &'a Pass<'a, Metal>)>,
+    mut encode: impl FnMut(usize, &'a Pass<'a, Metal>) -> Result<(), String>,
+) -> (Vec<usize>, Option<String>, Vec<BlitOp<'a, Metal>>) {
+    let mut refused = Vec::new();
+    let mut first_error: Option<String> = None;
+    let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
+    let mut wave_has_render = false;
+    for (n, pass) in passes {
+        compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+        let encoded = encode(n, pass);
+        if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+            wave_has_render = true;
+        }
+        if !matches!(pass, Pass::Render(_) | Pass::Compute(_)) {
+            wave_has_render = false;
+        }
+        if let Err(e) = encoded {
+            if let Pass::Blit(ops) = pass {
+                for op in ops {
+                    if let BlitOp::Fill { dst, len, value } = op {
+                        refused_fills.push(BlitOp::Fill {
+                            dst: *dst,
+                            len: *len,
+                            value: *value,
+                        });
+                    }
+                }
+            }
+            refused.push(n);
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    }
+    (refused, first_error, refused_fills)
+}
+
+/// Encodes a pass without its `Metal`: a compute pass by its plan, with the descriptor jobs that
+/// go before it.
+pub(super) fn encode_pass_worker(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    pass: &Pass<'_, Metal>,
+    planned: Option<&compute_hazards::PlannedPass<'_, '_>>,
+    guest: Option<GuestCalls<'_>>,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    match pass {
+        Pass::Compute(_) => {
+            let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+            let planned = planned.expect("compute pass pre-planned on coordinator");
+            encode_compute_planned_worker(shared, ctx, cb, planned, guest, order)
+        }
+        Pass::Render(rp) => {
+            let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+            encode_render_worker(shared, ctx, cb, rp, order)
+        }
+        Pass::Blit(ops) => {
+            let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+            encode_blit_core(shared.dev, cb, ops, order, None, |_, _, _, _| {}, |_| {})
+        }
+        _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
+    }
+}
+
 struct PendingChunkCommit {
     serial: u64,
     queue_id: usize,
@@ -565,56 +638,11 @@ fn encode_and_commit_chunk(
     });
     let order_ref = order.as_ref();
 
-    let mut refused = Vec::new();
-    let mut first_error: Option<String> = None;
-    let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
-    let mut wave_has_render = false;
-
-    for n in range.clone() {
-        let pass = &passes[n];
-        compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
-        let encoded = match pass {
-            Pass::Compute(_) => {
-                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
-                let planned = plans[n]
-                    .as_ref()
-                    .expect("compute pass pre-planned on coordinator");
-                encode_compute_planned_worker(shared, ctx, cb, planned, order_ref)
-            }
-            Pass::Render(rp) => {
-                let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                encode_render_worker(shared, ctx, cb, rp, order_ref)
-            }
-            Pass::Blit(ops) => {
-                let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
-                encode_blit_core(shared.dev, cb, ops, order_ref, None, |_, _, _, _| {}, |_| {})
-            }
-            _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
-        };
-        if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
-            wave_has_render = true;
-        }
-        if matches!(pass, Pass::Blit(_)) {
-            wave_has_render = false;
-        }
-        if let Err(e) = encoded {
-            if let Pass::Blit(ops) = pass {
-                for op in ops {
-                    if let BlitOp::Fill { dst, len, value } = op {
-                        refused_fills.push(BlitOp::Fill {
-                            dst: *dst,
-                            len: *len,
-                            value: *value,
-                        });
-                    }
-                }
-            }
-            refused.push(n);
-            if first_error.is_none() {
-                first_error = Some(e);
-            }
-        }
-    }
+    let numbered = range.clone().zip(&passes[range.clone()]);
+    let (refused, first_error, mut refused_fills) = encode_each(order_ref, numbered, |n, pass| {
+        let planned = plans[n].as_ref();
+        encode_pass_worker(shared, ctx, cb, pass, planned, None, order_ref)
+    });
 
     let held = !refused_fills.is_empty()
         && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
@@ -989,6 +1017,7 @@ fn encode_compute_planned_worker(
     ctx: &mut crate::encode_parallel::EncodeContext,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     planned: &compute_hazards::PlannedPass<'_, '_>,
+    guest: Option<GuestCalls<'_>>,
     order: Ordering<'_>,
 ) -> Result<(), String> {
     if planned.active.is_empty() {
@@ -1013,6 +1042,10 @@ fn encode_compute_planned_worker(
     if let Some(o) = order {
         o.wait_compute(&e);
     }
+    if let Some(guest) = guest {
+        guest(&e)?;
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
     let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
     let gate_out = if records > 0 {
         let bytes = records
@@ -1022,6 +1055,7 @@ fn encode_compute_planned_worker(
     } else {
         None
     };
+    let early = gate_out.as_ref().and_then(|&(_, off)| shared.early.place(off, records));
     let mut local_uses = 0u64;
     encode_compute_dispatches_into(
         &e,
@@ -1034,12 +1068,12 @@ fn encode_compute_planned_worker(
             batch_gates: shared.batch_gates,
             set_on_queue: shared.set_on_queue,
             dedup: shared.dedup,
-            early: None,
+            early,
         },
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
         |op| match op {
-            ComputeGateOp::Batch(recs, out, _) => {
-                encode_gates_into_worker(shared, ctx, &e, recs, out, None, true)
+            ComputeGateOp::Batch(recs, out, early) => {
+                encode_gates_into_worker(shared, ctx, &e, recs, out, None, early.is_none())
             }
             ComputeGateOp::Single(count, rec, pipe, out) => {
                 encode_gate_worker(shared, ctx, &e, count, rec, 3, 2, pipe, out)
@@ -1320,7 +1354,8 @@ fn encode_render_worker(
     rp: &RenderPass<'_, Metal>,
     order: Ordering<'_>,
 ) -> Result<(), String> {
-    let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
+    let made = prepare_render_pass_desc(shared.dev, rp, shared.log_targetless)?;
+    let Some((desc, rt_size, targetless)) = made else {
         return Ok(());
     };
     let (gates, records) = collect_render_gate_records(rp);

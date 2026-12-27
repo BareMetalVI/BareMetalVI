@@ -17,6 +17,8 @@ mod shader;
 
 type MtlBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+/// What [`guest_calls`] runs.
+pub(super) type Kernels = [Pipeline; 3];
 type Sink = Arc<Mutex<GuestFeedback>>;
 const DIFF_LIMIT: usize = 64;
 const PAIR_ENTRIES: u32 = 512;
@@ -612,9 +614,11 @@ pub(crate) struct Pending {
     reported: bool,
     compact: bool,
 }
+// SAFETY: Metal's buffers may be used and let go of on any thread, and the rest is locked or plain.
+unsafe impl Send for Pending {}
 
 impl Translator {
-    fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
+    pub(super) fn kernels(&self, metal: &Metal) -> Result<&Kernels, &str> {
         self.kernels.get_or_init(|| {
             let source = format!(
                 "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n#define RECALLED {RECALLED}u\n{}",
@@ -891,76 +895,13 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        mut pending: Vec<Pending>,
+        pending: Vec<Pending>,
     ) -> Result<(), String> {
         if pending.is_empty() {
             return Ok(());
         }
-        let [translate, compare, translate_compact] = self.guest.kernels(self)?;
-        let mut prev_heap: Option<*const ProtocolObject<dyn MTLBuffer>> = None;
-        for job in &mut pending {
-            let heap_ptr = ProtocolObject::from_ref(&*job.heap) as *const ProtocolObject<dyn MTLBuffer>;
-            if prev_heap == Some(heap_ptr) {
-                e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            }
-            prev_heap = Some(heap_ptr);
-            // SAFETY: the retained buffers match the kernel ABI and setBytes copies Params.
-            unsafe {
-                for (index, buf) in job.buffers().into_iter().enumerate() {
-                    e.setBuffer_offset_atIndex(Some(buf), 0, index);
-                }
-                e.setBytes_length_atIndex(
-                    NonNull::from(&job.params).cast(),
-                    size_of::<Params>(),
-                    7,
-                );
-            }
-            let dispatch = |pipe: &Pipeline| {
-                let count = job.params.count as usize;
-                let tg = count.min(pipe.threadExecutionWidth()).max(1);
-                e.setComputePipelineState(pipe);
-                e.dispatchThreads_threadsPerThreadgroup(
-                    MTLSize {
-                        width: count,
-                        height: 1,
-                        depth: 1,
-                    },
-                    MTLSize {
-                        width: tg,
-                        height: 1,
-                        depth: 1,
-                    },
-                );
-            };
-            dispatch(if job.compact { translate_compact } else { translate });
-            if job.params.flags & 1 != 0 {
-                e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-                dispatch(compare);
-            }
-        }
-        let mark = work_mark();
-        for job in &mut pending {
-            job.entries.mark = Some(mark);
-            job.feedback.mark = Some(mark);
-            if let Some(shadow) = &mut job.shadow {
-                shadow.mark = Some(mark);
-            }
-        }
-        let pending = Mutex::new(pending);
-        let complete =
-            block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                // SAFETY: Metal supplies the command buffer after GPU writes have completed.
-                let completed =
-                    unsafe { done.as_ref() }.status() == MTLCommandBufferStatus::Completed;
-                for mut job in std::mem::take(&mut *pending.lock().unwrap()) {
-                    if completed {
-                        job.read_feedback();
-                    }
-                    // Drop reports failed jobs and returns the buffers to their size classes.
-                }
-            });
-        // SAFETY: Metal retains the block until it finishes with this command buffer.
-        unsafe { cb.addCompletedHandler(&*complete as *const _ as *mut _) };
+        guest_calls(self.guest.kernels(self)?, e, &pending);
+        land_guests(cb, pending);
         Ok(())
     }
 
@@ -983,15 +924,103 @@ impl Metal {
             .ok_or("no guest descriptor encoder")?,
         );
         self.encode_guest_dispatches(cb, &e, pending)?;
-        if let Some(order) = order {
-            if !order.update_compute(&e) {
-                return Err("no guest descriptor fence".into());
-            }
-            order.barrier();
-        }
-        drop(e);
-        Ok(())
+        end_guests(e, order)
     }
+}
+
+/// Makes the calls of `jobs`.
+pub(super) fn guest_calls(
+    [translate, compare, translate_compact]: &Kernels,
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    jobs: &[Pending],
+) {
+    let mut prev_heap: Option<*const ProtocolObject<dyn MTLBuffer>> = None;
+    for job in jobs {
+        let heap_ptr = ProtocolObject::from_ref(&*job.heap) as *const ProtocolObject<dyn MTLBuffer>;
+        if prev_heap == Some(heap_ptr) {
+            e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        prev_heap = Some(heap_ptr);
+        // SAFETY: the retained buffers match the kernel ABI and setBytes copies Params.
+        unsafe {
+            for (index, buf) in job.buffers().into_iter().enumerate() {
+                e.setBuffer_offset_atIndex(Some(buf), 0, index);
+            }
+            e.setBytes_length_atIndex(
+                NonNull::from(&job.params).cast(),
+                size_of::<Params>(),
+                7,
+            );
+        }
+        let dispatch = |pipe: &Pipeline| {
+            let count = job.params.count as usize;
+            let tg = count.min(pipe.threadExecutionWidth()).max(1);
+            e.setComputePipelineState(pipe);
+            e.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: count,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: tg,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        };
+        dispatch(if job.compact { translate_compact } else { translate });
+        if job.params.flags & 1 != 0 {
+            e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            dispatch(compare);
+        }
+    }
+}
+
+/// Has `jobs` end with `cb`, which makes their calls; they can be read until it is committed.
+pub(super) fn land_guests(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    mut jobs: Vec<Pending>,
+) -> Arc<Mutex<Vec<Pending>>> {
+    let mark = work_mark();
+    for job in &mut jobs {
+        job.entries.mark = Some(mark);
+        job.feedback.mark = Some(mark);
+        if let Some(shadow) = &mut job.shadow {
+            shadow.mark = Some(mark);
+        }
+    }
+    let jobs = Arc::new(Mutex::new(jobs));
+    let pending = jobs.clone();
+    let complete =
+        block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal supplies the command buffer after GPU writes have completed.
+            let completed = unsafe { done.as_ref() }.status() == MTLCommandBufferStatus::Completed;
+            for mut job in std::mem::take(&mut *pending.lock().unwrap()) {
+                if completed {
+                    job.read_feedback();
+                }
+                // Drop reports failed jobs and returns the buffers to their size classes.
+            }
+        });
+    // SAFETY: Metal retains the block until it finishes with this command buffer.
+    unsafe { cb.addCompletedHandler(&*complete as *const _ as *mut _) };
+    jobs
+}
+
+/// Ends the encoder of a command buffer's jobs: what follows waits for it.
+pub(super) fn end_guests(
+    e: Encoding<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    if let Some(order) = order {
+        if !order.update_compute(&e) {
+            return Err("no guest descriptor fence".into());
+        }
+        order.barrier();
+    }
+    drop(e);
+    Ok(())
 }
 
 impl Pending {
@@ -1166,4 +1195,4 @@ impl Drop for Pending {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

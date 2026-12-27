@@ -132,7 +132,6 @@ pub(in crate::native) struct ArenaCaps {
     cut: usize,
     cmd_barriers: usize,
     groups: usize,
-    copy_passes: usize,
     compute_spans: usize,
     cmds: usize,
     dropped: usize,
@@ -154,7 +153,6 @@ pub(in crate::native) struct ArenaCaps {
 /// borrows during pass construction.
 #[derive(Default)]
 pub(super) struct PassSlabs {
-    pub(super) cmds: ReusableVec,
     pub(super) dropped: ReusableVec,
     pub(super) passes: ReusableVec,
     pub(super) gpu_waits: ReusableVec,
@@ -236,8 +234,24 @@ impl PassSlabs {
     }
 }
 
+/// What the passes of a submission borrow and nothing else needs. Who makes them has it of its own.
+#[derive(Default)]
+pub(super) struct Lists {
+    pub(super) compute_spans: Vec<(usize, usize)>,
+    /// The heap slots the dispatches' root views are bound at, and by command where a dispatch's own
+    /// are, if all are known. Only for the hazards between them.
+    pub(super) root_views: Vec<(usize, bool)>,
+    pub(super) root_view_spans: Vec<Option<(usize, usize)>>,
+    /// The submission's dispatches and draws and the vertex streams they name: borrowed from the
+    /// slabs of its [`PrepArena`] and dropped without being read.
+    pub(super) dispatches: ReusableVec,
+    pub(super) draws: ReusableVec,
+    pub(super) streams: ReusableVec,
+}
+
 /// Owned flat bump slabs for `NativeHost::prep` and `NativeHost::execute`.
 pub(super) struct PrepArena<B: GraphicsBackend> {
+    pub(super) cmds: ReusableVec,
     pub(super) prep_bufs: Vec<Rc<B::Buffer>>,
     pub(super) prep_vertex: Vec<(usize, Rc<B::Buffer>, *const u8, Option<u32>)>,
     pub(super) prep_blit: Vec<(Rc<B::Buffer>, *const u8)>,
@@ -252,23 +266,15 @@ pub(super) struct PrepArena<B: GraphicsBackend> {
     pub(super) cut: Vec<bool>,
     pub(super) cmd_barriers: Vec<BarrierBefore>,
     pub(super) groups: Vec<Group>,
-    pub(super) copy_passes: Vec<(usize, usize)>,
-    pub(super) compute_spans: Vec<(usize, usize)>,
-    /// The heap slots the dispatches' root views are bound at, and by command where a dispatch's own
-    /// are, if all are known. Only for the hazards between them.
-    pub(super) root_views: Vec<(usize, bool)>,
-    pub(super) root_view_spans: Vec<Option<(usize, usize)>>,
-    /// The submission's dispatches and draws, and the buffers and vertex streams they name: borrowed
-    /// from the slabs above and dropped without being read.
-    pub(super) dispatches: ReusableVec,
-    pub(super) draws: ReusableVec,
+    /// The buffers the submission reaches, borrowed from the slabs above.
     pub(super) buffers: ReusableVec,
-    pub(super) streams: ReusableVec,
+    pub(super) lists: Lists,
 }
 
 impl<B: GraphicsBackend> Default for PrepArena<B> {
     fn default() -> Self {
         Self {
+            cmds: ReusableVec::default(),
             prep_bufs: Vec::new(),
             prep_vertex: Vec::new(),
             prep_blit: Vec::new(),
@@ -281,14 +287,8 @@ impl<B: GraphicsBackend> Default for PrepArena<B> {
             cut: Vec::new(),
             cmd_barriers: Vec::new(),
             groups: Vec::new(),
-            copy_passes: Vec::new(),
-            compute_spans: Vec::new(),
-            root_views: Vec::new(),
-            root_view_spans: Vec::new(),
-            dispatches: ReusableVec::default(),
-            draws: ReusableVec::default(),
             buffers: ReusableVec::default(),
-            streams: ReusableVec::default(),
+            lists: Lists::default(),
         }
     }
 }
@@ -341,10 +341,6 @@ impl<B: GraphicsBackend> PrepArena<B> {
         self.cut.clear();
         self.cmd_barriers.clear();
         self.groups.clear();
-        self.copy_passes.clear();
-        self.compute_spans.clear();
-        self.root_views.clear();
-        self.root_view_spans.clear();
     }
 }
 
@@ -383,16 +379,15 @@ impl<B: GraphicsBackend> SubmitArena<B> {
             cut: self.prep.cut.capacity(),
             cmd_barriers: self.prep.cmd_barriers.capacity(),
             groups: self.prep.groups.capacity(),
-            copy_passes: self.prep.copy_passes.capacity(),
-            compute_spans: self.prep.compute_spans.capacity(),
-            cmds: self.pass.cmds.capacity(),
+            compute_spans: self.prep.lists.compute_spans.capacity(),
+            cmds: self.prep.cmds.capacity(),
             dropped: self.pass.dropped.capacity(),
             buffers: self.prep.buffers.capacity(),
-            draws: self.prep.draws.capacity(),
-            streams: self.prep.streams.capacity(),
-            dispatches: self.prep.dispatches.capacity(),
-            root_views: self.prep.root_views.capacity(),
-            root_view_spans: self.prep.root_view_spans.capacity(),
+            draws: self.prep.lists.draws.capacity(),
+            streams: self.prep.lists.streams.capacity(),
+            dispatches: self.prep.lists.dispatches.capacity(),
+            root_views: self.prep.lists.root_views.capacity(),
+            root_view_spans: self.prep.lists.root_view_spans.capacity(),
             passes: self.pass.passes.capacity(),
             gpu_waits: self.pass.gpu_waits.capacity(),
             root_pool_cap: self.pass.root_pool.iter().map(|r| r.0.capacity()).sum(),
@@ -467,7 +462,7 @@ mod tests {
     fn submit_arena_steady_state_repeated_cycles_perform_zero_new_slab_allocations() {
         let mut arena = SubmitArena::<Recording>::default();
         let run_cycle = |arena: &mut SubmitArena<Recording>| {
-            let mut cmds: Vec<&u32> = arena.pass.cmds.take_as();
+            let mut cmds: Vec<&u32> = arena.prep.cmds.take_as();
             let items = [1u32, 2, 3, 4];
             for item in &items {
                 cmds.push(item);
@@ -484,12 +479,12 @@ mod tests {
                     fragment: false,
                     pool_pairs: false,
                 });
-                arena.prep.root_views.push((*item as usize, false));
+                arena.prep.groups.push(Group::Compute(0, 1));
             }
             let mut blits = arena.pass.take_blits::<Recording>();
             blits.reserve(2);
             arena.pass.recycle_blits::<Recording>(blits);
-            arena.pass.cmds.put_from(cmds);
+            arena.prep.cmds.put_from(cmds);
             arena.clear();
         };
 
