@@ -50,6 +50,7 @@ pub(super) mod covered;
 pub(super) mod loaded;
 mod late_batch;
 pub(super) mod key_list;
+mod photo_back;
 pub(super) mod placed_sizes;
 #[cfg(target_os = "macos")]
 mod dead_notes;
@@ -1285,7 +1286,14 @@ impl BackMode {
         }
     }
 
+    fn photo(self, info: &TextureInfo) -> bool {
+        self == Self::Water && photo_back::is_photo(info)
+    }
+
     fn includes(self, info: &TextureInfo) -> bool {
+        if self.photo(info) {
+            return true;
+        }
         if info.flags & UNORDERED_ACCESS == 0 || (info.render_target() && self != Self::Water) {
             return false;
         }
@@ -1339,6 +1347,7 @@ pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     mode: BackMode,
     /// Textures already logged.
     logged: FastSet<usize>,
+    photos: photo_back::Written,
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Default for Back<B> {
@@ -1348,6 +1357,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Default for Back<B> {
             pending: Vec::new(),
             mode: BackMode::Off,
             logged: Default::default(),
+            photos: Default::default(),
         }
     }
 }
@@ -1392,8 +1402,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         &mut self, host: &NativeHost<B>, textures: &Textures<B>,
         signal: Option<(Rc<B::Fence>, u64)>,
     ) {
-        let written = host.take_written();
+        let mut written = host.take_written();
         let Some((fence, value)) = signal else { return };
+        self.photos.submitted(&mut written);
         let pools = host.memory();
         let require_water_alignment = baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_BACK_WATER_ALIGNED);
         let targets: Vec<_> = written.into_iter().filter_map(|key| {
@@ -1408,6 +1419,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
                     tracing::info!(texture = key, layout = ?info.layout.desc, ?cpu, "a GPU-written texture is too large to copy back");
                 }
                 return None;
+            }
+            if self.mode.photo(info) {
+                return photo_back::mapped_at(&pools, info).map(|mapped_at| BackTarget { key, serial: t.serial, mapped_at });
             }
             pools.with_linear_mapping(info.memory as u64, info.size as u64, |_, _, mapped_at| {
                 BackTarget { key, serial: t.serial, mapped_at }
@@ -2656,7 +2670,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             mapped_at == target.mapped_at && placed_pool.is_none_or(|id| id == pool)
         };
         let described = (info.format, info.width, info.height, info.depth_or_layers, info.size);
-        if pools.with_linear_mapping(address, info.size as u64, |pool, _, version| {
+        let photo = self.back.mode.photo(info);
+        if photo {
+            if photo_back::mapped_at(&pools, info) != Some(target.mapped_at) {
+                return;
+            }
+        } else if pools.with_linear_mapping(address, info.size as u64, |pool, _, version| {
             current(pool.id, version)
         }) != Some(true) {
             return;
@@ -2696,14 +2715,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         }
         let mut bytes = 0;
-        let written = pools.with_linear_mapping(address, info.size as u64, |pool, at, version| {
-            if !current(pool.id, version) {
-                return false;
-            }
-            // SAFETY: the pool table holds the destination mapping stable for this copy.
-            bytes = unsafe { subresource::write_back(before.as_ref(), &tiled, at.cast_mut()) };
-            true
-        });
+        let written = if photo {
+            bytes = info.size;
+            photo_back::write(&pools, info, target.mapped_at, &tiled)
+        } else {
+            pools.with_linear_mapping(address, info.size as u64, |pool, at, version| {
+                if !current(pool.id, version) {
+                    return false;
+                }
+                // SAFETY: the pool table holds the destination mapping stable for this copy.
+                bytes = unsafe { subresource::write_back(before.as_ref(), &tiled, at.cast_mut()) };
+                true
+            })
+        };
         if written != Some(true) {
             return;
         }
@@ -3054,6 +3078,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             (t.hot_until, t.blank) = (0, false);
             if t.kept_from_memory() {
                 watch(|w| w.released(key));
+            }
+            if self.back.mode.photo(&t.info) {
+                self.back.photos.note(key);
             }
         }
         if first {

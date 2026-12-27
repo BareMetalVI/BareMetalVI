@@ -331,7 +331,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXELS_STAY` | enum | off | value | experimental | 1: a typed view read again stays a texel buffer for earlier work; verify: makes each anew too (expires 2027-01-26) |
 | `BAREMETAL_TEXTURE_AT_USE` | enum | off | value | experimental | 1: compares small linear textures the CPU rewrites at each submission; verify: logs old copies read; check: both |
 | `BAREMETAL_TEXTURE_AT_USE_FAST` | enum | off | value | experimental | Cheaper TEXTURE_AT_USE. 1: in pieces; 2: threads share them; 3: those without memory too; verify (expires 2027-01-26) (needs `BAREMETAL_TEXTURE_AT_USE`) |
-| `BAREMETAL_TEXTURE_BACK` | enum | water | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
+| `BAREMETAL_TEXTURE_BACK` | enum | water | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes and the photo; all: every one |
 | `BAREMETAL_TEXTURE_BACK_WATER_ALIGNED` | bool | off | number | experimental | Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16) |
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
 | `BAREMETAL_TEXTURE_HASH_REUSE` | enum | off | value | experimental | 1 reuses hashes for blank textures and whole-span parts. verify checks against fresh hashes (#14, expires 2027-01-10) |

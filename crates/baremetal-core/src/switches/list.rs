@@ -591,7 +591,7 @@ super::switches! {
     TEXTURE_AT_USE_FAST: Enum = "off", Gpu, Experimental, Value,
         "Cheaper TEXTURE_AT_USE. 1: in pieces; 2: threads share them; 3: those without memory too; verify (expires 2027-01-26)", requires TEXTURE_AT_USE;
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
-        "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
+        "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes and the photo; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
         "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
