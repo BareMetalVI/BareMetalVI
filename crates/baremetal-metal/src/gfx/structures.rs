@@ -319,7 +319,7 @@ pub(crate) struct Structures {
     stand_in: Rc<Object>,
     zeros: RawBuffer,
     empty: Rc<Built>,
-    kernels: Vec<State>,
+    decoder: Decoder,
     /// Holds every structure and side buffer, and is on every queue.
     set: Retained<ProtocolObject<dyn MTLResidencySet>>,
     changed: bool,
@@ -785,7 +785,10 @@ impl Structures {
             stand_in,
             zeros,
             empty,
-            kernels: kernels(dev, reports.is_some())?,
+            decoder: Decoder {
+                kernels: kernels(dev, reports.is_some())?,
+                reports: reports.is_some(),
+            },
             set,
             changed: false,
             queues: Vec::new(),
@@ -1756,156 +1759,196 @@ impl Metal {
         prepared: &dyn Any,
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {
-        let (Some(p), Some(structures)) = (prepared.downcast_ref::<Prepared>(), self.structures())
-        else {
-            return Err("not a prepared structure pass".into());
-        };
-        // Only the fences keep a top level's build behind those of the bottom levels it names.
-        let order = order.ok_or("structure builds need a queue whose encoders are fenced")?;
-        let _encode = Timer::new(Metric::RtEncode);
-        if !p.decodes.is_empty() {
-            let timed = self
-                .samples
-                .borrow_mut()
-                .as_mut()
-                .and_then(|s| s.decodes(p.decodes.len()));
-            let e = Encoding(
-                match &timed {
-                    Some(d) => cb.computeCommandEncoderWithDescriptor(d),
-                    None => cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent),
-                }
-                .ok_or("no compute encoder")?,
-            );
-            order.wait_compute(&e);
-            let s = structures.borrow();
-            if s.reports.is_some() != p.told.is_some() {
-                return Err("no buffer for the decodes' report".into());
+        let decoder = self.decoder();
+        structure_calls(cb, prepared, order, decoder.as_deref(), Some(&self.samples))?;
+        land_structures(cb, prepared);
+        Ok(())
+    }
+
+    /// What [`structure_calls`] takes from the structures here.
+    pub(super) fn decoder(&self) -> Option<std::cell::Ref<'_, Decoder>> {
+        Some(std::cell::Ref::map(self.structures()?.borrow(), |s| &s.decoder))
+    }
+}
+
+/// The kernels that decode vertices, and whether they report.
+#[derive(Clone)]
+pub(super) struct Decoder {
+    kernels: Vec<State>,
+    reports: bool,
+}
+
+/// Makes the calls of a [`Metal::prepare_structures`]; `samples` times its encoders.
+pub(super) fn structure_calls(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    prepared: &dyn Any,
+    order: Option<&Order<'_>>,
+    decoder: Option<&Decoder>,
+    samples: Option<&RefCell<Option<crate::pass_timing::Samples>>>,
+) -> Result<(), String> {
+    let (Some(p), Some(decoder)) = (prepared.downcast_ref::<Prepared>(), decoder) else {
+        return Err("not a prepared structure pass".into());
+    };
+    // Only the fences keep a top level's build behind those of the bottom levels it names.
+    let order = order.ok_or("structure builds need a queue whose encoders are fenced")?;
+    let _encode = Timer::new(Metric::RtEncode);
+    if !p.decodes.is_empty() {
+        let timed =
+            samples.and_then(|s| s.borrow_mut().as_mut().and_then(|s| s.decodes(p.decodes.len())));
+        let e = Encoding(
+            match &timed {
+                Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                None => cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent),
             }
-            for (i, d) in p.decodes.iter().enumerate() {
-                e.setComputePipelineState(&s.kernels[d.kernel as usize]);
-                let count = d.args[0] as usize;
-                let threads = if matches!(d.kernel, Kernel::PackedIndices | Kernel::Indices16) {
-                    count.div_ceil(2)
-                } else {
-                    count
-                };
-                // SAFETY: the offsets are inside the buffers (`Structures::geometry`), and the
-                // kernels bound their reads by the arguments and write 12 bytes a thread. `Sum`
-                // reads a word a thread, all of them mapped (`Structures::recipe`).
-                unsafe {
-                    e.setBuffer_offset_atIndex(Some(&d.source), d.at, 0);
-                    e.setBuffer_offset_atIndex(p.decoded.as_deref(), d.out, 1);
-                    e.setBytes_length_atIndex(
-                        NonNull::from(&d.args).cast(),
-                        size_of_val(&d.args),
-                        2,
-                    );
-                    if let Some((told, _)) = &p.told {
-                        e.setBuffer_offset_atIndex(Some(told), 8 * i, 3);
-                    }
-                }
-                let size = |width| MTLSize {
-                    width,
-                    height: 1,
-                    depth: 1,
-                };
-                e.dispatchThreads_threadsPerThreadgroup(size(threads), size(64));
-            }
-            order.update_compute(&e);
-            order.barrier();
-            e.end();
+            .ok_or("no compute encoder")?,
+        );
+        order.wait_compute(&e);
+        if decoder.reports != p.told.is_some() {
+            return Err("no buffer for the decodes' report".into());
         }
-        for builds in &p.stages {
-            let scratch = p
-                .scratch
-                .as_ref()
-                .ok_or("no scratch buffer for structure builds")?;
-            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-                // A stage holds one kind of level only (`Structures::build`).
-                let top = builds.iter().any(|b| b.top);
-                s.structures(builds.len(), builds.iter().filter(|b| b.refit).count(), top)
-            });
-            let e = Encoding(
-                match &timed {
-                    Some(d) => Some(cb.accelerationStructureCommandEncoderWithDescriptor(d)),
-                    None => cb.accelerationStructureCommandEncoder(),
+        for (i, d) in p.decodes.iter().enumerate() {
+            e.setComputePipelineState(&decoder.kernels[d.kernel as usize]);
+            let count = d.args[0] as usize;
+            let threads = if matches!(d.kernel, Kernel::PackedIndices | Kernel::Indices16) {
+                count.div_ceil(2)
+            } else {
+                count
+            };
+            // SAFETY: the offsets are inside the buffers (`Structures::geometry`), and the
+            // kernels bound their reads by the arguments and write 12 bytes a thread. `Sum`
+            // reads a word a thread, all of them mapped (`Structures::recipe`).
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(&d.source), d.at, 0);
+                e.setBuffer_offset_atIndex(p.decoded.as_deref(), d.out, 1);
+                e.setBytes_length_atIndex(
+                    NonNull::from(&d.args).cast(),
+                    size_of_val(&d.args),
+                    2,
+                );
+                if let Some((told, _)) = &p.told {
+                    e.setBuffer_offset_atIndex(Some(told), 8 * i, 3);
                 }
-                .ok_or("no structure encoder")?,
-            );
-            order.wait_structures(&e);
-            for b in builds {
-                let (level, of) = (b.object.accel.clone(), b.of.clone());
-                let (scratch, at, refit) = (scratch.clone(), b.scratch_at, b.refit);
-                rec::structures(&e, move |e| {
-                    let d = of.descriptor();
-                    if refit {
-                        // SAFETY: an earlier build of the same shape, allowing refits, stands there;
-                        // it is refitted in place, and the scratch is sized for it.
-                        unsafe {
-                            e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
-                                &level, &d, None, Some(&scratch), at,
-                            )
-                        }
-                    } else {
-                        e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
-                            &level, &d, &scratch, at,
+            }
+            let size = |width| MTLSize {
+                width,
+                height: 1,
+                depth: 1,
+            };
+            e.dispatchThreads_threadsPerThreadgroup(size(threads), size(64));
+        }
+        order.update_compute(&e);
+        order.barrier();
+        e.end();
+    }
+    for builds in &p.stages {
+        let scratch = p
+            .scratch
+            .as_ref()
+            .ok_or("no scratch buffer for structure builds")?;
+        let timed = samples.and_then(|s| {
+            let mut s = s.borrow_mut();
+            // A stage holds one kind of level only (`Structures::build`).
+            let top = builds.iter().any(|b| b.top);
+            let refits = builds.iter().filter(|b| b.refit).count();
+            s.as_mut().and_then(|s| s.structures(builds.len(), refits, top))
+        });
+        let e = Encoding(
+            match &timed {
+                Some(d) => Some(cb.accelerationStructureCommandEncoderWithDescriptor(d)),
+                None => cb.accelerationStructureCommandEncoder(),
+            }
+            .ok_or("no structure encoder")?,
+        );
+        order.wait_structures(&e);
+        for b in builds {
+            let (level, of) = (b.object.accel.clone(), b.of.clone());
+            let (scratch, at, refit) = (scratch.clone(), b.scratch_at, b.refit);
+            let with = [address(&level), address(&scratch), at as u64, refit.into()];
+            rec::structures(&e, with, move |e| {
+                let d = of.descriptor();
+                if refit {
+                    // SAFETY: an earlier build of the same shape, allowing refits, stands there;
+                    // it is refitted in place, and the scratch is sized for it.
+                    unsafe {
+                        e.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &level, &d, None, Some(&scratch), at,
                         )
                     }
-                });
-            }
-            order.update_structures(&e);
-            order.barrier();
-            e.end();
-        }
-        if let Some((levels, sizes)) = &p.sized {
-            let e = Encoding(
-                cb.accelerationStructureCommandEncoder()
-                    .ok_or("no structure encoder")?,
-            );
-            order.wait_structures(&e);
-            for (i, (level, _)) in levels.iter().enumerate() {
-                let (level, to) = (level.accel.clone(), sizes.clone());
-                rec::structures(&e, move |e| {
-                    e.writeCompactedAccelerationStructureSize_toBuffer_offset(&level, &to, 4 * i);
-                });
-            }
-            order.update_structures(&e);
-            order.barrier();
-            e.end();
-        }
-        let lost = p.lost.clone();
-        rec::on_refusal(cb, move || lost.store(true, Relaxed));
-        let lost = p.lost.clone();
-        let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
-        let built = p.built.clone();
-        let sized = p.sized.as_ref().map(|(levels, sizes)| {
-            let levels: Vec<_> = levels.iter().map(|(o, updated)| (o.bytes, *updated)).collect();
-            (levels, sizes.clone())
-        });
-        let landed =
-            block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                // SAFETY: Metal passes the command buffer that ended.
-                if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
-                    lost.store(true, Relaxed);
-                    refit::ended(0, true, || true);
-                }
-                // One that ended well may still be without a build the encode thread was refused.
-                if lost.load(Relaxed) {
-                    let _ = report.set(Box::default());
-                    return;
-                }
-                built.iter().for_each(|b| b.store(true, Relaxed));
-                if let Some((levels, sizes)) = &sized {
-                    lives::sized(levels, sizes);
-                }
-                if let Some((told, spare)) = &told {
-                    spare.land(told, passes, &report);
+                } else {
+                    e.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                        &level, &d, &scratch, at,
+                    )
                 }
             });
-        // SAFETY: the block is retained by Metal until it has run.
-        unsafe { cb.addCompletedHandler(&*landed as *const _ as *mut _) };
-        p.encoded.set(true);
-        Ok(())
+        }
+        order.update_structures(&e);
+        order.barrier();
+        e.end();
+    }
+    if let Some((levels, sizes)) = &p.sized {
+        let e = Encoding(
+            cb.accelerationStructureCommandEncoder()
+                .ok_or("no structure encoder")?,
+        );
+        order.wait_structures(&e);
+        for (i, (level, _)) in levels.iter().enumerate() {
+            let (level, to) = (level.accel.clone(), sizes.clone());
+            rec::structures(&e, [address(&level), address(&to), i as u64], move |e| {
+                e.writeCompactedAccelerationStructureSize_toBuffer_offset(&level, &to, 4 * i);
+            });
+        }
+        order.update_structures(&e);
+        order.barrier();
+        e.end();
+    }
+    let lost = p.lost.clone();
+    rec::on_refusal(cb, move || lost.store(true, Relaxed));
+    Ok(())
+}
+
+/// An object's address, for what a recording notes of a call.
+fn address<T: Message + ?Sized>(object: &Retained<T>) -> u64 {
+    Retained::as_ptr(object) as *const u8 as u64
+}
+
+/// Has the builds of [`structure_calls`] count as made once `cb` has run.
+pub(super) fn land_structures(cb: &ProtocolObject<dyn MTLCommandBuffer>, prepared: &dyn Any) {
+    let Some(p) = prepared.downcast_ref::<Prepared>() else { return };
+    let lost = p.lost.clone();
+    let (told, report, passes) = (p.told.clone(), p.report.clone(), p.decodes.len());
+    let built = p.built.clone();
+    let sized = p.sized.as_ref().map(|(levels, sizes)| {
+        let levels: Vec<_> = levels.iter().map(|(o, updated)| (o.bytes, *updated)).collect();
+        (levels, sizes.clone())
+    });
+    let landed = block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        // SAFETY: Metal passes the command buffer that ended.
+        if crate::encode_parallel::cb_failed(unsafe { cb.as_ref() }) {
+            lost.store(true, Relaxed);
+            refit::ended(0, true, || true);
+        }
+        // One that ended well may still be without a build the encode thread was refused.
+        if lost.load(Relaxed) {
+            let _ = report.set(Box::default());
+            return;
+        }
+        built.iter().for_each(|b| b.store(true, Relaxed));
+        if let Some((levels, sizes)) = &sized {
+            lives::sized(levels, sizes);
+        }
+        if let Some((told, spare)) = &told {
+            spare.land(told, passes, &report);
+        }
+    });
+    // SAFETY: the block is retained by Metal until it has run.
+    unsafe { cb.addCompletedHandler(&*landed as *const _ as *mut _) };
+    p.encoded.set(true);
+}
+
+/// Says that builds which count as made were not: the command buffer runs without them.
+pub(super) fn lose_structures(prepared: &dyn Any) {
+    if let Some(p) = prepared.downcast_ref::<Prepared>() {
+        p.lost.store(true, Relaxed);
     }
 }
 

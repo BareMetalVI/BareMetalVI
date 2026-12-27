@@ -229,7 +229,7 @@ impl Metal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::encode_draws::{
         DRAWS,
         tests::{Reader, Switched, target, triangle},
@@ -239,9 +239,9 @@ mod tests {
     use crate::gfx::render_target_tests::green_pipeline;
     use std::sync::atomic::{AtomicBool, Ordering::Acquire};
 
-    const RED: Option<[f64; 4]> = Some([1.0, 0.0, 0.0, 1.0]);
+    pub(in crate::gfx::rec) const RED: Option<[f64; 4]> = Some([1.0, 0.0, 0.0, 1.0]);
 
-    fn onto<'a>(
+    pub(in crate::gfx::rec) fn onto<'a>(
         texture: &'a Texture,
         clear: Option<[f64; 4]>,
         draws: &'a [Draw<'a, Metal>],
@@ -255,7 +255,7 @@ mod tests {
     }
 
     /// A completed command buffer is out of flight a little after its fence.
-    fn settle() {
+    pub(in crate::gfx::rec) fn settle() {
         let start = std::time::Instant::now();
         while !work_done(work_mark()) {
             assert!(start.elapsed().as_secs() < 10, "the work before hangs");
@@ -356,6 +356,22 @@ mod tests {
     /// be freed. Then every target gets its own submission's draw.
     #[test]
     fn nothing_is_let_go_or_used_again_before_the_encode_thread_got_to_it() {
+        nothing_is_let_go_or_used_again(&PASSES, |metal, queue, work, reader| {
+            // SAFETY: the draws and targets live, unchanged, until `reader` is gone.
+            unsafe { metal.submit_passes_kept(queue, work, Some(&reader.0)) }
+        });
+    }
+
+    /// With `switch` on, `submit` hands over the passes, which the test keeps for the reader.
+    pub(in crate::gfx::rec) fn nothing_is_let_go_or_used_again(
+        switch: &'static Live,
+        submit: impl Fn(
+            &Metal,
+            &Queue,
+            &PassSubmission<'_, Metal>,
+            &Reader,
+        ) -> Result<(), SubmitFailure>,
+    ) {
         const AHEAD: usize = 6;
         // Alone: what other tests have in flight would hide work that is missing.
         let _flight = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
@@ -387,23 +403,24 @@ mod tests {
                 (0..AHEAD).map(column).collect()
             })
             .collect();
+        let passes: Vec<_> = (0..AHEAD)
+            .map(|n| [Pass::Render(onto(&targets[n], RED, &draws[n]))])
+            .collect();
         for live in [2, 3] {
             settle();
-            let _switched = Switched::to(&PASSES, live);
+            let _switched = Switched::to(switch, live);
             let done = u64::from(live) * 100;
             let reader = Reader::default();
             let held = hold_encode_thread();
             let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
             let mut kept = Vec::new();
             for n in 0..AHEAD {
-                let passes = [Pass::Render(onto(&targets[n], RED, &draws[n]))];
                 let work = PassSubmission {
                     waits: &[],
-                    passes: &passes,
+                    passes: &passes[n],
                     signals: &[(&fence, done + n as u64)],
                 };
-                // SAFETY: the draws and targets live, unchanged, until `reader` is gone.
-                unsafe { metal.submit_passes_kept(&queue, &work, Some(&reader.0)) }.unwrap();
+                submit(&metal, &queue, &work, &reader).unwrap();
                 // SAFETY: the size is not zero; freed only once `freed` says that nothing wraps it.
                 let mem = unsafe { std::alloc::alloc_zeroed(layout) };
                 let freed = Arc::new(AtomicBool::new(false));

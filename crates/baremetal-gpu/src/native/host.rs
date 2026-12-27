@@ -318,6 +318,8 @@ mod mirror_cache;
 mod arena;
 #[path = "held.rs"]
 mod held;
+#[path = "frozen.rs"]
+mod frozen;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
 #[path = "exact_fences.rs"]
@@ -7985,7 +7987,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let arena = restore.arena.as_mut().expect("taken above");
         self.held.borrow_mut().let_go();
-        let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
+        self.take_back();
+        let mut cmds: Vec<&Cmd<B>> = arena.prep.cmds.take_as();
         let mut pending_barrier = BarrierBefore::None;
         let mut named = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
@@ -8008,8 +8011,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        let (per_list_value_fills, trailing_value_fills) =
-            super::value_writes::partition_value_writes(lists);
+        let fills = Rc::new(super::value_writes::partition_value_writes(lists));
+        let (per_list_value_fills, trailing_value_fills) = &*fills;
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if li > 0 {
@@ -8184,7 +8187,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             }
         }
-        for c in &trailing_value_fills {
+        for c in trailing_value_fills {
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::Cmds, 1);
             match self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check) {
@@ -8252,506 +8255,65 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         self.exact_order(&mut cmds, &mut arena.prep, &named);
-        let arena::SubmitArena { prep: prep_arena, pass: pass_slabs, .. } = arena;
-        let arena::PrepArena {
-            prep_bufs,
-            prep_vertex,
-            prep_blit,
-            preps,
-            root_bytes,
-            root_spans,
-            slots,
-            heap_ranges,
-            root_cbv_reads,
-            cmd_barriers,
-            groups,
-            copy_passes,
-            compute_spans,
-            root_views,
-            root_view_spans,
-            dispatches: dispatch_slab,
-            draws: draw_slab,
-            buffers: buffer_slab,
-            streams: stream_slab,
-            ..
-        } = prep_arena;
+        let mut prep = std::mem::take(&mut arena.prep);
+        let folds = self.fold_clears(&cmds, &prep.groups, &pre, &mut prep.cmd_barriers);
+        let chosen = self.choose(&cmds, &prep, folds);
+        let mut parts = frozen::Parts { cmds, prep, pre, chosen };
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = buffer_slab.take_as();
-        buffers.extend(prep_bufs.iter().map(|b| &**b));
-        buffers.extend(prep_vertex.iter().map(|(_, buffer, ..)| &**buffer));
-        buffers.extend(prep_blit.iter().map(|b| &*b.0));
-        for p in preps.iter() {
+        let mut buffers: Vec<&B::Buffer> = parts.prep.buffers.take_as();
+        buffers.extend(parts.prep.prep_bufs.iter().map(|b| &**b));
+        buffers.extend(parts.prep.prep_vertex.iter().map(|(_, buffer, ..)| &**buffer));
+        buffers.extend(parts.prep.prep_blit.iter().map(|b| &*b.0));
+        for p in parts.prep.preps.iter() {
             buffers.extend(p.index.iter().map(|b| &*b.0));
             buffers.extend(p.indirect.iter().map(|b| &*b.0));
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
-        buffers.extend(slots.iter().filter_map(PrepSlot::extra_buffer));
-        #[cfg(target_os = "macos")]
+        buffers.extend(parts.prep.slots.iter().filter_map(PrepSlot::extra_buffer));
         let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
             tracing::warn!(error = %e, "pool buffers were not made resident");
         }
-        #[cfg(target_os = "macos")]
         drop(resident);
 
-        #[cfg(target_os = "macos")]
-        let track_hazards = baremetal_metal::gfx::track_compute_hazards();
-        #[cfg(not(target_os = "macos"))]
-        let track_hazards = false;
-        let va_aliases = self.memory.has_va_aliases();
-        let guest_descriptors = self.guest_mode == PrepMode::On;
-        // `BAREMETAL_SHADER_OPT_B`: one form for the whole submission.
-        let second_forms = self.second_forms.borrow();
-        let met_strides = self.met_strides.borrow();
-        #[cfg(target_os = "macos")]
-        let light_layers = self.light_layers.borrow();
-        #[cfg(target_os = "macos")]
-        let whole_wires = self.whole_wires.borrow();
-        #[cfg(target_os = "macos")]
-        let second_on = super::ab::Switch::ShaderOptB.enabled(!second_forms.is_empty());
-        #[cfg(not(target_os = "macos"))]
-        let second_on = false;
-        #[cfg(target_os = "macos")]
-        let pick = super::ab::pick();
-        let mut in_second = 0;
-        // The argument blocks of a preparation: its own, and the pixel stage's.
-        let blocks = |prep: usize| {
-            let (start, end, pixel_end) = root_spans[prep];
-            (&root_bytes[start..end], pixel_end.map(|pixel_end| &root_bytes[end..pixel_end]))
-        };
-        if track_hazards {
-            for (cmd, slot) in cmds.iter().zip(slots.iter()) {
-                let binding = match cmd {
-                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
-                    _ => None,
-                };
-                let start = root_views.len();
-                let known = binding.is_some_and(|b| {
-                    b.heap_access.bound_root_pairs_into(blocks(slot.prep).0, root_views)
-                });
-                root_view_spans.push(known.then_some((start, root_views.len())));
-            }
-        }
-        let folds = self.fold_clears(&cmds, groups, &pre, cmd_barriers);
-        let cut = exact_fences::Cut { cmds: &cmds, slots, barriers: cmd_barriers, groups, pre: &pre, named: &named };
-        let order = self.exact_fences(&cut);
-        let mut first_pass = Vec::with_capacity(groups.len());
-        // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
-        let mut dispatches: Vec<Dispatch<'_, B>> = dispatch_slab.take_as();
-        compute_spans.reserve(groups.len());
-        for g in groups.iter() {
-            let start = dispatches.len();
-            if let Group::Compute(a, b) = g {
-                for k in *a..*b {
-                    let Cmd::Dispatch {
-                        pso,
-                        #[cfg(target_os = "macos")]
-                        root: title_root,
-                        heaps: h,
-                        groups: g_cnt,
-                        ..
-                    } = cmds[k]
-                    else {
-                        unreachable!()
-                    };
-                    #[cfg(target_os = "macos")]
-                    if pso.binding.as_ref().is_some_and(|b| b.every_way) {
-                        frame_time::count(Metric::EveryWayDispatches, 1);
-                    }
-                    let entry = &slots[k];
-                    let prep = &preps[entry.prep];
-                    let views = root_view_spans.get(k).copied().flatten();
-                    // Both forms bind what the first does.
-                    let second = second_forms.get(&(Rc::as_ptr(pso) as usize)).filter(|_| second_on);
-                    #[cfg(target_os = "macos")]
-                    let second = second.filter(|s| {
-                        pick.takes(s.program, s.place) && s.fits(self, prep.heap.as_ref().or(h.0.as_ref()), title_root)
-                    });
-                    let second = second.map(|s| &s.pso);
-                    in_second += u64::from(second.is_some());
-                    dispatches.push(Dispatch {
-                        pipeline: &second.unwrap_or(pso).pso,
-                        root: blocks(entry.prep).0,
-                        resources: &buffers[prep.bufs.0..prep.bufs.1],
-                        heaps: match &prep.heap {
-                            Some(m) => Heaps {
-                                resource: Some(&m.heap),
-                                sampler: h.1.as_ref().map(|s| &s.heap),
-                            },
-                            None => heaps(h),
-                        },
-                        heap_access: HeapAccess {
-                            all_stages: prep.heap_all_stages,
-                            all_writes: prep.heap_all_writes,
-                            ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
-                            ranges_complete: prep.heap_ranges_complete,
-                            guest_descriptors,
-                            buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
-                            unbounded_buffers: pso.binding.as_ref().map_or(
-                                prep.heap_all_stages != 0,
-                                |b| prep.heap_all_stages != 0 && b.effective_unbounded_buffers(),
-                            ),
-                            va_aliases,
-                            untracked_resources: prep.untracked_resources,
-                            root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
-                        },
-                        root_heap_views: views.map(|(start, end)| &root_views[start..end]),
-                        groups: *g_cnt,
-                        threads_per_group: pso.threads,
-                        indirect: entry.indirect(prep.indirect.as_ref()),
-                        count: entry.count(prep.count.as_ref()),
-                        barrier_before: cmd_barriers[k],
-                    });
-                }
-            }
-            compute_spans.push((start, dispatches.len()));
-        }
-        #[cfg(target_os = "macos")]
-        frame_time::count(Metric::SecondForm, in_second);
-
-        #[cfg(target_os = "macos")]
-        let ambient: Vec<(usize, AmbientPass<Rc<B::Texture>>)> =
-            if groups.iter().any(|g| matches!(g, Group::Ambient(_))) {
-            groups
-                .iter()
-                .enumerate()
-                .filter_map(|(n, group)| {
-                    let Group::Ambient(k) = group else { return None };
-                    let Cmd::Ambient { request, root, sky } = cmds[*k] else { unreachable!() };
-                    let image = match sky {
-                        Some(sky) => sky.clone(),
-                        None => {
-                            let Some(texture) = request.output.and_then(|at| self.ambient_image(root, at, true)) else {
-                                super::ambient::warn_missing(request.stage);
-                                return None;
-                            };
-                            texture
-                        }
-                    };
-                    let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
-                    Some((
-                        n,
-                        AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true },
-                    ))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        #[cfg(target_os = "macos")]
-        let upscale: Vec<(usize, UpscalePass<Rc<B::Texture>>)> =
-            if super::metalfx::on() && groups.iter().any(|g| matches!(g, Group::Upscale(_))) {
-                groups
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(n, group)| {
-                        let Group::Upscale(k) = group else { return None };
-                        let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
-                        super::metalfx::pass(*constants, inputs, root, |root, at, write| {
-                            self.ambient_image(root, at, write)
-                        })
-                        .map(|pass| (n, pass))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        #[cfg(target_os = "macos")]
         if baremetal_metal::present::takes_frame_inputs() {
-            self.note_frame_inputs(&cmds);
+            self.note_frame_inputs(&parts.cmds);
         }
-        // Every draw of the submission; the passes take theirs from it in order.
-        let mut streams: Vec<(usize, &B::Buffer, *const u8, Option<u32>)> = stream_slab.take_as();
-        streams.extend(prep_vertex.iter().map(|(slot, buffer, at, stride)| (*slot, &**buffer, *at, *stride)));
-        let mut draws: Vec<Draw<'_, B>> = draw_slab.take_as();
-        for (k, &cmd) in cmds.iter().enumerate() {
-            let Cmd::Draw { pso, binding, topology, heaps: h, state, call, .. } = cmd else { continue };
-            let entry = &slots[k];
-            let prep = &preps[entry.prep];
-            let (root, fragment_root) = blocks(entry.prep);
-            let vertex = &streams[prep.vertex.0..prep.vertex.1];
-            draws.push(Draw {
-                pipeline: met_strides.form(pso, vertex.iter().any(|v| v.3.is_some())),
-                topology: *topology,
-                state: *state,
-                root,
-                fragment_root,
-                object_root: None,
-                heaps: match &prep.heap {
-                    Some(m) => Heaps {
-                        resource: Some(&m.heap),
-                        sampler: h.1.as_ref().map(|s| &s.heap),
-                    },
-                    None => heaps(h),
-                },
-                heap_access: HeapAccess {
-                    all_stages: prep.heap_all_stages,
-                    all_writes: prep.heap_all_writes,
-                    ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
-                    ranges_complete: prep.heap_ranges_complete,
-                    guest_descriptors,
-                    buffer_only: false,
-                    unbounded_buffers: binding.as_ref().map_or(
-                        prep.heap_all_stages != 0,
-                        |b| {
-                            let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
-                                && b.effective_unbounded_buffers();
-                            let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
-                                && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
-                            vs_unbounded || ps_unbounded
-                        },
-                    ),
-                    va_aliases,
-                    untracked_resources: prep.untracked_resources,
-                    root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
-                },
-                resources: &buffers[prep.bufs.0..prep.bufs.1],
-                vertex_buffers: vertex,
-                index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
-                call: *call,
-                indirect: entry.indirect(prep.indirect.as_ref()),
-                count: entry.count(prep.count.as_ref()),
-            });
-        }
-        let mut left = &mut draws[..];
-        let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
-        for (n, g) in groups.iter().enumerate() {
-            let first = g.span().0;
-            first_pass.push(passes.len());
-            if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
-                copy_passes.push((passes.len(), first));
-                let mut ops = pass_slabs.take_blits::<B>();
-                ops.extend(copies.iter().flat_map(|(t, to_depth, _)| t.copy(*to_depth)));
-                passes.push(Pass::Blit(ops));
-            }
-            if folds.iter().any(|f| f.clear == first && !f.verify) {
-                continue;
-            }
-            passes.push(match g {
-                #[cfg(target_os = "macos")]
-                Group::Ambient(_) => {
-                    let Some((_, pass)) = ambient.iter().find(|(idx, _)| *idx == n) else { continue };
-                    Pass::Ambient(pass)
-                }
-                #[cfg(target_os = "macos")]
-                Group::Upscale(_) => {
-                    let Some((_, pass)) = upscale.iter().find(|(idx, _)| *idx == n) else { continue };
-                    Pass::Upscale(pass)
-                }
-                // In the order `prep` made them, a pass each.
-                #[cfg(target_os = "macos")]
-                Group::Structures(_) => {
-                    let Some(made) = self.structures.borrow_mut().pop_front().flatten() else { continue };
-                    Pass::Structures(made)
-                }
-                Group::Compute(..) => {
-                    let (s, e) = compute_spans[n];
-                    Pass::Compute(&dispatches[s..e])
-                }
-                Group::Blit(a, b) => {
-                    let mut ops = pass_slabs.take_blits::<B>();
-                    for k in *a..*b {
-                        ops.push(match cmds[k] {
-                            Cmd::Copy { len, .. } => {
-                                let r = preps[slots[k].prep].blit;
-                                let p = &prep_blit[r.0..r.1];
-                                BlitOp::Copy {
-                                    src: (&*p[0].0, p[0].1),
-                                    dst: (&*p[1].0, p[1].1),
-                                    len: *len,
-                                }
-                            }
-                            Cmd::Fill { len, value, .. } => {
-                                let p = &prep_blit[preps[slots[k].prep].blit.0];
-                                BlitOp::Fill {
-                                    dst: (&*p.0, p.1),
-                                    len: *len,
-                                    value: *value,
-                                }
-                            }
-                            Cmd::CopyTexture {
-                                src,
-                                src_mip,
-                                src_slice,
-                                src_origin,
-                                size,
-                                dst,
-                                dst_mip,
-                                dst_slice,
-                                dst_origin,
-                            } => BlitOp::CopyTexture {
-                                src: &**src,
-                                src_mip: *src_mip,
-                                src_slice: *src_slice,
-                                src_origin: *src_origin,
-                                size: *size,
-                                dst: &**dst,
-                                dst_mip: *dst_mip,
-                                dst_slice: *dst_slice,
-                                dst_origin: *dst_origin,
-                            },
-                            Cmd::CopyBufferToTexture {
-                                len,
-                                row_pitch,
-                                slice_pitch,
-                                size,
-                                dst,
-                                dst_mip,
-                                dst_slice,
-                                dst_origin,
-                                ..
-                            } => {
-                                let p = &prep_blit[preps[slots[k].prep].blit.0];
-                                BlitOp::CopyBufferToTexture {
-                                    src: (&*p.0, p.1),
-                                    len: *len,
-                                    row_pitch: *row_pitch,
-                                    slice_pitch: *slice_pitch,
-                                    size: *size,
-                                    dst: &**dst,
-                                    dst_mip: *dst_mip,
-                                    dst_slice: *dst_slice,
-                                    dst_origin: *dst_origin,
-                                }
-                            }
-                            Cmd::CopyTextureToBuffer {
-                                src,
-                                src_mip,
-                                src_slice,
-                                src_origin,
-                                size,
-                                len,
-                                row_pitch,
-                                slice_pitch,
-                                ..
-                            } => {
-                                let p = &prep_blit[preps[slots[k].prep].blit.0];
-                                BlitOp::CopyTextureToBuffer {
-                                    src: &**src,
-                                    src_mip: *src_mip,
-                                    src_slice: *src_slice,
-                                    src_origin: *src_origin,
-                                    size: *size,
-                                    dst: (&*p.0, p.1),
-                                    len: *len,
-                                    row_pitch: *row_pitch,
-                                    slice_pitch: *slice_pitch,
-                                }
-                            }
-                            _ => unreachable!(),
-                        });
-                    }
-                    Pass::Blit(ops)
-                }
-                Group::Clear(k) => match cmds[*k] {
-                    Cmd::Clear {
-                        color: Some((target, color)),
-                        rects: Some(rects),
-                        ..
-                    } => Pass::ClearColorRects {
-                        target,
-                        color: *color,
-                        rects,
-                    },
-                    Cmd::Clear { color, depth, .. } => {
-                        let color_targets = if let Some((t, c)) = color {
-                            let mut v = pass_slabs.take_colors::<B>();
-                            v.push(ColorTarget {
-                                texture: &**t,
-                                clear: Some(*c),
-                            });
-                            v
-                        } else {
-                            Vec::new()
-                        };
-                        Pass::Render(RenderPass {
-                            color: color_targets,
-                            depth: depth.as_ref().map(|(t, d, s)| DepthTarget {
-                                texture: &**t,
-                                clear: *d,
-                                clear_stencil: *s,
-                            }),
-                            draws: &[],
-                            barrier_before: cmd_barriers[*k].is_set(),
-                        })
-                    }
-                    _ => unreachable!(),
-                },
-                Group::Render(a, b) => {
-                    let Cmd::Draw {
-                        targets: Targets { color, depth },
-                        ..
-                    } = cmds[*a]
-                    else {
-                        unreachable!()
-                    };
-                    let color_targets = if color.is_empty() {
-                        Vec::new()
-                    } else {
-                        let mut v = pass_slabs.take_colors::<B>();
-                        v.extend(color.iter().map(|t| ColorTarget {
-                            texture: &**t,
-                            clear: None,
-                        }));
-                        v
-                    };
-                    let (draws, rest) = std::mem::take(&mut left).split_at_mut(b - a);
-                    left = rest;
-                    #[cfg(target_os = "macos")]
-                    if color.is_empty() && depth.is_none() {
-                        light_layers.spread(draws);
-                    } else {
-                        whole_wires.widen(draws);
-                    }
-                    Pass::Render(RenderPass {
-                        color: color_targets,
-                        depth: depth.as_ref().map(|t| DepthTarget {
-                            texture: &**t,
-                            clear: None,
-                            clear_stencil: None,
-                        }),
-                        draws,
-                        barrier_before: cmd_barriers[*a].is_set(),
-                    })
-                }
-            });
-            if let Some(Pass::Render(pass)) = passes.last_mut() {
-                fold_clears::apply(&folds, first, &cmds, pass);
-            }
-        }
-        self.passes.set(self.passes.get() + passes.len() as u64);
-        #[cfg(target_os = "macos")]
-        drop(build);
-        #[cfg(target_os = "macos")]
-        let _backend = Timer::new(Metric::Backend);
-        let t_encode = t0.map(|_| std::time::Instant::now());
-        let mut gpu_waits: Vec<(&B::Fence, u64)> = pass_slabs.gpu_waits.take_as();
+        self.passes.set(self.passes.get() + parts.passes() as u64);
+        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &parts.cmds);
+        let mut gpu_waits: Vec<(&B::Fence, u64)> = arena.pass.gpu_waits.take_as();
         gpu_waits.extend(waits.iter().map(|(f, v)| (&***f, *v)));
-        #[cfg(target_os = "macos")]
-        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
-        let work = PassSubmission {
-            waits: &gpu_waits,
-            passes: &passes,
-            signals,
+        let commands = parts.cmds.len();
+        let order = self.exact_fences(&parts.cut(&named));
+        let begin = || {
+            drop(build);
+            (Timer::new(Metric::Backend), t0.map(|_| std::time::Instant::now()))
         };
-        self.order_passes(order, &first_pass, &passes, &cut);
-        let held = owned.map(|_| held::Held::default());
-        let reader = held.as_ref().map(|held| &held.reader);
-        // SAFETY: `held` keeps the draws, the dispatches, the targets and all they borrow until nobody else has the
-        // reader. But for the second forms: the libraries keep a program's pipelines for good.
-        let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
-        let held = held.zip(owned).and_then(|(held, lists)| held.with(lists));
-        // Recycle `Pass` and `gpu_waits` back into the arena immediately
-        // after `submit_passes` returns so capacities stay warm for the next submission.
-        pass_slabs.recycle_passes(passes);
-        // Only their lengths are forgotten: what `held` keeps stays readable.
-        dispatch_slab.put_from(dispatches);
-        draw_slab.put_from(draws);
-        buffer_slab.put_from(buffers);
-        stream_slab.put_from(streams);
-        pass_slabs.gpu_waits.put_from(gpu_waits);
-        #[cfg(target_os = "macos")]
+        let later = owned.filter(|_| self.can_submit_later(&parts, order.is_some()));
+        let ((_backend, t_encode), submitted, held, parts) = if let Some(lists) = later {
+            parts.prep.buffers.put_from(buffers);
+            let begun = begin();
+            let (submitted, parts) = self.submit_later(queue, parts, (lists, &fills), &gpu_waits, signals);
+            (begun, submitted, None, parts)
+        } else {
+            let mut slabs = std::mem::take(&mut parts.prep.lists);
+            let (begun, submitted, held) = parts.build(&buffers, &mut slabs, &mut arena.pass, |passes, first| {
+                let begun = begin();
+                let work = PassSubmission { waits: &gpu_waits, passes, signals };
+                self.order_passes(order, first, passes, &parts.cut(&named));
+                let held = owned.map(|_| held::Held::default());
+                let reader = held.as_ref().map(|held| &held.reader);
+                // SAFETY: `held` keeps the draws, the dispatches, the targets and all they borrow until nobody else has the
+                // reader. But for the second forms: the libraries keep a program's pipelines for good.
+                let submitted = unsafe { self.backend.submit_passes_kept(queue, &work, reader) };
+                (begun, submitted, held.zip(owned).and_then(|(held, lists)| held.with(lists)))
+            });
+            parts.prep.buffers.put_from(buffers);
+            parts.prep.lists = slabs;
+            (begun, submitted, held, Some(parts))
+        };
+        arena.pass.gpu_waits.put_from(gpu_waits);
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
             self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
         }
@@ -8759,24 +8321,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let total = t0.elapsed();
             let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
             let prep = total.checked_sub(submit).unwrap_or_default();
-            tracing::info!("{}", submit_timing_line(lists.len(), cmds.len(), prep, submit));
+            tracing::info!("{}", submit_timing_line(lists.len(), commands, prep, submit));
         }
-        // A twin copy that never ran (nothing committed, a refused pass, a piece that never
-        // started): its twin goes back to the side newer before its first such copy, so a later
-        // use copies again (#20). A lost write with no copy before it costs at most a needless copy.
-        if let Err(f) = &submitted {
-            let mut back: Vec<&Rc<Twin<B>>> = vec![];
-            for &(n, k) in copy_passes.iter() {
-                if f.committed && !f.refused.contains(&n) {
-                    continue;
-                }
-                for (t, _, was) in pre.get(k).into_iter().flatten() {
-                    if !back.iter().any(|b| Rc::ptr_eq(b, t)) {
-                        t.newer.set(*was);
-                        back.push(t);
-                    }
-                }
-            }
+        if let (Err(f), Some(parts)) = (&submitted, &parts) {
+            parts.not_copied(f, false);
         }
         // A refused submission must not lose its bottom-of-pipe value writes: another queue waits
         // on one of them with no other way to go on, and a lost write is the title's
@@ -8794,13 +8342,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // submission waited for (#484): while one is not reached, the fills are held and paid by
         // [`Self::pay_held_fills`] once it is. A later lost submission behind held fills is held
         // too, so the fills keep their order. Pass `n` is group `n` below.
-        if let Err(f) = &submitted
+        if let (Err(f), Some(parts)) = (&submitted, &parts)
             && !f.committed
         {
             let mut fills = Vec::new();
-            for group in groups.iter() {
+            for group in parts.prep.groups.iter() {
                 let Group::Blit(a, b) = group else { continue };
-                for cmd in &cmds[*a..*b] {
+                for cmd in &parts.cmds[*a..*b] {
                     if let Cmd::Fill { dst, len, value } = cmd {
                         fills.push((*dst, *len, *value));
                     }
@@ -8826,11 +8374,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        pass_slabs.cmds.put_from(cmds);
-        pass_slabs.dropped.put_from(dropped);
-        if let Some(held) = held {
-            self.held.borrow_mut().keep(held, &mut arena.prep);
+        arena.pass.dropped.put_from(dropped);
+        let mut kept = self.held.borrow_mut();
+        if let Some(frozen::Parts { cmds, mut prep, .. }) = parts {
+            prep.cmds.put_from(cmds);
+            arena.prep = prep;
+            if let Some(held) = held {
+                kept.keep(held, &mut arena.prep);
+            }
+        } else {
+            arena.prep = kept.spare();
         }
+        drop(kept);
         arena.clear();
         submitted.map_err(|e| e.to_string())
     }

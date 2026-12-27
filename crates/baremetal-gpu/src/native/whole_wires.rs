@@ -10,12 +10,12 @@
 
 use super::ab::Switch;
 use super::glue::{MetalTitle, linked_pipe};
+use super::light_layers::Forms;
 use super::shaders::binds_alike;
 use super::state::Graphics;
 use super::title::Pipe;
 use crate::pipeline::{Linked, Shader};
 use baremetal_backend::resources::{Draw, DrawCall, GraphicsBackend};
-use baremetal_core::fast_hash::HashMap;
 use baremetal_core::switches::{AB_SCHEDULE, WHOLE_WIRES};
 use baremetal_metal::frame_time::{self, Metric};
 use baremetal_metal::metal::Metal;
@@ -32,42 +32,43 @@ const TIMES_FOUR: u32 = 2 << 27;
 /// The pipelines made in both forms.
 pub(super) struct Wires<P> {
     on: bool,
-    /// The second form, by the address of the title's, which stays here so that no other pipeline
-    /// gets that address.
-    made: HashMap<usize, (Rc<P>, Rc<P>)>,
+    /// Submissions whose passes are still to be made have them too (`frozen`).
+    made: Rc<Forms<P>>,
 }
 
 impl<P> Default for Wires<P> {
     fn default() -> Self {
         Wires {
             on: WHOLE_WIRES.on(),
-            made: HashMap::default(),
+            made: Rc::default(),
         }
     }
 }
 
 impl<P> Wires<P> {
-    /// The second form of a pass's cables.
-    pub(super) fn widen<'a, B: GraphicsBackend<RenderPipeline = P>>(
-        &'a self,
-        draws: &mut [Draw<'a, B>],
-    ) {
-        if self.made.is_empty() || !Switch::WholeWires.enabled(self.on) {
-            return;
+    /// What a submission's passes are [`widen`]ed with, if at all.
+    pub(super) fn forms(&self) -> Option<Rc<Forms<P>>> {
+        (!self.made.is_empty() && Switch::WholeWires.enabled(self.on)).then(|| self.made.clone())
+    }
+}
+
+/// The second form of a pass's cables.
+pub(super) fn widen<'a, B: GraphicsBackend>(
+    made: &'a Forms<B::RenderPipeline>,
+    draws: &mut [Draw<'a, B>],
+) {
+    let mut cables = 0;
+    for d in draws
+        .iter_mut()
+        .filter(|d| matches!(d.call, DrawCall::Mesh { .. }))
+    {
+        if let Some((_, whole)) = made.get(&(std::ptr::from_ref(d.pipeline) as usize)) {
+            d.pipeline = whole;
+            cables += 1;
         }
-        let mut cables = 0;
-        for d in draws
-            .iter_mut()
-            .filter(|d| matches!(d.call, DrawCall::Mesh { .. }))
-        {
-            if let Some((_, whole)) = self.made.get(&(std::ptr::from_ref(d.pipeline) as usize)) {
-                d.pipeline = whole;
-                cables += 1;
-            }
-        }
-        if cables > 0 {
-            frame_time::count(Metric::WholeWires, cables);
-        }
+    }
+    if cables > 0 {
+        frame_time::count(Metric::WholeWires, cables);
     }
 }
 
@@ -103,11 +104,9 @@ pub(super) fn pair(
     };
     if let Pipe::Render(whole, _) = linked_pipe(t, &whole, g, &name) {
         tracing::info!(name, "a cable pipeline that also draws the whole border");
-        t.host
-            .whole_wires
-            .borrow_mut()
-            .made
-            .insert(Rc::as_ptr(title) as usize, (title.clone(), whole));
+        let mut wires = t.host.whole_wires.borrow_mut();
+        let at = Rc::as_ptr(title) as usize;
+        Rc::make_mut(&mut wires.made).insert(at, (title.clone(), whole));
     }
 }
 

@@ -81,13 +81,16 @@ fn cmd_overlaps_range<B: GraphicsBackend>(cmd: &Cmd<B>, addr: u64, len: u64) -> 
     }
 }
 
+/// The fills after each list, and those after all of them ([`partition_value_writes`]).
+pub(super) type Fills<B> = (Vec<Vec<Cmd<B>>>, Vec<Cmd<B>>);
+
 /// Partitions `lists`'s deferred `value_writes` into:
 /// - `per_list[li]`: fills that must run immediately after `lists[li]` because a later list in the
 ///   same submission reads or writes an overlapping address via `Copy`/`Fill`, and
 /// - `trailing`: all remaining `value_writes` coalesced once at the end of the submission.
 pub(super) fn partition_value_writes<B: GraphicsBackend>(
     lists: &[&NativeList<B>],
-) -> (Vec<Vec<Cmd<B>>>, Vec<Cmd<B>>) {
+) -> Fills<B> {
     let total: usize = lists.iter().map(|l| l.value_writes.len()).sum();
     if total == 0 {
         return (Vec::new(), Vec::new());

@@ -1,9 +1,10 @@
-//! `BAREMETAL_ENCODE_DRAWS`, `BAREMETAL_ENCODE_DISPATCHES`: submissions whose draws and dispatches the
-//! encode thread has not read yet.
+//! `BAREMETAL_ENCODE_DRAWS`, `BAREMETAL_ENCODE_DISPATCHES`, `BAREMETAL_ENCODE_PASSES`,
+//! `BAREMETAL_ENCODE_SUBMISSION`: submissions the encode thread has not read yet.
 
 use super::*;
 use baremetal_metal::gfx::{
-    hold_encode_thread, set_encode_dispatches, set_encode_draws, set_encode_passes, set_encode_thread,
+    hold_encode_thread, set_encode_dispatches, set_encode_draws, set_encode_passes,
+    set_encode_submission, set_encode_thread,
 };
 
 struct Switched;
@@ -14,6 +15,7 @@ impl Drop for Switched {
         set_encode_draws(None);
         set_encode_dispatches(None);
         set_encode_passes(None);
+        set_encode_submission(None);
     }
 }
 
@@ -23,22 +25,29 @@ impl Drop for Switched {
 /// nothing may be held any more.
 #[test]
 fn submissions_ahead_of_the_encode_thread_keep_what_it_will_read() {
-    submissions_ahead(false);
+    submissions_ahead(false, false);
 }
 
 /// The same with the passes handed over whole (`BAREMETAL_ENCODE_PASSES`).
 #[test]
 fn whole_passes_ahead_of_the_encode_thread_keep_what_it_will_read() {
-    submissions_ahead(true);
+    submissions_ahead(true, false);
 }
 
-fn submissions_ahead(whole: bool) {
+/// The same with the passes still to be made (`BAREMETAL_ENCODE_SUBMISSION`).
+#[test]
+fn submissions_whose_passes_are_still_to_be_made_keep_what_they_need() {
+    submissions_ahead(true, true);
+}
+
+fn submissions_ahead(whole: bool, later: bool) {
     let Some(h) = host() else { return };
     let _switched = Switched;
     set_encode_thread(Some(true));
     set_encode_draws(Some(!whole));
     set_encode_dispatches(Some(!whole));
     set_encode_passes(Some(whole));
+    set_encode_submission(Some(later));
     const AHEAD: usize = 6;
     const TILE: usize = 4;
     const W: usize = AHEAD * TILE;
@@ -94,6 +103,8 @@ fn submissions_ahead(whole: bool) {
         h.backend.create_queue().unwrap(),
         h.backend.create_fence(0).unwrap(),
     );
+    // A signal without work behind each submission.
+    let behind = h.backend.create_fence(0).unwrap();
     let release = hold_encode_thread();
     let mut ahead = Vec::new();
     for n in 0..AHEAD {
@@ -140,16 +151,24 @@ fn submissions_ahead(whole: bool) {
             &[(&f, n as u64 + 1)],
         )
         .unwrap();
+        let signal = [(&behind, n as u64 + 1)];
+        h.execute_held(&q, &[], Some(&[]), &[], &signal).unwrap();
         ahead.push((color, Rc::downgrade(&l)));
     }
     assert_eq!(h.held(), AHEAD, "the encode thread has read nothing yet");
+    assert_eq!(h.away(), if later { AHEAD } else { 0 });
     assert!(ahead.iter().all(|(_, list)| list.upgrade().is_some()));
+    assert!(
+        !h.backend.wait(&behind, 1, 50),
+        "a signal went by the work before it"
+    );
 
     drop(release);
     assert!(
-        h.backend.wait(&f, AHEAD as u64, 10_000),
+        h.backend.wait(&behind, AHEAD as u64, 10_000),
         "GPU did not finish"
     );
+    assert_eq!(h.backend.completed(&f), AHEAD as u64);
     for (n, (color, _)) in ahead.iter().enumerate() {
         let mut out = vec![0u8; W * 4];
         h.backend.read_texture(color, 0, 0, &mut out, W * 4, 0);

@@ -1109,7 +1109,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
     /// What [`GraphicsBackend::prepare_structures`] made.
-    Structures(std::rc::Rc<dyn std::any::Any>),
+    Structures(&'a dyn std::any::Any),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
@@ -1125,6 +1125,28 @@ pub struct PassSubmission<'a, B: GraphicsBackend + ?Sized> {
     pub passes: &'a [Pass<'a, B>],
     pub signals: &'a [(&'a B::Fence, u64)],
 }
+
+/// A submission whose passes are made on the thread that encodes them, when it comes to them
+/// ([`GraphicsBackend::submit_passes_later`]). Beside `make` it holds what the calling thread needs
+/// of them.
+pub struct LaterPasses<'a, B: GraphicsBackend + ?Sized> {
+    pub waits: &'a [(&'a B::Fence, u64)],
+    pub signals: &'a [(&'a B::Fence, u64)],
+    /// How many passes `make` makes.
+    pub passes: usize,
+    /// The heaps they name.
+    pub heaps: &'a [&'a B::Heap],
+    /// The [`BlitOp::Fill`]s among the passes, in order.
+    pub fills: Vec<BlitOp<'a, B>>,
+    /// What the [`Pass::Structures`] hold, in order.
+    pub structures: &'a [&'a dyn std::any::Any],
+    /// Makes the passes and gives them to the function, which tells which it refused.
+    pub make: MakePasses<B>,
+}
+
+/// [`LaterPasses::make`].
+pub type MakePasses<B> =
+    Box<dyn Fn(&mut dyn FnMut(&[Pass<'_, B>]) -> Option<SubmitFailure>)>;
 
 /// Why a submission was not made as submitted, and what of it did not run: the caller pays for
 /// the lost work (a dropped pass's value writes never happen, and a queue waiting on one has no
@@ -1164,7 +1186,7 @@ impl std::fmt::Display for SubmitFailure {
 
 impl std::error::Error for SubmitFailure {}
 
-pub trait GraphicsBackend: ResourceBackend {
+pub trait GraphicsBackend: ResourceBackend + 'static {
     type RenderPipeline;
 
     /// Makes the ray-tracing structures the title's builder is asked for in `ops`, for a
@@ -1221,6 +1243,23 @@ pub trait GraphicsBackend: ResourceBackend {
         _reader: Option<&std::sync::Arc<()>>,
     ) -> Result<(), SubmitFailure> {
         self.submit_passes(queue, work)
+    }
+    /// Whether the next submission, of `passes` passes, can go to [`Self::submit_passes_later`].
+    fn takes_passes_later(&self, _passes: usize) -> bool {
+        false
+    }
+    /// [`Self::submit_passes`] for passes that another thread makes and encodes: `Ok` is without
+    /// those refused, which `make` is told of.
+    ///
+    /// # Safety
+    /// `make` may run on another thread, more than once, and is dropped there: until then what it
+    /// reads stays as it is.
+    unsafe fn submit_passes_later(
+        &self,
+        _queue: &Self::Queue,
+        _later: LaterPasses<'_, Self>,
+    ) -> Result<(), SubmitFailure> {
+        unreachable!("`takes_passes_later` says no")
     }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}

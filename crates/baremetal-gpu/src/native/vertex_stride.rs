@@ -69,13 +69,22 @@ pub(super) fn of_draw(b: &Binding, slot: usize, bound: u32) -> Option<u32> {
 /// that is.
 pub(super) const FADES: [&str; 1] = ["917d53a9b5194250"];
 
+/// The open form of a pipeline once it is made, by the address of the first, which stays here so that
+/// no other pipeline gets that address.
+pub(super) type Forms<P> = HashMap<usize, (Rc<P>, Option<Rc<P>>)>;
+
+/// What a draw is encoded with: the open form of `first` if its preparation gave it strides.
+pub(super) fn form<'a, P>(forms: &'a Forms<P>, first: &'a Rc<P>, strides: bool) -> &'a P {
+    let open = || forms.get(&(Rc::as_ptr(first) as usize))?.1.as_ref();
+    strides.then(open).flatten().unwrap_or(first)
+}
+
 /// The pipelines that met a buffer of another stride than their layout's.
 pub(super) struct Met<P> {
     /// Started with `1`: their draws take the open form, but for the phases of a schedule without it.
     pub(super) repair: bool,
-    /// The open form once it is made, by the address of the first, which stays here so that no other
-    /// pipeline gets that address.
-    pub(super) forms: HashMap<usize, (Rc<P>, Option<Rc<P>>)>,
+    /// Submissions whose passes are still to be made have it too (`frozen`): a change makes it anew.
+    pub(super) forms: Rc<Forms<P>>,
     /// Those whose open form is still to be made.
     pub(super) asked: Vec<Rc<P>>,
 }
@@ -84,7 +93,7 @@ impl<P> Default for Met<P> {
     fn default() -> Self {
         Met {
             repair: VERTEX_STRIDE.value() == "1",
-            forms: HashMap::default(),
+            forms: Rc::default(),
             asked: Vec::new(),
         }
     }
@@ -122,29 +131,27 @@ impl<P> Met<P> {
         if !open || !Switch::VertexStride.enabled(self.repair) {
             return false;
         }
-        if self.ask(pso).is_none() {
+        if !self.ask(pso) {
             return false;
         }
         count(Metric::StridesRepaired, u64::from(records.1));
         true
     }
 
-    /// The open form of `first`, asked for if nobody has.
-    fn ask(&mut self, first: &Rc<P>) -> &Option<Rc<P>> {
-        let made = self
-            .forms
-            .entry(Rc::as_ptr(first) as usize)
-            .or_insert_with(|| {
-                self.asked.push(first.clone());
-                (first.clone(), None)
-            });
-        &made.1
+    /// Whether the open form of `first` is there. Asked for if nobody has.
+    fn ask(&mut self, first: &Rc<P>) -> bool {
+        let at = Rc::as_ptr(first) as usize;
+        if let Some((_, open)) = self.forms.get(&at) {
+            return open.is_some();
+        }
+        self.asked.push(first.clone());
+        self.insert(first, None);
+        false
     }
 
-    /// What a draw is encoded with: the open form if its preparation gave it strides.
-    pub(super) fn form<'a>(&'a self, first: &'a Rc<P>, strides: bool) -> &'a P {
-        let open = || self.forms.get(&(Rc::as_ptr(first) as usize))?.1.as_ref();
-        strides.then(open).flatten().unwrap_or(first)
+    pub(super) fn insert(&mut self, first: &Rc<P>, open: Option<Rc<P>>) {
+        let at = Rc::as_ptr(first) as usize;
+        Rc::make_mut(&mut self.forms).insert(at, (first.clone(), open));
     }
 }
 
@@ -212,8 +219,7 @@ pub(super) fn pair(
     met.asked.retain(|a| !Rc::ptr_eq(a, first));
     if let Pipe::Render(open, _) = open {
         tracing::info!(name, "a pipeline that also leaves the strides to its draws");
-        met.forms
-            .insert(Rc::as_ptr(first) as usize, (first.clone(), Some(open)));
+        met.insert(first, Some(open));
     }
 }
 

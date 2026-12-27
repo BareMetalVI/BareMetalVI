@@ -45,7 +45,7 @@ mod pack;
 pub use pack::{holds_packed, pack_textures, unpack_texture};
 mod parallel_submit;
 pub(crate) mod rec;
-pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, encode_passes::set_encode_passes, hold_encode_thread, set_encode_thread};
+pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, encode_passes::set_encode_passes, encode_submission::set_encode_submission, hold_encode_thread, set_encode_thread, wait_handed_off};
 pub mod structures;
 mod zeros;
 pub use zeros::look_for_zeros;
@@ -129,6 +129,16 @@ impl BufferRing {
             #[cfg(test)]
             allocated: 0,
         }
+    }
+
+    /// One that goes on `at` a place in another ring's buffer.
+    fn at(at: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>, options: MTLResourceOptions, min_slab: usize) -> Self {
+        Self { active: at, ..Self::new(options, min_slab) }
+    }
+
+    /// Whether it gives out places in the same buffer as `at` a time before.
+    fn stands_in(&self, at: &Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>) -> bool {
+        self.active.as_ref().map(|(b, _)| Retained::as_ptr(b)) == at.as_ref().map(|(b, _)| Retained::as_ptr(b))
     }
 
     fn reclaim_ready(&mut self) {
@@ -398,6 +408,9 @@ impl<'a> Order<'a> {
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
+
+/// Makes the calls of the descriptor jobs a compute encoder starts with.
+type GuestCalls<'a> = &'a mut dyn FnMut(&ProtocolObject<dyn MTLComputeCommandEncoder>) -> Result<(), String>;
 
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
@@ -3415,6 +3428,10 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        #[cfg(test)]
+        if let Some(done) = rec::encode_submission::tests::submit(self, queue, work) {
+            return done;
+        }
         // SAFETY: without a reader nothing is read after the call.
         unsafe { self.submit_passes_kept(queue, work, None) }
     }
@@ -3424,6 +3441,44 @@ impl GraphicsBackend for Metal {
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         reader: Option<&std::sync::Arc<()>>,
+    ) -> Result<(), SubmitFailure> {
+        // SAFETY: the caller's.
+        unsafe { self.submit_work(queue, work, reader, None) }
+    }
+
+    fn takes_passes_later(&self, passes: usize) -> bool {
+        self.can_hand_over(passes)
+    }
+
+    unsafe fn submit_passes_later(&self, queue: &Queue, mut later: LaterPasses<'_, Self>) -> Result<(), SubmitFailure> {
+        let fills = [Pass::Blit(std::mem::take(&mut later.fills))];
+        let work = PassSubmission { waits: later.waits, passes: &fills, signals: later.signals };
+        // SAFETY: the caller's.
+        unsafe { self.submit_work(queue, &work, None, Some(later)) }
+    }
+}
+
+/// Whether the descriptor jobs of a submission go into its first encoder.
+fn takes_guests(passes: &[Pass<'_, Metal>]) -> bool {
+    matches!(
+        passes.first(),
+        Some(Pass::Compute(dispatches))
+            if dispatches.iter().any(|d| d.indirect.is_some() || !d.groups.contains(&0))
+    )
+}
+
+impl Metal {
+    /// Makes the command buffer of a submission. With `later` its passes are made and encoded on the
+    /// encode thread, and `work` has only their fills, which the command buffer owes.
+    ///
+    /// # Safety
+    /// [`GraphicsBackend::submit_passes_kept`]'s, and with `later` [`GraphicsBackend::submit_passes_later`]'s.
+    unsafe fn submit_work(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        reader: Option<&std::sync::Arc<()>>,
+        later: Option<LaterPasses<'_, Self>>,
     ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
@@ -3453,7 +3508,7 @@ impl GraphicsBackend for Metal {
             && self.pass_timing.as_ref().is_none_or(|t| t.records())
             && self.gate_stats.is_none()
             && !work.passes.iter().any(|p| matches!(p, Pass::Upscale(_) | Pass::Ambient(_)));
-        if !record && let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
+        if !record && later.is_none() && let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
             return res;
         }
         let recorded = |cb| if record { rec::record(cb, mode) } else { cb };
@@ -3510,13 +3565,13 @@ impl GraphicsBackend for Metal {
             }
             (None, _) => None,
         };
-        let fuse_guest = !guest.is_empty()
-            && matches!(
-                work.passes.first(),
-                Some(Pass::Compute(dispatches))
-                    if dispatches.iter().any(|d| d.indirect.is_some() || !d.groups.contains(&0))
-            );
-        let mut guest = if fuse_guest {
+        let passes = if later.is_some() { &[] } else { work.passes };
+        let fuse_guest = !guest.is_empty() && takes_guests(passes);
+        let mut guest = if let Some(later) = later {
+            // SAFETY: the caller's.
+            unsafe { self.hand_over_submission(&cb, later, guest, order) }.map_err(SubmitFailure::uncommitted)?;
+            Vec::new()
+        } else if fuse_guest {
             guest
         } else {
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
@@ -3560,7 +3615,7 @@ impl GraphicsBackend for Metal {
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let mut first = 0;
         let mut wave_has_render = false;
-        for (n, pass) in work.passes.iter().enumerate() {
+        for (n, pass) in passes.iter().enumerate() {
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
             if let Some(o) = order { o.start_pass(n) }
             if matches!(pass, Pass::Upscale(_) | Pass::Ambient(_))
@@ -3571,14 +3626,16 @@ impl GraphicsBackend for Metal {
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
-                    let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
-                    self.encode_compute(&cb, dispatches, reader, set_on_queue, order, &mut attached_heaps, pass_guest)
+                    let mut jobs = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
+                    let fused = !jobs.is_empty();
+                    let mut calls = |e: &_| self.encode_guest_dispatches(&cb, e, std::mem::take(&mut jobs));
+                    self.encode_compute(&cb, dispatches, reader, set_on_queue, order, &mut attached_heaps, fused.then_some(&mut calls))
                 }
                 Pass::Upscale(pass) => {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
-                Pass::Structures(prepared) => self.encode_structures(&cb, &**prepared, order),
+                Pass::Structures(prepared) => self.encode_structures(&cb, *prepared, order),
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
@@ -5340,10 +5397,6 @@ impl Metal {
         if !ops.iter().any(nonzero) {
             return Ok(());
         }
-        #[cfg(test)]
-        if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
-            return Err("no blit encoder (test)".to_string());
-        }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| s.blit(ops.iter().filter(|o| nonzero(o)).count()));
         encode_blit_core(
             &self.dev,
@@ -5399,6 +5452,10 @@ fn encode_blit_core(
     };
     if !ops.iter().any(nonzero) {
         return Ok(());
+    }
+    #[cfg(test)]
+    if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
+        return Err("no blit encoder (test)".to_string());
     }
     let depth_scratch = ops
         .iter()
@@ -6177,7 +6234,7 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
-        guest: Vec<guest::Pending>,
+        guest: Option<GuestCalls<'_>>,
     ) -> Result<(), String> {
         let batch_gates = compute_batch_gates();
         let concurrent = concurrent_compute();
@@ -6221,8 +6278,8 @@ impl Metal {
         if let Some(o) = order {
             o.wait_compute(&e);
         }
-        if !guest.is_empty() {
-            self.encode_guest_dispatches(cb, &e, guest)?;
+        if let Some(guest) = guest {
+            guest(&e)?;
             e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         if !self.residency_sets {

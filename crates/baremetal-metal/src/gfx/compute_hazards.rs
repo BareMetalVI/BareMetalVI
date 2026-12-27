@@ -750,23 +750,47 @@ pub(super) fn plan_pass<'d, 'r>(
     enabled: bool,
 ) -> PlannedPass<'d, 'r> {
     let mut scratch = metal.hazard_scratch.borrow_mut();
-    // With the listed programs known, no dispatch's ranges are read: as without barriers of ours.
-    let after = metal.barrier_after.borrow();
-    let listed = buffer_barriers && own_barriers::listed_only();
+    if !buffer_barriers || own_barriers::listed_only() {
+        let after = metal.barrier_after.borrow();
+        let after = buffer_barriers.then_some(after.as_slice());
+        return plan_listed(dispatches, after, enabled, &mut scratch);
+    }
     let planned = plan_with_mode_scratch(
-        metal,
+        Some(metal),
         dispatches,
-        buffer_barriers && !listed,
-        if listed { &after } else { &[] },
+        true,
+        &[],
         enabled,
         exact_hazard_mode(),
         dispatch_unbounded_buffers,
         |gpu, len| metal.compute_pool_ranges.resolve(gpu, len),
         &mut scratch,
     );
-    if buffer_barriers {
-        let metric = if listed { Metric::ComputeHazardSkipped } else { Metric::ComputeHazardAnalyzed };
-        frame_time::count(metric, planned.active.len() as u64);
+    frame_time::count(Metric::ComputeHazardAnalyzed, planned.active.len() as u64);
+    planned
+}
+
+/// [`plan_pass`] with no barrier of ours but one after each program of `after`, if that is asked
+/// for: no dispatch's ranges are read, and no [`Metal`].
+pub(super) fn plan_listed<'d, 'r>(
+    dispatches: &'d [Dispatch<'r, Metal>],
+    after: Option<&[usize]>,
+    enabled: bool,
+    scratch: &mut PlanScratch,
+) -> PlannedPass<'d, 'r> {
+    let planned = plan_with_mode_scratch(
+        None,
+        dispatches,
+        false,
+        after.unwrap_or_default(),
+        enabled,
+        DependencyMode::Off,
+        |_| false,
+        |_, _| None,
+        scratch,
+    );
+    if after.is_some() {
+        frame_time::count(Metric::ComputeHazardSkipped, planned.active.len() as u64);
     }
     planned
 }
@@ -791,7 +815,7 @@ fn plan_with_memo<'d, 'r>(
 ) -> (Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>, RangeMemo) {
     let mut scratch = PlanScratch::default();
     let planned = plan_with_mode_scratch(
-        metal,
+        Some(metal),
         dispatches,
         buffer_barriers,
         &[],
@@ -816,7 +840,7 @@ fn plan_with_mode<'d, 'r>(
 ) -> (PlannedPass<'d, 'r>, RangeMemo) {
     let mut scratch = PlanScratch::default();
     let planned = plan_with_mode_scratch(
-        metal,
+        Some(metal),
         dispatches,
         buffer_barriers,
         &[],
@@ -831,7 +855,8 @@ fn plan_with_mode<'d, 'r>(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_with_mode_scratch<'d, 'r>(
-    metal: &Metal,
+    // For the analysis (`buffer_barriers`) only.
+    metal: Option<&Metal>,
     dispatches: &'d [Dispatch<'r, Metal>],
     buffer_barriers: bool,
     barrier_after: &[usize],
@@ -940,7 +965,10 @@ fn plan_with_mode_scratch<'d, 'r>(
                 }
             }
             if barrier {
-                if !recorded.is_set() && own_barriers::tracing_pairs() {
+                if let Some(metal) = metal
+                    && !recorded.is_set()
+                    && own_barriers::tracing_pairs()
+                {
                     own_barriers::note_pair(metal, &active[wave_start..], d, |p| {
                         memo.shared(p, use_title_va, next_raw)
                     });
@@ -976,6 +1004,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     .any(|(d, _)| d.heap_access.ranges.iter().any(|r| r.pool_pairs))));
     let dropped = if need_plan_waves {
         plan_waves(mode, &mut active, synthetic, trace, |wave, d| {
+            let metal = metal.expect("the analysis found these");
             let ub = unbounded_buffers(d);
             wave.add(metal, d, ub, trace, &resolve);
         })
@@ -1756,7 +1785,7 @@ mod tests {
         ];
         let (dispatches, expected): (Vec<_>, Vec<_>) = dispatches.into_iter().unzip();
         let planned = plan_with_mode_scratch(
-            &metal,
+            Some(&metal),
             &dispatches,
             false,
             &[own_barriers::key(&listed)],
