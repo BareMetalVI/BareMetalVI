@@ -121,8 +121,6 @@ jobs:
 
       - name: find_rustup PATH handling
         run: /bin/bash tools/macos/tests/rustup-path.sh
-      - name: run-native.sh keeps its steps out of the game folder
-        run: /bin/bash tools/macos/tests/protect-game-dir.sh
       - name: verify.sh picks the host target off a Mac
         run: /bin/bash tools/macos/tests/verify-target.sh
       - name: verify.sh fails fast without the Metal Shader Converter
@@ -200,6 +198,8 @@ jobs:
       - name: macOS packaging script regressions (Bash 3.2)
         id: packaging
         run: /bin/bash tools/macos/tests/target-directory.sh
+      - name: run-native.sh keeps its steps out of the game folder
+        run: /bin/bash tools/macos/tests/protect-game-dir.sh
       - name: lift-all.sh cache and recorded settings (no game data)
         run: /bin/bash tools/macos/tests/lift-all.sh
       - name: Clippy, macOS target (allow list may only shrink)
