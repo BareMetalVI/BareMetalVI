@@ -919,15 +919,19 @@ mod tests {
     #[test]
     fn every_command_finds_what_it_finds_when_it_reads_its_tables_again() {
         // With the pools whole, and in pieces.
-        let mut counts = [(0, 0, 0); 2];
+        let (mut counts, mut again) = ([(0, 0, 0); 2], 0);
         for seed in 1..=120 {
             // The later ones have their pools in pieces, of one title page or two.
             let pages = if seed > 60 { 1 + seed % 2 } else { 0 };
             let (kept, ended, wide) = &mut counts[usize::from(pages != 0)];
             let mut random = random(seed);
-            let mut worlds = [(On, false), (On, true), (Verify, true), (On, true)]
+            let mut worlds = [(On, false), (On, true), (Verify, true), (On, true), (On, true), (Verify, true), (On, false)]
                 .map(|(mode, keep)| cut(world(mode, keep), pages));
             worlds[3].host.slots.wide = Verify;
+            // These read the tables of the commands to come again (`BAREMETAL_COVER_AGAIN`), the first and the last comparing.
+            for (n, mode) in [(4, Verify), (5, On), (6, On)] {
+                (worlds[n].host.slots.again.mode, worlds[n].host.slots.again.least) = (mode, 1);
+            }
             for step in 0..50 {
                 for _ in 0..random(24) {
                     let (index, from, kind, few) = (
@@ -1024,11 +1028,11 @@ mod tests {
                     for (slot, &(index, old)) in command.iter().enumerate() {
                         // An older view's entry can outlive it in an empty slot, by the way each host last wrote it.
                         let view = worlds[0].records[index][0] == VIEW_TAG;
-                        for (world, new) in [1, 2, 3].map(|world| (world, found[world][n][slot].1))
+                        for (world, new) in [1, 2, 3, 4, 5, 6].map(|world| (world, found[world][n][slot].1))
                         {
                             assert!(
                                 old.zip(new).is_none_or(|(old, new)| old == new)
-                                    || world == 3 && !view,
+                                    || world >= 3 && !view,
                                 "seed {seed}, step {step}, command {n}, slot {index}: {old:x?}, {new:x?}"
                             );
                         }
@@ -1061,8 +1065,10 @@ mod tests {
                 *kept += usize::from(keeps(&worlds[1]) == Some(true));
                 *ended += usize::from(keeps(&worlds[1]) == Some(false));
                 *wide += usize::from(keeps(&worlds[3]) == Some(true));
+                again += usize::from(worlds[6].host.slots.again.covers.get());
             }
         }
+        assert!(again > 1000, "{again} submissions were read again");
         for (kept, ended, wide) in counts {
             assert!(
                 kept > 900 && ended > 200 && wide > kept + 300,

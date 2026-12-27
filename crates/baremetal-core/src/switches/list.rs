@@ -258,6 +258,8 @@ super::switches! {
         "Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0";
     CONSOLE_PIPELINES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
+    COVER_AGAIN: Enum = "off", Gpu, Experimental, Value,
+        "1: slots out of date amid a submission are read again in one go for all commands to come; verify (expires 2027-01-27)", requires SLOT_RUNS;
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,

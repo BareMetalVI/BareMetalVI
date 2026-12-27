@@ -94,6 +94,7 @@ pub(super) enum Switch {
     PlacedLetGo,
     LoadedBatch,
     KeepCoverLocal,
+    CoverAgain,
     TextureHashReuse,
     TextureSplit,
     RoadEdge,
@@ -106,7 +107,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 88] = [
+    const ALL: [(Self, switches::Switch); 89] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -187,6 +188,7 @@ impl Switch {
         (Self::PlacedLetGo, switches::PLACED_LET_GO),
         (Self::LoadedBatch, switches::LOADED_BATCH),
         (Self::KeepCoverLocal, switches::KEEP_COVER_LOCAL),
+        (Self::CoverAgain, switches::COVER_AGAIN),
         (Self::TextureHashReuse, switches::TEXTURE_HASH_REUSE),
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
