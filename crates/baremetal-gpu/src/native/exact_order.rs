@@ -647,7 +647,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Shows::Nothing;
         }
         let titled = h.title_views.borrow().get(&index).map(|v| (v.0, v.1));
-        if check && names()
+        if check
+            && names()
             && let Some((at, len)) = titled
         {
             self.check_noted(at, len, gpu);

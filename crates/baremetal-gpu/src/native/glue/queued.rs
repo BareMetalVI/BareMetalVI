@@ -8,8 +8,8 @@ unsafe impl Send for Queued {}
 
 impl Queued {
     pub(super) fn new(job: Job) -> Self {
-        let queued =
-            (matches!(job, Job::Submit { .. }) && pipeline::enabled()).then(std::time::Instant::now);
+        let queued = (matches!(job, Job::Submit { .. }) && pipeline::enabled())
+            .then(std::time::Instant::now);
         Self(job, queued)
     }
 

@@ -22,8 +22,16 @@ fn the_two_queues_wait_for_each_other_and_a_lost_buffer_is_paid() {
     side.after_made(&next);
     next.commit();
     std::thread::sleep(Duration::from_millis(50));
-    assert_ne!(ours.status(), MTLCommandBufferStatus::Completed, "the copies are not made yet");
-    assert_ne!(next.status(), MTLCommandBufferStatus::Completed, "the made picture is not done");
+    assert_ne!(
+        ours.status(),
+        MTLCommandBufferStatus::Completed,
+        "the copies are not made yet"
+    );
+    assert_ne!(
+        next.status(),
+        MTLCommandBufferStatus::Completed,
+        "the made picture is not done"
+    );
     // The copies' command buffer is lost: its handler pays, and both go on.
     pay(&side.title, side.told + 1);
     side.told += 1;
@@ -33,12 +41,20 @@ fn the_two_queues_wait_for_each_other_and_a_lost_buffer_is_paid() {
     copies.commit();
     assert!(done(&copies));
     pay(&side.title, 1);
-    assert_eq!((side.title.signaledValue(), side.made.signaledValue()), (2, 1));
+    assert_eq!(
+        (side.title.signaledValue(), side.made.signaledValue()),
+        (2, 1)
+    );
 }
 
 #[test]
 fn time_beside_a_made_picture_counts_once_in_either_order() {
-    let mut l = Lately { made: [0.0; 2], left: 0.0, title: [[0.0; 2]; 32], next: 0 };
+    let mut l = Lately {
+        made: [0.0; 2],
+        left: 0.0,
+        title: [[0.0; 2]; 32],
+        next: 0,
+    };
     // One that ended before the made picture did, one that ran on past it, and one that shares its time.
     assert_eq!(l.title([8.0, 11.0]), 0.0);
     assert_eq!(l.made([10.0, 14.0]), 1.0);

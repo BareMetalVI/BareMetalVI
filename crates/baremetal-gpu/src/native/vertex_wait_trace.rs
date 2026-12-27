@@ -152,9 +152,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for cmd in cmds {
                 self.command_uses::<true>(cmd, aliases, &mut all, None);
                 if let Some(stages) = stages(cmd)
-                    && stages.into_iter().flatten().any(|(b, _)| {
-                        b.is_some_and(|b| b.view_addresses || b.sampler_words)
-                    })
+                    && stages
+                        .into_iter()
+                        .flatten()
+                        .any(|(b, _)| b.is_some_and(|b| b.view_addresses || b.sampler_words))
                 {
                     all.push((Reach::AnyBuffer, false));
                 }

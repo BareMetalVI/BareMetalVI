@@ -64,7 +64,13 @@ fn pay(event: &Event, value: u64) {
 impl Side {
     pub(crate) fn new(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
         let event = || dev.newSharedEvent().map(crate::gfx::track_event);
-        Some(Self { queue: dev.newCommandQueue()?, title: event()?, told: 0, made: event()?, done: 0 })
+        Some(Self {
+            queue: dev.newCommandQueue()?,
+            title: event()?,
+            told: 0,
+            made: event()?,
+            done: 0,
+        })
     }
 
     /// Holds `cb`, new on the title's queue, until the last made picture is done.
@@ -105,7 +111,12 @@ struct Lately {
     next: usize,
 }
 
-static LATELY: Mutex<Lately> = Mutex::new(Lately { made: [0.0; 2], left: 0.0, title: [[0.0; 2]; 32], next: 0 });
+static LATELY: Mutex<Lately> = Mutex::new(Lately {
+    made: [0.0; 2],
+    left: 0.0,
+    title: [[0.0; 2]; 32],
+    next: 0,
+});
 
 impl Lately {
     fn shared(&mut self, [start, end]: [f64; 2]) -> f64 {

@@ -79,7 +79,14 @@ pub fn slots_done() {
     }
 }
 
-fn advance(clock: &mut (u64, u64), ready: bool, queued: u64, begun: u64, cut: u64, end: u64) -> u64 {
+fn advance(
+    clock: &mut (u64, u64),
+    ready: bool,
+    queued: u64,
+    begun: u64,
+    cut: u64,
+    end: u64,
+) -> u64 {
     let (front, back) = if ready { *clock } else { (begun, begun) };
     clock.0 = front.max(queued) + (cut - begun);
     clock.1 = back.max(clock.0) + (end - cut);

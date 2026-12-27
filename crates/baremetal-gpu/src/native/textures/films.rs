@@ -7,9 +7,8 @@ use std::sync::OnceLock;
 
 pub(super) fn mode() -> PrepMode {
     static MODE: OnceLock<PrepMode> = OnceLock::new();
-    ab::Switch::FilmsFastLook.mode(*MODE.get_or_init(|| {
-        PrepMode::read(&baremetal_core::switches::FILMS_FAST_LOOK)
-    }))
+    ab::Switch::FilmsFastLook
+        .mode(*MODE.get_or_init(|| PrepMode::read(&baremetal_core::switches::FILMS_FAST_LOOK)))
 }
 
 const BYTES: usize = PROBE_PAGES * PROBE_SAMPLE;
@@ -31,13 +30,25 @@ impl Plane {
     fn new<B: ResourceBackend>(key: usize, t: &mut Tracked<B>) -> Self {
         let live = Rc::downgrade(t.film_token.insert(Rc::new(())));
         Self {
-            key, live, at: t.info.memory as usize, size: t.info.size, upload: t.probe,
-            pool_table: Default::default(), generation: None, addresses: None,
-            last: Box::new([0; BYTES]), verdict: None,
+            key,
+            live,
+            at: t.info.memory as usize,
+            size: t.info.size,
+            upload: t.probe,
+            pool_table: Default::default(),
+            generation: None,
+            addresses: None,
+            last: Box::new([0; BYTES]),
+            verdict: None,
         }
     }
 
-    fn resolve(&mut self, table: &Arc<PoolTable>, generation: u64, mapping: &dyn Fn(usize, usize) -> Option<usize>) {
+    fn resolve(
+        &mut self,
+        table: &Arc<PoolTable>,
+        generation: u64,
+        mapping: &dyn Fn(usize, usize) -> Option<usize>,
+    ) {
         if self.generation == Some(generation) && self.pool_table.as_ptr() == Arc::as_ptr(table) {
             return;
         }
@@ -49,7 +60,10 @@ impl Plane {
         let mut addresses = [0; PROBE_PAGES];
         for (k, address) in addresses.iter_mut().enumerate() {
             let offset = k * pages / PROBE_PAGES * 4096;
-            let Some(ptr) = base.map(|p| p + offset).or_else(|| mapping(self.at + offset, PROBE_SAMPLE)) else {
+            let Some(ptr) = base
+                .map(|p| p + offset)
+                .or_else(|| mapping(self.at + offset, PROBE_SAMPLE))
+            else {
                 self.addresses = None;
                 return;
             };
@@ -77,7 +91,10 @@ impl Plane {
     // SAFETY: the caller must hold the pool read guard used to resolve these addresses.
     unsafe fn sample(&mut self, addresses: [usize; PROBE_PAGES]) -> (bool, bool) {
         let mut bytes = [0; BYTES];
-        for (at, dst) in addresses.into_iter().zip(bytes.chunks_exact_mut(PROBE_SAMPLE)) {
+        for (at, dst) in addresses
+            .into_iter()
+            .zip(bytes.chunks_exact_mut(PROBE_SAMPLE))
+        {
             // SAFETY: resolve checked each window and the guard excludes unmapping.
             unsafe { copy_volatile(at as *const u8, dst) };
         }
@@ -86,7 +103,9 @@ impl Plane {
 
     // Reuse the verdict, including a pending write, until the upload probe itself changes.
     fn compare(&mut self, bytes: &[u8; BYTES]) -> (bool, bool) {
-        if let Some(changed) = self.verdict && self.last.as_ref() == bytes {
+        if let Some(changed) = self.verdict
+            && self.last.as_ref() == bytes
+        {
             return (changed, false);
         }
         let changed = self.upload != Some(content_hash::hash(bytes));
@@ -103,10 +122,22 @@ enum Retry {
 }
 
 fn verify<B: ResourceBackend>(
-    plane: &mut Plane, fast: bool, t: &Tracked<B>, memory: &Arc<PoolTable>, scratch: &mut Vec<u8>,
+    plane: &mut Plane,
+    fast: bool,
+    t: &Tracked<B>,
+    memory: &Arc<PoolTable>,
+    scratch: &mut Vec<u8>,
 ) -> (bool, Option<Retry>) {
     let mut probe = |at, size| {
-        let hash = probe_hash(Some(memory), at, size, Some(&t.info.layout), false, t.partial, scratch);
+        let hash = probe_hash(
+            Some(memory),
+            at,
+            size,
+            Some(&t.info.layout),
+            false,
+            t.partial,
+            scratch,
+        );
         t.probe != Some(hash)
     };
     let reference = probe(t.info.memory as usize, t.info.size);
@@ -119,7 +150,9 @@ fn verify<B: ResourceBackend>(
         memory.with_sample_mappings(|generation, mapping| {
             plane.resolve(memory, generation, mapping);
             // SAFETY: still under the guard used by resolve.
-            plane.addresses.map(|addresses| unsafe { plane.sample(addresses) })
+            plane
+                .addresses
+                .map(|addresses| unsafe { plane.sample(addresses) })
         })
     } else {
         None
@@ -141,9 +174,11 @@ fn verify<B: ResourceBackend>(
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_none_or(|when| when.elapsed() >= Duration::from_secs(1)) {
-        let offsets = |size: usize| std::array::from_fn::<_, PROBE_PAGES, _>(|k| {
-            k * size.div_ceil(4096) / PROBE_PAGES * 4096
-        });
+        let offsets = |size: usize| {
+            std::array::from_fn::<_, PROBE_PAGES, _>(|k| {
+                k * size.div_ceil(4096) / PROBE_PAGES * 4096
+            })
+        };
         let desc = &t.info.layout.desc;
         tracing::warn!(
             width = desc.width, height = desc.height, size = t.info.size, format = t.info.format,
@@ -157,10 +192,18 @@ fn verify<B: ResourceBackend>(
 }
 
 pub(super) fn look<B: PresentBackend + DescriptorBackend>(
-    title: &mut Title<B>, dirty: &mut FastSet<usize>, mode: PrepMode,
+    title: &mut Title<B>,
+    dirty: &mut FastSet<usize>,
+    mode: PrepMode,
 ) {
     let memory = title.host.memory();
-    let Title { textures, film_keys, film_samples: planes, probe_buf, .. } = title;
+    let Title {
+        textures,
+        film_keys,
+        film_samples: planes,
+        probe_buf,
+        ..
+    } = title;
     // Keys only append and rotate here. A removed texture drops its token, even on key reuse.
     let mut i = 0;
     film_keys.retain(|&key| {
@@ -206,7 +249,9 @@ pub(super) fn look<B: PresentBackend + DescriptorBackend>(
                     plane.prefetch();
                 }
                 for j in 0..rest.len() {
-                    let Some(addresses) = rest[j].addresses else { break };
+                    let Some(addresses) = rest[j].addresses else {
+                        break;
+                    };
                     if let Some(next) = rest.get(j + AHEAD) {
                         next.prefetch();
                     }
@@ -223,7 +268,15 @@ pub(super) fn look<B: PresentBackend + DescriptorBackend>(
             // No stable pool alias. Keep probe_read's checked copies and zero fill on failure.
             let plane = &batch[start];
             let t = &textures[&plane.key];
-            let hash = probe_hash(Some(&memory), plane.at, plane.size, Some(&t.info.layout), false, t.partial, probe_buf);
+            let hash = probe_hash(
+                Some(&memory),
+                plane.at,
+                plane.size,
+                Some(&t.info.layout),
+                false,
+                t.partial,
+                probe_buf,
+            );
             outcomes[start] = t.probe != Some(hash);
             full += 1;
             start += 1;
@@ -270,7 +323,10 @@ mod tests {
     fn setup_planes(bytes: &[u8], n: usize) -> Title<Recording> {
         let mut title = fixture(bytes, n);
         let pool = PoolInfo {
-            id: 1, base: bytes.as_ptr() as usize, len: bytes.len(), memory_entry: None,
+            id: 1,
+            base: bytes.as_ptr() as usize,
+            len: bytes.len(),
+            memory_entry: None,
         };
         let memory = title.host.memory();
         memory.pool_created(&pool);
@@ -278,10 +334,22 @@ mod tests {
         for key in 0..n {
             let t = title.textures.get_mut(&key).unwrap();
             t.info.layout = Layout::new(&Desc {
-                width: 512, height: 256, element_bytes: 1, ..t.info.layout.desc
-            }).unwrap();
+                width: 512,
+                height: 256,
+                element_bytes: 1,
+                ..t.info.layout.desc
+            })
+            .unwrap();
             t.info.format = 61;
-            t.probe = Some(probe_hash(Some(&memory), pool.base, pool.len, Some(&t.info.layout), false, false, &mut Vec::new()));
+            t.probe = Some(probe_hash(
+                Some(&memory),
+                pool.base,
+                pool.len,
+                Some(&t.info.layout),
+                false,
+                false,
+                &mut Vec::new(),
+            ));
             title.film_keys.push(key);
         }
         title
@@ -300,7 +368,13 @@ mod tests {
         let fast = changed(&mut title);
         bytes[0] = 1;
         let memory = title.host.memory();
-        let result = verify(&mut title.film_samples[0], fast, &title.textures[&0], &memory, &mut title.probe_buf);
+        let result = verify(
+            &mut title.film_samples[0],
+            fast,
+            &title.textures[&0],
+            &memory,
+            &mut title.probe_buf,
+        );
         assert_eq!(result, (true, Some(Retry::Raced)));
         assert!(changed(&mut title));
     }
@@ -316,7 +390,13 @@ mod tests {
         let fast = changed(&mut title);
         assert!(!fast);
         let memory = title.host.memory();
-        let result = verify(&mut title.film_samples[0], fast, &title.textures[&0], &memory, &mut title.probe_buf);
+        let result = verify(
+            &mut title.film_samples[0],
+            fast,
+            &title.textures[&0],
+            &memory,
+            &mut title.probe_buf,
+        );
         assert_eq!(result, (true, Some(Retry::Differs)));
     }
 
@@ -344,7 +424,10 @@ mod tests {
         assert!(!changed(&mut title));
         let mut next = vec![0u8; FILM_BYTES];
         let pool = PoolInfo {
-            id: 2, base: next.as_ptr() as usize, len: next.len(), memory_entry: None,
+            id: 2,
+            base: next.as_ptr() as usize,
+            len: next.len(),
+            memory_entry: None,
         };
         let memory = title.host.memory();
         let at = old.as_ptr() as usize;
@@ -388,7 +471,15 @@ mod tests {
                 bytes[seed % 256] ^= 1;
             }
             let t = title.textures.get_mut(&0).unwrap();
-            let hash = probe_hash(Some(&memory), bytes.as_ptr() as usize, bytes.len(), Some(&t.info.layout), false, false, &mut Vec::new());
+            let hash = probe_hash(
+                Some(&memory),
+                bytes.as_ptr() as usize,
+                bytes.len(),
+                Some(&t.info.layout),
+                false,
+                false,
+                &mut Vec::new(),
+            );
             if step % 7 == 0 {
                 let _ = t.replace_probe(hash);
             }

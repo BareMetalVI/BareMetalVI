@@ -32,7 +32,11 @@ pub struct Times {
 
 impl Times {
     const fn none() -> Times {
-        Times { count: Count(AtomicU64::new(0)), sum: Count(AtomicU64::new(0)), most: AtomicU64::new(0) }
+        Times {
+            count: Count(AtomicU64::new(0)),
+            sum: Count(AtomicU64::new(0)),
+            most: AtomicU64::new(0),
+        }
     }
 
     pub fn add(&self, took: Duration) {
@@ -42,7 +46,11 @@ impl Times {
         self.most.fetch_max(us, Relaxed);
     }
     fn take(&self) -> [u64; 3] {
-        [self.count.take(), self.sum.take(), self.most.swap(0, Relaxed)]
+        [
+            self.count.take(),
+            self.sum.take(),
+            self.most.swap(0, Relaxed),
+        ]
     }
 }
 
@@ -67,7 +75,13 @@ static MOVES_REFUSED: Count = Count(AtomicU64::new(0));
 /// The level of `BAREMETAL_SOUND_THREADS` now: 0 off, 1 sound first, 2 sound just after submit and encode.
 fn level() -> u8 {
     static LAUNCH: OnceLock<u8> = OnceLock::new();
-    thread::sound_level(*LAUNCH.get_or_init(|| baremetal_core::switches::SOUND_THREADS.value().trim().parse().unwrap_or(0)))
+    thread::sound_level(*LAUNCH.get_or_init(|| {
+        baremetal_core::switches::SOUND_THREADS
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }))
 }
 
 /// Keeps the calling thread, a sound thread or the sound `clock`, where the level wants it: in each round of its work.
@@ -112,7 +126,11 @@ pub fn title_thread(does: &'static str) {
     let now = used();
     let at = match me {
         Some(me) => {
-            for (sum, (now, then)) in workers[me.at].used.iter_mut().zip(now.into_iter().zip(me.used)) {
+            for (sum, (now, then)) in workers[me.at]
+                .used
+                .iter_mut()
+                .zip(now.into_iter().zip(me.used))
+            {
                 *sum += now - then;
             }
             workers[me.at].priority = thread::current_priority();
@@ -124,32 +142,64 @@ pub fn title_thread(does: &'static str) {
                 keep_priority(false);
             }
             let priority = thread::current_priority();
-            workers.push(Worker { does, used: [0; 2], priority });
-            tracing::info!(at, does, priority, level = level(), "a sound thread of the title (BAREMETAL_SOUND_THREADS)");
+            workers.push(Worker {
+                does,
+                used: [0; 2],
+                priority,
+            });
+            tracing::info!(
+                at,
+                does,
+                priority,
+                level = level(),
+                "a sound thread of the title (BAREMETAL_SOUND_THREADS)"
+            );
             at
         }
     };
     drop(workers);
-    ME.set(Some(Me { at, read: Instant::now(), used: now }));
+    ME.set(Some(Me {
+        at,
+        read: Instant::now(),
+        used: now,
+    }));
 }
 
 /// The counters for the log line, which starts them again.
 pub fn said() -> String {
     let mut out = format!(" sound_level={}", level());
-    for (name, times) in [("clock_late", &CLOCK_LATE), ("opus", &OPUS), ("dsp", &DSP), ("xma", &XMA)] {
+    for (name, times) in [
+        ("clock_late", &CLOCK_LATE),
+        ("opus", &OPUS),
+        ("dsp", &DSP),
+        ("xma", &XMA),
+    ] {
         let [count, sum, most] = times.take();
         let _ = write!(out, " {name}={count} {name}_us={sum} {name}_most_us={most}");
     }
-    for (name, count) in
-        [("dropped", &DROPPED), ("opus_failed", &OPUS_FAILED), ("dsp_silenced", &DSP_SILENCED), ("xma_dry", &XMA_DRY),
-            ("sound_moves", &MOVES), ("sound_moves_refused", &MOVES_REFUSED)]
-    {
+    for (name, count) in [
+        ("dropped", &DROPPED),
+        ("opus_failed", &OPUS_FAILED),
+        ("dsp_silenced", &DSP_SILENCED),
+        ("xma_dry", &XMA_DRY),
+        ("sound_moves", &MOVES),
+        ("sound_moves_refused", &MOVES_REFUSED),
+    ] {
         let _ = write!(out, " {name}={}", count.take());
     }
-    for (at, worker) in WORKERS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
+    for (at, worker) in WORKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+        .enumerate()
+    {
         let [fast, others] = std::mem::take(&mut worker.used);
         if fast + others > 0 {
-            let _ = write!(out, " {0}{at}_us={fast}+{others} {0}{at}_at={1}", worker.does, worker.priority);
+            let _ = write!(
+                out,
+                " {0}{at}_us={fast}+{others} {0}{at}_at={1}",
+                worker.does, worker.priority
+            );
         }
     }
     out
