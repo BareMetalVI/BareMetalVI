@@ -102,11 +102,13 @@ pub(super) enum Switch {
     ExactOrder,
     ExactFences,
     FilmsFastLook,
+    SoundThreads,
+    SoundBelow,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 88] = [
+    const ALL: [(Self, switches::Switch); 90] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -195,6 +197,8 @@ impl Switch {
         (Self::ExactOrder, switches::EXACT_ORDER),
         (Self::ExactFences, switches::EXACT_FENCES),
         (Self::FilmsFastLook, switches::FILMS_FAST_LOOK),
+        (Self::SoundThreads, switches::SOUND_THREADS),
+        (Self::SoundBelow, switches::SOUND_THREADS),
     ];
 
     /// The switch whose full name is `name`.
@@ -587,6 +591,9 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::present::set_lower_edge(Switch::LowerEdge.selected(overrides));
         baremetal_metal::gfx::hold_placed_let_go(Switch::PlacedLetGo.selected(overrides) == Some(false));
         baremetal_metal::present::set_road_edge(Switch::RoadEdge.selected(overrides));
+        thread::set_sound_level(
+            Switch::SoundThreads.selected(overrides).map(|on| u8::from(on) + u8::from(Switch::SoundBelow.selected(overrides) == Some(true))),
+        );
         thread::set_fixed_priority(Switch::TitleQos.selected(overrides) != Some(false));
         let held = |switch: Switch| switch.selected(overrides) == Some(false);
         structures::hold_refits(

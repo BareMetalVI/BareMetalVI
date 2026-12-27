@@ -761,10 +761,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("baremetal XMA decoder".into())
                 .spawn(|| {
-                    if crate::sound::first() {
-                        baremetal_platform::thread::raise_sound_thread();
-                    }
                     loop {
+                        crate::sound::keep_priority(false);
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
                             // mono. Polling also sees what a title writes to

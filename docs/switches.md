@@ -102,7 +102,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MUTE` | bool | off | number | stable | Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device |
 | `BAREMETAL_READ_CACHE` | string | unset | value | experimental | &lt;dir&gt;:&lt;prefix&gt;: keeps 64 KiB DirectStorage read blocks of files under &lt;prefix&gt; in &lt;dir&gt; across runs |
 | `BAREMETAL_REPORT_HDR` | bool | off | only 1 | experimental | Reports HDR to the title and presents 10-bit output as PQ/BT.2020 |
-| `BAREMETAL_SOUND_THREADS` | bool | off | only 1 | experimental | Sound first when cores are short: a real-time sound clock, the title's sound threads at priority 46 (expires 2027-01-10) |
+| `BAREMETAL_SOUND_THREADS` | enum | 0 | value | experimental | Real-time sound clock, title's sound threads at priority 46 (1) or 44, below submit and encode (2) (expires 2027-01-10) |
 | `BAREMETAL_STICK_DEADZONE` | float | unset | value | experimental | Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn |
 | `BAREMETAL_STREAM_POOL_GO_ON` | bool | off | only 1 | experimental | A title about to stop itself, as nothing makes room in a full STREAM_POOL_MB pool, waits on and gets more (needs `BAREMETAL_STREAM_POOL_MB`) |
 | `BAREMETAL_STREAM_POOL_STARVED` | bool | on | unless 0 | kill switch | A title stuck without a world in a full STREAM_POOL_MB pool gets up to 256 MB beyond its limit; 0: never (needs `BAREMETAL_STREAM_POOL_MB`) |

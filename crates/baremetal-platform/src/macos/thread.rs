@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void};
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -206,8 +206,11 @@ pub fn self_counts() -> Option<[[u64; 4]; 2]> {
 /// Of `BAREMETAL_TITLE_QOS=fixed`: above the title's threads, below what the system's own
 /// interface needs (macOS gives the interactive class 47 in the app in front).
 const FIXED_PRIORITY: i32 = 45;
-/// Of `BAREMETAL_SOUND_THREADS`: a late picture is seen less than a late block of sound is heard.
-const SOUND_PRIORITY: i32 = 46;
+/// By level of `BAREMETAL_SOUND_THREADS`: as any thread, above the submit thread, or just below it.
+const SOUND_PRIORITY: [i32; 3] = [DEFAULT_PRIORITY, FIXED_PRIORITY + 1, FIXED_PRIORITY - 1];
+/// The level that a run has switched to, or [`AS_LAUNCHED`].
+static SOUND_LEVEL: AtomicU8 = AtomicU8::new(AS_LAUNCHED);
+const AS_LAUNCHED: u8 = u8::MAX;
 /// Where macOS starts a thread, and keeps one of any class in an app without a window.
 const DEFAULT_PRIORITY: i32 = 31;
 static FIXED: AtomicBool = AtomicBool::new(true);
@@ -253,10 +256,41 @@ fn set_priority(priority: i32) {
     }
 }
 
-/// Keeps the calling thread at [`SOUND_PRIORITY`] for good; what the kernel made of it.
-pub fn raise_sound_thread() -> i32 {
-    set_priority(SOUND_PRIORITY);
-    current_priority()
+/// Changes the level of `BAREMETAL_SOUND_THREADS` inside a run; `None` is that of the launch.
+pub fn set_sound_level(level: Option<u8>) {
+    SOUND_LEVEL.store(level.unwrap_or(AS_LAUNCHED), Ordering::Relaxed);
+}
+
+/// The level of `BAREMETAL_SOUND_THREADS` now, in a run started with `launch`: 0 to 2.
+pub fn sound_level(launch: u8) -> u8 {
+    let level = SOUND_LEVEL.load(Ordering::Relaxed);
+    (if level == AS_LAUNCHED { launch } else { level }).min(2)
+}
+
+/// Keeps the calling thread where `level` wants a sound thread, or the sound `clock`, which is a real-time thread in
+/// every level but 0. For each round of its work, as a run can switch. After a move: the priority asked for (`None`:
+/// real time) and the kernel's.
+pub fn keep_sound_priority(level: u8, clock: bool) -> Option<(Option<i32>, i32)> {
+    thread_local! {
+        static AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let level = if clock { level.min(1) } else { level };
+    if AT.replace(level) == level {
+        return None;
+    }
+    let asked = (!clock || level == 0).then_some(SOUND_PRIORITY[usize::from(level)]);
+    match asked {
+        Some(priority) => {
+            if clock {
+                // Only this ends real time: pthread_setschedparam returns 0 and leaves it. `THREAD_STANDARD_POLICY`, of no words.
+                // SAFETY: a documented call for the calling thread only.
+                unsafe { thread_policy_set(pthread_mach_thread_np(pthread_self()), 1, &[0; 4], 0) };
+            }
+            set_priority(priority);
+        }
+        None => set_real_time(),
+    }
+    Some((asked, current_priority()))
 }
 
 /// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).
@@ -342,10 +376,20 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_thread_stands_above_the_submit_thread() {
-        let got = std::thread::spawn(raise_sound_thread).join().unwrap();
-        // Niceness (the build gate's) can take up to 4 off: the kernel stops at 63.
-        assert!((SOUND_PRIORITY - 4..=SOUND_PRIORITY).contains(&got), "{got}");
+    fn a_sound_thread_goes_to_each_level_and_back() {
+        let moves = |clock| std::thread::spawn(move || [1, 1, 2, 0, 2, 1, 0].map(|level| keep_sound_priority(level, clock))).join().unwrap();
+        // Niceness (the build gate's) can take a few off: the kernel stops at 63.
+        let near = |got: i32, asked: i32| (asked - 4..=asked).contains(&got);
+        let threads = moves(false);
+        for (got, asked) in threads.iter().zip([Some(46), None, Some(44), Some(31), Some(44), Some(46), Some(31)]) {
+            assert_eq!(got.and_then(|(asked, _)| asked), asked, "{threads:?}");
+            assert!(got.is_none_or(|(asked, got)| near(got, asked.unwrap())), "{threads:?}");
+        }
+        let clock = moves(true);
+        for (got, real_time) in clock.iter().zip([Some(true), None, None, Some(false), Some(true), None, Some(false)]) {
+            assert_eq!(got.map(|(asked, got)| asked.is_none() && got > 63), real_time, "{clock:?}");
+            assert!(got.is_none_or(|(asked, got)| asked.is_none_or(|asked| near(got, asked))), "{clock:?}");
+        }
     }
 
     #[test]

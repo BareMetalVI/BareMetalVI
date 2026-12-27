@@ -137,8 +137,8 @@ super::switches! {
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
-    SOUND_THREADS: Bool = "off", Hle, Experimental, OnlyOne,
-        "Sound first when cores are short: a real-time sound clock, the title's sound threads at priority 46 (expires 2027-01-10)";
+    SOUND_THREADS: Enum = "0", Hle, Experimental, Value,
+        "Real-time sound clock, title's sound threads at priority 46 (1) or 44, below submit and encode (2) (expires 2027-01-10)";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
     STREAM_POOL_GO_ON: Bool = "off", Hle, Experimental, OnlyOne,

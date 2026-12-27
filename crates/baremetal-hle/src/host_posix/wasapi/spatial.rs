@@ -238,11 +238,9 @@ impl Clock {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
-            if sound::first() {
-                baremetal_platform::thread::set_real_time();
-            }
             let mut next = Instant::now();
             while !flag.load(Ordering::Acquire) {
+                sound::keep_priority(true);
                 let (event, wait) = shared.tick();
                 if let Some(event) = event {
                     signal(event);

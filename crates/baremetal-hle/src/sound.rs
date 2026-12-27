@@ -3,8 +3,8 @@
 
 use std::cell::Cell;
 use std::fmt::Write;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use baremetal_platform::thread;
@@ -60,9 +60,22 @@ pub static DSP_SILENCED: Count = Count(AtomicU64::new(0));
 pub static XMA: Times = Times::none();
 pub static XMA_DRY: Count = Count(AtomicU64::new(0));
 
-/// Whether sound goes first (`BAREMETAL_SOUND_THREADS`).
-pub fn first() -> bool {
-    baremetal_core::switches::SOUND_THREADS.on()
+/// Moves of sound threads between the levels of `BAREMETAL_SOUND_THREADS`, and those that macOS did not make as asked.
+static MOVES: Count = Count(AtomicU64::new(0));
+static MOVES_REFUSED: Count = Count(AtomicU64::new(0));
+
+/// The level of `BAREMETAL_SOUND_THREADS` now: 0 off, 1 sound first, 2 sound just after submit and encode.
+fn level() -> u8 {
+    static LAUNCH: OnceLock<u8> = OnceLock::new();
+    thread::sound_level(*LAUNCH.get_or_init(|| baremetal_core::switches::SOUND_THREADS.value().trim().parse().unwrap_or(0)))
+}
+
+/// Keeps the calling thread, a sound thread or the sound `clock`, where the level wants it: in each round of its work.
+pub fn keep_priority(clock: bool) {
+    if let Some((asked, got)) = thread::keep_sound_priority(level(), clock) {
+        MOVES.add(1);
+        MOVES_REFUSED.add(u64::from(asked.map_or(got <= 63, |asked| asked != got)));
+    }
 }
 
 /// The processor time of a title thread that makes sound, since the last log line.
@@ -70,6 +83,8 @@ struct Worker {
     does: &'static str,
     /// Microseconds on the fastest cores, and on the others.
     used: [u64; 2],
+    /// The kernel's, when last looked at.
+    priority: i32,
 }
 
 static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
@@ -87,6 +102,9 @@ pub fn title_thread(does: &'static str) {
     }
     let used = || thread::self_counts().map_or([0; 2], |cores| cores.map(|c| (c[2] + c[3]) / 1000));
     let me = ME.get();
+    if me.is_some_and(|me| me.at < MOST_THREADS) {
+        keep_priority(false);
+    }
     if me.is_some_and(|me| me.read.elapsed() < Duration::from_secs(1)) {
         return;
     }
@@ -97,17 +115,17 @@ pub fn title_thread(does: &'static str) {
             for (sum, (now, then)) in workers[me.at].used.iter_mut().zip(now.into_iter().zip(me.used)) {
                 *sum += now - then;
             }
+            workers[me.at].priority = thread::current_priority();
             me.at
         }
         None => {
             let at = workers.len();
-            workers.push(Worker { does, used: [0; 2] });
-            if first() && at < MOST_THREADS {
-                let priority = thread::raise_sound_thread();
-                tracing::info!(at, does, priority, "a sound thread of the title goes first (BAREMETAL_SOUND_THREADS)");
-            } else {
-                tracing::info!(at, does, priority = thread::current_priority(), "a sound thread of the title");
+            if at < MOST_THREADS {
+                keep_priority(false);
             }
+            let priority = thread::current_priority();
+            workers.push(Worker { does, used: [0; 2], priority });
+            tracing::info!(at, does, priority, level = level(), "a sound thread of the title (BAREMETAL_SOUND_THREADS)");
             at
         }
     };
@@ -117,20 +135,21 @@ pub fn title_thread(does: &'static str) {
 
 /// The counters for the log line, which starts them again.
 pub fn said() -> String {
-    let mut out = String::new();
+    let mut out = format!(" sound_level={}", level());
     for (name, times) in [("clock_late", &CLOCK_LATE), ("opus", &OPUS), ("dsp", &DSP), ("xma", &XMA)] {
         let [count, sum, most] = times.take();
         let _ = write!(out, " {name}={count} {name}_us={sum} {name}_most_us={most}");
     }
     for (name, count) in
-        [("dropped", &DROPPED), ("opus_failed", &OPUS_FAILED), ("dsp_silenced", &DSP_SILENCED), ("xma_dry", &XMA_DRY)]
+        [("dropped", &DROPPED), ("opus_failed", &OPUS_FAILED), ("dsp_silenced", &DSP_SILENCED), ("xma_dry", &XMA_DRY),
+            ("sound_moves", &MOVES), ("sound_moves_refused", &MOVES_REFUSED)]
     {
         let _ = write!(out, " {name}={}", count.take());
     }
     for (at, worker) in WORKERS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
         let [fast, others] = std::mem::take(&mut worker.used);
         if fast + others > 0 {
-            let _ = write!(out, " {}{at}_us={fast}+{others}", worker.does);
+            let _ = write!(out, " {0}{at}_us={fast}+{others} {0}{at}_at={1}", worker.does, worker.priority);
         }
     }
     out
